@@ -13,7 +13,7 @@ from .reference.schema import Schema
 from .reference.values import from_json, to_json
 
 HERE = Path(__file__).resolve().parent
-sys.setrecursionlimit(20_000)       # A request can nest 100 levels, and reading one takes several calls for each.
+sys.setrecursionlimit(20_000)       # A request can nest 128 levels, and reading one takes several calls for each.
 PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
          "sql", "sqlite", "postgres")
 

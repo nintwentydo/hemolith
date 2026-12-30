@@ -58,6 +58,7 @@ MISTAKES = [
     ("a parameter has 28 digits too", "values.py", "def fits_decimal(value, places):\n", "def fits_decimal(value, places):\n    if abs(value.numerator) >= 10**28:\n        return False\n"),
     ("a typed literal is only text", "check.py", "if tree.kind in t.TYPED:", "if tree.kind in t.TYPED:\n            return Value(TEXT, tree.at, said, 'text', tree.value, 'quoted')\n        if False:"),
     ("a typed ID can't meet a reference", "check.py", 'soft == "uuid" and kind in ("id", "row")', 'soft == "uuid" and kind in ("id",)'),
+    ("a typed ID with no table can set a reference to several", "check.py", 'node.type.name == "id" and node.type.tables and', 'node.type.name == "id" and'),
     ("type words need lower case", "text.py", "if token.word in TYPED and self.ahead()", "if token.text in TYPED and self.ahead()"),
     ("a field can't be called date", "text.py", 'if token.word in TYPED and self.ahead().kind == "text":', "if token.word in TYPED:"),
     ("update one set changes a table called set", "text.py", 'one = one and self.ahead(2).word == "set"', 'one = one or self.ahead(2).word == "set"'),

@@ -913,7 +913,8 @@ class Checker:
         if type.name == "row":
             if node.type.name == "row" and set(node.type.tables) <= set(type.tables):
                 return node
-            if node.type.name == "id" and set(node.type.tables) <= set(type.tables):
+            # A typed uuid has no table, so it can't say which of several it's from.
+            if node.type.name == "id" and node.type.tables and set(node.type.tables) <= set(type.tables):
                 return Turn(type, node.at, node.said, node)
         elif node.type.name == "row":
             self.plain(node, where)
