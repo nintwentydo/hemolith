@@ -74,10 +74,8 @@ func (d *neoDB) Load(ctx context.Context, _ string) error {
 			return fmt.Errorf("%s: %w", line, err)
 		}
 	}
-	if _, err = c.run(ctx, "CALL db.awaitIndexes(3600)", nil); err != nil {
-		return err
-	}
-	_, err = c.run(ctx, "CALL db.checkpoint()", nil)
+	// Stopping the server writes everything out, so there's no checkpoint to ask for here. Community can't be asked anyway.
+	_, err = c.run(ctx, "CALL db.awaitIndexes(3600)", nil)
 	return err
 }
 

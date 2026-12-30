@@ -436,7 +436,7 @@ def answers(csv_dir, out_dir, workers):
 # ---------------------------------------------------------------- checking a database's answers
 
 
-def compare(csv_dir, pool_dir, got_dir):
+def compare(csv_dir, pool_dir, got_dir, only=()):
     """Every answer a database gave, against the right one. Routes are proved step by step from the CSV."""
     problems = []
     checked = {}
@@ -445,6 +445,8 @@ def compare(csv_dir, pool_dir, got_dir):
         if not name.endswith(".jsonl"):
             continue
         workload = name[: -len(".jsonl")]
+        if only and workload not in only:
+            continue
         path = os.path.join(got_dir, name)
         if not os.path.exists(path):
             problems.append(f"{workload}: no answers file")
@@ -502,6 +504,7 @@ def main():
     p.add_argument("--pool")
     p.add_argument("--got")
     p.add_argument("--ledger")
+    p.add_argument("--only", default="", help="for compare: just these workloads, comma-separated")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
     if a.command == "answers":
@@ -511,7 +514,7 @@ def main():
     elif a.command == "after":
         print(json.dumps(after(a.csv, a.pool, a.ledger), indent=2))
     else:
-        checked, problems = compare(a.csv, a.pool, a.got)
+        checked, problems = compare(a.csv, a.pool, a.got, a.only.split(",") if a.only else ())
         for w, n in checked.items():
             print(f"  {w}: {n} answers checked")
         for line in problems[:20]:

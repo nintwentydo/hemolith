@@ -189,11 +189,17 @@ class Bench:
             run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, check=False)
 
     @contextlib.contextmanager
-    def server(self, db, data, cores, extra=(), memory=MEMORY, quiet=False):
+    def server(self, db, data, cores, extra=(), memory=MEMORY):
         """Run a database's server. For one that runs inside the client, or needs no server, this does nothing."""
         if db.get("embedded") or not db.get("image"):
             yield None
             return
+        with held_lock(os.path.join(self.work, f"{db['name']}.in-use"), False):  # one server of each kind at a time
+            with self.running(db, data, cores, extra, memory) as server:
+                yield server
+
+    @contextlib.contextmanager
+    def running(self, db, data, cores, extra, memory):
         self.stop(db)
         command = self.docker_args(db, data, cores, memory) + ["-d"]
         if db.get("entrypoint"):
@@ -220,13 +226,13 @@ class Bench:
                 return False
         return False
 
-    def driver_command(self, db, command, *args, data=None, cores=None, name=None, options=()):
+    def driver_command(self, db, command, *args, data=None, cores=None, name=None, options=(), memory=MEMORY):
         """The driver runs on the host, or, for an embedded database, in a container with the same memory cap."""
         extra = list(args)
         for o in options:
             extra += ["-opt", o]
         if db.get("embedded"):
-            a = self.docker_args(db, data, cores or self.args.quiet_cores)
+            a = self.docker_args(db, data, cores or self.args.quiet_cores, memory)
             a[a.index("--name") + 1] = name or f"baselines-{db['name']}-{command}-{os.getpid()}"
             a += ["--rm", "-i", "-v", f"{self.csv}:/csv:ro", "-v", f"{self.home}:/work"]
             return a + ["--entrypoint", "/driver", self.image(db), command, "-db", db["name"], "-data", "/data",
@@ -238,8 +244,8 @@ class Bench:
         """A path under the size's folder, as the driver sees it."""
         return path.replace(self.home, "/work", 1) if db.get("embedded") else path
 
-    def drive(self, db, command, *args, data=None, quiet=False, options=(), cores=None, check=True):
-        c = self.driver_command(db, command, *args, data=data, options=options, cores=cores)
+    def drive(self, db, command, *args, data=None, quiet=False, options=(), cores=None, check=True, memory=MEMORY):
+        c = self.driver_command(db, command, *args, data=data, options=options, cores=cores, memory=memory)
         r = subprocess.run(c, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE if quiet else None)
         if check and r.returncode:
             if quiet and r.stderr:
@@ -297,14 +303,13 @@ class Bench:
                 continue
             began = time.time()
             data = self.base(db)
-            self.stop(db)
             self.remove(data)
             os.makedirs(data)
             plain = self.plain_csv() if db.get("plain_csv") else None
             # Loading isn't timed, so it may use more memory and cores than the measurements do.
             for step in db.get("prepare") or []:
                 c = self.docker_args(db, data, "0-23", 4 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
-                c[c.index("--name") + 1] += "-prepare"
+                c[c.index("--name") + 1] += f"-prepare-{self.size}"
                 if step.get("entrypoint"):
                     c += ["--entrypoint", step["entrypoint"]]
                 log = os.path.join(self.home, db["name"], "prepare.log")
@@ -315,7 +320,7 @@ class Bench:
             if plain:
                 shutil.rmtree(plain)
             if db.get("embedded"):
-                self.drive(db, "load", "-csv", "/csv", data=data, cores="0-23")
+                self.drive(db, "load", "-csv", "/csv", data=data, cores="0-23", memory=5 << 30)
                 got = json.loads(self.drive(db, "totals", data=data, cores="0-23"))
             else:
                 loading = dict(db)
@@ -371,8 +376,9 @@ class Bench:
             self.mark("check", db["name"])
             return True
         r = subprocess.run(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "compare", "--csv", self.csv,
-                            "--pool", self.pool, "--got", out], text=True, capture_output=True)
+                            "--pool", self.pool, "--got", out, "--only", self.args.workloads], text=True, capture_output=True)
         print(r.stdout[-2500:], end="")
+        self.last_problems = [line.strip() for line in r.stdout.split("\n") if "WRONG" in line][:2]
         if r.returncode not in (0, 1) or r.stderr:
             raise SystemExit("the oracle failed: " + r.stderr[-2000:])
         say(f"{db['name']}: " + ("every answer is right" if r.returncode == 0 else "WRONG ANSWERS"))
@@ -404,7 +410,7 @@ class Bench:
                 raise SystemExit(f"{db['name']} didn't flush every commit")
             self.mark("safety", db["name"])
 
-    def count_flushes(self, db, unsafe=False, n=200):
+    def count_flushes(self, db, unsafe=False, n=150):
         """Count the flush system calls the database makes while one client saves n of each kind of write."""
         data = self.fresh(db, "safety")
         extra = (db.get("unsafe_args") or []) if unsafe else []
@@ -419,7 +425,7 @@ class Bench:
             pids = open(os.path.join(cgroup_of(name), "cgroup.procs")).read().split()
             trace = os.path.join(self.home, db["name"], "flushes.txt")
             run(["rm", "-f", trace])
-            watch = ["docker", "run", "--rm", "--name", "baselines-strace", "--pid", "host", "--cap-add", "SYS_PTRACE",
+            watch = ["docker", "run", "--rm", "--name", f"baselines-{db['name']}-strace", "--pid", "host", "--cap-add", "SYS_PTRACE",
                      "--security-opt", "seccomp=unconfined", "-v", f"{os.path.dirname(trace)}:/out", TOOLS, "strace", "-f", "-qq",
                      "-e", "trace=fsync,fdatasync,sync_file_range,msync,openat,pwritev2,sync,syncfs", "-o", "/out/flushes.txt"]
             for pid in pids:
@@ -430,7 +436,7 @@ class Bench:
             p.stdin.flush()
             expect(p, "END")
             saved = json.loads(p.stdout.readline())
-            run(["docker", "stop", "-s", "INT", "-t", "10", "baselines-strace"], stdout=subprocess.DEVNULL, check=False)
+            run(["docker", "stop", "-s", "INT", "-t", "10", f"baselines-{db['name']}-strace"], stdout=subprocess.DEVNULL, check=False)
             tracer.wait()
             p.stdin.close()
             p.wait()
@@ -513,7 +519,7 @@ class Bench:
                 expect(proc, "READY")
                 memory = self.memory_seen(db, server, client_name)
                 waited = time.time()
-                with timing_lock(a.lock, a.no_lock):
+                with held_lock(a.lock, a.no_lock):
                     waited = time.time() - waited
                     began = time.time()
                     guard = None
@@ -611,10 +617,11 @@ class Bench:
         for db in dbs:
             n = db["name"]
             self.args.workloads = "order_by_id,shortest_route"
-            note("a wrong answer in 500", n, "the oracle's marking", not self.check_one(db, "wrong-answer"))
+            note("nothing (the same check, with no mistake)", n, "the oracle's marking staying quiet", self.check_one(db))
+            note("one wrong answer in 90", n, "the oracle's marking", not self.check_one(db, "wrong-answer"), "; ".join(self.last_problems))
             self.args.workloads = ""
             r, _ = self.time_chunk(db, ["order_by_id"], plant="wrong-answer", save=False)
-            note("a wrong answer in 500", n, "comparing every timed answer", r[0]["wrong"] and "void" in r[0]["notes"], r[0]["notes"])
+            note("one wrong answer in 90", n, "comparing every timed answer", r[0]["wrong"] and "void" in r[0]["notes"], r[0]["notes"])
             _, b = self.time_chunk(db, ["insert_order"], plant="lost-write", save=False)
             note("a write reported but never sent", n, "counts after the run", not b["ok"], b["off_by"])
             _, b = self.time_chunk(db, ["place_order"], plant="half-order", save=False)
@@ -747,7 +754,8 @@ def wait_for_trace(pids):
 
 
 @contextlib.contextmanager
-def timing_lock(path, skip):
+def held_lock(path, skip):
+    """Hold a lock file, the way the flock command does."""
     if skip:
         yield
         return

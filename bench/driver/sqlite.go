@@ -67,6 +67,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -216,6 +217,7 @@ func (d *liteDB) Close() error   { return nil }
 
 func (d *liteDB) Load(ctx context.Context, csvDir string) error {
 	os.Setenv("SQLITE_TMPDIR", d.cfg.DataDir)
+	debug.SetGCPercent(50)
 	// Nothing needs to survive a crash while loading, so saving is off until the end.
 	c, err := d.open("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -500000; PRAGMA locking_mode = EXCLUSIVE;")
 	if err != nil {
@@ -351,7 +353,11 @@ func (c *liteConn) loadFriendships(csvDir string) error {
 		person, friend int32
 		since          int64
 	}
-	var all []row
+	n := 0
+	if err := eachRow(filepath.Join(csvDir, "friendships.csv"), func([][]byte) error { n++; return nil }); err != nil {
+		return err
+	}
+	all := make([]row, 0, 2*n) // nearly a gigabyte on large, so don't let it grow by copying
 	err := eachRow(filepath.Join(csvDir, "friendships.csv"), func(cols [][]byte) error {
 		a, err1 := strconv.ParseInt(string(cols[0]), 10, 32)
 		b, err2 := strconv.ParseInt(string(cols[1]), 10, 32)

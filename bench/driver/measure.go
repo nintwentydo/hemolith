@@ -60,10 +60,10 @@ type Measurement struct {
 }
 
 type counters struct {
-	at                                    time.Time
-	client, server                        float64 // seconds of CPU
-	read, write, rops, wops               int64
-	diskRead, diskWrite                   int64
+	at                      time.Time
+	client, server          float64 // seconds of CPU
+	read, write, rops, wops int64
+	diskRead, diskWrite     int64
 }
 
 type meter struct{ cgroup, disk string }

@@ -54,7 +54,11 @@ type Work struct {
 	readCustOrders       []PoolRow[CustomerOrders]
 	nextOrder            atomic.Int64
 	nextDelete, nextGone atomic.Int64
+	lastStatus           []uint8 // by order ID: 0 is the loaded status, and n is newStatuses[n-1]
 }
+
+// Statuses that updates use. None of them is in the loaded data.
+var newStatuses = []string{"on hold", "collected", "cancelled"}
 
 func loadWork(poolDir string) (*Work, error) {
 	p, err := loadPool(poolDir)
@@ -78,6 +82,7 @@ func loadWork(poolDir string) (*Work, error) {
 		return nil, err
 	}
 	w.customers, w.orders = t["customers"], t["orders"]
+	w.lastStatus = make([]uint8, w.orders+1)
 	for _, r := range p.Orders {
 		if r.Answer.Customer%writerEvery != 0 || !r.Found {
 			w.readOrders = append(w.readOrders, r)
@@ -369,11 +374,17 @@ func (w *Worker) updateOrder(ctx context.Context, mixed bool) (string, error) {
 	} else {
 		id = w.r.Int64N(w.orders/w.of)*w.of + w.index + 1
 	}
-	status := statuses[w.r.IntN(len(statuses))]
+	// Always a different status from the one stored, because a database may skip a write that changes nothing.
+	next := w.lastStatus[id] + 1
+	if int(next) > len(newStatuses) {
+		next = 1
+	}
+	status := newStatuses[next-1]
 	ok, err := w.c.UpdateOrder(ctx, id, status)
 	if err != nil {
 		return "", w.note1(err)
 	}
+	w.lastStatus[id] = next
 	if !ok {
 		return fmt.Sprintf("order %d wasn't found to update", id), nil
 	}

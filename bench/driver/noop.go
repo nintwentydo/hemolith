@@ -122,8 +122,8 @@ func (b *answerBook) place(items []Item) (int64, bool) {
 
 type noopDB struct{ b *answerBook }
 
-func (d noopDB) Client(context.Context) (Client, error)     { return noopClient{d.b}, nil }
-func (noopDB) Load(context.Context, string) error           { return nil }
+func (d noopDB) Client(context.Context) (Client, error)         { return noopClient{d.b}, nil }
+func (noopDB) Load(context.Context, string) error               { return nil }
 func (noopDB) Totals(context.Context) (map[string]int64, error) { return nil, nil }
 func (noopDB) Settings(context.Context) (map[string]string, error) {
 	return map[string]string{"saves writes": "no"}, nil
@@ -145,8 +145,10 @@ func (c noopClient) CustomerOrders(_ context.Context, id int64) (CustomerOrders,
 	o, ok := c.b.custOrders[id]
 	return o, ok, nil
 }
-func (c noopClient) ProductsByCategory(context.Context) ([]Category, error) { return c.b.categories, nil }
-func (c noopClient) InsertOrder(context.Context, Order) error               { c.b.writes.Add(1); return nil }
+func (c noopClient) ProductsByCategory(context.Context) ([]Category, error) {
+	return c.b.categories, nil
+}
+func (c noopClient) InsertOrder(context.Context, Order) error { c.b.writes.Add(1); return nil }
 func (c noopClient) PlaceOrder(_ context.Context, _ Order, items []Item) (int64, bool, error) {
 	t, ok := c.b.place(items)
 	return t, ok, nil
@@ -163,5 +165,7 @@ func (c noopClient) ShortestRoute(_ context.Context, a, b int64) ([]int64, error
 func (c noopClient) FilteredRoute(_ context.Context, a, b, since int64) ([]int64, error) {
 	return c.b.routeFor(a, b, since), nil
 }
-func (c noopClient) FriendFeed(_ context.Context, id int64) ([]FeedItem, error) { return c.b.feed[id], nil }
-func (c noopClient) Close() error                                               { return nil }
+func (c noopClient) FriendFeed(_ context.Context, id int64) ([]FeedItem, error) {
+	return c.b.feed[id], nil
+}
+func (c noopClient) Close() error { return nil }

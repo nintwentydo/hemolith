@@ -39,7 +39,7 @@ func (c *plantedClient) now(name string, every int64) bool {
 
 func (c *plantedClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
 	o, ok, err := c.Client.OrderByID(ctx, id)
-	if c.now("wrong-answer", 500) {
+	if c.now("wrong-answer", 90) {
 		o.Total++
 	}
 	return o, ok, err
@@ -47,7 +47,7 @@ func (c *plantedClient) OrderByID(ctx context.Context, id int64) (Order, bool, e
 
 func (c *plantedClient) ShortestRoute(ctx context.Context, a, b int64) ([]int64, error) {
 	r, err := c.Client.ShortestRoute(ctx, a, b)
-	if len(r) > 2 && c.now("wrong-answer", 500) {
+	if len(r) > 2 && c.now("wrong-answer", 90) {
 		r[1] = r[len(r)-1] // the right length and the right ends, through a step that isn't there
 	}
 	return r, err

@@ -297,7 +297,7 @@ func commits(ctx context.Context, d DB, pool string, n int) error {
 	kinds := []string{"insert_order", "place_order", "update_order", "delete_order"}
 	for _, k := range kinds { // so nothing is being prepared or compiled while we count
 		for range 20 {
-			if _, err := w.do(ctx, k); err != nil {
+			if _, err := w.ask(ctx, k, true); err != nil {
 				return err
 			}
 		}
@@ -311,9 +311,13 @@ func commits(ctx context.Context, d DB, pool string, n int) error {
 	for _, k := range kinds {
 		refused := w.ledger.Refused
 		for range n {
-			wrong, err := w.do(ctx, k)
-			if err != nil || wrong != "" {
-				return fmt.Errorf("%s: %s %w", k, wrong, err)
+			// The mixed rules keep the orders to update apart from the orders to delete.
+			wrong, err := w.ask(ctx, k, true)
+			if err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+			if wrong != "" {
+				return fmt.Errorf("%s: %s", k, wrong)
 			}
 			saved[k]++
 		}

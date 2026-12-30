@@ -1,22 +1,24 @@
 -- place_order: everything or nothing. Raising an error undoes the whole call.
--- The app sends products in ID order, so two orders can't wait for each other in a circle.
+-- The app sends products in ID order, and the loop locks them in that order, so two orders can't wait for each other
+-- in a circle. One UPDATE for all the products is shorter, but it doesn't promise an order, and it did deadlock.
 CREATE FUNCTION place_order(
     new_id bigint, new_customer bigint, new_placed_at bigint, new_status text, new_note text,
     products_wanted bigint[], quantities bigint[]) RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE
-    prices bigint[];
-    order_total bigint;
+    prices bigint[] := '{}';
+    one_price bigint;
+    order_total bigint := 0;
 BEGIN
-    WITH taken AS (
-        UPDATE products p SET stock = p.stock - w.quantity
-        FROM unnest(products_wanted, quantities) WITH ORDINALITY AS w (product, quantity, line)
-        WHERE p.id = w.product AND p.stock >= w.quantity
-        RETURNING w.line, p.price, w.quantity)
-    SELECT array_agg(price ORDER BY line), sum(price * quantity) INTO prices, order_total FROM taken;
-    IF coalesce(cardinality(prices), 0) < cardinality(products_wanted) THEN
-        RAISE EXCEPTION 'not enough stock' USING ERRCODE = 'HM001';
-    END IF;
+    FOR i IN 1 .. cardinality(products_wanted) LOOP
+        UPDATE products SET stock = stock - quantities[i]
+        WHERE id = products_wanted[i] AND stock >= quantities[i] RETURNING price INTO one_price;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'not enough stock' USING ERRCODE = 'HM001';
+        END IF;
+        prices := prices || one_price;
+        order_total := order_total + one_price * quantities[i];
+    END LOOP;
     INSERT INTO orders VALUES (new_id, new_customer, new_placed_at, new_status, order_total, new_note);
     INSERT INTO order_lines
         SELECT new_id, l.line, l.product, l.quantity, l.price

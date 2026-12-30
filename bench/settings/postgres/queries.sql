@@ -22,10 +22,10 @@ INSERT INTO orders (id, customer, placed_at, status, total, note) VALUES ($1, $2
 -- name: place_order
 SELECT place_order($1, $2, $3, $4, $5, $6, $7);
 
--- The other way to place an order: three statements sent together. The stock check raises an error when a product is short.
+-- The other way to place an order: these statements sent together, with one batch_take_stock for each product.
+-- The table's own rule against negative stock raises an error when a product is short.
 -- name: batch_take_stock
-UPDATE products p SET stock = p.stock - w.quantity
-FROM unnest($1::bigint[], $2::bigint[]) AS w (product, quantity) WHERE p.id = w.product;
+UPDATE products SET stock = stock - $2 WHERE id = $1;
 
 -- name: batch_order
 INSERT INTO orders SELECT $1, $2, $3, $4, sum(p.price * w.quantity), $5

@@ -23,7 +23,7 @@ func init() {
 		Prepare: []Step{{Entrypoint: "initdb", Args: []string{"-D", "/data/pg", "-U", "bench", "--auth=trust", "--encoding=UTF8",
 			"--locale-provider=builtin", "--locale=C.UTF-8"}}},
 		Entrypoint: "postgres", Args: []string{"-c", "config_file=/settings/postgres/postgresql.conf"},
-		Env: map[string]string{"PGDATA": "/data/pg"},
+		Env:        map[string]string{"PGDATA": "/data/pg"},
 		UnsafeArgs: []string{"-c", "fsync=off"},
 		LogDirs:    []string{"pg/pg_wal"},
 		Isolation:  "read committed (its default)",
@@ -339,7 +339,9 @@ func (c *pgClient) PlaceOrder(ctx context.Context, o Order, items []Item) (total
 			return c.conn.QueryRow(ctx, "place_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).Scan(&total)
 		}
 		b := &pgx.Batch{} // sent in one go, and one transaction because nothing in it says otherwise
-		b.Queue("batch_take_stock", products, quantities)
+		for _, it := range items {
+			b.Queue("batch_take_stock", it.Product, it.Quantity)
+		}
 		b.Queue("batch_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).QueryRow(func(r pgx.Row) error { return r.Scan(&total) })
 		b.Queue("batch_lines", o.ID, products, quantities)
 		return c.conn.SendBatch(ctx, b).Close()

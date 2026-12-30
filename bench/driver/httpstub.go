@@ -26,11 +26,11 @@ func init() {
 }
 
 type stubRequest struct {
-	Ask   string `json:"ask"`
+	Ask   string  `json:"ask"`
 	IDs   []int64 `json:"ids,omitempty"`
-	Text  string `json:"text,omitempty"`
-	Order *Order `json:"order,omitempty"`
-	Items []Item `json:"items,omitempty"`
+	Text  string  `json:"text,omitempty"`
+	Order *Order  `json:"order,omitempty"`
+	Items []Item  `json:"items,omitempty"`
 }
 
 type stubAnswer[T any] struct {
@@ -104,10 +104,10 @@ func (stubDB) Client(context.Context) (Client, error) {
 		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
 	return &stubClient{http: &http.Client{Transport: t}}, nil
 }
-func (stubDB) Load(context.Context, string) error                 { return nil }
-func (stubDB) Totals(context.Context) (map[string]int64, error)   { return nil, nil }
-func (stubDB) Retries() int64                                     { return 0 }
-func (stubDB) Close() error                                       { return nil }
+func (stubDB) Load(context.Context, string) error               { return nil }
+func (stubDB) Totals(context.Context) (map[string]int64, error) { return nil, nil }
+func (stubDB) Retries() int64                                   { return 0 }
+func (stubDB) Close() error                                     { return nil }
 func (d stubDB) Settings(ctx context.Context) (map[string]string, error) {
 	c, _ := d.Client(ctx)
 	_, err := c.UpdateOrder(ctx, 1, "new")
