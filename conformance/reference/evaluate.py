@@ -73,10 +73,8 @@ def arithmetic(sign, a, b, type, at):
     if sign == "/" and b == 0:
         raise Refused("divide_by_zero", "This divides by zero.", at)
     if type == FLOAT:
-        try:
-            return clean_float({"+": a.__add__, "-": a.__sub__, "*": a.__mul__, "/": a.__truediv__}[sign](b), at)
-        except OverflowError:
-            raise Refused("number_overflow", "The result is too big for a float.", at) from None
+        a, b = Fraction(a), Fraction(b)
+        return to_float(a / b if sign == "/" else {"+": a + b, "-": a - b, "*": a * b}[sign], at)
     if sign == "/":
         return exact(Fraction(a) / Fraction(b), type, at)
     return exact({"+": a + b, "-": a - b, "*": a * b}[sign], type, at)
