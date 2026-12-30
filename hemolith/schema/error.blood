@@ -30,7 +30,7 @@ pub enum Error.Kind {
     NoChoices, BadChoice, ChoicesAreShared,
     // Rules, indexes and ends.
     FieldTwice, NotComparable, RuleTwice, IndexTwice, BadCheck,
-    SameEnds, EndNotReference, EndOptional, EndsDiffer, OneEndUnique,
+    SameEnds, EndNotReference, EndOptional, EndsDiffer, OneEndUnique, EndInverse, NotBothWays,
     // Things in the way.
     TableInUse, TypeInUse, FieldInUse, ChoiceInUse, ChoiceInCheck,
     NumbersRanOut, SlotsRanOut,
@@ -83,6 +83,8 @@ pub fn Error.code(e: Error) -> str {
         .EndOptional => "end_optional",
         .EndsDiffer => "ends_differ",
         .OneEndUnique => "one_end_unique",
+        .EndInverse => "end_inverse",
+        .NotBothWays => "not_both_ways",
         .TableInUse => "table_in_use",
         .TypeInUse => "type_in_use",
         .FieldInUse => "field_in_use",
@@ -139,6 +141,8 @@ pub fn Error.message(e: Error) -> str {
         .EndOptional => "$owner.$name can't be an end, because it's optional.",
         .EndsDiffer => "A link between $name and $other goes both ways, so both have to point to the same tables.",
         .OneEndUnique => "$owner goes both ways, so $name could be at either end. A unique rule on $owner needs both ends or neither.",
+        .EndInverse => "$owner goes both ways, so an inverse of $name would miss the links saved the other way round. Name the pair instead: $other.",
+        .NotBothWays => "$owner doesn't go both ways, so it has no pair to name. An inverse goes on a reference field.",
         .TableInUse => "$name can't be dropped, because $other points to it.",
         .TypeInUse => "$name can't be dropped, because $other uses it.",
         .FieldInUse => "$owner.$name is still used by $other. Drop that first. One request can do both.",

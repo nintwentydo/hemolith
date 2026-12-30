@@ -97,12 +97,13 @@ pub enum OnDelete {
 }
 
 /// The slots of the two references that make a table a link.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Ends {
     /// `from start to end`: one way.
     From { start: u16, end: u16 },
-    /// `between a and b`: both ways, saved once.
-    Between { a: u16, b: u16 },
+    /// `between a and b inverse friends`: both ways, saved once. The inverse is what the tables at
+    /// the ends call the rows at the other end. It belongs to the pair, so neither field has its own.
+    Between { a: u16, b: u16, inverse: Option<str> },
 }
 
 /// No two rows can have the same values in all of these fields. A row with one of them missing
@@ -150,6 +151,16 @@ pub struct Choice { pub number: u16, pub text: str }
 @derive(Copy, Eq, Show)
 pub struct Link { pub table: u32, pub slot: u16 }
 
+/// What a table's name for the way back stands for.
+@derive(Copy, Eq, Show)
+pub enum Inverse {
+    /// The rows that point here through this field.
+    Field(Link),
+    /// The rows at the other end of this table's links. A link is saved once, either way round, so
+    /// **look in both slots**. A link from a row to itself has that row at the other end, once.
+    Pair { table: u32, a: u16, b: u16 },
+}
+
 /// The schema of an empty database.
 pub fn Schema.new() -> Schema { Schema { tables: [], enums: [], next_number: 1, next_enum: 1 } }
 
@@ -184,13 +195,21 @@ pub fn Schema.links_to(s: Schema, table: u32) -> Vec<Link> {
     links
 }
 
-/// The reference that a table calls `name` from the other side.
-pub fn Schema.inverse(s: Schema, table: u32, name: str) -> Option<Link> {
+/// What a table calls `name` from the other side.
+pub fn Schema.inverse(s: Schema, table: u32, name: str) -> Option<Inverse> {
     for i in 0..s.tables.len() {
+        if s.tables[i].ends is .Some(.Between { a, b, inverse: .Some(own) }) {
+            if own == name {
+                // Both ends point to the same tables, so either one will do.
+                if s.tables[i].field(a) is .Some(f) {
+                    if points_at(f.kind, table) { return .Some(.Pair { table: s.tables[i].number, a, b }) }
+                }
+            }
+        }
         for j in 0..s.tables[i].fields.len() {
             if s.tables[i].fields[j].inverse is .Some(own) {
                 if own == name && points_at(s.tables[i].fields[j].kind, table) {
-                    return .Some(Link { table: s.tables[i].number, slot: s.tables[i].fields[j].slot })
+                    return .Some(.Field(Link { table: s.tables[i].number, slot: s.tables[i].fields[j].slot }))
                 }
             }
         }
@@ -223,7 +242,7 @@ pub fn Table.slots(t: Table) -> Vec<Option<hemolith.value.FieldType>> {
 /// their key bytes, and put the smaller at the first position. Then Ana and Ben make the same key as
 /// Ben and Ana. It doesn't matter which end the table names first.
 pub fn Table.either_way(t: Table, unique: Unique) -> Option<(u64, u64)> {
-    let .Some(.Between { a, b }) = t.ends else { return .None }
+    let .Some(.Between { a, b, .. }) = t.ends else { return .None }
     let first: Option<u64> = .None
     let second: Option<u64> = .None
     for i in 0..unique.fields.len() {
