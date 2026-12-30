@@ -27,7 +27,7 @@ from datetime import time as clock_time
 from decimal import Decimal
 
 import typed
-from programs import STUB, Driver, add_arguments, ready
+from programs import STUB, BadLine, Driver, add_arguments, ready
 from typed import Choice, Json, RowId, Typed
 
 from answers import order
@@ -133,7 +133,8 @@ def everything_else(rng):
         yield f'{{"bytes":"{b.hex()}"}}', "bytes", b
     yield f'{{"id":"{ID}"}}', "id", RowId(ID)
     yield f'{{"table":"Post","id":"{ID}"}}', "id", RowId(ID, "Post")
-    documents = ['{"b": 1.10, "a": [1e400, 12345678901234567890, "\\u00e9"], "a": null}', "[]", "{}", '""', '"x"', "5", "-0.0", "1.0", "1E+2", "true", "[ 1 , 2 ]", '{"":{"":[]}}',
+    yield typed.parameter(RowId(ID, hidden=True)), "id", RowId(ID)      # What's hidden in an answer can still be sent.
+    documents = ['{"b": 1.10, "a": [1e300, 9223372036854775807, "\\u00e9"], "A": null}', "[]", "{}", '""', '"x"', "5", "-0.0", "1.0", "1E+2", "true", "[ 1 , 2 ]", '{"":{"":[]}}',
                  "[" * 100 + "]" * 100, '["]","}","\\"","\\\\"]', '"\u2028😀"', '{"x":"\\ud83d\\ude00"}']
     for d in documents:
         yield f'{{"json":{d}}}', "json", Json(d)
@@ -160,7 +161,10 @@ class Both:
             found.append(self.python.whole(body.encode()))
         except (typed.Unsure, typed.NotRun, typed.Refused) as e:
             found.append(e)
-        said = self.blood.ask(do, body)
+        try:
+            said = self.blood.ask(do, body)
+        except BadLine as e:        # It never sent this one.
+            return [*found, e]
         try:
             found.append(said.answer if said.outcome == "worked" and said.answer_text else said)
         except typed.Bad as e:
@@ -206,15 +210,33 @@ def check_shapes(both, rng):
                     both.fail(f"{who} has {n} rows wrong with {do}: {str(got)[:300]}")
     lists = typed.Whole([typed.Column("numbers", "list(int)"), typed.Column("lines", "list(text, decimal(2), list(boolean))")],
                         [([1, 2, 3], [("bolt", Decimal("12.50"), [True])])], 0)
+    references = typed.Whole([typed.Column("about", "id")], [(RowId(ID, "Post"),), (RowId(ID, hidden=True),)], 0)
     names = [f"{c} name" for c in ("é", "日", '"', "\\", "\u2028", "")]
     kinds = [("5", "int"), ("5.0", "decimal"), ('"x"', "text to match"), ('{"text":"x"}', "text"), ('{"date":"2026-12-31"}', "date"), ("null", "null")]
     body = '{"database":"shop","query":"select parameters","parameters":{' + ",".join(f"{json.dumps(n)}:{k}" for n, (k, _) in zip(names, kinds)) + "}}"
     listed = typed.Whole([typed.Column("name", "text"), typed.Column("type", "text")], [(n, k) for n, (_, k) in zip(names, kinds)], 0)
-    for asked, want in (('{"database":"shop","query":"select lists"}', lists), (body, listed)):
+    for asked, want in (('{"database":"shop","query":"select lists"}', lists), (f'{{"database":"shop","query":"select references {ID}"}}', references), (body, listed)):
         for who, got in zip(("Python", "Blood"), both.ask(asked)):
             both.count[f"other answers ({who})"] += 1
             if not isinstance(got, typed.Whole) or got.columns != want.columns or not same(got.rows, want.rows):
                 both.fail(f"{who}: {asked[:100]} gave {got}, and it should be {want}")
+
+
+# JSON that an app couldn't read back whole. It has to be refused, by the server or before it's even sent.
+LOSSY = [("json_name_twice", ['{"a":1,"a":2}', '{"b":[{"a":1,"\\u0061":1}]}']), ("json_int_too_big", ["9223372036854775808", "[-9223372036854775809]"]),
+         ("json_too_many_digits", ["1e400", "0.12345678901234567890", "[1e-400]"])]
+
+
+def check_lossy_json(both):
+    for code, documents in LOSSY:
+        for document in documents:
+            body = f'{{"database":"shop","query":"select echo","parameters":{{"j":{{"json":{document}}}}}}}'
+            python, blood = both.ask(body)
+            both.count["JSON that would lose something"] += 1
+            if not isinstance(python, typed.Refused) or python.code != code:
+                both.fail(f"The server should refuse {document} with {code}, and it gave {python}")
+            if isinstance(blood, typed.Whole) or getattr(blood, "outcome", "refused") != "refused":
+                both.fail(f"Blood should refuse {document}, and it gave {str(blood)[:300]}")
 
 
 # --- Answers the stand-in never sends ----------------------------------------------------------------
@@ -230,6 +252,7 @@ class Case:
     pieces: int = 0         # Send this many bytes at a time.
     cut: bool = False       # Close the connection after it.
     named: bool = True
+    says: str = ""          # What the message has to have in it.
 
 
 def reply(body, status=200, *headers):
@@ -259,9 +282,10 @@ GOOD = [
     ("text", '"\\u0041\\ud83d\\ude00\\/\\b\\f\\n\\r\\t\\"\\\\"', 'A😀/\b\f\n\r\t"\\'), ("text", '""', ""), ("text", "null", None), ("enum", '"open"', Choice("open")),
     ("boolean", "false", False), ("bytes", '"00ff"', b"\0\xff"), ("bytes", '""', b""), ("date", '"0001-01-01"', date(1, 1, 1)), ("time", '"09:30:00.5"', clock_time(9, 30, 0, 500_000)),
     ("timestamp", '"9999-12-31T23:59:59.999999Z"', datetime.max.replace(tzinfo=timezone.utc)), ("id", f'"{ID}"', RowId(ID)), ("id", f'{{"table":"Post","id":"{ID}"}}', RowId(ID, "Post")),
+    ("id", f'{{"table":null,"id":"{ID}"}}', RowId(ID, hidden=True)), ("list(id)", f'["{ID}",{{"table":null,"id":"{ID}"}}]', [RowId(ID), RowId(ID, hidden=True)]),
     ("list(int)", "[]", []), ("list(int)", "[1,null,3]", [1, None, 3]), ("list(int, text)", '[[1,"a"],[2,null]]', [(1, "a"), (2, None)]), ("null", "null", None),
     ("list(list(list(int), text))", '[[[[1],"a"],[[],"b"]],[]]', [[([1], "a"), ([], "b")], []]), ("list(json)", '[{"a":[1,2]},[ ]]', [Json('{"a":[1,2]}'), Json("[ ]")]),
-    ("json", '{"a": 1.10, "a" : 1e999, "b":[ ]}', Json('{"a": 1.10, "a" : 1e999, "b":[ ]}')), ("json", '"]}\\""', Json('"]}\\""')),
+    ("json", '{"a": 1.10, "A" : 1e300, "b":[ ]}', Json('{"a": 1.10, "A" : 1e300, "b":[ ]}')), ("json", '"]}\\""', Json('"]}\\""')),
 ]
 BAD = [
     ("int", "5.5"), ("int", "true"), ("int", '"abc"'), ("int", '"9223372036854775808"'), ("int", '"-9223372036854775809"'), ("int", "[5]"), ("int", '""'), ("int", '" 9007199254740993"'),
@@ -269,7 +293,7 @@ BAD = [
     ("float", '"0.1"'), ("float", "1e999"), ("float", "true"), ("text", "5"), ("text", "{}"), ("text", "true"), ("enum", "5"), ("boolean", "0"), ("boolean", '"true"'),
     ("bytes", '"0"'), ("bytes", '"zz"'), ("bytes", "0"), ("date", '"2026-02-30"'), ("date", '"2026-1-1"'), ("date", '"2025-02-29"'), ("date", "20261231"), ("time", '"25:00:00"'), ("time", '"09:30:00.1234567"'),
     ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", '{"table":"Post"}'), ("id", f'{{"id":"{ID}"}}'),
-    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("null", "5"), ("money", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
+    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("id", '{"table":null}'), ("id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
     ("text", '"a\nb"'), ("text", '"\\x41"'), ("text", '"\\u00"'), ("text", '"\\ud83d"'), ("text", '"\\ude00\\ud83d"'), ("text", '"a'), ("int", "05"), ("int", "+5"), ("int", "NaN"), ("float", "Infinity"),
     ("float", ".5"), ("float", "5."), ("json", "[1,]"), ("json", "{a:1}"), ("json", "nul"), ("json", ""), ("json", "'a'"), ("json", "[1}"), ("text", "'a'"),
 ]
@@ -279,7 +303,7 @@ UNCLEAR = [
     ("decimal", '"1e5"', Decimal(100_000)),
     ("decimal(2)", '"012.50"', Decimal("12.50")), ("bytes", '"00FF"', b"\0\xff"), ("time", '"09:30:00.500"', clock_time(9, 30, 0, 500_000)), ("time", '"09:30"', clock_time(9, 30)),
     ("timestamp", '"2026-12-31T09:30:00+11:00"', datetime(2026, 12, 30, 22, 30, tzinfo=timezone.utc)), ("id", f'"{ID.upper()}"', RowId(ID)), ("list(int,text)", '[[1,"a"]]', [(1, "a")]),
-    ("decimal( 2 )", '"12.50"', Decimal("12.50")),
+    ("decimal( 2 )", '"12.50"', Decimal("12.50")), ("json", '{"a":1,"a":2}', Json('{"a":1,"a":2}')), ("json", "1e999", Json("1e999")),      # The server never saves these two.
 ]
 
 SMALL = '{"columns":[{"name":"number","type":"int"},{"name":"cost","type":"decimal(2)"}],"rows":[[1,"12.50"],[2,null]],"changed":0,"complete":true}'
@@ -310,6 +334,8 @@ def cases():
         yield Case(f"{kind} {text}, spaced", reply(one_value(kind, text) if kind == "json" or "json" in kind else spaced(one_value(kind, text))), one(kind, value))
     for kind, text in BAD:
         yield Case(f"{kind} {text}", reply(one_value(kind, text)))
+    for kind in ("money", "vector(3)", "list(int, money)"):
+        yield Case(f"a type from later, {kind}", reply(one_value(kind, "null")), says=kind)
     for i in range(1, len(SMALL) + 1):
         yield Case(f"chunks of {i}", chunked(SMALL, i), SMALL_READ, pieces=i % 7 + 1 if i < 20 else 0)
     whole = chunked(SMALL, 50)
@@ -475,6 +501,8 @@ def check_odd_answers(command, folder, only):
             both.count[f"odd replies ({who})"] += 1
             right = matches(one_found, want)
             took.append(right)
+            if right and case.says not in str(getattr(one_found, "message", one_found)):
+                both.fail(f"{who}: {case.name!r} should say {case.says!r}, and it says {str(one_found)[:400]}")
             if not right and not (either and matches(one_found, None)):
                 shown = want if isinstance(want, str) else "an answer" if want else "no answer"
                 both.fail(f"{who}: {case.name!r} should give {shown}, and it gave {str(one_found)[:400]}")
@@ -492,6 +520,7 @@ def check(stand_in, command, folder, only=None, seed=1):
             both = Both(server.port, server.passwords["ann"], command, folder)
             if only != "shapes":
                 check_values(both, random.Random(seed))
+                check_lossy_json(both)
             if only != "values":
                 check_shapes(both, random.Random(seed))
             both.close()

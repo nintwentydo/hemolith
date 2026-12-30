@@ -15,6 +15,7 @@ import multiprocessing
 import os
 import random
 import re
+import struct
 import sys
 import threading
 import time
@@ -86,37 +87,54 @@ class Asked:
     def __str__(self):
         shown = ", ".join(f"{f.kind}{f' at {f.at}' if f.at else ''}{f' {f.ms} ms' if f.ms else ''}{' reset' if f.reset else ''}"
                           f"{' reaches' if f.reaches else ''}{' ' + f.page[:60].decode('latin-1').splitlines()[0] if f.page else ''}" for f in self.faults)
-        copies = ", ".join(f"{'whole' if c.reached else 'not whole'}" for c in self.copies)
+        copies = ", ".join(f"at {1000 * (c.at - self.at):.0f} ms {'whole' if c.reached else 'not whole'}"
+                           f"{f', answered in {1000 * c.took:.0f} ms' if c.took is not None else ''}" for c in self.copies)
         return f"{self.do} {self.query!r}{' with its own ID' if self.write_id else ''}, faults [{shown}], copies [{copies}], said {self.said}"
 
 
-def watch(path):
+def note_freezes(folder, who, go_on):
+    """Calls `go_on`, which should take 0.05 s, until it gives False. Writes down each time that it took far too long.
+
+    The second file only has the time of the last call, to show a freeze that isn't over yet."""
+    last = time.monotonic()
+    with open(folder / f"{who}.freezes", "a", buffering=1) as freezes, open(folder / f"{who}.last", "wb", buffering=0) as latest:
+        os.pwrite(latest.fileno(), struct.pack("d", last), 0)
+        while go_on():
+            now = time.monotonic()
+            if now - last > 0.15:
+                freezes.write(f"{last} {now}\n")
+            last = now
+            os.pwrite(latest.fileno(), struct.pack("d", last), 0)
+    (folder / f"{who}.last").unlink()
+
+
+def watch(folder):
     """Notes each time that a processor was late to wake a thread that only sleeps. It runs until it's killed.
 
     A busy machine can freeze everything on a processor for seconds. Without this, that looks like a slow client."""
     def one(cpu):
         os.sched_setaffinity(0, {cpu})
-        last = time.monotonic()
-        while True:
-            time.sleep(0.05)
-            now = time.monotonic()
-            if now - last > 0.15:
-                with open(path, "a") as f:
-                    f.write(f"{cpu} {last} {now}\n")
-            last = now
+        note_freezes(folder, f"processor-{cpu}", lambda: time.sleep(0.05) or True)
 
     for cpu in os.sched_getaffinity(0):
         threading.Thread(target=one, args=(cpu,), daemon=True).start()
     threading.Event().wait()
 
 
-def held_up(path, start, end):
-    """How long the worst three processors were frozen between two times, together."""
+def held_up(folder, but_not, start, end):
+    """How long the worst three were frozen between two times, together. Each is a processor, or the stand-in when it's asked straight."""
     time.sleep(0.2)         # One that's only just woken up has to write its line.
     lost = Counter()
-    for line in Path(path).read_text().splitlines() if Path(path).exists() else ():
-        cpu, slept, woke = line.split()
-        lost[cpu] += max(0.0, min(end, float(woke)) - max(start, float(slept)))
+    for path in folder.iterdir():
+        if path.suffix not in (".freezes", ".last") or but_not(path.stem):
+            continue
+        if path.suffix == ".last":
+            times = [(*struct.unpack("d", path.read_bytes()), time.monotonic())]
+        else:
+            times = [tuple(map(float, line.split())) for line in path.read_text().splitlines()]
+        for slept, woke in times:
+            if woke - slept > 0.15:
+                lost[path.stem] += max(0.0, min(end, woke) - max(start, slept))
     return sum(seconds for _, seconds in lost.most_common(3))
 
 
@@ -142,8 +160,21 @@ class Bench:
         password = self.server.passwords["ann"]
         self.secrets = password, typed.small.basic("ann", password).split(" ")[1]
         self.direct = typed.Typed(self.server.port, "ann", self.server.passwords["ann"], timeout=30)
+        self.canary, self.over = typed.Typed(self.server.port, "ann", self.server.passwords["ann"], timeout=30), False
+        self.name, freezes = f"stand-in-{self.server.port}", Path(self.folder) / "freezes"
+        freezes.mkdir(exist_ok=True)
+        threading.Thread(target=note_freezes, args=(freezes, self.name, self.is_there), daemon=True).start()
         self.start()
         return self
+
+    def is_there(self):
+        """Asks the stand-in something small, with nothing in between."""
+        time.sleep(0.05)
+        try:
+            self.canary.whole(json.dumps({"database": "shop", "query": "select total", "parameters": {}}).encode())
+        except (typed.NotRun, typed.Unsure, OSError):
+            pass
+        return not self.over
 
     def start(self, **settings):
         """Starts the driver, or another one with other settings."""
@@ -164,6 +195,7 @@ class Bench:
                 self.fail("stopped", f"The driver ended with {code}")
 
     def __exit__(self, *_):
+        self.over = True
         self.stop()
         self.proxy.close()
         for problem in self.proxy.problems:
@@ -244,7 +276,9 @@ class Bench:
             self.fail("time", f"It took {said.seconds:.2f} s with a limit of {self.settings['total_ms']} ms: {asked}")
 
     def held_up(self, asked):
-        return held_up(Path(self.folder) / "held-up", asked.at, asked.at + asked.said.seconds)
+        def another(who):
+            return who.startswith("stand-in") and who != self.name
+        return held_up(Path(self.folder) / "freezes", another, asked.at, asked.at + asked.said.seconds)
 
     def check_ending(self, asked):
         said = asked.said
@@ -337,7 +371,10 @@ class Bench:
             again.copies = self.proxy.copies_of(again.tag)
             if without_trouble(again) != ("unknown",):
                 self.endings[group][again.said.outcome] += 1
-            if again.said.outcome not in without_trouble(again) or old.query.startswith("flush") and again.said.outcome != "worked":
+            good = [c for c in again.copies if c.took is not None and c.took < self.settings["time_limit_ms"] / 2000]
+            if again.said.outcome == "unknown" and again.copies and not good:
+                self.endings["too busy"]["yes"] += 1        # The server never answered in time, so the client couldn't know.
+            elif again.said.outcome not in without_trouble(again) or old.query.startswith("flush") and again.said.outcome != "worked":
                 self.fail("not settled", f"{old}, and then {again}")
         return batch, grown
 
@@ -625,10 +662,12 @@ def history(b, rng, mood):
     if p:
         b.proxy.arrivals.extend((rng.randrange(300), rng.random() < 0.5, None) if rng.random() < p / 4 else None for _ in range(40))
     total, timers = b.total(), []
+    closes = False
     if p and rng.random() < 0.2:
         start = rng.random() * 0.1
         timers = [threading.Timer(start, b.proxy.refuse), threading.Timer(start + rng.random() * total_ms / 1500, b.proxy.listen)]
     elif rng.random() < 0.3:
+        closes = True
         timers = [threading.Timer(rng.random() * 0.05, b.proxy.close_idle, (rng.random() < 0.5,))]
     for t in timers:
         t.start()
@@ -644,7 +683,9 @@ def history(b, rng, mood):
     if mood in ("calm", "one"):
         for asked in batch:
             wanted = without_trouble(asked)
-            if asked.faults and wanted == ("refused",) and asked.query != "refuse":
+            # A write that went out on a connection just as it was closed is lost, and the client can't know if the server had it.
+            lost = closes and (asked.said.tries or 0) > len(asked.copies)
+            if (asked.faults or lost) and wanted == ("refused",) and asked.query != "refuse":
                 wanted = ("refused", "unknown")
             b.recovers(asked) if wanted == ("worked",) else b.expect(asked, wanted, rule="gave up")
     unknown = [a for a in batch if a.said.outcome == "unknown"]
@@ -683,7 +724,9 @@ def histories(b, seed, count):
 
 def job(options):
     """Runs one check in a process of its own, with its own stand-in."""
-    name, arguments, stand_in, command, folder = options
+    name, arguments, stand_in, command, folder, enough = options
+    if enough.exists():
+        return name, [], {}, 0
     b = Bench(stand_in, command, folder)
     try:
         with b:
@@ -705,22 +748,32 @@ def jobs_for(options):
                 # With --few, every 40th byte only.
                 jobs += [("cuts", (which, side, reset, part, 40 if few else parts)) for part in (range(1) if few else range(parts))]
     jobs += [("chunk_cuts", (which,)) for which in range(1 if few else 4)]
-    each = min(50, max(1, options.histories))
+    each = min(10 if few else 50, max(1, options.histories))
     jobs += [("histories", (options.seed + i, each)) for i in range(max(1, options.histories // each))]
     return [j for j in jobs if not options.only or options.only in j[0]]
 
 
-def run(jobs, stand_in, command, folder, at_once):
+def run(jobs, stand_in, command, folder, at_once, until=None):
+    """Runs the jobs side by side. It starts no more of them once every rule in `until` has been broken."""
     failures, endings, runs = [], defaultdict(Counter), Counter()
-    work = [(name, arguments, stand_in, command, folder) for name, arguments in jobs]
+    enough = Path(folder) / "enough"
+    enough.unlink(missing_ok=True)
+    work = [(name, arguments, stand_in, command, folder, enough) for name, arguments in jobs]
     here = multiprocessing.get_context("spawn")
-    here.Process(target=watch, args=(Path(folder) / "held-up",), daemon=True).start()
+    freezes = Path(folder) / "freezes"
+    freezes.mkdir(exist_ok=True)
+    watcher = here.Process(target=watch, args=(freezes,), daemon=True)
+    watcher.start()
     with here.Pool(at_once) as pool:
         for name, failed, ended, count in pool.imap_unordered(job, work):
             failures += [(rule, f"{name}: {text}") for rule, text in failed]
             runs[name] += count
+            if until and until <= {rule for rule, _ in failures}:
+                enough.touch()
             for group, counts in ended.items():
                 endings[group] += counts
+    watcher.kill()          # Before its folder goes.
+    watcher.join()
     return failures, endings, runs
 
 
@@ -781,7 +834,7 @@ def check_mistakes(options, stand_in, folder):
         if options.only_mistake and mistake != options.only_mistake:
             continue
         command = STUB if mistake is None else [*STUB, "--mistake", mistake]
-        failures, _, _ = run(jobs_for(options), stand_in, command, folder, options.at_once)
+        failures, _, _ = run(jobs_for(options), stand_in, command, folder, options.at_once, CAUGHT_BY.get(mistake))
         found = Counter(rule for rule, _ in failures)
         good = not found if mistake is None else CAUGHT_BY[mistake] <= set(found)
         wrong += not good

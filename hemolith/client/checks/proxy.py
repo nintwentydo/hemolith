@@ -65,6 +65,7 @@ class Seen:
     length: int = 0             # Of the whole request, headers and all.
     reached: bool = False       # The server had all of it.
     reply: bytes | None = None  # What the server said, if it said all of it.
+    took: float | None = None   # How long after `at` that was, in seconds.
 
 
 @dataclass
@@ -398,7 +399,7 @@ class Proxy:
                     if not piece or (seen.reached and length_of(reply) is not None):
                         break
                 if seen.reached and reply:
-                    seen.reply = reply
+                    seen.reply, seen.took = reply, time.monotonic() - seen.at
                 return seen.reply
         except OSError:
             return None

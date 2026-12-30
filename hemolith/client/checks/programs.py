@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
 STUB = [sys.executable, str(HERE / "stub_driver.py")]
 
+
 def build_driver(into):
     if not (WORKSPACE / "hemolith/client/driver").is_dir():
         raise SystemExit("hemolith/client/driver isn't here yet. Use --driver stub to try the checks without it.")
@@ -55,6 +56,10 @@ def ready(options):
 
 class Stopped(Exception):
     """The driver ended, or stopped answering."""
+
+
+class BadLine(Stopped):
+    """The driver didn't take the request, and says why. It goes on after that."""
 
 
 class Said:
@@ -125,6 +130,8 @@ class Driver:
         if found is None:
             raise Stopped(self.why())
         try:
+            if "bad_line" in (line := json.loads(found[0])):
+                raise BadLine(line["bad_line"])
             said = Said(found[0].decode(), found[1] - started)
             if said.id != number or not isinstance(said.outcome, str):
                 raise ValueError("it isn't an answer to what was asked")

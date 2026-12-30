@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small server that follows hemolith/client/format.md, with conformance's reference evaluator behind it.
+"""A small server that follows hemolith/wire/README.md, with conformance's reference evaluator behind it.
 
     conformance_server.py PASSWORD_FILE [MISTAKE]
 

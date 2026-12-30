@@ -105,8 +105,12 @@ def main():
         compare_pairs(run)
         missed = 0
         for mistake in MISTAKES:
-            results = over_http(questions[::12], mistake)
-            noticed = any(outcome != "passed" for _, outcome, _ in results)
+            # Few questions can notice some mistakes, so it goes on with others until one does.
+            for start in range(12):
+                results = over_http(questions[start::12], mistake)
+                noticed = any(outcome != "passed" for _, outcome, _ in results)
+                if noticed:
+                    break
             missed += not noticed
             print(f"{'✓' if noticed else '✗'} a server that gets {mistake} wrong: {count(results)}", flush=True)
         return 1 if missed else 0

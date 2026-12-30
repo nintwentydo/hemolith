@@ -1,6 +1,6 @@
 """A strict client that gives rows as Python values, for the checks in this folder.
 
-It follows hemolith/client/format.md and nothing else. It shares no code with Hemolith, so if both this and the
+It follows hemolith/wire/README.md and nothing else. It shares no code with Hemolith, so if both this and the
 Blood library read an answer the same way, the page is right too.
 
     client = Typed(port, "ann", password)
@@ -90,8 +90,11 @@ class Json(str):
 
 @dataclass(frozen=True)
 class RowId:
+    """A row. It has a table if it could be from several, or `hidden` if this login can't see which."""
+
     id: str
     table: str | None = None
+    hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,19 +120,19 @@ PLACES = re.compile(r"\((0|[1-9][0-9]?)\)")
 def read_type(text):
     kind, at = type_at(text, 0, 0)
     if at != len(text):
-        raise Bad(f"{text!r} isn't a type")
+        raise Bad(f"this client doesn't know the type {text!r}")
     return kind
 
 
 def type_at(text, at, depth):
     word = WORD.match(text, at)
     if word is None or depth > 100:
-        raise Bad(f"{text!r} isn't a type")
+        raise Bad(f"this client doesn't know the type {text!r}")
     name, at = word[0], word.end()
     if name == "decimal" and text.startswith("(", at):
         places = PLACES.match(text, at)
         if places is None:
-            raise Bad(f"{text!r} isn't a type")
+            raise Bad(f"this client doesn't know the type {text!r}")
         return Type(name, int(places[1])), places.end()
     if name == "list" and text.startswith("(", at):
         parts = []
@@ -137,10 +140,10 @@ def type_at(text, at, depth):
             part, at = type_at(text, at + (2 if parts else 1), depth + 1)
             parts.append(part)
         if not text.startswith(")", at):
-            raise Bad(f"{text!r} isn't a type")
+            raise Bad(f"this client doesn't know the type {text!r}")
         return Type(name, None, tuple(parts)), at + 1
     if name not in PLAIN:
-        raise Bad(f"{text!r} isn't a type")
+        raise Bad(f"this client doesn't know the type {text!r}")
     return Type(name), at
 
 
@@ -209,10 +212,13 @@ def read_id(scan):
         return RowId(matching(scan, ID, str, "an ID"))
     found = {}
     for name in scan.members():
-        found[name] = scan.string() if name in ("table", "id") else scan.skip()
+        if name == "table" and scan.next() == "n":
+            found[name] = scan.word("null")
+        else:
+            found[name] = scan.string() if name in ("table", "id") else scan.skip()
     if "table" not in found or not ID.fullmatch(found.get("id", "")):
         raise Bad("an ID needs its table and its id")
-    return RowId(found["id"], found["table"])
+    return RowId(found["id"], found["table"], hidden=found["table"] is None)
 
 
 def read_list(scan, parts):
@@ -314,7 +320,7 @@ def write_value(value, kind):
         value = value.astimezone(timezone.utc)
         return f'"{value.date().isoformat()}T{point(value)}Z"'
     if name == "id":
-        return json.dumps(value.id) if value.table is None else json.dumps({"table": value.table, "id": value.id})
+        return json.dumps(value.id) if value.table is None and not value.hidden else json.dumps({"table": value.table, "id": value.id})
     return json.dumps(value, ensure_ascii=False)
 
 
