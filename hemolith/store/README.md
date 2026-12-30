@@ -46,7 +46,11 @@ A **tidy-up** moves what's in memory to the data file, so that the log can start
 
 A crash at any point leaves the last root and everything it needs.
 
-The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up never leaves the disk with everything to do at once. If a write makes the log's file longer meanwhile, it saves the last root again with the new size, in between two of those flushes.
+The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up doesn't leave the disk with everything to do at once.
+
+Sometimes a save has to change what the root says about the log. It then saves the last root again, in between two of a tidy-up's flushes, before anyone hears about the save. That happens once after each tidy-up, and whenever the log's file grows.
+
+After a crash, opening makes each change in the log again in a write of its own, as it was the first time. Several in one write would be faster, but could need more room than the disk has.
 
 | Rule | Why |
 | --- | --- |
@@ -56,6 +60,8 @@ The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up n
 | After a failed flush, opening keeps the older roots' pages until a new root is safe, and refuses once six openings in a row have failed | The newest root may only be in memory. More tries would write over the last one that's really there |
 | A structure change gets two copies of its root, and a mark in the log | It isn't in the log, so an older root would bring the database back without it. If both copies are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
+| The root has the number of a save that was certainly on the disk: the first after each tidy-up, and the last when the database is closed | If a log file has been wiped, what's left looks just like a new one. This way, opening knows that something's gone |
+| A load makes sure of its room before it takes any, and nobody else can count on that room | A tidy-up that's running needs a few pages as well, and two loads in one write mustn't share the last ones |
 
 Locks are always taken in this order: the write's turn, the data file's turn, flushing it, growing it, the desk (the list of pages), then what readers see.
 
@@ -71,6 +77,22 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 | `not_enough_memory` | `cache_bytes` is more than the computer or container has |
 
 `Session.check` reads every page and checks that all of it makes sense together. It can run while the database is in use.
+
+## How fast it is
+
+On a busy computer that shares its disk with other work, where a plain 4 KB write and flush manages about 1,370 a second. `python3 hemolith/store/checks/timing.py` measures all of it.
+
+| What each write saves | 1 caller | 8 callers | 32 callers |
+| --- | --- | --- | --- |
+| One row of 100 bytes | 1,108 writes a second | 4,461 | 12,563 |
+| An order: 5 rows changed and 6 added | 981 | 3,967 | 5,045 |
+| 100 rows | 190 | 785 | |
+
+- **With one caller, nearly all of the time is the disk's flush.** Making one row's changes takes about 20 µs of 900.
+- **With many callers, it's the turn.** An order has it for about 200 µs, and only one write has it at a time.
+- **Reading** does 1.2 million lookups a second with one reader and 9.3 million with eight, when everything fits in memory. A write going on at the same time makes no difference that we could measure.
+- **Changes all over a big table are limited by memory.** With 4 million rows, each changed row costs one 8 KB page written with 64 MB of memory, and between 0.03 and 0.4 with 1 GB.
+- **Opening after a crash** takes about 46 µs for each write in the log. So 200,000 one-row saves take about 9 seconds, and a log of 64 MB with 100 rows to a write takes about 2. A smaller `log_limit` makes the worst case shorter.
 
 ## Checking it
 
@@ -91,12 +113,13 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | `errors:` | Fail each write, flush and read in turn, and fail the same flush again and again |
 | `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room |
 | `damage:` | Damage every page and every block of the log, and cut the log's files short |
+| `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |
 
 ## What it doesn't do
 
 - No test has cut the power to a real computer. The tests use a pretend disk that keeps any mix of unflushed 512-byte pieces.
-- If a log file grows and is cut back to its old size before the write that made it grow returns, that isn't noticed.
+- If the program is killed, and then the log is damaged so that only the last few saves are gone, that looks just like a power cut. They're only safe from that once `upkeep` has left its note, about a tenth of a second later.
 - The data file never gets shorter.
 - It can't tell that the computer has restarted, so `machine_restarted` has to come from a person.

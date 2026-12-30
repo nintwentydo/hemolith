@@ -544,3 +544,42 @@ test "threads: a snapshot of what a write started from waits until that's safe" 
         }
     }
 }
+
+/// Waits until the held write has begun, replaces every one of these keys twice, then lets it go on.
+priv fn replaces_meanwhile(db: Store, keys: u64) -> bool needs { std.sys.Fs, Drive } {
+    Drive.wait_for_hold()
+    let went = true
+    for round in 0u64..2 { for i in 0u64..keys { if !saves_one(db, "busy$i", "$round ".repeat(2000)) { went = false } } }
+    Drive.let_go()
+    went
+}
+
+/// A session that couldn't find a page in memory stops keeping pages there, in case something's wrong. That must not happen just because
+/// somebody replaced a page that it was about to write.
+test "threads: a session still keeps pages after others replaced some that it was writing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let options = Options { log_limit: 1 << 40, ..small() }
+        create("/db", options)?
+        { let db = open<Error>("/db", options, again)?; defer db.close(); let s = db.open_session()?; defer s.close(); for i in 0u64..30 { save(s, 1, "still$i", "$i ".repeat(2000))? } }
+        // Nothing is in memory yet after this.
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..30 { save(s, 1, "busy$i", "first ".repeat(1000))? }
+        Drive.set_faults(Faults { hold_write: 1 })
+        let (wrote, replaced) = (false, false)
+        scope {
+            let other = fork { replaces_meanwhile(db, 30) }
+            wrote = (try s.write_out()).is_ok()
+            replaced = std.tasks.Task.join_ok(move other)
+        }
+        assert wrote && replaced
+        for i in 0u64..30 { assert value_of(s, 1, "still$i")? == .Some("$i ".repeat(2000)) }
+        Drive.set_faults(Faults {})
+        for i in 0u64..30 { assert value_of(s, 1, "still$i")? == .Some("$i ".repeat(2000)) }
+        assert Drive.counts().reads == 0
+        for i in 0u64..30 { assert value_of(s, 1, "busy$i")? == .Some("1 ".repeat(2000)) }
+        is_healthy(s)?
+    }
+}

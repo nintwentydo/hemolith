@@ -1,9 +1,6 @@
 /// Making a database, and opening one after anything at all has happened to it.
 namespace hemolith.store
 
-/// How many records to put in one write while replaying the log. More is faster, because pages are copied less often.
-priv const TOGETHER: u64 = 4096
-
 /// Makes an empty database in `folder`, making the folder too if it isn't there. Open it with `open`.
 ///
 /// If the power goes partway, there's no database, and calling this again starts over.
@@ -33,9 +30,9 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs } fails { E
     defer std.sys.Fs.close_quiet(move data)
     let dir = std.path.OsPath.from_str(folder)
     std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
-    hemolith.pages.create_file(data, [0u8; 16]) catch { e => fail page_error(e) }
+    hemolith.pages.create_file(data, [0u8; 16]) catch { hemolith.pages.Error.Disk { kind, .. } if is_full(kind) => fail Error.DiskFull, e => fail page_error(e) }
     hemolith.log.create(folder, options.log) { mark =>
-        let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(mark, 0, log_sizes(folder)?) }
+        let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(mark, 0, Known { sizes: log_sizes(folder)?, reached: mark.number }) }
         hemolith.pages.write_slot(data, 0, root) catch { e => fail page_error(e) }
         std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
         std.sys.Fs.rename("$folder/data.new", "$folder/data") catch { e => fail disk_error(e) }
@@ -61,18 +58,20 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         let data = std.sys.Fs.open("$folder/data", .ReadWrite) catch { std.sys.IoError { kind: .NotFound, .. } => fail Error.NotThere, e => fail disk_error(e) }
         errdefer std.sys.Fs.close_quiet(move data)
         let found = find_root(data)?
-        check_sizes(folder, found.log_sizes)?
+        check_sizes(folder, found.known.sizes)?
         let cache = hemolith.cache.Cache.new(hemolith.cache.Config { bytes: options.cache_bytes, seats: options.sessions + 1 }) catch { e => fail Error.Cache { error: e } }
         (move data, move found, move cache)
     }
-    let Found { space, root, older, mark, unsure, log_sizes, room } = move found
+    let Found { space, root, older, mark, unsure, known, room } = move found
     let state = State { number: root.number, logged: mark.number, names: root.names }
     let core = Core {
         id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
-            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, log_sizes, log_file: mark.generation % 2, unflushed: 0, tidied: 0, written: 0,
+            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure,
+            // `save_first` says which log file it is.
+            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, tidied: 0, written: 0,
         }),
         shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),
     }
@@ -125,8 +124,7 @@ priv struct Found {
     older: Vec<u64>,
     mark: hemolith.log.Mark,
     unsure: u64,
-    /// How long the log's files were when the newest root was written.
-    log_sizes: (u64, u64),
+    known: Known,
     room: u64,
 }
 
@@ -139,13 +137,13 @@ priv fn find_root(data: std.os.Fd) -> Found needs { std.sys.Fs } fails { Error }
     let root = hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root }
     let older: Vec<hemolith.pages.SavedRoot> = []
     for i in 0u64..slots.len() { if i != newest && slots[i] is .Valid { root: r } { older.push(hemolith.pages.SavedRoot { extra: r.extra.clone(), ..r }) } }
-    let .Some((mark, unsure, log_sizes)) = read_extra(root.extra) else { fail Error.BadRoot }
+    let .Some((mark, unsure, known)) = read_extra(root.extra) else { fail Error.BadRoot }
     let size = std.sys.Fs.size(data) catch { e => fail disk_error(e) }
     let (space, held) = hemolith.pages.Space.open(hemolith.pages.Uncached { file: data }, root, older) catch { e => fail page_error(e) }
     // One hold is for readers, and the one that's there already is for the root itself.
     let _ = space.hold(root.number)
     let holding = [older[i].number for i in 0u64..older.len() if held[i]]
-    Found { space, root, older: holding, mark, unsure, log_sizes, room: size / hemolith.pages.PAGE }
+    Found { space, root, older: holding, mark, unsure, known, room: size / hemolith.pages.PAGE }
 }
 
 /// How long each of the log's files is. Only ask while no write can add to the log. A file that's in the middle of growing might not
@@ -190,7 +188,10 @@ priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, move older: Ve
         if proven { release_all(core, mut older) }
         let s = Session { store: core, log: .None, seat: take_seat(core)? }
         errdefer s.close()
-        while replay_some<E>(s, mut opening, apply)? {}
+        while replay_next<E>(s, mut opening, apply)? {}
+        // The root names a record that was flushed. If the log ends before that, it isn't because of a power cut.
+        let (last, saved) = core.with_desk { mut d => (d.newest.logged, d.known.reached) }
+        if last < saved { fail Error.LogEndsEarly { last, saved } }
         s
     }
     defer s.close()
@@ -210,7 +211,8 @@ priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, move older: Ve
 
 /// The log's files may be longer than the last root says, but that isn't certain yet. So this one says the same.
 priv fn save_first(s: Session, state: State, changes: hemolith.pages.MapChanges, mark: hemolith.log.Mark) needs { std.sys.Fs } fails { Error } {
-    s.save_root(state, changes, mark, s.store.with_desk({ mut d => d.log_sizes }))?
+    s.store.with_desk { mut d => d.log_file = mark.generation % 2; d.first = mark.number + 1 }
+    s.save_root(state, changes, mark, s.store.with_desk({ mut d => d.known.sizes }))?
 }
 
 /// Makes sure that the log's files really are as long as they look, and saves that. If one grew and the flush failed, Linux goes on
@@ -219,12 +221,13 @@ priv fn save_first(s: Session, state: State, changes: hemolith.pages.MapChanges,
 /// The new root is safe and nobody can save anything yet, so nothing needs what was in that block.
 priv fn settle_sizes(core: Core, used: u64) needs { std.sys.Fs } fails { Error } {
     let seen = log_sizes(core.folder)?
-    let known = core.with_desk { mut d => d.log_sizes }
+    let known = core.with_desk { mut d => d.known.sizes }
     // The first block or two may be in use already.
     if seen == known || std.num.min(seen.0, seen.1) < used + LOG_BLOCK { return }
     if seen.0 > known.0 { write_last_block("${core.folder}/log0", seen.0)? }
     if seen.1 > known.1 { write_last_block("${core.folder}/log1", seen.1)? }
-    write_sizes(core, seen)?
+    core.with_desk { mut d => d.log_sizes = seen }
+    save_again(core, core.with_desk({ mut d => Known { sizes: seen, ..d.known } }))?
 }
 
 priv fn write_last_block(path: str, size: u64) needs { std.sys.Fs } fails { Error } {
@@ -239,38 +242,30 @@ priv fn release_all(core: Core, mut older: Vec<u64>) {
     older.clear()
 }
 
-/// Puts the next few records in one write. False once there are none left.
-priv fn replay_some<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> bool needs { std.sys.Fs } fails { Error, E } {
+/// Makes the change in the next record again. False once there are none left.
+///
+/// Each record gets a write of its own, as it had the first time. Two in one write would be faster, but could need more room: what the
+/// first one put in the file stays until the write is over, even if the second one deletes it.
+priv fn replay_next<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> bool needs { std.sys.Fs } fails { Error, E } {
+    let next = opening.next() catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
+    let .Some(record) = next else { return false }
     let base = s.store.with_desk { mut d => d.newest }
-    let (w, last) = apply_some<E>(s, mut opening, base, apply)?
-    let Write { inner, .. } = move w
-    let .Some(logged) = last else { return false }
+    let Write { inner, .. } = apply_one<E>(s, record, base, apply)?
     let sealed = seal(s.store, s.reader(), move inner)?
     s.store.make_room(highest(sealed), s.store.spare_after(.Frees))?
     put_pages(s, sealed)?
-    s.store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
-    s.store.publish(logged)
+    s.store.add(State { number: base.number + 1, logged: record.number, names: sealed.names }, move sealed)
+    s.store.publish(record.number)
     true
 }
 
-/// Gives back the write, and the number of the last record in it if there was one.
-priv fn apply_some<E>(s: Session, mut opening: hemolith.log.Opening, base: State, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> (Write, Option<u64>) needs { std.sys.Fs } fails { Error, E } {
-    // There's no limit here. Each of these fitted when it was saved, so refusing one now would mean never opening again. What's held
-    // stays under half of what one write can have, and then whatever the last record needs.
+priv fn apply_one<E>(s: Session, record: hemolith.log.Record, base: State, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> Write needs { std.sys.Fs } fails { Error, E } {
+    // There's no limit here. It fitted when it was saved, so refusing it now would mean never opening again.
     let w = s.start(base, std.u64.MAX)
     errdefer drop_write(move w)
-    let last: Option<u64> = .None
-    let most = s.store.options.write_bytes / hemolith.pages.PAGE / 2
-    for _ in 0u64..TOGETHER {
-        if last.is_some() && w.inner.pages() >= most { break }
-        let next = opening.next() catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
-        let .Some(record) = next else { break }
-        last = .Some(record.number)
-        // One of ours, from `mark_root`. Being there was its whole job.
-        if record.time == NO_TIME { continue }
-        apply(mut w, s, record)?
-    }
-    (move w, last)
+    // One of ours, from `mark_root`, has nothing in it. Being there was its whole job.
+    if record.time != NO_TIME { apply(mut w, s, record)? }
+    move w
 }
 
 priv fn drop_write(move w: Write) { let Write { inner: _, .. } = move w }

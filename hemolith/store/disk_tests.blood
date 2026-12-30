@@ -32,6 +32,8 @@ priv struct Faults {
     priv quota: bool = false,
     /// This flush stops partway until `Drive.let_go`.
     priv hold: u64 = 0,
+    /// This flush does its work, and then waits for `Drive.let_go` before it says so.
+    priv hold_done: u64 = 0,
     /// This write waits for `Drive.let_go` before it does anything.
     priv hold_write: u64 = 0,
     /// Every flush takes a while, as real ones do, so that callers pile up behind it.
@@ -311,11 +313,13 @@ priv layer DriveState(): Drive {
         }
     }
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
-        let (held, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
+        let (held, held_after, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
             // It isn't counted until it's done, and only one can be held.
             let held = d.counts.flushes + 1 == d.faults.hold
             if held { d.faults.hold = 0 }
-            (held, d.faults.slow)
+            let held_after = d.counts.flushes + 1 == d.faults.hold_done
+            if held_after { d.faults.hold_done = 0 }
+            (held, held_after, d.faults.slow)
         }
         if held { begun.count_down(); gone.wait() }
         if slow { for i in 0u64..40_000 { let _ = i.black_box() } }
@@ -341,6 +345,7 @@ priv layer DriveState(): Drive {
                 .None
             }
         }
+        if held_after { begun.count_down(); gone.wait() }
         if failed is .Some(e) { fail e.clone() }
     }
     fn set_faults(f: Faults) { std.sync.Shared.with_mutex(disk) { mut d => d.faults = f; d.counts = Counts {} } }

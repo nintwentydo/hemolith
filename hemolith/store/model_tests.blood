@@ -2,7 +2,7 @@
 ///
 /// The whole database is one page. Each write puts a new page somewhere free, holding the write's own number, so it's easy to tell
 /// whose page it is. Two writers share flushes. They can save, load a tree, or start a write and give up. There's one reader, and one
-/// tidy-up at a time.
+/// tidy-up at a time. In between a tidy-up's flushes, somebody can save the last root again, as they do when a log file has grown.
 ///
 /// A trouble is a power cut, the program dying, or a failed flush. After a failed flush, reads still show the new bytes even though
 /// they may never reach the disk, which is what Linux can do. The log is taken to be right, because it has models of its own.
@@ -47,6 +47,8 @@ priv enum Flaw {
     TwoWriteTheFile,
     /// A failed flush is tried again, and that seems to work.
     FlushRetried,
+    /// When the same root can't be saved again, the tidy-up that's running doesn't hear about it.
+    FailureUnheard,
 }
 
 /// What reads show, what's on the disk, and whether the difference was in a flush that failed. No later flush saves it then.
@@ -109,6 +111,9 @@ priv struct MStore {
     saved: u8,
     slot: u8,
     unsure: u8,
+    /// How often the last root can still be saved again, and whether somebody has written it and not flushed it yet.
+    again: u8,
+    saving_again: bool,
     /// While opening: the older roots whose pages have to stay.
     kept: Vec<u8>,
     /// A page that's been copied out of memory and is on its way to the file.
@@ -119,12 +124,12 @@ priv struct MStore {
 priv enum Act {
     Begin { who: u8, load: bool }, Add { who: u8 }, Load { who: u8 }, Refuse { who: u8 }, Told { who: u8 },
     FlushStarts, FlushEnds, FlushFails, Read, ReadEnds,
-    Tidy, WritePages, FlushPages, PagesFail, WriteRoot, FlushRoot, RootFails, CopyOut, WriteOut,
+    Tidy, WritePages, FlushPages, PagesFail, WriteRoot, FlushRoot, RootFails, CopyOut, WriteOut, SaveAgain, FlushAgain, AgainFails,
     Dies, Cut { keep: u32, log: u8, torn: bool }, Open { proven: bool },
 }
 
 @derive(Copy)
-priv struct Design { flaw: Flaw, writes: u8, tidies: u8, troubles: u8, reads: u8 }
+priv struct Design { flaw: Flaw, writes: u8, tidies: u8, troubles: u8, reads: u8, again: u8 = 0 }
 
 priv fn no_root() -> MRoot { MRoot { turn: 0, state: 0, page: 0, unsure: 0 } }
 
@@ -175,6 +180,7 @@ priv fn down(mut w: MStore) {
     w.newest = 0
     w.saved = 0
     w.unsure = 0
+    w.saving_again = false
 }
 
 priv fn flush_pages(mut w: MStore) { for p in mut w.pages { if !p.stuck { p.disk = p.now } } }
@@ -269,7 +275,7 @@ impl verify.Model<MStore, Act> for Design {
         out.push(MStore {
             pages, slots, memory: Vec.filled<u8>(M_PAGES, NONE), going: .Running, troubles: m.troubles, writes: m.writes, tidies: m.tidies, reads: m.reads, place: [0], loads: [],
             newest: 0, shown: 0, said: 0, added: 0, flushed: 0, flushing: 0, real: 0, hole: false, log_from: 1, writers: [.Idle, .Idle], reader: NONE, tidying: .No, picked: 0, load: NONE, saved: 0, slot: 0,
-            unsure: 0, kept: [], copied: .None,
+            unsure: 0, again: m.again, saving_again: false, kept: [], copied: .None,
         })
     }
 
@@ -310,11 +316,15 @@ impl verify.Model<MStore, Act> for Design {
             match s.tidying {
                 .No => {},
                 .Picked => if file_free { out.push(.WritePages) },
+                // Only one can flush at a time.
+                .Written if s.saving_again => {},
                 .Written => if m.flaw == .RootBeforePages { out.push(.WriteRoot) } else { out.push(.FlushPages); if s.troubles > 0 { out.push(.PagesFail) } },
                 .Flushed => out.push(.WriteRoot),
                 .RootWritten => { out.push(.FlushRoot); if s.troubles > 0 { out.push(.RootFails) } },
             }
         }
+        if running && s.saving_again { out.push(.FlushAgain); if s.troubles > 0 { out.push(.AgainFails) } }
+        else if running && s.again > 0 && s.tidying is .No | .Picked | .Written { out.push(.SaveAgain) }
         if s.going == .Stopped { out.push(.Dies); return }
         if s.troubles == 0 { return }
         out.push(.Dies)
@@ -407,6 +417,22 @@ impl verify.Model<MStore, Act> for Design {
             },
             .FlushRoot => { flush_slots(mut w); if flaw == .RootBeforePages { flush_pages(mut w) }; root_is_safe(mut w) },
             .RootFails => { w.troubles -= 1; for x in mut w.slots { if x.now != x.disk { x.stuck = true } }; if s.going == .Opening { down(mut w) } else { w.going = .Stopped; w.tidying = .No } },
+            .SaveAgain => {
+                w.again -= 1
+                w.saving_again = true
+                let last = s.slots[newest_of(s)].now
+                let i = next_of(s, flaw)
+                w.slots[i].now = MRoot { turn: last.turn + 1, ..last }
+                w.slots[i].stuck = false
+            },
+            .FlushAgain => { flush_pages(mut w); flush_slots(mut w); w.saving_again = false },
+            .AgainFails => {
+                w.troubles -= 1
+                w.saving_again = false
+                for p in mut w.pages { if p.now != p.disk { p.stuck = true } }
+                for x in mut w.slots { if x.now != x.disk { x.stuck = true } }
+                if flaw != .FailureUnheard { w.going = .Stopped; w.tidying = .No }
+            },
             .Dies => { if s.going != .Stopped { w.troubles -= 1 }; down(mut w) },
             .Cut { keep, log, torn } => {
                 w.troubles -= 1
@@ -453,7 +479,7 @@ impl verify.Named<Act> for Design {
             .Begin { who, load } => "$who begins (load $load)", .Add { who } => "$who adds to the log", .Load { who } => "$who loads", .Refuse { who } => "$who gives up", .Told { who } => "$who is told",
             .FlushStarts => "log flush starts", .FlushEnds => "log flush ends", .FlushFails => "log flush fails", .Read => "read", .ReadEnds => "read ends", .Tidy => "tidy-up", .WritePages => "write pages",
             .FlushPages => "flush pages", .PagesFail => "page flush fails", .WriteRoot => "write root", .FlushRoot => "flush root", .RootFails => "root flush fails", .CopyOut => "copy a page out",
-            .WriteOut => "write it out", .Dies => "dies", .Cut { keep, log, torn } => "power cut ($keep, log to $log, torn $torn)", .Open { proven } => "open (proven $proven)",
+            .WriteOut => "write it out", .SaveAgain => "write the last root again", .FlushAgain => "flush that", .AgainFails => "that flush fails", .Dies => "dies", .Cut { keep, log, torn } => "power cut ($keep, log to $log, torn $torn)", .Open { proven } => "open (proven $proven)",
         }
     }
 }
@@ -469,35 +495,41 @@ priv fn told<A, M: verify.Named<A>>(m: M, proof: verify.Proof<A>) -> str {
     }
 }
 
-priv fn holds_with(writes: u8, tidies: u8, troubles: u8, reads: u8) needs { std.test.Asserts } {
-    let m = Design { flaw: .Nothing, writes, tidies, troubles, reads }
+priv fn holds_with(writes: u8, tidies: u8, troubles: u8, reads: u8, again: u8) needs { std.test.Asserts } {
+    let m = Design { flaw: .Nothing, writes, tidies, troubles, reads, again }
     let found = verify.spec<Design, MStore, Act>(m).try_explore(.{ name: "store" })
-    let _ = dbg("$writes writes, $tidies tidy-ups, $troubles troubles, $reads reads: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Act, Design>(m, found.verdict)}")
+    let _ = dbg("$writes writes, $tidies tidy-ups, $troubles troubles, $reads reads, $again saved again: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Act, Design>(m, found.verdict)}")
     found.verdict.assert_proved()
 }
 
 @timeout(ms: 120_000)
-test "model: three writes, a tidy-up and a reader, with one trouble" { holds_with(3, 1, 1, 1) }
+test "model: three writes, a tidy-up and a reader, with one trouble" { holds_with(3, 1, 1, 1, 0) }
 
 @timeout(ms: 120_000)
-test "model: three writes and two tidy-ups, with one trouble" { holds_with(3, 2, 1, 0) }
+test "model: three writes and two tidy-ups, with one trouble" { holds_with(3, 2, 1, 0, 0) }
 
 @timeout(ms: 120_000)
-test "model: two writes and a tidy-up, with two troubles" { holds_with(2, 1, 2, 0) }
+test "model: two writes and a tidy-up, with two troubles" { holds_with(2, 1, 2, 0, 0) }
 
 @timeout(ms: 120_000)
-test "model: one write and a tidy-up, with four troubles" { holds_with(1, 1, 4, 0) }
+test "model: one write and a tidy-up, with four troubles" { holds_with(1, 1, 4, 0, 0) }
+
+@timeout(ms: 120_000)
+test "model: two writes, a tidy-up and a reader, while the last root is saved again twice, with one trouble" { holds_with(2, 1, 1, 1, 2) }
+
+@timeout(ms: 120_000)
+test "model: two writes and a tidy-up, while the last root is saved again, with two troubles" { holds_with(2, 1, 2, 0, 1) }
 
 test "model: notices the planted mistakes" (seed: u64) {
     let all: [(Flaw, str); 16] = [
         (.SavedTooSoon, "saved"), (.ShownTooSoon, "seen"), (.RefusedTooSoon, "saved"), (.RootBeforePages, "broken"), (.ReusedBeforeRoot, "broken"), (.ReusedWhileRead, "reader"),
         (.LogGoneTooSoon, "saved"), (.SwitchDoesNotFlush, "seen"), (.OneSlot, "broken"), (.TrustsAnyRoot, "broken"), (.NeverGivesUp, "broken"), (.LoadTooSoon, "saved"),
-        (.WritesDuringLoad, "saved"), (.TwoWriteTheFile, "reader"), (.FlushRetried, "saved"), (.Nothing, ""),
+        (.WritesDuringLoad, "saved"), (.TwoWriteTheFile, "reader"), (.FlushRetried, "saved"), (.FailureUnheard, "broken"),
     ]
-    for i in [seed * 2 % 16, (seed * 2 + 1) % 16] {
+    for i in 0u64..16 {
+        if i % 8 != seed % 8 { continue }
         let (flaw, breaks) = all[i]
-        if flaw == .Nothing { continue }
-        let m = Design { flaw, writes: 3, tidies: 2, troubles: match flaw { .TrustsAnyRoot | .NeverGivesUp => 4, .FlushRetried => 2, _ => 1 }, reads: 1 }
+        let m = Design { flaw, writes: 3, tidies: 2, troubles: match flaw { .TrustsAnyRoot | .NeverGivesUp => 4, .FlushRetried => 2, .FailureUnheard => 2, _ => 1 }, reads: 1, again: if flaw == .FailureUnheard { 1 } else { 0 } }
         let found = verify.spec<Design, MStore, Act>(m).try_explore(.{ name: "store" })
         let _ = dbg("$flaw: ${told<Act, Design>(m, found.verdict)}")
         verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()

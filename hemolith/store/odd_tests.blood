@@ -190,3 +190,34 @@ test "odd: the smallest and biggest limits still open" {
         }
     }
 }
+
+/// It's refused before anything else happens, so a full disk doesn't matter either.
+test "odd: a load refuses a value that's too long, and carries on" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "a", "b")?
+        let w = s.begin()?
+        let l = w.start_load(s, 100)
+        let first = try l.add(s, [1], [1])
+        let size = Drive.size(1)
+        Drive.set_faults(Faults { room: used() })
+        let long = Vec.filled<u8>(hemolith.pages.MAX_VALUE + 1, 1)
+        let refused = try l.add(s, [2], long.view_of())
+        let same = Drive.size(1) == size && Drive.counts().writes == 0
+        Drive.set_faults(Faults {})
+        let second = try l.add(s, [2], [2])
+        let took = try w.take_load(s, move l, 5)
+        if took is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+        // It has nothing set aside for it any more.
+        let promised = s.store.with_desk { mut d => d.promised }
+        w.finish_without_log(s)?
+        assert promised == 0
+        assert first.is_ok() && refused == .Err(Error.Page { error: .ValueTooLong { len: hemolith.pages.MAX_VALUE + 1 } }) && same && second.is_ok()
+        assert value_of(s, 5, "\u{2}")? == .Some("\u{2}")
+        is_healthy(s)?
+    }
+}
