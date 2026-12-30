@@ -1,0 +1,10 @@
+{
+ "client_cores": "28-31",
+ "cores": 32,
+ "file_system": "xfs",
+ "kernel": "6.12.122+deb13-amd64",
+ "memory_cap_bytes": 3221225472,
+ "memory_gb": 34,
+ "processor": "AMD Ryzen Threadripper PRO 3975WX 32-Cores",
+ "server_cores": "24-27"
+}
