@@ -301,7 +301,7 @@ priv fn relay<S>(mut w: Write<S>, d: u32, level: u64, tail: bool) {
         let to = cuts[c]
         let into = if c == 0 { d } else { new_draft(mut w, level + 2, was) }
         let f = NOTHING
-        for i in from..to { f = f.with(run, i) }
+        for i in from..to { f = f.with_next(run.items[i], run.same[i]) }
         run.lay_out(from, to, f, level, w.number, mut w.drafts[into.to_u64()].bytes)
         if c > 0 {
             let key = if level == 0 { separator(run.key(from - 1), run.key(from)) } else { run.key(from) }
