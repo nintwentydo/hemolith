@@ -265,6 +265,10 @@ test "a tree that says it's empty too soon isn't thrown away" {
         assert w.delete(1, [1u8])?
         assert (try w.delete(1, [2u8])) is .Err(.Damaged { .. })
         assert (try w.seal(mut toy.space)) is .Err(.WriteStopped)
+        // The other way round: it has one, and its root says two.
+        let toy = one_tree(leaf(5, [1u8]), 0, 2)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        assert (try w.delete(1, [1u8])) == .Err(damaged(12))
     }
 }
 
@@ -329,6 +333,15 @@ test "two pages with the same key are never joined" {
             toy.name_it(23, Root { at: toy.place(22, branch(1, 5, [(1u8, one), (next, two)])), level: 1, entries: 4 })
             let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
             assert (try w.delete(1, [1u8])) == (if next == 3 { .Ok(true) } else { .Err(damaged(21)) })
+        }
+        // The last page has nothing after it, so it's joined with the one before.
+        for last in [2u8, 3] {
+            let toy = Toy.new()
+            let one = toy.place(20, leaf(5, [1u8, last]))
+            let two = toy.place(21, leaf(5, [3u8, 4]))
+            toy.name_it(23, Root { at: toy.place(22, branch(1, 5, [(1u8, one), (3u8, two)])), level: 1, entries: 4 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            assert (try w.delete(1, [4u8])) == (if last == 2 { .Ok(true) } else { .Err(damaged(20)) })
         }
     }
 }
