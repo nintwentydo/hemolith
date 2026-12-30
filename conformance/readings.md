@@ -43,7 +43,7 @@ Someone building an app would run into these before the rest. The tables further
 | `delete-words` | `on delete restrict`, `on delete cascade` and `on delete set null`, as in SQL. `restrict` is the default. |
 | `default-words` | `default` and then a literal, or `now()` on a `timestamp`. `now()` works nowhere else, and gives one moment for the whole request. |
 | `type-words` | `text boolean bytes json int float date time timestamp`, `decimal(2)` and `enum('open', 'paid')`. `decimal` has to say its places, 0 to 28. |
-| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. |
+| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. A field has at most one `check` of its own, and any others go after a comma. |
 | `index-words` | `create index on Order (customer, placed)`, on its own and after its table. It can have a name before `on`, which no other index has. A table can't have the same index twice, and an index can't use `id`. It never changes an answer. |
 | `choice-length` | One choice of an enum has at most 255 bytes, all on one line, with no control characters. |
 | `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |

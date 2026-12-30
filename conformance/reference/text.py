@@ -201,7 +201,7 @@ class NewField:
     optional: bool
     unique: bool
     default: Tree | None
-    checks: tuple
+    checks: tuple   # none, or one
     inverse: str | None
     inverse_at: int
     on_delete: str | None
@@ -698,25 +698,30 @@ class Parser:
         name = self.new_name("a field")
         type_at = self.now.at
         type, details = self.type()
-        seen, checks = {}, []
+        seen = {}
         while self.now.kind == "name":
             token = self.now
-            if token.word == "check" and self.ahead().word == "(":
-                checks.append(self.check())
-                continue
+            delete = token.word == "on" and self.ahead().word == "delete"
             if token.word in seen:
-                self.fail(f"{token.word!r} is here twice.")
-            if token.word in ("optional", "unique"):
+                tip = " Put any others after a comma, as rules of the table." if token.word == "check" else ""
+                raise Refused("bad_field_option", f"{name.text!r} already has {'on delete' if delete else token.word}."
+                              + tip, token.at)
+            if type != "references" and (delete or token.word == "inverse"):
+                raise Refused("bad_field_option", f"Only a reference can have {'on delete' if delete else 'inverse'}.",
+                              token.at)
+            if token.word == "check":
+                seen["check"] = self.check()
+            elif token.word in ("optional", "unique"):
                 self.take()
                 seen[token.word] = True
             elif token.word == "default":
                 self.take()
                 seen["default"] = self.starting_value()
-            elif token.word == "inverse" and type == "references":
+            elif token.word == "inverse":
                 self.take()
                 seen["inverse_at"] = self.now.at
                 seen["inverse"] = self.new_name("the way back").text
-            elif token.word == "on" and type == "references":
+            elif token.word == "on":
                 self.take()
                 self.need("delete")
                 seen["on"], seen["on_at"] = self.delete_rule(), token.at
@@ -724,8 +729,8 @@ class Parser:
                 self.fail("After a type, use optional, unique, default or check. A reference also takes inverse and "
                           "on delete.")
         return NewField(name.text, name.at, type, details, type_at, "optional" in seen, "unique" in seen,
-                        seen.get("default"), tuple(checks), seen.get("inverse"), seen.get("inverse_at", 0),
-                        seen.get("on"), seen.get("on_at", 0))
+                        seen.get("default"), (seen["check"],) if "check" in seen else (), seen.get("inverse"),
+                        seen.get("inverse_at", 0), seen.get("on"), seen.get("on_at", 0))
 
     def delete_rule(self):
         for words in (("restrict",), ("cascade",), ("set", "null")):

@@ -80,7 +80,7 @@ class Declarer:
         self.finish_waiting(table)
         for f in new.fields:
             if f.on_delete == "set null" and not f.optional:
-                raise Refused("bad_rule", f"{f.name!r} is required, so a delete can't clear it. Mark it optional.",
+                raise Refused("bad_field_option", f"{f.name!r} is required, so a delete can't clear it. Mark it optional.",
                               f.on_delete_at)
             if f.inverse:
                 for target in table.fields[f.name].type.tables:

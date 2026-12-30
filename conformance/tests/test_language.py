@@ -344,7 +344,7 @@ class Declaring(Case):
     def test_rules_that_cannot_work(self):
         for code, body in [
             ("bad_rule", "a decimal(29)"), ("bad_rule", "a int default 'x'"), ("bad_rule", "a decimal(2) default 1.255"),
-            ("bad_rule", "a date default now()"), ("bad_rule", "a references Post on delete set null"),
+            ("bad_rule", "a date default now()"), ("bad_field_option", "a references Post on delete set null"),
             ("bad_rule", "a references Post, check (a.title = 'x')"), ("bad_rule", "a int, check (exists(Post))"),
             ("bad_rule", "a json unique"), ("bad_rule", "a int check (a > $x)"),
             ("bad_rule", "a references Post, b references Post, unique (a), between a and b"),
@@ -355,8 +355,8 @@ class Declaring(Case):
             ("bad_ends", "a references Post | Photo, b references Post, from a to b"),
             ("duplicate_name", "id int"), ("duplicate_name", "a int, a text"), ("duplicate_name", "a references Post inverse title"),
             ("duplicate_name", "a references Post inverse items"), ("duplicate_name", "a enum('x', 'x')"),
-            ("unknown_table", "a references Nothing"), ("syntax", "a integer"), ("syntax", "a decimal"), ("syntax", "a int unique unique"),
-            ("syntax", "a int on delete cascade"), ("syntax", ""), ("syntax", "a enum()"),
+            ("unknown_table", "a references Nothing"), ("syntax", "a integer"), ("syntax", "a decimal"), ("bad_field_option", "a int unique unique"),
+            ("bad_field_option", "a int on delete cascade"), ("bad_field_option", "a int check (a > 1) check (a < 9)"), ("syntax", ""), ("syntax", "a enum()"),
         ]:
             self.refuses(code, f"create table T ({body})")
 

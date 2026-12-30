@@ -360,7 +360,7 @@ create table Place (name text)
 table Place name
 --- ask
 create table T (a references Place on delete set null)
---- refuse bad_rule
+--- refuse bad_field_option
 --- ask
 create table T (a decimal(29))
 --- refuse bad_rule
@@ -888,12 +888,75 @@ create table Parcel (number int, unique (id))
 create table Parcel (number int, unique (number, id))
 --- refuse bad_rule
 --- ask
-create table Parcel (number int unique, weight int check (weight < 5) check (weight <= 5), unique (number, weight));
+create table Parcel (number int unique, weight int check (weight < 5), check (weight <= 5), unique (number, weight));
 insert into Parcel set number = 1, weight = 4
 --- changed 1
 --- after
 + table Parcel
 + Parcel {"number": 1, "weight": 4}
+
+=== One check on a field, and any others on the table
+why: A field has one check at most, even if the second says the same or comes after another word. More go after a comma, and every one of them counts. 6 is over 0, under 9 and under 7. 8 fails the last check, and 0 fails the first.
+reading: table-rules
+--- schema
+create table Van (number int)
+--- ask
+create table Parcel (weight int check (weight > 0) check (weight < 9))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0) check (weight > 0))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0) optional check (weight < 9))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0), depth int check (depth > 0), check (weight < 9), check (weight < 7));
+insert into Parcel set weight = 6, depth = 1
+--- changed 1
+--- after
++ table Parcel
++ Parcel {"weight": 6, "depth": 1}
+--- ask
+insert into Parcel set weight = 8, depth = 1
+--- refuse check_failed
+--- ask
+insert into Parcel set weight = 0, depth = 1
+--- refuse check_failed
+--- ask
+insert into Parcel set weight = 6, depth = 0
+--- refuse check_failed
+
+=== An option twice, or one the field can't take
+why: Each of these is a slip. Two starting values or two delete rules can't both be meant. Only a reference has a way back and a delete rule.
+reading: table-rules
+--- schema
+create table Place (name text)
+--- ask
+create table T (a int unique unique)
+--- refuse bad_field_option
+--- ask
+create table T (a int optional unique optional)
+--- refuse bad_field_option
+--- ask
+create table T (a int default 1 default 2)
+--- refuse bad_field_option
+--- ask
+create table T (a references Place inverse b inverse c)
+--- refuse bad_field_option
+--- ask
+create table T (a references Place on delete cascade on delete restrict)
+--- refuse bad_field_option
+--- ask
+create table T (a int inverse b)
+--- refuse bad_field_option
+--- ask
+create table T (a int on delete cascade)
+--- refuse bad_field_option
+--- ask
+create table T (a references Place unique optional inverse b on delete set null)
+--- changed 0
+--- after
++ table T
 
 === The longest name, and one letter more
 why: 63 letters is the most, the same as Postgres. Each name here is 63 or 64 letters long.

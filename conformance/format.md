@@ -88,6 +88,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `bad_count` | A `limit`, `offset` or number of steps that won't do |
 | `bad_ends` | Ends that can't make a link, or a table with none |
 | `bad_cost` | A cost field that `cheapest` can't use |
+| `bad_field_option` | An option a field already has, such as a second `check`, or one it can't take |
 | `bad_rule` | A rule, index, choice or starting value that can't work |
 | `needs_value` | A required field with no value |
 | `id_taken`, `id_fixed` | An ID that's been used, or an attempt to change one |
