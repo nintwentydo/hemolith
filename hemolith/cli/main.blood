@@ -22,7 +22,7 @@ namespace hemolith.cli
 
 /// Sends requests to a Hemolith server
 @derive(cli.Command)
-@cli.Command(name: "hemolith-cli", version: "hemolith-cli 0.1", after_help: "Nothing between this and the server is encrypted. Use it on one machine, or a private network that you trust.\n\nThe password comes from --password-file, then HEMOLITH_PASSWORD, then a prompt that hides it.\n\nExit codes:\n  0  it worked\n  1  refused, and nothing changed\n  2  the command itself is wrong, and nothing was sent\n  3  no answer, and nothing changed\n  4  a write may or may not have happened\n  5  a write happened, but its answer couldn't be written out")
+@cli.Command(name: "hemolith-cli", version: "hemolith-cli 0.1", after_help: "Nothing between this and the server is encrypted. Use it on one machine, or a private network that you trust.\n\nThe password comes from --password-file, then HEMOLITH_PASSWORD, then a prompt that hides it.\n\nExit codes:\n  0  it worked\n  1  refused, and nothing changed\n  2  the command or its input is wrong. run sent nothing. shell may have sent the requests before that\n  3  no answer, and nothing changed\n  4  a write may or may not have happened\n  5  a write happened, but its answer couldn't be written out")
 priv enum Command {
     @cli.Command(help: "Run one request: all of it happens, or none does")
     Run(RunOptions),

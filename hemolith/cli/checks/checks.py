@@ -20,6 +20,7 @@ import select
 import shlex
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -396,6 +397,48 @@ def an_answer_that_cannot_be_written(b):
     ends(b.run("shell", stdin=b"select 1;\n", stdout=closed, port=server.port), 3, "couldn't be written out")
     os.close(closed)
     assert int(b.server.client().value("total")) == before + 4 * 4096
+
+
+@check
+def a_full_server_is_worth_waiting_for(b):
+    """Every connection of a real server is taken, for a while and then for good."""
+
+    def one(seconds):
+        with client.Server(b.server.program, connections=2, idle_time_ms=600_000) as server:
+            held = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(2)]
+            # Until it says that it's full, one of these may not have been taken yet.
+            wait_until(lambda: full(server.port))
+            p = subprocess.Popen([b.tool, "run", "add 1", "--password-file", b.write(f"for {seconds}", server.passwords["ann"])],
+                                 env=b.env(server.port), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(seconds if seconds else 0)
+            got = None if seconds else p.communicate(timeout=100)
+            for sock in held:
+                sock.close()
+            got = got or p.communicate(timeout=100)
+            code, out, said = p.returncode, got[0].decode(), got[1].decode()
+            if seconds:
+                assert (code, said) == (0, "") and "1 row changed." in out, (code, out, said)
+            else:
+                ends((code, out, said), 4, "The server was full", "may or may not have happened", "Code: too_many_connections")
+                assert "Nothing changed" not in said, said
+                more = re.search(r"run the same command again and add: (--write-id \S+)\n", said)
+                assert more, said
+                wait_until(lambda: not full(server.port))
+                ends(b.run("run", "add 1", *more[1].split(), port=server.port, password=False, env={"HEMOLITH_PASSWORD": server.passwords["ann"]}), 0)
+            assert int(server.client().value("total")) == 1
+
+    with ThreadPoolExecutor(2) as pool:
+        # Without the longer waits it would give up after 5 or 6 seconds.
+        list(pool.map(one, (8, 0)))
+
+
+def full(port):
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        s.settimeout(0.3)
+        try:
+            return b" 503 " in s.recv(100)
+        except TimeoutError:
+            return False
 
 
 # --- Ctrl-C ---------------------------------------------------------------------------------------------
@@ -904,6 +947,40 @@ def the_shell_from_a_pipe(b):
     ends(run("select 1;\n", password=False), 2, "There's no password")
 
 
+@check
+def a_bad_line_never_hides_a_write(b):
+    unsure = lambda: hostile.Server(hostile.reply(hostile.error(False, True), 500))
+    for name, server, stdout, code in (("nobody knows", unsure(), subprocess.PIPE, 4), ("its answer is lost", shop(), "/dev/full", 5), ("it worked", shop(), subprocess.PIPE, 2)):
+        out = open(stdout, "wb") if isinstance(stdout, str) else stdout
+        got = b.run("shell", stdin=b"add 1;\n\xff\nadd 2;\n", port=server.port, stdout=out)
+        ends(got, code, "A line isn't valid UTF-8, so the rest wasn't read.")
+        sent = [json.loads(s[4])["query"] for s in server.seen]
+        assert sent == ["add 1;"], f"when {name}, it sent {sent}"
+    ends(b.run("shell", stdin=b"add 1;\nadd\n\xff\n", port=unsure().port), 4, "A line isn't valid UTF-8", "has no ; at its end, so it wasn't sent")
+    # The same line in a terminal, which ends the shell too.
+    t = Terminal(b, "shell", "--password-file", b.other, port=unsure().port)
+    t.wait_for("shop> ")
+    t.type("add 1;\n")
+    t.wait_for("shop> ")
+    os.write(t.master, b"\xff\n")
+    code, shown = t.end()
+    assert code == 4 and "A line isn't valid UTF-8" in shown, (code, shown)
+    # Standard input that breaks. Closing a socket like this makes the next read an error, and not an end.
+    listener = socket.create_server(("127.0.0.1", 0))
+    near = socket.create_connection(listener.getsockname())
+    far, _ = listener.accept()
+    p = subprocess.Popen([b.tool, "shell", "--password-file", b.other], env=b.env(unsure().port), stdin=far, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    far.close()
+    near.sendall(b"add 1;\n")
+    said = b""
+    while b"Write ID" not in said:
+        said += os.read(p.stderr.fileno(), 65536)
+    near.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    near.close()
+    said += p.communicate(timeout=20)[1]
+    ends((p.returncode, "", said.decode()), 4, "Standard input can't be read")
+
+
 # --- The page -------------------------------------------------------------------------------------------
 
 
@@ -944,6 +1021,8 @@ def main():
     parser.add_argument("--stand-in", help="the stand-in, if it's already built")
     parser.add_argument("--only", default="", help="only the checks with this in their name")
     a = parser.parse_args()
+    # A script's background job starts with Ctrl-C ignored, and the tool would start that way too.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     chosen = [f for f in CHECKS if a.only.replace(" ", "_") in f.__name__]
     with tempfile.TemporaryDirectory(prefix="hemolith-cli-") as folder:
         tool, stand_in = a.tool, a.stand_in

@@ -135,8 +135,8 @@ def early_refusal(p):
     time.sleep(1)
 
 
-def nameless(status, body):
-    return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n" % (status, len(body)) + body
+def nameless(status, body, extra=b""):
+    return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n%s\r\n" % (status, len(body), extra) + body
 
 
 def together(n):
@@ -221,6 +221,20 @@ def big_write():
     return write("add 1", parameters={"a": "x" * 6_000_000})
 
 
+def as_told(run):
+    """What the page tells an app to do after a write: only one that nobody knows about goes again with its ID."""
+    answered(1)(run)
+    got = json.loads(run.lines[0])
+    return {"unknown": write(write_id=got.get("write_id")), "refused": write(), "no_answer": write()}.get(got["outcome"])
+
+
+def happened_once(run):
+    """Every copy reached the server, which does each write ID once."""
+    ids = {json.loads(s[4])["write_id"] for s in run.server.seen}
+    assert len(ids) == 1, f"the write happened {len(ids)} times, after {run.said}"
+    assert [s["outcome"] for s in run.said] == ["unknown", "worked"], f"it said {run.said}"
+
+
 def changed(n):
     def check(run):
         got = [s["answer"]["changed"] for s in run.said]
@@ -254,6 +268,14 @@ def says(*words):
         for got in run.said:
             for w in words:
                 assert w in got["message"], f"it didn't say {w!r}: {got['message']}"
+    return check
+
+
+def never_says(*words):
+    def check(run):
+        for got in run.said:
+            for w in words:
+                assert w not in got["message"], f"it said {w!r}: {got['message']}"
     return check
 
 
@@ -315,7 +337,7 @@ def long_answer(end):
 
 NO_END, FAILED = long_answer(b'],"changed":0}'), long_answer(b'],"error":{"code":"broke","message":"It broke.","settled":false,"maybe_done":false}}')
 SIZED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 65600\r\n\r\n"
-OK = reply(DONE)
+OK, OK_ROWS, FULL = reply(DONE), reply(ROWS), error(False, False, "too_many_connections")
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
 
 # What the case is, what the server does, what's asked, the settings, and what has to be true.
@@ -337,6 +359,7 @@ CASES = [
     ("a chunk line that never ends", Server(endless(CHUNKED + b"1;", b"a" * 65536)), [write()], [ONE], ends("unknown", "bad_answer")),
     ("trailers that never end", Server(endless(CHUNKED + b"1d\r\n" + DONE + b"\r\n0\r\n", b"X: a\r\n" * 5000)), [write()], [ONE], ends("unknown", "bad_answer")),
     ("chunks without the last one", Server(raw(CHUNKED + b"1d\r\n" + DONE + b"\r\n")), [write()], [ONE], ends("unknown", "incomplete_answer")),
+    ("a whole answer in a reply that was cut short", Server(lambda p: p.reply(DONE, length=len(DONE) + 10)), [write()], [ONE], ends("unknown", "incomplete_answer")),
     ("an answer that isn't complete", Server(reply(b'{"changed":1}')), [write()], [ONE], ends("unknown", "bad_answer")),
     ("JSON a million deep", Server(reply(b"[" * 1_000_000)), [read(), read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("a row that never ends", Server(endless(CHUNKED, b"%x\r\n" % 65536 + (COLUMNS + b'[1,"').ljust(65536, b"a") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
@@ -349,7 +372,24 @@ CASES = [
     # These come in place of the reply to the second write, which has happened.
     ("a reply with no name", Server(OK, raw(nameless(200, NINE)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal with no name on a used connection", Server(OK, raw(nameless(400, SETTLED)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
-    ("a refusal with no name on a new connection", Server(raw(nameless(400, BAD_LOGIN))), [write()], [], ends("refused", "bad_login", 1)),
+    ("a refusal of a read with no name on a new connection", Server(raw(nameless(400, BAD_LOGIN))), [read()], [], ends("refused", "bad_login", 1)),
+    # Something in between can answer with an old one, on any connection. So for a write it's never the last word.
+    ("a refusal of a write with no name on a new connection", Server(raw(nameless(400, BAD_LOGIN))), [write()], [ONE], both(ends("unknown", "wrong_reply"), says("bad_login"))),
+    ("a refusal of a write with no name, then the answer", Server(raw(nameless(409, SETTLED)), OK), [write()], [], both(ends("worked", tries=2), connections(2), same_bytes)),
+    ("a refusal with no name and an odd code", Server(raw(nameless(400, error(True, False, "a\x1b[2Jb")))), [write()], [ONE], both(ends("unknown", "wrong_reply"), never_says("[2J", "Its code"))),
+    ("a refusal with no name that can't be asked about", Server(raw(nameless(409, error(False, True, "write_id_too_old")))), [write()], [ONE], both(ends("unknown", "wrong_reply"), says("write_id_too_old", "send exactly the same write again"))),
+    ("a refusal with two names", Server(raw(b"HTTP/1.1 409 X\r\nHemolith-Request: x-1\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(SETTLED) + SETTLED)), [write()], [ONE], ends("unknown", "bad_answer")),
+    ("a refusal with no name before the whole request went", Server(raw(nameless(413, SETTLED)), whole=False), [big_write()], ["tries=2"], ends("no_answer", tries=2)),
+    # From start to end. The write happens, an old refusal comes, and then the app does what the page says.
+    *[(f"an old refusal with {what} name, on {which} try", Server(*before, raw(old), OK), [write(), as_told], [f"tries={len(before) + 1}"], happened_once)
+      for what, old in (("no", nameless(409, SETTLED)), ("another request's", nameless(409, SETTLED, b"Hemolith-Request: x-1\r\n")))
+      for which, before in (("the first", []), ("a later", [hang_up]))],
+    # A server with no connection to spare turns one away before it reads the name.
+    ("a full server that has room later", Server(*[raw(nameless(503, FULL))] * 3, OK), [write()], ["longest_wait_ms=400"], both(ends("worked", tries=4), gap(0.2, 10), gap(0.4, 10, 1), gap(0.8, 10, 2), same_bytes)),
+    ("a full server that says when", Server(raw(nameless(503, FULL, b"Retry-After: 1\r\n")), OK), [write()], ["longest_wait_ms=20"], both(ends("worked", tries=2), gap(1.0, 10))),
+    ("a server that stays full", Server(raw(nameless(503, FULL))), [write()], ["tries=3", "longest_wait_ms=20"], both(ends("unknown", "too_many_connections", 3), says("The server was full", "may or may not have happened", "send exactly the same write again with the write ID"))),
+    ("a full server and a read", Server(raw(nameless(503, FULL)), OK_ROWS), [read()], ["longest_wait_ms=400"], both(ends("worked", tries=2), gap(0.2, 10))),
+    ("a server that stays full for a read", Server(raw(nameless(503, FULL))), [read()], ["tries=3", "longest_wait_ms=20"], ends("refused", "too_many_connections", 3)),
     ("a server at an IPv6 address", Server(checks_login, host="::1"), [write()], [ONE], ends("worked")),
     ("a server that closes", Server(reply(DONE, extra=b"Connection: close\r\n")), [write(), write()], [ONE], both(ends("worked"), connections(2))),
     ("a server that keeps a connection open", Server(OK), [write(), write()], [ONE], both(ends("worked"), connections(1))),
@@ -381,6 +421,7 @@ CASES = [
     ("stopping at a row of an answer that's already gone wrong", Server(in_two(SIZED, NO_END, 60_000)), [read("read_each", {"stop_after": 1})], [ONE], both(ends("no_answer", "bad_answer"), rows_before(0, 0))),
     ("stopping early", Server(cut_rows, OK), [read("read_each", {"stop_after": 3}), write()], [ONE], both(ends("worked"), rows(3), connections(2))),
     ("a change that answers a read", Server(reply(DONE)), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
+    ("a read that says it changed something", Server(reply(ROWS.replace(b'"changed":0', b'"changed":3'))), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
     ("a type from a later version", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("money(2)"))),
     ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("money(2)"))),
     ("a read with a write ID", Server(reply(ROWS)), [read(write_id=OLD_ID), read("read_each", write_id=OLD_ID)], [], both(ends("refused", "not_a_read", 0), nothing_sent)),
@@ -414,8 +455,8 @@ class Run:
         self.name, self.server, asks, settings, check = case
         password = Path(folder) / f"{id(self)}"
         password.write_bytes(PASSWORD.encode() + b"\r\n")
-        # Anything else among them is something to wait for.
-        steps, asks = asks, [ask for ask in asks if isinstance(ask, dict)]
+        # Anything else among them is something to wait for, and it can give back one more to ask.
+        steps, asks = asks, []
         started = time.monotonic()
         process = subprocess.Popen([driver, self.server.address, "ann", str(password), "first_wait_ms=20", *settings],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -423,12 +464,12 @@ class Run:
         readers = [threading.Thread(target=lambda: self.lines.extend(process.stdout)), threading.Thread(target=lambda: wrong.update(x=process.stderr.read()))]
         for r in readers:
             r.start()
-        for i, step in enumerate(steps):
-            if isinstance(step, dict):
-                process.stdin.write((json.dumps({"id": i, **step}) + "\n").encode())
+        for step in steps:
+            ask = step if isinstance(step, dict) else step(self)
+            if isinstance(ask, dict):
+                process.stdin.write((json.dumps({"id": len(asks), **ask}) + "\n").encode())
                 process.stdin.flush()
-            else:
-                step(self)
+                asks.append(ask)
         process.stdin.close()
         self.megabytes = watch(process, 20)
         self.seconds = time.monotonic() - started

@@ -251,7 +251,12 @@ priv struct Came {
     priv retry_after_ms: Option<u64> = .None,
     /// Whether a kept connection turned out to be dead. The next try can start at once.
     priv was_stale: bool = false,
+    /// Whether the server had no connection to spare.
+    priv was_full: bool = false,
 }
+
+/// While a server is full, the longest wait is this many times `longest_wait_ms`.
+priv const FULL_WAITS: u64 = 8
 
 /// Calls `once` until the request is done, and gives back how many tries it took. `once` gets the time to
 /// stop at and an ID for the try.
@@ -264,6 +269,7 @@ priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
     let story = new_story(work.write_id.is_some(), work.id_was_given, s.tries)
     let refused: Option<Came> = .None
     let tries: u64 = 0
+    let times_full: u64 = 0
     loop {
         let id = "${c.prefix}-${c.sent.fetch_add(1, .Relaxed)}"
         let came = once(until, id)
@@ -272,7 +278,13 @@ priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
             .Worked => return tries,
             .Stop(ending) => ending,
             .Again { or_else } => {
-                let wait = if came.was_stale && tries == 1 { 0 } else { wait_ms(tries, s.first_wait_ms, s.longest_wait_ms, came.retry_after_ms, random_number()) }
+                let wait = if came.was_stale && tries == 1 { 0 }
+                    else if came.was_full {
+                        // Connections come free when requests end, and when other apps let go of the ones they
+                        // keep. That can take half a minute, so this starts where the other waits stop.
+                        times_full += 1
+                        wait_ms(times_full, s.longest_wait_ms, s.longest_wait_ms.saturating_mul(FULL_WAITS), came.retry_after_ms, random_number())
+                    } else { wait_ms(tries, s.first_wait_ms, s.longest_wait_ms, came.retry_after_ms, random_number()) }
                 // A try needs some time. One that's cut off straight away could only make a write less certain.
                 let least = wait.saturating_add(std.num.min(total_ms / 10, 1_000u64)).saturating_mul(MS)
                 if std.sys.Clock.now().saturating_add(least) < until {

@@ -65,7 +65,7 @@ priv fn judge_answer(ended: Result<(), Short>, move read: Result<hemolith.wire.A
         .Ok(whole) => {
             if ended is .Err(short) { return cut(short) }
             // The server never does this. If it has made a change, asking again could make another.
-            if !is_write && whole.table.is_none() { return Came { outcome: .Hopeless, trouble: trouble("bad_answer", "What came back is the answer to a change, and this was a read.") } }
+            if !is_write && (whole.table.is_none() || whole.changed != 0) { return Came { outcome: .Hopeless, trouble: trouble("bad_answer", "What came back is the answer to a change, and this was a read.") } }
             answer = .Some(whole)
             Came { outcome: .Worked, trouble: trouble("", "") }
         },
@@ -172,9 +172,10 @@ priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut
             let body = Body { framing: reply.framing, left: match reply.framing { .Sized { len } => len, _ => 0 }, chunks: http.ChunkedDecoder.new(), done: false }
             let came = if reply.status == 200 { take(fd, mut line, mut body, reply_until) } else { read_refusal(fd, mut line, mut body, reply.status, reply.retry_after_ms, reply_until) }
             clean = body.done && line.rx.is_empty() && reply.keep
-            // Only a refusal from before the server had read the headers goes without the name. On a new
-            // connection it can't be about anything else. On another, it could be a late one.
-            if reply.request.is_none() && line.reused && came.outcome is .Refused { .. } { came = wrong_reply("A refusal came that didn't say which request it was to.") }
+            // The server only leaves the name off when it refuses before it has read the headers. An old refusal
+            // can look the same, and a proxy can send one on a new connection too. A write that happened must
+            // never look refused, so for a write this isn't an answer. A read loses nothing by believing it.
+            if reply.request.is_none() && came.outcome is .Refused { .. } && (line.reused || work.write_id.is_some()) { came = nameless(move came) }
             came
         },
     }
@@ -182,7 +183,7 @@ priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut
     // The server can't have acted on a request that it never had all of.
     if !all_sent && !(came.outcome is .Refused { .. }) {
         came.outcome = .NotRun
-        if came.trouble.code != "lost_connection" { came.trouble = trouble("lost_connection", "The connection broke before all of the request was sent.") }
+        if came.trouble.code != "lost_connection" && !came.was_full { came.trouble = trouble("lost_connection", "The connection broke before all of the request was sent.") }
     }
     came
 }
@@ -273,8 +274,30 @@ priv fn read_refusal(fd: std.os.Fd, mut line: Line, mut body: Body, status: u16,
 priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option<u64>) -> Came {
     Came {
         outcome: heard(status, e),
-        trouble: trouble("", ""), refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
+        trouble: trouble("", ""), was_full: status == 503 && e.code == FULL, refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
     }
+}
+
+/// What a server says when it has no connection to spare. It's the one refusal without a name that people meet.
+priv const FULL: str = "too_many_connections"
+
+/// A refusal that doesn't say which request it's to. It shows what the refusal said, but it isn't believed.
+priv fn nameless(move came: Came) -> Came {
+    let code = if came.refusal is .Some(e) { e.code.clone() } else { "" }
+    let why = if came.was_full {
+        trouble(FULL, "The server was full: all of its connections were in use.")
+    } else {
+        let its_code = if is_plain_code(code) { " Its code was $code." } else { "" }
+        trouble("wrong_reply", "A refusal came that didn't say which request it was to, so it could be an old one.$its_code")
+    }
+    Came { outcome: .Unsure, trouble: why, retry_after_ms: came.retry_after_ms, was_full: came.was_full }
+}
+
+/// Whether a code is safe to repeat. Hemolith's are all like this.
+priv fn is_plain_code(code: str) -> bool {
+    if code.is_empty() || code.len() > 64 { return false }
+    for b in std.bytes.of_str(code) { if b != '_' && !(b >= 'a' && b <= 'z') { return false } }
+    true
 }
 
 priv fn wrong_reply(why: str) -> Came { Came { outcome: .Unsure, trouble: trouble("wrong_reply", why) } }

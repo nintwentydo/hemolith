@@ -18,10 +18,12 @@ priv fn run_shell(o: ShellOptions) -> u8
     let unsettled: Option<Unsettled> = .None
     let request = ""
     let worst = WORKED
+    let broken = false
     loop {
         // What's here is never only spaces and comments.
         if typing { ask_for_more(name, if request.is_empty() { .Empty } else { hemolith.client.progress(request) }) }
-        let line = next_line(mut input) catch { e => fail e }
+        // Requests may have been sent by now, so this can't end as if none had.
+        let line = next_line(mut input) catch { e => { say(e.text); worst = worse(worst, WRONG_USAGE); broken = true; break } }
         let .Some(line) = line else { break }
         let word = line.trim()
         if request.is_empty() {
@@ -49,12 +51,12 @@ priv fn run_shell(o: ShellOptions) -> u8
         worst = worse(worst, code)
         request = ""
     }
-    if typing { std.sys.Stdio.eprintln("") }
+    if typing && !broken { std.sys.Stdio.eprintln("") }
     if !request.is_empty() {
         say("The last request has no ; at its end, so it wasn't sent.")
         worst = worse(worst, WRONG_USAGE)
     }
-    if typing { WORKED } else { worst }
+    if typing && !broken { WORKED } else { worst }
 }
 
 /// Sends a request. If nobody knows how it ended, `again` can ask.

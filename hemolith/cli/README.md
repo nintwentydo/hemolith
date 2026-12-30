@@ -111,7 +111,7 @@ An answer can be any size, because the rows go out as they come.
 | --- | --- |
 | 0 | It worked. |
 | 1 | The server refused, and nothing changed. |
-| 2 | The command itself is wrong, and nothing was sent. |
+| 2 | The command is wrong, or what it was given to read is. `run` sent nothing. `shell` may have sent the requests that came before the bad one. |
 | 3 | No answer, and nothing changed. It couldn't connect, or an answer to a request that only reads was cut off. |
 | 4 | **A write may or may not have happened.** |
 | 5 | A write happened, but its answer couldn't be written out, such as to a full disk. Don't run it again. |
@@ -128,7 +128,7 @@ Code: refused
 
 ### When nobody knows
 
-It tries again by itself for up to a minute, and a write still only happens once. If it never hears back, it ends with 4 and gives you the write's ID. **To find out, run the same command again with `--write-id` and that ID**, within a day. It's either done already, or it happens now.
+It tries again by itself for up to a minute, and a write still only happens once. If the server is full, it waits longer between tries. If it never hears back, it ends with 4 and gives you the write's ID. **To find out, run the same command again with `--write-id` and that ID**, within a day. It's either done already, or it happens now.
 
 The request has to be exactly the same, down to the last space. If it says `write_id_too_old` or `write_id_reused`, asking again won't help, so look at the data.
 

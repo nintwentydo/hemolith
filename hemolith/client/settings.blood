@@ -27,7 +27,8 @@ pub struct Settings {
     /// `time_limit_ms` and `extra_wait_ms` together, which is one try. A request that gives a longer limit of its
     /// own gets enough for one try, even if that's more than this.
     pub total_ms: u64 = 60_000
-    /// The wait after the first try. Each one after it is twice as long, up to `longest_wait_ms`.
+    /// The wait after the first try. Each one after it is twice as long, up to `longest_wait_ms`. While
+    /// the server has no free connection, they start there and go up to 8 times as long.
     pub first_wait_ms: u64 = 50
     pub longest_wait_ms: u64 = 2_000
     /// The longest answer that [[Client.read]] holds. [[Client.read_each]] has no such limit.
