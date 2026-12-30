@@ -320,6 +320,12 @@ test "the last of several new pages has to belong in the branch too" {
         ups.push_child([c.1], private(2))
         assert go_after(p, h, step, [], ups) == c.2
     }
+    // They go right after the entry that led to their page. If that entry's key is about to be lower, they have to come after that.
+    for c in [(1u64, false, 0u8, 21u8, true), (1, false, 0, 11, false), (0, true, 2, 5, true), (0, true, 5, 5, false), (0, true, 7, 5, false)] {
+        let ups = Run.new()
+        ups.push_child([c.3], private(1))
+        assert go_after(p, h, Step { index: c.0, below: c.1, ..step }, [c.2], ups) == c.4
+    }
 }
 
 test "two pages with the same key are never joined" {

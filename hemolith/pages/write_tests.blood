@@ -345,5 +345,17 @@ test "a page that couldn't be copied isn't counted as held in memory" {
             assert p.pages() == in_memory(p) && in_memory(p) == 0
         }
         assert failed == 3
+        // The page could be read, but it's newer than the write. The last time, it was meant to go where a page was emptied.
+        for spare in [false, true] {
+            let toy = Toy.new()
+            let old = toy.place(20, leaf(5, [1]))
+            let new = toy.place(21, leaf(9, [5]))
+            toy.name_it(31, Root { at: toy.place(30, branch(1, 5, [(1, old), (5, new)])), level: 1, entries: 2 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            if spare { assert w.delete(1, [1u8])? && w.spare.len() > 0 }
+            assert (try w.put(1, [6u8], [6u8])) == .Err(damaged(21))
+            let p = w.put_down()
+            assert p.pages() == in_memory(p)
+        }
     }
 }
