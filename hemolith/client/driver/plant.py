@@ -94,7 +94,7 @@ MISTAKES = [
      "else if line.rx.len() > MAX_HEAD_BYTES || has_final_head(line.rx.view_of()) { return .Part(.More) },", "else { line.rx.clear() },", reply("a refusal before the whole request went")),
     ("each byte gets its own time limit", L + "attempt.blood",
      "match receive(fd, mut line, until) { .More => (), .Closed => fail Short.Closed,",
-     "match receive(fd, mut line, std.num.max(until, std.sys.Clock.now() + 5000 * MS)) { .More => (), .Closed => fail Short.Closed,", reply("one byte at a time")),
+     "match receive(fd, mut line, std.num.max(until, std.sys.Clock.now() + 60_000 * MS)) { .More => (), .Closed => fail Short.Closed,", reply("one byte at a time")),
     # The limits go up to about 200 MB, so that a planted mistake can't fill the machine.
     ("heads can be any length", L + "reply.blood",
      "MAX_HEAD_BYTES: u64 = 65_536", "MAX_HEAD_BYTES: u64 = 200_000_000", reply("a head that never ends")),
