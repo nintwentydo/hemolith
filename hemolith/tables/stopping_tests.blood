@@ -471,8 +471,12 @@ priv fn sort_all_sizes(w: Watch) {
             right.sort_by { a, b => if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }
             let (sorted, said) = sort_them(w, rows, 0, false)
             assert said == "worked" && sorted == right
+            // It looks before it sorts each piece, and once for each piece's worth of rows each time it puts pieces together.
             let looks = count_in(w.looks)
-            assert looks >= count / 16_385
+            let pieces = (count + 16_383) / 16_384
+            let rounds: u64 = 0
+            while 1 << rounds < pieces { rounds += 1 }
+            assert looks == (if pieces < 2 { 0 } else { pieces * (1 + rounds) })
             for by_time in [false, true] {
                 for nth in 1..=looks { assert sort_them(w, rows, nth, by_time).1 == (if by_time { "out of time" } else { "stopped" }) }
             }
@@ -632,9 +636,10 @@ priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.
             hemolith.run.Rows.structure(mut known)?
             cut_at_look(w, 2, by_time)
             assert outcome(try hemolith.run.Changes.begin(known.id, cutoff_of(w))) == (if by_time { "out of time" } else { "stopped" })
+            // If the turn were still taken, this would run out of time after a second.
+            cut_at_look(w, 20, true)
+            assert run_it(db, .Looks, .None, cutoff_of(w))? == "worked"
             cut_at_look(w, 0, false)
-            // This would wait for ever if the turn were still taken.
-            assert run_it(db, .Looks, .None, hemolith.run.Cutoff {})? == "worked"
             hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})?
             hemolith.run.Changes.undo()
         }
