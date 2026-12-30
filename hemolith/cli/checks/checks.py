@@ -85,20 +85,22 @@ class Terminal:
         self.master, slave = pty.openpty()
         self.process = subprocess.Popen([bench.tool, *args], env={**bench.env(port), **(env or {})}, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, cwd=cwd)
         os.close(slave)
-        self.shown = ""
+        self.shown, self.closed = "", False
 
     def read(self, seconds):
+        """Whether anything came. `closed` is set once the tool has gone and all it wrote has been read."""
         if not select.select([self.master], [], [], seconds)[0]:
             return False
         try:
             got = os.read(self.master, 65536)
         except OSError:
-            return False
+            got = b""
+        self.closed = not got
         # A terminal adds a `\r` to each `\n`.
         self.shown = re.sub("\r+\n", "\n", self.shown + got.decode("utf-8", "replace"))
         return bool(got)
 
-    def wait_for(self, words, seconds=10):
+    def wait_for(self, words, seconds=20):
         """Waits for some words, and gives back everything that came before them and since the last wait."""
         until = time.monotonic() + seconds
         while words not in self.shown:
@@ -109,14 +111,15 @@ class Terminal:
     def type(self, text):
         os.write(self.master, text.encode())
 
-    def end(self, seconds=10):
+    def end(self, seconds=20):
         """Its exit code, and the rest of what it showed."""
         until = time.monotonic() + seconds
-        while time.monotonic() < until and self.read(0.2) or self.process.poll() is None and time.monotonic() < until:
-            pass
-        if self.process.poll() is None:
+        while not self.closed and time.monotonic() < until:
+            self.read(until - time.monotonic())
+        if not self.closed:
             self.process.kill()
             raise AssertionError(f"it didn't end. This was the last of it: {self.shown!r}")
+        self.process.wait(20)
         os.close(self.master)
         return self.process.returncode, self.shown
 

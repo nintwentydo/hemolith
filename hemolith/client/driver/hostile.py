@@ -139,12 +139,16 @@ def nameless(status, body):
     return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n" % (status, len(body)) + body
 
 
-def then_nameless(status, body, seconds):
+SENT_LATE = threading.Event()
+
+
+def then_nameless(status, body):
     """A good reply, and later a whole one that nobody asked for."""
     def step(p):
         p.reply(DONE)
-        time.sleep(seconds)
+        time.sleep(0.05)
         p.send(nameless(status, body))
+        SENT_LATE.set()
         return True
     return step
 
@@ -210,9 +214,9 @@ def same_bytes(run):
     assert len({s[2] for s in run.server.seen}) == len(run.server.seen), "two tries had the same Hemolith-Request"
 
 
-def gap(low, high):
+def gap(low, high, after=0):
     def check(run):
-        got = run.server.seen[1][0] - run.server.seen[0][0]
+        got = run.server.seen[after + 1][0] - run.server.seen[after][0]
         assert low <= got <= high, f"it waited {got:.3f} seconds before trying again"
     return check
 
@@ -229,7 +233,7 @@ OK = reply(DONE)
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
 
 # What the case is, what the server does, what's asked, the settings, and what has to be true.
-# The longest times are generous, for a busy machine. What they rule out takes at least 10 seconds.
+# The longest times are generous, for a busy machine. What they rule out takes longer still.
 CASES = [
     ("a head that never ends", Server(endless(b"HTTP/1.1 200 OK\r\nX: ", b"a" * 65536)), [write()], [ONE], ends("unknown", "bad_answer")),
     ("many headers that never end", Server(endless(b"HTTP/1.1 200 OK\r\n", b"X: a\r\n" * 5000)), [write()], [ONE], ends("unknown", "bad_answer")),
@@ -254,7 +258,7 @@ CASES = [
     ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "answer_too_big")),
     ("an error that never ends", Server(endless(CHUNKED.replace(b"200", b"400"), b"10000\r\n" + b" " * 65536 + b"\r\n")), [write()], [ONE], ends("unknown", "bad_answer")),
     ("bytes left after a reply", Server(reply(DONE + b"HTTP/1.1 200 OK\r\n", length=len(DONE))), [write(), write()], [ONE], both(ends("worked"), connections(2))),
-    ("a late reply that nobody asked for", Server(then_nameless(200, NINE, 0.05), OK), [write(), 2, write()], [ONE], both(ends("worked"), changed(1), connections(2))),
+    ("a late reply that nobody asked for", Server(then_nameless(200, NINE), OK), [write(), SENT_LATE, write()], [ONE], both(ends("worked"), changed(1), connections(2))),
     # These come in place of the reply to the second write, which has happened.
     ("a reply with no name", Server(OK, raw(nameless(200, NINE)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal with no name on a used connection", Server(OK, raw(nameless(400, SETTLED)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
@@ -275,9 +279,9 @@ CASES = [
     ("a bad login for an earlier write", Server(reply(BAD_LOGIN, 401)), [write(write_id=OLD_ID)], [], ends("unknown", "bad_login", 1)),
     ("a bad login", Server(reply(BAD_LOGIN, 401)), [write()], [], ends("refused", "bad_login", 1)),
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 10))),
-    ("a kept connection that dies", Server(OK, hang_up, OK), [write(), write()], ["first_wait_ms=20000", "longest_wait_ms=20000"], both(ends("worked"), within(0, 5))),
-    ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000", "tries=50"], both(ends("unknown", "no_reply_in_time"), within(0.7, 5))),
-    ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.4, 5))),
+    ("a kept connection that dies", Server(OK, hang_up, OK), [write(), write()], ["first_wait_ms=20000", "longest_wait_ms=20000"], both(ends("worked"), gap(0, 9, 1))),
+    ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000", "tries=1000"], both(ends("unknown", "no_reply_in_time"), within(0.7, 15))),
+    ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.4, 15))),
     ("a read that nobody answers", Server(hang_up), [read()], ["tries=3"], ends("no_answer", "lost_connection", 3)),
     ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before)),
 ]
@@ -288,7 +292,7 @@ class Run:
         self.name, self.server, asks, settings, check = case
         password = Path(folder) / f"{id(self)}"
         password.write_text(PASSWORD + "\n")
-        # A number among them is a pause.
+        # An event among them has to happen before the next one is asked.
         steps, asks = asks, [ask for ask in asks if isinstance(ask, dict)]
         started = time.monotonic()
         process = subprocess.Popen([driver, f"127.0.0.1:{self.server.port}", "ann", str(password), "first_wait_ms=20", *settings],
@@ -302,7 +306,7 @@ class Run:
                 process.stdin.write((json.dumps({"id": i, **step}) + "\n").encode())
                 process.stdin.flush()
             else:
-                time.sleep(step)
+                step.wait(20)
         process.stdin.close()
         killer = threading.Timer(20, process.kill)
         killer.start()

@@ -183,7 +183,7 @@ def other_types(server):
     got = echo(c, f'{{"yes":true,"no":{{"boolean":false}},"none":null,"bytes":{{"bytes":"00ffAB"}},"choice":{{"enum":"open"}},'
                   f'"row":{{"id":"{some_id}"}},"there":{{"table":"Post","id":"{some_id}"}},"words":{{"text":"2026-12-31"}},"plain":"2026-12-31"}}')
     want = {"yes": ("boolean", True), "no": ("boolean", False), "none": ("null", None), "bytes": ("bytes", "00ffab"), "choice": ("enum", "open"),
-            "row": ("id", some_id), "there": ("id", {"table": "Post", "id": some_id}), "words": ("text", "2026-12-31"), "plain": ("text", "2026-12-31")}
+            "row": ("id", some_id), "there": ("table_and_id", {"table": "Post", "id": some_id}), "words": ("text", "2026-12-31"), "plain": ("text", "2026-12-31")}
     expect(got == want, f"got {got}")
     # JSON goes through untouched, spaces, zeros and all. What an app couldn't read back is refused.
     status, body = c.send(f'{{"database":"shop","query":"echo","parameters":{{"j":{{"json":{document}}},"d":{{"json":{deep}}}}}}}'.encode())
@@ -200,7 +200,7 @@ def other_types(server):
     expect(lists["rows"] == [[[1, 2, 3], [["bolt", "12.50", [True]]]]], f"got {lists['rows']}")
     # A row in a hidden table is an object too, with no name in it. A parameter can't be written that way.
     status, body = c.send(json.dumps({"database": "shop", "query": f"references {some_id}"}))
-    want = f'{{"columns":[{{"name":"about","type":"id"}}],"rows":[[{{"table":"Post","id":"{some_id}"}}],[{{"table":null,"id":"{some_id}"}}]],"changed":0,"complete":true}}'
+    want = f'{{"columns":[{{"name":"about","type":"table_and_id"}}],"rows":[[{{"table":"Post","id":"{some_id}"}}],[{{"table":null,"id":"{some_id}"}}]],"changed":0,"complete":true}}'
     expect(status == 200 and body.decode() == want, f"references came back as {status} {body.decode()}")
     refused(c, f'{{"a":{{"table":null,"id":"{some_id}"}}}}', "bad_parameter")
     changed = c.ask("change 7")

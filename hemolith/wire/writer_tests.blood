@@ -95,6 +95,24 @@ test "each kind of misuse is refused by itself" {
     assert (try bad.columns([Column { name: "a", kind: .List([]) }])).is_err()
 }
 
+test "a reference has to have the shape its column says" {
+    let id = std.Uuid { hi: 1, lo: 2 }
+    // Each kind of column, and which of `id`, `id_in` and `id_in_hidden` it takes.
+    for (kind, takes) in [("id", [true, false, false]), ("table_and_id", [false, true, true]), ("text", [false, false, false]), ("null", [false, false, false])] {
+        for in_list in [false, true] {
+            for how in 0u64..3 {
+                let w = AnswerWriter.new()
+                w.columns([column("a", if in_list { "list($kind)" } else { kind })])?
+                w.begin_row()?
+                if in_list { w.begin_list()? }
+                let took = try { match how { 0 => w.id(id)?, 1 => w.id_in("Post", id)?, _ => w.id_in_hidden(id)? } }
+                if took.is_ok() != takes[how] { std.test.fail_msg("$kind, in a list: $in_list, written way $how") }
+                if took is .Err(e) { assert e.code == "broken_answer" }
+            }
+        }
+    }
+}
+
 test "a row can't grow without end" {
     let w = AnswerWriter.new()
     w.columns([Column { name: "a", kind: .List([.Text]) }])?

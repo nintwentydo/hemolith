@@ -18,10 +18,10 @@ pub enum Cell {
     /// column's type is.
     Value(hemolith.value.Value),
     Choice(str),
-    /// `table` is only there when the reference could be to several.
+    /// `table` is there in a column of `table_and_id`, and never in a column of `id`.
     Row { table: Option<str>, id: std.Uuid },
-    /// The reference could be to several tables, and this login can't see the one it's to. That isn't the
-    /// same as a `Row` with no table, whose table is plain from the query.
+    /// A `table_and_id` whose table this login can't see. That isn't the same as a `Row` with no table,
+    /// whose table is plain from the query.
     HiddenRow { id: std.Uuid },
     /// If the list's type has several parts, each item is a `List` of its own.
     List(Vec<Cell>),
@@ -174,7 +174,7 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
             if raw == b"false" { return .Value(.Bool(false)) }
             fail wrong(start)
         },
-        .Id => if first == '{' { return read_row_with_table(mut s)? },
+        .TableAndId => return read_table_and_id(mut s)?,
         .Float => {
             if first != '-' && (first < '0' || first > '9') { fail wrong(start) }
             let raw = take_raw(mut s)?
@@ -202,7 +202,7 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
                 if places is .Some(p) { if d.scale() != p { fail hemolith.value.Error { kind: .BadPlaces } } }
                 .Value(.Decimal(d))
             },
-            .Bool | .Json | .Float | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
+            .Bool | .Json | .Float | .TableAndId | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
         }
         cell
     } catch {
@@ -226,7 +226,7 @@ priv fn read_list(mut s: Scan, parts: [ColumnType]) -> Vec<Cell> fails { Trouble
     items
 }
 
-priv fn read_row_with_table(mut s: Scan) -> Cell fails { Trouble } {
+priv fn read_table_and_id(mut s: Scan) -> Cell fails { Trouble } {
     // It has to say `table`, even if that's null.
     let table: Option<Option<str>> = .None
     let id: Option<std.Uuid> = .None
