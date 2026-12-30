@@ -241,10 +241,11 @@ priv fn clock_micros(time: std.time.TimeOfDay) -> i64 {
     seconds * 1_000_000 + time.nano.to_i64() / 1000
 }
 
-/// A timestamp with a space where its `T` belongs. The correction never fills in a zone.
+/// A timestamp with a space where its `T` belongs. One with no zone gets no correction, because it
+/// still wouldn't read.
 @cold
 priv fn spaced_timestamp(mut p: Parser, at: Span, text: str) -> Stop {
-    let fix: Option<str> = if mended_timestamp(text) is .Some((front, zone)) && !zone.is_empty() { .Some("$front$zone") } else { .None }
+    let fix: Option<str> = if mended_timestamp(text) is .Some((front, zone)) { .Some("$front$zone") } else { .None }
     stop(mut p, .BadTimestamp, at, "Write T between the date and the time, not a space, like timestamp '2026-12-31T09:30:00+11:00'.", quoted_fix(move fix))
 }
 
