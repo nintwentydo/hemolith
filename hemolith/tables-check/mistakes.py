@@ -93,7 +93,7 @@ MISTAKES = [
     ("a reference is still waiting after it changed", ROWS,
      (WRITES, "    if !is_here || !is_same_target(d.old, plan.indexes[i].parts[0], target) { return .None }\n", "    if !is_here { return .None }\n")),
     ("the last missing row is named, not the first", ROWS, (FINISH, "by_row(a.row, b.row) is .Less }", "by_row(a.row, b.row) is .Greater }")),
-    ("only one row that waits for a target gets it", ROWS, (WRITES, "    if !list.any({ x => x.row == waiting.row && x.index == waiting.index }) { list.push(waiting) }\n", "    if list.is_empty() { list.push(waiting) }\n")),
+    ("only one row that waits for a target gets it", ROWS, (WRITES, "    list.push(waiting)\n", "    if list.is_empty() { list.push(waiting) }\n")),
 
     # Links and reads
     ("links from a row that's gone are still there until the end", ROWS, (READS, "    if d.work.is_gone(target.table, target.number) { return false }\n", "")),

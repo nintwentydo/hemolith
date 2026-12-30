@@ -157,6 +157,8 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.
         }
     }
     let missing: Option<(Waiting, hemolith.value.RowRef)> = .None
+    // Rows that were pointed at something after it was deleted, for each index.
+    let late: Vec<Vec<RowKey>> = [[] for _ in plan.indexes]
     let targets = d.work.pending.keys()
     for target in targets {
         let to = hemolith.value.RowRef { table: target.table, id: target.id }
@@ -165,12 +167,18 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.
             cutoff.check()?
             if still_waiting(m, plan, mut d, each, to)?.is_none() { continue }
             if was_deleted {
-                if plan.index_at(each.index) is .Some(i) { in_the_way[i].add(each.row.number) }
+                if plan.index_at(each.index) is .Some(i) { late[i].push(each.row) }
                 continue
             }
             let is_first = if missing is .Some((other, _)) { is_before(each, other) } else { true }
             if is_first { missing = .Some((each, to)) }
         }
+    }
+    for i in 0..late.len() {
+        // A row that changed twice waits twice, and it's only in the way once.
+        sort_rows(mut late[i], cutoff)?
+        late[i].dedup()
+        for row in late[i] { in_the_way[i].add(row.number) }
     }
     refuse_blocked(m, plan, mut d, in_the_way)?
     if missing is .Some((each, to)) {

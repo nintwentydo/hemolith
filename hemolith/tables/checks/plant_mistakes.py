@@ -121,6 +121,10 @@ MISTAKES = [
      "    if !d.work.pending.is_empty() { settle_pending(m, plan, mut d, table, own, number)? }\n", ""),
     ("a row that has moved on is still waiting", "writes.blood",
      "    if !is_here || !is_same_target(d.old, plan.indexes[i].parts[0], target) { return .None }", "    if !is_here { return .None }"),
+    ("a row that waited twice is in the way twice", "finish.blood",
+     "        late[i].dedup()\n", ""),
+    ("rows that wait for something that was deleted aren't in the way", "finish.blood",
+     "        for row in late[i] { in_the_way[i].add(row.number) }\n", ""),
     # Writes that carry an ID
     ("another write with the same ID gets the first one's reply", "replies.blood",
      "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.view_of()[..FINGERPRINT] == write.fingerprint || true {"),
