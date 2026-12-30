@@ -1,0 +1,73 @@
+namespace hemolith.value
+
+/// How deeply JSON can be nested. It's the limit in Blood's own reader, which walks JSON with a
+/// loop, so a hostile document can't use up the stack here either.
+pub const MAX_JSON_DEPTH: u64 = std.json.MAX_DEPTH
+
+/// JSON that has been checked, exactly as it was written.
+///
+/// Only this package can make one, and it only does that in [[read_json]] and when it reads a row.
+/// So text that nobody checked can't be saved as JSON. `checks/json_is_private.py` shows that Blood
+/// holds other packages to that.
+@derive(Eq, Show)
+pub struct Json { priv text: str }
+
+pub fn Json.text(j: Json) -> view str from { j } { j.text }
+
+/// Checks JSON strictly and keeps it exactly as it was written, spaces and all. Big numbers keep
+/// every digit and repeated keys stay repeated, because nothing is read and written back.
+pub fn read_json(s: str) -> Value fails { Error } {
+    check_json(s)?
+    .Json(Json { text: s.clone() })
+}
+
+/// Refuses anything that isn't one JSON value in valid UTF-8.
+pub fn check_json(s: [u8]) fails { Error } {
+    if s.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
+    std.bytes.validate_utf8(s) catch { std.Malformed { at } => fail bad_at(.BadUtf8, at) }
+    let end: u64 = 0
+    // Tells "nested too deep" apart from "not JSON", because Blood reports both the same way.
+    std.json.skip_value(s, mut end) catch {
+        std.json.Bad { at, .. } => fail bad_at(if opens_too_deep(s) { .JsonTooDeep } else { .BadJson }, at),
+    }
+    end = std.json.skip_ws(s, end)
+    if end != s.len() { fail bad_at(.BadJson, end) }
+    check_surrogates(s)?
+}
+
+/// Whether the JSON opens more than 128 levels before anything in it goes wrong.
+priv fn opens_too_deep(s: [u8]) -> bool {
+    let r = try std.json.check_depth_at(s, std.json.skip_ws(s, 0), 0)
+    r.is_err()
+}
+
+/// Refuses `\ud800` on its own. It's half a character, so there's no text it could stand for.
+/// Blood's reader lets it through. Everything else about the JSON has already been checked.
+priv fn check_surrogates(s: [u8]) fails { Error } {
+    let n = s.len()
+    let at = std.bytes.find_byte(s, 0, n, '\\')
+    while at < n {
+        if at + 5 < n && s[at + 1] == 'u' {
+            let unit = hex_unit(s, at + 2)
+            if unit >= 0xdc00 && unit <= 0xdfff { fail bad_at(.BadJson, at) }
+            if unit >= 0xd800 && unit <= 0xdbff {
+                let paired = at + 11 < n && s[at + 6] == '\\' && s[at + 7] == 'u'
+                let low = if paired { hex_unit(s, at + 8) } else { 0 }
+                if low < 0xdc00 || low > 0xdfff { fail bad_at(.BadJson, at) }
+                at += 6
+            }
+            at += 6
+        } else {
+            // The byte after a backslash is part of the escape, so `\\` is skipped as a pair.
+            at += 2
+        }
+        if at < n { at = std.bytes.find_byte(s, at, n, '\\') }
+    }
+}
+
+/// Four hex digits as a number. The caller has checked that there are four.
+priv fn hex_unit(s: [u8], at: u64) -> u32 {
+    let unit: u32 = 0
+    for i in at..at + 4 { unit = unit * 16 + (std.enc.hex_nibble(s[i]) ?? 0u8).to_u32() }
+    unit
+}

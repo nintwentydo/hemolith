@@ -1,0 +1,233 @@
+// What a list of changes needs doing, when some of the changes undo or build on others.
+namespace hemolith.schema
+
+/// An order for each choice of its status, which is an enum type of its own and starts as 'open'.
+priv fn orders() -> (Schema, Vec<Kept>) fails { Error } {
+    let s = apply(Schema.new(), [
+        .CreateType { name: "Status", choices: ["open", "paid"] },
+        table("Order", [with_default("status", .Enum("Status"), .Text("open"))]),
+    ], 0)?.schema
+    let rows: Vec<Kept> = []
+    for choice in 0..2u16 {
+        let bytes: Vec<u8> = []
+        let v: hemolith.value.Value = .Enum(hemolith.value.EnumChoice { enum_type: s.enums[0].number, choice })
+        hemolith.value.push_row(mut bytes, 1, s.tables[0].slots(), [v]) catch { e => fail about(.BadValue(e.kind), "", "") }
+        rows.push(Kept { table: s.tables[0].number, bytes, cells: [] })
+    }
+    (s, rows)
+}
+
+/// What the rows that were 'open' and 'paid' show after some changes, and what a new row starts as.
+priv fn statuses_after(changes: [Change]) -> str fails { Error } {
+    let (s, rows) = orders()?
+    let applied = match (try apply(s, changes, 0)) {
+        .Ok(a) => a,
+        .Err(e) => return e.code(),
+    }
+    let out: str = ""
+    for i in 0..rows.len() {
+        // One at a time, because one that's refused stops the rest.
+        let row: Vec<Kept> = [rows[i].clone()]
+        if !carry_out(s, applied.schema, applied.steps, mut row) {
+            out.push("refused, ")
+            continue
+        }
+        for c in cells_of(applied.schema, row[0]) { out.push("${c.shows}, ") }
+    }
+    out.push("starts as ")
+    if applied.schema.tables[0].fields[0].default is .Some(.Value(v)) { out.push(shown(applied.schema, v)) } else { out.push("nothing") }
+    out
+}
+
+priv fn status_to(move kind: NewType) -> Change { .SetType { table: "Order", field: "status", kind } }
+
+priv fn rename_status(choice: str, to: str) -> Change {
+    .RenameChoice { of: .On { table: "Order", field: "status" }, choice: choice.clone(), to: to.clone() }
+}
+
+priv fn rename_shared(choice: str, to: str) -> Change { .RenameChoice { of: .Named("Status"), choice: choice.clone(), to: to.clone() } }
+
+test "a row keeps its choice when choices are renamed around a change of type" {
+    let same: NewType = .Choices(["open", "paid"])
+    assert statuses_after([status_to(same.clone())])? == "open, paid, starts as open"
+    // After: what was 'open' is now 'unpaid', even though there's a new 'open'.
+    assert statuses_after([status_to(same.clone()), rename_status("open", "unpaid"), rename_status("paid", "open")])? == "unpaid, open, starts as unpaid"
+    // Before: the two names have swapped by the time the type changes.
+    assert statuses_after([rename_shared("open", "x"), rename_shared("paid", "open"), rename_shared("x", "paid"), status_to(same.clone())])? == "paid, open, starts as paid"
+    // Before, and then the old type is dropped.
+    assert statuses_after([rename_shared("open", "new_open"), .DropType("Status"), status_to(.Choices(["open", "new_open", "paid"]))])? == "new_open, paid, starts as new_open"
+    // The old type is renamed after the change, which has nothing to do with these rows any more.
+    assert statuses_after([status_to(same.clone()), rename_shared("open", "x"), rename_shared("paid", "open")])? == "open, paid, starts as open"
+}
+
+test "a choice with no match is refused, not guessed" {
+    assert statuses_after([.SetDefault { table: "Order", field: "status", default: .None }, status_to(.Choices(["paid"]))])? == "refused, paid, starts as nothing"
+    assert statuses_after([status_to(.Choices(["paid"]))])? == "unknown_choice"
+    // A choice that went and came back is another choice.
+    let came_back: [Change; 4] = [
+        .SetDefault { table: "Order", field: "status", default: .None },
+        .DropChoice { of: .Named("Status"), choice: "open" },
+        .AddChoice { of: .Named("Status"), choice: "open" },
+        status_to(.Choices(["open", "paid"])),
+    ]
+    assert statuses_after(came_back)? == "refused, paid, starts as nothing"
+    // So is one that went and came back after the change.
+    let left_after: [Change; 4] = [
+        .SetDefault { table: "Order", field: "status", default: .None },
+        status_to(.Choices(["open", "paid"])),
+        .DropChoice { of: .On { table: "Order", field: "status" }, choice: "open" },
+        .AddChoice { of: .On { table: "Order", field: "status" }, choice: "open" },
+    ]
+    assert statuses_after(left_after)? == "refused, paid, starts as nothing"
+}
+
+test "a choice added in the same list can be the default" {
+    let added: [Change; 4] = [
+        .AddChoice { of: .Named("Status"), choice: "pending" },
+        .SetDefault { table: "Order", field: "status", default: .Some(.Value(.Text("pending"))) },
+        .DropType("Status"),
+        status_to(.Choices(["open", "pending", "paid"])),
+    ]
+    assert statuses_after(added)? == "open, paid, starts as pending"
+}
+
+test "a default that doesn't fit the new type is refused by name" {
+    let half = hemolith.value.Value.Decimal(hemolith.value.read_decimal("0.50")?)
+    let start: Change = .SetDefault { table: "Shipment", field: "cost", default: .Some(.Value(half)) }
+    let said = refusal([start, to("cost", .Int)])?
+    assert said.starts_with("bad_default 1: The default for Shipment.cost doesn't fit.")
+    // The new order means the field has to move, and 'small' has nowhere to go.
+    assert refusal([to("size", .Choices(["tiny", "large"]))])? == "unknown_choice 0: 'small' isn't one of the choices for Shipment.size."
+}
+
+test "a rewrite says which choice becomes which, by number" {
+    let (s, _) = orders()?
+    let changes: Vec<Change> = [.AddChoice { of: .Named("Status"), choice: "late" }, status_to(.Choices(["paid", "late", "open"]))]
+    let applied = apply(s, changes, 0)?
+    assert applied.steps.len() == 1 && applied.steps[0].change == 1
+    // 'late' isn't here, because no saved row can have it.
+    assert applied.steps[0].work == .Rewrite { from: 0, to: 1, choices: [ChoiceMove { from: 0, to: 2 }, ChoiceMove { from: 1, to: 0 }] }
+    // Neither is 'paid' once it's gone from the new type, so a row that has it is refused.
+    changes.push(.DropChoice { of: .On { table: "Order", field: "status" }, choice: "paid" })
+    assert apply(s, changes, 0)?.steps[0].work == .Rewrite { from: 0, to: 1, choices: [ChoiceMove { from: 0, to: 2 }] }
+}
+
+test "work that a later change undoes isn't asked for" {
+    let on_number = NewIndex { name: .Some("by_number"), fields: [NewIndexField { name: "number" }] }
+    let make: Change = .CreateIndex { table: "Shipment", index: on_number }
+    assert work_for([make.clone(), .DropIndex(.Named("by_number"))])? == ""
+    assert work_for([.AddCheck { table: "Shipment", check: check("cost < 9") }, .DropRule { table: "Shipment", rule: .Check("cost < 9") }])? == ""
+    assert work_for([.AddUnique { table: "Shipment", unique: unique(["cost"]) }, .DropRule { table: "Shipment", rule: .Unique(["cost"]) }])? == ""
+    let needed = field("x", .Int)
+    assert work_for([.AddField { table: "Shipment", field: needed.clone() }, .DropField { table: "Shipment", field: "x" }])? == ""
+    assert work_for([.AddField { table: "Shipment", field: needed.clone() }, .SetOptional { table: "Shipment", field: "x", optional: true }])? == ""
+    assert work_for([.AddField { table: "Shipment", field: needed }, .DropTable("Shipment")])? == "1 Shipment loses data; "
+    assert work_for([.DropField { table: "Warehouse", field: "notes" }, .DropTable("Shipment"), .DropTable("Warehouse")])? == "1 Shipment loses data; 2 Warehouse loses data; "
+    // Its type changed and then it went, so all that's left is the loss.
+    assert work_for([to("size", .Choices(["large", "small"])), drop("size")])? == "1 Shipment loses data; "
+    assert work_for([.SetOptional { table: "Warehouse", field: "notes", optional: false }, .SetOptional { table: "Warehouse", field: "notes", optional: true }])? == ""
+    assert work_for([.SetOptional { table: "Warehouse", field: "notes", optional: false }, .DropField { table: "Warehouse", field: "notes" }])? == "1 Warehouse loses data; "
+    let loose: Change = .SetDefault { table: "Shipment", field: "size", default: .None }
+    assert work_for([loose, .DropChoice { of: .On { table: "Shipment", field: "size" }, choice: "small" }, drop("size")])? == "2 Shipment loses data; "
+}
+
+test "older rows can show a choice that the same list drops" {
+    // Every row that's already there shows 'a', and then there's no 'a'.
+    let state = with_default("state", .Choices(["a", "b"]), .Text("a"))
+    let of: EnumName = .On { table: "Shipment", field: "state" }
+    let start: Vec<Change> = [.AddField { table: "Shipment", field: state }, .SetDefault { table: "Shipment", field: "state", default: .None }]
+    let drop_a = start.clone()
+    drop_a.push(.DropChoice { of: of.clone(), choice: "a" })
+    assert work_for(drop_a)? == "2 Shipment check rows; "
+    let drop_b = start.clone()
+    drop_b.push(.DropChoice { of, choice: "b" })
+    assert work_for(drop_b)? == ""
+}
+
+test "every new index is built once, for the change that numbered it last" {
+    let on_number: Change = .CreateIndex { table: "Shipment", index: index(["number"]) }
+    // Changing the type moves the field, so its unique rule and its index are new too.
+    assert work_for([on_number, to("number", .Decimal(2))])? == "1 Shipment rewrite 0 to 6; 1 Shipment build unique; 1 Shipment build index; "
+    let both: NewEnds = .Between { a: "origin", b: "destination" }
+    let pair: Change = .AddUnique { table: "Shipment", unique: unique(["destination", "origin"]) }
+    let s = apply(shop()?, [pair], 0)?.schema
+    let applied = apply(s, [.SetEnds { table: "Shipment", ends: .Some(both) }, .SetEnds { table: "Shipment", ends: one_way("origin", "destination") }], 0)?
+    assert applied.steps.len() == 1 && applied.steps[0].change == 1
+    assert applied.steps[0].work == .BuildUnique { index: applied.schema.tables[1].uniques[1].number }
+    // A new reference finds its rows through an index, so that's built as well.
+    assert work_for([.AddField { table: "Shipment", field: optional("via", .Reference(["Warehouse"])) }])? == "0 Shipment build index; "
+}
+
+test "work says which change it's for" {
+    // The field could be missing when it was added. It was the second change that said it can't be.
+    let added: Change = .AddField { table: "Shipment", field: optional("x", .Int) }
+    assert work_for([added, .SetOptional { table: "Shipment", field: "x", optional: false }])? == "1 Shipment needs no rows; "
+    let several: Change = .AddField { table: "Shipment", field: optional("about", .Reference(["Warehouse", "Shipment"])) }
+    let s = apply(shop()?, [several, table("Bin", [field("a", .Int)])], 0)?.schema
+    let fewer = apply(s, [.SetOptional { table: "Warehouse", field: "notes", optional: false }, to("about", .Reference(["Warehouse", "Bin"])), to("about", .Reference(["Bin", "Warehouse"]))], 0)?
+    assert fewer.steps.len() == 2 && fewer.steps[0].change == 0 && fewer.steps[1].change == 1
+    assert fewer.steps[1].work == .CheckRows
+    // Going back to the same tables leaves nothing to check.
+    assert apply(s, [to("about", .Reference(["Warehouse", "Bin"])), to("about", .Reference(["Shipment", "Warehouse"]))], 0)?.steps.is_empty()
+}
+
+test "a unique rule gets a new index when other fields become the ends" {
+    let link = NewTable {
+        name: "Route",
+        fields: [field("a", .Reference(["Warehouse"])), field("b", .Reference(["Warehouse"])), field("c", .Reference(["Warehouse"]))],
+        uniques: [unique(["a", "b", "c"])],
+        ends: .Some(.Between { a: "a", b: "b" }),
+    }
+    let s = apply(shop()?, [.CreateTable(link)], 0)?.schema
+    let at = s.tables.len() - 1
+    // The keys had `a` and `b` in order. Now they need `b` and `c` in order.
+    let other = apply(s, [.SetEnds { table: "Route", ends: .Some(.Between { a: "b", b: "c" }) }], 0)?
+    assert other.schema.tables[at].uniques[0].number != s.tables[at].uniques[0].number
+    assert other.steps.len() == 1 && other.steps[0].work == .BuildUnique { index: other.schema.tables[at].uniques[0].number }
+    // The same two the other way round make the same keys.
+    let swapped = apply(s, [.SetEnds { table: "Route", ends: .Some(.Between { a: "b", b: "a" }) }], 0)?
+    assert swapped.schema.tables[at].uniques[0].number == s.tables[at].uniques[0].number && swapped.steps.is_empty()
+    // So whoever makes the keys has to be told the same thing before and after.
+    assert s.tables[at].either_way(s.tables[at].uniques[0]) == .Some((0, 1))
+    assert swapped.schema.tables[at].either_way(swapped.schema.tables[at].uniques[0]) == .Some((0, 1))
+}
+
+test "a field can be made required before its type changes" {
+    // Two changes come before the one that moves the field, so 0 would be the wrong one to blame.
+    let changes: [Change; 3] = [
+        .RenameTable { table: "Warehouse", to: "Depot" },
+        .SetOptional { table: "Depot", field: "opened", optional: false },
+        .SetType { table: "Depot", field: "opened", kind: .Decimal(2) },
+    ]
+    let s = apply(shop()?, [.AddField { table: "Warehouse", field: optional("opened", .Int) }], 0)?.schema
+    let applied = apply(s, changes, 0)?
+    let of: Vec<(u64, bool)> = []
+    for step in applied.steps { of.push((step.change, step.work is .CheckRows)) }
+    assert of == [(1, true), (2, false)]
+}
+
+test "a target that's lost twice is checked once, for the change that lost it last" {
+    let several: Change = .AddField { table: "Shipment", field: optional("about", .Reference(["Warehouse", "Shipment"])) }
+    let s = apply(shop()?, [several, table("Bin", [field("a", .Int)])], 0)?.schema
+    let without = to("about", .Reference(["Warehouse", "Bin"]))
+    let applied = apply(s, [without.clone(), to("about", .Reference(["Warehouse", "Shipment"])), without], 0)?
+    assert applied.steps.len() == 1 && applied.steps[0].change == 2 && applied.steps[0].work == .CheckRows
+    // Two different targets are lost by two changes, and each one can be to blame.
+    let four = apply(s, [table("Crate", [field("a", .Int)]), .AddField { table: "Shipment", field: optional("in", .Reference(["Warehouse", "Shipment", "Bin", "Crate"])) }], 0)?.schema
+    let both = apply(four, [to("in", .Reference(["Shipment", "Bin", "Crate"])), to("in", .Reference(["Bin", "Crate"]))], 0)?
+    assert both.steps.len() == 2 && both.steps[0].change == 0 && both.steps[1].change == 1
+}
+
+test "a check is done again when the field it mentions changes type" {
+    // The choices are in the order they're listed, so a new order means something else is smaller.
+    let s = apply(shop()?, [.AddCheck { table: "Shipment", check: check("size <= 'small'") }, .AddCheck { table: "Shipment", check: check("cost < 9") }], 0)?.schema
+    let turned = apply(s, [to("size", .Choices(["large", "small"]))], 0)?
+    assert turned.steps.len() == 2 && turned.steps[0].work is .Rewrite { .. } && turned.steps[1].work is .CheckRows
+    // No check mentions this one.
+    let other = apply(s, [to("number", .Decimal(2))], 0)?
+    for step in other.steps { assert step.work != .CheckRows }
+    // A check that's new has a step of its own, and a row that breaks it isn't the first change's fault.
+    let first: Change = .DropRule { table: "Shipment", rule: .Check("size <= 'small'") }
+    let both = apply(s, [first, to("size", .Choices(["large", "small"])), .AddCheck { table: "Shipment", check: check("size <> 'large'") }], 0)?
+    assert both.steps.len() == 2 && both.steps[0].work is .Rewrite { .. } && both.steps[1].change == 2
+}
