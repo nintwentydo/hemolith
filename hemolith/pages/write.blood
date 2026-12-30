@@ -15,6 +15,8 @@ pub struct Write<S> {
     priv drafts: Vec<Draft>,
     /// Drafts of tree pages that aren't used any more, to use again.
     priv spare: Vec<u32>,
+    /// How many drafts gave their memory back, and won't be used again.
+    priv emptied: u64,
     priv replaced: Vec<Replaced>,
     /// The trees this write has touched. The first is the tree of names.
     priv trees: Vec<Open>,
@@ -66,7 +68,7 @@ pub struct NewPage { pub at: PageRef, pub words: PageWords }
 /// Starts a write from the state that `names` leads to. `number` has to be higher than any write before it.
 pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> Write<S> {
     Write {
-        s, number, drafts: [], spare: [], replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
+        s, number, drafts: [], spare: [], emptied: 0, replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
         stopped: false, made_long: false, loaded: Bits.new(), refused: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
     }
 }
@@ -160,7 +162,7 @@ priv fn let_go<S>(mut w: Write<S>, at: PageRef, born: u64) {
     if i < w.drafts.len() && w.drafts[i].used {
         w.drafts[i].used = false
         // A caller may still have a long value that points here. If another one took its place, that would be loaded instead.
-        if w.drafts[i].rank < 2 { w.drafts[i].bytes = [] } else { w.spare.push(at.sum) }
+        if w.drafts[i].rank < 2 { w.drafts[i].bytes = []; w.emptied += 1 } else { w.spare.push(at.sum) }
     }
 }
 

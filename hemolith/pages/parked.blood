@@ -6,6 +6,7 @@ pub struct Parked {
     priv number: u64,
     priv drafts: Vec<Draft>,
     priv spare: Vec<u32>,
+    priv emptied: u64,
     priv replaced: Vec<Replaced>,
     priv trees: Vec<Open>,
     priv places: Map<u64, u64>,
@@ -22,15 +23,18 @@ pub struct Parked {
 
 /// Puts a write down. `pick_up` carries on from exactly here.
 pub fn Write.put_down<S>(move w: Write<S>) -> Parked from {} {
-    let Write { s: _, number, drafts, spare, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts } = move w
-    Parked { number, drafts, spare, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts }
+    let Write { s: _, number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts } = move w
+    Parked { number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts }
 }
 
 /// Carries on with a write. The reader has to read the same file as the one it was started with.
 pub fn Parked.pick_up<S: PageReader + std.Copy>(move p: Parked, s: S) -> Write<S> {
-    let Parked { number, drafts, spare, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts } = move p
-    Write { s, number, drafts, spare, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts }
+    let Parked { number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts } = move p
+    Write { s, number, drafts, spare, emptied, replaced, trees, places, stopped, made_long, loaded, refused, path, run, other, ups, cuts }
 }
 
-/// How many new pages the write is holding in memory, at `PAGE` bytes each. Loaded pages aren't in it.
-pub fn Parked.pages(p: Parked) -> u64 { p.drafts.len() - p.spare.len() }
+/// How many pages the write is holding in memory, at `PAGE` bytes each. That includes any it has emptied and kept to use again.
+///
+/// It leaves out what's small next to that, which is under 200 bytes for each page it has replaced and each tree it has touched.
+/// Pages from a load aren't in it either, because the load gave those to its caller.
+pub fn Parked.pages(p: Parked) -> u64 { p.drafts.len() - p.emptied }

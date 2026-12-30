@@ -178,6 +178,8 @@ test "a load given to the wrong write doesn't lose its pages" {
             assert pages.len() > 2 && toy.space.free() == 0
             let two = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 2)
             assert (try two.adopt(1, move loaded)) == .Err(Error.OtherWritesLoad)
+            // Putting the write down doesn't lose them either.
+            two = two.put_down().pick_up(OnShelf { shelf: toy.shelf, file })
             if sealing {
                 // Nothing went wrong with the write itself, so it carries on.
                 two.put(1, [1u8], [2u8])?
@@ -222,6 +224,8 @@ test "a load isn't lost if the tree it replaces can't be read" {
             let loaded = small_load(w, mut toy.space, mut pages)?
             let free = toy.space.free()
             assert (try w.adopt(1, move loaded)) == .Err(Error.Damaged { page: 12, what: .Missing })
+            // A write that has failed is still one that has failed after it's been put down.
+            w = w.put_down().pick_up(OnShelf { shelf: toy.shelf, file })
             if sealing { assert (try w.seal(mut toy.space)) is .Err(.WriteStopped) } else { w.abandon(mut toy.space) }
             assert pages.len() > 2 && toy.space.free() == free + pages.len()
         }

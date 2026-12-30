@@ -39,6 +39,9 @@ priv fn no_problems(found: Vec<Problem>) needs { std.test.Asserts } {
     for p in found { std.test.fail_msg("$p") }
 }
 
+/// How many pages' worth of memory a write really holds.
+priv fn in_memory(p: Parked) -> u64 { let n: u64 = 0; for d in p.drafts { n += (d.bytes.cap() + PAGE - 1) / PAGE }; n }
+
 test "trees match a sorted list through puts and deletes, and an old state doesn't change" (seed: u64) {
     let t = std.rand.seeded(seed)
     provide { std.sys.MemFs } {
@@ -70,6 +73,8 @@ test "trees match a sorted list through puts and deletes, and an old state doesn
                     w.put(5, key, val)?
                     if spot.exact { all[spot.at].val = val } else { all.insert(spot.at, Pair { key, val, long: false })? }
                 }
+                // The store puts a write down between any two calls.
+                if t.below(4) == 0 { let p = w.put_down(); assert p.pages() == in_memory(p); w = p.pick_up(s) }
                 assert w.entries(5)? == all.len()
             }
             for _ in 0u64..20 {
