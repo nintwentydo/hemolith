@@ -1,0 +1,88 @@
+/// Where a check can hold a thread up, and which rule it can break to prove that somebody notices.
+///
+/// The real build uses `Announcing` or `Checking`. Their methods are empty, so all of this disappears.
+namespace hemolith.cache
+
+/// A moment when another thread could get in the way.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// About to ask for the mutex, and just after giving it back.
+    WantLock,
+    LetGo,
+    /// Between two frames of a chain.
+    Walking,
+    /// Before and after a look says which frame it's using.
+    Announcing,
+    Announced,
+    /// After the look has run, before finding out whether it counts.
+    Looked,
+    /// A look didn't count, and will run again.
+    AgainNow,
+    /// A look had to go through the mutex.
+    Pinned,
+    /// A frame's page number is out while we see who's using it, and then back because someone was.
+    TakingOut,
+    TakenOut,
+    PutBack,
+    /// Before a frame's first word changes, and halfway through.
+    Filling,
+    HalfFilled,
+    /// Filled, but nobody can find it yet.
+    Filled,
+    /// `keep` was offered a page it can't take.
+    Refused { page: u32 },
+    /// A page left memory to make room.
+    Dropped { page: u32 },
+}
+
+/// The rules that keep a wrong page from being read. Each has a check that breaks it on purpose.
+@derive(Copy, Eq, Show, std.Hash)
+pub enum Rule {
+    /// Break nothing.
+    None,
+    CheckAfterLook,
+    CheckAfterAnnounce,
+    AnnounceInOrder,
+    AnnounceApart,
+    ReadSeats,
+    TakeOutFirst,
+    CompareChecksum,
+    PutHidesTwin,
+    ForgetHides,
+    RefuseLateKeep,
+    KeepUnwritten,
+    OneCopy,
+    HoldUnwritten,
+    MatchTicket,
+    ConfirmNo,
+    FillFirst,
+    ClearAnnounce,
+    ReuseRetired,
+    EmptyIsNothing,
+}
+
+pub trait Steps {
+    fn at(s: Self, step: Step)
+    /// Whether to break this rule.
+    fn skips(s: Self, rule: Rule) -> bool
+    /// Whether a look says which frame it's using (true), or checks afterwards that nothing changed (false).
+    fn announces(s: Self) -> bool
+}
+
+@derive(Copy)
+pub struct Announcing { priv unused: bool = false }
+
+impl Steps for Announcing {
+    @inline(always) fn at(_s: Self, _step: Step) {}
+    @inline(always) fn skips(_s: Self, _rule: Rule) -> bool { false }
+    @inline(always) fn announces(_s: Self) -> bool { true }
+}
+
+@derive(Copy)
+pub struct Checking { priv unused: bool = false }
+
+impl Steps for Checking {
+    @inline(always) fn at(_s: Self, _step: Step) {}
+    @inline(always) fn skips(_s: Self, _rule: Rule) -> bool { false }
+    @inline(always) fn announces(_s: Self) -> bool { false }
+}

@@ -1,0 +1,174 @@
+/// Everything the mutex protects: which list each frame is on, what to drop next, and which reads are under way.
+namespace hemolith.cache
+
+/// Where a frame is. Each one is in exactly one place.
+@derive(Copy, Eq, Show)
+enum Place {
+    /// Holds nothing, and nobody is looking.
+    Free,
+    /// Its page was replaced or forgotten. Somebody may still be looking at it.
+    Retired,
+    /// Arrived not long ago. First in, first out, however often it's looked at.
+    New,
+    /// Came back soon after it was dropped, so it's worth keeping.
+    Main,
+    /// Not in the file yet, so it can't be dropped.
+    Unwritten,
+    /// Somebody is copying a page into it. It's on no list.
+    Filling,
+}
+
+priv const LISTS: u64 = 5
+
+@inline
+fn Place.list(p: Place) -> u64 {
+    match p { .Free => 0, .Retired => 1, .New => 2, .Main => 3, .Unwritten => 4, .Filling => LISTS }
+}
+
+@derive(Copy)
+struct Entry {
+    priv place: Place,
+    priv before: u32,
+    priv after: u32,
+    /// How many looks are using this frame without a word in a seat.
+    priv pins: u64,
+    /// Which `put` filled it.
+    priv ticket: u64,
+}
+
+@derive(Copy)
+struct List { priv first: u32, priv last: u32, priv len: u64 }
+
+/// How many reads each seat can have under way and still be able to keep the pages.
+priv const NOTES: u64 = 4
+
+/// A page that a seat missed and is probably reading from the file.
+@derive(Copy)
+struct Note {
+    priv page: u32,
+    /// How many reads are under way. 0 is an unused note.
+    priv reads: u64,
+    /// The page number was used again since, so what's being read is out of date.
+    priv late: bool,
+}
+
+struct Books {
+    priv frames: Vec<Entry>,
+    priv lists: [List; 5],
+    priv ghosts: Ghosts,
+    /// `NOTES` for each seat.
+    priv notes: Vec<Note>,
+    /// Which note each seat gives up next.
+    priv turns: Vec<u32>,
+    /// How many notes are in use, so that `put` can usually skip looking through them.
+    priv noted: u64,
+    priv open: Vec<bool>,
+    /// Seats from here on have never been opened, so nobody needs to read them.
+    priv ever_open: u64,
+    /// Frames holding unwritten pages, or about to.
+    priv unwritten: u64,
+    priv most_unwritten: u64,
+    /// `New` gives up a page before `Main` does once it's longer than this.
+    priv most_new: u64,
+    priv tickets: u64,
+    priv misses: u64,
+    priv kept: u64,
+    priv twice: u64,
+    priv dropped: u64,
+}
+
+fn Books.new(frames: u64, seats: u64) -> Books {
+    let entries = Vec.with_capacity<Entry>(frames)
+    let notes = Vec.with_capacity<Note>(seats * NOTES)
+    let turns = Vec.with_capacity<u32>(seats)
+    let open = Vec.with_capacity<bool>(seats)
+    for _ in 0u64..frames { entries.push(Entry { place: .Filling, before: NONE, after: NONE, pins: 0, ticket: 0 }) }
+    for _ in 0u64..seats * NOTES { notes.push(Note { page: 0, reads: 0, late: false }) }
+    for _ in 0u64..seats { turns.push(0); open.push(false) }
+    let none = List { first: NONE, last: NONE, len: 0 }
+    let quarter = std.num.max(frames / 4, 1)
+    let b = Books {
+        frames: entries, lists: [none, none, none, none, none], ghosts: Ghosts.new(frames), notes, turns, noted: 0, open,
+        ever_open: 0, unwritten: 0, most_unwritten: frames - quarter, most_new: quarter, tickets: 0, misses: 0, kept: 0,
+        twice: 0, dropped: 0,
+    }
+    for f in 0u64..frames { b.place(f.to_u32(), .Free) }
+    b
+}
+
+@inline
+fn Books.first(b: Books, p: Place) -> u32 { b.lists[p.list()].first }
+@inline
+fn Books.len(b: Books, p: Place) -> u64 { b.lists[p.list()].len }
+
+/// Moves a frame to the end of another list, or to none.
+fn Books.place(mut b: Books, f: u32, to: Place) {
+    let i = f.to_u64()
+    let was = b.frames[i]
+    let from = was.place.list()
+    if from < LISTS {
+        if was.before == NONE { b.lists[from].first = was.after } else { b.frames[was.before.to_u64()].after = was.after }
+        if was.after == NONE { b.lists[from].last = was.before } else { b.frames[was.after.to_u64()].before = was.before }
+        b.lists[from].len -= 1
+    }
+    let onto = to.list()
+    let last = if onto < LISTS { b.lists[onto].last } else { NONE }
+    b.frames[i].place = to
+    b.frames[i].before = last
+    b.frames[i].after = NONE
+    if onto < LISTS {
+        if last == NONE { b.lists[onto].first = f } else { b.frames[last.to_u64()].after = f }
+        b.lists[onto].last = f
+        b.lists[onto].len += 1
+    }
+}
+
+/// A page that can be dropped again has arrived. One that left not long ago has shown it's worth keeping.
+fn Books.arrive(mut b: Books, f: u32, page: u32) {
+    if b.ghosts.remove(page) { b.place(f, .Main) } else { b.place(f, .New) }
+}
+
+/// The note this seat has for a page, or `notes.len()`.
+fn Books.note_for(b: Books, seat: u64, page: u32) -> u64 {
+    for i in seat * NOTES..(seat + 1) * NOTES { if b.notes[i].reads > 0 && b.notes[i].page == page { return i } }
+    b.notes.len()
+}
+
+/// Remembers that this seat is off to read a page.
+///
+/// If the seat is already reading that page, the older note stays as it is. It may say the page is out of date, and
+/// `keep` can't tell which of the two reads it's being offered.
+fn Books.note(mut b: Books, seat: u64, page: u32) {
+    let i = b.note_for(seat, page)
+    if i < b.notes.len() { b.notes[i].reads += 1; return }
+    let into = seat * NOTES + b.turns[seat].to_u64()
+    for j in seat * NOTES..(seat + 1) * NOTES { if b.notes[j].reads == 0 { into = j; break } }
+    if b.notes[into].reads > 0 {
+        // A read that failed never tells us, so its note has to be given up in the end.
+        b.turns[seat] = (b.turns[seat] + 1) % NOTES.to_u32()
+    } else {
+        b.noted += 1
+    }
+    b.notes[into] = Note { page, reads: 1, late: false }
+}
+
+/// One read is finished. Returns whether its page is still current.
+fn Books.finish_note(mut b: Books, seat: u64, page: u32) -> bool {
+    let i = b.note_for(seat, page)
+    if i == b.notes.len() { return false }
+    b.notes[i].reads -= 1
+    if b.notes[i].reads == 0 { b.noted -= 1 }
+    !b.notes[i].late
+}
+
+/// Whether a page this seat has just read is still current.
+fn Books.is_current(b: Books, seat: u64, page: u32) -> bool {
+    let i = b.note_for(seat, page)
+    i < b.notes.len() && !b.notes[i].late
+}
+
+/// This page number is being used again, so every read of it under way is now out of date.
+fn Books.spoil_notes(mut b: Books, page: u32) {
+    if b.noted == 0 { return }
+    for i in 0u64..b.ever_open * NOTES { if b.notes[i].page == page { b.notes[i].late = true } }
+}

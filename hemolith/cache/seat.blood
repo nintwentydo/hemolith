@@ -1,0 +1,103 @@
+/// A reader's place in the cache, and the handle that reads through it.
+namespace hemolith.cache
+
+/// How many looks one seat can have going at once without a lock. A look inside a look needs a word of its own.
+priv const WORDS_EACH: u64 = 8
+
+/// One seat's own lines of memory, so that readers never slow each other down.
+@align(128)
+struct Seating {
+    /// The frame that each look is using, plus 1. 0 is an unused word.
+    priv using: [std.sync.Atomic<u32>; 8],
+    priv hits: std.sync.Atomic<u64>,
+}
+
+fn Seating.new() -> Seating {
+    Seating {
+        using: [
+            std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0),
+            std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0),
+        ],
+        hits: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// Says that a look is using frame `f`, in the first unused word. Returns which word, or `WORDS_EACH` if they're all taken.
+///
+/// `SeqCst` pairs with `Cache.take`, which takes the page number out and then reads these words. Either `take` sees
+/// this, or the look's next load sees that the page number has gone. A `Release` store would let the look's load go
+/// first, and then neither would see the other.
+@inline(always)
+fn Seating.announce(s: Seating, f: u32) -> u64 {
+    for i in 0u64..WORDS_EACH {
+        // The compare keeps two threads on one handle, or a look inside a look, from taking the same word.
+        if s.using[i].load(.Relaxed) == 0 {
+            let (_, won) = s.using[i].compare_exchange(0, f + 1, .SeqCst, .Relaxed)
+            if won { return i }
+        }
+    }
+    WORDS_EACH
+}
+
+/// Announces the wrong way, for a check: with `order`, and over whatever is in the first word.
+fn Seating.announce_over(s: Seating, f: u32, order: std.sync.Ordering) -> u64 { s.using[0].store(f + 1, order); 0 }
+
+/// `Release` pairs with the `SeqCst` load in `Seating.is_using`: a thread that sees the word empty also comes after
+/// everything this look read, so refilling the frame can't change what it saw.
+@inline(always)
+fn Seating.finish(s: Seating, i: u64) { s.using[i].store(0, .Release) }
+
+@inline
+fn Seating.is_using(s: Seating, f: u32) -> bool {
+    for i in 0u64..WORDS_EACH { if s.using[i].load(.SeqCst) == f + 1 { return true } }
+    false
+}
+
+fn Seating.is_empty(s: Seating) -> bool {
+    for i in 0u64..WORDS_EACH { if s.using[i].load(.SeqCst) != 0 { return false } }
+    true
+}
+
+/// A load and a store, not a `fetch_add`, because only this seat's thread writes here and an add would cost as much as
+/// everything else in a look.
+@inline(always)
+fn Seating.count_hit(s: Seating) { s.hits.store(s.hits.load(.Relaxed).wrapping_add(1), .Relaxed) }
+@inline(always)
+fn Seating.hits(s: Seating) -> u64 { s.hits.load(.Relaxed) }
+
+/// A place for one thread to read from. Open one for each, and close each one once.
+pub linear struct Seat<S> { priv cache: view Cache<S>, priv n: u64 }
+
+/// Reads pages of one file through a seat. This is the `hemolith.pages.PageReader` that trees use.
+///
+/// It's meant for one thread. Two threads sharing one, or a look inside a look, get right answers all the same.
+@derive(Copy)
+pub struct Reader<S> { priv cache: view Cache<S>, priv file: view std.os.Fd, priv seat: u64 }
+
+/// Takes a seat. Looks through them all once.
+pub fn Cache.open_seat<S: Steps + std.Shareable>(c: Cache<S>) -> Seat<S> from { c } fails { Error } {
+    let seats = c.seats.len()
+    let n = c.locked { mut b =>
+        let n: u64 = 0
+        while n < seats && b.open[n] { n += 1 }
+        if n < seats {
+            b.open[n] = true
+            b.ever_open = std.num.max(b.ever_open, n + 1)
+        }
+        n
+    }
+    if n == seats { fail .NoSeats }
+    Seat { cache: c, n }
+}
+
+pub fn Seat.reader<S>(s: Seat<S>, file: view std.os.Fd) -> Reader<S> from { s, file } { Reader { cache: s.cache, file, seat: s.n } }
+
+pub fn Seat.close<S: Steps + std.Shareable>(move s: Seat<S>) {
+    let Seat { cache, n } = move s
+    cache.locked { mut b =>
+        for i in n * NOTES..(n + 1) * NOTES {
+            if b.notes[i].reads > 0 { b.noted -= 1; b.notes[i].reads = 0 }
+        }
+        b.open[n] = false
+    }
+}

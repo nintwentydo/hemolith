@@ -1,2 +1,149 @@
 /// Busy pages kept in memory and shared by many readers.
+///
+/// A `Cache` holds pages of one file in a fixed amount of memory. Readers never wait for each other or for the writer:
+/// a page that's in memory is found and read without a lock.
+///
+/// - Each thread that reads opens a `Seat`, and makes a `Reader` from it for a file. `hemolith.pages.read` does the rest.
+/// - The writer hands each new page to `put`, before anyone can ask for it. It stays in memory until the writer has saved
+///   it to the file and calls `written`.
+/// - When a page number is freed, or a write is given up, the writer calls `forget`.
+///
+/// The one rule for callers: don't use a page number again while a reader could still ask for the old page. If that rule
+/// is broken, a reader still never sees half of one page and half of another, or an old page in place of a new one. It
+/// can see an error that says the page is damaged.
 namespace hemolith.cache
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// The most memory to use, in bytes, for everything: pages, the lists that find them, and what reads need.
+    pub bytes: u64,
+    /// The most seats that can be open at once.
+    pub seats: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// Nothing can be dropped to make room for a new page. Save some unwritten pages and call `written`, then try again.
+    Full,
+    /// The last page number, 4,294,967,295, can't be used.
+    NoSuchPage { page: u32 },
+    /// The cache can't work in this little memory. `least` is what these seats need.
+    TooSmall { least: u64 },
+    TooManySeats { most: u64 },
+    /// Every seat is taken.
+    NoSeats,
+}
+
+/// A short name for each error that never changes, for programs to look at.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Full => "cache_full",
+        .NoSuchPage { .. } => "no_such_page",
+        .TooSmall { .. } => "cache_too_small",
+        .TooManySeats { .. } => "too_many_seats",
+        .NoSeats => "no_seats",
+    }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Full => s.push("the cache is full of pages that aren't in the file yet"),
+            .NoSuchPage { page } => s.push("$page is too high for a page number"),
+            .TooSmall { least } => s.push("the cache needs at least $least bytes"),
+            .TooManySeats { most } => s.push("the cache can have at most $most seats"),
+            .NoSeats => s.push("every seat in the cache is taken"),
+        }
+    }
+}
+
+/// What the cache has been doing. The numbers move while you read them, so they may not quite add up.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// How many pages fit.
+    pub frames: u64,
+    /// How many are in memory now, and how many of those aren't in the file yet.
+    pub pages: u64,
+    pub unwritten: u64,
+    /// How many looks found their page in memory. Two threads sharing one `Reader` can lose count of a few.
+    pub hits: u64,
+    pub misses: u64,
+    /// How many pages were kept after being read from the file, and how many of those reads were wasted because another
+    /// thread had kept the same page first.
+    pub kept: u64,
+    pub twice: u64,
+    pub dropped: u64,
+}
+
+pub const MOST_SEATS: u64 = 4096
+/// One page has to be able to wait for the file while another is being read.
+priv const LEAST_FRAMES: u64 = 2
+/// `hemolith.pages.read` makes two buffers of a page each when it goes to the file. The cache can't make them for it, so
+/// it sets the memory aside.
+priv const READ_BUFFERS: u64 = 2 * hemolith.pages.PAGE
+
+pub struct Cache<S> {
+    priv steps: S,
+    priv frames: Frames,
+    priv seats: Vec<Seating>,
+    priv books: std.sync.Mutex<Books>,
+}
+
+/// How many bytes a cache with this many frames and seats uses. Never overflows: `frames` is below 2^32.
+priv fn size_with(frames: u64, seats: u64) -> u64 {
+    let chains = chains_for(frames)
+    let each = hemolith.pages.PAGE + std.mem.size_of<Head>() + std.mem.size_of<Entry>() + std.mem.size_of<Ghost>()
+    let seat = std.mem.size_of<Seating>() + NOTES * std.mem.size_of<Note>() + 4 + 1 + READ_BUFFERS
+    frames * each + chains * 4 + chains / 2 * 4 + seats * seat + std.mem.size_of<Cache<Announcing>>()
+}
+
+/// The most frames that fit in this many bytes.
+priv fn frames_in(bytes: u64, seats: u64) -> u64 {
+    let low: u64 = 0
+    let high = std.num.min(bytes / hemolith.pages.PAGE, std.u32.MAX.to_u64() / 4)
+    // Halves the gap each time, so at most 30 times.
+    while low < high {
+        let mid = high - (high - low) / 2
+        if size_with(mid, seats) <= bytes { low = mid } else { high = mid - 1 }
+    }
+    low
+}
+
+/// Makes an empty cache, and all the memory it will ever use.
+pub fn Cache.new(config: Config) -> Cache<Announcing> fails { Error } { Cache.with_steps(Announcing {}, config)? }
+
+/// The same, with something that can hold threads up. For checks.
+pub fn Cache.with_steps<S: Steps + std.Shareable>(move steps: S, config: Config) -> Cache<S> fails { Error } {
+    if config.seats > MOST_SEATS { fail .TooManySeats { most: MOST_SEATS } }
+    let frames = frames_in(config.bytes, config.seats)
+    if frames < LEAST_FRAMES || config.seats == 0 { fail .TooSmall { least: size_with(LEAST_FRAMES, std.num.max(config.seats, 1)) } }
+    let seats = Vec.with_capacity<Seating>(config.seats)
+    for _ in 0u64..config.seats { seats.push(Seating.new()) }
+    Cache { steps, frames: Frames.new(frames), seats, books: std.sync.Mutex.new(Books.new(frames, config.seats)) }
+}
+
+/// Every seat has to be closed first, which Blood checks.
+pub fn Cache.close<S>(move c: Cache<S>) {
+    let Cache { books, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move books)
+}
+
+pub fn Cache.stats<S: Steps + std.Shareable>(c: Cache<S>) -> Stats {
+    let hits: u64 = 0
+    for i in 0u64..c.seats.len() { hits = hits.wrapping_add(c.seats[i].hits()) }
+    c.locked { mut b =>
+        Stats {
+            frames: b.frames.len(), pages: b.len(.New) + b.len(.Main) + b.len(.Unwritten), unwritten: b.unwritten, hits,
+            misses: b.misses, kept: b.kept, twice: b.twice, dropped: b.dropped,
+        }
+    }
+}
+
+/// Runs `body` with the mutex. It must not call back into the cache, or run anything that a caller handed us.
+@inline
+fn Cache.locked<S: Steps + std.Shareable, R>(c: Cache<S>, body: (mut Books) -> R from { body }) -> R {
+    c.steps.at(.WantLock)
+    let r = c.books.with(body)
+    c.steps.at(.LetGo)
+    r
+}

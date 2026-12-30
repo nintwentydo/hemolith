@@ -1,0 +1,141 @@
+/// Looking at a page that's in memory, and keeping one that was just read.
+///
+/// There are two ways to look without a lock, and `Steps.announces` picks one.
+///
+/// - **Announce.** The look says which frame it's using, checks that the frame still holds the page, and then reads it. A
+///   frame that somebody is using is never refilled.
+/// - **Look, then check.** The look reads the page, then checks that the frame's version hasn't changed. If it has, the
+///   answer is thrown away and the look runs again.
+namespace hemolith.cache
+
+/// How many times a look tries without the mutex. With announcements the first try always counts.
+priv const TRIES: u64 = 4
+
+/// The frame a look is using, and what it needs to finish: a word in the seat, a version, or `PINNED`.
+@derive(Copy)
+struct Hold { priv frame: u32, priv mark: u64 }
+
+priv const PINNED: u64 = std.u64.MAX
+priv const NOTHING: Hold = Hold { frame: NONE, mark: 0 }
+
+/// Whether what a frame holds is the page somebody wants.
+@inline(always)
+fn Cache.is_match<S: Steps>(c: Cache<S>, holds: u64, want: u64) -> bool {
+    holds == want || c.steps.skips(.CompareChecksum) && page_of(holds) == page_of(want)
+}
+
+impl<S: Steps + std.Shareable> hemolith.pages.PageReader for Reader<S> {
+    /// Runs `f` at most `TRIES + 1` times. The last time, the frame is pinned under the mutex, so that run counts.
+    @inline
+    fn look(r: Self, at: hemolith.pages.PageRef, f: hemolith.pages.PageView -> ()) -> bool {
+        let want = pack(at)
+        if want == EMPTY && !r.cache.steps.skips(.EmptyIsNothing) { return false }
+        for go in 0u64..TRIES + 1 {
+            let hold = r.cache.grab(r.seat, want, go < TRIES)
+            if hold.frame == NONE { return false }
+            let .Some(page) = hemolith.pages.PageView.over(r.cache.frames.words_of(hold.frame)) else { return false }
+            f(page)
+            r.cache.steps.at(.Looked)
+            if r.cache.let_go(r.seat, hold) { return true }
+            r.cache.steps.at(.AgainNow)
+        }
+        false
+    }
+
+    fn file(r: Self) -> view std.os.Fd { r.file }
+
+    fn keep(r: Self, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) { r.cache.keep(r.seat, at, page) }
+}
+
+@inline
+fn Cache.grab<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, want: u64, free: bool) -> Hold {
+    if free {
+        let f = c.walk(want)
+        if f != NONE {
+            let hold = c.enter(seat, f, want)
+            if hold.frame != NONE { return hold }
+        }
+    }
+    c.settle(seat, want)
+}
+
+/// Looks for a page without the mutex. The answer is only a hint, both ways, because chains change while we walk them.
+/// At most `WALK` steps.
+@inline
+fn Cache.walk<S: Steps>(c: Cache<S>, want: u64) -> u32 {
+    let f = c.frames.chains[c.frames.chain_of(page_of(want))].load(.Relaxed)
+    for _ in 0u64..WALK {
+        if f == NONE { return NONE }
+        if c.is_match(c.frames.head(f).holds(.Relaxed), want) { return f }
+        c.steps.at(.Walking)
+        f = c.frames.head(f).next()
+    }
+    NONE
+}
+
+/// Starts using a frame, if it holds the page.
+@inline
+fn Cache.enter<S: Steps>(c: Cache<S>, seat: u64, f: u32, want: u64) -> Hold {
+    let head = c.frames.head(f)
+    if c.steps.announces() {
+        c.steps.at(.Announcing)
+        let i = if c.steps.skips(.AnnounceInOrder) { c.seats[seat].announce_over(f, .Release) }
+            else if c.steps.skips(.AnnounceApart) { c.seats[seat].announce_over(f, .SeqCst) }
+            else { c.seats[seat].announce(f) }
+        if i == WORDS_EACH { return NOTHING }
+        c.steps.at(.Announced)
+        // `SeqCst` pairs with the store in `Cache.take`. See `Seating.announce`. It also pairs with the `SeqCst` store in
+        // `Cache.publish`, so a look that finds the page finds all of its words.
+        if c.is_match(head.holds(.SeqCst), want) || c.steps.skips(.CheckAfterAnnounce) { return Hold { frame: f, mark: i } }
+        c.seats[seat].finish(i)
+        return NOTHING
+    }
+    // `Acquire` pairs with the `Release` store in `Cache.publish`: from here on we see everything that version wrote.
+    let version = head.version(.Acquire)
+    if version % 2 == 1 || !c.is_match(head.holds(.Relaxed), want) { return NOTHING }
+    Hold { frame: f, mark: version }
+}
+
+/// Finishes using a frame. Returns whether the look counts.
+@inline
+fn Cache.let_go<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, hold: Hold) -> bool {
+    let head = c.frames.head(hold.frame)
+    if hold.mark == PINNED {
+        c.unpin(hold.frame)
+    } else if c.steps.announces() {
+        if !c.steps.skips(.ClearAnnounce) { c.seats[seat].finish(hold.mark) }
+    } else {
+        // Pairs with the `Release` fence in `Cache.start_filling`. If we read even one new word, we see the odd version too.
+        std.sync.fence(.Acquire)
+        if head.version(.Relaxed) != hold.mark && !c.steps.skips(.CheckAfterLook) { return false }
+    }
+    head.mark_used()
+    c.seats[seat].count_hit()
+    true
+}
+
+/// Finds out for certain whether a page is in memory. If it is, pins its frame, so that nobody refills it.
+///
+/// A chain can lead a reader astray, and a page's number is taken out for a moment while we see whether its frame is in
+/// use. Neither can happen while we hold the mutex. This matters because a page that isn't in the file yet would be
+/// reported as damaged if we missed it.
+@cold
+fn Cache.settle<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, want: u64) -> Hold {
+    let hold = c.locked { mut b =>
+        let f = if c.steps.skips(.ConfirmNo) { NONE } else { c.frames.find(page_of(want)) }
+        if f != NONE && c.is_match(c.frames.head(f).holds(.Relaxed), want) {
+            b.frames[f.to_u64()].pins += 1
+            Hold { frame: f, mark: PINNED }
+        } else {
+            b.misses += 1
+            // If another page has this number, what's in the file can't be kept over it. So there's nothing to note.
+            if f == NONE { b.note(seat, page_of(want)) }
+            NOTHING
+        }
+    }
+    if hold.frame != NONE { c.steps.at(.Pinned) }
+    hold
+}
+
+@cold
+fn Cache.unpin<S: Steps + std.Shareable>(c: Cache<S>, f: u32) { c.locked { mut b => b.frames[f.to_u64()].pins -= 1 } }

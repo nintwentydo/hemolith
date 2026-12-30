@@ -1,0 +1,72 @@
+/// Pages whose every word can be checked, and a check that the cache's own lists agree with each other.
+namespace hemolith.cache
+
+@overflow(wrap)
+priv fn mix(n: u64) -> u64 {
+    let x = n + 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x ^ (x >> 31)
+}
+
+/// Word 0 is the version. Every other word depends on the page, its version and its place, so no two pages share one.
+@overflow(wrap)
+priv fn word_of(page: u32, version: u64, i: u64) -> u64 {
+    if i == 0 { version } else { mix(mix(page.to_u64() * 1_000_003 + version) + i) }
+}
+
+priv fn page_bytes(page: u32, version: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(hemolith.pages.PAGE)
+    for i in 0u64..hemolith.pages.WORDS { out.push_u64_le(word_of(page, version, i)) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn page_words(page: u32, version: u64) -> hemolith.pages.PageWords fails { std.NotFound } {
+    hemolith.pages.PageWords.from_bytes(page_bytes(page, version)).get()?
+}
+
+@derive(Copy, Eq, Show)
+priv enum Seen { Nothing, Whole { version: u64 }, Mixed }
+
+/// Reads every `step`th word, and the last one. A page is only whole if they all belong to the same version of `page`.
+@inline
+priv fn check(p: hemolith.pages.PageView, page: u32, step: u64) -> Seen {
+    let version = p.word(0) ?? 0
+    let i: u64 = 1
+    while i < hemolith.pages.WORDS {
+        if (p.word(i) ?? 0) != word_of(page, version, i) { return .Mixed }
+        i += step
+    }
+    if (p.word(hemolith.pages.WORDS - 1) ?? 0) != word_of(page, version, hemolith.pages.WORDS - 1) { return .Mixed }
+    .Whole { version }
+}
+
+/// What's wrong with the cache's own lists while nothing is using it, or nothing.
+priv fn audit<S: Steps + std.Shareable>(c: Cache<S>) -> str {
+    let wrong = c.books.with { mut b =>
+        let wrong = ""
+        let listed: u64 = 0
+        for p in [Place.Free, .Retired, .New, .Main, .Unwritten] {
+            let f = b.first(p)
+            let n: u64 = 0
+            while f != NONE && n <= b.frames.len() {
+                if b.frames[f.to_u64()].place != p { wrong = "a frame is on the wrong list" }
+                let holds = c.frames.head(f).holds(.SeqCst)
+                if p == .Free || p == .Retired {
+                    if holds != EMPTY { wrong = "an unused frame can still be found" }
+                } else if holds == EMPTY || c.frames.find(page_of(holds)) != f { wrong = "a page can't be found, or is there twice" }
+                if c.frames.head(f).version(.SeqCst) % 2 == 1 { wrong = "a frame was left half filled" }
+                if c.is_used(b, f) { wrong = "a frame is in use, and nobody is looking" }
+                f = b.frames[f.to_u64()].after
+                n += 1
+            }
+            if n != b.len(p) { wrong = "a list has the wrong length" }
+            listed += n
+        }
+        if listed != b.frames.len() { wrong = "a frame was lost" }
+        if b.len(.Unwritten) != b.unwritten { wrong = "the count of unwritten pages is wrong" }
+        wrong
+    }
+    for i in 0u64..c.seats.len() { if !c.seats[i].is_empty() { return "a seat still says it's looking" } }
+    wrong
+}
