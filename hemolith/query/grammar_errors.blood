@@ -546,7 +546,7 @@ priv fn after_select(mut p: Parser) -> Stop {
         return match last {
             .From => stop(mut p, .NotSupported, span_of(token), "A select reads from one table. Hemolith has no join. Follow a reference with a dot, or ask about related rows with exists(...).", .None),
             .Limit => limit_pair(mut p),
-            .Where | .Having => stop(mut p, .Expected, span_of(token), "Join conditions with and or or.", .None),
+            .Where | .Having => stop(mut p, .Expected, span_of(token), "Join conditions with and, or with or.", .None),
             _ => unexpected(mut p, "; or the end of the request", []),
         }
     }
