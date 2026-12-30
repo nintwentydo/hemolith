@@ -48,7 +48,7 @@ def tables_from(schema):
         for f in s.fields:
             details = f.details
             if f.type == "decimal":
-                details = int(details[0])
+                details = int(details[0].lstrip("0") or 0)
             elif details:
                 details = tuple(name for name, _ in details)
             table.fields[f.name] = ("row" if f.type == "references" else f.type, details)

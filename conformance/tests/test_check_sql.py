@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 
 from conformance import check_sql
-from conformance.databases import decode, split_statements
+from conformance.databases import decode, split_statements, tables_from
+from conformance.to_sql import translate
 
 SAMPLE = Path(__file__).resolve().parent / "sample"
 
@@ -58,6 +59,14 @@ class CheckSql(unittest.TestCase):
         ]:
             with self.subTest(type=type, raw=raw):
                 self.assertEqual(repr(decode(type, raw)), repr(wanted))
+
+    def test_leading_zeros(self):
+        zeros = "0" * 5000
+        tables = tables_from(f"create table T (n int, d decimal({zeros}2))")
+        self.assertEqual(tables["T"].fields["d"], ("decimal", 2))
+        query = translate(f"select {zeros}1 as a from T where n = $n limit {zeros}3 offset $n", {"n": zeros + "2"}, tables, "sqlite")
+        self.assertIn("limit 3 offset 2", query.sql)
+        self.assertLess(len(query.sql), 300)
 
     def test_statements(self):
         self.assertEqual(split_statements("a ';' ; -- b;\nc \";\";"), ["a ';'", 'c ";"'])

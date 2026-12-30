@@ -140,6 +140,7 @@ class Translator:
 
     def number(self, digits):
         """A number written in the request, or one that travelled as text."""
+        digits = re.sub(r"^(-?)0+(?=\d)", r"\1", digits)       # Python counts leading zeros as digits, and it has a limit.
         whole, _, part = digits.partition(".")
         if not part:
             return self.literal(int(digits))
@@ -344,19 +345,21 @@ class Translator:
         return self.number(a.raw) if a.kind == "text" and a.soft == "param" else a
 
     def arithmetic(self, tree, scope):
-        values = [self.value(tree.first, scope), *(self.value(n, scope) for _, n in tree.rest)]
-        start = 0
+        first, rest = None, tree.rest
         if scope.keys is not None:
+            # A key can be the start of a longer sum. Its own parts might vary in the group, so look for it first.
             for n in range(len(tree.rest) - 1, 0, -1):
-                key = self.key(shape(t.Arithmetic(0, 0, tree.first, tree.rest[:n])), scope)
-                if key:
-                    values[n], start = key, n
+                start = t.Arithmetic(0, 0, tree.first, tree.rest[:n])
+                first = None if self.bare_names(start) & scope.headings.keys() else self.key(shape(start), scope)
+                if first:
+                    rest = tree.rest[n:]
                     break
+        values = [first or self.value(tree.first, scope), *(self.value(n, scope) for _, n in rest)]
         if any(v.kind == "float" for v in values):
             values = [self.become(v, Sql("", "float")) for v in values]
         values = [self.as_number(v) for v in values]
-        result = values[start]
-        for (sign, _), right in zip(tree.rest[start:], values[start + 1:]):
+        result = values[0]
+        for (sign, _), right in zip(rest, values[1:]):
             result = self.sum(sign, result, right)
         return result
 
@@ -463,7 +466,8 @@ class Translator:
         if tree.name == "list":
             return self.list(tree, inner, rows, source)
         if isinstance(tree.args[0], t.Star):
-            return Sql(f"(select count(*) {source})", "int")
+            what = f"distinct {inner.row.code}" if tree.how else "*"
+            return Sql(f"(select count({what}) {source})", "int")
         arg = self.value(tree.args[0], inner)
         if tree.name in ("sum", "avg"):
             arg = self.as_number(arg)
@@ -603,7 +607,8 @@ class Translator:
         return f" limit {limit}" + (f" offset {offset}" if offset is not None else "")
 
     def count_of(self, tree):
-        return int(tree.value if isinstance(tree, t.Literal) else self.params[tree.name])
+        value = tree.value if isinstance(tree, t.Literal) else self.params[tree.name]
+        return int(value.lstrip("0") or 0) if isinstance(value, str) else value
 
     # Graph sources, as a recursive query that carries each route as text
 
