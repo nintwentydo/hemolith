@@ -26,7 +26,7 @@ pub fn Load.add(mut l: Load, s: Session, key: [u8], value: [u8]) needs { std.sys
     if l.store != s.store.id { fail Error.OtherDatabase }
     let added = s.store.with_desk { mut d => try l.loader.add(mut d.space, key, value, mut l.out) }
     if added is .Err(e) { fail page_error(e) }
-    if l.out.len() >= GATHERED { write_loaded(s.store, mut l.out)? }
+    if l.out.len() >= GATHERED { write_loaded(s, mut l.out)? }
 }
 
 /// Finishes a load, and makes it the tree called `tree` in place of whatever was there.
@@ -36,7 +36,7 @@ pub fn Write.take_load(mut w: Write, s: Session, move l: Load, tree: u64) needs 
     let Load { store: id, loader, out } = move l
     if id != s.store.id || w.store != id { fail Error.OtherDatabase }
     let loaded = finish_load(s.store, move loader, mut out)?
-    let written = try write_loaded(s.store, mut out)
+    let written = try write_loaded(s, mut out)
     let reader = s.reader()
     let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
@@ -63,13 +63,14 @@ priv fn finish_load(store: Core, move loader: hemolith.pages.Loader, mut out: Ve
 }
 
 /// Writes finished pages to the file. Nothing points at them yet, and whatever root does later is only written after a flush.
-priv fn write_loaded(store: Core, mut out: Vec<hemolith.pages.NewPage>) needs { std.sys.Fs } fails { Error } {
+priv fn write_loaded(s: Session, mut out: Vec<hemolith.pages.NewPage>) needs { std.sys.Fs } fails { Error } {
     if out.len() == 0 { return }
+    let store = s.store
     let top: u64 = 0
     for p in out { top = std.num.max(top, p.at.page.to_u64() + 1) }
+    store.make_room(top, store.spare_after(.Ordinary))?
     store.file_turn.acquire(1)
     defer store.file_turn.release(1)
-    store.make_room(top, .Ordinary)?
     store.with_desk { mut d => for p in out { hide_page(store, mut d, p.at.page) } }
     let placed = [hemolith.pages.Placed { page: out[i].at.page, bytes: out[i].words.as_view() } for i in 0u64..out.len()]
     hemolith.pages.write_pages(store.data, mut placed) catch { _ => { store.stop(); fail Error.Stopped } }

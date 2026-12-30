@@ -13,16 +13,32 @@ priv fn flush(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { 
 /// How many pages a tidy-up needs for its own list of what's in use, with some to spare.
 priv fn map_pages(pages: u64) -> u64 { 2 * (pages / 65_024 + 1) + 8 }
 
-/// Makes sure the data file has room on the disk for every page before `top`, and that enough stays free.
+/// Makes sure that `count` more pages fit in the data file, before they get their numbers. The caller has the turn.
+///
+/// If there's no room, a tidy-up might make some, because pages that were replaced can't be used again until there's a new root.
+fn Session.room_for(s: Session, count: u64, room: Room) needs { std.sys.Fs } fails { Error } {
+    // New pages always get the lowest numbers that are free, so it's enough to count them.
+    let first = try s.store.make_room(0, count + s.store.spare_after(room))
+    if first is .Err(e) {
+        if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }
+        s.store.make_room(0, count + s.store.spare_after(room))?
+    }
+}
+
+/// How many pages have to stay free after a write. A tidy-up can't work without some, and only a tidy-up gives any back.
+fn Core.spare_after(s: Core, room: Room) -> u64 {
+    let pages = s.with_desk { mut d => d.space.pages() }
+    map_pages(pages) + (if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 })
+}
+
+/// Makes sure the data file has room on the disk for every page before `top`, and for `spare` pages more than are in use now.
 ///
 /// Everything in the log has to fit in the data file later, so a write finds out here that it won't, before it goes in the log.
-fn Core.make_room(s: Core, top: u64, room: Room) needs { std.sys.Fs } fails { Error } {
+fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Error } {
     s.growing.acquire(1)
     defer s.growing.release(1)
-    let keep = if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 }
     let (have, want, full) = s.with_desk { mut d =>
-        let used = d.space.pages() - d.space.free()
-        (d.room, std.num.max(top, used + map_pages(d.space.pages()) + keep), d.no_room_for)
+        (d.room, std.num.max(top, d.space.pages() - d.space.free() + spare), d.no_room_for)
     }
     if want <= have { return }
     let step = std.num.max(s.options.step / hemolith.pages.PAGE, 1)
@@ -97,14 +113,22 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
 ///
 /// The store does this by itself when it's due, so nobody has to call it. If it fails, the database stops.
 pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } {
-    let store = s.store
     let .Some(log) = s.log else { fail Error.Stopped }
-    store.turn.acquire(1)
+    s.store.turn.acquire(1)
     let started = try start_tidy(s, log)
-    store.turn.release(1)
+    s.store.turn.release(1)
     let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
     let .Some(t) = move begun else { return }
     finish_tidy(s, log, move t)?
+}
+
+/// `tidy`, for a write that has the turn and has run out of room. False if there was nothing to do.
+fn Session.tidy_in_turn(s: Session) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(log) = s.log else { return false }
+    let begun = start_tidy(s, log)?
+    let .Some(t) = move begun else { return false }
+    finish_tidy(s, log, move t)?
+    true
 }
 
 /// A tidy-up that's under way. New log records already go to the other file.
@@ -174,18 +198,18 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
     let sealed = seal(store, reader, move parked)?
     // These go straight to the file. If one of the numbers belonged to a page that never got there, that page must not follow it.
     store.with_desk { mut d => for p in sealed.pages { hide_page(store, mut d, p.at.page) } }
-    store.make_room(highest(sealed), .Frees)?
+    // This is what the spare pages are for.
+    store.make_room(highest(sealed), 0)?
     let placed = [hemolith.pages.Placed { page: sealed.pages[i].at.page, bytes: sealed.pages[i].words.as_view() } for i in 0u64..sealed.pages.len()]
     hemolith.pages.write_pages(store.data, mut placed) catch { e => fail page_error(e) }
     store.with_desk { mut d => d.space.publish_map(sealed); d.written += sealed.pages.len() }
     sealed.names
 }
 
-/// Does a tidy-up if enough has piled up, or if there's no room and one would make some.
+/// Does a tidy-up if enough has piled up.
 fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
-    let short = s.store.with_desk { mut d => d.no_room_for != std.u64.MAX && d.newest.number != d.saved.number }
-    if short || log.used() >= s.store.options.log_limit { s.tidy()? }
+    if log.used() >= s.store.options.log_limit { s.tidy()? }
 }
 
 /// Puts a second copy of the newest root in another slot.

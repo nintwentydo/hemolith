@@ -50,14 +50,15 @@ priv struct Going { priv at: u64, priv bytes: Vec<u8> }
 
 /// `now` is what reads show and `safe` is what's flushed. `going` is every write in between, oldest first. `sizes` is every size the
 /// file has had since the last `.Stable` flush, and what it was then.
-priv struct DiskFile { priv locked: bool, priv now: Vec<u8>, priv safe: Vec<u8>, priv going: Vec<Going>, priv sizes: Vec<u64> }
+/// `locked` is whichever open copy of the file has the lock, or 0.
+priv struct DiskFile { priv locked: u64, priv now: Vec<u8>, priv safe: Vec<u8>, priv going: Vec<Going>, priv sizes: Vec<u64> }
 
 /// A name in the folder, and which file it is.
 priv struct Name { priv name: str, priv file: u64 }
 
 /// `folders` is what the folder has held since it was last flushed, oldest first. After a power cut it's any one of those, because
 /// Linux's disk formats keep the order of such changes.
-priv struct DiskState { priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
+priv struct DiskState { priv opened: u64, priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
 
 priv shareable service Drive {
     fn open(path: str, make: bool, fresh: bool) -> i32 fails { std.sys.IoError }
@@ -66,8 +67,9 @@ priv shareable service Drive {
     fn rename(from: str, to: str) fails { std.sys.IoError }
     fn flush_folder() fails { std.sys.IoError }
     /// False if it's locked already.
-    fn lock(file: u64) -> bool
-    fn unlock(file: u64)
+    fn lock(fd: u64) -> bool
+    /// Closing a file lets go of its lock, if this copy has it.
+    fn unlock(fd: u64)
     /// The program died, so nothing is locked any more.
     fn all_let_go()
     /// Which file has this name.
@@ -158,9 +160,9 @@ priv fn out_of_room(quota: bool, why: str) -> std.sys.IoError { std.sys.io(.Othe
 /// What the operation that a test chose to fail says.
 priv fn chosen(f: Faults, why: str) -> std.sys.IoError { if f.says_full { out_of_room(f.quota, why) } else { broken(why) } }
 
-priv fn blank_disk() -> DiskState { DiskState { files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
+priv fn blank_disk() -> DiskState { DiskState { opened: 0, files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
 
-priv fn blank_file() -> DiskFile { DiskFile { locked: false, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>(), sizes: [0] } }
+priv fn blank_file() -> DiskFile { DiskFile { locked: 0, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>(), sizes: [0] } }
 
 priv fn leaf(path: str) -> str { if path.starts_with("/db/") { path[4..path.len()].clone() } else { path.clone() } }
 
@@ -201,7 +203,8 @@ priv layer DriveState(): Drive {
             }
         }
         let .Some(file) = got else { fail std.sys.io(if fresh { .Exists } else { .NotFound }, path) }
-        1000 + file.to_i32()
+        let copy = std.sync.Shared.with_mutex(disk) { mut d => d.opened += 1; d.opened }
+        1000 + (copy * MOST_FILES + file).to_i32()
     }
     fn exists(path: str) -> bool { std.sync.Shared.with_mutex(disk) { mut d => found(d, path).is_some() } }
     fn find(name: str) -> u64 { (std.sync.Shared.with_mutex(disk) { mut d => found(d, name) }) ?? std.u64.MAX }
@@ -228,9 +231,9 @@ priv layer DriveState(): Drive {
         }
         if !ok { fail broken("flush of the folder") }
     }
-    fn lock(file: u64) -> bool { std.sync.Shared.with_mutex(disk) { mut d => let was = d.files[file].locked; d.files[file].locked = true; !was } }
-    fn all_let_go() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.locked = false } } }
-    fn unlock(file: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].locked = false } }
+    fn lock(fd: u64) -> bool { std.sync.Shared.with_mutex(disk) { mut d => let ok = d.files[fd % MOST_FILES].locked == 0; if ok { d.files[fd % MOST_FILES].locked = fd }; ok } }
+    fn all_let_go() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.locked = 0 } } }
+    fn unlock(fd: u64) { std.sync.Shared.with_mutex(disk) { mut d => if d.files[fd % MOST_FILES].locked == fd { d.files[fd % MOST_FILES].locked = 0 } } }
     fn size(file: u64) -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].now.len() } }
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         let part: Option<Vec<u8>> = std.sync.Shared.with_mutex(disk) { mut d =>
@@ -311,7 +314,7 @@ priv layer DriveState(): Drive {
     fn counts() -> Counts { std.sync.Shared.with_mutex(disk) { mut d => d.counts } }
     fn cut(seed: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>
-            for i in 0u64..d.files.len() { cut_file(mut d.files[i], seed + i * 8 * 977); d.files[i].locked = false }
+            for i in 0u64..d.files.len() { cut_file(mut d.files[i], seed + i * 8 * 977); d.files[i].locked = 0 }
             let last = d.folders.swap_remove(match seed % 8 { 0 => 0, 1 => d.folders.len() - 1, _ => stir(seed * 13) % d.folders.len() }) ?? Vec.new<Name>()
             d.folders = [last]
             d.faults = Faults {}
@@ -323,7 +326,7 @@ priv layer DriveState(): Drive {
     fn wait_for_hold() { begun.wait() }
     fn let_go() { gone.count_down() }
     fn replace(file: u64, bytes: [u8]) {
-        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { locked: false, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>(), sizes: [bytes.len] } }
+        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { locked: 0, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>(), sizes: [bytes.len] } }
     }
 }
 
@@ -335,7 +338,10 @@ priv fn note_size(mut f: DiskFile) {
 /// Whether the data file has had enough. It's always the first file that was made after the lock.
 priv fn dying(d: DiskState, file: u64) -> bool { d.faults.dies != 0 && file == 1 && d.counts.edges >= d.faults.dies }
 
-priv fn slot_of(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
+/// Each time a file is opened it gets its own number, which also says which file it is.
+priv const MOST_FILES: u64 = 64
+priv fn number_of(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
+priv fn slot_of(fd: std.os.Fd) -> u64 { number_of(fd) % MOST_FILES }
 
 /// The store's own file calls, answered by the pretend disk.
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
@@ -344,13 +350,13 @@ priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
     fn remove(path: str) fails { std.sys.IoError } { Drive.remove(path)? }
     fn rename(from: str, to: str) fails { std.sys.IoError } { Drive.rename(from, to)? }
     fn make_dir_all(path: str) fails { std.sys.IoError } { let _ = path }
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { let _ = how; if !Drive.lock(slot_of(fd)) { fail std.sys.io(.WouldBlock, "lock") } }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { let _ = how; if !Drive.lock(number_of(fd)) { fail std.sys.io(.WouldBlock, "lock") } }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { Drive.size(slot_of(fd)) }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { Drive.read_at(slot_of(fd), at, len, mut into)? }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { Drive.write_at(slot_of(fd), at, bytes)? }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { Drive.truncate(slot_of(fd), len)? }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { Drive.flush(slot_of(fd), how)? }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { let _ = dir; Drive.flush_folder()? }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { Drive.unlock(slot_of(fd)); let _ = std.os.into_raw(move fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { Drive.unlock(number_of(fd)); let _ = std.os.into_raw(move fd) }
     ..
 }

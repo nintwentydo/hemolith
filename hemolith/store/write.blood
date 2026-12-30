@@ -161,15 +161,7 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
     let Write { store, inner, base, .. } = move w
     if store != s.store.id { fail Error.OtherDatabase }
     let done = try hand_in(s, move inner, base, time, record, room)
-    let logged = match done {
-        .Ok(n) => n,
-        .Err(e) => {
-            // What's been freed since the last tidy-up only counts once there's another.
-            if e == Error.DiskFull { s.tidy() ?? {} }
-            fail e
-        },
-    }
-    s.wait_for(logged)?
+    s.wait_for(done?)?
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
     s.tidy_if_due() ?? {}
 }
@@ -183,8 +175,9 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
     let Write { store: id, inner, base, .. } = move w
     if id != s.store.id { fail Error.OtherDatabase }
     defer s.store.turn.release(1)
+    s.room_for(inner.pages() + FEW, .Ordinary)?
     let sealed = seal(s.store, s.reader(), move inner)?
-    let placed = try { s.store.make_room(highest(sealed), .Ordinary)?; put_pages(s, sealed)? }
+    let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed)? }
     if placed is .Err(e) { undo(s.store, sealed); fail e }
     s.save_now(base, move sealed)?
 }
@@ -224,29 +217,38 @@ fn Session.wait_for(s: Session, logged: u64) needs { std.sys.Fs } fails { Error 
     s.store.publish(logged)
 }
 
+/// The tree of names changes while a write gets its page numbers. That's nearly always this few pages, and if it's more, the write
+/// is only refused a little early on a full disk.
+priv const FEW: u64 = 8
+
 /// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it.
 fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
     let store = s.store
     defer store.turn.release(1)
     let .Some(log) = s.log else { fail Error.Stopped }
+    s.room_for(inner.pages() + FEW, room)?
     let sealed = seal(store, s.reader(), move inner)?
     let logged = try {
-        store.make_room(highest(sealed), room)?
+        store.make_room(highest(sealed), store.spare_after(room))?
         put_pages(s, sealed)?
-        append(log, time, record, room)?
+        append(s, log, time, record, room)?
     } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
     store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
     logged
 }
 
-priv fn append(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
-    let got = if room == .Frees { try log.append_freeing(time, record) } else { try log.append(time, record) }
-    match got {
+/// If the log's file is full and can't grow, a tidy-up moves on to the other one.
+priv fn append(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+    let first = try append_once(log, time, record, room)
+    match first {
         .Ok(n) => n,
-        .Err(.DiskFull) => fail Error.DiskFull,
-        .Err(.Stopped) => fail Error.Stopped,
-        .Err(e) => fail Error.Log { error: e },
+        .Err(e) => { if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }; append_once(log, time, record, room)? },
     }
+}
+
+priv fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+    let got = if room == .Frees { try log.append_freeing(time, record) } else { try log.append(time, record) }
+    match got { .Ok(n) => n, .Err(e) => fail log_error(e) }
 }
 
 /// One more than the highest page number a write got.

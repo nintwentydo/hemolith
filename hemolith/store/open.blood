@@ -157,7 +157,7 @@ priv fn replay_some<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mu
     let Write { inner, .. } = move w
     let .Some(logged) = last else { return false }
     let sealed = seal(s.store, s.reader(), move inner)?
-    s.store.make_room(highest(sealed), .Frees)?
+    s.store.make_room(highest(sealed), s.store.spare_after(.Frees))?
     put_pages(s, sealed)?
     s.store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
     s.store.publish(logged)

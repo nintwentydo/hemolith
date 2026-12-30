@@ -4,7 +4,7 @@ namespace hemolith.store
 /// Small files, so that tests switch, grow and fill them often.
 priv fn small() -> Options {
     Options {
-        cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 16_384, log_limit: 65_536,
+        cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 65_536, log_limit: 65_536,
         log: hemolith.log.Options { first_size: 32_768, step: 12_288, kept_back: 8192, pending_limit: 20_480 },
     }
 }
