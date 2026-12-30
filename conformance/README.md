@@ -20,7 +20,7 @@ The first four have `--help`. `generate.py` makes the same cases every time, so 
 
 ## Checking a Blood program
 
-Give any of these a command that starts your program:
+Give either of these a command that starts your program:
 
 ```sh
 python3 conformance/run.py --target "path/to/program" --allow-not-built
