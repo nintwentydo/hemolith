@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Checks that the Blood library and the Python client read every answer the same, and read it right.
+
+    same_answers.py                   with the Blood driver
+    same_answers.py --driver stub     with the driver written in Python, which has to pass too
+    same_answers.py --only odd        only the checks with this in their name
+    same_answers.py --mistakes        plants mistakes in the Python driver, and fails if nothing notices
+
+Values go to the stand-in and back through both clients, and are compared with what was sent. Then a small server
+sends answers that the stand-in never would. Both have to read the good ones the same, and refuse the bad ones.
+"""
+
+import argparse
+import json
+import math
+import random
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as clock_time
+from decimal import Decimal
+
+import typed
+from programs import STUB, BadLine, Driver, add_arguments, ready
+from typed import Choice, Json, RowId, Typed
+
+from answers import order
+from client import Server
+
+ID = "019b7e00-0000-7000-8000-000000000001"
+
+
+def same(a, b):
+    """The same value and the same type, down to a decimal's places and a float's bits."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, Decimal):
+        return a.as_tuple() == b.as_tuple()
+    if isinstance(a, float):
+        return struct.pack("<d", a) == struct.pack("<d", b)
+    return a == b
+
+
+# --- Values, as (how to send it, the type it comes back as, the value it has to be) ------------------
+
+
+def whole_numbers(rng):
+    edges = [0, 1, -1, *(s * (2**p + d) for s in (1, -1) for p in (31, 32, 52, 53, 62) for d in (-1, 0, 1)), 2**63 - 1, 2**63 - 2, -(2**63), -(2**63) + 1]
+    for n in edges + [rng.randrange(-(2**63), 2**63) >> rng.randrange(63) for _ in range(1500)]:
+        yield str(n), "int", n
+        yield f'{{"int":"{n}"}}', "int", n
+
+
+def decimals(rng):
+    texts = ["0", "0.0", "0.00", "5", "5.0", "5.00", "-5.10", "0.1", "0.10", "1000", "1000.000", "79228162514264337593543950335", "-79228162514264337593543950335",
+             "7.9228162514264337593543950335", "0.0000000000000000000000000001", "0.1000000000000000055511151231", "9007199254740993.1", "0.30000000000000004"]
+    for _ in range(2000):
+        digits, places = str(rng.randrange(10 ** rng.randint(1, 28))), rng.randint(0, 28)
+        digits = digits.rjust(places + 1, "0")
+        texts.append(digits[:-places] + "." + digits[-places:] if places else digits)
+    for text in texts:
+        for signed in (text, "-" + text) if text.strip("0.") and not text.startswith("-") else (text,):
+            yield f'{{"decimal":"{signed}"}}', "decimal", Decimal(signed)
+            if "." in signed:
+                yield signed, "decimal", Decimal(signed)
+
+
+def floats(rng):
+    numbers = [0.0, 0.1, 0.1 + 0.2, 0.3, 5.0, 1e15, 1e16, 1e17, 1e21, 1e22, 1e23, 5e-324, 1e-323, 2.2250738585072014e-308, 2.225073858507201e-308,
+               1.7976931348623157e308, 1.7976931348623155e308, 2.0**53, 2.0**53 + 2, 1 / 3, 1e-5, 1e-7, 123456.789]
+    for x in list(numbers):
+        if x < 1.7e308:
+            numbers += [math.nextafter(x, math.inf), math.nextafter(x, 0.0)]
+    while len(numbers) < 2500:
+        x = struct.unpack("<d", rng.randbytes(8))[0]
+        if math.isfinite(x):
+            numbers.append(x)
+    for x in numbers:
+        for signed in (x, -x):
+            yield f'{{"float":{signed!r}}}', "float", signed or 0.0        # Hemolith has one zero.
+
+
+def some_text(rng):
+    scripts = ["Dvořák naïve Ångström", "Ελληνικά", "Русский", "日本語 中文 한국어", "עברית mixed אבג 123", "العربية مع English", "ไทย हिन्दी தமிழ்", "🇦🇺👩‍👩‍👧‍👦👍🏽🏴󠁧󠁢󠁥󠁮󠁧󠁿", "e\u0301 e\u0308\u0323 é",
+               "\u202eabc\u202c \u2066x\u2069 \u200e\u200f\u061c", "a\u2028b\u2029c", "\ufeffx\ufeff", "\ufffd\ufffe\uffff\U0010ffff", "'single' ''two'' \"double\" `back` ‘curly’ “curly”",
+               "\\ \\\\ \\n \\u0041 \\\" /\\/", "null", "true", "5", "5.0", "2026-12-31", "{}", "[1]", " ", "\t", "\r\n", "", "x" * 100_000, "é" * 50_000, "\\" * 5_000, '"' * 5_000]
+    texts = scripts + [chr(c) for c in range(0x100)] + [f"a{chr(c)}b" for c in range(0x20)] + ["".join(map(chr, range(0x20)))]
+    for _ in range(1000):
+        texts.append("".join(chr(rng.choice([rng.randrange(0x80), rng.randrange(0x80), rng.randrange(0x80, 0xd800), rng.randrange(0xe000, 0x110000)])) for _ in range(rng.randrange(40))))
+    return texts
+
+
+def text(rng):
+    for t in some_text(rng):
+        yield json.dumps(t, ensure_ascii=rng.random() < 0.5), "text", t
+        yield f'{{"text":{json.dumps(t, ensure_ascii=False)}}}', "text", t
+        if len(t) < 200:
+            yield f'{{"enum":{json.dumps(t)}}}', "enum", Choice(t)
+
+
+def times(rng):
+    days = [date(1, 1, 1), date(1, 12, 31), date(9999, 12, 31), date(1969, 12, 31), date(1970, 1, 1), date(2000, 2, 29), date(1900, 2, 28), date(1900, 3, 1), date(2024, 2, 29), date(2026, 12, 31)]
+    days += [date.fromordinal(rng.randrange(1, date.max.toordinal() + 1)) for _ in range(1000)]
+    clocks = [clock_time(0), clock_time(23, 59, 59, 999_999), clock_time(0, 0, 0, 1), clock_time(9, 30, 0, 500_000), clock_time(12, 0, 0, 100), clock_time(12, 0, 0, 120_000)]
+    clocks += [clock_time(rng.randrange(24), rng.randrange(60), rng.randrange(60), rng.choice([0, rng.randrange(1_000_000), rng.randrange(1000) * 1000])) for _ in range(1000)]
+    for d in days:
+        yield f'{{"date":"{d}"}}', "date", d
+    for c in clocks:
+        yield f'{{"time":"{c}"}}', "time", c
+    for d, c in zip(days, clocks * 2):
+        when = datetime.combine(d, c, timezone.utc)
+        yield f'{{"timestamp":"{when.isoformat().replace("+00:00", "Z")}"}}', "timestamp", when
+        try:
+            away = when.astimezone(timezone(timedelta(minutes=rng.randrange(-14 * 60, 14 * 60 + 1))))
+        except OverflowError:
+            continue
+        yield f'{{"timestamp":"{away.isoformat()}"}}', "timestamp", when
+
+
+def everything_else(rng):
+    yield "null", "null", None
+    yield "true", "boolean", True
+    yield '{"boolean":false}', "boolean", False
+    for b in [b"", b"\0", bytes(range(256)), *(rng.randbytes(rng.randrange(60)) for _ in range(200))]:
+        yield f'{{"bytes":"{b.hex()}"}}', "bytes", b
+    yield f'{{"id":"{ID}"}}', "id", RowId(ID)
+    yield f'{{"table":"Post","id":"{ID}"}}', "table_and_id", RowId(ID, "Post")
+    documents = ['{"b": 1.10, "a": [1e300, 9223372036854775807, "\\u00e9"], "A": null}', "[]", "{}", '""', '"x"', "5", "-0.0", "1.0", "1E+2", "true", "[ 1 , 2 ]", '{"":{"":[]}}',
+                 "[" * 100 + "]" * 100, '["]","}","\\"","\\\\"]', '"\u2028😀"', '{"x":"\\ud83d\\ude00"}']
+    for d in documents:
+        yield f'{{"json":{d}}}', "json", Json(d)
+
+
+GROUPS = [whole_numbers, decimals, floats, text, times, everything_else]
+
+
+class Both:
+    """Asks both clients the same thing."""
+
+    def __init__(self, port, password, command, folder, **settings):
+        self.python = Typed(port, "ann", password)
+        self.blood = Driver(command, f"127.0.0.1:{port}", "ann", password, folder, tries=2, first_wait_ms=1, longest_wait_ms=1, **settings)
+        self.failures, self.count = [], Counter()
+
+    def fail(self, text):
+        self.failures.append(text)
+
+    def ask(self, body, do="read"):
+        """What each client made of it: an answer, or why there isn't one."""
+        found = []
+        try:
+            found.append(self.python.whole(body.encode()))
+        except (typed.Unsure, typed.NotRun, typed.Refused) as e:
+            found.append(e)
+        try:
+            said = self.blood.ask(do, body)
+        except BadLine as e:        # It never sent this one.
+            return [*found, e]
+        try:
+            found.append(said.answer if said.outcome == "worked" and said.answer_text else said)
+        except typed.Bad as e:
+            self.fail(f"The driver wrote an answer that can't be read, because {e}: {said}")
+            found.append(said)
+        return found
+
+    def close(self):
+        self.python.close()
+        code = self.blood.close()
+        if code:
+            self.fail(f"The driver ended with {code}")
+
+
+def check_values(both, rng):
+    for group in GROUPS:
+        values = list(group(rng))
+        # All kinds of names and sizes of request.
+        while values:
+            some, values = values[:100], values[100:]
+            body = '{"database":"shop","query":"select echo","parameters":{' + ",".join(f'"p{i}":{sent}' for i, (sent, _, _) in enumerate(some)) + "}}"
+            for who, answer in zip(("Python", "Blood"), both.ask(body, "read" if rng.random() < 0.7 else "read_each")):
+                if not isinstance(answer, typed.Whole):
+                    both.fail(f"{who} has no answer for {group.__name__}: {str(answer)[:300]} for {body[:300]}")
+                    continue
+                if len(answer.rows) != 1 or [(c.name, c.type) for c in answer.columns] != [(f"p{i}", kind) for i, (_, kind, _) in enumerate(some)]:
+                    both.fail(f"{who} has other columns for {group.__name__}: {str(answer.columns)[:300]}")
+                    continue
+                for (sent, kind, want), got in zip(some, answer.rows[0], strict=True):
+                    both.count[f"{group.__name__.replace('_', ' ')} ({who})"] += 1
+                    if not same(got, want):
+                        both.fail(f"{who}: {sent[:200]} came back as {got!r:.200}, and it should be {want!r:.200}")
+
+
+def check_shapes(both, rng):
+    types = (RowId, str, Decimal, date.fromisoformat, Choice, int)
+    for n in (1, 2, 1_000, 3_000, 20_000):
+        want = [tuple(make(v) for make, v in zip(types, order(i))) for i in range(n)]
+        for do in ("read", "read_each"):
+            for who, got in zip(("Python", "Blood"), both.ask(f'{{"database":"shop","query":"select rows {n}"}}', do)):
+                both.count[f"rows ({who})"] += n
+                if not isinstance(got, typed.Whole) or got.changed or not same(got.rows, want):
+                    both.fail(f"{who} has {n} rows wrong with {do}: {str(got)[:300]}")
+    lists = typed.Whole([typed.Column("numbers", "list(int)"), typed.Column("lines", "list(text, decimal(2), list(boolean))")],
+                        [([1, 2, 3], [("bolt", Decimal("12.50"), [True])])], 0)
+    references = typed.Whole([typed.Column("about", "table_and_id")], [(RowId(ID, "Post"),), (RowId(ID, hidden=True),)], 0)
+    names = [f"{c} name" for c in ("é", "日", '"', "\\", "\u2028", "")]
+    kinds = [("5", "int"), ("5.0", "decimal"), ('"x"', "text to match"), ('{"text":"x"}', "text"), ('{"date":"2026-12-31"}', "date"), ("null", "null")]
+    body = '{"database":"shop","query":"select parameters","parameters":{' + ",".join(f"{json.dumps(n)}:{k}" for n, (k, _) in zip(names, kinds)) + "}}"
+    listed = typed.Whole([typed.Column("name", "text"), typed.Column("type", "text")], [(n, k) for n, (_, k) in zip(names, kinds)], 0)
+    for asked, want in (('{"database":"shop","query":"select lists"}', lists), (f'{{"database":"shop","query":"select references {ID}"}}', references), (body, listed)):
+        for who, got in zip(("Python", "Blood"), both.ask(asked)):
+            both.count[f"other answers ({who})"] += 1
+            if not isinstance(got, typed.Whole) or got.columns != want.columns or not same(got.rows, want.rows):
+                both.fail(f"{who}: {asked[:100]} gave {got}, and it should be {want}")
+
+
+# JSON that an app couldn't read back whole. It has to be refused, by the server or before it's even sent.
+LOSSY = [("json_name_twice", ['{"a":1,"a":2}', '{"b":[{"a":1,"\\u0061":1}]}']), ("json_int_too_big", ["9223372036854775808", "[-9223372036854775809]"]),
+         ("json_too_many_digits", ["1e400", "0.12345678901234567890", "[1e-400]"])]
+
+
+def check_lossy_json(both):
+    for code, documents in LOSSY:
+        for document in documents:
+            body = f'{{"database":"shop","query":"select echo","parameters":{{"j":{{"json":{document}}}}}}}'
+            python, blood = both.ask(body)
+            both.count["JSON that would lose something"] += 1
+            if not isinstance(python, typed.Refused) or python.code != code:
+                both.fail(f"The server should refuse {document} with {code}, and it gave {python}")
+            if isinstance(blood, typed.Whole) or getattr(blood, "outcome", "refused") != "refused":
+                both.fail(f"Blood should refuse {document}, and it gave {str(blood)[:300]}")
+
+
+# --- Answers the stand-in never sends ----------------------------------------------------------------
+
+
+@dataclass
+class Case:
+    """One reply, and what it has to be read as: a `Whole`, the code of a refusal, or None if nobody may take it for an answer."""
+
+    name: str
+    reply: bytes
+    want: object = None
+    pieces: int = 0         # Send this many bytes at a time.
+    cut: bool = False       # Close the connection after it.
+    named: bool = True
+    says: str = ""          # What the message has to have in it.
+    code: str = ""          # What the Blood client has to call it, after one try, because another can't help.
+
+
+def reply(body, status=200, *headers):
+    body = body if isinstance(body, bytes) else body.encode()
+    return b"\r\n".join([b"HTTP/1.1 %d OK" % status, b"Content-Type: application/json", b"Content-Length: %d" % len(body), *headers]) + b"\r\n\r\n" + body
+
+
+def chunked(body, size, extra=b"", ending=b"0\r\n\r\n"):
+    body = body if isinstance(body, bytes) else body.encode()
+    parts = [body[i:i + size] for i in range(0, len(body), size)]
+    return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + b"".join(b"%x%b\r\n%b\r\n" % (len(p), extra, p) for p in parts) + ending)
+
+
+def one_value(kind, value):
+    return f'{{"columns":[{{"name":"a","type":{json.dumps(kind)}}}],"rows":[[{value}]],"changed":0,"complete":true}}'
+
+
+def one(kind, value):
+    return typed.Whole([typed.Column("a", kind)], [(value,)], 0)
+
+
+GOOD = [
+    ("int", "5", 5), ("int", '"9007199254740992"', 2**53), ("int", "-9007199254740991", 1 - 2**53), ("int", '"-9223372036854775808"', -(2**63)), ("int", "null", None),
+    ("decimal(2)", '"-12.50"', Decimal("-12.50")), ("decimal(0)", '"12"', Decimal(12)), ("decimal", '"0.0000000000000000000000000001"', Decimal("1E-28")),
+    ("float", "5", 5.0), ("float", "1E5", 1e5), ("float", "1e-7", 1e-7), ("float", "5e-324", 5e-324), ("float", "0.1000000000000000055511151231257827", 0.1), ("float", "0", 0.0),
+    ("text", '"\\u0041\\ud83d\\ude00\\/\\b\\f\\n\\r\\t\\"\\\\"', 'A😀/\b\f\n\r\t"\\'), ("text", '""', ""), ("text", "null", None), ("enum", '"open"', Choice("open")),
+    ("boolean", "false", False), ("bytes", '"00ff"', b"\0\xff"), ("bytes", '""', b""), ("date", '"0001-01-01"', date(1, 1, 1)), ("time", '"09:30:00.5"', clock_time(9, 30, 0, 500_000)),
+    ("timestamp", '"9999-12-31T23:59:59.999999Z"', datetime.max.replace(tzinfo=timezone.utc)), ("id", f'"{ID}"', RowId(ID)), ("table_and_id", f'{{"table":"Post","id":"{ID}"}}', RowId(ID, "Post")),
+    ("table_and_id", f'{{"table":null,"id":"{ID}"}}', RowId(ID, hidden=True)), ("table_and_id", "null", None),
+    ("list(id, table_and_id)", f'[["{ID}",{{"table":null,"id":"{ID}"}}]]', [(RowId(ID), RowId(ID, hidden=True))]),
+    ("list(int)", "[]", []), ("list(int)", "[1,null,3]", [1, None, 3]), ("list(int, text)", '[[1,"a"],[2,null]]', [(1, "a"), (2, None)]), ("null", "null", None),
+    ("list(list(list(int), text))", '[[[[1],"a"],[[],"b"]],[]]', [[([1], "a"), ([], "b")], []]), ("list(json)", '[{"a":[1,2]},[ ]]', [Json('{"a":[1,2]}'), Json("[ ]")]),
+    ("json", '{"a": 1.10, "A" : 1e300, "b":[ ]}', Json('{"a": 1.10, "A" : 1e300, "b":[ ]}')), ("json", '"]}\\""', Json('"]}\\""')),
+]
+BAD = [
+    ("int", "5.5"), ("int", "true"), ("int", '"abc"'), ("int", '"9223372036854775808"'), ("int", '"-9223372036854775809"'), ("int", "[5]"), ("int", '""'), ("int", '" 9007199254740993"'),
+    ("decimal(2)", '"12.5"'), ("decimal(2)", '"12.500"'), ("decimal(2)", "12.50"), ("decimal", '"NaN"'), ("decimal", '""'), ("decimal", '"1,5"'),
+    ("float", '"0.1"'), ("float", "1e999"), ("float", "true"), ("text", "5"), ("text", "{}"), ("text", "true"), ("enum", "5"), ("boolean", "0"), ("boolean", '"true"'),
+    ("bytes", '"0"'), ("bytes", '"zz"'), ("bytes", "0"), ("date", '"2026-02-30"'), ("date", '"2026-1-1"'), ("date", '"2025-02-29"'), ("date", "20261231"), ("time", '"25:00:00"'), ("time", '"09:30:00.1234567"'),
+    ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", f'{{"table":"Post","id":"{ID}"}}'), ("table_and_id", f'"{ID}"'), ("table_and_id", '{"table":"Post"}'), ("table_and_id", f'{{"id":"{ID}"}}'),
+    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("table_and_id", '{"table":null}'), ("table_and_id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
+    ("text", '"a\nb"'), ("text", '"\\x41"'), ("text", '"\\u00"'), ("text", '"\\ud83d"'), ("text", '"\\ude00\\ud83d"'), ("text", '"a'), ("int", "05"), ("int", "+5"), ("int", "NaN"), ("float", "Infinity"),
+    ("float", ".5"), ("float", "5."), ("json", "[1,]"), ("json", "{a:1}"), ("json", "nul"), ("json", ""), ("json", "'a'"), ("json", "[1}"), ("text", "'a'"),
+]
+# The page doesn't say, so either is fine. But whoever takes it has to get this value.
+UNCLEAR = [
+    ("int", '"5"', 5), ("int", "9007199254740993", 2**53 + 1), ("int", "5.0", 5), ("int", "5e0", 5), ("int", "-0", 0), ("float", "-0.0", 0.0), ("float", "1e-400", 0.0), ("decimal(2)", '"-0.00"', Decimal("0.00")),
+    ("decimal", '"1e5"', Decimal(100_000)),
+    ("decimal(2)", '"012.50"', Decimal("12.50")), ("bytes", '"00FF"', b"\0\xff"), ("time", '"09:30:00.500"', clock_time(9, 30, 0, 500_000)), ("time", '"09:30"', clock_time(9, 30)),
+    ("timestamp", '"2026-12-31T09:30:00+11:00"', datetime(2026, 12, 30, 22, 30, tzinfo=timezone.utc)), ("id", f'"{ID.upper()}"', RowId(ID)), ("list(int,text)", '[[1,"a"]]', [(1, "a")]),
+    ("decimal( 2 )", '"12.50"', Decimal("12.50")), ("json", '{"a":1,"a":2}', Json('{"a":1,"a":2}')), ("json", "1e999", Json("1e999")),      # The server never saves these two.
+]
+
+SMALL = '{"columns":[{"name":"number","type":"int"},{"name":"cost","type":"decimal(2)"}],"rows":[[1,"12.50"],[2,null]],"changed":0,"complete":true}'
+SMALL_READ = typed.Whole([typed.Column("number", "int"), typed.Column("cost", "decimal(2)")], [(1, Decimal("12.50")), (2, None)], 0)
+CHANGE = '{"changed":3,"complete":true}'
+
+
+def spaced(text):
+    """Every kind of space between everything."""
+    out, inside, i = "", False, 0
+    for found in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{},:]|[^\s"\[\]{},:]+', text):
+        out += " \t\r\n"[i % 4] + " " + found[0]
+        i += 1
+    return out + "\n \t"
+
+
+def escaped(text):
+    """Every character of every text as an escape."""
+    def swap(found):
+        units = found[1].encode("utf-16-be")
+        return '"' + "".join(f"\\u{units[i]:02x}{units[i + 1]:02X}" for i in range(0, len(units), 2)) + '"'
+    return re.sub(r'"([^"\\]*)"', swap, text)
+
+
+def cases():
+    for kind, text, value in GOOD:
+        yield Case(f"{kind} {text}", reply(one_value(kind, text)), one(kind, value))
+        yield Case(f"{kind} {text}, spaced", reply(one_value(kind, text) if kind == "json" or "json" in kind else spaced(one_value(kind, text))), one(kind, value))
+    for kind, text in BAD:
+        yield Case(f"{kind} {text}", reply(one_value(kind, text)))
+    for kind in ("money", "vector(3)", "list(int, money)"):
+        yield Case(f"a type from later, {kind}", reply(one_value(kind, "null")), says=kind, code="unknown_column_type")
+    for i in range(1, len(SMALL) + 1):
+        yield Case(f"chunks of {i}", chunked(SMALL, i), SMALL_READ, pieces=i % 7 + 1 if i < 20 else 0)
+    whole = chunked(SMALL, 50)
+    for at in range(1, len(whole)):
+        # The last two bytes only end a list of trailers that isn't there, so a client may take it without them.
+        yield Case(f"cut after {at} bytes of a chunked reply", whole[:at], None if at < len(whole) - 2 else ("either", SMALL_READ), cut=True)
+    whole = reply(SMALL)
+    for at in range(1, len(whole)):
+        yield Case(f"cut after {at} bytes of a plain reply", whole[:at], cut=True)
+    for at in range(len(SMALL)):
+        yield Case(f"only the first {at} bytes, in whole HTTP", reply(SMALL[:at]))
+    many = one("text", None)
+    many.rows = [(f"é{i}😀",) for i in range(5_000)]
+    text = '{"columns":[{"name":"a","type":"text"}],"rows":[' + ",".join(json.dumps([v], ensure_ascii=i % 2 == 0) for i, (v,) in enumerate(many.rows)) + '],"changed":0,"complete":true}'
+    for size in (1, 7, 1_000, 65_536):
+        yield Case(f"many rows in chunks of {size}", chunked(text, size), many)
+    long = "é\\\"" * 400_000
+    yield Case("a row of 2 MB", chunked(one_value("text", json.dumps(long, ensure_ascii=False)), 9_999), one("text", long))
+    yield Case("one byte at a time", chunked(SMALL, 9), SMALL_READ, pieces=1)
+    yield Case("escapes for everything", reply(escaped(SMALL)), SMALL_READ)
+    yield Case("spaces between everything", reply(spaced(SMALL)), SMALL_READ)
+    # The driver sends this as a read, so a change can't be the answer. The Python client doesn't know what it's asking.
+    yield Case("only a change", reply(CHANGE), typed.Whole(None, None, 3), code="bad_answer")
+    none = SMALL.replace('[1,"12.50"],[2,null]', "")
+    yield Case("no rows", reply(none), typed.Whole(SMALL_READ.columns, [], 0))
+    unknown = '"new":{"complete":false,"rows":[[1]],"a":"\\"}"}'
+    yield Case("an unknown field first", reply("{" + unknown + "," + SMALL[1:]), SMALL_READ)
+    yield Case("an unknown field before changed", reply(SMALL.replace('"changed"', unknown + ',"changed"')), SMALL_READ)
+    yield Case("an unknown field before complete", reply(SMALL.replace('"complete"', unknown + ',"complete"')), SMALL_READ)
+    yield Case("an unknown field of a column", reply(SMALL.replace('"name":"cost"', '"new":[1,{"type":"int"}],"name":"cost"')), SMALL_READ)
+    yield Case("unclear: no request name", reply(SMALL), ("either", SMALL_READ), named=False)
+    yield Case("other headers", reply(SMALL, 200, b"X-New:", b"x-other:   a b \t", b"Via: 1.1 proxy"), SMALL_READ)
+    yield Case("a wait first", b"HTTP/1.1 100 Continue\r\n\r\n" + reply(SMALL), SMALL_READ)
+    yield Case("chunks with extras", chunked(SMALL, 10, b";a=b"), SMALL_READ)
+    yield Case("the end with a trailer", chunked(SMALL, 10, ending=b"0\r\nX-Sum: 5\r\n\r\n"), SMALL_READ)
+    yield Case("big hex", chunked(SMALL, 60).replace(b"\r\n3c\r\n", b"\r\n03C\r\n"), SMALL_READ)
+    # Not one of these is an answer.
+    for name, old, new in (
+            ("rows twice", '"changed"', '"rows":[],"changed"'), ("columns twice", '"rows"', '"columns":[],"rows"'), ("complete twice", "true}", 'true,"complete":true}'),
+            ("changed twice", '"complete"', '"changed":0,"complete"'), ("a column's name twice", '"name":"cost"', '"name":"cost","name":"cost"'), 
+            ("the same field with an escape", '"changed"', '"\\u0072ows":[],"changed"'), ("complete false", "true}", "false}"), ("complete as text", "true}", '"true"}'), ("no complete", ',"complete":true', ""),
+            ("complete first", '{"columns"', '{"complete":true,"columns"'), ("something after complete", "true}", 'true,"new":1}'), ("no changed", '"changed":0,', ""), ("a short row", '[1,"12.50"]', "[1]"),
+            ("a long row", '[2,null]', "[2,null,null]"), ("an empty row", "[2,null]", "[]"), ("a row that isn't one", "[2,null]", "2"), ("a missing row", "[2,null]", "null"), ("rows without columns", '"columns"', '"new"'),
+            ("columns without rows", '"rows"', '"new"'), ("a comma too many", "[2,null]", "[2,null],"), ("a comma in a row", "[2,null]", "[2,null,]"), ("no comma", "],[2", "][2"), ("a column without a type", ',"type":"int"', ""),
+            ("changed below 0", '"changed":0', '"changed":-1'), ("changed with a fraction", '"changed":0', '"changed":0.5'), ("two answers", "true}", "true}" + SMALL), ("rubbish after it", "true}", "true}x"),
+            ("an error after it", "true}", 'true,"error":{"code":"a","message":"b"}}')):
+        assert SMALL.count(old) >= 1, name
+        yield Case(name, reply(SMALL.replace(old, new, 1)))
+    yield Case("not UTF-8", reply(one_value("text", '"X"').encode().replace(b"X", b"\xff")))
+    yield Case("half a character", reply(one_value("text", '"X"').encode().replace(b"X", b"\xc3")))
+    yield Case("half a pair in UTF-8", reply(one_value("text", '"X"').encode().replace(b"X", b"\xed\xa0\xbd")))
+    yield Case("UTF-16", reply(SMALL.encode("utf-16")))
+    yield Case("nothing", reply(""))
+    yield Case("a list", reply("[]"))
+    yield Case("an empty object", reply("{}"))
+    yield Case("a very deep one", reply(one_value("json", "[" * 200_000 + "]" * 200_000).replace('"complete":true', '"complete":false')))
+    yield Case("no length", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + SMALL.encode(), ("either", SMALL_READ), cut=True)
+    yield Case("two lengths", reply(SMALL, 200, b"Content-Length: 5"))
+    yield Case("a length below 0", reply(SMALL).replace(b"Content-Length: ", b"Content-Length: -"))
+    yield Case("a length that isn't one", reply(SMALL).replace(b"Content-Length: ", b"Content-Length: 0x"))
+    yield Case("a length that's too short", reply(SMALL).replace(b"Content-Length: 1", b"Content-Length: "))
+    yield Case("a chunk near 2^64", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n" + SMALL.encode(), cut=True)
+    yield Case("a chunk past 2^64", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1" + b"0" * 16 + b"\r\n" + SMALL.encode() + b"\r\n0\r\n\r\n", cut=True)
+    yield Case("a chunk longer than it says", chunked(SMALL, 50).replace(b"\r\n32\r\n", b"\r\n31\r\n", 1), cut=True)
+    yield Case("no end to the waiting", b"HTTP/1.1 100 Continue\r\n\r\n" * 5_000 + reply(SMALL), ("either", SMALL_READ))
+    yield Case("a header of 10 MB", reply(SMALL, 200, b"X-Big: " + b"x" * 10_000_000))
+    yield Case("not HTTP", b"SSH-2.0-OpenSSH_10.0\r\n", cut=True)
+    yield Case("an answer with status 500", reply(SMALL, 500))
+    yield Case("an answer with status 302", reply(SMALL, 302, b"Location: /"))
+    yield Case("only part of it", reply(SMALL, 206))
+    yield Case("nothing to say", b"HTTP/1.1 204 No Content\r\n\r\n")
+    # Refusals.
+    error = '{"error":{"code":"unknown_field","message":"Shipment has no \'cosst\'. 😀\\n","position":{"start":7,"end":12,"line":1,"column":8},"details":{"correction":"cost"}}}'
+    yield Case("a refusal", reply(error, 400), "unknown_field")
+    yield Case("a refusal in chunks", chunked(error, 3).replace(b"200", b"400"), "unknown_field")
+    yield Case("a refusal, spaced", reply(spaced(error), 409), "unknown_field")
+    yield Case("a refusal with something new in it", reply(error.replace('"code"', '"settled":true,"new":[1],"code"'), 422), "unknown_field")
+    yield Case("a refusal after some rows", chunked(SMALL.replace('"changed":0,"complete":true}', error[1:]), 50, ending=b""), ("either", "unknown_field"), cut=True)
+    yield Case("a refusal with no code", reply('{"error":{"message":"no"}}', 400))
+    yield Case("a refusal that's only a word", reply('{"error":"no"}', 400))
+    yield Case("a refusal and an answer", reply(SMALL[:-1] + "," + error[1:], 400))
+    yield Case("a refusal that's cut", reply(error[:-1], 400))
+    for kind, text, value in UNCLEAR:
+        yield Case(f"unclear: {kind} {text}", reply(one_value(kind, text)), ("either", one(kind, value)))
+    yield Case("unclear: changed first", reply('{"changed":0,' + SMALL[1:].replace('"changed":0,', "")), ("either", SMALL_READ))
+    yield Case("unclear: an unknown field twice", reply(SMALL.replace('"changed"', '"new":1,"new":1,"changed"')), ("either", SMALL_READ))
+    yield Case("unclear: a mark at the start", reply(b"\xef\xbb\xbf" + SMALL.encode()), ("either", SMALL_READ))
+    yield Case("unclear: something beside the error", reply(error[:-1] + ',"new":1}', 400), ("either", "unknown_field"))
+    yield Case("unclear: a length and chunks", chunked(SMALL, 50).replace(b"Transfer", b"Content-Length: 5\r\nTransfer"), ("either", SMALL_READ))
+    yield Case("unclear: an error with status 200", reply(error), ("either", "unknown_field"))
+    yield Case("unclear: more than one code", reply(error.replace('"message"', '"code":"other","message"'), 400), ("either", "unknown_field"))
+
+
+class OddServer:
+    """Sends the reply for `select case N`, whatever it is."""
+
+    def __init__(self, cases):
+        self.cases, self.listener = cases, socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:
+                return
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
+
+    def serve(self, sock):
+        held = b""
+        try:
+            with sock:
+                while True:
+                    while (end := held.find(b"\r\n\r\n")) < 0 or len(held) < end + 4 + int(re.search(rb"(?i)content-length: *(\d+)", held[:end])[1]):
+                        piece = sock.recv(65_536)
+                        if not piece:
+                            return
+                        held += piece
+                    case = self.cases[int(re.search(rb"select case (\d+)", held)[1])]
+                    name = re.search(rb"(?i)hemolith-request: *([^\r\n]*)", held)
+                    held, data = b"", case.reply
+                    if case.named and name and data.startswith(b"HTTP/"):
+                        # It belongs in the last head, after any that only say to wait.
+                        first = data.find(b"\r\n", data.rfind(b"HTTP/1.1 ", 0, data.find(b"HTTP/1.1 2") + 9 if data.startswith(b"HTTP/1.1 100") else 9))
+                        data = data[:first] + b"\r\nHemolith-Request: " + name[1] + data[first:]
+                    if case.pieces:
+                        for i in range(0, len(data), case.pieces):
+                            sock.sendall(data[i:i + case.pieces])
+                            if i % 50 == 0:
+                                time.sleep(0.0001)
+                    else:
+                        sock.sendall(data)
+                    if case.cut:
+                        return
+        except OSError:
+            pass
+
+
+def matches(found, want):
+    if isinstance(want, typed.Whole):
+        return isinstance(found, typed.Whole) and found.columns == want.columns and found.changed == want.changed and (found.rows is None) == (want.rows is None) and same(found.rows or [], want.rows or [])
+    if isinstance(want, str):
+        return found.code == want and (isinstance(found, typed.Refused) or getattr(found, "outcome", "") == "refused") if not isinstance(found, typed.Whole) else False
+    return not isinstance(found, (typed.Whole, typed.Refused)) and getattr(found, "outcome", "no_answer") == "no_answer"
+
+
+def check_odd_answers(command, folder, only):
+    """Each odd reply goes to both clients, as one read and as a read by the row."""
+    listed = list(cases())
+    server = OddServer(listed)
+    both = Both(server.port, "x", command, folder, total_ms=20_000, time_limit_ms=15_000, extra_wait_ms=2_000, threads=1)
+    unclear = []
+    for i, case in enumerate(listed):
+        if only and only not in case.name:
+            continue
+        body = f'{{"database":"shop","query":"select case {i}"}}'
+        found = both.ask(body) + both.ask(body, "read_each")[1:]
+        either = isinstance(case.want, tuple)
+        want = case.want[1] if either else case.want
+        took = []
+        for who, one_found in zip(("Python", "Blood", "Blood by the row"), found):
+            both.count[f"odd replies ({who})"] += 1
+            expected = None if case.code and who != "Python" else want
+            right = matches(one_found, expected)
+            took.append(right)
+            if right and case.says not in str(getattr(one_found, "message", one_found)):
+                both.fail(f"{who}: {case.name!r} should say {case.says!r}, and it says {str(one_found)[:400]}")
+            if right and case.code and who != "Python" and command[:2] != STUB and (one_found.code, one_found.tries) != (case.code, 1):
+                both.fail(f"{who}: {case.name!r} should be {case.code} after one try, and it gave {str(one_found)[:400]}")
+            if not right and not (either and matches(one_found, None)):
+                shown = expected if isinstance(expected, str) else "an answer" if expected else "no answer"
+                both.fail(f"{who}: {case.name!r} should give {shown}, and it gave {str(one_found)[:400]}")
+        if either:
+            unclear.append((case.name, took))
+    both.close()
+    return both, unclear
+
+
+def check_short_total(both, command, folder):
+    """A total time that one try doesn't fit in has to be refused when the driver starts, by name."""
+    driver = Driver(command, "127.0.0.1:1", "ann", "x", folder, total_ms=700)
+    try:
+        code = driver.process.wait(60)
+    except subprocess.TimeoutExpired:
+        code = 0
+    why = driver.why()
+    driver.close()
+    both.count["settings that can't work"] += 1
+    if not code or "total_ms" not in why:
+        both.fail(f"The driver should refuse total_ms=700, and it gave {why[:300]}")
+
+
+def check(stand_in, command, folder, only=None, seed=1):
+    """Everything, or what `only` says. Gives the failures, how much was compared, and the replies that the page leaves open."""
+    failures, count, unclear = [], Counter(), []
+    if only in (None, "values", "shapes"):
+        with Server(stand_in) as server:
+            both = Both(server.port, server.passwords["ann"], command, folder)
+            if only != "shapes":
+                check_values(both, random.Random(seed))
+                check_lossy_json(both)
+                check_short_total(both, command, folder)
+            if only != "values":
+                check_shapes(both, random.Random(seed))
+            both.close()
+            failures += both.failures
+            count += both.count
+    if only not in ("values", "shapes"):
+        both, unclear = check_odd_answers(command, folder, None if only == "odd" else only)
+        failures += both.failures
+        count += both.count
+    return failures, count, unclear
+
+
+# Mistakes in stub_driver.py, and which part has to notice each.
+CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_arguments(parser)
+    parser.add_argument("--only", metavar="WORDS", help="`values`, `shapes`, `odd`, or part of the name of an odd reply")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--mistakes", action="store_true", help="check that planted mistakes are noticed")
+    options, started = parser.parse_args(), time.monotonic()
+    if options.mistakes:
+        options.driver = "stub"
+    with ready(options) as (stand_in, command, folder):
+        if options.mistakes:
+            missed = 0
+            for mistake, only in CAUGHT_BY.items():
+                failures, _, _ = check(stand_in, [*STUB, "--mistake", mistake], folder, only)
+                # Only the driver has the mistake, so the client in typed.py has to come out clean.
+                good = failures and not any(f.startswith("Python") for f in failures)
+                missed += not good
+                print(f"{'✓' if good else '✗'} {mistake}: {len(failures)} failures, such as {failures[0][:160] if failures else 'none'}", flush=True)
+            return 1 if missed else 0
+        failures, count, unclear = check(stand_in, command, folder, options.only, options.seed)
+    print("Checked: " + ", ".join(f"{n:,} {what}" for what, n in count.items()))
+    if unclear:
+        print("\nThe page doesn't settle these. Either is fine, as long as the value is right:")
+        for name, (python, blood, by_row) in unclear:
+            print(f"  {name.removeprefix('unclear: ')}: Python {'takes' if python else 'refuses'} it, Blood {'takes' if blood else 'refuses'} it"
+                  + ("" if blood == by_row else f", and by the row it {'takes' if by_row else 'refuses'} it"))
+    for text in failures[:40]:
+        print(f"\n✗ {text}")
+    print(f"\n{len(failures)} failures in {time.monotonic() - started:.0f} s")
+    return 1 if failures or not count else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
