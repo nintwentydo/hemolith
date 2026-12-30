@@ -2,9 +2,17 @@
 namespace hemolith.tables
 
 /// What the pretend disk does next. `wrote` has what was there before each write since the last flush that worked.
-priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, failed: str, flushed: Vec<str> }
-priv struct Opened { fd: i32, path: str }
+priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, steps: Vec<Step> }
+/// `told` is how long the file was when the store last had a reason to look. `grew` is about the time since its last flush.
+priv struct Opened { fd: i32, is_log: bool, size: u64, told: u64, grew: bool }
 priv struct Wrote { fd: i32, at: u64, was: Vec<u8> }
+
+/// What the pretend disk was asked to do, apart from plain writes.
+///
+/// When one of the log's files gets longer, `FlushGrown` makes that safe before anything goes there. That can be a few saves before
+/// there's something to put there, and `NewPart` is when that happens.
+@derive(Copy, Eq, Show)
+priv enum Step { FlushLog, FlushGrown, FlushData, NewPart }
 
 /// Which flush fails, and what becomes of what it should have saved.
 priv shareable service Shaker {
@@ -21,19 +29,19 @@ priv shareable service Shaker {
     /// `.None` if the flush works. If it fails, this has what to put back.
     fn flush(fd: i32) -> Option<Vec<Wrote>>
     fn flushes() -> u64
-    fn opened(fd: i32, path: str)
-    /// The file that the failed flush was for.
-    fn failed() -> str
-    /// The file that each flush was for, in order, since the last plan.
-    fn flushed() -> Vec<str>
+    fn opened(fd: i32, path: str, size: u64)
+    /// A write that ends here, in a file of this size.
+    fn wrote(fd: i32, end: u64, size: u64)
+    /// Everything since the last plan, in order.
+    fn steps() -> Vec<Step>
 }
 
 priv layer Shaking: Shaker {
-    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false, files: [], failed: "", flushed: [] })
+    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false, files: [], steps: [] })
     let begun: std.sync.Latch = std.sync.Latch.new(1)
     let gone: std.sync.Latch = std.sync.Latch.new(1)
 
-    fn plan(fails_at: u64, keeps: bool) { std.sync.Shared.with_mutex(state) { mut s => s.flushes = 0; s.flushed.clear(); s.fails_at = fails_at; s.keeps = keeps } }
+    fn plan(fails_at: u64, keeps: bool) { std.sync.Shared.with_mutex(state) { mut s => s.flushes = 0; s.steps.clear(); s.fails_at = fails_at; s.keeps = keeps } }
     fn fill(is_full: bool) { std.sync.Shared.with_mutex(state) { mut s => s.is_full = is_full } }
     fn hold() { std.sync.Shared.with_mutex(state) { mut s => s.holds = true } }
     fn wait_for_hold() { begun.wait() }
@@ -49,26 +57,46 @@ priv layer Shaking: Shaker {
             let rest: Vec<Wrote> = []
             for w in move std.mem.take(mut s.wrote) { if w.fd == fd { own.push(move w) } else { rest.push(move w) } }
             s.wrote = rest
-            if s.flushes == s.fails_at { for f in s.files { if f.fd == fd { s.failed = f.path.clone() } } }
-            for f in s.files { if f.fd == fd { s.flushed.push(f.path.clone()) } }
+            for f in mut s.files {
+                if f.fd != fd { continue }
+                s.steps.push(if !f.is_log { .FlushData } else if f.grew { .FlushGrown } else { .FlushLog })
+                f.grew = false
+            }
             if s.flushes != s.fails_at { Option<Vec<Wrote>>.None } else if s.keeps { .Some([]) } else { .Some(own) }
         }
     }
     fn flushes() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.flushes } }
-    fn opened(fd: i32, path: str) { std.sync.Shared.with_mutex(state) { mut s => s.files.retain { f => f.fd != fd }; s.files.push(Opened { fd, path: path.clone() }) } }
-    fn failed() -> str { std.sync.Shared.with_mutex(state) { mut s => s.failed.clone() } }
-    fn flushed() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut s => s.flushed.clone() } }
+    fn opened(fd: i32, path: str, size: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.files.retain { f => f.fd != fd }
+            s.files.push(Opened { fd, is_log: path.contains("/log"), size, told: size, grew: false })
+        }
+    }
+    fn wrote(fd: i32, end: u64, size: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let is_new = false
+            for f in mut s.files {
+                if f.fd != fd || !f.is_log { continue }
+                if end > size { f.size = end; f.grew = true } else if end > f.told { is_new = true }
+            }
+            if is_new { s.steps.push(.NewPart); for f in mut s.files { f.told = f.size } }
+        }
+    }
+    fn steps() -> Vec<Step> { std.sync.Shared.with_mutex(state) { mut s => s.steps.clone() } }
 }
 
 /// Files in memory whose flushes can fail.
 priv layer ShakyFs: std.sys.Fs needs { std.sys.Fs, Shaker } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Fs.open(path, how)?
-        Shaker.opened(fd.borrow().raw_fd(), path)
+        let size = std.sys.Fs.size(fd) catch { e => { std.sys.Fs.close(move fd) ?? {}; fail e } }
+        Shaker.opened(fd.borrow().raw_fd(), path, size)
         fd
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if Shaker.is_full() && at + bytes.len > std.sys.Fs.size(fd)? { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
+        let size = std.sys.Fs.size(fd)?
+        if at + bytes.len > size && Shaker.is_full() { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
+        Shaker.wrote(fd.borrow().raw_fd(), at + bytes.len, size)
         let was = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, at, bytes.len, mut was)?
         let old = was.view_of().to_vec()
@@ -95,6 +123,12 @@ priv layer ShakyFs: std.sys.Fs needs { std.sys.Fs, Shaker } {
 priv enum Told { Saved, NotSaved, Maybe }
 
 priv fn told<T>(r: Result<T, hemolith.run.ChangeError>) -> Told { match r { .Ok(_) => .Saved, .Err(.MaybeSaved(_)) => .Maybe, .Err(_) => .NotSaved } }
+
+/// Which file the flush that failed was for. `at` is its number, from 1.
+priv fn what_failed(at: u64) -> Option<Step> needs { Shaker } {
+    let flushes = [x for x in Shaker.steps() if x != .NewPart]
+    if at <= flushes.len() { .Some(flushes[at - 1]) } else { .None }
+}
 
 /// Requests that a small log can't all hold, so it has to be tidied on the way.
 priv const REQUESTS: u64 = 14
@@ -184,7 +218,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                                 // There's one exception. When the log's file has grown, the store saves its new length in the data
                                 // file once the write is safe, and says that it stopped if that fails. "Nobody knows" is always
                                 // allowed, so that's fine. A log that never grows never gets there.
-                                assert keeps || !has_reply || grows && Shaker.failed() == "/db/data"
+                                assert keeps || !has_reply || grows && what_failed(at) == .Some(.FlushData)
                             },
                         }
                     }
@@ -197,61 +231,71 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
     assert trouble > 20 && maybe > 10 && saved > 100
 }
 
-/// How many times the log was flushed since the last plan, and then the data file.
-priv fn flushes_of_each() -> (u64, u64) needs { Shaker } {
-    let all = Shaker.flushed()
-    let data = all.count({ path => path == "/db/data" })
-    (all.len() - data, data)
-}
+/// How the tidy-up in the middle of twenty saves comes about, and whether the log's files have to grow on the way.
+@derive(Copy, Eq, Show)
+priv enum Middle { Asked, SetOffByASave, AskedAndTheLogGrows }
 
 /// A flush is nearly all of the time that a save takes, so one too many would halve how many there can be.
 ///
-/// The first save after each tidy-up saves the root again as well, so that opening can tell if the log has been wiped since.
-test "saving: a save flushes the log once, and the data file only if it's the first after a tidy-up" {
-    // The tidy-up is asked for, or a big save sets it off.
-    for is_asked in [true, false] {
+/// Three kinds of save flush the data file as well, because the store has to save its root again: the first after opening, the first
+/// after a tidy-up, and the first in a part that the log's file has grown by. Without that, opening couldn't tell that the log has lost
+/// its end or been wiped.
+test "saving: a save flushes the log once, and the data file only if the root has to say something new" {
+    for middle in [Middle.Asked, .SetOffByASave, .AskedAndTheLogGrows] {
         provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let options = small()
-            // So that the log's file never has to grow, because that saves the root again too.
-            options.store.log.first_size = 2_097_152
+            if middle != .AskedAndTheLogGrows { options.store.log.first_size = 2_097_152 }
             create("/db", options)?
+            {
+                let db = open("/db", options)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
+            }
             let db = open("/db", options)?
             defer db.close()
             let s = db.open_session()?
             defer s.close()
             let other = db.open_session()?
             defer other.close()
-            // Opening tidies up too, so this is the first save after that.
-            restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
             let m = s.start()?
             defer m.close()
+            let new_parts: u64 = 0
             for n in 1u64..=20 {
-                let sets_it_off = n == 10 && !is_asked
+                let sets_it_off = n == 10 && middle == .SetOffByASave
+                let size: u64 = if sets_it_off { 300_000 } else if middle == .AskedAndTheLogGrows { 9000 } else { 100 }
                 Shaker.plan(0, false)
                 provide { Tables.Stored(m) } {
                     let reply = hemolith.run.SavedReply { write: write_key(0, n, 1), reply: [7] }
                     if n % 4 == 0 { assert hemolith.run.Changes.keep_refusal(reply)? == .New } else {
                         begin_now()?
-                        let _ = put_row(m.schema(), "T", n, [("body", .Text("x".repeat(if sets_it_off { 300_000 } else { 100 })))])?
+                        let _ = put_row(m.schema(), "T", n, [("body", .Text("x".repeat(size)))])?
                         hemolith.run.Changes.finish(if n % 3 == 0 { .Some(reply) } else { .None }, hemolith.run.Cutoff {})?
                     }
                 }
-                if sets_it_off {
-                    // The save's own flush comes first, and the rest are the tidy-up's.
-                    assert Shaker.flushed()[0].contains("log") && flushes_of_each().1 >= 2
-                } else {
-                    assert flushes_of_each() == (1u64, if n == 11 { 1u64 } else { 0u64 })
-                }
-                if n == 10 && is_asked {
+                let is_new = Shaker.steps().contains(.NewPart)
+                if is_new { new_parts += 1 }
+                let want: Vec<Step> = []
+                if Shaker.steps().contains(.FlushGrown) { want.push(.FlushGrown) }
+                want.push(.FlushLog)
+                if n == 1 || n == 11 || is_new { want.push(.FlushData) }
+                // That's what a tidy-up flushes.
+                if sets_it_off { want.push(.FlushData); want.push(.FlushData) }
+                let flushes = [x for x in Shaker.steps() if x != .NewPart]
+                if flushes != want { let _ = dbg("$middle, save $n: $flushes, and it should be $want") }
+                assert flushes == want
+                if n == 10 && !sets_it_off {
                     Shaker.plan(0, false)
                     other.tidy()?
-                    assert flushes_of_each().1 >= 2
+                    assert Shaker.steps() == [Step.FlushData, .FlushData]
                 }
             }
+            assert (new_parts > 2) == (middle == .AskedAndTheLogGrows)
             // A request that changes nothing has nothing to flush.
             Shaker.plan(0, false)
             provide { Tables.Stored(m) } { begin_now()?; save_it()? }
-            assert Shaker.flushed().is_empty()
+            assert Shaker.steps().is_empty()
         }
     }
 }
