@@ -75,7 +75,27 @@ priv fn read_param(c: std.json.Cursor) -> hemolith.run.Param fails { Refusal } {
         .Bool => .Bool(raw_text(c)? == "true"),
         .Str => if whole_text(c)? is .Some(text) { .Text(text) } else { .Unusable("holds half of a character pair, so it isn't valid Unicode") },
         .Number => read_number(raw_text(c)?),
-        .Object | .Array => .Json(raw_text(c)?),
+        .Object => read_row_param(c)? ?? .Json(raw_text(c)?),
+        .Array => .Json(raw_text(c)?),
+    }
+}
+
+/// An object with a table's name, an ID and nothing else is a row. `.None` for any other, which is JSON.
+priv fn read_row_param(c: std.json.Cursor) -> Option<hemolith.run.Param> fails { Refusal } {
+    let table: Option<str> = .None
+    let id: Option<str> = .None
+    let left = object(c)?
+    let count: u64 = 0
+    while next_field(mut left)? is .Some(entry) {
+        count += 1
+        if count > 2 || !(kind_of(entry.value)? is .Str) { return .None }
+        let name = (try entry.key_str()).unwrap_or("")
+        if name == "table" { table = whole_text(entry.value)? } else if name == "id" { id = whole_text(entry.value)? }
+    }
+    let (.Some(wanted), .Some(text)) = (table, id) else { return .None }
+    match (try hemolith.value.read_uuid(text)) {
+        .Ok(uuid) => .Some(.Row { table: .Some(wanted), id: uuid }),
+        .Err(_) => .Some(.Unusable("has an ID that isn't a UUIDv7")),
     }
 }
 

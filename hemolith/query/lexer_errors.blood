@@ -16,7 +16,7 @@ priv fn bad_number(source: str, tokens: Vec<Token>, start: u64, mut report: Repo
         return refuse(mut report, .BadNumber, start, end, "Write whole numbers in ordinary digits. Hemolith doesn't read 0x numbers.", move value)
     }
     if next == '.' && end == whole_end + 1 && !(end < bytes.len() && bytes[end] == '.') {
-        return refuse(mut report, .BadNumber, start, end, "Write a digit after the point.", .Some("${without_zeros(source[start..whole_end])}.0"))
+        return refuse(mut report, .BadNumber, start, end, "Write a digit after the point.", .Some("${source[start..whole_end]}.0"))
     }
     let plain = without_zeros(without(written, '_'))
     if written.contains("_") && is_number(plain) && is_digit(bytes[end - 1]) {

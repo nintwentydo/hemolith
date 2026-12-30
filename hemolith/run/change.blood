@@ -83,12 +83,14 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
 }
 
 /// Puts values into row form, in `new_row`.
-priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>, at: hemolith.query.Span) fails { Stop } {
+priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
     r.new_row.clear()
     hemolith.value.push_row(mut r.new_row, t.version, t.slots, values) catch {
         e => fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. ${e.message()}"),
     }
     check_memory(mut r)?
+    let size = r.new_row.len()
+    pay_for_bytes(mut r, size)?
 }
 
 /// Checks the row in `new_row`: every required field has something, and no rule says it's wrong.
@@ -158,7 +160,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         let made = try changed_row(p, mut r, s, spot)
         release(mut r, before)
         if made is .Err(_) {
-            why = .Some(hold_back(mut r)?)
+            why = .Some(hold_back(mut r, before)?)
             continue
         }
         bytes.push_bytes(r.new_row)
@@ -242,6 +244,7 @@ priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>
             if batch.len() != 1 || !batch.is_here(0) { fail broken_storage(mut r) }
             r.new_row.clear()
             r.new_row.push_bytes(batch.row(0))
+            check_time(mut r, batch.bytes.len() / BYTES_PER_UNIT)?
             check_new_row(p, mut r, t, batch.number(0), batch.id(0))?
         }
     }
@@ -298,7 +301,7 @@ priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std
             check_new_row(p, mut r, t, batch.number(i), batch.id(i))?
         }
         spend(mut r, batch.len())?
-        check_time(mut r, batch.len())?
+        check_time(mut r, batch.len() + batch.bytes.len() / BYTES_PER_UNIT)?
         if !more { return }
         if batch.len() == 0 { fail broken_storage(mut r) }
         after = .Some(batch.number(batch.len() - 1))

@@ -109,7 +109,7 @@ priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 fa
 priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop } {
     take_effort(mut c, group.len(), c.plan.nodes[id.to_u64()].at)?
     for i in 0..group.len() {
-        if same(c.plan, id, group[i]) {
+        if same(c.plan, q.text, id, group[i]) {
             c.plan.nodes[id.to_u64()].op = .Key(i.to_u32())
             return
         }
@@ -147,7 +147,7 @@ priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop }
     parts(c.plan, id, mut inside)
     let from: u64 = 0
     if node.op is .Every { first, count } | .Either { first, count } {
-        if key_at_start(mut c, node, first, count, group)? is .Some((key, covered)) {
+        if key_at_start(mut c, q, node, first, count, group)? is .Some((key, covered)) {
             // The rest of the run follows the key.
             let start = c.plan.lists.len().to_u32()
             let known = add_node(mut c, .Key(key), node.at, 0, false)
@@ -164,7 +164,7 @@ priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop }
 /// The longest key that a run of `and`, or of `or`, starts with, and how many conditions it covers. `a and b`
 /// can be a key and the start of `a and b and c`. A sum needs nothing like this, because it's made of pairs
 /// and the first one is the start.
-priv fn key_at_start(mut c: Checker, run: Node, first: u32, count: u32, group: Vec<u32>) -> Option<(u32, u32)> fails { Stop } {
+priv fn key_at_start(mut c: Checker, q: Asked, run: Node, first: u32, count: u32, group: Vec<u32>) -> Option<(u32, u32)> fails { Stop } {
     let best: Option<(u32, u32)> = .None
     for i in 0..group.len() {
         let (start, covered): (u32, u32) = match (run.op, c.plan.nodes[group[i].to_u64()].op) {
@@ -175,7 +175,7 @@ priv fn key_at_start(mut c: Checker, run: Node, first: u32, count: u32, group: V
         if covered >= count { continue }
         if best is .Some((_, longest)) { if covered <= longest { continue } }
         take_effort(mut c, covered.to_u64(), run.at)?
-        if same_lists(c.plan, first, start, covered) { best = .Some((i.to_u32(), covered)) }
+        if same_lists(c.plan, q.text, first, start, covered) { best = .Some((i.to_u32(), covered)) }
     }
     best
 }

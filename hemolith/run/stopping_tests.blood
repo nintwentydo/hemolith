@@ -193,7 +193,6 @@ test "a long request ends soon after someone stops it, wherever it is" {
         defer MemoryStore.release(move store)
         for text in [
             "select count(*) as n from paths(Way, 30)",
-            // This never finds a route, so nothing but its reads can stop it.
             "select hops from paths(Way, 41)",
             "select sum(count(Way as x where x.cost < w.cost and exists(Way as y where y.cost > x.cost and y.cost < 0))) as n from Way as w",
             "update Spot set n = count(Way as x where exists(Way as y where y.cost > x.cost and y.cost < 0)) where true",
@@ -299,5 +298,135 @@ priv fn encode_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { R
         let said = send_encoded(store, watch, text) { move done => .Some("${done_text(done)}, saves so far: ${calls_of(watch, .Finish)}") }
         assert said == "changed 1 name, size | 'a', 5, saves so far: 0"
         assert calls_of(watch, .Finish) == 1 && saved_rows(store, tables)? != before
+    }
+}
+
+/// Five rows that all link to each other, with a way out and a way in. There are enough links for a route of 21
+/// from row 0 to row 1, but none that uses each only once. After a few reads the walk has every link, and then it
+/// tries millions of ways through them.
+priv fn no_way_through() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with("create table Spot (n int unique); create table Way (a references Spot, b references Spot, from a to b)")?
+    let fill: Vec<str> = ["insert into Spot set n = $i" for i in 0..9u64]
+    let ends: Vec<(u64, u64)> = [(4, 5), (5, 6), (6, 1), (7, 8), (8, 0)]
+    for a in [0u64, 2, 3, 4, 7] { for b in [0u64, 2, 3, 4, 7] { if a != b { ends.push((a, b)) } } }
+    for (a, b) in ends { fill.push("insert into Way set a = one(Spot where n = $a), b = one(Spot where n = $b)") }
+    assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 34")
+    store
+}
+
+test "a walk that has read everything can still be stopped" {
+    let text = "select hops from paths(Way, 21) where start.n = 0 and end.n = 1"
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let store = no_way_through()?
+        defer MemoryStore.release(move store)
+        for asked in [text.clone(), "update Spot set n = n + 100 where n = 8; $text"] {
+            let best: u64 = std.u64.MAX
+            for _ in 0..3 {
+                let (said, took) = stop_after(store, asked, 30)
+                if said != "stopped" { dbg("$asked: $said") }
+                assert said == "stopped"
+                best = std.num.min(best, took)
+                if best < 100_000_000 { break }
+            }
+            if best >= 100_000_000 { dbg("$asked took ${best / 1_000_000} ms to stop") }
+            assert best < 100_000_000
+        }
+        assert say(store, "select n from Spot where n > 50", Params.new(), anything) == "changed 0 n"
+    }
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = no_way_through()?
+        defer MemoryStore.release(move store)
+        let limits = Limits { until: .Some(std.sys.Clock.now() + 4), work: 3_000_000, ..PLENTY }
+        let said = limited(store, text, limits)
+        if said != "time_limit" { dbg(said.clone()) }
+        assert said == "time_limit"
+    }
+}
+
+/// A clock that stops the request when someone looks at it for the `nth` time.
+priv layer PullsTheFlag(ticks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, nth: u64): std.sys.Clock {
+    fn now() -> u64 {
+        let looks = ticks.fetch_add(1, .Relaxed) + 1
+        if looks == nth { stop.store(true, .Release) }
+        looks
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// How a request ends if it's stopped at a look at the clock, and how many looks there were.
+priv fn stop_at_look(store: MemoryStore, text: str, nth: u64) -> (str, u64) needs { std.sys.Random } {
+    let ticks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let said = send_with_flag(store, text, nth, ticks, stop)
+    (said, ticks.load(.Relaxed))
+}
+
+priv fn send_with_flag(store: MemoryStore, text: str, nth: u64, ticks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Random } {
+    provide { PullsTheFlag(ticks, stop, nth) } { send_stoppable(store, text, Limits { until: .Some(std.u64.MAX), ..PLENTY }, stop) }
+}
+
+test "a sort can be stopped while it's going" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into T set n = ${i * 7_919 % 3_001}" for i in 0..3_000u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 3000")
+        let (_, plain) = stop_at_look(store, "select n from T", 0)
+        let (whole, looks) = stop_at_look(store, "select n from T order by n", 0)
+        assert whole.starts_with("n | 0 | 1 | ") && looks > plain + 10
+        for nth in plain + 1..looks - 1 {
+            let (said, seen) = stop_at_look(store, "select n from T order by n", nth)
+            if said != "stopped" || seen > nth { dbg("Stopped at $nth of $looks: ${said[..20]}, after $seen") }
+            assert said == "stopped" && seen <= nth
+        }
+    }
+}
+
+test "a walk that only finds links that lead nowhere can be stopped, and pays for them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with("create table Spot (n int); create table Road (a references Spot, b references Spot, from a to b); insert into Spot set n = 0")?
+        defer MemoryStore.release(move store)
+        let later = uid(60).text()
+        let roads: Vec<str> = ["insert into Road set a = one(Spot where n = 0), b = '$later'" for _ in 0..500u64]
+        let text = "${std.text.join(roads, "; ")}; select count(*) as n from paths(Road, 2) where start.n = 0; insert into Spot set id = '$later', n = 1"
+        assert send_cut(store, watch, text, .None) == "changed 501"
+        let calls = calls_of(watch, .Links)
+        // It asks for a few links at a time, and none of them makes the batch any bigger.
+        assert calls > 20
+        let other = store_with("create table Spot (n int); create table Road (a references Spot, b references Spot, from a to b); insert into Spot set n = 0")?
+        defer MemoryStore.release(move other)
+        reset_watch(watch)
+        cut_short_at(watch, .Links, 1, .Stopped)
+        assert send_cut(other, watch, text, .None) == "nothing changed: stopped"
+        if calls_of(watch, .Links) > 2 { dbg("${calls_of(watch, .Links)} of $calls calls") }
+        assert calls_of(watch, .Links) <= 2
+        // 500 statements add a row each, and find the one that they start from. The walk has 500 links to go past.
+        for (work, wanted) in [(1_300u64, "work_limit"), (1_800, "changed 501 ")] {
+            let said = limited(other, text, Limits { work, ..PLENTY })
+            if said != wanted { dbg("$work: $said") }
+            assert said == wanted
+        }
+    }
+}
+
+test "links that come without their other ends are the storage's mistake" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with("create table Person (n int); create table Knows (x references Person, y references Person, between x and y inverse friends); insert into Person set n = 1; insert into Person set n = 2;
+            insert into Knows set x = one(Person where n = 1), y = one(Person where n = 2)")?
+        defer MemoryStore.release(move store)
+        for text in ["select count(friends) as c from Person where n = 1", "select list(f.n from friends as f) as c from Person where n = 1", "select end.n from reachable(Knows) where start.n = 1"] {
+            reset_watch(watch)
+            assert send_cut(store, watch, text, .None).starts_with("c | ") || text.contains("reachable")
+            lose_ends(watch)
+            let said = send_cut(store, watch, text, .None)
+            if said != "nothing changed: broken_storage" { dbg("$text: $said") }
+            assert said == "nothing changed: broken_storage"
+        }
     }
 }

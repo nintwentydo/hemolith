@@ -413,16 +413,30 @@ priv fn new_default(s: Schema, table: str, field: str, kind: hemolith.value.Fiel
                     let choice = s.choice(number, text) catch { e => fail Error { owner: "$table.$field", ..e } }
                     return .Some(.Value(.Enum(choice)))
                 }
-            }
-            if kind is .Float {
-                if v is .Decimal(_) {
-                    let near = hemolith.value.nearest_float(v) catch { e => fail about(.BadDefault(e.kind), table, field) }
-                    return .Some(.Value(near))
+                // It could have been dropped. If the rows that are here already showed it, no later check
+                // would notice.
+                if v is .Enum(choice) && choice.enum_type == number && s.choice_text(choice).is_none() {
+                    fail about(.UnknownChoice, "$table.$field", "${choice.choice}")
                 }
             }
-            let fitted = hemolith.value.fit(v, kind) catch { e => fail about(.BadDefault(e.kind), table, field) }
-            .Some(.Value(fitted))
+            let made = written_as(v, kind) catch { e => fail about(.BadDefault(e.kind), table, field) }
+            check_default(table, field, made)?
+            .Some(.Value(made))
         },
+    }
+}
+
+/// Gives a constant that someone wrote the type of its field. It's a little different from
+/// `value.fit`, which is for a value that already has a type of its own.
+priv fn written_as(v: hemolith.value.Value, kind: hemolith.value.FieldType) -> hemolith.value.Value fails { hemolith.value.Error } {
+    match (v, kind) {
+        // Not even `1.0`. Someone who writes a point expects the field to keep places.
+        (.Decimal(_), .Int) => fail hemolith.value.Error { kind: .WrongType },
+        // `0.1` has no exact float, and neither does a very long int. The nearest is what's meant.
+        (.Int(_) | .Decimal(_), .Float) => hemolith.value.nearest_float(v)?,
+        // Text in quotes is the only way to write most of these.
+        (.Text(text), .Date | .Time | .Timestamp | .Bytes | .Json) => hemolith.value.read_text(text, kind)?,
+        _ => hemolith.value.fit(v, kind)?,
     }
 }
 

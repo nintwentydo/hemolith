@@ -110,37 +110,41 @@ priv fn null_test(mut p: Parser, value: Parsed) -> Parsed fails { Stop } {
 }
 
 /// The rest of `left and b and c ...`, or the same with `or`, from the first `and`. However many
-/// there are, they make one list. A bracketed run at the front joins it, because `(a and b) and c`
-/// means what `a and b and c` does.
+/// there are, they make one list. Brackets inside a run change nothing, so `a and (b and c)` is the
+/// same list as `a and b and c`.
 priv fn run_of(mut p: Parser, left: Parsed, word: Word, part_level: u8) -> Parsed fails { Stop } {
     let base = p.operands.len()
-    let depth = left.depth
-    let inner: Option<ExprList> = match p.request.exprs[left.id.at.to_u64()] {
-        .And(list) if word == .And => .Some(list),
-        .Or(list) if word == .Or => .Some(list),
-        _ => .None,
-    }
-    if inner is .Some(list) {
-        // `left` was the last thing read, so it and its list are the last ones in the request.
-        let from = list.first.to_u64()
-        for i in from..list_end(list) { p.operands.push(p.request.ids[i]) }
-        p.request.ids.truncate(from)
-        let _ = p.request.exprs.try_pop()
-        let _ = p.request.spans.try_pop()
-        depth -= 1
-    } else {
-        p.operands.push(left.id)
-    }
+    let depth = add_operand(mut p, left, word)
     let span = left.span
     while eat_word(mut p, word) {
         let part = expression(mut p, part_level)?
-        p.operands.push(part.id)
-        depth = std.num.max(depth, part.depth)
+        depth = std.num.max(depth, add_operand(mut p, part, word))
         span.end = part.span.end
     }
     let list = finish_list(mut p, base)
     let whole: Expr = if word == .And { .And(list) } else { .Or(list) }
     add(mut p, move whole, span, depth + 1, part_level - 1)?
+}
+
+/// Adds what was just read to the unfinished run, and gives how deep it goes. If it's a run of the
+/// same kind, its parts go in instead of it.
+priv fn add_operand(mut p: Parser, part: Parsed, word: Word) -> u64 {
+    let inner: Option<ExprList> = match p.request.exprs[part.id.at.to_u64()] {
+        .And(list) if word == .And => .Some(list),
+        .Or(list) if word == .Or => .Some(list),
+        _ => .None,
+    }
+    let .Some(list) = inner else {
+        p.operands.push(part.id)
+        return part.depth
+    }
+    // It was the last thing read, so it and its list are the last ones in the request.
+    let from = list.first.to_u64()
+    for i in from..list_end(list) { p.operands.push(p.request.ids[i]) }
+    p.request.ids.truncate(from)
+    let _ = p.request.exprs.try_pop()
+    let _ = p.request.spans.try_pop()
+    part.depth - 1
 }
 
 /// Moves the unfinished list that starts at `base` into the request.

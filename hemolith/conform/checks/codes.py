@@ -39,7 +39,9 @@ def main():
     problems = [f"{c} isn't translated" for c in sorted(found - known - translated.keys() - ON_PURPOSE)]
     problems += [f"{c} is translated, but nothing gives it" for c in sorted(translated.keys() - found)]
     problems += [f"{c} is translated, but the questions use it" for c in sorted(translated.keys() & known)]
-    problems += [f"{c} becomes {to}, which isn't in format.md" for c, to in sorted(translated.items()) if to not in known]
+    # A code can stand for a few of theirs, if both words are fair.
+    for c, to in sorted(translated.items()):
+        problems += [f"{c} becomes {t}, which isn't in format.md" for t in ([to] if isinstance(to, str) else to) if t not in known]
     problems += [f"{c} is left out on purpose, but nothing gives it" for c in sorted(ON_PURPOSE - found)]
     print("\n".join(problems) or f"All {len(found)} codes are known, translated or left out on purpose.")
     return 1 if problems else 0

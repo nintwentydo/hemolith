@@ -638,3 +638,17 @@ priv fn failure_of(r: Result<(), ChangeError>) -> str {
         .Err(e) => "$e",
     }
 }
+
+test "the memory layer's long loops each look at whether to give up" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table A (n int); create table B (a references A); create index on A (n); insert into A set n = 1; insert into B set a = one(A)")?
+        defer MemoryStore.release(move store)
+        let a = number_of_table(store.schema(), "A")
+        let index: u32 = if store.schema().table(a) is .Some(t) { t.indexes[0].number } else { 0 }
+        let late = MemCutoff { is_late: true, stop: .None }
+        let (deletes, build) = std.sync.Shared.with_mutex(store.state) { mut s =>
+            (failure_of(try mem_check_deletes(s, [RowAt { table: a, number: 1 }], late)), failure_of(try mem_build(mut s, index, late)))
+        }
+        assert deletes == "ChangeError.OutOfTime" && build == "ChangeError.OutOfTime"
+    }
+}

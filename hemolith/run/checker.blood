@@ -36,6 +36,8 @@ priv struct Checker {
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
+    /// Tables that a parameter names. The login has to be able to see them.
+    priv mentioned: Vec<u32>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
@@ -87,6 +89,10 @@ priv enum Soft {
     Number,
     /// A sum of nothing but those.
     Numbers,
+    /// An enum's choice that hasn't met its enum. Until then its type is an enum with the number [[NOTHING]].
+    Choice,
+    /// A row's ID that came with its table.
+    Named,
 }
 
 /// A small table: some rows that go with one row, or all of a table.
@@ -106,6 +112,7 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         changed: false,
         needs: [],
         named: [],
+        mentioned: [],
         problem: .None,
         shortcuts,
         effort_left: MOST_EFFORT,

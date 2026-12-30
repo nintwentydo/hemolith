@@ -44,7 +44,10 @@ test "tree: a minus and a number make one literal, but not with brackets" {
 
 test "tree: equality ignores places, brackets and case, and nothing else" {
     assert read("select (a and b) and c as x from T") == read("SELECT a  AND b\nand c AS x FROM T -- note")
-    assert read("select a and (b and c) as x from T") != read("select a and b and c as x from T")
+    assert read("select a and (b and c) as x from T") == read("select a and b and c as x from T")
+    assert read("select a or (b or c) as x from T") == read("select a or b or c as x from T")
+    assert read("select a and (b or c) as x from T") != read("select a and b or c as x from T")
+    assert read("select a + (b + c) as x from T") != read("select a + b + c as x from T")
     // Without `as`, the text is the heading, so it's part of what a request asks for.
     assert read("select a + 1 from T") == read("select a + 1\nFROM  T")
     assert read("select a + 1 from T") != read("select a+1 from T")
@@ -79,6 +82,18 @@ test "tree: every expression knows where it is" {
     for id in r.list(parts) { spans.push(r.span(id)) }
     assert text[spans[0].start.to_u64()..spans[0].end.to_u64()] == "a and b"
     assert text[spans[1].start.to_u64()..spans[1].end.to_u64()] == "not c"
+    // The parts of a run in brackets are parts of the whole run, and each still knows its own place.
+    for run in ["(a and b.c) and (d and not e)", "a and (b.c and (d)) and not e", "((a and b.c) and d) and (not e)"] {
+        let text = "select x, $run from T"
+        let r = read(text)
+        let .Select(select) = r.statements[0] else { return assert false }
+        let whole = select.columns[1].value
+        let .And(parts) = r.expr(whole) else { return assert false }
+        let found: Vec<str> = []
+        for id in r.list(parts) { found.push(text[r.span(id).start.to_u64()..r.span(id).end.to_u64()].clone()) }
+        assert found == ["a", "b.c", "d", "not e"]
+        assert text[r.span(whole).start.to_u64()..r.span(whole).end.to_u64()] == run
+    }
 }
 
 test "tree: headings" {

@@ -19,6 +19,8 @@ pub struct Ready {
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
+    /// Tables that a parameter names.
+    priv mentioned: Vec<u32>,
     /// The ones of those whose rows the login can't read.
     priv unseen: Vec<u32>,
     priv known: view Structure,
@@ -60,8 +62,8 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
     // First as if the login could do anything. If nothing it needs is refused, then nothing that's hidden
     // made a difference.
     let first = try check_seeing(request, text, known, params, now, shortcuts, [], true)
-    if first is .Ok(ready) { if first_refused(ready.needs, may) is .None { return allowed(move first?, may) } }
-    // It broke a rule or needs something it can't have. Either could say too much, so it's checked again
+    if first is .Ok(ready) { if first_refused(ready.needs, may) is .None && sees_all(ready.mentioned, may) { return allowed(move first?, may) } }
+    // It broke a rule, or it needs or names something that this login can't have. Any of these could say too much, so it's checked again
     // without what this login can't see, and only that counts.
     let hidden = hidden_tables(known.schema, may)
     let may_restructure = may(Need { action: .Structure, table: 0 })
@@ -73,6 +75,12 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
         fail refusal(.MissingPermission, .None, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
     }
     allowed(move ready, may)
+}
+
+/// Whether a login can see all of these tables.
+priv fn sees_all(tables: [u32], may: Need -> bool) -> bool {
+    for table in tables { if !sees(table, may) { return false } }
+    true
 }
 
 priv fn restructures(request: hemolith.query.Request) -> bool {
@@ -94,12 +102,12 @@ priv fn check_seeing(request: hemolith.query.Request, text: [u8], known: view St
         .Ok((steps, next)) => {
             let changes = false
             for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
-            let Checker { plan, needs, named, .. } = move c
+            let Checker { plan, needs, named, mentioned, .. } = move c
             // A check looks at a row at level 0, even when nothing else has one.
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, levels, has_sets }
+            Ready { plan, steps, needs, named, mentioned, unseen: [], known, next, changes, shortcuts, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c

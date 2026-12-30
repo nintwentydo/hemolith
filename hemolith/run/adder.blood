@@ -31,7 +31,7 @@ priv fn new_adder(mut r: Runner, what: hemolith.value.Aggregate, distinct: bool,
     Adder { what, distinct, rows: 0, known: 0, sum, best: .Missing, best_bytes: [], seen: new_seen(), failed: .None, exact_bytes }
 }
 
-priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop } {
+priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.sys.Clock } fails { Stop } {
     a.rows += 1
     if cell is .Missing {
         a.sum.add(.Missing) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
@@ -49,6 +49,8 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop 
             a.sum.add(x) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
         },
         .Min | .Max => {
+            let size = bytes_of(p, r, cell).len()
+            pay_for_bytes(mut r, size)?
             if a.known > 1 {
                 let o = order_cells(cell, bytes_of(p, r, cell), a.best, a.best_bytes)
                 let better = if a.what is .Min { o is .Less } else { o is .Greater }

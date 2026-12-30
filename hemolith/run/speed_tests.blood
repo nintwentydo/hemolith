@@ -9,6 +9,9 @@ priv const SPEED_SETUP: str = "
     create table Knows (a references Customer, b references Customer, between a and b inverse friends);
     create index on Purchase (customer, placed desc)"
 
+/// Room for a million rows at once.
+priv const ROOMY: Limits = Limits { work: 100_000_000, memory: 1_000_000_000, rows: 100_000, until: .None }
+
 /// `customers` customers with `each` purchases, and four friends each.
 priv fn speed_store(customers: u64, each: u64) -> Option<MemoryStore> needs { std.sys.Clock, std.sys.Random } {
     let made: Option<MemoryStore> = try store_with(SPEED_SETUP)
@@ -59,7 +62,7 @@ priv fn time_request_with(mut b: std.perf.Bencher, customers: u64, each: u64, te
     provide { Tables.InMemory(store) } {
         while b.step() {
             let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => break }
-            let q = Question { request, text, params, now: 0, limits: PLENTY }
+            let q = Question { request, text, params, now: 0, limits: ROOMY }
             let answer: Option<Answer> = try read_request(q, mut known, anything)
             if answer is .Some(a) { seen += a.row_count() }
         }
@@ -82,6 +85,14 @@ pub fn bench_request_friends_of_friends(mut b: std.perf.Bencher) -> u64 { time_r
 pub fn bench_request_sum_of_a_million(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 100, "select sum(cents) from Purchase") }
 
 pub fn bench_request_group_a_million(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 100, "select cents, count(*) as n from Purchase group by cents") }
+
+/// The longest sorts. Every row is kept and sorted, because the answer is the last ten.
+pub fn bench_request_sort_a_million_numbers(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 100, "select placed from Purchase order by placed limit 10 offset 999990") }
+
+pub fn bench_request_sort_a_million_texts(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 1_000_000, 0, "select name from Customer order by name limit 10 offset 999990") }
+
+/// The same without the sort, to take away from it.
+pub fn bench_request_skip_a_million_texts(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 1_000_000, 0, "select name from Customer limit 10 offset 999990") }
 
 /// Only reading the text, to see how much of the time that is.
 pub fn bench_only_parse_by_id(mut b: std.perf.Bencher) -> u64 {

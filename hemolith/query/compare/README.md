@@ -34,11 +34,12 @@ That takes a few seconds and leaves nothing behind. To remake the committed file
 
 ## Whether corrections are safe
 
-When a request is wrong, Hemolith may offer a correction that can be put in as it is. People will paste those in, so each one has to mean what they meant. Three tests check that:
+When a request is wrong, Hemolith may offer a correction that can be put in as it is. People will paste those in, so each one has to mean what they meant. Four tests check that:
 
 - **SQLite gives the same answers.** A corrected line of `mended.txt` has to give what SQLite gives for the original.
 - **A mistyped request goes back to what it was.** The test takes good requests and leaves out a keyword, swaps two letters, puts a name in double quotes, and so on. If Hemolith offers a correction, it has to give the original request.
 - **A bracket is only taken out if nothing else could be meant.** The test puts an extra `)` everywhere it can. Then it tries every other bracket that could be the wrong one, and every place where a `(` could be missing.
+- **A word that doesn't belong is the only thing that changes.** The test puts words from other databases into good requests, as in `from only Shipment`. A correction has to give the good request back, or put something in place of the extra word.
 
 If a kind of correction can't pass, Hemolith doesn't offer it. The message still says what's wrong.
 

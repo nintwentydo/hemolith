@@ -267,11 +267,14 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     let order: Vec<SortKey> = []
     let limit: Option<u64> = .None
     let offset: u64 = 0
+    let (limit_at, offset_at) = (NOWHERE, NOWHERE)
     if sorted is .Some(s) {
         order = sort_keys(mut c, q, s.order)?
         let (most, skip) = page(mut c, q, s.limit, s.offset)?
         limit = most
         offset = skip
+        limit_at = sent_at(s.limit)
+        offset_at = sent_at(s.offset)
     }
     let nodes: Vec<u32> = []
     let fails_itself = false
@@ -326,7 +329,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     let body = add_loop(mut c, q, level, move table.source, move filters, wanted, reads_rows)
     let number = c.plan.smalls.len().to_u32()
     let words = if work is .One { said(q, at) } else { "" }
-    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, words })
+    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, limit_at, offset_at, words })
     let depth: u32 = 0
     for i in 0..inside.len() { depth = std.num.max(depth, c.plan.nodes[inside[i].to_u64()].depth) }
     let node = add_deep(mut c, Node { op: .Small(number), at, reads, can_fail, depth: depth + 1 })
@@ -399,7 +402,7 @@ priv fn selected_only(mut c: Checker, q: Asked, order: [SortKey], columns: [u32]
         if c.plan.nodes[order[i].value.to_u64()].op is .Heading(_) { continue }
         take_effort(mut c, columns.len(), c.plan.nodes[order[i].value.to_u64()].at)?
         let found = false
-        for j in 0..columns.len() { if same(c.plan, order[i].value, columns[j]) { found = true } }
+        for j in 0..columns.len() { if same(c.plan, q.text, order[i].value, columns[j]) { found = true } }
         if !found {
             let at = c.plan.nodes[order[i].value.to_u64()].at
             fail refuse(mut c, .DistinctOrder, at, "distinct has already dropped '${said(q, at)}'. Sort by something that's selected.")
@@ -412,6 +415,9 @@ priv fn page(mut c: Checker, q: Asked, limit: Option<hemolith.query.Whole>, offs
     let skip: u64 = if offset is .Some(w) { whole(mut c, q, w, "offset", 0)? } else { 0 }
     (most, skip)
 }
+
+/// The parameter that a whole number came from, or nowhere.
+priv fn sent_at(w: Option<hemolith.query.Whole>) -> hemolith.query.Span { if w is .Some(.Parameter(name)) { name.span } else { NOWHERE } }
 
 /// A whole number that was written out or sent.
 priv fn whole(mut c: Checker, q: Asked, w: hemolith.query.Whole, what: str, least: u64) -> u64 fails { Stop } {

@@ -70,8 +70,9 @@ priv const MOST_TRIES: u64 = 5
 /// [[change_request]] for a write that has an ID, so that sending it again gives the first reply and
 /// doesn't repeat the write. `encode` turns the result into the reply's bytes, refusals included.
 ///
-/// It gives back the bytes to send. It only fails when there's nothing safe to say about the write, such
-/// as when the storage couldn't save it.
+/// It gives back the bytes to send, and those are saved. It fails if nothing was saved: when time ran out, when
+/// someone stopped it, or when the storage couldn't do its part. The write wasn't refused then, only cut short.
+/// So send the error, but never save it, and sending the write again with the same ID can still work.
 ///
 /// `maybe_done` in that error is false only if the storage has said that no copy of this write came
 /// before. Until then an earlier copy could have worked and its reply been lost.

@@ -48,17 +48,17 @@ priv const ZEBRA_ROWS: str = "
 priv const TABLES: [str; 14] = ["Shop", "Person", "Trip", "Shop", "Person", "Trip", "Payroll", "Knows", "Zebra", "Likes", "Lease", "Stall", "Payrol", "Persn"]
 priv const NAMES: [str; 44] = ["name", "size", "kind", "age", "shop", "boss", "code", "note", "a", "b", "cost", "staff", "team", "leaving", "arriving", "id", "name", "age", "shop", "boss",
     "hops", "start", "end", "first", "pay", "friends", "stripes", "fans", "salary", "secret", "height", "label", "weight", "depth", "x", "p", "person", "owner", "badge", "thing", "wearers", "things", "salry", "stripe"]
-priv const VALUES: [str; 10] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n", "$$gone", "'x'", "true"]
+priv const VALUES: [str; 14] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n", "$$gone", "'x'", "true", "$$paid", "$$striped", "$$shopped", "$$big"]
 
 /// Things that make sense in Shop, in Person and in Trip.
 priv const SHOP_VALUES: [str; 9] = ["size", "name", "kind", "count(staff)", "id", "exists(staff where age > 8)", "max(age from staff)", "count(leaving)", "list(name from staff)"]
 priv const PERSON_VALUES: [str; 11] = ["name", "age", "code", "shop.name", "shop", "boss.name", "badge.id", "thing", "count(team)", "one(Shop where name = 'North').size", "id"]
 priv const TRIP_VALUES: [str; 4] = ["a.name", "b.size", "cost", "a"]
-priv const SHOP_TESTS: [str; 6] = ["size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
-priv const PERSON_TESTS: [str; 8] = ["age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
+priv const SHOP_TESTS: [str; 7] = ["kind = $$big", "size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
+priv const PERSON_TESTS: [str; 12] = ["shop = $$shopped", "badge = $$paid", "thing = $$paid", "thing = $$shopped", "age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
 priv const TRIP_TESTS: [str; 3] = ["cost > 4", "a.name = 'North'", "b.size > 1"]
 priv const SHOP_SETS: [str; 6] = ["size = 4", "name = 'North'", "name = 'Far'", "kind = 'big'", "size = size + 1", "size = null"]
-priv const PERSON_SETS: [str; 11] = ["age = 1", "code = 'a'", "shop = $$gone", "boss = $$gone", "badge = $$gone", "thing = badge", "thing = shop", "badge = $$gone, thing = badge", "shop = one(Shop where name = 'South')", "name = 'Zoe'", "code = null"]
+priv const PERSON_SETS: [str; 15] = ["badge = $$paid", "thing = $$paid", "thing = $$striped", "shop = $$shopped", "age = 1", "code = 'a'", "shop = $$gone", "boss = $$gone", "badge = $$gone", "thing = badge", "thing = shop", "badge = $$gone, thing = badge", "shop = one(Shop where name = 'South')", "name = 'Zoe'", "code = null"]
 priv const TRIP_SETS: [str; 4] = ["cost = 9", "cost = -1", "a = $$gone", "b = one(Shop where name = 'North')"]
 
 priv fn sensible(mut d: PlainDice, table: str, shop: [str], person: [str], trip: [str]) -> Option<str> {
@@ -215,6 +215,11 @@ priv fn hear_all(setup: str, login: TestLogin, seed: u64, count: u64, others: Ve
         let params = Params.new()
         params.set("n", .Int(1))
         params.set("gone", .Text(uid(999).text()))
+        // One names a table that's hidden in the first database, one in the second, and one that anyone can see.
+        params.set("paid", named("Payroll", 1))
+        params.set("striped", named("Zebra", 1))
+        params.set("shopped", named("Shop", 999))
+        params.set("big", .Choice("big"))
         let d = PlainDice { state: seed }
         let mine: Vec<str> = ["Shop", "Person", "Trip"]
         let hidden = saved_rows(store, others)?
@@ -406,6 +411,64 @@ test "the ID of a deleted row never gets out to someone who can't read its table
             if !said.starts_with(wanted) { dbg("$reads: $said") }
             assert said.starts_with(wanted) && !said.contains(uid(5).text())
             assert saved_rows(store, ["Payroll", "Person"])? == before
+        }
+    }
+}
+
+test "a login that may only do one thing with a table still knows that it's there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        for action in [Action.Read, .Add, .Change, .Delete] {
+            for (text, needs) in [("select n from T", Action.Read), ("insert into T set n = 2", .Add), ("update T set n = 3 where true", .Change), ("delete from T where true", .Delete)] {
+                let said = say(store, text, Params.new(), { need => need.action == action })
+                let right = said.starts_with("changed") || said.starts_with("missing_permission")
+                if !right || said.starts_with("changed") && needs != action { dbg("$action, $text: $said") }
+                assert right && (needs == action || said.starts_with("missing_permission"))
+            }
+        }
+        assert say(store, "delete from T where true", Params.new(), { _need => false }).starts_with("unknown_table")
+    }
+}
+
+/// How a request with little work left ends, for every amount up to `most`.
+priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return ["not read: ${e.message}"] }
+    let ends: Vec<str> = []
+    for work in 0..most {
+        match (try send(store, request, text, params, Limits { work, ..PLENTY }, may)) {
+            .Ok(done) => ends.push("changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}"),
+            .Err(e) => ends.push(error_text(e)),
+        }
+    }
+    ends
+}
+
+/// The login can guess at an ID in a table that it can't see. The answer doesn't say whether the row is there, and
+/// neither does the work it takes to find that nothing points at it.
+test "a guess at a hidden row's ID takes the same work, right or wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Payroll (salary int); create table Shop (size int); create table Person (name text, badge references Payroll optional, spot references Payroll | Shop optional inverse here);
+            insert into Payroll set id = '${uid(5).text()}', salary = 1; insert into Shop set size = 1")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into Person set name = 'p$i'" for i in 0..40u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 40")
+        let payroll = number_of_table(store.schema(), "Payroll")
+        let (there, not_there) = (Params.new(), Params.new())
+        there.set("guess", .Row { table: .None, id: uid(5) })
+        not_there.set("guess", .Row { table: .None, id: uid(6) })
+        for before in ["", "update Person set name = name where name = 'p7'; ", "update Shop set size = 2 where true; "] {
+            for ask in ["select name from Person where badge = $$guess", "select count(Person where badge = $$guess) as n from Shop", "select exists(Person as p where p.badge = $$guess and p.name = 'p3') as x from Shop"] {
+                let text = "$before$ask"
+                let right = ends_by_work(store, text, there, 150, { need => need.table != payroll })
+                let wrong = ends_by_work(store, text, not_there, 150, { need => need.table != payroll })
+                for work in 0..right.len() {
+                    if right[work] != wrong[work] { dbg("$text with $work: ${right[work]}, not ${wrong[work]}") }
+                    assert right[work] == wrong[work]
+                }
+                // Some of them were refused, and the last one wasn't. A change saves the same row each time.
+                assert right[0].starts_with("work_limit") && right[right.len() - 1].starts_with("changed")
+            }
         }
     }
 }

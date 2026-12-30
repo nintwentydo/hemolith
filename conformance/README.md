@@ -27,7 +27,7 @@ python3 conformance/run.py --target "path/to/program" --allow-not-built
 python3 conformance/generate.py --against "path/to/program" --count 2000
 ```
 
-The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that translates them.
+The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that [translates them](format.md#error-codes).
 
 If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so `generate.py` only counts those. The questions check that each code is right.
 
