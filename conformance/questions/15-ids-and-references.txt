@@ -379,3 +379,96 @@ update Comment set on_what = one(Photo).id where true
 --- ask
 update Comment set on_what = one(Comment).id where true
 --- refuse type_mismatch
+
+=== IDs sort, and only meet IDs of their own table
+why: These IDs differ in their last digits, so b comes after a and before c. They're put in out of order. Two tables can use the same ID, so a warehouse's ID and an inspector's say nothing about each other.
+reading: row-id
+--- schema
+create table Warehouse (name text);
+create table Inspector (name text, home references Warehouse optional)
+--- rows
+table Warehouse name
+table Inspector name home
+--- ask
+insert into Warehouse set id = '019b0000-0000-7000-8000-00000000000b', name = 'b';
+insert into Warehouse set id = '019b0000-0000-7000-8000-00000000000c', name = 'c';
+insert into Warehouse set id = '019b0000-0000-7000-8000-00000000000a', name = 'a';
+insert into Inspector set id = '019b0000-0000-7000-8000-00000000000a', name = 'Kit', home = '019b0000-0000-7000-8000-00000000000a'
+--- changed 4
+--- after
++ Warehouse {"id": "019b0000-0000-7000-8000-00000000000a", "name": "a"}
++ Warehouse {"id": "019b0000-0000-7000-8000-00000000000b", "name": "b"}
++ Warehouse {"id": "019b0000-0000-7000-8000-00000000000c", "name": "c"}
++ Inspector {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Kit", "home": "019b0000-0000-7000-8000-00000000000a"}
+--- ask
+select name from Warehouse where id < '019b0000-0000-7000-8000-00000000000b'
+--- answer
+{"name": "text"}
+["a"]
+--- ask
+select name from Warehouse where id >= '019b0000-0000-7000-8000-00000000000b' order by id
+--- answer
+{"name": "text"}
+["b"]
+["c"]
+--- ask
+select name from Warehouse order by id
+--- answer
+{"name": "text"}
+["a"]
+["b"]
+["c"]
+--- ask
+select name from Warehouse order by id desc
+--- answer
+{"name": "text"}
+["c"]
+["b"]
+["a"]
+--- ask
+select min(id) as first, max(id) as last from Warehouse
+--- answer
+{"first": "id", "last": "id"}
+["019b0000-0000-7000-8000-00000000000a", "019b0000-0000-7000-8000-00000000000c"]
+--- ask
+select name from Inspector where id = home.id
+--- refuse type_mismatch
+--- ask
+select name from Warehouse as w where exists(Inspector as i where i.id = w.id)
+--- refuse type_mismatch
+--- ask
+select name from Inspector where home.id = one(Warehouse as w where w.name = 'a').id
+--- answer
+{"name": "text"}
+["Kit"]
+
+=== An ID that isn't quite a UUIDv7
+why: The first digit of the third part is the version, which has to be 7. The first digit of the fourth part is 8, 9, a or b in every UUID of this kind.
+reading: own-id
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+insert into Place set id = '019b0000-0000-7000-7000-00000000000a', name = 'x'
+--- refuse bad_value
+--- ask
+insert into Place set id = '019b0000-0000-7000-c000-00000000000a', name = 'x'
+--- refuse bad_value
+--- ask
+insert into Place set id = '019b0000-0000-7000-0000-00000000000a', name = 'x'
+--- refuse bad_value
+--- ask
+insert into Place set id = '019b0000-0000-4000-8000-00000000000a', name = 'x'
+--- refuse bad_value
+--- ask
+insert into Place set id = '019b0000-0000-8000-8000-00000000000a', name = 'x'
+--- refuse bad_value
+--- ask
+insert into Place set id = '019b0000-0000-7000-8000-00000000000', name = 'x'
+--- refuse bad_value
+--- ask
+insert into Place set id = '019b0000-0000-7000-b000-00000000000a', name = 'x'
+--- changed 1
+--- after
++ Place {"id": "019b0000-0000-7000-b000-00000000000a", "name": "x"}

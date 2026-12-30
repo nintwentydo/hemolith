@@ -625,3 +625,132 @@ select d + 0.0000000000000000000000000001 as x from Fine
 --- ask
 update Fine set d = 8 where true
 --- refuse bad_value
+
+=== Multiplying past 28 places
+why: Places add up. 15 and 13 make 28, which is the most. 1.5 x 2 = 3, and 3 with 28 places is 3 x 10^28, which is under 2^96. 15 and 15 make 30, so it can't be kept, and that's plain before any row is read.
+reading: decimal-places
+--- schema
+create table Fine (a decimal(15), b decimal(15), c decimal(13))
+--- rows
+table Fine a b c
+x ["1.500000000000000", "1.000000000000000", "2.0000000000000"]
+--- ask
+select a * c as x from Fine
+--- answer
+{"x": "decimal(28)"}
+["3.0000000000000000000000000000"]
+--- ask
+select a * b as x from Fine
+--- refuse number_overflow
+--- ask
+select a * b as x from Fine where a > 100
+--- refuse number_overflow
+
+=== A total of no floats is zero
+why: Nothing is over 100. Adding up no rows gives 0, and there's nothing to average.
+--- schema
+create table Dial (rate float)
+--- rows
+table Dial rate
+a [0.5]
+--- ask
+select sum(rate) as total, avg(rate) as average, count(*) as n from Dial where rate > 100
+--- answer
+{"total": "float", "average": "float", "n": "int"}
+[0.0, null, 0]
+
+=== An average of floats is rounded once
+why: As floats, 0.1 + 0.2 + 0.3 is just over 0.6, and rounds to 0.6000000000000001 if it's rounded on the way. The exact total over 3 is nearest to 0.2, and the other way gives 0.20000000000000004. In the second group, 1e16 and -1e16 cancel out and leave 1. A third of that is 0.3333333333333333, and rounding on the way loses the 1.
+reading: float-total
+--- schema
+create table Dial (part text, rate float)
+--- rows
+table Dial part rate
+a ["one", 0.1]
+b ["one", 0.2]
+c ["one", 0.3]
+d ["two", 1e16]
+e ["two", 1.0]
+f ["two", -1e16]
+--- ask
+select part, avg(rate) as average from Dial group by part order by part
+--- answer
+{"part": "text", "average": "float"}
+["one", 0.2]
+["two", 0.3333333333333333]
+--- ask
+select avg(rate from Dial) as average from Dial where rate = 1.0
+--- answer
+{"average": "float"}
+[0.26666666666666666]
+
+=== Text that's nearly a number
+why: A number in a parameter is written the way an answer writes it: a minus, digits, and a point if it needs one. Anything else around it is a slip in the app.
+reading: text-numbers
+--- schema
+create table Thing (n int, d decimal(2))
+--- rows
+table Thing n d
+a [5, "1.50"]
+--- ask
+select n from Thing where n = $x and d = $y
+--- params
+{"x": "5", "y": "1.50"}
+--- answer
+{"n": "int"}
+[5]
+--- ask
+select n from Thing where n = $x
+--- params
+{"x": " 5"}
+--- refuse bad_value
+--- ask
+select n from Thing where n = $x
+--- params
+{"x": "5 "}
+--- refuse bad_value
+--- ask
+select n from Thing where n = $x
+--- params
+{"x": "+5"}
+--- refuse bad_value
+--- ask
+select n from Thing where n = $x
+--- params
+{"x": "5\n"}
+--- refuse bad_value
+--- ask
+select n from Thing where n = $x
+--- params
+{"x": ""}
+--- refuse bad_value
+--- ask
+select n from Thing where n = $x
+--- params
+{"x": "5.5.5"}
+--- refuse bad_value
+--- ask
+select n from Thing where d = $x
+--- params
+{"x": "+1.50"}
+--- refuse bad_value
+--- ask
+select n from Thing where d = $x
+--- params
+{"x": " 1.50"}
+--- refuse bad_value
+--- ask
+select n from Thing where d = $x
+--- params
+{"x": "1.50 "}
+--- refuse bad_value
+--- ask
+select n from Thing where d = $x
+--- params
+{"x": ".5"}
+--- refuse bad_value
+--- ask
+select n from Thing where d = $x
+--- params
+{"x": "1."}
+--- refuse bad_value

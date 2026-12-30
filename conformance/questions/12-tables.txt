@@ -582,3 +582,28 @@ select n from Quick where x = 5 order by n
 {"n": "int"}
 [2]
 [3]
+
+=== A rule has to make sense by itself
+why: Naming a field twice adds nothing. A saved check has nobody to give it a parameter. A table has one pair of ends, even if the second is the first turned around.
+reading: table-rules
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a int, unique (a, a))
+--- refuse bad_rule
+--- ask
+create table T (a int, b int, unique (a, b, a))
+--- refuse bad_rule
+--- ask
+create table T (a int check (a > $n))
+--- params
+{"n": 1}
+--- refuse bad_rule
+--- ask
+create table T (a references Place, b references Place, from a to b, from b to a)
+--- refuse bad_ends
+--- ask
+create table T (a references Place, b references Place, between a and b, between a and b)
+--- refuse bad_ends

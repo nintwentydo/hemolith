@@ -897,8 +897,8 @@ class Checker:
         if type.name == "json" and isinstance(node, Value) and soft:
             if node.type == TEXT:
                 return replace(node, type=type, kind="json", value=read_text_as(node.value, type, node.at), soft="")
-            if self.said_param(node):
-                return replace(node, type=type, kind="json", soft="")
+            if self.said_param(node):       # As it was sent, because a float loses the sign of -0.0.
+                return replace(node, type=type, kind="json", value=self.params[node.said[1:]], soft="")
         node = self.meet(node, Value(type, 0, "", "", None))
         if type.name == "decimal" and node.type.name in ("int", "decimal"):
             if isinstance(node, Value) and not fits_decimal(node.value, type.places):

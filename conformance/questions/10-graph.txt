@@ -613,3 +613,53 @@ select count(*) as n from paths(Loop, 2)
 --- answer
 {"n": "int"}
 [182]
+
+=== A check that only might keep a cost positive
+why: Each check but the last two lets a cost below zero in. Checks joined with or can pass on their other half. One of several joined with and is enough.
+reading: cost-rule
+--- schema
+create table Place (name text);
+create table A (a references Place, b references Place, cost int check (cost >= 0 or cost < 0), from a to b);
+create table B (a references Place, b references Place, cost int check (cost >= 0 or cost = -5), from a to b);
+create table C (a references Place, b references Place, cost int check (not cost >= 0), from a to b);
+create table D (a references Place, b references Place, cost int check (cost != 5), from a to b);
+create table E (a references Place, b references Place, cost int, other int check (other >= 0), from a to b);
+create table F (a references Place, b references Place, cost int, other int, check (cost >= other), from a to b);
+create table G (a references Place, b references Place, cost int check (cost < 9 and cost >= 0), from a to b);
+create table H (a references Place, b references Place, cost int check (cost < 9) check (cost >= 0), from a to b)
+--- rows
+table Place name
+p ["Perth"]
+q ["Broome"]
+table G a b cost
+g ["@p", "@q", 3]
+table H a b cost
+h ["@q", "@p", 4]
+--- ask
+select end.name from cheapest(A, cost)
+--- refuse bad_cost
+--- ask
+select end.name from cheapest(B, cost)
+--- refuse bad_cost
+--- ask
+select end.name from cheapest(C, cost)
+--- refuse bad_cost
+--- ask
+select end.name from cheapest(D, cost)
+--- refuse bad_cost
+--- ask
+select end.name from cheapest(E, cost)
+--- refuse bad_cost
+--- ask
+select end.name from cheapest(F, cost)
+--- refuse bad_cost
+--- ask
+select end.name from cheapest(G, cost)
+--- answer
+{"name": "text"}
+["Broome"]
+--- ask
+select end.name from cheapest(H, cost)
+--- answer
+{"name": "text"}
+["Perth"]

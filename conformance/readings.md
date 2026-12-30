@@ -42,7 +42,7 @@ Someone building an app would run into these before the rest. The tables further
 | `type-words` | `text boolean bytes json int float date time timestamp`, `decimal(2)` and `enum('open', 'paid')`. `decimal` has to say its places, 0 to 28. |
 | `table-rules` | After the fields, or between them: `unique (a, b)`, `index (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. |
 | `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |
-| `row-id` | Every row has a field called `id`. You can read it, compare it, sort by it and set it in an insert. Nothing can change it. |
+| `row-id` | Every row has a field called `id`. You can read it, compare it, sort by it and set it in an insert. Nothing can change it. Two tables can use the same ID, so comparing the IDs of rows in different tables is refused (`type_mismatch`). |
 | `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
 | `ends-rules` | The two ends are different, required references, and each names one table. |
 | `two-way` | `between a and b inverse friends`. Both ends name the same table. `friends` gives the rows at the other end, once per link. |
