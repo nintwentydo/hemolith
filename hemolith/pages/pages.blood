@@ -1,2 +1,105 @@
 /// Sorted trees of bytes on 8 KB pages that are replaced, never changed in place.
 namespace hemolith.pages
+
+/// How many bytes a page holds.
+///
+/// A page number is a `u32`, so with 8 KB pages the file can grow to 32 TB. Past that, writes get `Error.Full`.
+pub const PAGE: u64 = 8192
+/// How many 64-bit words that is.
+pub const WORDS: u64 = PAGE / 8
+
+/// Points at a page: where it is in the file, and the checksum its bytes must have.
+///
+/// The checksum catches disk damage and nothing more. It doesn't prove that a page is the current one: people choose the
+/// bytes in their rows, and anyone can make bytes that match a CRC-32. Page numbers are used again once nobody needs the
+/// old page, so whoever holds pages in memory must drop the old copy before a number is used again.
+@derive(Copy, Eq, Show, std.Hash)
+pub struct PageRef { pub page: u32, pub sum: u32 }
+
+/// What's wrong with a page we can't use.
+@derive(Copy, Eq, Show)
+pub enum Damage {
+    /// Its bytes don't match the checksum in the page that points to it.
+    Checksum,
+    /// The file ends before the page does.
+    Missing,
+    /// It matches its checksum, but what it holds makes no sense.
+    Contents,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Damaged { page: u32, what: Damage },
+    /// The disk refused to read or write this page.
+    Disk { page: u32, kind: std.sys.IoKind },
+    /// A key can be at most `MAX_KEY` bytes.
+    KeyTooLong { len: u64 },
+    /// A value can be at most `MAX_VALUE` bytes.
+    ValueTooLong { len: u64 },
+    /// Every page number is in use, so the file can't grow any more.
+    Full,
+    /// This write already hit an error, so all that's left is to drop it.
+    WriteStopped,
+    /// A bulk load has to be given its keys in order, each one bigger than the last. `at` counts from 0.
+    OutOfOrder { at: u64 },
+    /// The file doesn't start the way ours do.
+    NotHemolith,
+    /// The file is ours, but written in a format this version can't read.
+    OtherFormat { found: u32 },
+    /// The file is ours, but with pages of another size.
+    OtherPageSize { found: u32 },
+    /// The store's own bytes in a root slot can be at most `SLOT_EXTRA`.
+    ExtraTooLong { len: u64 },
+    /// A write was given a tree that was loaded for another one.
+    OtherWritesLoad,
+}
+
+/// A short name for each error that never changes, for programs to look at.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Damaged { .. } => "damaged_page",
+        .Disk { .. } => "disk_error",
+        .KeyTooLong { .. } => "key_too_long",
+        .ValueTooLong { .. } => "value_too_long",
+        .Full => "file_full",
+        .WriteStopped => "write_stopped",
+        .OutOfOrder { .. } => "keys_out_of_order",
+        .NotHemolith => "not_a_hemolith_file",
+        .OtherFormat { .. } => "other_format_version",
+        .OtherPageSize { .. } => "other_page_size",
+        .ExtraTooLong { .. } => "root_extra_too_long",
+        .OtherWritesLoad => "loaded_for_another_write",
+    }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Damaged { page, what } => match what {
+                .Checksum => s.push("page $page is damaged: its contents don't match its checksum"),
+                .Missing => s.push("page $page is damaged: the file ends before it"),
+                .Contents => s.push("page $page is damaged: its contents don't make sense"),
+            },
+            .Disk { page, kind } => s.push("the disk couldn't read or write page $page: ${std.sys.IoKind.message(kind)}"),
+            .KeyTooLong { len } => s.push("this key is $len bytes, and the most a key can be is $MAX_KEY"),
+            .ValueTooLong { len } => s.push("this value is $len bytes, and the most a value can be is $MAX_VALUE"),
+            .Full => s.push("the data file has reached its largest size"),
+            .WriteStopped => s.push("this write already failed, so it can only be dropped"),
+            .OutOfOrder { at } => s.push("entry $at isn't after the one before it, and a bulk load needs its keys in order"),
+            .NotHemolith => s.push("this isn't a Hemolith data file"),
+            .OtherFormat { found } => s.push("this file is in format $found, and this version of Hemolith reads format $FORMAT"),
+            .OtherPageSize { found } => s.push("this file has pages of $found bytes, and this version of Hemolith uses $PAGE"),
+            .ExtraTooLong { len } => s.push("a root slot was given $len extra bytes, and has room for $SLOT_EXTRA"),
+            .OtherWritesLoad => s.push("this tree was loaded for another write"),
+        }
+    }
+}
+
+/// The longest key, in bytes. The empty key is allowed, and sorts first.
+pub const MAX_KEY: u64 = 1024
+/// The longest value, in bytes: 1 MB, and 64 KB for whatever wraps it.
+pub const MAX_VALUE: u64 = 1024 * 1024 + 64 * 1024
+
+/// The checksum of a page's bytes.
+@inline
+pub fn checksum(page: [u8]) -> u32 { std.hash.crc32(page) }

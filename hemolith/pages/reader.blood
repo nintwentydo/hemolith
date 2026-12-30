@@ -1,0 +1,64 @@
+/// How the trees get at a page, whoever is holding it.
+namespace hemolith.pages
+
+/// Somewhere to read pages from: a cache, a write's new pages, or nothing but the file.
+///
+/// Blood doesn't let a trait touch the disk. So a `PageReader` only answers from memory, and `read` goes to the file when
+/// it has to. An implementation is a small `Copy` handle that borrows what it needs, one for each thread or reader.
+///
+/// Mark `look` `@inline`, and call `f` from one place in it, inside a loop if it may run again. Blood refuses to inline
+/// a function that calls its callback from two places, and calls that aren't inlined are slow here.
+pub trait PageReader {
+    /// Runs `f` on the page if it's in memory, and says whether it was.
+    ///
+    /// It has to be the page with this number **and** this checksum, because page numbers are used again. `f` can run
+    /// more than once, as long as its last run saw the page whole. A page that isn't in the file yet must be found here.
+    fn look(s: Self, at: PageRef, f: PageView -> ()) -> bool
+
+    /// The file to go to when `look` says no.
+    fn file(s: Self) -> view std.os.Fd
+
+    /// Offers a page that was just read from the file and matched its checksum. It's fine to ignore it.
+    fn keep(s: Self, at: PageRef, page: PageView)
+}
+
+/// Runs `f` on a page, from memory if it's there and from the file if it isn't.
+///
+/// `f` sees **any** bytes at all, and may run more than once. So it:
+/// - checks every number it reads before relying on it, and never traps
+/// - puts its answer in a variable of the caller's, and starts that answer again each time it runs
+/// - changes nothing else.
+///
+/// Its answer only counts once `read` has returned.
+@inline
+pub fn read<S: PageReader>(s: S, at: PageRef, f: PageView -> ()) needs { std.sys.Fs } fails { Error } {
+    if s.look(at, f) { return }
+    let words = fetch(s.file(), at)?
+    f(words.as_view())
+    s.keep(at, words.as_view())
+}
+
+/// Reads a page from the file and checks it. That includes whether what it holds makes sense by itself, so pages in memory
+/// don't have to be checked again each time someone looks.
+@cold
+priv fn fetch(file: std.os.Fd, at: PageRef) -> PageWords needs { std.sys.Fs } fails { Error } {
+    let bytes = try { std.sys.Fs.read_exact_at(file, at.page.to_u64() * PAGE, PAGE)? } catch {
+        std.sys.IoError { kind: .UnexpectedEof, .. } => fail Error.Damaged { page: at.page, what: .Missing },
+        std.sys.IoError { kind, .. } => fail Error.Disk { page: at.page, kind },
+    }
+    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }
+    if !is_whole(Plain { bytes }) { fail Error.Damaged { page: at.page, what: .Contents } }
+    let .Some(words) = PageWords.from_bytes(bytes) else { fail Error.Damaged { page: at.page, what: .Missing } }
+    words
+}
+
+/// Reads every page from the file, every time. Slow, and simple enough to check the others against.
+@derive(Copy)
+pub struct Uncached { pub file: view std.os.Fd }
+
+impl PageReader for Uncached {
+    @inline
+    fn look(_s: Self, _at: PageRef, _f: PageView -> ()) -> bool { false }
+    fn file(s: Self) -> view std.os.Fd { s.file }
+    fn keep(_s: Self, _at: PageRef, _page: PageView) {}
+}

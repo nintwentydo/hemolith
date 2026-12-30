@@ -1,0 +1,157 @@
+/// A buffer of entries copied out of a tree.
+namespace hemolith.pages
+
+/// Entries copied out of a tree, in key order. Use one again and again, so that reading doesn't allocate.
+pub struct Entries {
+    /// Each entry's key, then its value.
+    priv bytes: Vec<u8>,
+    priv n: u64,
+    /// While every key has one length and every value another, there's no need to note where each one is.
+    priv even: bool,
+    priv klen: u64,
+    priv vlen: u64,
+    priv marks: Vec<Mark>,
+    /// The branches above the leaf that the last entries came from.
+    priv path: Vec<Step>,
+    /// The key nearest to the leaf that comes next, if there is one. It can be the empty key.
+    priv edge: Vec<u8>,
+    priv has_edge: bool,
+    priv end: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct Mark { at: u64, klen: u16, vlen: u16, long: bool }
+
+/// A value, or where to find it if it's too long to have been copied out with its key.
+@derive(Copy)
+pub enum Value { Short { bytes: [u8] }, Long { value: LongValue } }
+
+pub fn Entries.new() -> Entries { Entries { bytes: [], n: 0, even: true, klen: 0, vlen: 0, marks: [], path: [], edge: [], has_edge: false, end: [] } }
+
+pub fn Entries.len(e: Entries) -> u64 { e.n }
+
+pub fn Entries.clear(mut e: Entries) {
+    e.bytes.clear()
+    e.marks.clear()
+    e.n = 0
+    e.even = true
+}
+
+@inline
+priv fn mark_of(e: Entries, i: u64) -> Mark {
+    if e.even { Mark { at: i * (e.klen + e.vlen), klen: e.klen.to_u16(), vlen: e.vlen.to_u16(), long: false } } else { e.marks[i] }
+}
+
+/// The whole key of entry `i`, which has to be less than `len`.
+@inline
+pub fn Entries.key(e: Entries, i: u64) -> [u8] {
+    let m = mark_of(e, i)
+    e.bytes.view_of()[m.at..m.at + m.klen.to_u64()]
+}
+
+/// The value of entry `i`, which has to be less than `len`.
+@inline
+pub fn Entries.value(e: Entries, i: u64) -> Value {
+    let m = mark_of(e, i)
+    let from = m.at + m.klen.to_u64()
+    if m.long {
+        if long_at(Plain { bytes: e.bytes }, from) is .Some(v) { return .Long { value: v } }
+    }
+    .Short { bytes: e.bytes.view_of()[from..from + m.vlen.to_u64()] }
+}
+
+/// Loads a long value into `out`. It has to come from a state that's still held.
+///
+/// For one from `Write.under` or `Write.cursor`, use `Write.load`. This can't see pages that aren't in the file yet.
+pub fn load<S: PageReader + std.Copy>(s: S, value: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    load_long(Source { s, drafts: .None }, value, mut out)?
+}
+
+/// Loads a long value that came from this write, whether or not the write put it there. If it fails, `out` is left empty.
+///
+/// Do it before the write changes anything else. After that, the value's pages may hold something new.
+pub fn Write.load<S: PageReader + std.Copy>(w: Write<S>, value: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    if w.stopped { fail Error.WriteStopped }
+    load_long(source_of(w), value, mut out)?
+}
+
+/// Goes back to the first `n` entries.
+priv fn keep_first(mut e: Entries, n: u64, bytes: u64) {
+    if n == 0 { e.clear(); return }
+    e.bytes.truncate(bytes)
+    e.n = n
+    if !e.even { e.marks.truncate(n) }
+}
+
+/// Notes where each entry is, once they stop being all alike.
+priv fn stop_being_even(mut e: Entries) {
+    if !e.even { return }
+    e.marks.clear()
+    for i in 0u64..e.n { let m = mark_of(e, i); e.marks.push(m) }
+    e.even = false
+}
+
+/// Adds a page's entries `from` to `to`. False if any of them don't make sense, and then some may have been added.
+@inline
+priv fn add_entries<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> bool {
+    if from >= to { return true }
+    if h.fixed {
+        let klen = h.prefix + h.kw
+        if e.n == 0 { e.even = true; e.klen = klen; e.vlen = h.vw }
+        if e.even && (klen != e.klen || h.vw != e.vlen) { stop_being_even(mut e) }
+        return add_fixed(mut e, p, h, from, to)
+    }
+    if e.n == 0 { e.even = false; e.marks.clear() }
+    stop_being_even(mut e)
+    for i in from..to {
+        let .Some(x) = entry_of(p, h, i) else { return false }
+        let at = e.bytes.len()
+        if !p.copy_out(START, h.prefix, mut e.bytes) || !p.copy_out(x.key, x.klen + x.vlen, mut e.bytes) { return false }
+        e.marks.push(Mark { at, klen: (h.prefix + x.klen).to_u16(), vlen: x.vlen.to_u16(), long: x.long })
+        e.n += 1
+    }
+    true
+}
+
+@inline
+priv fn add_fixed<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> bool {
+    let row = h.prefix + h.kw + h.vw
+    let start = e.bytes.len()
+    if !e.even {
+        for i in 0u64..to - from {
+            e.marks.push(Mark { at: start + i * row, klen: (h.prefix + h.kw).to_u16(), vlen: h.vw.to_u16(), long: false })
+        }
+    }
+    if h.vw % 8 != 0 {
+        for i in from..to {
+            if !p.copy_out(START, h.prefix, mut e.bytes) || !p.copy_out(h.keys + i * h.kw, h.kw, mut e.bytes) || !p.copy_out(h.vals + i * h.vw, h.vw, mut e.bytes) { return false }
+        }
+        e.n += to - from
+        return true
+    }
+    // Eight bytes at a time. A part may run over into the next one, which is then written over it, and the last one runs
+    // into bytes that are cut off at the end.
+    e.bytes.resize_u8(start + (to - from) * row + 8, 0)
+    let at = start
+    for i in from..to {
+        if !copy_words(mut e.bytes, at, p, START, h.prefix) { return false }
+        if !copy_words(mut e.bytes, at + h.prefix, p, h.keys + i * h.kw, h.kw) { return false }
+        if !copy_words(mut e.bytes, at + h.prefix + h.kw, p, h.vals + i * h.vw, h.vw) { return false }
+        at += row
+    }
+    e.bytes.truncate(at)
+    e.n += to - from
+    true
+}
+
+@inline(always)
+priv fn copy_words<P: Raw>(mut out: Vec<u8>, at: u64, p: P, from: u64, len: u64) -> bool {
+    let i: u64 = 0
+    while i < len {
+        let .Some(word) = p.u64(from + i) else { return false }
+        out.put_u64_le(at + i, word)
+        i += 8
+    }
+    true
+}
