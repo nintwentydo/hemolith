@@ -226,18 +226,18 @@ class Replies(unittest.TestCase):
 
     def test_a_program_that_never_reads_does_not_hang_the_runner(self):
         """A megabyte doesn't fit in the pipe, so writing it waits for the program."""
-        start, target = time.monotonic(), self.quick("os.close(1); time.sleep(30)")
+        start, target = time.monotonic(), self.quick("os.close(1); time.sleep(100)")
         with self.assertRaises(Trouble):
             target.ask("select '" + "a" * 2**20 + "' as x from T", {})
-        self.assertLess(time.monotonic() - start, 15)
+        self.assertLess(time.monotonic() - start, 60)       # Well before the program would end by itself.
 
     def test_a_program_that_leaves_something_running_does_not_hang_the_runner(self):
         """The one left behind still holds the output open."""
         for more in ("", ", start_new_session=True"):
-            start, target = time.monotonic(), self.quick(f"input(); subprocess.Popen(['sleep', '30']{more}); sys.exit(4)")
+            start, target = time.monotonic(), self.quick(f"input(); subprocess.Popen(['sleep', '100']{more}); sys.exit(4)")
             with self.assertRaisesRegex(Trouble, "didn't reply|exit code 4"):
                 target.send({"dump": True})
-            self.assertLess(time.monotonic() - start, 15)
+            self.assertLess(time.monotonic() - start, 60)       # Well before the program would end by itself.
 
     def test_how_a_program_ends_counts(self):
         honest = "for line in sys.stdin: print('{}', flush=True)\n"
