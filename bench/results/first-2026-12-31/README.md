@@ -19,14 +19,15 @@ These are not LDBC Benchmark Results, and nothing here comes from a TPC benchmar
 - **Other work ran the whole time,** on the same disk and sometimes on the cores we were timing on. Many rows are marked unsteady, and some databases
   were measured at a worse moment than others. For reads, a gap of less than about double could be the machine.
 - **For writes, even a big gap can be the disk.** Nearly every write waits for it, and other programs were using it. One small flush took
-  anywhere from 0.8 to 7.5 ms. That time is above each write table, so compare it first.
+  anywhere from 0.7 to 7.5 ms. That time is above each write table, so compare it first.
 - **SQLite runs inside the client,** so its requests never leave the program. Requests to Postgres, Neo4j and Hemolith go to another program and
   back. The two stand-ins show about what that costs.
 - **Each workload was warmed up first,** until requests stopped getting cheaper or 4 minutes had passed. A row says so if it might not have been long enough.
+  `delete_order` is the main one. Warming it up stops once a quarter of the orders are gone, so that there are enough left to time.
 
 **Not run yet:**
 
-- **`delete_order` and `mixed`** on small. They were still waiting for a turn when this page was made.
+- **`mixed`** on small. It was still waiting for its turn when this page was made.
 - **Nothing on the large data has been timed.** It's loaded in all three databases, and every answer they gave was right.
 - **Postgres at `serializable`,** which is closer to what Hemolith will do.
 - **The `final` preset,** with five repeats of 10 seconds. These are three repeats of 3 seconds.
@@ -39,7 +40,7 @@ back, when the disk's flush time is taken, and which mistakes `plant` makes.
 **About the times:** the steps were run in parts, side by side, on a busy machine, so there's no `steps.json` here. Loading the large data took SQLite
 12 minutes, Postgres 15 and Neo4j 33, with all three going at once.
 
-**The client's code has changed since 44 results were timed**, or they're from before results kept track of it. The history of `bench/driver` says what changed.
+**The client's code has changed since 47 results were timed**, or they're from before results kept track of it. The history of `bench/driver` says what changed.
 
 ## Small data
 
@@ -53,6 +54,7 @@ Requests a second at 1 / 8 / 32 clients, then the median time with 1 client.
 | insert_order | 534 / 805~ / 5,793 | 1.76 | 313~ / 1,133~ / 7,074~ | 2.91 | 326~ / 431~ / 998 | 0.83 |
 | place_order | 210~ / 811 / 2,805~ | 4.14 | 658~ / 2,547 / 4,903 | 1.41 | 202~ / 752~ / 798~ | 4.54 |
 | update_order | 466~ / 3,065 / 6,680~ | 1.89 | 866 / 1,686~ / 7,991~ | 1.12 | 115~ / 140~ / 299~ | 7.85 |
+| delete_order | 367~ / 4,230~ / 7,477~ | 1.42 | 286~ / 1,500~ / 5,566~ | 3.25 | 1,096~ / 328 / 334 | 0.74 |
 | products_by_category | 122 / 465 / 438 | 8.21 | 356 / 1,764 / 1,610 | 2.76 | 162 / 616 / 686 | 6.01 |
 | friends_of_friends | 168 / 677 / 679 | 5.55 | 281 / 1,102 / 1,099 | 3.06 | 1,700 / 5,262 / 4,999 | 0.48 |
 | reachable_3 | 35.6 / 139 / 127 | 26 | 7.1~ / 45.8 / 44.3 | 78 | 39.5 / 131 / 122~ | 24 |
@@ -89,9 +91,9 @@ Orders that must be refused, such as one for a product that doesn't exist, all w
 
 **Not measured yet, or void:**
 
-- Neo4j Community 2026.11: delete_order, mixed
-- PostgreSQL 18: delete_order, mixed
-- SQLite 3.55: delete_order, mixed
+- Neo4j Community 2026.11: mixed
+- PostgreSQL 18: mixed
+- SQLite 3.55: mixed
 
 ### order_by_id
 
@@ -195,6 +197,22 @@ One 4 KB write and flush on this disk, just before each was timed: 4.33 ms for N
 | PostgreSQL 18 | 32 | 7,991 | 70% | 3.63 | 12 | 16 | 59,779 | 1.4 | 0.4 | 0 | 2.9 KB | other programs took up to 1.7 of the timing cores; unsteady (70% spread) |
 | SQLite 3.55 | 32 | 299 | 57% | 105 | 222 | 274 | 2,431 | – | 0.1 | 2.0 KB | 14.8 KB | other programs took up to 0.4 of the timing cores; unsteady (57% spread); under half the 990 a second it had settled at; still speeding up when timing began, so it may be too slow here |
 
+### delete_order
+
+One 4 KB write and flush on this disk, just before each was timed: 2.42 ms for Neo4j Community 2026.11, 2.82 ms for PostgreSQL 18, 0.71 ms for SQLite 3.55.
+
+| | Clients | Per second | Spread | 50th | 95th | 99th | Requests | Server cores | Client cores | Read/req | Written/req | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Neo4j Community 2026.11 | 1 | 367 | 137% | 1.42 | 6.96 | 9.01 | 3,983 | 0.3 | 0.1 | 0.7 KB | 4.8 KB | unsteady (137% spread); still speeding up when timing began, so it may be too slow here |
+| PostgreSQL 18 | 1 | 286 | 7% | 3.25 | 5.19 | 11 | 2,545 | 0.1 | 0.1 | 0 | 17.7 KB | other programs took up to 1.0 of the timing cores; settled too briefly to say whether it was warm |
+| SQLite 3.55 | 1 | 1,096 | 47% | 0.74 | 2.29 | 2.55 | 9,452 | – | 0.2 | 3.0 KB | 27.9 KB | unsteady (47% spread) |
+| Neo4j Community 2026.11 | 8 | 4,230 | 8% | 1.76 | 2.63 | 3.87 | 38,186 | 2.2 | 0.8 | 0.7 KB | 1.8 KB | still speeding up when timing began, so it may be too slow here |
+| PostgreSQL 18 | 8 | 1,500 | 5% | 5.06 | 6.77 | 13 | 13,337 | 0.4 | 0.1 | 0 | 6.6 KB | settled too briefly to say whether it was warm |
+| SQLite 3.55 | 8 | 328 | 8% | 22 | 37 | 50 | 3,010 | – | 0.1 | 2.8 KB | 26.7 KB | other programs took up to 0.8 of the timing cores |
+| Neo4j Community 2026.11 | 32 | 7,477 | 22% | 4.12 | 7.00 | 9.73 | 65,426 | 3.3 | 1.2 | 0.3 KB | 1.0 KB | unsteady (22% spread); still speeding up when timing began, so it may be too slow here |
+| PostgreSQL 18 | 32 | 5,566 | 2% | 5.32 | 7.75 | 16 | 50,228 | 1.0 | 0.3 | 0 | 2.9 KB | settled too briefly to say whether it was warm |
+| SQLite 3.55 | 32 | 334 | 9% | 89 | 138 | 159 | 3,149 | – | 0.2 | 1.8 KB | 26.3 KB | other programs took up to 0.5 of the timing cores |
+
 ### products_by_category
 
 | | Clients | Per second | Spread | 50th | 95th | 99th | Requests | Server cores | Client cores | Read/req | Written/req | Notes |
@@ -291,21 +309,11 @@ One 4 KB write and flush on this disk, just before each was timed: 4.33 ms for N
 | *HTTP and JSON only (not a database)* | 32 | 38,182 | 85% | 0.60 | 1.85 | 3.65 | 340,928 | 3.1 | 2.5 | 0 | 0 | client was the limit; unsteady (85% spread) |
 | *Harness only (not a database)* | 32 | 1,064,455 | 43% | 0.003 | 0.005 | 0.008 | 10,436,506 | – | 3.3 | 0 | 0 | client was the limit; other programs took up to 4.9 of the timing cores; unsteady (43% spread) |
 
-While these ran, the machine's load average was between 21 and 128, and other programs moved a median of 37 MB/s on the same disk (at most 990 MB/s). The JSON has both for every repeat.
+While these ran, the machine's load average was between 17 and 128, and other programs moved a median of 31 MB/s on the same disk (at most 990 MB/s). The JSON has both for every repeat.
 
 ## Large data
 
-Requests a second at 1 / 8 / 32 clients, then the median time with 1 client.
-
-| | Neo4j Community 2026.11 | ms | PostgreSQL 18 | ms | SQLite 3.55 | ms |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-
-`~` means don't lean on the number, for one of these reasons. The notes beside the full result say which.
-
-- The repeats differed by more than a fifth.
-- Some repeats were thrown away because the machine froze, and counting them would move the median by more than a tenth.
-- It was still getting faster when timing began, or it didn't warm up for long enough to tell.
-- It wasn't made the same way as the others.
+Nothing here has been timed yet.
 
 | Loaded size | GB | of which log | Load time |
 | --- | ---: | ---: | ---: |

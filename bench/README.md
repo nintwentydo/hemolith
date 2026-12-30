@@ -69,7 +69,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
   reads for each request. Settling ends when none of the last three stretches beats the best one before them by more than 5%. Speed alone isn't enough: when other
   programs were using the cores, a cold Neo4j looked level too. A stretch is at least 5 seconds, and longer if the database isn't getting much
-  processor time. It gets up to 4 minutes in all. If requests were still getting cheaper at the end, the result says so.
+  processor time. It gets up to 4 minutes in all, and `delete_order` stops once a quarter of the orders are gone. If requests were still getting cheaper
+  at the end, the result says so.
 - **Never more than three settling at once,** each on its own cores.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter will make one from each number.
 

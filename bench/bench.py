@@ -1320,7 +1320,7 @@ def render(folder, spec, now):
         loads = {os.path.basename(p)[5:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "load-*.json")))}
         if not files and not loads:
             continue
-        out += [f"## {size.capitalize()} data", "", *summary(files, spec)]
+        out += [f"## {size.capitalize()} data", "", *(summary(files, spec) if files else ["Nothing here has been timed yet.", ""])]
         if loads:
             out += ["| Loaded size | GB | of which log | Load time |", "| --- | ---: | ---: | ---: |"]
             out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s |" for n, v in loads.items()] + [""]
