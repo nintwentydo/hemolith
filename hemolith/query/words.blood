@@ -1,0 +1,121 @@
+namespace hemolith.query
+
+/// The words the language uses. `Name` is any other word.
+@derive(Copy, Eq)
+priv enum Word {
+    Name,
+    // Reserved: these can never be names.
+    Select, From, Where, Having, And, Or, Not, Is, Null, True, False, As, Distinct, All, Between, Unique, Check, Constraint, References,
+    // Everything else is still an ordinary name wherever a name is expected.
+    Add, Alter, Asc, Avg, Boolean, By, Bytes, Cascade, Cheapest, Column, Count, Create, Data, Date, Decimal, Default, Delete, Desc, Drop,
+    Enum, Exists, Float, Group, Index, Insert, Int, Into, Inverse, Json, Limit, List, Max, Min, Named, Now, Offset, On, One, Optional, Order,
+    Paths, Reachable, Rename, Restrict, Set, Shortest, Sum, Table, Text, Time, Timestamp, To, Type, Update, Uuid, Value, With,
+}
+
+priv const WORDS: [(Word, str); 76] = [
+    (.Select, "select"), (.From, "from"), (.Where, "where"), (.Having, "having"), (.And, "and"), (.Or, "or"), (.Not, "not"),
+    (.Is, "is"), (.Null, "null"), (.True, "true"), (.False, "false"), (.As, "as"), (.Distinct, "distinct"), (.All, "all"),
+    (.Between, "between"), (.Unique, "unique"), (.Check, "check"), (.Constraint, "constraint"), (.References, "references"),
+    (.Add, "add"), (.Alter, "alter"), (.Asc, "asc"), (.Avg, "avg"), (.Boolean, "boolean"), (.By, "by"), (.Bytes, "bytes"),
+    (.Cascade, "cascade"), (.Cheapest, "cheapest"), (.Column, "column"), (.Count, "count"), (.Create, "create"), (.Data, "data"),
+    (.Date, "date"), (.Decimal, "decimal"), (.Default, "default"), (.Delete, "delete"), (.Desc, "desc"), (.Drop, "drop"),
+    (.Enum, "enum"), (.Exists, "exists"), (.Float, "float"), (.Group, "group"), (.Index, "index"), (.Insert, "insert"),
+    (.Int, "int"), (.Into, "into"), (.Inverse, "inverse"), (.Json, "json"), (.Limit, "limit"), (.List, "list"), (.Max, "max"),
+    (.Min, "min"), (.Named, "named"), (.Now, "now"), (.Offset, "offset"), (.On, "on"), (.One, "one"), (.Optional, "optional"), (.Order, "order"),
+    (.Paths, "paths"), (.Reachable, "reachable"), (.Rename, "rename"), (.Restrict, "restrict"), (.Set, "set"),
+    (.Shortest, "shortest"), (.Sum, "sum"), (.Table, "table"), (.Text, "text"), (.Time, "time"), (.Timestamp, "timestamp"),
+    (.To, "to"), (.Type, "type"), (.Update, "update"), (.Uuid, "uuid"), (.Value, "value"), (.With, "with"),
+]
+
+priv const WORD_COUNT: u64 = 76
+
+/// The first eight letters of each word in [[WORDS]], packed as [[pack]] does.
+priv const HEADS: [u64; 76] = word_heads()
+
+/// Where in [[WORDS]] to look for a word, by [[slot_of]]. `NO_WORD` ends the search. It's worked
+/// out when Hemolith is compiled, and has room to spare so most lookups take one step.
+priv const SLOTS: [u8; 256] = word_slots()
+priv const NO_WORD: u8 = 255
+
+priv fn word_heads() -> [u64; 76] {
+    let heads: [u64; 76] = [0; 76]
+    for i in 0..WORD_COUNT { heads[i] = pack(WORDS[i].1, 0, WORDS[i].1.len()) }
+    heads
+}
+
+priv fn word_slots() -> [u8; 256] {
+    let slots: [u8; 256] = [NO_WORD; 256]
+    for i in 0..WORD_COUNT {
+        let at = slot_of(HEADS[i], WORDS[i].1.len())
+        while slots[at] != NO_WORD { at = (at + 1) & 255 }
+        slots[at] = i.to_u8()
+    }
+    slots
+}
+
+@inline @overflow(wrap)
+priv fn slot_of(head: u64, len: u64) -> u64 { ((head ^ len) * 0x9e37_79b9_7f4a_7c15) >> 56 }
+
+/// The first eight bytes of `bytes[start..end]` as one number, in lower case. Only letters change:
+/// a digit already has the bit that makes a letter small, and `_` becomes a byte no word has.
+@inline
+priv fn pack(bytes: [u8], start: u64, end: u64) -> u64 {
+    let len = std.num.min(end - start, 8)
+    if len == 0 { return 0 }
+    if bytes.len() >= 8 && start <= bytes.len() - 8 {
+        let unused = (8 - len) * 8
+        return ((std.bytes.load_u64_be(bytes, start) | 0x2020_2020_2020_2020) >> unused) << unused
+    }
+    let head: u64 = 0
+    for i in 0..8 {
+        head = head << 8
+        if i < len { head = head | (bytes[start + i] | 0x20).to_u64() }
+    }
+    head
+}
+
+/// Which word `bytes[start..end]` is, whatever its case. The bytes are letters, digits or `_`.
+priv fn word_at(bytes: [u8], start: u64, end: u64) -> Word {
+    let len = end - start
+    if len < 2 || len > 10 { return .Name }
+    let head = pack(bytes, start, end)
+    let at = slot_of(head, len)
+    while SLOTS[at] != NO_WORD {
+        let found = SLOTS[at].to_u64()
+        if HEADS[found] == head && WORDS[found].1.len() == len {
+            if len <= 8 || std.bytes.eq_ignore_ascii_case(bytes, start, end, WORDS[found].1) { return WORDS[found].0 }
+        }
+        at = (at + 1) & 255
+    }
+    .Name
+}
+
+/// The word in lower case, or an empty text for `Name`.
+priv fn word_text(word: Word) -> str {
+    for i in 0..WORD_COUNT {
+        if WORDS[i].0 == word { return WORDS[i].1 }
+    }
+    ""
+}
+
+/// Whether a word can never be a name. Each of these could start a clause or join two expressions
+/// where a name is also allowed, or it begins a line of `create table`.
+@inline
+priv fn is_reserved(word: Word) -> bool {
+    word is .Select | .From | .Where | .Having | .And | .Or | .Not | .Is | .Null | .True | .False | .As | .Distinct | .All
+        | .Between | .Unique | .Check | .Constraint | .References
+}
+
+/// Whether a word that isn't reserved still can't be what a new type is called. It would mean
+/// something else as a field's type:
+///
+/// - `a text` is a field of a type we already have.
+/// - `a optional`, `a default 1`, `a inverse b` and `a on delete cascade` have left the type out.
+/// - `named by a` is what a row goes by, so it can't also be a field called `named`.
+///
+/// Every other word can only be read one way there, because a type has nothing after it but an option,
+/// a comma or a bracket. [[is_other_type]] refuses a few more to keep their hints.
+priv fn is_type_word(word: Word) -> bool {
+    word is .Text | .Boolean | .Bytes | .Json | .Enum | .Int | .Decimal | .Float | .Date | .Time | .Timestamp
+        | .Optional | .Default | .Inverse | .On | .By
+}

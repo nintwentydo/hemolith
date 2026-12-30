@@ -1,0 +1,176 @@
+namespace hemolith.query
+
+// Random and damaged requests. Whatever the text, the parser has to answer without a trap, an error
+// has to point inside the text, and whatever is accepted has to survive being printed.
+//
+// Each test runs with a few seeds. `blood test hemolith/query -k fuzz: --seeds 100:400` tries more.
+
+/// Checks what the parser makes of a text, and says whether it accepted it.
+priv fn probe(source: [u8]) -> bool {
+    match try hemolith.query.parse(source) {
+        .Ok(request) => {
+            if !holds_up(request) {
+                let _ = dbg(source.to_str() ?? "not text")
+                let _ = dbg(print(request))
+                assert false
+            }
+            true
+        },
+        .Err(e) => {
+            let fine = e.start <= e.end && e.end <= source.len() && e.line >= 1 && e.column >= 1 && e.message.len() > 10
+            let text = std.bytes.to_str(source) catch { std.Malformed { .. } => {
+                assert fine
+                assert e.code == .BadUtf8 || e.code == .TooLong
+                return false
+            } }
+            let same = text.is_char_boundary(e.start) && text.is_char_boundary(e.end)
+                && (e.end - e.start > MAX_ERROR_TEXT_BYTES || e.text == text[e.start..e.end])
+            if !fine || !same || e.message.contains("couldn't read this request") {
+                let _ = dbg("$text\n${e.code.name()} ${e.start} ${e.end} ${e.text}\n${e.message}")
+                assert false
+            }
+            if misleads(text, e) is .Some(why) {
+                let _ = dbg("$text\n${e.code.name()} ${e.start} ${e.end} ${e.text}\n${e.message}\n-> ${e.correction ?? ""}\n$why")
+                assert false
+            }
+            false
+        },
+    }
+}
+
+priv const PIECES: [str; 144] = [
+    "select", "from", "where", "having", "and", "or", "is", "not", "null", "true", "false", "as", "distinct", "all", "between", "unique",
+    "check", "constraint", "references", "group", "by", "order", "limit", "offset", "asc", "desc", "insert", "into", "set", "update", "delete", "one",
+    "create", "alter", "drop", "table", "index", "on", "add", "column", "rename", "to", "type", "with", "data", "inverse", "optional", "default",
+    "cascade", "restrict", "text", "int", "decimal", "enum", "date", "time", "timestamp", "bytes", "json", "uuid", "float", "boolean", "count", "sum",
+    "min", "max", "avg", "list", "exists", "now", "paths", "reachable", "shortest", "cheapest", "join", "in", "like", "union", "case", "values",
+    "a", "b", "c", "T", "U", "name", "cost", "_x", "a", "b", "(", ")", "(", ")", "(", ")", ",", ",", ",", ".",
+    ".", "*", "*", "+", "-", "-", "/", "=", "=", "!=", "<", "<=", ">", ">=", ";", "|", "$$p", "$$", "0", "1",
+    "named by", "named", "value", "type", "drop", "asc", "desc", "unique (a, b)", "check (a > 0)", "enum ('a')", "add value 'x'", "Status", "optional", "key", "primary", "rename value",
+    "2.50", "1e3", "007", "'x'", "''", "'\\x00'", "'2026-12-31'", "é",
+]
+
+priv fn random_pieces(mut rng: std.rand.Rng, most: u64) -> str {
+    let out: str = ""
+    for _ in 0..rng.below(most) + 1 {
+        out.push(PIECES[rng.below(PIECES.len())])
+        if rng.below(8) > 0 { out.push(" ") }
+    }
+    out
+}
+
+test "fuzz: random bytes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let accepted: u64 = 0
+    let common: [u8] = b"abT01.,;()*+-/=<>!$'\"_ \n\r\tselctfromwhnd|\\[]{}#%&?:\xc3\xa9\xf0\xff"
+    for round in 0..15_000 {
+        let source: Vec<u8> = []
+        if round % 3 == 0 { source.push_bytes(b"select ") }
+        for _ in 0..rng.below(40) {
+            source.push(if round % 2 == 0 { rng.below(256).to_u8() } else { common[rng.below(common.len())] })
+        }
+        if round % 3 == 0 { source.push_bytes(b" from T") }
+        if probe(source) { accepted += 1 }
+    }
+    let _ = dbg("accepted $accepted of 15000")
+}
+
+test "fuzz: random words and signs" (seed: u64) {
+    let rng = std.rand.seeded(seed + 1000)
+    let accepted: u64 = 0
+    for _ in 0..15_000 {
+        let some = random_pieces(mut rng, 6)
+        let text = match rng.below(14) {
+            0 => some,
+            1 => "select a from T where $some",
+            2 => "select a from T $some",
+            3 => "create table T (a int $some)",
+            4 => "alter table T $some",
+            5 => "update $some where true",
+            6 => "select list(a $some) from T",
+            7 => "create type $some",
+            8 => "alter type T $some",
+            9 => "drop $some",
+            10 => "create table T (a $some)",
+            11 => "create index on T ($some)",
+            12 => "alter table T alter column a $some",
+            _ => "select $some from T",
+        }
+        if probe(text) { accepted += 1 }
+    }
+    let _ = dbg("accepted $accepted of 15000")
+    assert accepted > 100
+}
+
+/// A piece of a text, from and to anywhere.
+priv fn slice_of(mut rng: std.rand.Rng, text: [u8]) -> [u8] from { text } {
+    let from = rng.below(text.len() + 1)
+    let to = std.num.min(text.len(), from + rng.below(30))
+    text[from..to]
+}
+
+/// The text with a few bytes, words or stretches lost, added, repeated or swapped for others.
+priv fn damaged(mut rng: std.rand.Rng, text: [u8], other: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(text)
+    for _ in 0..rng.below(3) + 1 {
+        let at = rng.below(out.len() + 1)
+        let end = std.num.min(out.len(), at + rng.below(12))
+        let next: Vec<u8> = []
+        next.push_bytes(out[..at])
+        let kind = rng.below(7)
+        match kind {
+            0 => (),
+            1 => next.push_bytes(slice_of(mut rng, other)),
+            2 => {
+                next.push(rng.below(256).to_u8())
+                end = at
+            },
+            3 => {
+                next.push(' ')
+                next.push_bytes(PIECES[rng.below(PIECES.len())])
+                next.push(' ')
+            },
+            4 => {
+                next.push(' ')
+                next.push_bytes(PIECES[rng.below(PIECES.len())])
+                next.push(' ')
+                end = at
+            },
+            5 => {
+                // Twice over.
+                next.push_bytes(out[at..end])
+                end = at
+            },
+            _ => next.push_bytes(b" "),
+        }
+        next.push_bytes(out[end..])
+        out = next
+    }
+    out
+}
+
+test "fuzz: damaged requests" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let rng = std.rand.seeded(seed + 2000)
+        let good: Vec<str> = []
+        for line in case_lines("reads.txt")? {
+            if line[2] != "!" { good.push(unescape(line[1])) }
+        }
+        for line in case_lines("structure.txt")? { good.push(unescape(line[0])) }
+        for line in written_lines("trees.txt")? {
+            if line[0].starts_with("!") { good.push(line[0][1..].clone()) } else { good.push("select ${line[0]} from T") }
+        }
+        let deep = case_lines("deep.txt")?
+        let accepted: u64 = 0
+        for round in 0..15_000 {
+            // Now and then it's one that's right at the depth limit, or just over.
+            let text: view str = if round % 20 == 0 { deep[rng.below(deep.len())][0] } else { good[rng.below(good.len())] }
+            let other: view str = good[rng.below(good.len())]
+            let source = damaged(mut rng, text, other)
+            if probe(source) { accepted += 1 }
+        }
+        let _ = dbg("accepted $accepted of 15000")
+        assert accepted > 1000
+    }
+}

@@ -108,6 +108,19 @@ test "names that can't be used are refused" {
     assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("is"), text: "cost > 1" } }])?.starts_with("reserved_name")
 }
 
+test "an enum type can't have a built-in type's name" {
+    // If one could, a field of that type would print as `a text` and load back as plain text.
+    for word in ["text", "boolean", "bytes", "json", "enum", "int", "decimal", "float", "date", "time", "timestamp", "Text", "TIMESTAMP"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "built_in_type 0: $word is a built-in type, so an enum type can't be called that."
+        assert refusal([.RenameType { name: "Status", to: word.clone() }])?.starts_with("built_in_type 0")
+        // Nothing else reads as a type, so tables and fields can still have these names.
+        assert refusal([table(word, [field(word, .Int)])])? == "allowed"
+    }
+    for word in ["texts", "integer", "Status2", "optional"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "allowed"
+    }
+}
+
 test "names that clash are refused" {
     assert refusal([table("Warehouse", [field("a", .Int)])])? == "table_taken 0: There's already a table or enum type called Warehouse."
     assert refusal([table("Status", [field("a", .Int)])])?.starts_with("table_taken")
@@ -510,6 +523,9 @@ test "a saved schema that no changes could have made is refused" {
     s = shop()?
     s.enums[0].next_choice = 1
     assert why_not_loaded(s)? == "impossible a choice's number"
+    s = shop()?
+    s.enums[0].name = .Some("text")
+    assert why_not_loaded(s)? == "built_in_type text"
     s = shop()?
     s.tables[1].name = "Warehouse"
     assert why_not_loaded(s)? == "table_taken Warehouse"
