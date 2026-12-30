@@ -83,6 +83,11 @@ MISTAKES = [
      "    if !complete { fail AnswerError.Incomplete }\n", "", BLOOD_WIRE),
     ("half a row is sent", W + "writer.blood",
      "{ if w.open.is_empty() { w.out.len() } else { w.row_start } }", "{ w.out.len() }", BLOOD_WIRE),
+    ("a hidden table looks like an ordinary ID in an answer", W + "writer.blood",
+     'w.out.push_str("{\\"table\\":null,\\"id\\":\\"")\n    push_uuid(mut w.out, id)\n    w.out.push_str("\\"}")',
+     "w.out.push_byte('\"')\n    push_uuid(mut w.out, id)\n    w.out.push_byte('\"')", answers("other types")),
+    ("a hidden table is read as an ordinary ID", W + "answer.blood",
+     ".Some(.None) => .HiddenRow { id },", ".Some(.None) => .Row { table: .None, id },", BLOOD_WIRE),
     # 3. A number changes on the way
     ("a big whole number goes as a number", W + "error.blood",
      "let plain = x >= -LARGEST_PLAIN_INT && x <= LARGEST_PLAIN_INT", "let plain = true", answers("whole numbers")),

@@ -119,7 +119,7 @@ A field that's unknown, or there twice, is refused.
 - A missing value is `null`, whatever the column's type.
 - `decimal(2)` means every value has 2 places. Plain `decimal` means each has as many as it needs.
 - Timestamps come in UTC. Times and timestamps go down to a microsecond, and leave out a fraction that's 0.
-- An `id` is an object with its table only when it could be from several tables.
+- An `id` is an object with its table only when it could be from several tables. If `table` is `null`, the row is in a table that this login can't see, and the answer doesn't say which: `{"table":null,"id":"…"}`. To send that ID as a parameter, leave the table out: `{"id": "…"}`.
 - **Refuse an answer that has a type you don't know.** Later versions of Hemolith can add column types. Give a clear message that names the type, and don't guess what the values mean.
 - `list(int)` is `[1,2,3]`. `list(text, int)` is a list of small rows: `[["bolt",2],["nut",5]]`. Lists can have lists in them.
 

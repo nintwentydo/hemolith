@@ -198,6 +198,11 @@ def other_types(server):
     lists = c.ask("lists")
     expect([k["type"] for k in lists["columns"]] == ["list(int)", "list(text, decimal(2), list(boolean))"], f"got {lists['columns']}")
     expect(lists["rows"] == [[[1, 2, 3], [["bolt", "12.50", [True]]]]], f"got {lists['rows']}")
+    # A row in a hidden table is an object too, with no name in it. A parameter can't be written that way.
+    status, body = c.send(json.dumps({"database": "shop", "query": f"references {some_id}"}))
+    want = f'{{"columns":[{{"name":"about","type":"id"}}],"rows":[[{{"table":"Post","id":"{some_id}"}}],[{{"table":null,"id":"{some_id}"}}]],"changed":0,"complete":true}}'
+    expect(status == 200 and body.decode() == want, f"references came back as {status} {body.decode()}")
+    refused(c, f'{{"a":{{"table":null,"id":"{some_id}"}}}}', "bad_parameter")
     changed = c.ask("change 7")
     expect(changed == {"changed": 7, "complete": True}, f"got {changed}")
 

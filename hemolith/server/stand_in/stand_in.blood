@@ -25,6 +25,7 @@
 /// | `slowly N MS` | N rows, one at a time, with a pause after each |
 /// | `fail after N` | N rows, then an error. It's the error alone if they fit in the first piece. |
 /// | `lists` | lists inside lists |
+/// | `references ID` | two rows with that ID, in a column that could be from several tables. The first is in `Post`, and the second is in a table that's hidden. |
 /// | `change N` | no rows, and N changed |
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
@@ -305,6 +306,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
             .with_position(hemolith.wire.Position { start: 0, end: 4, line: 1, column: 1 }).with_detail("correction", "rows")
     }
     else if first == "lists" { lists(mut answer)? }
+    else if first == "references" { references(word(words, 1), mut answer)? }
     else if first == "change" { answer.changed(number(words, 1)?) }
     else if first == "work" {
         let until = std.sys.Clock.now() + number(words, 1)? * MS
@@ -659,6 +661,17 @@ priv fn lists(mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
     a.end_list()?
     a.end_item()?
     a.end_list()?
+    a.end_row()?
+}
+
+priv fn references(sent: str, mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
+    let id = hemolith.value.read_uuid(sent) catch { _ => fail hemolith.wire.Error.new(.BadRequest, "bad_query", "This query needs an ID.") }
+    a.columns([hemolith.wire.Column { name: "about", kind: .Id }])?
+    a.begin_row()?
+    a.id_in("Post", id)?
+    a.end_row()?
+    a.begin_row()?
+    a.id_in_hidden(id)?
     a.end_row()?
 }
 

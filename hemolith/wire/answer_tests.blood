@@ -38,7 +38,7 @@ test "every type looks the way it's meant to" {
         column("a", "text"), column("b", "boolean"), column("c", "bytes"), column("d", "json"), column("e", "enum"),
         column("f", "int"), column("g", "decimal"), column("h", "float"), column("i", "date"), column("j", "time"),
         column("k", "timestamp"), column("l", "id"), column("m", "id"), column("n", "null"), column("o", "list(int)"),
-        column("p", "list(int, text)"), column("q", "list(list(int))"),
+        column("p", "list(int, text)"), column("q", "list(list(int))"), column("r", "id"),
     ])?
     w.begin_row()?
     w.text("a\"b\n")?
@@ -74,10 +74,11 @@ test "every type looks the way it's meant to" {
     w.end_list()?
     w.missing()?
     w.end_list()?
+    w.id_in_hidden(id)?
     w.end_row()?
     w.changed(3)
     w.finish()?
-    assert written(w).contains(r#""rows":[["a\"b\n",true,"00ff",{"a": 1},"open","9007199254740992","-0.125",0.1,"1970-01-01","00:00:00.000001","1970-01-01T00:00:00Z","019b0000-0000-7000-8000-00000000000f",{"table":"Post","id":"019b0000-0000-7000-8000-00000000000f"},null,[1,null],[[1,"a"],[2,null]],[[],null]]],"changed":3,"complete":true}"#)
+    assert written(w).contains(r#""rows":[["a\"b\n",true,"00ff",{"a": 1},"open","9007199254740992","-0.125",0.1,"1970-01-01","00:00:00.000001","1970-01-01T00:00:00Z","019b0000-0000-7000-8000-00000000000f",{"table":"Post","id":"019b0000-0000-7000-8000-00000000000f"},null,[1,null],[[1,"a"],[2,null]],[[],null],{"table":null,"id":"019b0000-0000-7000-8000-00000000000f"}]],"changed":3,"complete":true}"#)
     assert outcome(w.ready()) == "whole"
 }
 
@@ -210,6 +211,35 @@ test "the start of a refusal is incomplete too" {
     let body = out.view_of()
     for n in 0..body.len() { assert outcome(body[0..n]) == "incomplete" }
     assert outcome(body) == "refused: damaged"
+}
+
+test "a table that's hidden isn't the same as no table, or none at all" {
+    let id = "019b0000-0000-7000-8000-00000000000f"
+    let cells = [
+        (r#""ID""#, "bare"), (r#"{"table":"Post","id":"ID"}"#, "in Post"), (r#"{"table":"null","id":"ID"}"#, "in null"),
+        (r#"{"table":null,"id":"ID"}"#, "hidden"), (r#"{"id":"ID","table":null}"#, "hidden"), (r#"{"table": null ,"id":"ID","more":1}"#, "hidden"), ("null", "missing"),
+        (r#"{"id":"ID"}"#, "refused"), (r#"{"table":null}"#, "refused"), (r#"{"table":null,"table":null,"id":"ID"}"#, "refused"),
+        (r#"{"table":null,"table":"Post","id":"ID"}"#, "refused"), (r#"{"table":"Post","table":null,"id":"ID"}"#, "refused"),
+        (r#"{"table":nul,"id":"ID"}"#, "refused"), (r#"{"table":0,"id":"ID"}"#, "refused"), (r#"{"table":null,"id":null}"#, "refused"),
+    ]
+    for (cell, want) in cells {
+        let body = r#"{"columns":[{"name":"a","type":"id"}],"rows":[[CELL]],"changed":0,"complete":true}"#.replace("CELL", cell.replace("ID", id))
+        std.test.assert_eq(cell, reference_in(body), want)
+    }
+}
+
+/// What the only cell of an answer says about its table.
+priv fn reference_in(body: str) -> str {
+    let a = read_answer(body) catch { _ => return "refused" }
+    let .Some(t) = a.table else { return "no rows" }
+    let .Some(cells) = t.row(0) else { return "no rows" }
+    match cells[0] {
+        .Row { table: .Some(name), .. } => "in $name",
+        .Row { table: .None, .. } => "bare",
+        .HiddenRow { .. } => "hidden",
+        .Value(.Missing) => "missing",
+        _ => "something else",
+    }
 }
 
 test "answers that aren't right are refused" {
