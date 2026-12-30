@@ -91,30 +91,39 @@ priv fn place_of(lists: LinkLists, row: u64) -> Option<u64> {
     if at < lists.rows.len() && lists.rows[at] == row { .Some(at) } else { .None }
 }
 
-impl Links for SortedLinks {
-    fn both_ways(s: SortedLinks) -> bool { s.two_way }
+/// Reads links from a [[SortedLinks]], which it borrows.
+pub layer Links.Sorted(source: SortedLinks): Links {
+    fn both_ways() -> bool { source.two_way }
 
-    fn highest_row(s: SortedLinks) -> Option<u64> { s.highest }
+    fn highest_row() -> Option<u64> { source.highest }
 
-    fn links(s: SortedLinks, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error } {
-        let lists: view LinkLists = if way == .Out || s.two_way { s.out } else { s.back }
-        let .Some(at) = place_of(lists, row) else { return false }
-        let (from, to) = (lists.starts[at], lists.starts[at + 1])
-        let first = from + first_above(lists.links.view_of()[from..to], after)
-        let last = first + std.num.min(to - first, batch.room())
-        if batch.wants_cost() {
-            for i in first..last { batch.add_cost(lists.links[i], lists.others[i], .Some(lists.costs[i])) }
-        } else {
-            for i in first..last { batch.add(lists.links[i], lists.others[i]) }
-        }
-        last < to
+    fn links(row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { SourceError } {
+        read_sorted_links(source, row, way, after, mut batch)
     }
 
-    fn rows(s: SortedLinks, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error } {
-        let lists: view LinkLists = if way == .Out || s.two_way { s.out } else { s.back }
-        let first = first_above(lists.rows, after)
-        let last = first + std.num.min(lists.rows.len() - first, batch.room())
-        for i in first..last { batch.add(lists.rows[i]) }
-        last < lists.rows.len()
+    fn rows(way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { SourceError } {
+        read_sorted_rows(source, way, after, mut batch)
     }
+}
+
+priv fn read_sorted_links(s: SortedLinks, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool {
+    let lists: view LinkLists = if way == .Out || s.two_way { s.out } else { s.back }
+    let .Some(at) = place_of(lists, row) else { return false }
+    let (from, to) = (lists.starts[at], lists.starts[at + 1])
+    let first = from + first_above(lists.links.view_of()[from..to], after)
+    let last = first + std.num.min(to - first, batch.room())
+    if batch.wants_cost() {
+        for i in first..last { batch.add_cost(lists.links[i], lists.others[i], .Some(lists.costs[i])) }
+    } else {
+        for i in first..last { batch.add(lists.links[i], lists.others[i]) }
+    }
+    last < to
+}
+
+priv fn read_sorted_rows(s: SortedLinks, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool {
+    let lists: view LinkLists = if way == .Out || s.two_way { s.out } else { s.back }
+    let first = first_above(lists.rows, after)
+    let last = first + std.num.min(lists.rows.len() - first, batch.room())
+    for i in first..last { batch.add(lists.rows[i]) }
+    last < lists.rows.len()
 }

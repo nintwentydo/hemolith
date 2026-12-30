@@ -108,13 +108,15 @@ priv fn some_rows(mut d: Dice, rows: [u64]) -> Vec<u64> {
 }
 
 /// Collects up to `most` answers, reading at most `room` links at a time.
-priv fn first_briefs<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin, room: u64, most: u64) -> Vec<Brief> fails { Error } {
+priv fn first_briefs(source: SortedLinks, ask: Ask, move starts: Pin, move ends: Pin, room: u64, most: u64) -> Vec<Brief> fails { Error } {
     let walk = Walk.new(ask, move starts, move ends, PLENTY)?
     walk.kit.most_room = room
     let found: Vec<Brief> = []
-    while found.len() < most && walk.next(source)? {
-        let .Some(a) = walk.answer() else { break }
-        found.push(brief_of(a))
+    provide { Links.Sorted(source) } {
+        while found.len() < most && walk.next()? {
+            let .Some(a) = walk.answer() else { break }
+            found.push(brief_of(a))
+        }
     }
     found
 }
@@ -160,9 +162,11 @@ test "a one-way table from its ends matches the reversed table from its starts" 
     for ask in RANDOM_KINDS {
         let walk = Walk.new(ask, .Any, .Rows(rows.clone()), PLENTY)?
         let found: Vec<Brief> = []
-        while walk.next(source)? {
-            let .Some(a) = walk.answer() else { break }
-            found.push(reversed_brief(a))
+        provide { Links.Sorted(source) } {
+            while walk.next()? {
+                let .Some(a) = walk.answer() else { break }
+                found.push(reversed_brief(a))
+            }
         }
         assert found.len() > 100
         assert found == briefs_of(other_way, ask, .Any, .Any)?
@@ -170,25 +174,21 @@ test "a one-way table from its ends matches the reversed table from its starts" 
 }
 
 /// Gives costs in units of 2^125, so a total of 8 or more is too big.
-priv struct DearLinks {
-    inner: SortedLinks,
-}
+priv layer Links.Dear(source: SortedLinks): Links {
+    fn both_ways() -> bool { source.two_way }
 
-impl Links for DearLinks {
-    fn both_ways(s: DearLinks) -> bool { s.inner.two_way }
-
-    fn links(s: DearLinks, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error } {
+    fn links(row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { SourceError } {
         let plain = new_link_batch(true)
         plain.full = batch.room()
-        let more = s.inner.links(row, way, after, mut plain)?
+        let more = read_sorted_links(source, row, way, after, mut plain)
         for i in 0..plain.links.len() {
             batch.add_wide_cost(plain.links[i], plain.rows[i], (plain.costs[i].low << 61).to_i64(), 0)
         }
         more
     }
 
-    fn rows(s: DearLinks, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error } {
-        s.inner.rows(way, after, mut batch)?
+    fn rows(way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { SourceError } {
+        read_sorted_rows(source, way, after, mut batch)
     }
 }
 
@@ -207,24 +207,27 @@ test "a total that's too big is an error exactly when its pair is wanted" (seed:
         // Costs of 0 to 3 over long routes, so that totals fall on both sides of 8.
         let links = [Link { link: l.link, start: l.start, end: l.end, cost: l.cost % 4 } for l in random_links(mut d, 18, 23, false, 6)]
         let plain = SortedLinks.new(links, two_way)
-        let dear = DearLinks { inner: SortedLinks.new(links, two_way) }
         let rows = rows_of(links)
         for start in rows {
             for end in rows {
                 let walk = Walk.new(.Cheapest, only(start), only(end), PLENTY)?
                 let wanted: Vec<Brief> = []
                 let total: u64 = 0
-                while walk.next(plain)? {
-                    let .Some(a) = walk.answer() else { break }
-                    if a.cost is .Some(cost) { total = cost.low() }
-                    wanted.push(brief_of(a))
+                provide { Links.Sorted(plain) } {
+                    while walk.next()? {
+                        let .Some(a) = walk.answer() else { break }
+                        if a.cost is .Some(cost) { total = cost.low() }
+                        wanted.push(brief_of(a))
+                    }
                 }
                 let hard = Walk.new(.Cheapest, only(start), only(end), PLENTY)?
                 let found: Vec<Brief> = []
                 let failed = try {
-                    while hard.next(dear)? {
-                        let .Some(a) = hard.answer() else { break }
-                        found.push(undear(a))
+                    provide { Links.Dear(plain) } {
+                        while hard.next()? {
+                            let .Some(a) = hard.answer() else { break }
+                            found.push(undear(a))
+                        }
                     }
                     false
                 } catch {

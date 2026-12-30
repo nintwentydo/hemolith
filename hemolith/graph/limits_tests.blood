@@ -8,7 +8,13 @@ priv struct Outcome {
     left: Limits,
 }
 
-priv fn run_within<S: Links>(source: S, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, limits: Limits) -> Outcome {
+/// Asks one question of an ordinary table.
+priv fn run_within(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, limits: Limits) -> Outcome {
+    provide { Links.Sorted(source) } { walk_within(ask, starts, ends, limits, MOST_ROOM) }
+}
+
+/// Asks one question of whatever `Links` is, reading at most `room` at a time.
+priv fn walk_within(ask: Ask, starts: Vec<u64>, ends: Vec<u64>, limits: Limits, room: u64) -> Outcome needs { Links } {
     let out = Outcome { briefs: [], error: .None, left: limits }
     let started = try { Option.Some(Walk.new(ask, pin_of(starts), pin_of(ends), limits)?) } catch {
         error => {
@@ -17,22 +23,23 @@ priv fn run_within<S: Links>(source: S, ask: Ask, starts: Vec<u64>, ends: Vec<u6
         },
     }
     let .Some(walk) = move started else { return out }
+    walk.kit.most_room = room
     let going = true
     while going {
-        let next = try walk.next(source)
+        let next = try walk.next()
         match next {
             .Ok(true) => { if walk.answer() is .Some(a) { out.briefs.push(brief_of(a)) } },
             .Ok(false) => {
                 going = false
                 // Asking again after the end changes nothing.
-                assert !(walk.next(source) ?? true)
+                assert !(walk.next() ?? true)
             },
             .Err(error) => {
                 going = false
-                out.error = .Some(error)
+                out.error = .Some(error.clone())
                 // The same failure every time, and no answer left over from before it.
                 for _ in 0..3 {
-                    assert (try walk.next(source)) == Result<bool, Error>.Err(error)
+                    assert (try walk.next()) == Result<bool, Error>.Err(error.clone())
                     assert walk.answer() is .None
                 }
             },
@@ -179,18 +186,20 @@ test "a warm walk allocates nothing, whatever it's asked" (seed: u64) {
                 let starts: Vec<u64> = if ends.len() == 1 { [links[0].start] } else { rows_of(links) }
                 let walk = Walk.new(ask, .Rows(move starts), pin_of(ends), PLENTY)?
                 let total: u64 = 0
-                while walk.next(source)? { total = total + 1 }
-                // The same again: every list already has the room it needs.
-                let before = std.perf.heap_allocs()
-                walk.stage = .Between
-                walk.next_anchor = 0
-                let again: u64 = 0
-                while walk.next(source)? {
-                    if walk.answer() is .Some(a) { again = again + if a.hops > 0 { 1 } else { 0 } }
+                provide { Links.Sorted(source) } {
+                    while walk.next()? { total = total + 1 }
+                    // The same again: every list already has the room it needs.
+                    let before = std.perf.heap_allocs()
+                    walk.stage = .Between
+                    walk.next_anchor = 0
+                    let again: u64 = 0
+                    while walk.next()? {
+                        if walk.answer() is .Some(a) { again = again + if a.hops > 0 { 1 } else { 0 } }
+                    }
+                    assert std.perf.heap_allocs() - before == 0
+                    assert again == total
+                    answers = answers + total
                 }
-                assert std.perf.heap_allocs() - before == 0
-                assert again == total
-                answers = answers + total
             }
         }
     }
@@ -205,7 +214,9 @@ test "memory held is what the buffers really hold" {
             let before = std.perf.heap_bytes()
             let walk = Walk.new(ask, .Any, .Any, PLENTY)?
             let answers: u64 = 0
-            while answers < 200_000 && walk.next(source)? { answers = answers + 1 }
+            provide { Links.Sorted(source) } {
+                while answers < 200_000 && walk.next()? { answers = answers + 1 }
+            }
             let counted = PLENTY.memory - walk.left().memory
             // Bytes ever allocated include the old copies of lists that grew, so they're at least
             // what's counted, and at most a little over twice that.

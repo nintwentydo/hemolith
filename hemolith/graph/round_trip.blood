@@ -12,7 +12,7 @@
 namespace hemolith.graph
 
 /// Finds the smallest total for a round trip, leaving what's needed to list the routes.
-priv fn find_round<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, source: S, plan: Plan) -> Option<D> fails { Error } {
+priv fn find_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) -> Option<D> needs { Links } fails { Error } {
     start_search(mut b.near, plan.anchor, plan.way, true, mut kit.meter)?
     b.middles.clear()
     let best: Option<D> = .None
@@ -20,7 +20,7 @@ priv fn find_round<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, s
         let .Some(now) = nearest(mut b.near) else { break }
         if best is .Some(total) && Distance.less<D>(total, Distance.plus<D>(now, now)) { break }
         b.near.crossings.clear()
-        let _ = follow_nearest(mut b.near, source, mut kit)?
+        let _ = follow_nearest(mut b.near, mut kit)?
         settle_firsts(mut b, mut kit.meter)?
         for i in 0..b.near.crossings.len() {
             let c: Crossing<D> = b.near.crossings[i].clone()
@@ -93,9 +93,9 @@ priv fn joins_different(nodes: Nodes, a: u32, b: u32, link: u64) -> bool {
     x.count > 0 && y.count > 0 && (x.count == 2 || y.count == 2 || x.a != y.a)
 }
 
-priv fn search_round<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, source: S, plan: Plan) fails { Error } {
+priv fn search_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Error } {
     b.phase = .Done
-    let .Some(total) = find_round(mut b, mut kit, source, plan)? else { return }
+    let .Some(total) = find_round(mut b, mut kit, plan)? else { return }
     if Distance.is_too_big<D>(total) { fail .CostOverflow }
     if Distance.same<D>(total, Distance.zero<D>()) {
         // Every row on the way is joined to the anchor by free links, so their links back will do.

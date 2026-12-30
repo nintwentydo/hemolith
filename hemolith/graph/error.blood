@@ -3,7 +3,7 @@ namespace hemolith.graph
 
 /// Once a walk fails, it keeps failing the same way. The answers it gave before then are not
 /// the whole answer, so a caller must not treat them as one.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Error {
     /// The walk needed more work than its limit allows.
     WorkLimit,
@@ -20,11 +20,25 @@ pub enum Error {
     /// The source gave links or rows out of order, gave too many, or said there were more and
     /// gave none.
     BrokenSource,
-    /// The source couldn't read. The code is the source's own.
-    SourceFailed { code: u64 },
+    /// The source couldn't read. This is its own error, unchanged.
+    SourceFailed(SourceError),
 }
 
-/// A short name for the error that stays the same between versions.
+/// Why a source couldn't read. It has its own type so that nobody can mistake it for one of the
+/// walk's errors, even if the codes match.
+@derive(Eq, Show)
+pub struct SourceError {
+    /// The source's own short name for what went wrong, such as `damaged_page`. It should stay
+    /// the same between versions.
+    pub code: str,
+    /// Where it went wrong, such as the number of the page.
+    pub at: u64,
+    /// More for a person to read. Can be empty.
+    pub detail: str = "",
+}
+
+/// A short name for the error that stays the same between versions. For `SourceFailed`, it's the
+/// source's own code.
 pub fn Error.code(e: Error) -> str {
     match e {
         .WorkLimit => "work_limit",
@@ -34,6 +48,6 @@ pub fn Error.code(e: Error) -> str {
         .MissingCost { .. } => "missing_cost",
         .NoSteps => "no_steps",
         .BrokenSource => "broken_source",
-        .SourceFailed { .. } => "source_failed",
+        .SourceFailed(source) => source.code.clone(),
     }
 }

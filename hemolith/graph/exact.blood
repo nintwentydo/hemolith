@@ -48,7 +48,7 @@ priv fn add_to_layer(mut l: Layers, row: u64, mut meter: Meter) -> u32 fails { E
 }
 
 /// Adds a layer of every row one step past the last layer.
-priv fn grow_layer<S: Links>(mut l: Layers, mut kit: Kit, source: S, way: Way) fails { Error } {
+priv fn grow_layer(mut l: Layers, mut kit: Kit, way: Way) needs { Links } fails { Error } {
     let (from, end) = (l.from, l.nodes.rows.len())
     clear_table(mut l.table)
     l.from = end
@@ -58,7 +58,7 @@ priv fn grow_layer<S: Links>(mut l: Layers, mut kit: Kit, source: S, way: Way) f
         let after: Option<u64> = .None
         while true {
             keep_links(mut kit.batch, 0)
-            let more = read_links(mut kit, source, row, way, after, kit.room)?
+            let more = read_links(mut kit, row, way, after, kit.room)?
             for i in 0..kit.batch.links.len() {
                 let next = add_to_layer(mut l, kit.batch.rows[i], mut kit.meter)?
                 // A longer route can come back to any link, so every one needs checking.
@@ -71,9 +71,9 @@ priv fn grow_layer<S: Links>(mut l: Layers, mut kit: Kit, source: S, way: Way) f
     }
 }
 
-priv fn start_exact<S: Links>(mut e: Exact, mut kit: Kit, source: S, plan: Plan, far: Far) fails { Error } {
+priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Links } fails { Error } {
     e.unwind.frames.clear()
-    if e.steps > FEW_STEPS && !has_enough_links(mut e.near, mut kit, source, plan, e.steps)? { return }
+    if e.steps > FEW_STEPS && !has_enough_links(mut e.near, mut kit, plan, e.steps)? { return }
     restart_layers(mut e.near, .Some(plan.anchor), mut kit.meter)?
     restart_layers(mut e.far, .None, mut kit.meter)?
     let covered: u64 = 0
@@ -83,13 +83,13 @@ priv fn start_exact<S: Links>(mut e: Exact, mut kit: Kit, source: S, plan: Plan,
         let far_size = if has_far { e.far.nodes.rows.len() - e.far.from } else { far.rows.len() }
         if near_size == 0 || far_size == 0 { return }
         if near_size <= far_size {
-            grow_layer(mut e.near, mut kit, source, plan.way)?
+            grow_layer(mut e.near, mut kit, plan.way)?
         } else {
             if !has_far {
                 for row in far.rows { let _ = add_to_layer(mut e.far, row, mut kit.meter)? }
                 has_far = true
             }
-            grow_layer(mut e.far, mut kit, source, reversed(plan.way))?
+            grow_layer(mut e.far, mut kit, reversed(plan.way))?
         }
         covered = covered + 1
     }
@@ -133,7 +133,7 @@ priv const FEW_STEPS: u64 = 16
 
 /// Whether the anchor can reach at least `steps` different links. A route can't use a link twice,
 /// so without that many there's no answer, however many ways round there are.
-priv fn has_enough_links<S: Links>(mut l: Layers, mut kit: Kit, source: S, plan: Plan, steps: u64) -> bool fails { Error } {
+priv fn has_enough_links(mut l: Layers, mut kit: Kit, plan: Plan, steps: u64) -> bool needs { Links } fails { Error } {
     restart_layers(mut l, .Some(plan.anchor), mut kit.meter)?
     // A two-way link is read once from each side, and a loop only once.
     let need = if plan.both_ways { steps.saturating_mul(2) } else { steps }
@@ -146,7 +146,7 @@ priv fn has_enough_links<S: Links>(mut l: Layers, mut kit: Kit, source: S, plan:
         let after: Option<u64> = .None
         while true {
             keep_links(mut kit.batch, 0)
-            let more = read_links(mut kit, source, row, plan.way, after, kit.room)?
+            let more = read_links(mut kit, row, plan.way, after, kit.room)?
             for other in kit.batch.rows {
                 seen = seen + if plan.both_ways && other == row { 2 } else { 1 }
             }

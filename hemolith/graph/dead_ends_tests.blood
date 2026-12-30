@@ -75,13 +75,15 @@ test "a round trip skips a tangle whose only way out is the link it came in by" 
     }
     let walk = Walk.new(.Cheapest, only(1), only(1), Limits { work: 100_000, memory: 1_000_000 })?
     let source = SortedLinks.new(links, true)
-    assert walk.next(source)?
-    if walk.answer() is .Some(first) { assert text_of(first) == "1>1 4 2,4,3,1 1,3,4,2,1 4" }
-    // The next ones all go through the tangle from the other end, so there are plenty. Three free
-    // links side by side can also be used forward, back and forward again, which adds two steps.
-    for _ in 0..20 {
-        assert walk.next(source)?
-        if walk.answer() is .Some(a) { assert a.hops >= 45 && a.hops % 2 == 1 }
+    provide { Links.Sorted(source) } {
+        assert walk.next()?
+        if walk.answer() is .Some(first) { assert text_of(first) == "1>1 4 2,4,3,1 1,3,4,2,1 4" }
+        // The next ones all go through the tangle from the other end, so there are plenty. Three free
+        // links side by side can also be used forward, back and forward again, which adds two steps.
+        for _ in 0..20 {
+            assert walk.next()?
+            if walk.answer() is .Some(a) { assert a.hops >= 45 && a.hops % 2 == 1 }
+        }
     }
 }
 
@@ -144,12 +146,14 @@ test "rows with more links than a batch holds" {
 }
 
 /// The first link of each answer.
-priv fn first_links<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<u64> fails { Error } {
+priv fn first_links(source: SortedLinks, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<u64> fails { Error } {
     let walk = Walk.new(ask, move starts, move ends, PLENTY)?
     let found: Vec<u64> = []
-    while walk.next(source)? {
-        let .Some(a) = walk.answer() else { break }
-        found.push(a.links[0])
+    provide { Links.Sorted(source) } {
+        while walk.next()? {
+            let .Some(a) = walk.answer() else { break }
+            found.push(a.links[0])
+        }
     }
     found
 }
@@ -158,7 +162,9 @@ test "the first few answers from a busy row cost only a few links" {
     let source = SortedLinks.new(star(50_000), false)
     for ask in [Ask.Paths { steps: 1 }, .Paths { steps: 2 }, .Reachable] {
         let walk = Walk.new(ask, only(1), .Any, PLENTY)?
-        for _ in 0..10 { assert walk.next(source)? }
+        provide { Links.Sorted(source) } {
+            for _ in 0..10 { assert walk.next()? }
+        }
         assert PLENTY.work - walk.left().work < 60
     }
 }

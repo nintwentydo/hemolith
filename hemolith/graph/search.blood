@@ -117,7 +117,7 @@ priv fn waiting<D: Distance + Copy>(s: Search<D>) -> u64 {
 
 /// Follows the links of every row at the nearest distance, including rows that free links add at
 /// that same distance on the way. Returns false if there's nothing left to follow.
-priv fn follow_nearest<D: Distance + Copy, S: Links>(mut s: Search<D>, source: S, mut kit: Kit) -> bool fails { Error } {
+priv fn follow_nearest<D: Distance + Copy>(mut s: Search<D>, mut kit: Kit) -> bool needs { Links } fails { Error } {
     s.followed.clear()
     s.improved.clear()
     let .Some(distance) = nearest(mut s) else { return false }
@@ -128,7 +128,7 @@ priv fn follow_nearest<D: Distance + Copy, S: Links>(mut s: Search<D>, source: S
             let node = s.next.to_u32()
             s.next = s.next + 1
             if s.is_round { s.followed.push(node) }
-            follow(mut s, node, source, mut kit)?
+            follow(mut s, node, mut kit)?
         }
         return true
     }
@@ -139,13 +139,13 @@ priv fn follow_nearest<D: Distance + Copy, S: Links>(mut s: Search<D>, source: S
         drop_nearest(mut s.heap)
         make_room(mut kit.meter, mut s.followed, 1)?
         s.followed.push(node)
-        follow(mut s, node, source, mut kit)?
+        follow(mut s, node, mut kit)?
     }
     true
 }
 
 /// Reads every link of one row and updates the rows they lead to.
-priv fn follow<D: Distance + Copy, S: Links>(mut s: Search<D>, node: u32, source: S, mut kit: Kit) fails { Error } {
+priv fn follow<D: Distance + Copy>(mut s: Search<D>, node: u32, mut kit: Kit) needs { Links } fails { Error } {
     spend(mut kit.meter, 1)?
     let row = s.nodes.rows[node.to_u64()]
     let here: D = s.distances[node.to_u64()].clone()
@@ -153,7 +153,7 @@ priv fn follow<D: Distance + Copy, S: Links>(mut s: Search<D>, node: u32, source
     let after: Option<u64> = .None
     while true {
         keep_links(mut kit.batch, 0)
-        let more = read_links(mut kit, source, row, s.way, after, kit.room)?
+        let more = read_links(mut kit, row, s.way, after, kit.room)?
         let count = kit.batch.links.len()
         touch_slots(s.table, kit.batch.rows)
         for i in 0..count {

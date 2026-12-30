@@ -3,8 +3,9 @@
 This package follows links between rows and lists the routes it finds. A link is
 a table row that joins two rows, such as a shipment between two warehouses.
 
-It isn't connected to real tables yet. It reads links through a trait called
-`Links`. `SortedLinks` is an in-memory version for tests and small graphs.
+It isn't connected to real tables yet. It reads links through a service called
+`Links`, and each kind of table gives it a layer. `Links.Sorted` reads a
+`SortedLinks`, which holds a table in memory for tests and small graphs.
 
 ## What you can ask
 
@@ -29,13 +30,25 @@ It isn't connected to real tables yet. It reads links through a trait called
 ```blood
 let limits = Limits { work: 1_000_000, memory: 64_000_000 }
 let walk = Walk.new(.Cheapest, .Rows([1]), .Rows([4]), limits)?
-while walk.next(source)? {
-    if walk.answer() is .Some(route) { show(route.links, route.cost) }
+provide { Links.Sorted(table) } {
+    while walk.next()? {
+        if walk.answer() is .Some(route) { show(route.links, route.cost) }
+    }
 }
 ```
 
 An answer borrows from the walk, so read it before you ask for the next one.
 Costs are exact whole numbers up to 128 bits, in the cost field's smallest unit.
+
+## Keep one layer open
+
+Set up the `Links` layer once and keep it open until the question is finished, as
+above. The whole answer then comes from one snapshot of the table, and the layer
+isn't set up again for each answer.
+
+If you can't do that, you can set the layer up again for each call to `next`. The
+answers are the same, as long as every layer reads the same snapshot. If the
+snapshots differ, the answers can be wrong and nothing will say so.
 
 ## Errors
 
@@ -51,7 +64,12 @@ gives the same error. `next` only returns `false` when the answer is complete.
 | `cost_overflow` | the lowest total for a wanted pair is 2^128 - 1 or more |
 | `no_steps` | someone asked for a route with no steps |
 | `broken_source` | the source broke one of the promises below |
-| `source_failed` | the source couldn't read, and the error carries its own code |
+
+If the source couldn't read, the error is `SourceFailed`. It holds the source's own
+`SourceError` unchanged: a short code such as `damaged_page`, a number such as the
+page, and any detail for a person to read. `error.code()` then gives the source's
+code. To tell the two kinds of error apart, look for `SourceFailed`, because a
+source could use the same code as a walk.
 
 ## Order
 
@@ -88,6 +106,8 @@ The walk checks the order, the room, the "more" answer and the costs as it reads
 and fails if one is wrong. It can't check that a source gives the same answers
 each time, or the same links both ways. If a source breaks those promises, the
 answers can be wrong, but the walk still stops at its limits and doesn't crash.
+
+If a source can't read, it fails with a `SourceError`. It can't raise a walk's errors.
 
 A source can also say what its highest row number is. If row numbers are close
 together, a walk that meets a good share of them then runs faster. A wrong number

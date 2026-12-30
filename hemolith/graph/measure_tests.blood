@@ -57,7 +57,9 @@ priv fn time_each(graph: Measured, ask: Ask, count: u64, most: u64, is_pair: boo
         let walk = Walk.new(ask, only(start), if is_pair { only(end) } else { .Any }, limits)?
         if one_sided { search_from_one_side(mut walk, start) }
         let answers: u64 = 0
-        while answers < most && walk.next(graph.source)? { answers = answers + 1 }
+        provide { Links.Sorted(graph.source) } {
+            while answers < most && walk.next()? { answers = answers + 1 }
+        }
         timing.times.push(std.perf.now_ns() - before)
         timing.answers = timing.answers + answers
         timing.work = timing.work + (std.u64.MAX - walk.left().work)

@@ -58,36 +58,40 @@ priv fn push_list(mut text: std.bytes.Bytes, items: [u64]) {
 }
 
 /// Collects a whole answer, adding it to `digest` in the text form `compare.py` uses.
-priv fn listing_of<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin, digest: u64) -> Listing fails { Error } {
+priv fn listing_of(source: SortedLinks, ask: Ask, move starts: Pin, move ends: Pin, digest: u64) -> Listing fails { Error } {
     let walk = Walk.new(ask, move starts, move ends, PLENTY)?
     let found = Listing { briefs: [], digest }
     let text = std.bytes.Bytes.new()
-    while walk.next(source)? {
-        let .Some(a) = walk.answer() else { break }
-        found.briefs.push(brief_of(a))
-        text.clear()
-        text.push_u64(a.start)
-        text.push_str(",")
-        text.push_u64(a.end)
-        text.push_str(",")
-        text.push_u64(a.hops)
-        if ask != .Reachable {
-            push_list(mut text, a.links)
-            push_list(mut text, a.rows)
+    provide { Links.Sorted(source) } {
+        while walk.next()? {
+            let .Some(a) = walk.answer() else { break }
+            found.briefs.push(brief_of(a))
+            text.clear()
+            text.push_u64(a.start)
+            text.push_str(",")
+            text.push_u64(a.end)
+            text.push_str(",")
+            text.push_u64(a.hops)
+            if ask != .Reachable {
+                push_list(mut text, a.links)
+                push_list(mut text, a.rows)
+            }
+            if a.cost is .Some(cost) { text.push_str("|$cost") }
+            text.push_str(";")
+            found.digest = fnv(found.digest, text)
         }
-        if a.cost is .Some(cost) { text.push_str("|$cost") }
-        text.push_str(";")
-        found.digest = fnv(found.digest, text)
     }
     found
 }
 
-priv fn briefs_of<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<Brief> fails { Error } {
+priv fn briefs_of(source: SortedLinks, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<Brief> fails { Error } {
     let walk = Walk.new(ask, move starts, move ends, PLENTY)?
     let found: Vec<Brief> = []
-    while walk.next(source)? {
-        let .Some(a) = walk.answer() else { break }
-        found.push(brief_of(a))
+    provide { Links.Sorted(source) } {
+        while walk.next()? {
+            let .Some(a) = walk.answer() else { break }
+            found.push(brief_of(a))
+        }
     }
     found
 }
@@ -128,7 +132,7 @@ priv const KINDS: [Ask; 7] = [
 ]
 
 /// Checks one kind of question on one graph, however it's pinned. Returns what differed first.
-priv fn differences<S: Links>(source: S, ask: Ask, rows: Vec<u64>, wanted: str) -> Option<str> fails { Error } {
+priv fn differences(source: SortedLinks, ask: Ask, rows: Vec<u64>, wanted: str) -> Option<str> fails { Error } {
     let from_starts = listing_of(source, ask, .Any, .Any, FNV_START)?
     let from_ends: Vec<Brief> = []
     let digest = FNV_START
@@ -143,7 +147,7 @@ priv fn differences<S: Links>(source: S, ask: Ask, rows: Vec<u64>, wanted: str) 
 }
 
 /// Checks that every way of pinning gives the matching part of the whole answer, in order.
-priv fn differences_when_pinned<S: Links>(source: S, ask: Ask, rows: Vec<u64>, from_starts: [Brief], from_ends: [Brief]) -> Option<str> fails { Error } {
+priv fn differences_when_pinned(source: SortedLinks, ask: Ask, rows: Vec<u64>, from_starts: [Brief], from_ends: [Brief]) -> Option<str> fails { Error } {
     let every_end = briefs_of(source, ask, .Any, .Rows(rows.clone()))?
     if every_end != from_ends { return .Some("every end pinned at once") }
     let every_start = briefs_of(source, ask, .Rows(rows.clone()), .Any)?

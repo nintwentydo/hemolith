@@ -53,7 +53,7 @@ priv fn new_reach() -> Reach {
 }
 
 /// Starts a search from the anchor for `left` other rows, and for its own way back.
-priv fn start_reach<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan, left: u64, wants_home: bool) fails { Error } {
+priv fn start_reach(mut r: Reach, mut kit: Kit, plan: Plan, left: u64, wants_home: bool) needs { Links } fails { Error } {
     r.left = left
     r.wants_home = wants_home
     r.home_hops = .None
@@ -66,20 +66,20 @@ priv fn start_reach<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan,
     r.at = 0
     r.level_end = 1
     r.hops = 1
-    open_reached(mut r, mut kit, source, plan)?
+    open_reached(mut r, mut kit, plan)?
 }
 
 /// Reads the first links of the row at `r.at`.
-priv fn open_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan) fails { Error } {
+priv fn open_reached(mut r: Reach, mut kit: Kit, plan: Plan) needs { Links } fails { Error } {
     spend(mut kit.meter, 1)?
     keep_links(mut kit.batch, 0)
     r.next = 0
-    r.more = read_links(mut kit, source, r.rows[r.at], plan.way, .None, kit.room)?
+    r.more = read_links(mut kit, r.rows[r.at], plan.way, .None, kit.room)?
     touch_slots(r.table, kit.batch.rows)
 }
 
 /// Finds the next far row. Returns false when there are no more, and then `home_hops` is known.
-priv fn next_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan, far: Far) -> bool fails { Error } {
+priv fn next_reached(mut r: Reach, mut kit: Kit, plan: Plan, far: Far) -> bool needs { Links } fails { Error } {
     while r.left > 0 || r.wants_home {
         if r.next < kit.batch.rows.len() {
             let row = kit.batch.rows[r.next]
@@ -105,7 +105,7 @@ priv fn next_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan
             keep_links(mut kit.batch, 0)
             r.next = 0
             kit.room = std.num.min(kit.room * 4, MOST_ROOM)
-            r.more = read_links(mut kit, source, r.rows[r.at], plan.way, .Some(last), kit.room)?
+            r.more = read_links(mut kit, r.rows[r.at], plan.way, .Some(last), kit.room)?
             touch_slots(r.table, kit.batch.rows)
         } else {
             if r.at + 1 >= r.rows.len() { return false }
@@ -114,7 +114,7 @@ priv fn next_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan
                 r.level_end = r.rows.len()
                 r.hops = r.hops + 1
             }
-            open_reached(mut r, mut kit, source, plan)?
+            open_reached(mut r, mut kit, plan)?
         }
     }
     false
@@ -125,7 +125,7 @@ priv fn next_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan
 /// Each turn follows every waiting row on the side with fewer of them, and adds one step. The
 /// first row that both sides have met is on a shortest route. Had there been a shorter one, an
 /// earlier turn would have met it.
-priv fn find_hops<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan) -> Option<u64> fails { Error } {
+priv fn find_hops(mut r: Reach, mut kit: Kit, plan: Plan) -> Option<u64> needs { Links } fails { Error } {
     start_side(mut r.near, plan.anchor, mut kit.meter)?
     start_side(mut r.far, plan.other, mut kit.meter)?
     let hops: u64 = 0
@@ -135,9 +135,9 @@ priv fn find_hops<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan) -
         if near_size == 0 || far_size == 0 { return .None }
         hops = hops + 1
         let met = if near_size <= far_size {
-            spread_side(mut r.near, r.far, mut kit, source, plan.way)?
+            spread_side(mut r.near, r.far, mut kit, plan.way)?
         } else {
-            spread_side(mut r.far, r.near, mut kit, source, reversed(plan.way))?
+            spread_side(mut r.far, r.near, mut kit, reversed(plan.way))?
         }
         if met { return .Some(hops) }
     }
@@ -145,7 +145,7 @@ priv fn find_hops<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan) -
 }
 
 /// Follows every waiting row on one side. Stops and returns true at a row the other side has met.
-priv fn spread_side<S: Links>(mut s: Side, other: Side, mut kit: Kit, source: S, way: Way) -> bool fails { Error } {
+priv fn spread_side(mut s: Side, other: Side, mut kit: Kit, way: Way) -> bool needs { Links } fails { Error } {
     let end = s.rows.len()
     while s.next < end {
         spend(mut kit.meter, 1)?
@@ -154,7 +154,7 @@ priv fn spread_side<S: Links>(mut s: Side, other: Side, mut kit: Kit, source: S,
         let after: Option<u64> = .None
         while true {
             keep_links(mut kit.batch, 0)
-            let more = read_links(mut kit, source, row, way, after, kit.room)?
+            let more = read_links(mut kit, row, way, after, kit.room)?
             let count = kit.batch.rows.len()
             touch_slots(s.table, kit.batch.rows)
             for i in 0..count {

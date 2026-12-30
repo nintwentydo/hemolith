@@ -17,18 +17,19 @@ priv fn reversed(way: Way) -> Way {
     }
 }
 
-/// Where a walk's links come from. A table implements this.
+/// Where a walk's links come from. Each kind of table has a layer for it.
 ///
-/// A source must give the same answers for as long as one walk uses it. A walk that catches a
-/// source breaking its promises fails with `BrokenSource`. It never traps or runs forever.
-pub trait Links {
+/// A source must give the same answers for as long as one walk uses it, even if its layer is set
+/// up more than once. A walk that catches a source breaking its promises fails with
+/// `BrokenSource`. It never traps or runs forever.
+pub service Links {
     /// Whether each link can be followed from either side. If so, `Out` and `In` give the same
     /// links, and a loop is still given once.
-    fn both_ways(s: Self) -> bool
+    fn both_ways() -> bool
 
     /// The highest row number the table has, if that's quick to find. It makes big walks faster
     /// when row numbers are close together. If it's too low, the answers are still right.
-    fn highest_row(_s: Self) -> Option<u64> { .None }
+    fn highest_row() -> Option<u64> { .None }
 
     /// Adds the links of `row` to the batch, in strictly ascending link number, starting with
     /// the first one above `after`. Stops when `batch.room()` is 0. Returns whether there are
@@ -36,11 +37,11 @@ pub trait Links {
     ///
     /// When `batch.wants_cost()` is true, every link needs its cost: use `add_cost` or
     /// `add_wide_cost`. Otherwise `add` is enough, and the source needn't read the cost.
-    fn links(s: Self, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error }
+    fn links(row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { SourceError }
 
     /// Adds the rows that have at least one link that way, in strictly ascending row number,
     /// under the same rules. A walk calls this when nothing is pinned on the side it starts from.
-    fn rows(s: Self, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error }
+    fn rows(way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { SourceError }
 }
 
 /// Where a source puts the links it reads.
@@ -130,8 +131,8 @@ priv fn LinkBatch.put(mut b: LinkBatch, link: u64, row: u64) -> bool {
 
 /// Keeps the first thing that went wrong. The walk fails with it once the source returns.
 @cold
-priv fn LinkBatch.refuse(mut b: LinkBatch, error: Error) {
-    if b.fault is .None { b.fault = .Some(error) }
+priv fn LinkBatch.refuse(mut b: LinkBatch, move error: Error) {
+    if b.fault is .None { b.fault = .Some(move error) }
 }
 
 /// Keeps the first `len` links and drops the rest.

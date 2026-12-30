@@ -86,7 +86,7 @@ priv fn start_outward<D: Distance + Copy>(mut b: Best<D>, plan: Plan, others: u6
 }
 
 /// Finds the next route. Returns false when there are no more from this anchor.
-priv fn next_best<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, source: S, plan: Plan, far: Far) -> bool fails { Error } {
+priv fn next_best<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan, far: Far) -> bool needs { Links } fails { Error } {
     while true {
         if b.is_unwinding {
             if next_route(mut b.unwind, mut b.near.nodes, mut kit)? {
@@ -103,10 +103,10 @@ priv fn next_best<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, so
             continue
         }
         match b.phase {
-            .Pair => search_pair(mut b, mut kit, source, plan)?,
-            .Outward => search_outward(mut b, mut kit, source, plan, far)?,
+            .Pair => search_pair(mut b, mut kit, plan)?,
+            .Outward => search_outward(mut b, mut kit, plan, far)?,
             .HomeAgain => start_outward(mut b, plan, 0, mut kit.meter)?,
-            .Round => search_round(mut b, mut kit, source, plan)?,
+            .Round => search_round(mut b, mut kit, plan)?,
             .Done => { return false },
         }
     }
@@ -124,10 +124,10 @@ priv fn hand_out<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan, n
 }
 
 /// Follows the rows at the next distance, and gets the far rows that are now settled ready.
-priv fn search_outward<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, source: S, plan: Plan, far: Far) fails { Error } {
+priv fn search_outward<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan, far: Far) needs { Links } fails { Error } {
     let has_home = if b.near.home is .Some(total) { is_final(mut b.near, total.clone()) } else { !b.near.wants_home }
     let met = b.near.distances.len()
-    if (b.left == 0 && has_home) || !follow_nearest(mut b.near, source, mut kit)? {
+    if (b.left == 0 && has_home) || !follow_nearest(mut b.near, mut kit)? {
         finish_outward(mut b, mut kit, plan)?
         return
     }

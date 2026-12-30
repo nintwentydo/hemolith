@@ -1,7 +1,7 @@
 /// Finds the smallest distance between two different rows by searching from both.
 namespace hemolith.graph
 
-priv fn search_pair<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, source: S, plan: Plan) fails { Error } {
+priv fn search_pair<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Error } {
     start_search(mut b.near, plan.anchor, plan.way, false, mut kit.meter)?
     start_search(mut b.far, plan.other, reversed(plan.way), false, mut kit.meter)?
     b.near.is_paired = true
@@ -13,11 +13,11 @@ priv fn search_pair<D: Distance + Copy, S: Links>(mut b: Best<D>, mut kit: Kit, 
         if best is .Some(total) && Distance.is_settled<D>(near, far, total) { break }
         if waiting(b.near) <= waiting(b.far) {
             let met = b.near.distances.len()
-            let _ = follow_nearest(mut b.near, source, mut kit)?
+            let _ = follow_nearest(mut b.near, mut kit)?
             best = best_meeting(b.near, b.far, met, best, mut kit.meter)?
         } else {
             let met = b.far.distances.len()
-            let _ = follow_nearest(mut b.far, source, mut kit)?
+            let _ = follow_nearest(mut b.far, mut kit)?
             best = best_meeting(b.far, b.near, met, best, mut kit.meter)?
         }
     }

@@ -43,12 +43,14 @@ priv fn listed(items: [u64]) -> str {
 }
 
 /// Every answer, in order.
-priv fn all_of<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<str> fails { Error } {
+priv fn all_of(source: SortedLinks, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<str> fails { Error } {
     let walk = Walk.new(ask, move starts, move ends, PLENTY)?
     let found: Vec<str> = []
-    while walk.next(source)? {
-        let .Some(answer) = walk.answer() else { break }
-        found.push(text_of(answer))
+    provide { Links.Sorted(source) } {
+        while walk.next()? {
+            let .Some(answer) = walk.answer() else { break }
+            found.push(text_of(answer))
+        }
     }
     found
 }
