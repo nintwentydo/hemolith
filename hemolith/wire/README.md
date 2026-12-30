@@ -36,6 +36,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | Only if you like: a name for this request, of 1 to 64 letters, digits or hyphens. The answer has the same one. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
+- **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A write may still have happened.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
 
@@ -79,7 +80,7 @@ The password isn't hidden on the way. Only use another address than `127.0.0.1` 
 | `query` | yes | The text, which can have several statements |
 | `parameters` | no | An object with a value for each `$name` in the text. Leave the `$` off here. Up to 10,000. |
 | `write_id` | no | A UUIDv7 that lets a write be sent again without happening twice. See [sending a write again](#sending-a-write-again). |
-| `time_limit_ms` | no | Time for running and sending the answer. It's 30 seconds if you leave it out, and can be up to 10 minutes. |
+| `time_limit_ms` | no | Time for waiting for a turn, running and sending the answer. It's 30 seconds if you leave it out, and can be up to 10 minutes. |
 | `row_limit` | no | Refuse if the answer has more rows than this. It never cuts an answer short. |
 | `read_only` | no | `true` refuses the request with `not_read_only` if any statement would change something. None of it runs then. |
 | `transaction` | no | Kept for later. A request that has it is refused. |

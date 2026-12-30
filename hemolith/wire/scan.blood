@@ -37,13 +37,21 @@ priv fn open_json(src: [u8]) -> Scan fails { Trouble } {
     Scan { src, at: 0 }
 }
 
-/// How many bytes at the end start a character without finishing it.
+/// How many bytes at the end start a character without finishing it. Bytes that no character starts with don't
+/// count, because nothing that could follow would make them right.
 priv fn unfinished_bytes(src: [u8]) -> u64 {
     for back in 1..=std.num.min(src.len(), 3u64) {
         let b = src[src.len() - back]
         if b & 0xc0 == 0x80 { continue }
-        let size: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
-        return if size > back { back } else { 0 }
+        let size: u64 = if b >= 0xc2 && b <= 0xdf { 2 } else if b & 0xf0 == 0xe0 { 3 } else if b >= 0xf0 && b <= 0xf4 { 4 } else { 1 }
+        if size <= back { return 0 }
+        if back == 1 { return back }
+        // After some first bytes the second can't be just any: that would be a longer way to write a character that
+        // has a shorter one, half of a pair, or a number past the last character.
+        let second = src[src.len() - back + 1]
+        let least: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let most: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        return if second >= least && second <= most { back } else { 0 }
     }
     0
 }

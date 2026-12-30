@@ -6,10 +6,10 @@ test "what's set aside is the text times its cost, and no more than the most for
     assert reading_cost(.Query, "1234567890", s) == 2000
     // 100 KiB costs what it can take. 256 KiB is all a query can be, and it reaches the most.
     assert reading_cost(.Query, std.text.repeat("x", 102_400), s) == 20_480_000
-    assert reading_cost(.Query, std.text.repeat("x", 262_144), s) == 20_971_520
+    assert reading_cost(.Query, std.text.repeat("x", 262_144), s) == 25_165_824
     // The same for a structure, which can be 8 MiB.
     assert reading_cost(.Structure, std.text.repeat("x", 1_048_576), s) == 209_715_200
-    assert reading_cost(.Structure, std.text.repeat("x", 8_388_608), s) == 251_658_240
+    assert reading_cost(.Structure, std.text.repeat("x", 8_388_608), s) == 314_572_800
 }
 
 test "a body counts for more than its bytes, and most of all when it's full of small parameters" {
@@ -31,5 +31,31 @@ test "each place is given out once, the lowest free one first" {
         if n / 2 != n - 1 { assert take_place(places) == n - 1 }
         for i in 0..n { give_place(places, i) }
         assert take_place(places) == 0
+    }
+}
+
+test "nothing that isn't running yet starts once the server is stopping, or its own time is up" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let later = now + 60_000 * MS
+        // The phase, when its time is up, and the code it's refused with. There's room for all of them.
+        for (at, deadline, want) in [(SERVING, later, ""), (FINISHING, later, "stopping"), (STOPPING, later, "stopping"), (SERVING, now, "out_of_time"), (FINISHING, now, "stopping")] {
+            for kind in [RequestKind.Query, RequestKind.Structure] {
+                let settings = Settings { small_reading_bytes: 0 }
+                let shared = Shared {
+                    settings: settings.clone(), phase: std.sync.Atomic.new(at), open: std.sync.Atomic.new(0u64),
+                    requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
+                    over: std.sync.Semaphore.new(0), log: new_log(), free: all_free(settings),
+                }
+                let room = Room {}
+                let got = match take_room(mut room, kind, "text", deadline, shared) { .Some(e) => e.code.clone(), .None => "" }
+                leave(move room, shared)
+                let held = held_line(shared)
+                let Shared { log, .. } = move shared
+                end_log(move log)
+                std.test.assert_eq("phase $at, $kind", got, want)
+                assert held.ends_with("bodies=0 structures=0 reading=0 running=0")
+            }
+        }
     }
 }

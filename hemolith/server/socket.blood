@@ -49,12 +49,16 @@ priv fn is_early(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.i
 
 /// Waits until the socket is ready one way, but never longer than `LOOK_NS`. False if it can't be watched.
 priv fn wait(fd: std.os.Fd, mut c: Conn, writing: bool, most: u64) -> bool needs { std.sys.Poll } {
-    if c.writing != writing {
-        let way = std.sys.Interest.of(if writing { .Writable } else { .Readable })
-        if (try std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), std.sys.Token { raw: 1 }, way)) is .Err(_) { return false }
-        c.writing = writing
-    }
-    (try std.sys.Poll.wait(mut c.poll, mut c.events, .Some(std.num.min(most, LOOK_NS)))) is .Ok(_)
+    watch(fd, mut c, writing) && (try std.sys.Poll.wait(mut c.poll, mut c.events, .Some(std.num.min(most, LOOK_NS)))) is .Ok(_)
+}
+
+/// Makes the poller watch one way. False if it can't.
+priv fn watch(fd: std.os.Fd, mut c: Conn, writing: bool) -> bool needs { std.sys.Poll } {
+    if c.writing == writing { return true }
+    let way = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    if (try std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), std.sys.Token { raw: 1 }, way)) is .Err(_) { return false }
+    c.writing = writing
+    true
 }
 
 /// Sends everything in `c.tx` and empties it.
@@ -77,12 +81,20 @@ priv fn send_all(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> Sent
     end
 }
 
-/// Whether the client has closed its side. Bytes that come early are kept for the next request.
-priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
-    // Enough is waiting already, so a client that keeps sending can't fill the memory.
-    if c.rx.len() >= READ_BYTES { return false }
-    let got = try std.sys.Net.recv_upto(fd, mut c.rx, 4096)
-    match got { .Ok(n) => n == 0, .Err(e) => !is_early(e) }
+/// Whether the client has gone, by the rule in [[is_gone]].
+priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Poll } {
+    !watch(fd, mut c, false) || is_gone(mut c.poll, mut c.events)
+}
+
+/// Whether the other side has closed the connection, reset it, or closed only the side it sends on. It doesn't wait.
+///
+/// The only connection on `poll` has to be watched for `Readable`, because that's what asks Linux about the last of
+/// those. Nothing is read, so what the client sent before it left can't hide that it has, up to what the socket holds.
+/// After that Linux only passes on a reset, and a close comes to light once the rest has been read.
+priv fn is_gone(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Poll } {
+    if (try std.sys.Poll.wait(mut poll, mut events, .Some(0))) is .Err(_) { return true }
+    for e in events { if e.hangup || e.error { return true } }
+    false
 }
 
 /// Says there's nothing more to come, then drops what the client is still sending for up to `ms`. Closing
