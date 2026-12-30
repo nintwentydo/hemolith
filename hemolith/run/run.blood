@@ -1,4 +1,7 @@
-/// Running a request that's been checked.
+/// Running a request, from checking it to the answer.
+///
+/// [[read_request]], [[change_request]] and [[change_request_once]] do everything in the right order,
+/// so most callers only need those.
 namespace hemolith.run
 
 /// What a request that ran to the end did.
@@ -9,29 +12,201 @@ pub struct Done {
     pub changed: u64,
 }
 
-/// Runs a request made only of reads. Only call it when `ready.changes()` is false.
-pub fn read(ready: Ready, limits: Limits) -> Answer needs { Rows, std.sys.Clock } fails { Error } {
-    let _ = ready
-    let _ = limits
-    fail refusal(.Unsupported, .None, "Reads aren't built yet.")
+/// A request that has been parsed, and everything that came with it.
+pub struct Question {
+    pub request: view hemolith.query.Request,
+    /// What was parsed.
+    pub text: [u8],
+    pub params: view Params,
+    /// The moment it started, in microseconds since 1970. It's what `now()` gives.
+    pub now: i64,
+    pub limits: Limits,
 }
 
-/// Runs a request that changes something: all of it, or none.
-pub fn change(ready: Ready, limits: Limits) -> Done needs { Rows, Changes, std.sys.Clock } fails { Error } {
-    let _ = ready
-    let _ = limits
-    fail refusal(.Unsupported, .None, "Changes aren't built yet.")
+/// Whether a request changes anything, so that it needs [[Changes]].
+pub fn changes_anything(request: hemolith.query.Request) -> bool {
+    for i in 0..request.statements.len() { if !(request.statements[i] is .Select(_)) { return true } }
+    false
 }
 
-/// [[change]] for a write that has an ID, so that sending it again gives the first reply and doesn't
-/// repeat the write. `encode` turns the result into the reply's bytes, refusals included, and they're
-/// saved with the change.
+/// Checks a request that only reads, and runs it.
+///
+/// `known` is the structure the caller used last. It's brought up to date first, from the same moment
+/// as the rows. `allow` is where to check permissions. It gives a refusal, or nothing
+/// if the request can go ahead.
+pub fn read_request(q: Question, mut known: Structure, allow: Ready -> Option<Error>) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
+    Rows.structure(mut known) catch { e => fail storage_error(e) }
+    let ready = check(q.request, q.text, known, q.params, q.now)?
+    if allow(ready) is .Some(e) { fail e.clone() }
+    read(ready, q.limits)?
+}
+
+/// Checks a request that changes something, and runs it: all of it, or none.
+///
+/// If someone changes the structure between the two, it starts again from the check. `allow` is asked
+/// every time, because a new structure can change which tables the request touches.
+pub fn change_request(q: Question, mut known: Structure, allow: Ready -> Option<Error>) -> Done needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let tries: u64 = 0
+    while true {
+        tries += 1
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(q.request, q.text, known, q.params, q.now)?
+        if allow(ready) is .Some(e) { fail e.clone() }
+        match (try change(ready, q.limits)) {
+            .Ok(done) => return done,
+            .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
+        }
+    }
+    fail refusal(.SchemaChanged, .None, "The structure of the database keeps changing. Nothing was changed. Try again.")
+}
+
+/// How many times a request is checked again because the structure keeps changing.
+priv const MOST_TRIES: u64 = 5
+
+/// [[change_request]] for a write that has an ID, so that sending it again gives the first reply and
+/// doesn't repeat the write. `encode` turns the result into the reply's bytes, refusals included.
 ///
 /// It gives back the bytes to send. It only fails when there's nothing safe to say about the write, such
 /// as when the storage couldn't save it.
-pub fn change_once(ready: Ready, limits: Limits, key: WriteKey, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock } fails { Error } {
-    let _ = ready
-    let _ = limits
-    let _ = key
-    encode(.Err(refusal(.Unsupported, .None, "Changes aren't built yet.")))
+///
+/// Every refusal is saved, even one from the check or from `allow`. If it weren't, two copies of a write
+/// could be told "no" and "yes".
+pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, allow: Ready -> Option<Error>, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let tries: u64 = 0
+    while true {
+        tries += 1
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        match (try check_and_change(q, key, known, allow, encode)) {
+            .Ok(bytes) => return bytes,
+            .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
+        }
+    }
+    fail refusal(.SchemaChanged, .None, "The structure of the database keeps changing. Nothing was changed. Try again.")
+}
+
+priv fn check_and_change(q: Question, key: WriteKey, known: view Structure, allow: Ready -> Option<Error>, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ready = check(q.request, q.text, known, q.params, q.now) catch { e => return refuse_write(key, e, encode)? }
+    if allow(ready) is .Some(e) { return refuse_write(key, e.clone(), encode)? }
+    change_once(ready, q.limits, key, encode)?
+}
+
+/// Runs a request made only of reads. Only call it when `ready.changes()` is false.
+pub fn read(ready: Ready, limits: Limits) -> Answer needs { Rows, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r = new_runner(ready, limits)?
+    let result = try run_reads(ready, mut r, limits)
+    match move result {
+        .Ok(answer) => move answer,
+        .Err(_) => fail reason(move r),
+    }
+}
+
+priv fn run_reads(ready: Ready, mut r: Runner, limits: Limits) -> Answer needs { Rows, std.sys.Clock } fails { Stop } {
+    let last = ready.steps.len()
+    for i in 0..last {
+        let .Read(s) = ready.steps[i] else { break }
+        let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
+        if i + 1 == last { return make_answer(mut r, s, ready.known.schema, move k, rows)? }
+    }
+    fail stop(mut r, .Unsupported, NOWHERE, "This isn't a request that only reads.")
+}
+
+/// Why it was refused.
+@cold
+priv fn reason(move r: Runner) -> Error {
+    let Runner { problem, .. } = move r
+    move problem ?? refusal(.Unsupported, .None, "This request can't be run.")
+}
+
+/// Runs a request that changes something: all of it, or none. It fails with `SchemaChanged` before it
+/// does anything if the structure isn't the one that `ready` was checked against. [[change_request]]
+/// deals with that.
+pub fn change(ready: Ready, limits: Limits) -> Done needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+    Changes.begin(ready.known.id) catch { e => fail change_error(e, ready.known.schema, NOWHERE) }
+    match (try run_and_finish(ready, limits, .None) { _ => [] }) {
+        .Ok((done, _)) => done,
+        .Err(e) => {
+            give_up()?
+            fail e
+        },
+    }
+}
+
+/// [[change]] for a write that has an ID. [[change_request_once]] says more.
+pub fn change_once(ready: Ready, limits: Limits, key: WriteKey, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+    Changes.begin(ready.known.id) catch { e => fail change_error(e, ready.known.schema, NOWHERE) }
+    let before = try Changes.earlier(key)
+    match move before {
+        .Ok(.New) => {},
+        .Ok(other) => {
+            give_up()?
+            return told(other, encode)
+        },
+        .Err(e) => {
+            give_up()?
+            let why = change_error(e, ready.known.schema, NOWHERE)
+            // A bad ID is the app's mistake, so it's a reply like any other.
+            if why.kind is .BadWriteId { return encode(.Err(why)) }
+            fail why
+        },
+    }
+    match (try run_and_finish(ready, limits, .Some(key), encode)) {
+        .Ok((_, bytes)) => bytes,
+        .Err(e) => {
+            Changes.undo()
+            // If the storage failed there's no telling what it saved, so nothing goes on record.
+            if e.kind is .Storage(_) { fail e }
+            refuse_write(key, e, encode)?
+        },
+    }
+}
+
+/// Runs every step, then makes it real, together with the reply if the write has a key. Whoever calls it
+/// has to undo if it fails.
+priv fn run_and_finish(ready: Ready, limits: Limits, key: Option<WriteKey>, encode: Result<Done, Error> -> Vec<u8>) -> (Done, Vec<u8>) needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r = new_runner(ready, limits)?
+    let ran = try run_steps(ready, mut r, limits)
+    let done = match move ran {
+        .Ok(d) => move d,
+        .Err(_) => fail reason(move r),
+    }
+    let .Some(write) = key else {
+        // It waits for whatever this request read, too, even if nothing changed.
+        Changes.finish(.None) catch { e => fail change_error(e, ready.schema(), NOWHERE) }
+        return (move done, [])
+    }
+    let result: Result<Done, Error> = .Ok(move done)
+    let bytes = encode(result)
+    if bytes.len() > MAX_REPLY_BYTES {
+        fail refusal(.ReplyTooLong, .None, "The answer to a write with an ID can't be longer than 1 MiB, and this one is. Nothing was changed. Read the rows in a request of their own.")
+    }
+    Changes.finish(.Some(SavedReply { write, reply: bytes.clone() })) catch { e => fail change_error(e, ready.schema(), NOWHERE) }
+    let .Ok(finished) = move result else { fail refusal(.Unsupported, .None, "This request can't be run.") }
+    (move finished, bytes)
+}
+
+/// Ends a request that has begun and can't go on. What it read might not be saved yet, and nobody can be
+/// told anything until it is, a refusal included.
+priv fn give_up() needs { Changes } fails { Error } {
+    Changes.undo()
+    Changes.settle() catch { e => fail change_error(e, hemolith.schema.Schema.new(), NOWHERE) }
+}
+
+/// Puts a refusal on record and gives what to send. Another copy of the write may have got there first.
+priv fn refuse_write(key: WriteKey, move e: Error, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Changes } fails { Error } {
+    let reply = encode(.Err(move e))
+    let kept = Changes.keep_refusal(SavedReply { write: key, reply: reply.clone() }) catch {
+        ChangeError.BadWriteId => return encode(.Err(change_error(.BadWriteId, hemolith.schema.Schema.new(), NOWHERE))),
+        why => fail change_error(why, hemolith.schema.Schema.new(), NOWHERE),
+    }
+    if kept is .New { return reply }
+    told(kept, encode)
+}
+
+/// The reply to a write whose ID has come before.
+priv fn told(before: Earlier, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> {
+    match before {
+        .Same(bytes) => bytes.clone(),
+        .Expired => encode(.Err(refusal(.WriteExpired, .None, "This write's ID is so old that there's no telling whether it ran before. Look for its changes, and send it with a new ID if they aren't there."))),
+        .New | .Different => encode(.Err(refusal(.WriteIdReused, .None, "Another write has already used this ID. Give every write its own."))),
+    }
 }

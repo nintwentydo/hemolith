@@ -21,6 +21,11 @@ pub struct Ready {
     /// The enum types and tables that messages and answers need, once the structure has changed.
     priv next: Option<hemolith.schema.Schema>,
     priv changes: bool,
+    priv shortcuts: bool,
+    /// How many levels of rows it has.
+    priv levels: u64,
+    /// Whether anything in it needs a set, for `distinct` or groups.
+    priv has_sets: bool,
 }
 
 /// Checks a request before anything runs. `text` is what was parsed. `now` is the moment the request
@@ -46,13 +51,24 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
             let changes = false
             for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
             let Checker { plan, needs, .. } = move c
-            Ready { plan, steps, needs, known, next, changes }
+            // A check looks at a row at level 0, even when nothing else has one.
+            let levels: u64 = 1
+            for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
+            let has_sets = uses_sets(plan, steps)
+            Ready { plan, steps, needs, known, next, changes, shortcuts, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c
             fail move problem ?? refusal(.Unsupported, .None, "This request can't be run.")
         },
     }
+}
+
+priv fn uses_sets(p: Plan, steps: Vec<Step>) -> bool {
+    for i in 0..p.smalls.len() { if p.smalls[i].distinct { return true } }
+    for i in 0..p.totals.len() { if p.totals[i].distinct { return true } }
+    for i in 0..steps.len() { if steps[i] is .Read(s) { if s.distinct || !s.group.is_empty() { return true } } }
+    false
 }
 
 priv fn statements(mut c: Checker, request: hemolith.query.Request, text: [u8], schema: hemolith.schema.Schema, params: Params, now: i64) -> (Vec<Step>, Option<hemolith.schema.Schema>) fails { Stop } {

@@ -256,8 +256,9 @@ priv fn step(mut c: Checker, q: Asked, move from: Named, name: hemolith.query.Na
     member(mut c, q, base, name, at)?
 }
 
-/// How deep references can go inside other expressions, so that nothing here runs out of stack.
-priv const MOST_DEPTH: u32 = 500
+/// How deep references can go inside other expressions, so that nothing here runs out of stack. It's
+/// enough for a thousand dots inside the deepest expression that the parser takes.
+priv const MOST_DEPTH: u32 = 1_128
 
 priv const NOWHERE: hemolith.query.Span = hemolith.query.Span { start: 0, end: 0 }
 

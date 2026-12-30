@@ -7,7 +7,7 @@ priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<he
     need(mut c, .Add, t.number)
     c.levels.push(Level { row: .Nothing, alias: .None })
     c.totals = .InChange
-    let (id, given) = assignments(mut c, q, t, sets, true)?
+    let (id, given, order) = assignments(mut c, q, t, sets, true)?
     let ones = early_ones(c.plan, first_node)
     let values: Vec<u32> = Vec.filled(given.len(), NOTHING)
     for i in 0..t.fields.len() {
@@ -24,8 +24,9 @@ priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<he
         }
         let held = add_constant(mut c, start)
         values[slot] = add_node(mut c, .Constant(held), name.span, NOTHING, false)
+        order.push(slot.to_u32())
     }
-    InsertStep { ones, table: table_plan(mut c, q, t)?, id, values, at: name.span }
+    InsertStep { ones, table: table_plan(mut c, q, t)?, id, values, order, at: name.span }
 }
 
 priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>, filter: hemolith.query.ExprId) -> UpdateStep fails { Stop } {
@@ -37,10 +38,10 @@ priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, s
     let filters: Vec<u32> = []
     let node = condition(mut c, q, filter)?
     split(c.plan, node, mut filters)
-    let (_, values) = assignments(mut c, q, t, sets, false)?
+    let (_, values, order) = assignments(mut c, q, t, sets, false)?
     let ones = early_ones(c.plan, first_node)
     let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
-    UpdateStep { ones, table: table_plan(mut c, q, t)?, one, body, values, at: name.span }
+    UpdateStep { ones, table: table_plan(mut c, q, t)?, one, body, values, order, at: name.span }
 }
 
 priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, filter: hemolith.query.ExprId) -> DeleteStep fails { Stop } {
@@ -81,10 +82,12 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     DeleteStep { ones, table: t.number, one, body, cleared: move plans, at: name.span }
 }
 
-/// Checks what each field is set to. Gives the row's ID, if it's set, and one node for each slot.
-priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>) fails { Stop } {
+/// Checks what each field is set to. Gives the row's ID, if it's set, one node for each slot, and the
+/// slots in the order they were written.
+priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>, Vec<u32>) fails { Stop } {
     let values: Vec<u32> = Vec.filled(t.slots().len(), NOTHING)
     let id: Option<u32> = .None
+    let order: Vec<u32> = []
     for i in 0..sets.len() {
         let name: view hemolith.query.Name = sets[i].field
         for j in 0..i {
@@ -96,6 +99,7 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
             }
             let found = expression(mut c, q, sets[i].value)?
             id = .Some(fit(mut c, q, move found, .Id([t.number]), "${t.name}.id")?)
+            order.push(NOTHING)
             continue
         }
         let .Some(f) = t.field_named(name.text) else {
@@ -108,8 +112,9 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
         }
         let found = expression(mut c, q, sets[i].value)?
         values[f.slot.to_u64()] = fit(mut c, q, move found, type_of(f.kind), "${t.name}.${f.name}")?
+        order.push(f.slot.to_u32())
     }
-    (id, values)
+    (id, values, order)
 }
 
 /// Whether something was sent as a parameter.
@@ -168,13 +173,14 @@ priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
 /// Text sent to a JSON field is JSON text. Any other parameter stands for itself.
 priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fails { Stop } {
     if constant_text(c, f.node) is .Some(text) {
-        if text.trim() == "null" {
-            fail refuse(mut c, .BadValue, f.at, "A JSON field can't hold a bare null. Leave the field out if it's missing.")
-        }
+        no_bare_null(mut c, text, f.at)?
         return read_as(mut c, q, text, .Json, f.at)?.node
     }
     if is_param(q, f.at) {
         if f.kind is .Json { return f.node }
+        // JSON keeps the minus of -0.0, and nothing else in Hemolith does.
+        let name = std.text.from_utf8_lossy(q.text[f.at.start.to_u64() + 1..f.at.end.to_u64()])
+        if find_param(q.params, name) is .Some(.Float(x)) { if std.f64.to_bits(x) == std.f64.SIGN { return read_as(mut c, q, "-0.0", .Json, f.at)?.node } }
         if constant_cell(c, f.node) is .Some(cell) {
             let out: Vec<u8> = []
             match cell {

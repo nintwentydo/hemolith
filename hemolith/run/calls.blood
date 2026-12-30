@@ -46,6 +46,9 @@ priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Foun
             small(mut c, q, at, SmallAsk { work: .List, distinct, values: q.request.list(values) }, move table, from.rows, .Some(from))?
         },
         .Total { of, repeats, value, from } => {
+            if repeats is .Distinct && of is .Sum | .Avg {
+                fail refuse(mut c, .DistinctTotal, at, "${total_word(of)}(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or use ${total_word(of)}(all ...) if you want repeats.")
+            }
             if from is .Some(sorted) {
                 let table = small_source(mut c, q, sorted.rows.path)?
                 return small(mut c, q, at, SmallAsk { work: .Total { of, repeats }, distinct: repeats is .Distinct, values: [value] }, move table, sorted.rows, .Some(sorted))?
@@ -325,7 +328,8 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     let wanted = if work is .List { wanted_order(c.plan, order, [], level, limit.is_some()) } else { any_order() }
     let body = add_loop(mut c, q, level, move table.source, move filters, wanted, reads_rows)
     let number = c.plan.smalls.len().to_u32()
-    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset })
+    let words = if work is .One { said(q, at) } else { "" }
+    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, words })
     let depth: u32 = 0
     for i in 0..inside.len() { depth = std.num.max(depth, c.plan.nodes[inside[i].to_u64()].depth) }
     let node = add_deep(mut c, Node { op: .Small(number), at, reads, can_fail, depth: depth + 1 })
