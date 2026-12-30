@@ -87,6 +87,12 @@ table Log n made
 --- ask
 select n from Log where made < now()
 --- refuse unsupported
+--- ask
+create table Other (d date default now())
+--- refuse bad_rule
+--- ask
+create table Other (t text default now())
+--- refuse bad_rule
 
 === A unique pair
 why: One like per person per post. (1, 1) is taken, but (1, 2) and (2, 1) are different pairs.
@@ -354,7 +360,7 @@ create table Place (name text)
 table Place name
 --- ask
 create table T (a references Place on delete set null)
---- refuse bad_rule
+--- refuse bad_field_option
 --- ask
 create table T (a decimal(29))
 --- refuse bad_rule
@@ -401,36 +407,81 @@ create table T (a decimal)
 create table T ()
 --- refuse syntax
 
-=== Every reserved word is refused as a field, and order isn't one
-why: These are the 26 words on the reserved list. The design's own example has a field called order.
+=== The 19 reserved words can't be names
+why: Each is refused as a table. As a field, the five that can start a rule or the ends are read that way, so what follows them doesn't fit.
 reading: reserved
 --- schema
 create table Place (name text)
 --- rows
 table Place name
 --- ask
+create table select (a int)
+--- refuse reserved_name
+--- ask
+create table from (a int)
+--- refuse reserved_name
+--- ask
+create table where (a int)
+--- refuse reserved_name
+--- ask
+create table having (a int)
+--- refuse reserved_name
+--- ask
+create table and (a int)
+--- refuse reserved_name
+--- ask
+create table or (a int)
+--- refuse reserved_name
+--- ask
+create table not (a int)
+--- refuse reserved_name
+--- ask
+create table is (a int)
+--- refuse reserved_name
+--- ask
+create table null (a int)
+--- refuse reserved_name
+--- ask
+create table true (a int)
+--- refuse reserved_name
+--- ask
+create table false (a int)
+--- refuse reserved_name
+--- ask
+create table as (a int)
+--- refuse reserved_name
+--- ask
+create table distinct (a int)
+--- refuse reserved_name
+--- ask
+create table all (a int)
+--- refuse reserved_name
+--- ask
+create table between (a int)
+--- refuse reserved_name
+--- ask
+create table unique (a int)
+--- refuse reserved_name
+--- ask
+create table check (a int)
+--- refuse reserved_name
+--- ask
+create table constraint (a int)
+--- refuse reserved_name
+--- ask
+create table references (a int)
+--- refuse reserved_name
+--- ask
 create table T (a int, select int)
 --- refuse reserved_name
 --- ask
 create table T (a int, from int)
---- refuse reserved_name
+--- refuse syntax
 --- ask
 create table T (a int, where int)
 --- refuse reserved_name
 --- ask
-create table T (a int, group int)
---- refuse reserved_name
---- ask
 create table T (a int, having int)
---- refuse reserved_name
---- ask
-create table T (a int, limit int)
---- refuse reserved_name
---- ask
-create table T (a int, offset int)
---- refuse reserved_name
---- ask
-create table T (a int, as int)
 --- refuse reserved_name
 --- ask
 create table T (a int, and int)
@@ -454,43 +505,147 @@ create table T (a int, true int)
 create table T (a int, false int)
 --- refuse reserved_name
 --- ask
+create table T (a int, as int)
+--- refuse reserved_name
+--- ask
 create table T (a int, distinct int)
 --- refuse reserved_name
 --- ask
 create table T (a int, all int)
 --- refuse reserved_name
 --- ask
-create table T (a int, asc int)
---- refuse reserved_name
---- ask
-create table T (a int, desc int)
---- refuse reserved_name
---- ask
-create table T (a int, by int)
---- refuse reserved_name
---- ask
-create table T (a int, one int)
---- refuse reserved_name
---- ask
-create table T (a int, set int)
---- refuse reserved_name
+create table T (a int, between int)
+--- refuse syntax
 --- ask
 create table T (a int, unique int)
---- refuse reserved_name
+--- refuse syntax
 --- ask
 create table T (a int, check int)
+--- refuse syntax
+--- ask
+create table T (a int, constraint int)
+--- refuse syntax
+--- ask
+create table T (a int, references int)
 --- refuse reserved_name
 --- ask
-create table T (a int, index int)
+select name as unique from Place
 --- refuse reserved_name
 --- ask
-create table T (a int, between int)
+select name from Place as Check
 --- refuse reserved_name
 --- ask
-create table T (a int, order int)
---- changed 0
+create table T (place references Place inverse ALL)
+--- refuse reserved_name
+
+=== Words that only look reserved
+why: Only where a word stands says what it means. Row b is second by its order, so skipping one and keeping one gives b. b's group is a, whose limit is 1. The 19 reserved words are the only ones that can't be names.
+reading: reserved
+--- schema
+create table group (limit int, offset int, by int, set int, one int, index int, asc int, desc int, order int, group references group optional inverse table);
+create table Place (name text)
+--- rows
+table group limit offset by set one index asc desc order group
+a [1, 2, 3, 4, 5, 6, 7, 8, 9, null]
+b [11, 12, 13, 14, 15, 16, 17, 18, 19, "@a"]
+table Place name
+p ["Perth"]
+--- ask
+select limit, offset, by, set, one, index, asc, desc, order from group order by order limit 1 offset 1
+--- answer
+{"limit": "int", "offset": "int", "by": "int", "set": "int", "one": "int", "index": "int", "asc": "int", "desc": "int", "order": "int"}
+[11, 12, 13, 14, 15, 16, 17, 18, 19]
+--- ask
+select group.limit, limit + offset as limit2 from group where group is not null order by limit desc
+--- answer
+{"limit": "int", "limit2": "int"}
+[1, 23]
+--- ask
+select desc from group order by desc desc
+--- answer
+{"desc": "int"}
+[18]
+[8]
+--- ask
+select asc from group order by asc asc
+--- answer
+{"asc": "int"}
+[7]
+[17]
+--- ask
+select by, count(*) as offset from group group by by order by by limit 1
+--- answer
+{"by": "int", "offset": "int"}
+[3, 1]
+--- ask
+select list(order from table order by order limit 1 offset 0) as list, count(table) as count from group order by one
+--- answer
+{"list": "list(int)", "count": "int"}
+[[19], 1]
+[[], 0]
+--- ask
+select order.name as by from Place as order where order.name = 'Perth' order by order.name desc limit 1
+--- answer
+{"by": "text"}
+["Perth"]
+--- ask
+update one group set set = one + 1, one = 2 where one = 5
+--- changed 1
 --- after
-+ table T
+~ a {"set": 6, "one": 2}
+--- ask
+insert into group set limit = 21, offset = 22, by = 23, set = 24, one = 25, index = 26, asc = 27, desc = 28, order = 29, group = one(group as g where g.order = 9)
+--- changed 1
+--- after
++ group {"limit": 21, "offset": 22, "by": 23, "set": 24, "one": 25, "index": 26, "asc": 27, "desc": 28, "order": 29, "group": "@a"}
+
+=== A table called one, and a table called set
+why: `update one set …` changes the table `one`, unless another `set` shows that the table is `set`. The last update matches both rows of `set`, so `one` refuses it.
+reading: reserved
+--- schema
+create table one (one int, set int);
+create table set (set int, one int)
+--- rows
+table one one set
+a [1, 2]
+b [1, 3]
+table set set one
+c [5, 6]
+d [7, 6]
+--- ask
+update one set one = 9 where one = 1
+--- changed 2
+--- after
+~ a {"one": 9}
+~ b {"one": 9}
+--- ask
+update one set set = 8 where set = 2
+--- changed 1
+--- after
+~ a {"set": 8}
+--- ask
+update one set set set = 8 where set = 5
+--- changed 1
+--- after
+~ c {"set": 8}
+--- ask
+update set set set = one where set = 7
+--- changed 1
+--- after
+~ d {"set": 6}
+--- ask
+update one one set one = 4 where set = 8
+--- changed 1
+--- after
+~ a {"one": 4}
+--- ask
+delete one from one where set = 3
+--- changed 1
+--- after
+- b
+--- ask
+update one set set one = 0 where one = 6
+--- refuse not_one
 
 === A starting value of the wrong type
 why: 'x' isn't a number, and closed isn't one of the choices.
@@ -554,7 +709,9 @@ select count(trips) from Place
 why: Shown twice with the same rows. Both are 2 and 3.
 --- schema
 create table Plain (n int, x int optional);
-create table Quick (n int, x int optional, index (x), index (x, n))
+create table Quick (n int, x int optional);
+create index on Quick (x);
+create index quick_both on Quick (x, n)
 --- rows
 table Plain n x
 a [1, null]
@@ -576,3 +733,278 @@ select n from Quick where x = 5 order by n
 {"n": "int"}
 [2]
 [3]
+
+=== A rule has to make sense by itself
+why: Naming a field twice adds nothing. A saved check has nobody to give it a parameter. A table has one pair of ends, even if the second is the first turned around.
+reading: table-rules
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a int, unique (a, a))
+--- refuse bad_rule
+--- ask
+create table T (a int, b int, unique (a, b, a))
+--- refuse bad_rule
+--- ask
+create table T (a int check (a > $n))
+--- params
+{"n": 1}
+--- refuse bad_rule
+--- ask
+create table T (a references Place, b references Place, from a to b, from b to a)
+--- refuse bad_ends
+--- ask
+create table T (a references Place, b references Place, between a and b, between a and b)
+--- refuse bad_ends
+
+=== An index can be made in the middle of a request, and changes no rows
+why: The insert before it and the insert after it each change one row, so 2.
+reading: index-words
+--- schema
+create table Parcel (number int, weight int)
+--- rows
+table Parcel number weight
+p1 [1, 30]
+p2 [2, 10]
+--- ask
+insert into Parcel set number = 3, weight = 20;
+create index on Parcel (weight);
+insert into Parcel set number = 4, weight = 20
+--- changed 2
+--- after
++ Parcel {"number": 3, "weight": 20}
++ Parcel {"number": 4, "weight": 20}
+--- ask
+create index parcel_weight on Parcel (weight, number);
+select number from Parcel where weight = 20 order by number
+--- answer
+{"number": "int"}
+[3]
+[4]
+--- changed 0
+--- after
+
+=== Where an index can and can't go
+why: An index needs its table first. It can't have the name of another index, the same fields in the same order as another index on its table, a field twice, JSON or an ID. Another order of fields is another index.
+reading: index-words
+--- schema
+create table Parcel (number int, weight int, note json);
+create table Van (number int);
+create index by_number on Parcel (number)
+--- rows
+table Parcel number weight note
+p1 [1, 30, {}]
+--- ask
+create index by_number on Van (number)
+--- refuse duplicate_name
+--- ask
+create index on Parcel (number)
+--- refuse bad_rule
+--- ask
+create index on Parcel (weight, weight)
+--- refuse bad_rule
+--- ask
+create index on Parcel (note)
+--- refuse bad_rule
+--- ask
+create index on Parcel (id)
+--- refuse bad_rule
+--- ask
+create index on Parcel (weight, id)
+--- refuse bad_rule
+--- ask
+create index on Parcel (colour)
+--- refuse unknown_field
+--- ask
+create index on Truck (number)
+--- refuse unknown_table
+--- ask
+create index on Parcel
+--- refuse syntax
+--- ask
+create index on Parcel ()
+--- refuse syntax
+--- ask
+create table Crate (number int, index (number))
+--- refuse syntax
+--- ask
+create index on Parcel (number, weight);
+create index on Parcel (weight, number);
+create index on Van (number);
+select number from Parcel
+--- answer
+{"number": "int"}
+[1]
+--- changed 0
+--- after
+
+=== An index and a table can be called on
+why: Only where a word stands says what it means. The last request has one index with the name `on`, on a table with the name `on`.
+reading: index-words
+--- schema
+create table on (on int)
+--- rows
+table on on
+a [5]
+--- ask
+create index on on (on);
+select on from on
+--- answer
+{"on": "int"}
+[5]
+--- changed 0
+--- after
+--- ask
+create table on2 (on int);
+create index on on on2 (on);
+select on from on
+--- answer
+{"on": "int"}
+[5]
+--- changed 0
+--- after
++ table on2
+
+=== A rule that's already there is refused
+why: A second one would do nothing, so it's a slip. The order of the fields in a unique rule means nothing, and neither do spaces or brackets in a check. `weight < 5` and `weight <= 5` are two rules.
+reading: table-rules
+--- schema
+create table Van (number int)
+--- ask
+create table Parcel (number int unique, weight int, unique (number))
+--- refuse bad_rule
+--- ask
+create table Parcel (number int, weight int, unique (number, weight), unique (weight, number))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int check (weight > 0), check ((weight>0)))
+--- refuse bad_rule
+--- ask
+create table Parcel (number int, unique (id))
+--- refuse bad_rule
+--- ask
+create table Parcel (number int, unique (number, id))
+--- refuse bad_rule
+--- ask
+create table Parcel (number int unique, weight int check (weight < 5), check (weight <= 5), unique (number, weight));
+insert into Parcel set number = 1, weight = 4
+--- changed 1
+--- after
++ table Parcel
++ Parcel {"number": 1, "weight": 4}
+
+=== One check on a field, and any others on the table
+why: A field has one check at most, even if the second says the same or comes after another word. More go after a comma, and every one of them counts. 6 is over 0, under 9 and under 7. 8 fails the last check, and 0 fails the first.
+reading: table-rules
+--- schema
+create table Van (number int)
+--- ask
+create table Parcel (weight int check (weight > 0) check (weight < 9))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0) check (weight > 0))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0) optional check (weight < 9))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0), depth int check (depth > 0), check (weight < 9), check (weight < 7));
+insert into Parcel set weight = 6, depth = 1
+--- changed 1
+--- after
++ table Parcel
++ Parcel {"weight": 6, "depth": 1}
+--- ask
+insert into Parcel set weight = 8, depth = 1
+--- refuse check_failed
+--- ask
+insert into Parcel set weight = 0, depth = 1
+--- refuse check_failed
+--- ask
+insert into Parcel set weight = 6, depth = 0
+--- refuse check_failed
+
+=== An option twice, or one the field can't take
+why: Each of these is a slip. Two starting values or two delete rules can't both be meant. Only a reference has a way back and a delete rule.
+reading: table-rules
+--- schema
+create table Place (name text)
+--- ask
+create table T (a int unique unique)
+--- refuse bad_field_option
+--- ask
+create table T (a int optional unique optional)
+--- refuse bad_field_option
+--- ask
+create table T (a int default 1 default 2)
+--- refuse bad_field_option
+--- ask
+create table T (a references Place inverse b inverse c)
+--- refuse bad_field_option
+--- ask
+create table T (a references Place on delete cascade on delete restrict)
+--- refuse bad_field_option
+--- ask
+create table T (a int inverse b)
+--- refuse bad_field_option
+--- ask
+create table T (a int on delete cascade)
+--- refuse bad_field_option
+--- ask
+create table T (a references Place unique optional inverse b on delete set null)
+--- changed 0
+--- after
++ table T
+
+=== The longest name, and one letter more
+why: 63 letters is the most, the same as Postgres. Each name here is 63 or 64 letters long.
+reading: name-length
+--- schema
+create table Parcel (number int)
+--- ask
+create table nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn int)
+--- changed 0
+--- after
++ table nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+--- ask
+create table nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (a int)
+--- refuse long_name
+--- ask
+create table Van (nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn int)
+--- refuse long_name
+--- ask
+create table Van (parcel references Parcel inverse nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn)
+--- refuse long_name
+--- ask
+create table Knows (a references Parcel, b references Parcel, between a and b inverse nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn)
+--- refuse long_name
+--- ask
+create index nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn on Parcel (number)
+--- refuse long_name
+--- ask
+create index nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn on Parcel (number)
+--- changed 0
+--- after
+
+=== The longest choice, and one byte more
+why: A choice can have 255 bytes. An é is two bytes, so 127 of them and an x are 255, and 128 are 256. A choice is one line, with no control characters.
+reading: choice-length
+--- schema
+create table Van (number int)
+--- ask
+create table Parcel (size enum('éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééx'))
+--- changed 0
+--- after
++ table Parcel
+--- ask
+create table Truck (size enum('éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé'))
+--- refuse bad_rule
+--- ask
+create table Truck (size enum('one
+two'))
+--- refuse bad_rule
+--- ask
+create table Truck (size enum('one	two'))
+--- refuse bad_rule

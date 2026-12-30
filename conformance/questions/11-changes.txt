@@ -208,6 +208,19 @@ insert into Warehouse set name = 'E'
 - E
 + Warehouse {"name": "E"}
 
+=== Add a row first, then delete the one it replaces
+why: Unique rules are looked at when the request ends, and by then there's one row called E. Checking the insert straight away would refuse it.
+reading: row-rules-now
+--- ask
+insert into Warehouse set name = 'E';
+delete from Warehouse where id = $old
+--- params
+{"old": "@E"}
+--- changed 2
+--- after
++ Warehouse {"name": "E"}
+- E
+
 === A required field that's left out
 why: Shipment needs a cost. This shows in the text, before any row is read.
 --- ask

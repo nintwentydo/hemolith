@@ -1,0 +1,45 @@
+"""Makes sure that every error code a request can get is one the questions know, or is translated in codes.json.
+
+Run it from the top folder: python3 hemolith/conform/checks/codes.py
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+TOP = Path(__file__).resolve().parents[3]
+sys.path[0] = str(TOP)
+from conformance.reader import known_codes  # noqa: E402
+
+# No question means any of these, so a question that gets one has to fail.
+ON_PURPOSE = {
+    # Changing a structure that's in use, or has rows. The reference can only create.
+    "table_in_use", "type_in_use", "field_in_use", "choice_in_use", "loses_data", "not_empty", "does_not_fit",
+    # Limits of what can be stored, which the reference doesn't have.
+    "numbers_ran_out", "slots_ran_out", "key_too_long", "reply_too_long",
+    # Writes with an ID. No question sends one.
+    "write_id_reused", "write_expired", "bad_write_id",
+    # Something's broken, or the caller did the steps in the wrong order.
+    "impossible", "damaged", "schema_changed",
+}
+
+
+def main():
+    known, translated, found = known_codes(), json.loads((TOP / "hemolith/conform/codes.json").read_text()), set()
+    # A code from hemolith/value never gets out: hemolith/run gives its own kind for it.
+    for name in ("query/errors", "schema/error", "run/error"):
+        codes = set(re.findall(r'^ +\.\w+(?:\(_\))? => "([a-z0-9_]+)",$', (TOP / f"hemolith/{name}.blood").read_text(), re.M))
+        if len(codes) < 40:
+            sys.exit(f"Only {len(codes)} codes in {name}.blood, so this has stopped reading it properly.")
+        found |= codes
+    problems = [f"{c} isn't translated" for c in sorted(found - known - translated.keys() - ON_PURPOSE)]
+    problems += [f"{c} is translated, but nothing gives it" for c in sorted(translated.keys() - found)]
+    problems += [f"{c} is translated, but the questions use it" for c in sorted(translated.keys() & known)]
+    problems += [f"{c} becomes {to}, which isn't in format.md" for c, to in sorted(translated.items()) if to not in known]
+    problems += [f"{c} is left out on purpose, but nothing gives it" for c in sorted(ON_PURPOSE - found)]
+    print("\n".join(problems) or f"All {len(found)} codes are known, translated or left out on purpose.")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

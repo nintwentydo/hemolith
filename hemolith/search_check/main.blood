@@ -1,0 +1,42 @@
+/// Checks `hemolith.search` against a separate Python version, and times it.
+///
+/// The Python scripts run `answer`, which reads cases from stdin and prints what Hemolith makes of
+/// them. The rest are timings, to run on a quiet machine:
+/// - `bench ROWS LENGTH` searches random vectors.
+/// - `words` splits stdin, one text for each line.
+/// - `strange` splits texts made to be slow.
+/// - `text` indexes and searches stdin: how many texts, the texts, then searches, each on its own line.
+/// - `filter` takes the same input, and only times the best 10, with and without a filter.
+namespace hemolith.search_check
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error, hemolith.search.ReadFailed } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "answer" {
+            answer(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of())?
+            return 0
+        }
+        if args.len() == 3 && args[0] == "bench" {
+            bench(std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?)?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "words" {
+            bench_words(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "strange" {
+            bench_strange()?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "text" {
+            bench_text(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "filter" {
+            bench_filter(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)?
+            return 0
+        }
+        std.sys.Stdio.eprintln("usage: search_check answer | bench ROWS LENGTH | words | strange | text | filter")
+        2
+    }
+}

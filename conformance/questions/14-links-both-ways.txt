@@ -86,6 +86,27 @@ insert into Knows set a = one(Person where handle = 'dee'), b = one(Person where
 --- after
 + Knows {"a": "@pdee", "b": "@pana", "since": null}
 
+=== A pair can be unique for each year
+why: P and Q met in 2001. They can meet again in 2002, saved either way round, but not twice in 2001.
+reading: two-way-unique
+--- schema
+create table Person (name text unique);
+create table Met (year int, a references Person, b references Person, between a and b inverse met, unique (a, year, b))
+--- rows
+table Person name
+p ["P"]
+q ["Q"]
+table Met year a b
+m1 [2001, "@p", "@q"]
+--- ask
+insert into Met set year = 2002, a = one(Person where name = 'Q'), b = one(Person where name = 'P')
+--- changed 1
+--- after
++ Met {"year": 2002, "a": "@q", "b": "@p"}
+--- ask
+insert into Met set year = 2001, a = one(Person where name = 'Q'), b = one(Person where name = 'P')
+--- refuse unique_clash
+
 === Reading one stored end is refused
 why: It would miss the friendships saved the other way round.
 reading: two-way-ends
@@ -137,6 +158,12 @@ select list(n from edges) as route from paths(Met, 2) where start.name = 'Q' and
 {"route": "list(int)"}
 [[1, 2]]
 [[2, 1]]
+--- ask
+select name, count(met) as links, count(met where name = 'P') as with_p from Person order by name
+--- answer
+{"name": "text", "links": "int", "with_p": "int"}
+["P", 3, 1]
+["Q", 2, 2]
 
 === Two-way ends that can't work
 why: Both ends have to name the same table, and a unique rule has to cover both ends or neither.

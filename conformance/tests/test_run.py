@@ -2,6 +2,7 @@
 import contextlib
 import io
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from conformance import run
+from conformance.targets import Program, Trouble
 from conformance.tests.liar import LIES
 
 HERE = Path(__file__).resolve().parent
@@ -81,6 +83,9 @@ class Lies(unittest.TestCase):
         "say-it-twice": ("Scanned parcels count once", ""),
         "not-json": ("Scanned parcels count once", "JSON"),
         "not-built": ("Scanned parcels count once", "not built"),
+        "says-more": ("Scanned parcels count once", "partial"),
+        "refuses-and-answers": ("Scanned parcels count once", "nothing beside it"),
+        "error-in-words": ("A negative cost is refused", "with a code"),
         "error-for-everything": ("Scanned parcels count once", "syntax"),
     }
 
@@ -111,6 +116,27 @@ class Lies(unittest.TestCase):
         code, out = liar("not-built", "--allow-not-built")
         self.assertEqual(code, 0, out)
         self.assertIn("14 not built", out)
+
+
+class Replies(unittest.TestCase):
+    def reply(self, line):
+        target = Program(shlex.join([sys.executable, "-c", f"input(); print({line!r}, flush=True); input()"]), 60)
+        try:
+            return target.send({"dump": True})
+        finally:
+            target.stop()
+
+    def test_a_name_twice_is_not_json(self):
+        self.assertEqual(self.reply('{"rows": [[{"a": 1}]]}'), {"rows": [[{"a": 1}]]})
+        for line in ('{"rows": [], "rows": [[1]]}', '{"rows": [[{"a": 1, "a": 2}]]}'):
+            with self.assertRaisesRegex(Trouble, "isn't JSON"):
+                self.reply(line)
+
+    def test_an_error_is_an_object_with_a_code(self):
+        self.assertEqual(self.reply('{"error": {"code": "syntax"}}'), {"error": {"code": "syntax"}})
+        for error in ('"syntax"', "[]", "{}", "false", '{"code": 5}', '{"code": null}'):
+            with self.assertRaisesRegex(Trouble, "with a code"):
+                self.reply(f'{{"error": {error}}}')
 
 
 class Filters(unittest.TestCase):
