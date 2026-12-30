@@ -13,6 +13,8 @@ pub trait PageReader {
     ///
     /// It has to be the page with this number **and** this checksum, because page numbers are used again. `f` can run
     /// more than once, as long as its last run saw the page whole. A page that isn't in the file yet must be found here.
+    ///
+    /// Only hand out pages that came from `keep` or from a sealed write or load. Those have been checked, and the trees rely on it.
     fn look(s: Self, at: PageRef, f: PageView -> ()) -> bool
 
     /// The file to go to when `look` says no.
@@ -38,7 +40,11 @@ pub fn read<S: PageReader>(s: S, at: PageRef, f: PageView -> ()) needs { std.sys
     s.keep(at, words.as_view())
 }
 
-/// Reads a page from the file and checks it.
+/// Reads a page from the file and checks it. That includes whether what it holds makes sense by itself, so pages in memory
+/// don't have to be checked again each time someone looks.
+///
+/// A page that matches its checksum should already make sense, because that's checked before it's written. But the trees rely on it:
+/// a page that someone made to match could stop the server, or lead one tree into another's pages.
 @cold
 priv fn fetch(file: std.os.Fd, at: PageRef) -> PageWords needs { std.sys.Fs } fails { Error } {
     let bytes = try { std.sys.Fs.read_exact_at(file, at.page.to_u64() * PAGE, PAGE)? } catch {
@@ -46,6 +52,7 @@ priv fn fetch(file: std.os.Fd, at: PageRef) -> PageWords needs { std.sys.Fs } fa
         std.sys.IoError { kind, .. } => fail Error.Disk { page: at.page, kind },
     }
     if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }
+    if !is_whole(Plain { bytes }) { fail Error.Damaged { page: at.page, what: .Contents } }
     let .Some(words) = PageWords.from_bytes(bytes) else { fail Error.Damaged { page: at.page, what: .Missing } }
     words
 }

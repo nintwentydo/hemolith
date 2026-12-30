@@ -123,7 +123,11 @@ pub struct PageWords { priv words: Vec<std.sync.Atomic<u64>> }
 /// `.None` unless there are exactly `PAGE` bytes.
 pub fn PageWords.from_bytes(bytes: [u8]) -> Option<PageWords> {
     if bytes.len() != PAGE { return .None }
-    .Some(PageWords { words: [std.sync.Atomic.new<u64>(std.bytes.load_u64_le(bytes, i * 8)) for i in 0u64..WORDS] })
+    // Every page read from the file comes through here. Making the list at its full size first is several times faster than
+    // letting it grow, and more so with several threads.
+    let words = Vec.with_capacity<std.sync.Atomic<u64>>(WORDS)
+    for i in 0u64..WORDS { words.push(std.sync.Atomic.new<u64>(std.bytes.load_u64_le(bytes, i * 8))) }
+    .Some(PageWords { words })
 }
 
 @inline
