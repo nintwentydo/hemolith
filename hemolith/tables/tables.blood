@@ -29,6 +29,7 @@
 /// | `replies.blood` | the replies kept for writes that are sent again |
 /// | `record.blood` | what goes in the log, and doing it again |
 /// | `structure.blood` | moving to a new schema |
+/// | `check.blood` | the full check |
 namespace hemolith.tables
 
 pub struct Options {

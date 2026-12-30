@@ -138,3 +138,54 @@ priv fn whole_links(index: u32, table: u32, number: u64) -> Vec<(u64, u64)> need
     }
     all
 }
+
+/// Fails if the full check finds anything in the newest moment.
+priv fn check_all_is_well(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    let problems = check(m, 5)?
+    if !problems.is_empty() { let _ = dbg(problems.clone()) }
+    assert problems.is_empty()
+}
+
+/// A hash of everything in every tree, so that two states can be compared.
+priv fn fingerprint(mut s: Session) -> Vec<(u64, u64, u64)> needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let m = s.start()?
+    defer m.close()
+    let key = sip_key(b"sixteen bytes...")
+    let out: Vec<(u64, u64, u64)> = []
+    for name in m.snapshot.trees()? {
+        let t = m.snapshot.tree(name)?
+        let sum = key.hash24(b"")
+        let c = t.cursor([], .None, .Forwards)
+        let b: Vec<u8> = []
+        let value: Vec<u8> = []
+        while c.next()? {
+            take_value(t, c.value(), mut value)?
+            b.clear()
+            b.push_u64_be(sum)
+            b.push_u64_be(c.key().len())
+            b.push_bytes(c.key())
+            b.push_bytes(value)
+            sum = key.hash24(b)
+        }
+        out.push((name, t.entries(), sum))
+    }
+    out
+}
+
+/// Random numbers that are the same each time for one seed.
+@derive(Copy)
+struct Dice { state: u64 }
+
+/// A number below `n`.
+@overflow(wrap)
+fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let x = d.state
+    x = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ x >> 27) * 0x94d0_49bb_1331_11eb
+    (x ^ x >> 31) % n
+}
+
+fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.pick(100) < percent }
