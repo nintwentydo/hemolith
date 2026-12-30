@@ -97,10 +97,25 @@ priv fn lost_and_moved(old: Schema, d: Draft, was: Table, now: Table, mut steps:
                     }
                 }
                 need(mut steps, d.notes[i].change, was.number, .Rewrite { from, to, choices: kept })
+                if has_old_check(d, now, f.name) { need(mut steps, d.notes[i].change, was.number, .CheckRows) }
             },
             _ => {},
         }
     }
+}
+
+/// Whether a check that the list didn't add mentions a field. When the field's type changes, the
+/// check can come to mean something else. `size < 'large'` does if the choices are in a new order.
+priv fn has_old_check(d: Draft, now: Table, field: str) -> bool {
+    for i in 0..now.checks.len() {
+        if !mentions(now.checks[i].text, field) { continue }
+        let added = false
+        for j in 0..d.notes.len() {
+            if d.notes[j].table == now.number && d.notes[j].what is .AddedCheck(own) { if own == now.checks[i] { added = true } }
+        }
+        if !added { return true }
+    }
+    false
 }
 
 priv fn has_choice(s: Schema, enum_type: u32, choice: u16) -> bool {
@@ -131,8 +146,10 @@ priv fn new_demands(old: Schema, d: Draft, was: Table, now: Table, mut steps: Ve
                     if saved || shown_by_older { need(mut steps, d.notes[j].change, now.number, .CheckRows) }
                 },
                 .LostTarget { slot, target } if d.notes[j].table == now.number && slot == f.slot => {
-                    // It may be back, or never have been in a saved row at all.
+                    // It may be back, or never have been in a saved row at all. If it went twice,
+                    // the last time is the one that counts.
                     let .Some(g) = before else { continue }
+                    if lost_again(d, j, slot, target) { continue }
                     if points_at(g.kind, target) && !points_at(f.kind, target) { need(mut steps, d.notes[j].change, now.number, .CheckRows) }
                 },
                 _ => {},
@@ -142,6 +159,15 @@ priv fn new_demands(old: Schema, d: Draft, was: Table, now: Table, mut steps: Ve
     for i in 0..d.notes.len() {
         if d.notes[i].table == now.number && d.notes[i].what is .AddedCheck(_) { need(mut steps, d.notes[i].change, now.number, .CheckRows) }
     }
+}
+
+/// Whether a reference loses a target again after the note at `at` says it did.
+priv fn lost_again(d: Draft, at: u64, from: u16, lost: u32) -> bool {
+    for i in at + 1..d.notes.len() {
+        if d.notes[i].table != d.notes[at].table { continue }
+        if d.notes[i].what is .LostTarget { slot, target } { if slot == from && target == lost { return true } }
+    }
+    false
 }
 
 /// The last change that said a field can't be missing, or the one that added it.

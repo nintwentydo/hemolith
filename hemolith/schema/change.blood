@@ -144,9 +144,10 @@ pub enum Work {
     /// Every index that the old schema didn't have gets one of these or a `BuildUnique`, even one
     /// that only has a new number because a field moved.
     BuildIndex { index: u32 },
-    /// Read every row and refuse if one doesn't fit. That covers a new check, a field that's now
-    /// required, a choice that's gone and a table a reference can't point to any more. A row that's
-    /// older than a field counts as having what the field's `before` says.
+    /// Read every row and refuse if one doesn't fit. That covers a new check, a check on a field
+    /// whose type changed, a field that's now required, a choice that's gone and a table a reference
+    /// can't point to any more. A row that's older than a field counts as having what the field's
+    /// `before` says.
     CheckRows,
     /// Both: read every row, build the index for a unique rule and refuse if two rows clash.
     BuildUnique { index: u32 },

@@ -141,7 +141,7 @@ pub fn Error.message(e: Error) -> str {
         .TypeInUse => "$name can't be dropped, because $other uses it.",
         .FieldInUse => "$owner.$name is still used by $other. Drop that first. One request can do both.",
         .ChoiceInUse => "'$name' can't be dropped from $owner, because it's $other. Change that first.",
-        .ChoiceInCheck => "'$name' can't be renamed or dropped from $owner, because $other mentions it. Drop that first. One request can do both.",
+        .ChoiceInCheck => "'$name' is in $other, so $owner can't rename it, drop it or give another choice that name. Drop the check first. One request can do both.",
         .NumbersRanOut => "This database has used every number it can give to a table, an index or an enum type.",
         .SlotsRanOut => "$owner can't have any more fields. It has had $MAX_SLOTS, counting ones that were dropped.",
         .BadValue(why) => why_not(why),

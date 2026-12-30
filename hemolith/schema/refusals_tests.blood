@@ -276,7 +276,7 @@ priv fn rename_choice(from: str, to: str) -> Change { .RenameChoice { of: .Named
 test "a choice that a check mentions can't be renamed or dropped" {
     let mentions_sent = "status <> 'sent' or cost > 0"
     assert refusal([sent_check(mentions_sent), rename_choice("sent", "gone")])?
-        == "choice_in_check 1: 'sent' can't be renamed or dropped from Status, because Shipment's check (status <> 'sent' or cost > 0) mentions it. Drop that first. One request can do both."
+        == "choice_in_check 1: 'sent' is in Shipment's check (status <> 'sent' or cost > 0), so Status can't rename it, drop it or give another choice that name. Drop the check first. One request can do both."
     // This is what it's for. The check would have come to mean the choice that used to be `open`.
     assert refusal([sent_check(mentions_sent), rename_choice("sent", "gone"), rename_choice("open", "sent")])?.starts_with("choice_in_check 1")
     assert refusal([sent_check(mentions_sent), .DropChoice { of: .Named("Status"), choice: "sent" }])?.starts_with("choice_in_check 1")
@@ -297,6 +297,32 @@ test "a choice that a check mentions can't be renamed or dropped" {
         .starts_with("choice_in_check 2")
     // A table that doesn't use the type can say what it likes.
     assert refusal([.AddCheck { table: "Warehouse", check: check("name <> 'sent'") }, rename_choice("sent", "gone")])? == "allowed"
+}
+
+test "a choice that a check mentions can't be lost by changing the field's type" {
+    let said = refusal([sent_check("status <> 'sent'"), to("status", .Choices(["open"]))])?
+    assert said == "choice_in_check 1: 'sent' is in Shipment's check (status <> 'sent'), so Shipment.status can't rename it, drop it or give another choice that name. Drop the check first. One request can do both."
+    // It doesn't matter that the old type has gone already.
+    assert refusal([sent_check("status <> 'sent'"), .DropType("Status"), to("status", .Choices(["open"]))])?.starts_with("choice_in_check 2")
+    // A new order makes this a new type, not a shorter list of the same choices.
+    assert refusal([.AddCheck { table: "Shipment", check: check("size = 'large'") }, to("size", .Choices(["tiny", "small"]))])?.starts_with("choice_in_check 1")
+    // Without this, the last change would let rows that were 'open' break the check.
+    assert refusal([sent_check("status <> 'sent'"), to("status", .Choices(["open", "paid"])), .RenameChoice { of: .On { table: "Shipment", field: "status" }, choice: "open", to: "sent" }])?
+        .starts_with("choice_in_check 1")
+    // It's fine if the new type has the choice, or if the check is about something else.
+    assert refusal([sent_check("status <> 'sent'"), to("status", .Choices(["sent", "open"]))])? == "allowed"
+    assert refusal([sent_check("status <> 'lost'"), to("status", .Choices(["open"]))])? == "allowed"
+    assert refusal([.AddCheck { table: "Warehouse", check: check("name <> 'sent'") }, to("status", .Choices(["open"]))])? == "allowed"
+    let drop_it: Change = .DropRule { table: "Shipment", rule: .Check("status <> 'sent'") }
+    assert refusal([sent_check("status <> 'sent'"), drop_it, to("status", .Choices(["open"]))])? == "allowed"
+}
+
+test "a choice can't take a name that a check already mentions" {
+    // No row could be 'closed' when the check was made. Now the open ones would be, and break it.
+    assert refusal([sent_check("status <> 'closed'"), rename_choice("open", "closed")])?
+        == "choice_in_check 1: 'closed' is in Shipment's check (status <> 'closed'), so Status can't rename it, drop it or give another choice that name. Drop the check first. One request can do both."
+    // A new choice of that name is fine, because no row has it yet.
+    assert refusal([sent_check("status <> 'closed'"), .AddChoice { of: .Named("Status"), choice: "closed" }])? == "allowed"
 }
 
 test "a list can go on talking about something it has already dropped" {

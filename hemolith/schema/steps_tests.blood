@@ -170,3 +170,61 @@ test "work says which change it's for" {
     // Going back to the same tables leaves nothing to check.
     assert apply(s, [to("about", .Reference(["Warehouse", "Bin"])), to("about", .Reference(["Shipment", "Warehouse"]))], 0)?.steps.is_empty()
 }
+
+test "a unique rule gets a new index when other fields become the ends" {
+    let link = NewTable {
+        name: "Route",
+        fields: [field("a", .Reference(["Warehouse"])), field("b", .Reference(["Warehouse"])), field("c", .Reference(["Warehouse"]))],
+        uniques: [unique(["a", "b", "c"])],
+        ends: .Some(.Between { a: "a", b: "b" }),
+    }
+    let s = apply(shop()?, [.CreateTable(link)], 0)?.schema
+    let at = s.tables.len() - 1
+    // The keys had `a` and `b` in order. Now they need `b` and `c` in order.
+    let other = apply(s, [.SetEnds { table: "Route", ends: .Some(.Between { a: "b", b: "c" }) }], 0)?
+    assert other.schema.tables[at].uniques[0].number != s.tables[at].uniques[0].number
+    assert other.steps.len() == 1 && other.steps[0].work == .BuildUnique { index: other.schema.tables[at].uniques[0].number }
+    // The same two the other way round make the same keys.
+    let swapped = apply(s, [.SetEnds { table: "Route", ends: .Some(.Between { a: "b", b: "a" }) }], 0)?
+    assert swapped.schema.tables[at].uniques[0].number == s.tables[at].uniques[0].number && swapped.steps.is_empty()
+}
+
+test "a field can be made required before its type changes" {
+    // Two changes come before the one that moves the field, so 0 would be the wrong one to blame.
+    let changes: [Change; 3] = [
+        .RenameTable { table: "Warehouse", to: "Depot" },
+        .SetOptional { table: "Depot", field: "opened", optional: false },
+        .SetType { table: "Depot", field: "opened", kind: .Decimal(2) },
+    ]
+    let s = apply(shop()?, [.AddField { table: "Warehouse", field: optional("opened", .Int) }], 0)?.schema
+    let applied = apply(s, changes, 0)?
+    let of: Vec<(u64, bool)> = []
+    for step in applied.steps { of.push((step.change, step.work is .CheckRows)) }
+    assert of == [(1, true), (2, false)]
+}
+
+test "a target that's lost twice is checked once, for the change that lost it last" {
+    let several: Change = .AddField { table: "Shipment", field: optional("about", .Reference(["Warehouse", "Shipment"])) }
+    let s = apply(shop()?, [several, table("Bin", [field("a", .Int)])], 0)?.schema
+    let without = to("about", .Reference(["Warehouse", "Bin"]))
+    let applied = apply(s, [without.clone(), to("about", .Reference(["Warehouse", "Shipment"])), without], 0)?
+    assert applied.steps.len() == 1 && applied.steps[0].change == 2 && applied.steps[0].work == .CheckRows
+    // Two different targets are lost by two changes, and each one can be to blame.
+    let four = apply(s, [table("Crate", [field("a", .Int)]), .AddField { table: "Shipment", field: optional("in", .Reference(["Warehouse", "Shipment", "Bin", "Crate"])) }], 0)?.schema
+    let both = apply(four, [to("in", .Reference(["Shipment", "Bin", "Crate"])), to("in", .Reference(["Bin", "Crate"]))], 0)?
+    assert both.steps.len() == 2 && both.steps[0].change == 0 && both.steps[1].change == 1
+}
+
+test "a check is done again when the field it mentions changes type" {
+    // The choices are in the order they're listed, so a new order means something else is smaller.
+    let s = apply(shop()?, [.AddCheck { table: "Shipment", check: check("size <= 'small'") }, .AddCheck { table: "Shipment", check: check("cost < 9") }], 0)?.schema
+    let turned = apply(s, [to("size", .Choices(["large", "small"]))], 0)?
+    assert turned.steps.len() == 2 && turned.steps[0].work is .Rewrite { .. } && turned.steps[1].work is .CheckRows
+    // No check mentions this one.
+    let other = apply(s, [to("number", .Decimal(2))], 0)?
+    for step in other.steps { assert step.work != .CheckRows }
+    // A check that's new has a step of its own, and a row that breaks it isn't the first change's fault.
+    let first: Change = .DropRule { table: "Shipment", rule: .Check("size <= 'small'") }
+    let both = apply(s, [first, to("size", .Choices(["large", "small"])), .AddCheck { table: "Shipment", check: check("size <> 'large'") }], 0)?
+    assert both.steps.len() == 2 && both.steps[0].work is .Rewrite { .. } && both.steps[1].change == 2
+}

@@ -428,7 +428,7 @@ priv fn note_numbers(s: Schema, mut ledger: std.Map<str, str>, mut gone: std.Map
             notes.push(("slot ${t.number}.${f.slot}", kind))
         }
         for j in 0..t.uniques.len() {
-            let either = if t.either_way(t.uniques[j]).is_some() { "either way" } else { "" }
+            let either: str = if t.either_way(t.uniques[j]) is .Some((a, b)) { if a < b { "either way $a $b" } else { "either way $b $a" } } else { "" }
             notes.push(("tree ${t.uniques[j].number}", "unique ${t.number} ${slots_text(t.uniques[j].fields)} $either"))
         }
         for j in 0..t.indexes.len() { notes.push(("tree ${t.indexes[j].number}", "index ${t.number} ${t.indexes[j].fields[0].slot} ${t.indexes[j].fields[0].descending}")) }
@@ -921,7 +921,8 @@ priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> 
                 let needed = match changes[step.change] {
                     .AddCheck { check, .. } => t.checks.contains(check),
                     .SetOptional { optional, .. } => !optional && became_required(was, t, m),
-                    .DropChoice { .. } | .SetType { .. } => allows_less(old, new, was, t),
+                    .DropChoice { .. } => allows_less(old, new, was, t),
+                    .SetType { .. } => allows_less(old, new, was, t) || check_on_moved(was, t, m),
                     _ => false,
                 }
                 if !needed { return "a check on every row for no reason" }
@@ -944,6 +945,13 @@ priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> 
                 if !found { return "a field that moved without a rewrite" }
             }
         }
+        if old.table(t.number) is .Some(was) {
+            if check_on_moved(was, t, m) {
+                let checked = false
+                for step in applied.steps { if step.table == t.number && step.work is .CheckRows { checked = true } }
+                if !checked { return "a check on a field with a new type that isn't done again" }
+            }
+        }
         for j in 0..t.fields.len() { if t.fields[j].index is .Some(number) { if number >= old.next_number { wanted += 1 } } }
         for j in 0..t.indexes.len() { if t.indexes[j].number >= old.next_number { wanted += 1 } }
         for j in 0..t.uniques.len() { if t.uniques[j].number >= old.next_number { wanted += 1 } }
@@ -961,6 +969,25 @@ priv fn became_required(was: Table, now: Table, m: Model) -> bool {
             let .Some(slot) = m.tables[i].fields[j].was else { continue }
             let .Some(f) = was.field(slot) else { continue }
             if f.optional && !m.tables[i].fields[j].optional { return true }
+        }
+    }
+    false
+}
+
+/// Whether a check that was there before the list is on a field that moved. Every check in these
+/// tests has a field's name at its start or after `or`.
+priv fn check_on_moved(was: Table, now: Table, m: Model) -> bool {
+    for i in 0..m.tables.len() {
+        if m.tables[i].number != now.number { continue }
+        for j in 0..m.tables[i].fields.len() {
+            let .Some(from) = m.tables[i].fields[j].was else { continue }
+            let name = m.tables[i].fields[j].name
+            let .Some(f) = now.field_named(name) else { continue }
+            if f.slot == from { continue }
+            for check in now.checks {
+                if !was.checks.contains(check) { continue }
+                if check.text.starts_with("$name ") || check.text.contains(" or $name ") { return true }
+            }
         }
     }
     false

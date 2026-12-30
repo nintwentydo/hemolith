@@ -157,6 +157,7 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
             if choice == to { return }
             check_free_choice(d.schema, at, to)?
             check_not_quoted(d.schema, at, choice)?
+            check_not_quoted(d.schema, at, to)?
             d.schema.enums[at].choices[c].text = to.clone()
         },
         .DropChoice { of, choice } => {
@@ -475,7 +476,12 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     if !can_convert(was, made) { fail about(.CannotConvert, table, field) }
     // Matched here and now, because the next change could rename a choice.
     let choices: Vec<ChoiceMove> = []
-    if was is .Enum(before) { if made is .Enum(after) { choices = match_choices(choices_of(d, before), choices_of(d, after)) } }
+    if was is .Enum(before) {
+        if made is .Enum(after) {
+            choices = match_choices(choices_of(d, before), choices_of(d, after))
+            check_none_lost(d, at, field, choices_of(d, before), choices_of(d, after))?
+        }
+    }
     let default = moved_default(d, choices, table, field, d.schema.tables[at].fields[f].default, made)?
     drop_own_enum(mut d.schema, was)
     d.schema.tables[at].fields[f].slot = to
@@ -736,19 +742,24 @@ priv fn ends_slots(t: Table, ends: NewEnds) -> Ends fails { Error } {
 /// starts or stops treating "Ana, Ben" and "Ben, Ana" as the same. Its index has to be built again.
 priv fn set_ends(mut d: Draft, table: str, ends: Option<NewEnds>) fails { Error } {
     let at = find_table(d.schema, table)?
-    let was: Vec<bool> = []
-    for i in 0..d.schema.tables[at].uniques.len() {
-        was.push(d.schema.tables[at].either_way(d.schema.tables[at].uniques[i]).is_some())
-    }
+    let was: Vec<Option<(u64, u64)>> = []
+    for i in 0..d.schema.tables[at].uniques.len() { was.push(sorted_ends(d.schema.tables[at], i)) }
     d.schema.tables[at].ends = match ends {
         .Some(new) => .Some(ends_slots(d.schema.tables[at], new)?),
         .None => .None,
     }
     for i in 0..was.len() {
-        if d.schema.tables[at].either_way(d.schema.tables[at].uniques[i]).is_some() == was[i] { continue }
+        if sorted_ends(d.schema.tables[at], i) == was[i] { continue }
         let number = next_number(mut d)?
         d.schema.tables[at].uniques[i].number = number
     }
+}
+
+/// Which two fields of a unique rule are sorted before its key is made, the lower position first.
+/// If this changes, so do the keys.
+priv fn sorted_ends(t: Table, unique: u64) -> Option<(u64, u64)> {
+    let .Some((a, b)) = t.either_way(t.uniques[unique]) else { return .None }
+    if a < b { .Some((a, b)) } else { .Some((b, a)) }
 }
 
 // Enum types.
@@ -794,7 +805,8 @@ priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
     let _ = d.schema.enums[at].choices.try_remove(c)
 }
 
-/// Refuses to rename or drop a choice that a check has in quotes, on a table that uses the type.
+/// Refuses if a check has `choice` in quotes, on a table that uses the type. It's for a choice that's
+/// about to go, and for a name that another choice is about to get.
 ///
 /// A check is saved as text. If `sent` became `gone` and `open` then became `sent`, a check on `sent`
 /// would mean the other one, and nobody would be told. A text that only looks like the choice is
@@ -804,12 +816,23 @@ priv fn check_not_quoted(s: Schema, at: u64, choice: str) fails { Error } {
     for i in 0..s.tables.len() {
         let uses = false
         for j in 0..s.tables[i].fields.len() { if s.tables[i].fields[j].kind == kind { uses = true } }
-        if !uses { continue }
-        for j in 0..s.tables[i].checks.len() {
-            if quotes(s.tables[i].checks[j].text, choice) {
-                fail clash(.ChoiceInCheck, enum_label(s, s.enums[at]), choice, "${s.tables[i].name}'s ${check_text(s.tables[i].checks[j])}")
-            }
-        }
+        if uses { check_table_not_quoting(s.tables[i], enum_label(s, s.enums[at]), choice)? }
+    }
+}
+
+priv fn check_table_not_quoting(t: Table, owner: str, choice: str) fails { Error } {
+    for i in 0..t.checks.len() {
+        if quotes(t.checks[i].text, choice) { fail clash(.ChoiceInCheck, owner, choice, "${t.name}'s ${check_text(t.checks[i])}") }
+    }
+}
+
+/// The same for a field that's getting another enum type, which might not have every choice.
+priv fn check_none_lost(d: Draft, at: u64, field: str, before: Vec<Choice>, after: Vec<Choice>) fails { Error } {
+    let t = d.schema.tables[at]
+    for i in 0..before.len() {
+        let kept = false
+        for j in 0..after.len() { if after[j].text == before[i].text { kept = true } }
+        if !kept { check_table_not_quoting(t, "${t.name}.$field", before[i].text)? }
     }
 }
 

@@ -165,28 +165,31 @@ test "a row can be 1,114,112 bytes and no more" {
 }
 
 test "the size of a row counts every part of its head" {
-    // Nine slots and one missing, so there's a bitmap of two bytes, and a version that takes two.
-    let types: Vec<Option<FieldType>> = [.Some(.Bytes) for _ in 0..9]
-    let head = 2 + 1 + 1 + 2 + 9 * 4
-    let values: Vec<Value> = [.Bytes([]) for _ in 0..9]
-    values[8] = .Missing
-    values[0] = .Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 9u8))
-    values[1] = .Bytes(Vec.filled<u8>(MAX_ROW_BYTES - MAX_VALUE_BYTES - head, 9u8))
-    let out: Vec<u8> = []
-    push_row(mut out, 300, types, values)?
-    assert out.len() == MAX_ROW_BYTES
-    let .Some(row) = Row.open(out) else { assert false; return }
-    row.check(types)?
-    // The same row with one more byte in its second field, so every end after the first is one later.
-    let ends_at: u64 = 6
-    for slot in 1..9u64 {
-        let at = ends_at + slot * 4
-        let end = std.bytes.load_u32_le(out, at) + 1
-        for i in 0..4u64 { out[at + i] = ((end >> (i * 8).to_u32()) & 0xff).to_u8() }
+    // The version takes two bytes. So does the number of slots, from 128 up.
+    for (slots, before_bitmap) in [(9u64, 4u64), (127, 4), (128, 5), (300, 5)] {
+        let types: Vec<Option<FieldType>> = [.Some(.Bytes) for _ in 0..slots]
+        // One is missing, so there's a bitmap.
+        let ends_at = before_bitmap + (slots + 7) / 8
+        let head = ends_at + slots * 4
+        let values: Vec<Value> = [.Bytes([]) for _ in 0..slots]
+        values[slots - 1] = .Missing
+        values[0] = .Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 9u8))
+        values[1] = .Bytes(Vec.filled<u8>(MAX_ROW_BYTES - MAX_VALUE_BYTES - head, 9u8))
+        let out: Vec<u8> = []
+        push_row(mut out, 300, types, values)?
+        assert out.len() == MAX_ROW_BYTES
+        let .Some(row) = Row.open(out) else { assert false; return }
+        row.check(types)?
+        // The same row with one more byte in its second field, so every end after the first is one later.
+        for slot in 1..slots {
+            let at = ends_at + slot * 4
+            let end = std.bytes.load_u32_le(out, at) + 1
+            for i in 0..4u64 { out[at + i] = ((end >> (i * 8).to_u32()) & 0xff).to_u8() }
+        }
+        out.push(9u8)
+        let .Some(over) = Row.open(out) else { assert false; return }
+        assert (try over.check(types)) is .Err(e) && e.kind is .Damaged
     }
-    out.push(9u8)
-    let .Some(over) = Row.open(out) else { assert false; return }
-    assert (try over.check(types)) is .Err(e) && e.kind is .Damaged
 }
 
 test "a row can have 4,096 slots and no more" {
