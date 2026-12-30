@@ -100,7 +100,9 @@ class Work:
         self.evaluator = Evaluator(state, database.most_work)
         self.moment = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         self.gone = set()
-        self.refused = {}       # why a list of structure changes can't go ahead, by table
+        self.refused = []       # what's wrong with a list of structure changes, as (where it comes among them, why)
+        self.unfit = set()      # the tables with a value that doesn't fit, by when they were made
+        self.asked = {}         # the tables with a check to ask, by when they were made, in the order they came up
 
     def load(self, table, row):
         for name in row:

@@ -32,6 +32,16 @@ class Ends:
     both_ways: bool
 
 
+class Unique(tuple):
+    """The fields of a unique rule. `made` goes up with each new rule, and stays when a field is renamed."""
+    count = itertools.count()
+
+    def __new__(cls, names, made=None):
+        rule = super().__new__(cls, names)
+        rule.made = next(cls.count) if made is None else made
+        return rule
+
+
 @dataclass
 class Table:
     name: str
@@ -226,4 +236,4 @@ class Declarer:
                           f"{ends.b!r}, or neither.", at)
         if any(set(names) == set(other) for other in table.uniques):
             raise Refused("bad_rule", f"{table.name} already has unique ({', '.join(names)}).", at)
-        table.uniques.append(tuple(names))
+        table.uniques.append(Unique(names))

@@ -37,14 +37,14 @@ class StructureReadings:
                              "s type Status": "does_not_fit", "r type references Bin | Shop": None}.items():
             self.item(code, f"alter column {change}")
         kinds = {"c": "int", "d": "decimal(2)", "f": "float", "t": "text", "s": "enum('a', 'b')", "r": "references Shop", "j": "json"}
-        works = {("c", "d"), ("c", "f"), ("d", "c"), ("d", "d"), ("s", "s"), ("r", "r")}
+        works = {("c", "d"), ("c", "f"), ("d", "c"), *((kind, kind) for kind in kinds)}
         for old in kinds:
             for new, words in kinds.items():
                 self.tries(None if (old, new) in works else "cannot_convert", f"alter table Item alter column {old} type {words}")
 
     def test_same_type(self):
         self.item(None, "alter column d type decimal(2), alter column s type enum('a', 'b'), alter column r type references Shop, alter column st type Status")
-        self.item("cannot_convert", "alter column c type int")
+        self.item(None, "alter column c type int, alter column f type float, alter column t type text, alter column j type json")
 
     def test_converted_default(self):
         self.tries("does_not_fit", "alter table Item alter column d set default 1.5; alter table Item alter column d type int")
@@ -86,6 +86,7 @@ class StructureReadings:
     def test_rename_follows(self):
         self.tries("unique_clash", ROW, "alter table Item add unique (c), rename column c to e, rename to Thing", ROW.replace("Item", "Thing").replace("c =", "e ="))
         self.tries("field_in_use", "alter table Item add check (c > 0), rename column c to e")
+        self.item(None, "add check (c > 0), rename column c to c, rename to Item")
         self.shows([[2]], SHOPS, "alter table Knows add from x to y, rename column x to a; alter table Shop rename to Store; select count(*) as n from paths(Knows, 2)")
 
     def test_last_one(self):
@@ -156,3 +157,15 @@ class StructureReadings:
         for change, code, count in (("check (n / c > 1)", "check_failed", 1), ("check (n / c > 0)", "divide_by_zero", 2)):
             found = self.tries(code, *rows, f"alter table Item add {change}")["error"]["misfits"]
             self.assertEqual((found["table"], found["count"], len(found["first"])), ("Item", count, count))
+
+    def test_first_problem(self):
+        two = ROW, ROW.replace("n = 1", "n = 2"), "insert into Shop set n = 1", "insert into Shop set n = 1"
+        shop, item = "alter table Shop ", "alter table Item "
+        unfit, empty, clash, check = "alter column r drop optional", "add column e int", "add unique (c)", "add check (n > 2)"
+        for asked, code, table in ((f"{shop}add unique (n), {empty}", "not_empty", None), (f"{item}{clash}, {unfit}, {empty}", "not_empty", None),
+                                   (f"{shop}add unique (n); {item}{clash}, {unfit}", "does_not_fit", "Item"),
+                                   (f"{item}{check}, {clash}; {shop}add check (n > 1)", "unique_clash", "Item"),
+                                   (f"{item}{clash}; {shop}add unique (n)", "unique_clash", "Item"), (f"{shop}add unique (n); {item}{clash}", "unique_clash", "Shop"),
+                                   (f"{item}{check}; {shop}add check (n > 1)", "check_failed", "Item"),
+                                   (f"{shop}add check (n > 1); {item}{check}", "check_failed", "Shop")):
+            self.assertEqual(self.tries(code, *two, asked)["error"].get("misfits", {}).get("table"), table, asked)

@@ -485,12 +485,7 @@ table Note n about
 x [1, "@i"]
 y [2, "@s"]
 --- ask
-alter table Shop rename to Store;
-select n, about.id as about from Note order by n
---- answer
-{"n": "int", "about": "table_and_id"}
-[1, {"table": "Item", "id": "@i"}]
-[2, {"table": "Store", "id": "@s"}]
+alter table Shop rename to Store
 --- changed 0
 --- after
 ~ table Shop to Store
@@ -552,15 +547,12 @@ select shop.name as name from Item
 + Shop {"n": 5}
 
 === A new name has to be free, and has to be a name
-why: Item is a table, and so is Shop itself. The rest break the rules every name has.
+why: Item is a table. The rest break the rules every name has.
 --- schema
 create table Shop (name text);
 create table Item (n int)
 --- ask
 alter table Shop rename to Item
---- refuse duplicate_name
---- ask
-alter table Shop rename to Shop
 --- refuse duplicate_name
 --- ask
 alter table Shop rename to select
@@ -570,6 +562,33 @@ alter table Shop rename to nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 --- refuse long_name
 --- ask
 alter table Nowhere rename to Somewhere
+--- refuse unknown_table
+
+=== A new name that's the old one changes nothing
+why: Nothing else is called Shop or name, because it's Shop and name that are being renamed. The check goes on naming a, so it can't be in the way. A name that isn't there is still a mistake.
+reading: rename-follows
+--- schema
+create table Shop (name text, a int check (a > 0))
+--- rows
+table Shop name a
+s ["s", 1]
+--- ask
+alter table Shop rename to Shop
+--- changed 0
+--- after
+--- ask
+alter table Shop rename column name to name, rename column a to a;
+insert into Shop set name = 't', a = 0
+--- refuse check_failed
+--- ask
+alter table Shop rename column a to a, rename to Shop, rename column a to a
+--- changed 0
+--- after
+--- ask
+alter table Shop rename column b to b
+--- refuse unknown_field
+--- ask
+alter table Stop rename to Stop
 --- refuse unknown_table
 
 === A field's new name reaches its rows and its rules
@@ -1024,25 +1043,27 @@ alter table Item alter column t type references Shop
 --- refuse cannot_convert
 
 === A type that turns into itself
-why: A decimal to a decimal, an enum to an enum and a reference to a reference are on the list, whatever the details. int to int isn't.
+why: Every value fits its own type, so nothing changes, whatever the type is. f is 1e300, and the text holds more than one word, so neither goes through another type on the way. int to text is still two types.
 reading: same-type
 --- schema
 create table Shop (n int);
-create table Item (i int, t text, d decimal(2), s enum('a', 'b'), r references Shop)
+create table Item (i int, t text, d decimal(2), s enum('a', 'b'), r references Shop, f float, b boolean, y bytes, j json, day date, clock time, at timestamp)
 --- rows
 table Shop n
 p [1]
-table Item i t d s r
-x [1, "t", "1.25", "b", "@p"]
+table Item i t d s r f b y j day clock at
+x ["9223372036854775807", "two  words", "1.25", "b", "@p", 1e300, true, "00ff", {"a": [1, null]}, "2026-01-31", "09:30:00.5", "2026-01-31T09:30:00.25Z"]
 --- ask
 alter table Item alter column d type decimal(2), alter column s type enum('a', 'b'), alter column r type references Shop
 --- changed 0
 --- after
 --- ask
-alter table Item alter column i type int
---- refuse cannot_convert
+alter table Item alter column i type int, alter column t type text, alter column f type float, alter column b type boolean, alter column y type bytes,
+  alter column j type json, alter column day type date, alter column clock type time, alter column at type timestamp
+--- changed 0
+--- after
 --- ask
-alter table Item alter column t type text
+alter table Item alter column i type text
 --- refuse cannot_convert
 
 === A default changes type with its field
@@ -3065,7 +3086,8 @@ drop table Other with data
 - table Other
 
 === The first table made is the one a refusal is about
-why: Both changes fail. Shop was made before Item, so the refusal is about Shop, even though Item's change comes first. For one table, it's the earliest change: b is missing before a clashes.
+why: Both changes fail. Shop was made before Item, so the refusal is about Shop, even though Item's change comes first. A value that doesn't fit comes before a clash, whichever change is written first.
+reading: first-problem
 --- schema
 create table Shop (n int, a int, b int optional);
 create table Item (n int, b int optional)
@@ -3086,8 +3108,129 @@ alter table Shop alter column b drop optional, add unique (a)
 misfits Shop 1 @p
 --- ask
 alter table Shop add unique (a), alter column b drop optional
+--- refuse does_not_fit
+misfits Shop 1 @p
+
+=== The kind of problem decides which one a refusal is about
+why: In each request, both changes fail. A table that isn't empty comes first, then a value that doesn't fit, then a clash, then a check. That holds even if the other change is written first, or is about a table that was made first.
+reading: first-problem
+--- schema
+create table Shop (n int, a int, b int optional);
+create table Item (n int, a int, b int optional)
+--- rows
+table Shop n a b
+p [1, 5, null]
+q [2, 5, 1]
+table Item n a b
+x [1, 7, null]
+y [2, 7, 2]
+--- ask
+alter table Shop alter column b drop optional;
+alter table Item add column c int
+--- refuse not_empty
+--- ask
+alter table Shop add unique (a);
+alter table Item alter column b drop optional
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Shop add check (a > 5);
+alter table Item add unique (a)
 --- refuse unique_clash
-misfits Shop 1 @p+@q
+misfits Item 1 @x+@y
+--- ask
+alter table Shop add check (a > 5), add column c int
+--- refuse not_empty
+
+=== The unique rule that was made first is the one a refusal is about
+why: In the first request, both tables have two rows with the same a, and Item's rule is written first. In the second, t and v have the same k. Then the link goes both ways, so t and u are the same pair. The rule on a and b was there already, so it was made before the one on k.
+reading: first-problem, both-ways-later
+--- schema
+create table Shop (n int, a int);
+create table Item (n int, a int);
+create table Knows (a references Shop, b references Shop, k int, unique (a, b))
+--- rows
+table Shop n a
+p [1, 5]
+q [2, 5]
+table Item n a
+x [1, 7]
+y [2, 7]
+table Knows a b k
+t ["@p", "@q", 1]
+u ["@q", "@p", 2]
+v ["@p", "@p", 1]
+--- ask
+alter table Item add unique (a);
+alter table Shop add unique (a)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Knows add unique (k), add between a and b
+--- refuse unique_clash
+misfits Knows 1 @t+@u
+--- ask
+alter table Knows add unique (k)
+--- refuse unique_clash
+misfits Knows 1 @t+@v
+
+=== The first check to ask is the one a refusal is about
+why: Item's change comes first, so its check does too, although Shop was made first. For one table, it's the order the checks were made in. In Grade, the check on s was there already. Once the choices are turned around, c comes before a and b, so neither g nor h is under c any more. The new check on n is only broken by g, and it comes second.
+reading: first-problem, check-after-type
+--- schema
+create table Shop (n int, a int);
+create table Item (n int, a int);
+create table Grade (s enum('a', 'b', 'c'), n int, check (s < 'c'))
+--- rows
+table Shop n a
+p [1, 5]
+table Item n a
+x [1, 7]
+y [2, 7]
+table Grade s n
+g ["b", 1]
+h ["a", 9]
+--- ask
+alter table Item add check (a > 7);
+alter table Shop add check (a > 5)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Item add check (n > 1), add check (a < 7)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Item add check (a < 7), add check (n > 1)
+--- refuse check_failed
+misfits Item 2 @x @y
+--- ask
+alter table Grade add check (n > 5), alter column s type enum('c', 'b', 'a')
+--- refuse check_failed
+misfits Grade 2 @g @h
+
+=== A rule is asked even if the same list drops it again
+why: Each change has to leave a structure that works before the next one runs. Two rows have the same a, so the rule on a doesn't hold, and dropping it straight after is too late. The other way round, there's nothing to ask.
+reading: structure-in-turn
+--- schema
+create table Item (n int, a int)
+--- rows
+table Item n a
+x [1, 7]
+y [2, 7]
+--- ask
+alter table Item add unique (a), drop unique (a)
+--- refuse unique_clash
+misfits Item 1 @x+@y
+--- ask
+alter table Item add check (n < 2), drop check (n < 2)
+--- refuse check_failed
+misfits Item 1 @y
+--- ask
+delete from Item where n = 2;
+alter table Item add unique (a), drop unique (a)
+--- changed 1
+--- after
+- y
 
 === Words that don't make a change
 why: Each one is missing something, or says something the grammar doesn't have.

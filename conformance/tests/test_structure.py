@@ -165,7 +165,7 @@ class Meddling(unittest.TestCase):
                 for step in way:
                     box = box[step]
                 old = box[last]
-                box[last] = self.rng.choice([v for v in (None, 0, 1, "x", "1.0", 2.5, True) if v != old or type(v) is not type(old)])
+                box[last] = self.rng.choice([v for v in (None, 0, 1, "x", "1.0", 2.5, True) if v != old or isinstance(v, bool) != isinstance(old, bool)])     # 0 and 0.0 are one float
             return reply
         changes = [(q, n) for q in self.questions for n, step in enumerate(q.steps, 1) if step.after is not None]
         for _ in range(1000):

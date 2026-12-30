@@ -42,7 +42,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 - `count` is every row that doesn't fit for the reason given. `first` has the IDs of the first 10, lowest first.
 - A unique rule has `pairs` instead of `first`, and 10 of those at most. Each row that repeats another one's values is beside the row with the lowest ID that has the same ones, and that one comes first. They're sorted by the first ID, then the second. `count` is how many rows repeat.
 - If a check is clearly false for some rows and can't be worked out for others, it's `check_failed` and counts only the clear ones. If it isn't clearly false for any, the code is the one that the row with the lowest ID gives, and it counts the rows that give that code.
-- If several changes don't fit, the error is about one of them: the table that was made first, then the earliest change, then the field that was made first. That's among changes with no other statement between them.
+- If several changes have problems like these, the error is about one of them. [first-problem](readings.md#changing-the-structure) says which. That's among changes with no other statement between them.
 
 An error is the whole reply. Leave `error` out of an answer, instead of sending `null`. A reply to `ask` has nothing but `columns`, `rows` and `changed`. The replies to `open` and `dump` are exactly the ones above. The runner fails a question if a reply has anything else, or can't be read exactly:
 
