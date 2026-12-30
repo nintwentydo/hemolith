@@ -1,0 +1,157 @@
+namespace hemolith.query
+
+/// `count(...)`, `exists(...)` and the rest, from the function's name.
+priv fn call(mut p: Parser) -> Parsed fails { Stop } {
+    let token = peek(p)
+    let total: TotalKind = match token.word {
+        .Exists | .One | .List | .Now => return other_call(mut p)?,
+        .Count => .Count,
+        .Sum => .Sum,
+        .Min => .Min,
+        .Max => .Max,
+        .Avg => .Avg,
+        _ => fail unknown_function(mut p),
+    }
+    p.at += 1
+    enter(mut p)?
+    open_bracket(mut p, "")?
+    let (expr, depth) = total_call(mut p, token, total)?
+    finish_call(mut p, token, move expr, depth)?
+}
+
+priv fn finish_call(mut p: Parser, token: Token, move expr: Expr, depth: u64) -> Parsed fails { Stop } {
+    close_bracket(mut p, ")")?
+    leave(mut p)
+    let whole = add(mut p, move expr, Span { start: token.start, end: previous(p).end }, depth + 1, WHOLE)?
+    after_dot(mut p, whole)?
+}
+
+priv fn other_call(mut p: Parser) -> Parsed fails { Stop } {
+    let token = advance(mut p)
+    enter(mut p)?
+    open_bracket(mut p, "")?
+    match token.word {
+        .Exists => {
+            let (rows, depth) = lone_rows(mut p, token)?
+            finish_call(mut p, token, .Exists(move rows), depth)?
+        },
+        .One => {
+            let (rows, depth) = lone_rows(mut p, token)?
+            let path = Path { first: p.request.names.len().to_u32(), count: 0 }
+            finish_call(mut p, token, .One { rows: move rows, path }, depth)?
+        },
+        .List => {
+            let (expr, depth) = list_call(mut p, token)?
+            finish_call(mut p, token, move expr, depth)?
+        },
+        _ => {
+            if !at_kind(p, .Close) { fail bad_now(mut p) }
+            finish_call(mut p, token, .Now, 0)?
+        },
+    }
+}
+
+/// The inside of `exists(...)` or `one(...)`.
+priv fn lone_rows(mut p: Parser, call: Token) -> (Rows, u64) fails { Stop } {
+    let (rows, depth) = rows_from(mut p)?
+    if peek(p).word is .Order | .Limit | .Offset { fail sorted_lone_rows(mut p, call) }
+    (move rows, depth)
+}
+
+/// The inside of a total. Gives how deep its parts go as well.
+priv fn total_call(mut p: Parser, call: Token, of: TotalKind) -> (Expr, u64) fails { Stop } {
+    let mark = peek(p)
+    let repeats: Repeats = match mark.word {
+        .All => .All,
+        .Distinct => .Distinct,
+        _ => .Any,
+    }
+    if repeats != .Any { p.at += 1 }
+    if repeats == .Distinct && of == .Sum { fail sum_distinct(mut p, mark) }
+    if at_kind(p, .Star) {
+        if of != .Count || repeats != .Any { fail bad_star(mut p, call, mark) }
+        p.at += 1
+        if !eat_word(mut p, .From) {
+            if at_word(p, .Where) { fail star_where(mut p) }
+            return (.CountAll, 0)
+        }
+        let (from, depth) = sorted_rows(mut p)?
+        return (.CountRows { distinct: false, from }, depth)
+    }
+    let value = expression(mut p, OR)?
+    if at_word(p, .Where) {
+        // `count(inspections where ...)` counts rows, so the field we just read is where they are.
+        let found: Option<Path> = match p.request.exprs[value.id.at.to_u64()] {
+            .Field(path) if of == .Count && repeats != .All => .Some(path),
+            _ => .None,
+        }
+        let .Some(path) = found else { fail total_needs_from(mut p, call, mark, value) }
+        let _ = p.request.exprs.try_pop()
+        let _ = p.request.spans.try_pop()
+        let (from, depth) = rows_after(mut p, path)?
+        return (.CountRows { distinct: repeats == .Distinct, from }, depth)
+    }
+    if at_kind(p, .Comma) { fail two_values(mut p, call) }
+    if !eat_word(mut p, .From) { return (.Total { of, repeats, value: value.id, from: .None }, value.depth) }
+    let (from, depth) = sorted_rows(mut p)?
+    (.Total { of, repeats, value: value.id, from: .Some(from) }, std.num.max(value.depth, depth))
+}
+
+/// The inside of `list(...)`.
+priv fn list_call(mut p: Parser, call: Token) -> (Expr, u64) fails { Stop } {
+    if at_word(p, .All) { fail list_all(mut p) }
+    let distinct = eat_word(mut p, .Distinct)
+    if at_kind(p, .Star) { fail bad_star(mut p, call, peek(p)) }
+    let base = p.operands.len()
+    let depth: u64 = 0
+    while true {
+        let value = expression(mut p, OR)?
+        p.operands.push(value.id)
+        depth = std.num.max(depth, value.depth)
+        if !eat(mut p, .Comma) { break }
+    }
+    let values = finish_list(mut p, base)
+    if !eat_word(mut p, .From) { fail list_needs_from(mut p, call) }
+    let (from, from_depth) = sorted_rows(mut p)?
+    (.List { distinct, values, from }, std.num.max(depth, from_depth))
+}
+
+/// `path [as name] [where condition]`.
+priv fn rows_from(mut p: Parser) -> (Rows, u64) fails { Stop } {
+    if at_word(p, .Select) { fail nested_select(mut p) }
+    let path = dotted_path(mut p, "the name of a table, or of a field with many rows,")?
+    if at_kind(p, .Open) { fail inner_graph(mut p) }
+    let alias: Option<Name> = if eat_word(mut p, .As) { .Some(name(mut p, "a name for the rows")?) } else { .None }
+    rows_filter(mut p, path, move alias)?
+}
+
+priv fn rows_filter(mut p: Parser, path: Path, move alias: Option<Name>) -> (Rows, u64) fails { Stop } {
+    let filter: Option<ExprId> = .None
+    let depth: u64 = 0
+    if eat_word(mut p, .Where) {
+        let condition = expression(mut p, OR)?
+        filter = .Some(condition.id)
+        depth = condition.depth
+    }
+    if !at_kind(p, .Close) && !(peek(p).word is .Order | .Limit | .Offset) { fail after_rows(mut p, filter.is_some(), alias.is_some()) }
+    (Rows { path, alias, filter }, depth)
+}
+
+/// [[rows_from]], then `[order by ...] [limit n] [offset n]`.
+priv fn sorted_rows(mut p: Parser) -> (SortedRows, u64) fails { Stop } {
+    let (rows, depth) = rows_from(mut p)?
+    rows_tail(mut p, move rows, depth)?
+}
+
+/// [[sorted_rows]] when the path has already been read, from the `where`.
+priv fn rows_after(mut p: Parser, path: Path) -> (SortedRows, u64) fails { Stop } {
+    let (rows, depth) = rows_filter(mut p, path, .None)?
+    rows_tail(mut p, move rows, depth)?
+}
+
+priv fn rows_tail(mut p: Parser, move rows: Rows, depth: u64) -> (SortedRows, u64) fails { Stop } {
+    let (order, order_depth) = order_by(mut p)?
+    let limit = whole_after(mut p, .Limit)?
+    let offset = whole_after(mut p, .Offset)?
+    (SortedRows { rows, order, limit, offset }, std.num.max(depth, order_depth))
+}

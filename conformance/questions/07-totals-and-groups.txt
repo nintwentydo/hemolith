@@ -1,0 +1,450 @@
+# Totals and groups. The shipments in these: from A 500, 500, 700. From B 1100, 0. From C 1300. From D 1700. In all, 5,800.
+data: shipments
+
+=== A total with no group gives one row, even for no rows
+why: Nothing costs more than 10,000. The decided rule is that adding up no rows gives 0. SQL gives null here, so SQL has to be told.
+--- ask
+select sum(cost) as total, count(*) as n from Shipment where cost > 10000
+--- answer
+{"total": "int", "n": "int"}
+[0, 0]
+--- sql
+select coalesce(sum(cost), 0), count(*) from shipment where cost > 10000
+
+=== A total of nothing but missing values is missing
+why: Shipment 1 has no weight. The three from A have one known weight, which is 2.
+--- ask
+select sum(weight) as w from Shipment where number = 1
+--- answer
+{"w": "int"}
+[null]
+--- ask
+select sum(weight) as w, count(weight) as known, count(*) as n from Shipment where origin.name = 'A'
+--- answer
+{"w": "int", "known": "int", "n": "int"}
+[2, 1, 3]
+--- sql
+select sum(weight), count(weight), count(*) from shipment s where s.origin = (select id from warehouse where name = 'A')
+--- ask
+select sum(weight) as w from Shipment where number > 100
+--- answer
+{"w": "int"}
+[0]
+
+=== A group with no rows isn't there
+why: A grouped question gives one row for each key, and no rows have no keys.
+--- ask
+select origin.name, sum(cost) as total from Shipment where cost > 10000 group by origin
+--- answer
+{"name": "text", "total": "int"}
+--- sql
+select origin, sum(cost) from shipment where cost > 10000 group by origin
+
+=== Every total by origin
+why: Added up from the table: A 1,700 in 3, B 1,100 in 2, C 1,300 in 1, D 1,700 in 1.
+--- ask
+select origin.name, count(*) as n, sum(cost) as total, min(cost) as least, max(cost) as most
+from Shipment group by origin order by name
+--- answer
+{"name": "text", "n": "int", "total": "int", "least": "int", "most": "int"}
+["A", 3, 1700, 500, 700]
+["B", 2, 1100, 0, 1100]
+["C", 1, 1300, 1300, 1300]
+["D", 1, 1700, 1700, 1700]
+--- sql
+select w.name, count(*), sum(cost), min(cost), max(cost) from shipment s join warehouse w on w.id = s.origin group by w.id, w.name order by w.name
+
+=== Grouping by a row and grouping by its name differ
+data: shop
+why: Two customers are called Ana. By row, ana has 10 of shipping and bo has 5. By name, one Ana has 15.
+--- ask
+select customer.name, sum(shipping) as total from Purchase group by customer order by total desc
+--- answer
+{"name": "text", "total": "int"}
+["Ana", 10]
+["Ana", 5]
+--- sql
+select c.name, sum(shipping) from purchase p join customer c on c.id = p.customer group by c.id, c.name order by 2 desc
+--- ask
+select customer.name, sum(shipping) as total from Purchase group by customer.name
+--- answer
+{"name": "text", "total": "int"}
+["Ana", 15]
+--- ask
+select count(distinct customer) as people, count(distinct customer.name) as names from Purchase
+--- answer
+{"people": "int", "names": "int"}
+[2, 1]
+--- sql
+select count(distinct p.customer), count(distinct c.name) from purchase p join customer c on c.id = p.customer
+
+=== A field that varies in a group is refused
+why: Three shipments leave A with different numbers, so there's no single number to show.
+--- ask
+select origin.name, number from Shipment group by origin
+--- refuse not_fixed
+mentions number
+--- ask
+select origin.name, sum(cost) from Shipment
+--- refuse not_fixed
+--- ask
+select origin.name, count(*) as n from Shipment group by origin order by cost
+--- refuse not_fixed
+--- ask
+select origin.name, count(*) as n from Shipment group by origin having cost > 1
+--- refuse not_fixed
+--- ask
+select origin.name, count(*) as n from Shipment group by origin.name order by origin.id
+--- refuse not_fixed
+
+=== The outer row varies in a group too
+why: s stands for many shipments in each group, so the small table has no single row to match.
+--- ask
+select origin.name, count(Inspection where shipment = s) as n from Shipment as s group by origin
+--- refuse not_fixed
+--- ask
+select s.number, count(Inspection where shipment = s) as n from Shipment as s where number < 3 group by s order by number
+--- answer
+{"number": "int", "n": "int"}
+[1, 2]
+[2, 0]
+
+=== The alias makes no difference to a key
+why: s.origin and origin are the same field. Totals as above.
+--- ask
+select origin.name, sum(s.cost) as total from Shipment as s group by s.origin order by s.origin.name
+--- answer
+{"name": "text", "total": "int"}
+["A", 1700]
+["B", 1100]
+["C", 1300]
+["D", 1700]
+
+=== A small table hanging off the key is fixed
+why: One warehouse per group, so its arrivals are fixed. A gets 1, B gets 3, C gets 1 and D gets 2.
+--- ask
+select origin.name, count(*) as leaving, count(origin.arrivals) as arriving from Shipment group by origin order by name
+--- answer
+{"name": "text", "leaving": "int", "arriving": "int"}
+["A", 3, 1]
+["B", 2, 3]
+["C", 1, 1]
+["D", 1, 2]
+
+=== Two keys
+why: A to B twice for 1,000, then five pairs with one each. Pairs come from the table.
+--- ask
+select origin.name as sender, destination.name as receiver, count(*) as n, sum(cost) as total
+from Shipment group by origin, destination order by sender, receiver
+--- answer
+{"sender": "text", "receiver": "text", "n": "int", "total": "int"}
+["A", "B", 2, 1000]
+["A", "C", 1, 700]
+["B", "B", 1, 0]
+["B", "D", 1, 1100]
+["C", "D", 1, 1300]
+["D", "A", 1, 1700]
+--- sql
+select o.name, d.name, count(*), sum(cost) from shipment s join warehouse o on o.id = s.origin join warehouse d on d.id = s.destination
+group by o.name, d.name order by 1, 2
+
+=== Rows with a missing key make one group
+why: Six shipments have no weight and one weighs 2. The missing group sorts last.
+reading: missing-group
+--- ask
+select weight, count(*) as n from Shipment group by weight order by weight
+--- answer
+{"weight": "int", "n": "int"}
+[2, 1]
+[null, 6]
+--- sql
+select weight, count(*) from shipment group by weight order by weight is null, weight
+
+=== Group by an expression, then select it
+why: Costs over 600 are 700, 1100, 1300 and 1700, which add up to 4,800. The rest are 500, 500 and 0.
+reading: group-expression
+--- ask
+select cost > 600 as dear, count(*) as n, sum(cost) as total from Shipment group by cost > 600 order by dear
+--- answer
+{"dear": "boolean", "n": "int", "total": "int"}
+[false, 3, 1000]
+[true, 4, 4800]
+--- sql
+select cost > 600, count(*), sum(cost) from shipment group by cost > 600 order by 1
+--- ask
+select cost > 700 as dear, count(*) as n from Shipment group by cost > 600
+--- refuse not_fixed
+
+=== A longer sum can start with the group's expression
+why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.
+reading: group-expression
+--- ask
+select cost + cost + 1 as x, count(*) as n from Shipment group by cost + cost order by x
+--- answer
+{"x": "int", "n": "int"}
+[1, 1]
+[1001, 2]
+[1401, 1]
+[2201, 1]
+[2601, 1]
+[3401, 1]
+--- sql
+select 2 * cost + 1 as x, count(*) as n from shipment group by 2 * cost order by x
+--- ask
+select 1 + cost + cost as x, count(*) as n from Shipment group by cost + cost
+--- refuse not_fixed
+
+=== Filter the groups
+why: Only A and B send two or more. The filter on rows runs first, so with 500s left out A has one and B has two.
+--- ask
+select origin.name, count(*) as n from Shipment group by origin having count(*) >= 2 order by name
+--- answer
+{"name": "text", "n": "int"}
+["A", 3]
+["B", 2]
+--- ask
+select origin.name, count(*) as n from Shipment where cost != 500 group by origin having count(*) >= 2
+--- answer
+{"name": "text", "n": "int"}
+["B", 2]
+--- sql
+select w.name, count(*) from shipment s join warehouse w on w.id = s.origin where cost <> 500 group by w.id, w.name having count(*) >= 2
+
+=== Having on a total that isn't selected, with no group
+why: There are 7 shipments. 7 > 5, so the one row stays. 7 > 9 is false, so there are none.
+--- ask
+select sum(cost) as total from Shipment having count(*) > 5
+--- answer
+{"total": "int"}
+[5800]
+--- ask
+select sum(cost) as total from Shipment having count(*) > 9
+--- answer
+{"total": "int"}
+
+=== Having can drop the total of no rows
+why: No shipment is numbered above 100, so there's one total and it counts 0 rows. The first condition drops it, and the second keeps it.
+--- ask
+select sum(cost) as total from Shipment where number > 100 having count(*) > 0
+--- answer
+{"total": "int"}
+--- sql
+select coalesce(sum(cost), 0) from shipment where number > 100 having count(*) > 0
+--- ask
+select sum(cost) as total from Shipment where number > 100 having count(*) = 0
+--- answer
+{"total": "int"}
+[0]
+--- sql
+select coalesce(sum(cost), 0) from shipment where number > 100 having count(*) = 0
+
+=== Having keeps only what's certainly true
+why: From A the weights add up to 2. The other groups have no known weight, so their totals are missing and 1 < missing isn't true.
+--- ask
+select origin.name, sum(weight) as w from Shipment group by origin having sum(weight) > 1
+--- answer
+{"name": "text", "w": "int"}
+["A", 2]
+--- ask
+select origin.name from Shipment group by origin having not (sum(weight) > 1)
+--- answer
+{"name": "text"}
+
+=== Having can't use a heading
+why: The design says a heading works in order by, and to repeat the expression anywhere else.
+reading: output-name-wins
+--- ask
+select origin.name, count(*) as n from Shipment group by origin having n > 1
+--- refuse unknown_field
+mentions n
+--- ask
+select cost as price from Shipment where price > 1
+--- refuse unknown_field
+
+=== Having needs something to have
+why: With no group and no total, it should be where.
+reading: having-needs-group
+--- ask
+select number from Shipment having number = 1
+--- refuse having_needs_group
+mentions where
+
+=== Groups that having drops are never worked out
+why: B's group has a least cost of 0, and dividing by it would fail. having drops it first. The others give 1700 / 500 = 3.4, 1300 / 1300 = 1 and 1700 / 1700 = 1.
+reading: having-first
+--- ask
+select origin.name, sum(cost) / min(cost) as ratio from Shipment group by origin having min(cost) > 0 order by name
+--- answer
+{"name": "text", "ratio": "decimal"}
+["A", "3.4"]
+["C", "1"]
+["D", "1"]
+--- ask
+select origin.name, sum(cost) / min(cost) as ratio from Shipment group by origin
+--- refuse divide_by_zero
+
+=== A total can't be in where
+why: where looks at one row at a time.
+--- ask
+select origin.name from Shipment where count(*) > 1 group by origin
+--- refuse misplaced_total
+--- ask
+select count(*) from Shipment group by sum(cost)
+--- refuse misplaced_total
+--- ask
+select sum(count(*)) from Shipment
+--- refuse misplaced_total
+--- ask
+select max(sum(cost)) from Shipment group by origin
+--- refuse misplaced_total
+
+=== A total through a reference is refused
+why: Inspections 10 and 11 share shipment 1, so its 500 would count twice. With all it does: 500 + 500 + 700 = 1,700. Counting each shipment once gives 1,200.
+reading: dotted-total
+--- ask
+select sum(shipment.cost) from Inspection
+--- refuse repeats
+mentions all
+--- ask
+select sum(all shipment.cost) as each from Inspection
+--- answer
+{"each": "int"}
+[1700]
+--- ask
+select sum(last.cost) from paths(Shipment, 2)
+--- refuse repeats
+--- ask
+select avg(shipment.cost) from Inspection
+--- refuse repeats
+--- ask
+select sum(1 + shipment.cost) from Inspection
+--- refuse repeats
+--- ask
+select sum(i.shipment.cost) from Inspection as i
+--- refuse repeats
+--- ask
+select name, sum(shipment.cost from inspections) as c from Inspector
+--- refuse repeats
+--- ask
+select max(shipment.cost) as most, min(shipment.cost) as least, count(distinct shipment.cost) as prices from Inspection
+--- answer
+{"most": "int", "least": "int", "prices": "int"}
+[700, 500, 2]
+
+=== A small table can find the same row more than once
+why: Each shipment adds up everything leaving its own origin. A sends 1,700 and has three shipments, so 5,100. B sends 1,100 and has two, so 2,200. C adds 1,300 and D 1,700. No dot reaches the cost, and the request says plainly what it adds.
+reading: dotted-total
+--- ask
+select sum(sum(cost from Shipment where origin = s.origin)) as total from Shipment as s
+--- answer
+{"total": "int"}
+[10300]
+--- sql
+select sum((select sum(x.cost) from shipment x where x.origin = s.origin)) as total from shipment s
+
+=== Adding up different prices is refused
+why: Shipments 1 and 2 both cost 500, and one would vanish.
+--- ask
+select sum(distinct cost) from Shipment
+--- refuse distinct_total
+--- ask
+select avg(distinct cost) from Shipment
+--- refuse distinct_total
+
+=== Counting
+why: 7 rows, 1 known weight, 4 different origins and 6 different costs, because 500 is there twice.
+reading: count-reference
+--- ask
+select count(*) as n, count(weight) as w, count(distinct origin) as places, count(distinct cost) as costs, count(distinct weight) as weights from Shipment
+--- answer
+{"n": "int", "w": "int", "places": "int", "costs": "int", "weights": "int"}
+[7, 1, 4, 6, 1]
+--- sql
+select count(*), count(weight), count(distinct origin), count(distinct cost), count(distinct weight) from shipment
+--- ask
+select count(origin) from Shipment
+--- refuse count_row
+mentions distinct
+--- ask
+select sum(*) from Shipment
+--- refuse syntax
+
+=== Least and most of text
+why: The names run from A to E, and those with something leaving from A to D.
+reading: sortable
+--- ask
+select min(name) as first, max(name) as last from Warehouse
+--- answer
+{"first": "text", "last": "text"}
+["A", "E"]
+
+=== A sum of text is refused
+why: There's nothing to add.
+--- ask
+select sum(name) from Warehouse
+--- refuse type_mismatch
+--- ask
+select avg(name) from Warehouse
+--- refuse type_mismatch
+
+=== A total of an expression
+data: shop
+why: 2 x 8, 1 x 9, 1 x 30 and 2 x 8 are 16, 9, 30 and 16, which is 71.
+--- ask
+select sum(qty * price) as goods, count(*) as n, sum(qty) * 2 as twice from Line
+--- answer
+{"goods": "int", "n": "int", "twice": "int"}
+[71, 4, 12]
+--- sql
+select sum(qty * price), count(*), sum(qty) * 2 from line
+
+=== Select distinct
+why: Shipments leave from A, B, C and D. Six costs are different. Missing weights count as the same, so there are two rows.
+reading: missing-group
+--- ask
+select distinct origin.name from Shipment order by name
+--- answer
+{"name": "text"}
+["A"]
+["B"]
+["C"]
+["D"]
+--- ask
+select distinct weight from Shipment order by weight
+--- answer
+{"weight": "int"}
+[2]
+[null]
+--- ask
+select distinct origin.name as o, destination.name as d from Shipment where origin.name = 'A' order by o, d
+--- answer
+{"o": "text", "d": "text"}
+["A", "B"]
+["A", "C"]
+
+=== Distinct on two customers with one name
+data: shop
+why: The rows are the same once only the name is left, so one goes.
+--- ask
+select distinct name from Customer order by name
+--- answer
+{"name": "text"}
+["Ana"]
+["Cy"]
+--- ask
+select name from Customer order by name
+--- answer
+{"name": "text"}
+["Ana"]
+["Ana"]
+["Cy"]
+
+=== Distinct after grouping
+why: Counts by origin are 3, 2, 1 and 1. Without the repeat they're 3, 2 and 1.
+--- ask
+select distinct count(*) as n from Shipment group by origin order by n desc
+--- answer
+{"n": "int"}
+[3]
+[2]
+[1]
