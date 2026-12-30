@@ -23,8 +23,9 @@ namespace hemolith.query
 /// The longest request in bytes: 256 KiB. Values belong in `$parameters`, which don't count.
 pub const MAX_TEXT_BYTES: u64 = 262_144
 
-/// The longest text that [[parse_structure]] reads, in bytes: 16 MiB.
-pub const MAX_STRUCTURE_BYTES: u64 = 16_777_216
+/// The longest text that [[parse_structure]] reads, in bytes: 8 MiB. That's about 49,000 ordinary
+/// statements, which take about 150 MB of memory to read. The worst text we found takes 1.8 GB.
+pub const MAX_STRUCTURE_BYTES: u64 = 8_388_608
 
 /// The most levels an expression can have. One field or value is one level. Each operator, call or
 /// `not` around it adds one. A run of `and` or a run of `or` is one level however long it is, and
@@ -70,8 +71,21 @@ priv fn read_request(source: [u8], most: u64, structure_only: bool) -> Request f
     let result = try parse_text(text, structure_only, mut report)
     match move result {
         .Ok(request) => request,
-        .Err(_) => fail explain(text, move report),
+        .Err(_) => fail with_sure_correction(text, most, structure_only, explain(text, move report)),
     }
+}
+
+/// Takes the correction away unless the whole request reads once it's in. This reads the request one
+/// more time and never again, because nothing asks what's wrong with the second one.
+@cold
+priv fn with_sure_correction(source: str, most: u64, structure_only: bool, move found: Error) -> Error {
+    let .Some(fix) = found.correction else { return found }
+    if fix.contains("...") { return found }
+    let mended = "${source[..found.start]}$fix${source[found.end..]}"
+    let report = Report { problem: .None }
+    let reads = mended.len() <= most && (try parse_text(mended, structure_only, mut report)) is .Ok(_)
+    if !reads { found.correction = .None }
+    found
 }
 
 priv fn parse_text(source: str, structure_only: bool, mut report: Report) -> Request fails { Stop } {

@@ -36,7 +36,10 @@ priv fn extra_bracket(mut p: Parser) -> Stop {
     while look(p, steps + 1).kind == .Close { steps += 1 }
     let span = joined(span_of(peek(p)), span_of(look(p, steps)))
     let message = if steps == 0 { "This bracket doesn't close anything. Take it out." } else { "These brackets don't close anything. Take them out." }
-    stop(mut p, .ExtraBracket, span, message, .Some(""))
+    // In `a + b) * c` the one that opens could be what's missing.
+    let next = look(p, steps + 1)
+    let is_over = next.kind is .End | .Semicolon | .Comma || (clause_rank(next.word) > 0 && fits_after(p, next.word, look(p, steps + 2)))
+    stop(mut p, .ExtraBracket, span, message, if is_over { .Some("") } else { .None })
 }
 
 @cold
@@ -65,7 +68,7 @@ priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
     while look(p, more).kind == .Comma { more += 1 }
     let next = look(p, more)
     let closes = next.kind is .Close | .End | .Semicolon || next.word is .From | .Where | .Having
-        || (next.word is .Order | .Group && look(p, more + 1).word == .By)
+        || (next.word is .Order | .Group | .Limit | .Offset && fits_after(p, next.word, look(p, more + 1)))
     if !closes && more == 0 { return .None }
     // In `a,, b` one of them has to stay.
     let extra = if closes { more } else { more - 1 }
@@ -113,10 +116,10 @@ priv fn no_expression(mut p: Parser) -> Stop {
             return stop(mut p, .Expected, span_of(token), "Write a value before this bracket.", .None)
         },
         .Quoted => {
-            // Text fits after `=` or another comparison, and in a default, which can't use a field.
             let last = previous(p)
-            let is_text = last.kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual || last.word == .Default
-            return wrong_quotes(mut p, if is_text { .Text } else { .Either })
+            let compared = last.kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual
+            // A default can't use a field, so it has to be text.
+            return wrong_quotes(mut p, if last.word == .Default { .Text } else if compared { .Compared } else { .Either })
         },
         .Marked => return other_parameter(mut p, true),
         .Word => (),
@@ -226,8 +229,9 @@ priv fn bad_is(mut p: Parser, value: Parsed, is: Token, negated: bool) -> Stop {
     let sign = if negated { "!=" } else { "=" }
     if token.kind is .Text | .Integer | .Decimal | .Float | .Parameter {
         // `a is not 'x'` keeps rows where `a` is missing, and `a != 'x'` doesn't.
-        let same = written(p, span_of(token))
-        let fix: Option<str> = if same is .Some(right) { if !negated && only_finds_true(p) { .Some("= $right") } else { .None } } else { .None }
+        // With a parameter, someone could be asking for the missing ones by sending null.
+        let is_sure = !negated && token.kind != .Parameter && only_finds_true(p)
+        let fix: Option<str> = if written(p, span_of(token)) is .Some(right) && is_sure { .Some("= $right") } else { .None }
         let more = if negated { " That leaves out rows where it's missing, so ask for those too if you want them." } else { "" }
         return stop(mut p, .Expected, span, "is only works with null. Compare values with $sign.$more", move fix)
     }
@@ -512,6 +516,9 @@ priv fn after_select(mut p: Parser) -> Stop {
     let last = current_clause(p)
     if at_kind(p, .Close) { return extra_bracket(mut p) }
     if at_kind(p, .Comma) {
+        p.at += 1
+        if trailing_comma(mut p) is .Some(found) { return found }
+        p.at -= 1
         if !starts_value(look(p, 1)) { return unexpected(mut p, "an operator, another clause or ;", []) }
         return match last {
             .From => stop(mut p, .NotSupported, span_of(token), "A select reads from one table. Hemolith has no join. Follow a reference with a dot, or ask about related rows with exists(...).", .None),
@@ -526,6 +533,12 @@ priv fn after_select(mut p: Parser) -> Stop {
     let named = previous(p).word == .Name || previous(p).kind == .Close || is_plain_name(previous(p))
     if last == .From && is_plain_name(token) && named && !(p.at >= 2 && p.tokens[p.at - 2].word == .As) { return implicit_alias(mut p) }
     if last is .Limit | .Offset {
+        if p.at >= 2 && previous(p).word == last && p.tokens[p.at - 2].kind == .Comma {
+            // In `group by a, limit 5` the `limit` was read as a field.
+            p.at -= 1
+            if trailing_comma(mut p) is .Some(found) { return found }
+            p.at += 1
+        }
         let clause = word_text(last)
         return stop(mut p, .BadLimit, span_of(token), "$clause takes one whole number or one parameter. Work out anything else in the app.", .None)
     }
@@ -726,7 +739,7 @@ priv fn bad_start(mut p: Parser) -> Stop {
 /// `truncate T` or `truncate table T`. It says to delete every row, so there's no doubt about that.
 @cold
 priv fn no_truncate(mut p: Parser) -> Stop {
-    let named = if look(p, 1).word == .Table && is_plain_name(look(p, 2)) { 2 } else { 1 }
+    let named = if look(p, 1).word == .Table { 2 } else { 1 }
     let table = look(p, named)
     let after = look(p, named + 1)
     let message = "Hemolith has no truncate. Delete every row with delete from Table where true."
@@ -788,12 +801,12 @@ priv fn renamed_write(mut p: Parser, next: Word) -> Stop {
     let word = word_text(next)
     let message = "Write $word straight after the table. Only a select can give the table another name."
     if !is_plain_name(alias) || look(p, steps + 1).word != next { return stop(mut p, .Expected, span_of(peek(p)), message, .None) }
-    // It can go if nothing uses it, as `t.cost` would.
+    // It can go if the name never comes up again. In `t = 2` it could be the row or a field.
     let text = lower(p, alias)
     let used = false
     let i = p.at + steps + 1
-    while i + 1 < p.tokens.len() && p.tokens[i].kind != .Semicolon {
-        if p.tokens[i + 1].kind == .Dot && lower(p, p.tokens[i]) == text { used = true }
+    while i < p.tokens.len() && p.tokens[i].kind != .Semicolon {
+        if lower(p, p.tokens[i]) == text { used = true }
         i += 1
     }
     let span = joined(span_of(peek(p)), span_of(alias))
@@ -817,6 +830,7 @@ priv fn delete_needs_from(mut p: Parser) -> Stop {
 
 @cold
 priv fn missing_where(mut p: Parser, action: Word) -> Stop {
+    let what = if action == .Delete { "A delete" } else { "An update" }
     if !at_end(p) {
         if recognised(mut p, [.Where, .And, .Or, .Is]) is .Some(found) { return found }
         let token = peek(p)
@@ -827,7 +841,7 @@ priv fn missing_where(mut p: Parser, action: Word) -> Stop {
         if action == .Delete && (at_word(p, .As) || is_plain_name(token)) { return renamed_write(mut p, .Where) }
         if at_word(p, .From) {
             let at = span_of(peek(p))
-            return stop(mut p, .NotSupported, at, "An update can't read from another table here. Follow a reference with a dot, or use one(...).", .None)
+            return stop(mut p, .NotSupported, at, "$what can't read from another table here. Follow a reference with a dot, or use one(...).", .None)
         }
         return unexpected(mut p, "where", [])
     }
@@ -838,7 +852,6 @@ priv fn missing_where(mut p: Parser, action: Word) -> Stop {
     let span = joined(span_of(p.tokens[first]), span_of(last))
     // It's an accident as often as not, so this never writes `where true` for them.
     let fix: Option<str> = if written(p, span) is .Some(text) { .Some("$text where ...") } else { .None }
-    let what = if action == .Delete { "A delete" } else { "An update" }
     stop(mut p, .MissingWhere, span, "$what needs a where, so it can't change every row by accident. Write where true if you mean every row.", move fix)
 }
 
