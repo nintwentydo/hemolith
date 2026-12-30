@@ -471,7 +471,7 @@ priv fn memory_needed(store: MemoryStore, text: str, params: Params) -> u64 need
 }
 
 /// The plan of a request.
-priv fn plan_of(store: MemoryStore, text: str, params: Params) -> Plan needs { std.sys.Clock, std.sys.Random } fails { ReadError, Error } {
+priv fn plan_of(store: MemoryStore, text: str, params: Params) -> Plan needs { std.sys.Clock } fails { ReadError, Error } {
     let .Ok(request) = try hemolith.query.parse(text) else { assert false; return new_plan() }
     let known = Structure.unknown()
     provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
