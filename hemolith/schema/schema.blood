@@ -1,0 +1,2 @@
+/// What a database declares: tables, fields, references, unique rules, indexes and checks.
+namespace hemolith.schema

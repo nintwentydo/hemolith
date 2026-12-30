@@ -1,0 +1,2 @@
+/// Walks links between rows: exact steps, reachable, shortest and cheapest.
+namespace hemolith.graph

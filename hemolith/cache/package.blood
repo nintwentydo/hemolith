@@ -1,0 +1,4 @@
+Package {
+    name: "hemolith.cache"
+    caps: [.Fs, .Clock, .Scheduler]
+}

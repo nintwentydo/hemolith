@@ -1,0 +1,2 @@
+/// Turns query text into a tree, with errors that point at the problem.
+namespace hemolith.query

@@ -1,0 +1,5 @@
+Package {
+    name: "hemolith.schema"
+    caps: []
+    deps: [Dep { name: "hemolith.value", caps: [] }]
+}
