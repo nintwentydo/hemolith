@@ -1,0 +1,106 @@
+/// Where a request reads from. Every read of a tree goes through here.
+namespace hemolith.tables
+
+/// Where a request reads from: the moment, or its own write once it has one.
+linear struct Trees {
+    /// Empty, or just the one.
+    write: Vec<hemolith.store.Write>,
+    /// The trees of the moment that have been looked up. The rest are from an earlier one.
+    roots: Vec<Found>,
+    moment: u64,
+    /// What `walk` has copied out, and where to carry on.
+    part: hemolith.pages.Entries,
+    mark: Vec<u8>,
+}
+
+@derive(Copy)
+struct Found { moment: u64, root: hemolith.pages.Root }
+
+/// Makes the desk look its trees up again.
+fn Desk.forget_moment(mut d: Desk) { d.trees.moment += 1 }
+
+@inline
+fn Trees.is_writing(t: Trees) -> bool { !t.write.is_empty_linear() }
+
+/// The tree called `name`, as the moment has it. `spot` is where to remember it. See `Plan.spots`.
+@inline
+fn Trees.still(mut t: Trees, m: Here, name: u64, spot: u64) -> hemolith.store.Tree from { m } needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if spot < t.roots.len() && t.roots[spot].moment == t.moment && m.reader is .Some(reader) { return hemolith.store.Tree { reader, root: t.roots[spot].root } }
+    t.find(m, name, spot)?
+}
+
+@inline(never)
+fn Trees.find(mut t: Trees, m: Here, name: u64, spot: u64) -> hemolith.store.Tree from { m } needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let tree = m.snapshot.tree(name) catch { e => fail page_fault(e) }
+    if t.roots.len() <= spot { t.roots.append_move(Vec.filled(spot + 1 - t.roots.len(), Found { moment: 0, root: hemolith.pages.EMPTY })) }
+    t.roots[spot] = Found { moment: t.moment, root: tree.root }
+    tree
+}
+
+/// Looks up a key. If it's there, `out` becomes its value. If not, `out` is left empty.
+@inline
+fn Trees.get(mut t: Trees, m: Here, name: u64, spot: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if t.is_writing() { return t.write[0].get(m.s.inner, name, key, mut out) catch { e => fail page_fault(e) } }
+    let tree = t.still(m, name, spot)?
+    tree.get(key, mut out) catch { e => fail page_fault(e) }
+}
+
+/// Looks up a key. If it's there, its value is added to the end of `out`. If not, or if this fails, `out` stays as it was.
+@inline
+fn Trees.get_onto(mut t: Trees, m: Here, name: u64, spot: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if t.is_writing() { return t.write[0].get_onto(m.s.inner, name, key, mut out) catch { e => fail page_fault(e) } }
+    let tree = t.still(m, name, spot)?
+    tree.get_onto(key, mut out) catch { e => fail page_fault(e) }
+}
+
+/// The most entries that `walk` copies out at a time, and about how many bytes.
+priv const MOST_COPIED: u64 = 1024
+priv const MOST_COPIED_BYTES: u64 = 65_536
+
+/// Gives each entry in a range to `f`, in order, until it says false. See `Tree.part` for the range.
+///
+/// It copies some out, then gives them to `f`, then copies more. `first` is how many to begin with. `f` has to look at one more entry
+/// than it wants to find out whether there is one, because a part can only say that there may be more.
+fn Trees.walk(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, first: u64, f: ([u8], hemolith.pages.Value) -> bool) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let most = first
+    let more = t.copy_part(m, name, spot, from, to, way, most)?
+    while true {
+        let count = t.part.len()
+        for i in 0..count { if !f(t.part.key(i), t.part.value(i)) { return } }
+        if !more || count == 0 { return }
+        t.mark.clear()
+        t.mark.push_bytes(t.part.key(count - 1))
+        most = std.num.clamp(MOST_COPIED_BYTES / (t.mark.len() + 64), 1, std.num.min(most * 4, MOST_COPIED))
+        let mark = std.mem.take(mut t.mark)
+        let next = if way is .Forwards {
+            mark.push(0)
+            try t.copy_part(m, name, spot, mark, to, way, most)
+        } else { try t.copy_part(m, name, spot, from, .Some(mark), way, most) }
+        t.mark = mark
+        more = next?
+    }
+}
+
+/// Copies up to `most` entries of a range into `t.part`. True means that there may be more.
+priv fn Trees.copy_part(mut t: Trees, m: Here, name: u64, spot: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, most: u64) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if t.is_writing() { return t.write[0].part(m.s.inner, name, from, to, way, most, mut t.part) catch { e => fail page_fault(e) } }
+    let tree = t.still(m, name, spot)?
+    tree.part(from, to, way, most, mut t.part) catch { e => fail page_fault(e) }
+}
+
+/// Loads a long value that `walk` found, before anything changes.
+fn Trees.load(mut t: Trees, m: Here, name: u64, spot: u64, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if t.is_writing() {
+        t.write[0].load(m.s.inner, value, mut out) catch { e => fail page_fault(e) }
+        return
+    }
+    let tree = t.still(m, name, spot)?
+    tree.load(value, mut out) catch { e => fail page_fault(e) }
+}
+
+/// How many entries a tree has.
+fn Trees.entries(mut t: Trees, m: Here, name: u64, spot: u64) -> u64 needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    if t.is_writing() { return t.write[0].entries(m.s.inner, name) catch { e => fail page_fault(e) } }
+    t.still(m, name, spot)?.entries()
+}
+
