@@ -53,7 +53,8 @@ def settle(work):
     owing, work.owing = work.owing, Owing()
     if not owing.change:
         return
-    tables = {table.made: table for table in sorted(work.state.schema.tables.values(), key=lambda table: table.made)}
+    tables = {table.made: table for table in sorted(work.state.schema.tables.values(), key=lambda table: table.made)
+              if table.name in work.state.rows}     # One that a later statement makes has no rows yet.
     ask_new_fields(work, tables, owing)
     for table in tables.values():
         ask_values(work, table, owing)

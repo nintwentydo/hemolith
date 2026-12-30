@@ -3302,6 +3302,30 @@ alter table Item add column c int;
 update Item set c = 5 where true
 --- refuse not_empty
 
+=== A list ends before a table that comes later
+why: The first list is only the check, and all it has to look at is Item. Shop doesn't exist until the insert has run. Then 0 is refused by the check, whatever comes after it.
+reading: structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add check (n > 0);
+insert into Item set n = 2;
+create table Shop (item references Item);
+insert into Shop set item = one(Item where n = 2)
+--- changed 2
+--- after
++ table Shop (item references Item)
++ Item new {"n": 2}
++ Shop {"item": "@new"}
+--- ask
+alter table Item add check (n < 9);
+insert into Item set n = 0;
+create table Other (n int)
+--- refuse check_failed
+
 === The structure is judged one change at a time
 why: The rows can wait until the list ends, but each change has to make sense when it's its turn. The check still names a when a goes, and a still has no field called c when the rule on c is made. The other order works.
 reading: structure-in-turn, drop-rules-first
