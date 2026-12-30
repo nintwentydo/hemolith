@@ -187,7 +187,7 @@ class Server:
         self.start()
 
     def wait_for_port(self):
-        until = time.monotonic() + 10
+        until = time.monotonic() + 30
         while time.monotonic() < until and self.process.poll() is None:
             found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
             if found:
