@@ -262,7 +262,7 @@ priv fn bad_value(name: str, wanted: str, kind: hemolith.value.Error.Kind, at: u
         .Inexact => "It has more digits than a $wanted can hold exactly.",
         _ => e.message(),
     }
-    refuse(e.code(), "The parameter '$name' isn't a $wanted Hemolith can use. $why").with_detail("parameter", name)
+    refuse(e.code(), "The parameter '$name' isn't a valid $wanted. $why").with_detail("parameter", name)
 }
 
 priv fn bad_body(at: u64, kind: TroubleKind) -> Error {
