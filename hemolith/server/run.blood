@@ -43,7 +43,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) {
             // The work is saved, so this mustn't read as if nothing happened.
             answer.finish_with_error(hemolith.wire.Error.new(.Broken, "saved_without_answer",
-                "The request worked and any change is saved, but the server couldn't write its answer. This is a mistake in Hemolith."))
+                "The request worked and any change is saved, but the server couldn't write its answer. This is a mistake in Hemolith.").with_maybe_done())
         },
     }
     outcome.rows = answer.rows()

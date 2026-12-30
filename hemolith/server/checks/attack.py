@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-from client import Client, Incomplete, Refused, Server, basic, build, side_by_side
+from client import Client, Incomplete, Refused, Server, basic, build, check_marks, side_by_side
 
 MB = 1024 * 1024
 # Short enough to reach in a check.
@@ -294,6 +294,7 @@ def one_shot_attacks(ann):
 
 def code_of(body):
     document = json.loads(body)
+    check_marks(body)
     return document["error"]["code"] if "error" in document else "ok"
 
 

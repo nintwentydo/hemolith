@@ -14,6 +14,41 @@ pub struct Error {
     pub position: Option<Position> = .None,
     /// More for programs to use, such as `correction`.
     pub details: Vec<Detail> = [],
+    /// What it says about the changes that were asked for. Read it with [[Error.settled]] and
+    /// [[Error.maybe_done]].
+    priv says: Says = .ThisTryDidNothing,
+}
+
+/// The three things an error can say about a write. They're sent as two marks, `settled` and `maybe_done`,
+/// and this is what keeps both from ever being true.
+@derive(Copy, Eq, Show)
+priv enum Says {
+    /// Neither mark. It says nothing about earlier tries of the same write.
+    ThisTryDidNothing,
+    /// `settled`
+    ItNeverWillHappen,
+    /// `maybe_done`
+    NobodyKnows,
+}
+
+/// Whether this is the final answer for a write: it didn't happen, and with this `write_id` it never will.
+///
+/// Only [[Error.to_saved]] makes one of these, because only a saved refusal is final.
+pub fn Error.settled(e: Error) -> bool { e.says == .ItNeverWillHappen }
+
+/// Whether nobody knows if this request changed anything. It speaks for this one try, so false doesn't mean
+/// that an earlier try of the same write did nothing. Only [[Error.settled]] means that.
+pub fn Error.maybe_done(e: Error) -> bool { e.says == .NobodyKnows }
+
+/// The same error, with `maybe_done`. Nothing takes that away again.
+pub fn Error.with_maybe_done(move e: Error) -> Error {
+    e.says = .NobodyKnows
+    e
+}
+
+/// What two marks mean. If both are true, `maybe_done` wins, because that's the careful way.
+priv fn says(settled: bool, maybe_done: bool) -> Says {
+    if maybe_done { .NobodyKnows } else if settled { .ItNeverWillHappen } else { .ThisTryDidNothing }
 }
 
 @derive(Copy, Eq, Show)
@@ -49,6 +84,12 @@ pub fn Error.new(kind: Error.Kind, code: str, message: str) -> Error {
     Error { kind, code: code.clone(), message: message.clone() }
 }
 
+/// Says where in the query text the problem is.
+pub fn Error.with_position(move e: Error, at: Position) -> Error {
+    e.position = .Some(at)
+    e
+}
+
 /// Adds one detail made of text.
 pub fn Error.with_detail(move e: Error, name: str, text: str) -> Error {
     e.details.push(Detail { name: name.clone(), value: .Text(text.clone()) })
@@ -56,37 +97,32 @@ pub fn Error.with_detail(move e: Error, name: str, text: str) -> Error {
 }
 
 // --- Errors that mean the same wherever they're found ------------------------------------------------
+//
+// These fix the code, the kind and the marks, so that every part of Hemolith gives the same ones.
 
 /// The time inside a write ID is so long ago that its record may have been thrown away.
 ///
-/// **Hemolith doesn't know whether the write happened**, and the message says so. It must never read as
+/// **Hemolith doesn't know whether the write happened**, and `message` has to say so. It must never read as
 /// if it didn't.
-pub fn write_id_too_old() -> Error {
-    Error.new(.Conflict, "write_id_too_old",
-        "This write_id is too old for Hemolith to remember, so it doesn't know whether this write already happened. Look at the data before you send it again with a new write_id.")
-}
+pub fn write_id_too_old(message: str) -> Error { Error.new(.Conflict, "write_id_too_old", message).with_maybe_done() }
 
 /// The time inside a write ID is more than a day ahead of the server's clock.
-pub fn write_id_too_new() -> Error {
-    Error.new(.BadRequest, "write_id_too_new",
-        "The time in this write_id is more than a day ahead of the server's clock. Nothing happened. Check the clock on the machine that made it.")
-}
+pub fn write_id_too_new(message: str) -> Error { Error.new(.BadRequest, "write_id_too_new", message) }
 
 /// This ID came before with something else: a different text, parameters, database or login.
 ///
 /// **What it came with then may have happened**, and an app that changed its login partway could be the one
 /// asking. So the message says that, and never that nothing happened. It doesn't say which of them differs,
 /// because the other write could be someone else's.
+///
+/// It isn't `maybe_done`, because this request surely changed nothing.
 pub fn write_id_reused() -> Error {
     Error.new(.Conflict, "write_id_reused",
         "This write_id came before with a different query, parameters, database or login, and what it came with then may have happened. Look at the data before you send this again with a new write_id.")
 }
 
 /// Other people's changes to the structure kept getting in the way of this request.
-pub fn structure_changed() -> Error {
-    Error.new(.Busy, "structure_changed",
-        "The structure of the database kept changing while this request was starting. Nothing happened, and it's safe to send it again.")
-}
+pub fn structure_changed(message: str) -> Error { Error.new(.Busy, "structure_changed", message) }
 
 /// Rows that stop a delete, through one field that points at what would go.
 @derive(Eq, Show)
@@ -159,6 +195,10 @@ priv fn push_error_object(mut out: std.bytes.Bytes, e: Error) {
     std.json.push_str(mut out, e.code)
     out.push_str(",\"message\":")
     std.json.push_str(mut out, e.message)
+    out.push_str(",\"settled\":")
+    out.push_str(if e.settled() { "true" } else { "false" })
+    out.push_str(",\"maybe_done\":")
+    out.push_str(if e.maybe_done() { "true" } else { "false" })
     if e.position is .Some(p) {
         out.push_str(",\"position\":{\"start\":")
         out.push_u64(p.start)
@@ -205,10 +245,13 @@ priv fn push_int(mut out: std.bytes.Bytes, x: i64) {
     if !plain { out.push_byte('"') }
 }
 
-/// Reads the object after `"error":`.
+/// Reads the object after `"error":`. Without `maybe_done` there's no telling what happened, so it's taken as
+/// true.
 priv fn read_error(mut s: Scan) -> Error fails { Trouble } {
     let code: Option<str> = .None
     let message: Option<str> = .None
+    let settled: Option<bool> = .None
+    let maybe_done: Option<bool> = .None
     let position: Option<Position> = .None
     let details: Vec<Detail> = []
     take_byte(mut s, '{')?
@@ -217,13 +260,23 @@ priv fn read_error(mut s: Scan) -> Error fails { Trouble } {
         let at = s.at
         if key == "code" { set_once(mut code, take_text(mut s)?, at)? }
         else if key == "message" { set_once(mut message, take_text(mut s)?, at)? }
+        else if key == "settled" { set_once(mut settled, take_mark(mut s)?, at)? }
+        else if key == "maybe_done" { set_once(mut maybe_done, take_mark(mut s)?, at)? }
         else if key == "position" { set_once(mut position, read_position(mut s)?, at)? }
         else if key == "details" { read_details(mut s, mut details)? }
         else { let _ = take_raw(mut s)? }
     }
     let .Some(code) = code else { fail wrong(s.at) }
     let .Some(message) = message else { fail wrong(s.at) }
-    Error { kind: .NotSent, code, message, position, details }
+    Error { kind: .NotSent, code, message, position, details, says: says(settled ?? false, maybe_done ?? true) }
+}
+
+priv fn take_mark(mut s: Scan) -> bool fails { Trouble } {
+    let at = s.at
+    let raw = take_raw(mut s)?
+    if raw == b"true" { return true }
+    if raw != b"false" { fail wrong(at) }
+    false
 }
 
 priv fn read_position(mut s: Scan) -> Position fails { Trouble } {

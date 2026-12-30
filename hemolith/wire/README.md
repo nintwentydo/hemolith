@@ -137,7 +137,7 @@ Skip any field you don't know, because a newer server can add some.
 **Only `"complete":true` at the end means you have the whole answer.** A 200 doesn't, because it's sent with the first rows, before the rest has been read.
 
 - An answer of up to 256 KB waits until it's finished. If it fails, you get an ordinary error with its own HTTP status, and no rows.
-- A bigger one goes out in chunks. If it fails part way, the rows stop, `"error":{…}}` follows them, and the connection closes without HTTP's last chunk. So most HTTP libraries report a broken answer. **Throw those rows away.** The request changed nothing.
+- A bigger one goes out in chunks. If it fails part way, the rows stop, `"error":{…}}` follows them, and the connection closes without HTTP's last chunk. So most HTTP libraries report a broken answer. **Throw those rows away.** The error says whether anything changed, like any other.
 - If it just stops, with no `complete` and no `error`, the connection broke. Nobody can tell from that whether the request changed anything.
 
 With a `write_id` the whole answer is always held until the write is saved.
@@ -150,15 +150,31 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"error":{"code":"made_to_fail","message":"This query always fails.","position":{"start":0,"end":4,"line":1,"column":1},"details":{"correction":"rows"}}}
+{"error":{"code":"made_to_fail","message":"This query always fails.","settled":false,"maybe_done":false,"position":{"start":0,"end":4,"line":1,"column":1},"details":{"correction":"rows"}}}
 ```
 
 | Field | Always there? | What it is |
 | --- | --- | --- |
 | `code` | yes | A name for programs to act on. It never changes. |
 | `message` | yes | What's wrong and how to fix it, for people. The wording can change. |
+| `settled` | yes | `true` if the write didn't happen, and with this `write_id` it never will |
+| `maybe_done` | yes | `true` if nobody knows whether this request changed anything |
 | `position` | no | Where in the query text. `start` and `end` count bytes from 0, and `end` is just past it. `line` and `column` count from 1. |
 | `details` | no | An object with more for programs, such as `correction` |
+
+### Did the write happen?
+
+`settled` and `maybe_done` answer that. They're never both true.
+
+| `settled` | `maybe_done` | What it means |
+| --- | --- | --- |
+| `true` | `false` | **The final answer for this write.** It didn't happen, and with this `write_id` it never will. |
+| `false` | `false` | **This try** changed nothing. It says nothing about earlier tries of the same write. |
+| `false` | `true` | Nobody knows whether this request changed anything. |
+
+- **Only `settled` lets you forget a write that you've sent more than once.** `maybe_done` speaks for one try. Say the first try got no answer, and the second got `too_busy`. The second changed nothing, but the first may have worked.
+- Only a write with a `write_id` can be settled, because the server keeps its answer.
+- If `maybe_done` is missing, take it as `true`.
 
 ## Sending a write again
 
@@ -167,16 +183,17 @@ A connection can break after a write is saved and before you hear about it. **To
 - Make a new UUIDv7 for each write, with today's time in it. Keep it with the write until you have an answer, even if your program restarts.
 - The same ID with the same write gets the first answer again, byte for byte, and the write doesn't happen again. It has to come from the same login, to the same path, with the same `database`, `query`, `parameters` and `row_limit`. The order of the parameters doesn't matter, and `time_limit_ms` can change.
 - The same ID with anything else is refused with `write_id_reused`.
-- **An error from running the query is kept too,** and the same ID always gets it again. That write didn't happen. If you've fixed what it clashed with, send it with a new ID.
-- **Only change to a new ID when you know the first one didn't happen.** Most errors in [the table below](#error-codes) are about this one request. If an earlier try got no answer, that one may still have happened, so keep its ID.
+- **An error from running the query is kept too,** and the same ID always gets it again. Those are the ones with `settled`. If you've fixed what it clashed with, send it with a new ID.
+- **Until you hear `settled` or get a whole answer, keep the ID.** Any other error is about one try, and an earlier one may have happened.
 - A login that can't change anything in the database can't send a `write_id`, even with a query that only reads.
 - The answer can be up to 1 MB. Select less at the end if it's longer.
 
 | What you got | The write had a `write_id` | It didn't |
 | --- | --- | --- |
 | `"complete":true` | It's done. | It's done. **Sending it again would do it twice.** |
-| An error marked **soon** or **fix it** below | Safe to send again, with the same ID | This request changed nothing, so it's safe. If you'd already sent it before and never heard back, that one may have happened. |
-| An error marked **look first**, or any other 500 | Look at the data first | Look at the data first |
+| An error with `settled` | It didn't happen, and it never will with this ID. | This never comes. |
+| An error with neither mark | Safe to send again, with the same ID | This try changed nothing, so it's safe. If you'd already sent it before and never heard back, that one may have happened. |
+| An error with `maybe_done` | Send it again with the same ID to find out. If it's marked **look first** below, that won't help, so look at the data. | **Not safe. It may have happened.** Look at the data first. |
 | No answer, a cut-off one, or your own time ran out | Safe to send again, with the same ID | **Not safe. It may have happened.** Look at the data first. |
 
 A request that only reads is always safe to send again.
@@ -185,9 +202,11 @@ A request that only reads is always safe to send again.
 
 These come from the server itself and from reading the request, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
 
-- **soon**: this request changed nothing. Wait a second, or as long as `Retry-After` says, and send it again.
-- **fix it**: this request changed nothing, and the same one would be refused again.
-- **look first**: the write may have happened. Look at the data before you do anything.
+- **soon**: wait a second, or as long as `Retry-After` says, and send it again.
+- **fix it**: the same request would be refused again.
+- **look first**: the write may have happened, and sending it again won't tell you. Look at the data before you do anything. All of these have `maybe_done`, apart from `write_id_reused`: that request surely changed nothing, but the write that had the ID first may have happened.
+
+**The marks in the error always count for more than this table.** The same code can come with `maybe_done`, if a failure struck while a write was being saved.
 
 | Status | Code | What happened | Send it again? |
 | --- | --- | --- | --- |
@@ -268,7 +287,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"error":{"code":"delete_blocked","message":"Other rows still point at this one.","details":{"blockers":[{"table":"Order","field":"customer","count":12,"first":["019b7e00-0000-7000-8000-000000000001","019b7e00-0000-7000-8000-000000000002"]}],"hidden_blockers":true}}}
+{"error":{"code":"delete_blocked","message":"Other rows still point at this one.","settled":false,"maybe_done":false,"details":{"blockers":[{"table":"Order","field":"customer","count":12,"first":["019b7e00-0000-7000-8000-000000000001","019b7e00-0000-7000-8000-000000000002"]}],"hidden_blockers":true}}}
 ```
 
 - `blockers` has an entry for each field that points at a row that would go. `count` is how many rows do, and `first` has the IDs of a few.

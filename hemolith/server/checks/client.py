@@ -26,6 +26,7 @@ class Refused(Exception):
     def __init__(self, status, error):
         super().__init__(f"{status} {error.get('code')}: {error.get('message')}")
         self.status, self.error, self.code = status, error, error.get("code")
+        self.settled, self.maybe_done = error.get("settled"), error.get("maybe_done")
 
 
 class Incomplete(Exception):
@@ -36,6 +37,19 @@ def basic(name, password):
     """HTTP Basic, with the name written the way Hemolith wants it."""
     plain = name.replace("%", "%25").replace(":", "%3A")
     return "Basic " + base64.b64encode(f"{plain}:{password}".encode()).decode()
+
+
+def check_marks(body, sent=b"write_id"):
+    """Every error has to say `settled` and `maybe_done`, never both true. Only a write with an ID can be settled."""
+    if not body.startswith(b'{"error"') and b',"error":' not in body:
+        return
+    # A cut-off answer has rows before its error.
+    error = json.loads(body if body.startswith(b'{"error"') else b"{" + body[body.rindex(b'"error":'):])["error"]
+    marks = [error.get("settled"), error.get("maybe_done")]
+    if any(type(mark) is not bool for mark in marks) or all(marks):
+        raise AssertionError(f"an error with bad marks: {error}")
+    if marks[0] and b"write_id" not in (sent.encode() if isinstance(sent, str) else sent):
+        raise AssertionError(f"settled, for something that wasn't a write with an ID: {error}")
 
 
 class Client:
@@ -54,7 +68,9 @@ class Client:
         sent.update({k.replace("_", "-"): v for k, v in headers.items()})
         self.http.request("POST", path, body, sent)
         answer = self.http.getresponse()
-        return answer.status, answer.read()
+        got = answer.read()
+        check_marks(got, body)
+        return answer.status, got
 
     def ask(self, query, parameters=None, **more):
         """A whole answer as JSON, with decimals and floats still as the digits that were sent."""

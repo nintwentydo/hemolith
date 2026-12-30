@@ -201,8 +201,8 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         }
         else if first == "fail" {
             for i in 0..number(words, 2)? { push_order(mut answer, i)?; tell(send(mut answer))? }
-            fail hemolith.wire.Error { position: .Some(hemolith.wire.Position { start: 0, end: 4, line: 1, column: 1 }),
-                ..hemolith.wire.Error.new(.BadRequest, "made_to_fail", "This query always fails.").with_detail("correction", "rows") }
+            fail hemolith.wire.Error.new(.BadRequest, "made_to_fail", "This query always fails.")
+                .with_position(hemolith.wire.Position { start: 0, end: 4, line: 1, column: 1 }).with_detail("correction", "rows")
         }
         else if first == "lists" { lists(mut answer)? }
         else if first == "change" { answer.changed(number(words, 1)?) }
@@ -253,9 +253,9 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
             let after = may_now(work, need)
             one_text(mut answer, "may", "${if before { "yes" } else { "no" }} ${if after { "yes" } else { "no" }}")?
         }
-        else if first == "old" { fail hemolith.wire.write_id_too_old() }
-        else if first == "new" { fail hemolith.wire.write_id_too_new() }
-        else if first == "moved" { fail hemolith.wire.structure_changed() }
+        else if first == "old" { fail hemolith.wire.write_id_too_old("Nobody knows whether this write ran before.") }
+        else if first == "new" { fail hemolith.wire.write_id_too_new("This ID is from the future.") }
+        else if first == "moved" { fail hemolith.wire.structure_changed("The structure keeps changing. Nothing was changed.") }
         else if first == "blocked" {
             let ids = [std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 + i } for i in 1u64..3]
             fail hemolith.wire.delete_blocked("Other rows still point at this one.", [hemolith.wire.Blocker { table: "Order", field: "customer", count: 12, first: ids }], true)
@@ -288,8 +288,12 @@ priv fn write(mut book: Book, work: hemolith.server.Work, words: Vec<str>, mut a
         tell(send(mut answer))?
         answer.finish_with_error(e)
         if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
-        if work.once is .Some(once) { save(mut book, once, e.to_saved()?)? }
-        fail e.clone()
+        let .Some(once) = work.once else { fail e.clone() }
+        // The first reply has to be the one that's saved, or later ones would differ from it.
+        let saved = e.to_saved()?
+        save(mut book, once, saved.clone())?
+        answer.send_again(saved.view_of())?
+        return
     }
     if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
     one_text(mut answer, "total", if first == "pad" { std.text.repeat("x", number(words, 2)?) } else { "$total" })?

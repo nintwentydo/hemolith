@@ -37,12 +37,10 @@ test "a saved answer comes back exactly as it was" {
 
 test "a saved refusal comes back as the same refusal, of the same kind" {
     for kind in KINDS {
-        let e = Error { position: .Some(Position { start: 1, end: 2, line: 1, column: 2 }), ..Error.new(kind, "clash", "It's \"taken\".") }
-        let first = AnswerWriter.new()
-        first.finish_with_error(e)
+        let e = Error.new(kind, "clash", "It's \"taken\".").with_position(Position { start: 1, end: 2, line: 1, column: 2 })
         let again = two_rows()?
         again.send_again(e.to_saved()?.view_of())?
-        assert text_of(again) == text_of(first)
+        assert text_of(again) == "{\"error\":{\"code\":\"clash\",\"message\":\"It's \\\"taken\\\".\",\"settled\":true,\"maybe_done\":false,\"position\":{\"start\":1,\"end\":2,\"line\":1,\"column\":2}}}"
         assert again.refusal() is .Some(r) && r.kind == kind && r.code == "clash"
         assert again.rows() == 0
     }
@@ -57,7 +55,7 @@ test "an error replaces an answer that was finished, or that came back" {
     again.send_again(saved.view_of())?
     again.finish_with_error(e)
     for w in [finished, again] {
-        assert text_of(w) == "{\"error\":{\"code\":\"not_saved\",\"message\":\"No.\"}}"
+        assert text_of(w) == "{\"error\":{\"code\":\"not_saved\",\"message\":\"No.\",\"settled\":false,\"maybe_done\":false}}"
         assert w.refusal() is .Some(r) && r.kind == .Busy
     }
 }
@@ -122,17 +120,71 @@ test "a reply over the limit is refused before it's saved" {
     assert (try long.to_saved()) is .Err(e) && e.code == "reply_too_big"
 }
 
-test "a write ID that's too old never reads as if the write didn't happen" {
-    let old = write_id_too_old()
-    assert old.kind == .Conflict && old.code == "write_id_too_old"
-    assert old.message.contains("doesn't know whether") && old.message.contains("Look at the data")
-    assert !old.message.lower().contains("nothing happened") && !old.message.lower().contains("nothing was changed")
-    let new = write_id_too_new()
-    assert new.kind == .BadRequest && new.code == "write_id_too_new"
-    assert new.message.contains("more than a day ahead") && new.message.contains("Nothing happened")
-    let moved = structure_changed()
-    assert moved.kind == .Busy && moved.code == "structure_changed"
-    assert moved.message.contains("Nothing happened") && moved.message.contains("safe to send")
+/// The two marks as they're sent: `settled`, then `maybe_done`.
+priv fn marks_of(e: Error) -> (bool, bool) needs { std.test.Asserts } {
+    let out = std.bytes.Bytes.new()
+    push_error(mut out, e)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    assert_one(text, "\"settled\":")
+    assert_one(text, "\"maybe_done\":")
+    (text.contains(",\"settled\":true,\"maybe_done\":"), text.contains(",\"maybe_done\":true"))
+}
+
+priv fn assert_one(text: str, part: str) needs { std.test.Asserts } { assert text.split(part).len() == 2 }
+
+/// The marks of an error that comes back from its saved form.
+priv fn saved_marks(e: Error) -> (bool, bool) fails { Error } {
+    let w = AnswerWriter.new()
+    w.send_again(e.to_saved()?.view_of())?
+    match try read_answer(w.ready()) {
+        .Err(.Refused(back)) => (back.settled(), back.maybe_done()),
+        _ => (true, true),
+    }
+}
+
+test "the errors that all of Hemolith shares have the same code, kind and marks everywhere" {
+    let blocked = delete_blocked("x", [], false)
+    // What each says about the write: settled and maybe_done, first as an answer and then once it's saved.
+    let all = [
+        (write_id_too_old("x"), Error.Kind.Conflict, "write_id_too_old", (false, true), (false, true)),
+        (write_id_too_new("x"), .BadRequest, "write_id_too_new", (false, false), (false, false)),
+        (write_id_reused(), .Conflict, "write_id_reused", (false, false), (false, false)),
+        (structure_changed("x"), .Busy, "structure_changed", (false, false), (true, false)),
+        (blocked, .Conflict, "delete_blocked", (false, false), (true, false)),
+        (damaged(), .Broken, "damaged_reply", (false, true), (false, true)),
+    ]
+    for (e, kind, code, plain, saved) in all {
+        assert e.kind == kind && e.code == code
+        assert marks_of(e) == plain && saved_marks(e)? == saved
+    }
+}
+
+test "only saving an error settles it, and nothing that's maybe done is ever settled" {
+    for code in ["clash", "missing_permission", "unknown_field", "not_read_only"] {
+        let e = Error.new(.Conflict, code, "No.")
+        assert marks_of(e) == (false, false) && saved_marks(e)? == (true, false)
+        assert saved_marks(e.clone().with_maybe_done())? == (false, true)
+    }
+    // The write that first came with the ID could have happened.
+    for code in ["bad_write_id", "write_id_too_new", "write_id_too_old", "write_id_reused"] {
+        let e = Error.new(.Conflict, code, "No.")
+        assert saved_marks(e)? == (false, false)
+        assert saved_marks(e.clone().with_maybe_done())? == (false, true)
+    }
+}
+
+test "both marks are never true, and a missing one is read the careful way" {
+    let marks = [("", false, true), (",\"settled\":true", false, true), (",\"settled\":false", false, true),
+        (",\"maybe_done\":false", false, false), (",\"maybe_done\":true", false, true),
+        (",\"settled\":true,\"maybe_done\":false", true, false), (",\"maybe_done\":true,\"settled\":true", false, true),
+        (",\"settled\":true,\"maybe_done\":true", false, true), (",\"settled\":false,\"maybe_done\":false", false, false)]
+    for (given, settled, maybe_done) in marks {
+        let read = try read_answer("{\"error\":{\"code\":\"a\",\"message\":\"b\"$given}}")
+        assert read is .Err(.Refused(e)) && e.settled() == settled && e.maybe_done() == maybe_done
+    }
+    for bad in ["1", "null", "\"true\"", "{}", "true,\"settled\":true"] {
+        assert (try read_answer("{\"error\":{\"code\":\"a\",\"message\":\"b\",\"settled\":$bad}}")) is .Err(.NotValid { .. })
+    }
 }
 
 test "a write ID that came with something else never reads as if that didn't happen" {
@@ -149,7 +201,7 @@ test "a blocked delete says what's in the way, and whether there's more that thi
     let out = std.bytes.Bytes.new()
     push_error(mut out, delete_blocked("3 rows are in the way.", blockers, true))
     let id_text = "\"019b7e00-0000-7000-8000-000000000001\""
-    assert std.text.from_utf8_lossy(out.view_of()) == "{\"error\":{\"code\":\"delete_blocked\",\"message\":\"3 rows are in the way.\",\"details\":{\"blockers\":[{\"table\":\"order \\\"line\\\"\",\"field\":\"item\",\"count\":12,\"first\":[$id_text,$id_text]},{\"table\":\"secret\",\"field\":\"item\",\"count\":1,\"first\":[]}],\"hidden_blockers\":true}}}"
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"error\":{\"code\":\"delete_blocked\",\"message\":\"3 rows are in the way.\",\"settled\":false,\"maybe_done\":false,\"details\":{\"blockers\":[{\"table\":\"order \\\"line\\\"\",\"field\":\"item\",\"count\":12,\"first\":[$id_text,$id_text]},{\"table\":\"secret\",\"field\":\"item\",\"count\":1,\"first\":[]}],\"hidden_blockers\":true}}}"
     // Both are there even when there's nothing to say.
     out.clear()
     push_error(mut out, delete_blocked("x", [], false))

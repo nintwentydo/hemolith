@@ -68,27 +68,30 @@ pub shareable service Database {
     /// that. It takes the ID and the fingerprint as its `WriteKey`, and gives back the bytes to send:
     ///
     /// - In `encode`, write what was done into an `AnswerWriter` made there, and give
-    ///   `finish_to_save()`. For a refusal, give `to_saved()` of the error from the table below.
+    ///   `finish_to_save()`. For a refusal, give `to_saved()` of the error, made as below. That's what marks
+    ///   it as `settled`.
     /// - `encode` can't fail. If `finish_to_save` does, the reply is too long to save, so give more than
     ///   1 MiB of anything. The write is then refused with `ReplyTooLong`. **Never give a refusal for work
     ///   that was done,** because the work would be saved with it.
-    /// - Call `answer.send_again(bytes)` with what comes back, and return. It goes out with the same status
-    ///   as the first time, whether it was an answer or a refusal.
-    /// - If it fails, nothing is on record. Fail with the error from the table.
+    /// - Call `answer.send_again(bytes)` with what comes back, and return, even for a refusal that was only
+    ///   just saved. So the first reply and every one after it are the same, byte for byte, with the same
+    ///   status.
+    /// - If it fails, nothing is on record. Fail with the error, made as below.
     ///
     /// Such an answer is never sent in pieces, so nothing has gone before it's settled.
     ///
-    /// **Errors from `hemolith.run` go out as they are,** with their own code and message. Only it knows
-    /// which tables this login may hear about. These few have one wording that all of Hemolith shares:
+    /// **Errors from `hemolith.run` go out with their own message.** Only it knows which tables this login may
+    /// hear about, and whether anything was changed. If `maybe_done` is true there, add `with_maybe_done()`,
+    /// whatever the error is. They keep their own code too, apart from these:
     ///
     /// | `Error.Kind` | What to give |
     /// | --- | --- |
-    /// | `WriteExpired` | `wire.write_id_too_old()` |
-    /// | `WriteIdReused` | `wire.write_id_reused()` |
-    /// | `BadWriteId` | `wire.write_id_too_new()`. An ID that isn't a UUIDv7 never gets this far. |
-    /// | `SchemaChanged` | `wire.structure_changed()` |
-    /// | `ReplyTooLong` | `wire.reply_too_big()` |
-    /// | `DeleteBlocked` | `wire.delete_blocked(…)`, with its message, `blockers` and `hidden_blockers` |
+    /// | `WriteExpired` | `wire.write_id_too_old(message)` |
+    /// | `WriteIdReused` | `wire.write_id_reused()`, the only one that has its own message |
+    /// | `BadWriteId` | `wire.write_id_too_new(message)`. An ID that isn't a UUIDv7 never gets this far. |
+    /// | `SchemaChanged` | `wire.structure_changed(message)` |
+    /// | `ReplyTooLong` | the kind `Limit` and the code `reply_too_big` |
+    /// | `DeleteBlocked` | `wire.delete_blocked(message, …)`, with its `blockers` and `hidden_blockers` |
     ///
     /// Rows can leave before the work is saved, unless there's `work.once`. That's safe, because the client
     /// can't use any of them until it sees that the answer is complete. Even so, what they were based on has

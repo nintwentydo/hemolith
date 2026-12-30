@@ -51,7 +51,8 @@ def rows_under(text, heading):
 
 
 def codes_in_source():
-    found = set()
+    """Each status and code, and the codes that always have maybe_done."""
+    found, maybe_done = set(), set()
     for path in [*HEMOLITH.glob("wire/*.blood"), *HEMOLITH.glob("server/*.blood")]:
         if path.name.endswith("_tests.blood") or path.name == "setup.blood":
             continue
@@ -60,17 +61,19 @@ def codes_in_source():
             found.add((int(status), code))
         for kind, code in re.findall(r'Error\.new\(\.(\w+), "(\w+)"', text):
             found.add((STATUS[kind], code))
+        maybe_done |= set(re.findall(r'Error\.new\(\.\w+, "(\w+)",(?:(?!Error\.new).)*?\)\.with_maybe_done\(\)', text, re.S))
         for code in re.findall(r'\bbusy\("(\w+)"', text):
             found.add((503, code))
         if path.parent.name == "wire":
             for code in re.findall(r'\brefuse\("(\w+)"', text) + re.findall(r'=> \("(\w+)", "The request', text):
                 found.add((400, code))
-    return {(status, code) for status, code in found if code not in NEVER_SENT}
+    return {(status, code) for status, code in found if code not in NEVER_SENT}, maybe_done
 
 
 def check_codes(text):
     now = {(int(status), code.strip("`")): again for status, code, _, again in rows_under(text, "## Error codes")}
-    source = codes_in_source() | {(400, code) for code in FROM_VALUES}
+    source, maybe_done = codes_in_source()
+    source |= {(400, code) for code in FROM_VALUES}
     value_codes = set(re.findall(r'=> "(\w+)",', (HEMOLITH / "value/error.blood").read_text()))
     check(FROM_VALUES <= value_codes, f"hemolith.value has no {FROM_VALUES - value_codes}")
     check(source - set(now) == set(), f"the README leaves out {sorted(source - set(now))}")
@@ -79,6 +82,8 @@ def check_codes(text):
         check(again in ("soon", "fix it", "look first"), f"{code} says '{again}'")
         # Only waiting helps with these, and nothing happened.
         check((again == "soon") == (status in (408, 503)), f"{code} is a {status} and says '{again}'")
+        # A mark that's always there, and the one refusal that's about another write.
+        check((again == "look first") == (code in maybe_done or code == "write_id_reused"), f"{code} says '{again}', and {'has' if code in maybe_done else 'never has'} maybe_done")
     print(f"      {len(now)} codes in the README, {len(source)} in the source")
 
 
