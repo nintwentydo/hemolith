@@ -1,0 +1,30 @@
+# Two customers are called Ana. Cy has no orders. Nobody has bought a second mug on an open order but bo.
+table Customer email name phone
+ana ["ana", "Ana", "1"]
+bo ["bo", "Ana", null]
+cy ["cy", "Cy", null]
+table Product name stock
+mug ["Mug", 12]
+teapot ["Teapot", 3]
+plate ["Plate", 0]
+table Purchase number customer status shipping
+p101 [101, "@ana", "paid", 5]
+p102 [102, "@ana", "open", 5]
+p103 [103, "@bo", "open", 5]
+table Line number order product qty price
+l1 [1, "@p101", "@mug", 2, 8]
+l2 [2, "@p101", "@plate", 1, 9]
+l3 [3, "@p102", "@teapot", 1, 30]
+l4 [4, "@p103", "@mug", 2, 8]
+table Person handle
+pana ["ana"]
+pben ["ben"]
+pcho ["cho"]
+pdee ["dee"]
+peli ["eli"]
+table Knows a b since
+k1 ["@pana", "@pben", 2001]
+k2 ["@pcho", "@pana", null]
+k3 ["@pben", "@pdee", 2003]
+k4 ["@pdee", "@pcho", null]
+k5 ["@pben", "@pcho", 2005]

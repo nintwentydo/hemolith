@@ -1,0 +1,302 @@
+# Sorting, headings in order by, limit and offset.
+data: shipments
+
+=== Missing values come last, both ways
+why: The decided design says last in either direction. Only shipment 2 has a weight.
+--- ask
+select number, weight from Shipment where number < 4 order by weight, number
+--- answer
+{"number": "int", "weight": "int"}
+[2, 2]
+[1, null]
+[3, null]
+--- ask
+select number, weight from Shipment where number < 4 order by weight desc, number
+--- answer
+{"number": "int", "weight": "int"}
+[2, 2]
+[1, null]
+[3, null]
+--- sql
+select number, weight from shipment where number < 4 order by weight is null, weight desc, number
+
+=== Sort by several things in different directions
+why: Costs downwards: 1700, 1300, 1100, 700, 500, 500, 0. The two 500s are numbers 1 and 2, and number goes down too, then up.
+--- ask
+select number from Shipment order by cost desc, number desc
+--- answer
+{"number": "int"}
+[6]
+[5]
+[4]
+[3]
+[2]
+[1]
+[7]
+--- sql
+select number from shipment order by cost desc, number desc
+--- ask
+select number from Shipment order by cost desc, number asc
+--- answer
+{"number": "int"}
+[6]
+[5]
+[4]
+[3]
+[1]
+[2]
+[7]
+
+=== Rows that tie can come in either order
+why: Numbers 1 and 2 both cost 500.
+--- ask
+select number from Shipment order by cost
+--- answer tied
+{"number": "int"}
+[7]
+
+[1]
+[2]
+
+[3]
+
+[4]
+
+[5]
+
+[6]
+
+=== A limit that cuts through a tie can keep either
+why: 7 is first at 0. Then one of 1 and 2, both at 500.
+--- ask
+select number from Shipment order by cost limit 2
+--- answer tied
+{"number": "int"}
+[7]
+
+take 1
+[1]
+[2]
+
+=== A limit with no order keeps any rows, but the right number
+why: The design promises no order. Two of the three leaving A come back, and never the same one twice.
+--- ask
+select number from Shipment where origin.name = 'A' limit 2
+--- answer tied
+{"number": "int"}
+take 2
+[1]
+[2]
+[3]
+
+=== Limit and offset
+why: Numbers run from 1 to 7. Skipping 5 leaves 6 and 7. Skipping past the end leaves none, and so does limit 0.
+--- ask
+select number from Shipment order by number limit 2
+--- answer
+{"number": "int"}
+[1]
+[2]
+--- ask
+select number from Shipment order by number limit 2 offset 2
+--- answer
+{"number": "int"}
+[3]
+[4]
+--- ask
+select number from Shipment order by number offset 5
+--- answer
+{"number": "int"}
+[6]
+[7]
+--- ask
+select number from Shipment order by number limit 3 offset 6
+--- answer
+{"number": "int"}
+[7]
+--- ask
+select number from Shipment order by number offset 99
+--- answer
+{"number": "int"}
+--- ask
+select number from Shipment order by number limit 0
+--- answer
+{"number": "int"}
+--- ask
+select number from Shipment order by number limit $n offset $skip
+--- params
+{"n": 1, "skip": 3}
+--- answer
+{"number": "int"}
+[4]
+--- ask
+select number from Shipment order by number limit 9223372036854775807 offset 6
+--- answer
+{"number": "int"}
+[7]
+
+=== Limits that won't do
+why: A limit counts rows, so it's a whole number and not below zero.
+reading: limit-forms
+--- ask
+select number from Shipment limit -1
+--- refuse bad_count
+--- ask
+select number from Shipment limit $n
+--- params
+{"n": -1}
+--- refuse bad_count
+--- ask
+select number from Shipment limit $n
+--- params
+{"n": null}
+--- refuse bad_count
+--- ask
+select number from Shipment limit 1.5
+--- refuse bad_count
+--- ask
+select number from Shipment offset $n
+--- params
+{"n": true}
+--- refuse bad_count
+--- ask
+select number from Shipment limit number
+--- refuse syntax
+
+=== Sort by something that isn't selected
+why: Costs upwards from A are 500, 500, 700, then number breaks the tie.
+--- ask
+select destination.name from Shipment where origin.name = 'A' order by cost, number
+--- answer
+{"name": "text"}
+["B"]
+["B"]
+["C"]
+
+=== Sort by a heading
+why: Total sent by A 1,700, B 1,100, C 1,300, D 1,700. Name breaks the tie.
+--- ask
+select origin.name, sum(cost) as sent from Shipment group by origin order by sent desc, name
+--- answer
+{"name": "text", "sent": "int"}
+["A", 1700]
+["D", 1700]
+["C", 1300]
+["B", 1100]
+--- ask
+select origin.name, sum(cost) as sent from Shipment group by origin order by sum(cost), name desc
+--- answer
+{"name": "text", "sent": "int"}
+["B", 1100]
+["C", 1300]
+["D", 1700]
+["A", 1700]
+--- ask
+select origin.name, sum(cost) as sent from Shipment group by origin order by -sent, name
+--- answer
+{"name": "text", "sent": "int"}
+["A", 1700]
+["D", 1700]
+["C", 1300]
+["B", 1100]
+
+=== A heading beats a field with the same name
+why: Here "cost" is the number upside down: -1, -2, -3. Sorted upwards that's 3, 2, 1. The real costs would give 1 and 2 first.
+reading: output-name-wins
+--- ask
+select number, -number as cost from Shipment where number < 4 order by cost
+--- answer
+{"number": "int", "cost": "int"}
+[3, -3]
+[2, -2]
+[1, -1]
+
+=== A heading beats a field inside a longer sort too
+why: In order by, cost is the heading, so cost + 1 is 0, -1 and -2 for shipments 1, 2 and 3. In the columns, cost is the field, so more is 501, 501 and 701. Sorting by more would put 3 last.
+reading: output-name-wins
+--- ask
+select number, -number as cost, cost + 1 as more from Shipment where number < 4 order by cost + 1
+--- answer
+{"number": "int", "cost": "int", "more": "int"}
+[3, -3, 701]
+[2, -2, 501]
+[1, -1, 501]
+
+=== A heading named after a small table
+why: Departures are A 3, B 2, C 1, D 1 and E 0. count(departures) in order by is the column itself.
+--- ask
+select name, count(departures) as departures from Warehouse order by count(departures) desc, name
+--- answer
+{"name": "text", "departures": "int"}
+["A", 3]
+["B", 2]
+["C", 1]
+["D", 1]
+["E", 0]
+
+=== Sort by a position is refused
+why: "order by 1" means the first column in SQL. Here it would sort by the number 1, which does nothing.
+reading: no-positions
+--- ask
+select number from Shipment order by 1
+--- refuse bad_sort
+--- ask
+select number from Shipment order by $n
+--- params
+{"n": 1}
+--- refuse bad_sort
+--- ask
+select count(*) from Shipment group by 1
+--- refuse bad_sort
+
+=== Select distinct can only sort by what's left
+why: A has shipments at 500 and 700, so "order by cost" has no single cost for A.
+--- ask
+select distinct origin.name from Shipment order by cost
+--- refuse distinct_order
+--- ask
+select distinct origin.name from Shipment order by origin.name desc
+--- answer
+{"name": "text"}
+["D"]
+["C"]
+["B"]
+["A"]
+--- ask
+select distinct cost from Shipment order by cost desc limit 2 offset 4
+--- answer
+{"cost": "int"}
+[500]
+[0]
+
+=== Repeats go before the limit
+why: The different origins are A, B, C and D. If the limit came first, A, A and A would leave one row.
+--- ask
+select distinct origin.name from Shipment order by name limit 3
+--- answer
+{"name": "text"}
+["A"]
+["B"]
+["C"]
+
+=== A row the limit would cut can still fail
+why: Shipment 7 costs 0, and columns are worked out before the limit applies.
+reading: errors-before-limit
+--- ask
+select 100 / cost as x from Shipment where number = 1 or number = 7 order by number limit 1
+--- refuse divide_by_zero
+
+=== A limit with no order can't hide a failure
+why: Either row could be the one that's kept, and one of them divides by zero. If the answer depended on which came first, the same request could work one day and fail the next.
+reading: errors-before-limit
+--- ask
+select 100 / cost as x from Shipment where number = 1 or number = 7 limit 1
+--- refuse divide_by_zero
+
+=== Rows that where drops can't fail
+why: Shipment 7 is gone before the division. 1100 / 1100 is 1.
+--- ask
+select 1100 / cost as x from Shipment where cost > 0 and number = 4
+--- answer
+{"x": "decimal"}
+["1"]
