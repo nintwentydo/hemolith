@@ -193,7 +193,7 @@ class Truth:
 
     def begin(self):
         self.db.execute("begin")
-        self.request = {"touched": {}, "gone": {}, "used": {}, "highest": {}, "moved": set()}
+        self.request = {"touched": {}, "gone": {}, "used": {}, "highest": {}, "moved": set(), "stirred": set()}
 
     def add(self, t, number, id, values):
         columns = self.encode(t, values)
@@ -204,6 +204,7 @@ class Truth:
         self.add(t, number, id, values)
         r = self.request
         r["touched"][t.number, number] = None
+        r["stirred"].add((t.number, number))
         r["used"].setdefault(t.number, set()).add(id)
         r["highest"][t.number] = number
         for index in t.unique_numbers:
@@ -223,6 +224,8 @@ class Truth:
         return now
 
     def note_moves(self, t, number, before, after):
+        if before != after:
+            self.request["stirred"].add((t.number, number))
         for names, index in zip(t.uniques, t.unique_numbers):
             if self.whole_key(t, names, before) != self.whole_key(t, names, after):
                 self.request["moved"].add((t.number, number, index))
@@ -347,8 +350,8 @@ class Truth:
         return [sorted(map(int, numbers.split(","))) for numbers, in found]
 
     def clashes(self):
-        """The clash to report is the first one in order of table, row and rule. "A row whose key changed" can be read three ways,
-        and only the choice between several clashes hangs on it, so each way's answer is right."""
+        """The clash to report is the first one in order of table, row and rule. "A row whose key changed" can be read a few ways,
+        and only the choice between several real clashes hangs on it, so each way's answer is right."""
         found = {}
         for t in self.shape.tables:
             for names, index in zip(t.uniques, t.unique_numbers):
@@ -358,7 +361,8 @@ class Truth:
         if not found:
             return []
         request, answers = self.request, []
-        ways = [lambda t, n, i: True, lambda t, n, i: (t.number, n, i) in request["moved"], self.is_different]
+        ways = [lambda t, n, i: True, lambda t, n, i: (t.number, n, i) in request["moved"], self.is_different,
+                lambda t, n, i: (t.number, n) in request["stirred"], lambda t, n, i: self.is_different_row(t, n)]
         for counts in ways:
             for t, number in self.here():
                 hits = [h for h in sorted(found.get((t.number, number), [])) if counts(t, number, h[0])]
@@ -378,6 +382,13 @@ class Truth:
             return (t.number, number, index) in self.request["moved"]
         names = t.uniques[t.unique_numbers.index(index)]
         return self.whole_key(t, names, before[1]) != self.whole_key(t, names, self.row(t, number)[2])
+
+    def is_different_row(self, t, number):
+        """Whether anything in a row isn't what it was when the request began."""
+        before = self.request["touched"][t.number, number]
+        if before is None or self.old:
+            return (t.number, number) in self.request["stirred"]
+        return before[1] != self.row(t, number)[2]
 
     def gone_ids(self, target):
         return [id for (n, _), id in self.request["gone"].items() if n == target.number]

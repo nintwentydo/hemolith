@@ -46,7 +46,7 @@ REQUIRED = {"answered by the reference too", "looks in the middle of a request",
                 "delete_blocked", "does_not_fit", "id_taken", "missing_row", "not_empty", "too_many_rows", "unique_clash"))}
 
 
-def attempt(options, seed, events=None, requests=0, shrinking=False):
+def attempt(options, seed, events=None, requests=0, shrinking=False, blind=False):
     """Runs one history. Gives the counts, the events, and what went wrong if anything did."""
     also = STORIES[seed][3] if seed in STORIES else ()
     folder = tempfile.mkdtemp(prefix=f"history-{seed}-", dir=options.folder)
@@ -61,7 +61,7 @@ def attempt(options, seed, events=None, requests=0, shrinking=False):
             if problems := script.ask("Check")["all"]:
                 raise Wrong(f"the full check found {problems}")
             return Counter({"scripts about requests that overlap": 1}), [], None
-        runner = Runner(program, folder + "/db", LAYERS[options.layer] | dict.fromkeys(also, True) | {"shrinking": shrinking}, seed,
+        runner = Runner(program, folder + "/db", LAYERS[options.layer] | dict.fromkeys(also, True) | {"shrinking": shrinking, "blind": blind}, seed,
                         Language())
         if events is None:
             Histories(random.Random(seed), runner).run(requests)
@@ -92,23 +92,29 @@ def kind(problem):
     return re.sub(r"[^a-z]+", " ", problem.lower())[:45]
 
 
-def shrink(options, seed, events, problem):
-    """Leaves out events for as long as the same difference is still there, or until time's up."""
+def shrink(options, seed, events, problem, run=map):
+    """Leaves out events for as long as the same difference is still there, or until time's up. With the `map` of a pool as `run`, it
+    tries several cuts at once."""
     want, size, stop = kind(problem), max(len(events) // 2, 1), time.monotonic() + options.shrink_seconds
-    while True:
-        at, shorter = 0, False
-        while at < len(events):
-            if time.monotonic() > stop:
-                return events, problem
-            trial = events[:at] + events[at + size:]
-            _, done, found = attempt(options, seed, trial, shrinking=True)
-            if found and kind(found) == want:
-                events, problem, shorter = done, found, True
-            else:
-                at += size
-        if size == 1 and not shorter:
-            return events, problem
-        size = max(size // 2, 1)
+    # What a finish says doesn't hang on reading everything back in between, and leaving that out is much faster.
+    blind = "Finish" in problem or "the request finished" in problem
+    while time.monotonic() < stop:
+        cuts = [events[:at] + events[at + size:] for at in range(0, len(events), size)]
+        found = next((x for x in run(still_wrong, [(options, seed, cut, want, blind) for cut in cuts]) if x), None)
+        if found:
+            events, problem = found
+            size = min(size, max(len(events) // 2, 1))
+        elif size == 1:
+            break
+        else:
+            size //= 2
+    return events, problem
+
+
+def still_wrong(job):
+    options, seed, events, want, blind = job
+    _, done, found = attempt(options, seed, events, shrinking=True, blind=blind)
+    return (done, found) if found and kind(found) == want else None
 
 
 def one(job):
@@ -138,7 +144,11 @@ def fault_path(options, seed):
 
 def replay(options):
     saved = json.loads(Path(options.replay).read_text())
-    _, events, problem = attempt(options, saved["seed"], saved["events"])
+    _, events, problem = attempt(options, saved["seed"], saved["events"], shrinking=True)
+    if problem and options.shorten:
+        with ProcessPoolExecutor(options.jobs) as pool:
+            events, problem = shrink(options, saved["seed"], events, problem, pool.map)
+        save(options, saved["seed"], events, problem)
     for event in events:
         print(json.dumps(event))
     print(f"\n{problem or 'Nothing is wrong with this history now.'}")
@@ -160,6 +170,7 @@ def main():
     parser.add_argument("--patience", type=int, default=120, help="how many seconds to wait for one answer")
     parser.add_argument("--stories", nargs="*", help="only these, or none if there's nothing after it")
     parser.add_argument("--replay")
+    parser.add_argument("--shorten", action="store_true", help="cut the replayed history down first, with every job helping")
     options = parser.parse_args()
     if options.replay:
         return replay(options)
