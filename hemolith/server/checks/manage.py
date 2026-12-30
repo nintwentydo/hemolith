@@ -24,6 +24,7 @@ import random
 import re
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -780,6 +781,105 @@ def sent_again(server):
     expect(works(server, "b", one), "the only password that was given out doesn't work")
     two, three = (root.manage("replace_password", user="b")["password"] for _ in range(2))
     expect(len({one, two, three}) == 3 and [works(server, "b", x) for x in (one, two, three)] == [False, False, True], "the last password isn't the one that works")
+    # It goes by the name, and undoes what someone else did since. That's why the README says to look first.
+    root.manage("create_user", user="c", roles=["r"])
+    root.manage("remove_user", user="c")
+    root.manage("create_user", user="c")
+    expect(root.manage("remove_user", user="c") == {"removed": ["c"]}, "removing c again didn't remove the new one")
+    for action in ("give_role", "take_role", "give_role"):
+        root.manage(action, user="b", role="r")
+    expect([u["roles"] for u in root.manage("list_users")["users"] if u["name"] == "b"] == [["r"]], "giving the role again didn't give it back")
+
+
+def cut_off(server, name, old, then, **fields):
+    """Sends `replace_password` for whoever sends it, and cuts the connection while that's being saved. `then` is how the save goes on."""
+    helper = server.client("helper")
+    helper.ask("disk h")
+    s = raw(server, name, old, json.dumps({"action": "replace_password", "user": name, **fields}).encode())
+    until = time.monotonic() + 20
+    while helper.value("letters"):
+        expect(time.monotonic() < until, "it never got to saving")
+        time.sleep(0.002)
+    # A reset, so nothing that the server sends can arrive any more.
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    s.close()
+    expect(works(server, name, old) and not ("password" in fields and works(server, name, fields["password"])), "the change showed before it was saved")
+    then(helper)
+    # This one can only have its turn once that one has ended, however it went.
+    got = tried(helper, "create_role", role="the next change")
+    expect(got in ({}, "name_taken", "not_saved"), f"the next change got {got}")
+
+
+def own_password_and_no_answer(server):
+    """What the README says an admin should do when no answer comes to replacing its own password. The connection is really cut, and
+    the save goes every way it can."""
+    root, good = server.client(), "a password that is long enough"
+    for user in ("me", "helper"):
+        server.passwords[user] = root.manage("create_user", user=user, kind="admin")["password"]
+    keep_upkeep_busy(root)
+    old, n = server.passwords["me"], 0
+
+    def again():
+        """Sends the change again with the old password."""
+        return tried(server.log_in("me", old), "replace_password", user="me", password=new)
+
+    def which():
+        return "new" if works(server, "me", new) else "", "old" if works(server, "me", old) else ""
+
+    disk = lambda letters: lambda helper: helper.ask(f"disk {letters}")
+    for how in ("y", "n", "f", "o", "w", "wN", "wN crash", "wN crash late"):
+        n += 1
+        new = f"{good} {n}"
+        cut_off(server, "me", old, disk(how.split()[0]), password=new)
+        if how == "y":
+            # It was saved, so there's nothing to send again.
+            expect(which() == ("new", "") and again() == "bad_login", f"after a save that worked, it's {which()}")
+        elif how in ("n", "f", "o", "w"):
+            # It wasn't, or the old one was put back. Then sending it again works.
+            expect(which() == ("", "old"), f"after {how}, it's {which()}")
+            expect(again() == {} and which() == ("new", ""), f"after {how}, sending it again left {which()}")
+        else:
+            # Nobody knows, and the server says so for as long as its disk fails.
+            expect(which() == ("", "old") and again() == "not_saved", f"after {how}, it's {which()}")
+            if how == "wN":
+                server.client("helper").ask("disk y")
+                expect(which() == ("", "old") and again() == {}, "once the disk worked, it couldn't be sent again")
+            else:
+                # The new one was on the disk after all, so a restart brings it. Someone may have tried it just before.
+                server.crash()
+                if how == "wN crash late":
+                    expect(again() == "bad_login", "the old one still works")
+                keep_upkeep_busy(server.client())
+            expect(which() == ("new", ""), f"after {how}, it's {which()} in the end")
+        old = new
+    # Sending it again while the first is still being saved: that one waits, and then the old password is no good any more.
+    new, got = good + " while it's being saved", []
+    second = threading.Thread(target=lambda: got.append(again()))
+
+    def meanwhile(helper):
+        second.start()
+        time.sleep(0.2)
+        helper.ask("disk y")
+
+    cut_off(server, "me", old, meanwhile, password=new)
+    second.join()
+    expect(got == ["bad_login"] and which() == ("new", ""), f"sending it again too soon got {got}, and it's {which()}")
+    # The same three steps, as the README has them, get there in the end while all of that is going on.
+    old, new = new, good + " by the steps"
+    cut_off(server, "me", old, disk("wN"), password=new)
+    for go in range(20):
+        if works(server, "me", new) or again() == {}:
+            break
+        expect(go < 19, "the README's steps never end")
+        if go == 1:
+            server.client("helper").ask("disk y")
+        time.sleep(0.05)
+    expect(which() == ("new", ""), f"after the README's steps it's {which()}")
+    # Without a password of its own choosing, there's no way back in without another admin.
+    old = new
+    cut_off(server, "me", old, disk("y"))
+    expect(which() == ("", ""), f"after a made-up password got lost, it's {which()}")
+    expect(works(server, "me", server.client("helper").manage("replace_password", user="me")["password"]), "another admin couldn't help")
 
 
 def given_up(server):
@@ -1556,13 +1656,13 @@ ONE_AT_A_TIME = {"reading_bytes_per_byte": 4096, "query_reading_bytes": 16 * MB,
 PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
-    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
+    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (own_password_and_no_answer, ["root"], PATIENT), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
     (databases_come_and_go, ["root"], {}), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (a_database_goes_during_a_list, ["root"], PATIENT), (a_list_is_from_one_moment, ["root"], PATIENT), (a_list_that_keeps_changing, ["root"], {"turn_wait_ms": 50}), (asked_before_they_left, ["root"], PATIENT), (lists_beside_changes, ["root"], PATIENT), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
+STAND_IN_ONLY = [own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
 
 
 def check_given(a, chosen):

@@ -405,6 +405,8 @@ MISTAKES = [
      "    if ready.wanted is .ListUsers { return", "    if ready.wanted is .ListUsers || ready.wanted is .ListDatabases { return", manage("asked before they left")),
     ("someone who was removed hears which names are taken since", S + "manage.blood",
      "    let _ = look_at(users) { s => try enter(s, ready) }?\n    check_new_name", "    check_new_name", manage("asked before they left")),
+    ("a new password works while nobody knows whether it's saved", S + "users.blood",
+     "        return .Err(Refusal { status: 500, error: e })\n", "        show(u, move next)\n        return .Err(Refusal { status: 500, error: e })\n", manage("own password and no answer")),
 
     # Managing: more on requests and databases
     ("a request to manage can't come in chunks", S + "connection.blood",

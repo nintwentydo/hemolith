@@ -239,7 +239,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | Action | Fields it needs | Fields it can have | What comes back | If you send it again |
 | --- | --- | --- | --- | --- |
 | `create_user` | `user` | `kind`, `roles`, `password` | `password`, unless you sent one | `name_taken` |
-| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. The last one works. |
+| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. The last one works. For your own password, see [below](#your-own-password). |
 | `remove_user` | `user` | | `removed`: the user's name, and those of everyone a manager made, who go with it | `unknown_user` |
 | `give_role` | `user`, `role` | | | the same |
 | `take_role` | `user`, `role` | | | the same |
@@ -327,11 +327,23 @@ curl -u 'keeper:PASSWORD' -H 'Content-Type: application/json' \
 
 ### If you don't hear back
 
-There's no `write_id` here, because keeping an answer would mean keeping a password. If an answer has `maybe_done`, or none comes, the change may have happened. **Send it again,** and the table above says what to expect if it had.
+There's no `write_id` here, because keeping an answer would mean keeping a password. If an answer has `maybe_done`, or none comes, the change may have happened.
 
+**If nobody else changes the same users, roles and databases, send it again.** The table above says what to expect if it had happened. Your own password is [different](#your-own-password).
+
+- **If someone else might, look at the lists first,** and only send what's still missing. A change goes by the name, so sending it again does it to whoever has that name by then. It can also undo what someone did since, such as giving back a role that was just taken away. It's safest if only one program looks after each name.
 - **`name_taken` after `create_user`:** the user may be yours from the first try. If nothing else makes users with that name, use `replace_password` to get a password that works.
 - **You may get `not_saved` for a while,** even for a list. The server doesn't know yet what's on its disk, so it can't give a sure answer. It keeps trying to find out.
-- **Sending a removal again is only safe if nobody has used the name again since.** Otherwise it removes the new one. If you aren't sure, look at the list first.
+
+### Your own password
+
+**Always choose it yourself, and keep both until you know which one works.** This is for admins, because nobody else can replace their own. If Hemolith makes it and the answer gets lost, nobody has the new one, and the old one may not work any more. Then only another admin can help.
+
+If you don't hear back:
+
+1. Try the new one, with any request. If it works, you're done.
+2. If it gets `bad_login`, send the change again with the old one.
+3. If that isn't confirmed either, wait a second and go back to 1. The first try may still have been going on, or the server may have started again and found it on its disk.
 
 ## Error codes
 
