@@ -172,6 +172,7 @@ priv fn copy_page<S: PageReader + std.Copy>(mut w: Write<S>, at: PageRef, level:
     let born = p.u64(8) ?? std.u64.MAX
     let right = if head_of(p) is .Some(h) { h.level == level } else { false }
     if !ok || !right || born >= w.number { fail damaged(at.page) }
+    bytes.put_u64_le(8, w.number)
     w.drafts[d.to_u64()].bytes = bytes
     let_go(mut w, at, born)
     d

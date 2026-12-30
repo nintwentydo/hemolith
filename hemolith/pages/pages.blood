@@ -42,6 +42,14 @@ pub enum Error {
     WriteStopped,
     /// A bulk load has to be given its keys in order, each one bigger than the last. `at` counts from 0.
     OutOfOrder { at: u64 },
+    /// The file doesn't start the way ours do.
+    NotHemolith,
+    /// The file is ours, but written in a format this version can't read.
+    OtherFormat { found: u32 },
+    /// The file is ours, but with pages of another size.
+    OtherPageSize { found: u32 },
+    /// The store's own bytes in a root slot can be at most `SLOT_EXTRA`.
+    ExtraTooLong { len: u64 },
 }
 
 /// A short name for each error that never changes, for programs to look at.
@@ -54,6 +62,10 @@ pub fn Error.code(e: Error) -> str {
         .Full => "file_full",
         .WriteStopped => "write_stopped",
         .OutOfOrder { .. } => "keys_out_of_order",
+        .NotHemolith => "not_a_hemolith_file",
+        .OtherFormat { .. } => "other_format_version",
+        .OtherPageSize { .. } => "other_page_size",
+        .ExtraTooLong { .. } => "root_extra_too_long",
     }
 }
 
@@ -71,6 +83,10 @@ impl Show for Error {
             .Full => s.push("the data file has reached its largest size"),
             .WriteStopped => s.push("this write already failed, so it can only be dropped"),
             .OutOfOrder { at } => s.push("entry $at isn't after the one before it, and a bulk load needs its keys in order"),
+            .NotHemolith => s.push("this isn't a Hemolith data file"),
+            .OtherFormat { found } => s.push("this file is in format $found, and this version of Hemolith reads format $FORMAT"),
+            .OtherPageSize { found } => s.push("this file has pages of $found bytes, and this version of Hemolith uses $PAGE"),
+            .ExtraTooLong { len } => s.push("a root slot was given $len extra bytes, and has room for $SLOT_EXTRA"),
         }
     }
 }

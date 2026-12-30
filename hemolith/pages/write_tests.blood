@@ -35,6 +35,10 @@ priv fn place_in(all: Vec<Pair>, key: [u8]) -> Spot {
     Spot { at: from, exact: false }
 }
 
+priv fn no_problems(found: Vec<Problem>) needs { std.test.Asserts } {
+    for p in found { std.test.fail_msg("$p") }
+}
+
 test "trees match a sorted list through puts and deletes, and an old state doesn't change" (seed: u64) {
     let t = std.rand.seeded(seed)
     provide { std.sys.MemFs } {
@@ -79,12 +83,14 @@ test "trees match a sorted list through puts and deletes, and an old state doesn
             let s = OnShelf { shelf: toy.shelf, file }
             let root = find_tree(s, toy.names, 5)?
             assert root.entries == all.len()
+            let held: Vec<(Root, u64)> = if old_names_number > 0 { [(old_names, old_names_number)] } else { [] }
+            no_problems(check_space(s, toy.space, toy.names, held))
             for p in all { assert get(s, root, p.key, mut out)?; assert out == p.val }
             let before = find_tree(s, old_names, 5)?
             assert before.entries == old.len()
             for p in old { assert get(s, before, p.key, mut out)?; assert out == p.val }
             if round % 5 == 2 {
-                if old.len() > 0 { assert toy.space.release(old_names_number) }
+                if old_names_number > 0 { assert toy.space.release(old_names_number) }
                 assert toy.space.hold(toy.number)
                 old_names_number = toy.number
                 old_names = toy.names
