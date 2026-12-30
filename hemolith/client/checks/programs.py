@@ -96,9 +96,10 @@ class Driver:
             except (ValueError, KeyError, TypeError):
                 said = None
             with self.lock:
-                found = self.waiting.pop(said, None)
-            if found:
-                found.put((line, now))
+                # A line for nobody says that something is wrong with the driver or the request, so everyone hears it.
+                found = [self.waiting.pop(said)] if said in self.waiting else list(self.waiting.values())
+            for one in found:
+                one.put((line, now))
         with self.lock:
             left, self.waiting = self.waiting, {}
         for one in left.values():
@@ -124,7 +125,10 @@ class Driver:
         if found is None:
             raise Stopped(self.why())
         try:
-            return Said(found[0].decode(), found[1] - started)
+            said = Said(found[0].decode(), found[1] - started)
+            if said.id != number or not isinstance(said.outcome, str):
+                raise ValueError("it isn't an answer to what was asked")
+            return said
         except ValueError as e:
             raise Stopped(f"The driver's line can't be read, because {e}: {found[0][:300]!r}") from None
 

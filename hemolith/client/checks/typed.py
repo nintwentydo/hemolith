@@ -421,7 +421,7 @@ class Scanner:
 
     def take(self, character):
         if self.next() != character:
-            raise Bad(f"expected {character!r} and found {self.text[self.at:self.at + 20]!r}")
+            raise Bad(f"expected {character!r}")
         self.at += 1
 
     def word(self, word):
@@ -434,7 +434,7 @@ class Scanner:
 
     def raw_string(self):
         if self.next() != '"':
-            raise Bad(f"expected text and found {self.text[self.at:self.at + 20]!r}")
+            raise Bad(f"expected text")
         while True:
             found = STRING.match(self.text, self.at)
             if found:
@@ -459,7 +459,7 @@ class Scanner:
             if (found is None or found.end() >= len(self.text) - 2) and self.more():
                 continue
             if found is None:
-                raise Bad(f"expected a number and found {self.text[self.at:self.at + 20]!r}")
+                raise Bad(f"expected a number")
             self.at = found.end()
             return found[0]
 
@@ -530,7 +530,7 @@ class Scanner:
         while True:
             self.at = SPACE.match(self.text, self.at).end()
             if self.at < len(self.text):
-                raise Bad(f"there's more after the end: {self.text[self.at:self.at + 20]!r}")
+                raise Bad("there's more after the end")
             if not self.more():
                 return
 
@@ -660,7 +660,7 @@ class Connection:
     """One TCP connection, with a deadline on every wait."""
 
     def __init__(self, host, port, until):
-        self.until, self.held, self.usable = until, b"", False
+        self.until, self.held, self.usable, self.last_piece = until, b"", False, b""
         try:
             self.socket = socket.create_connection((host, port), timeout=self.left(NotRun))
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -692,7 +692,8 @@ class Connection:
         """The next bytes, or nothing at the end."""
         try:
             self.socket.settimeout(self.left())
-            return self.socket.recv(PIECE)
+            self.last_piece = self.socket.recv(PIECE)
+            return self.last_piece
         except TimeoutError:
             raise Unsure("no_reply_in_time", "There was no reply in time") from None
         except OSError as e:
@@ -788,6 +789,7 @@ class Typed(small.Client):
 
     def __init__(self, port, name, password, timeout=15, host="127.0.0.1", database="shop"):
         super().__init__(port, name, password, timeout)
+        self.last = None            # The last connection, for whoever has to find out what went wrong.
         self.host, self.port, self.timeout, self.database, self.open_now = host, port, timeout, database, None
 
     def ask(self, query, parameters=None, **more):
@@ -829,7 +831,7 @@ class Reading:
         self.client, self.name = client, secrets.token_hex(16)
         head = (f"POST {path} HTTP/1.1\r\nHost: {client.host}:{client.port}\r\nAuthorization: {client.login}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nHemolith-Request: {self.name}\r\n\r\n")
-        self.connection = client.connection(until)
+        self.connection = client.last = client.connection(until)
         self.given, self.clean = 0, False
         try:
             self.begin(head.encode() + body)

@@ -8,13 +8,16 @@ fail, so the checks do notice. `histories.py --mistakes` runs all of them.
 """
 
 import json
+import os
 import random
 import re
 import secrets
 import sys
 import threading
 import time
+import traceback
 import uuid
+from decimal import Decimal
 
 import typed
 from typed import NotRun, Refused, Typed, Unsure
@@ -36,6 +39,10 @@ MISTAKES = {
     "trusts_500": "says that a write didn't happen when the server isn't sure",
     "rounds": "reads every number as a float",
     "loses_rows_before": "says that no rows were given when some were",
+    "shows_reply": "puts what it was sent in its error",
+    "loses_places": "drops the zeros at the end of a decimal",
+    "empty_is_missing": "takes empty text for a missing value",
+    "sorts_json": "reads JSON and writes it again",
 }
 
 AGAIN = {408, 502, 503, 504}
@@ -44,6 +51,15 @@ AGAIN = {408, 502, 503, 504}
 def unsure_after(e):
     """Whether a write may have happened, going by this refusal alone. A refusal without the mark isn't sure."""
     return e.error.get("maybe_done") is not False or e.code == "write_id_reused"
+
+
+# What some of the mistakes do to each value.
+CHANGES = {
+    "rounds": lambda v: int(float(v)) if type(v) is int else v,
+    "loses_places": lambda v: v.normalize() if type(v) is Decimal else v,
+    "empty_is_missing": lambda v: None if v == "" else v,
+    "sorts_json": lambda v: typed.Json(json.dumps(json.loads(v), sort_keys=True)) if type(v) is typed.Json else v,
+}
 
 
 class Ended(Exception):
@@ -112,6 +128,8 @@ class Stub:
                 except NotRun as e:
                     last, retry, after = Ended("no_answer", e.code, str(e), tries), True, 0
                 except Unsure as e:
+                    if self.mistake == "shows_reply":
+                        e = Unsure(e.code, f"{e}: {self_client.last.last_piece!r}")
                     last, retry, after = Ended("no_answer", e.code, str(e), tries, progress[0]), True, 0
                     maybe = maybe or writes and self.mistake != "cut_is_refusal"
                 pause = max(after, random.uniform(wait / 2, wait)) / 1000
@@ -147,8 +165,8 @@ class Stub:
                 if self.mistake != "short_answer":
                     raise
                 reading.changed = 0
-        if self.mistake == "rounds":
-            rows = [tuple(int(float(v)) if type(v) is int else v for v in row) for row in rows]
+        if self.mistake in CHANGES:
+            rows = [tuple(CHANGES[self.mistake](v) for v in row) for row in rows]
         return typed.Whole(reading.columns, rows if reading.columns is not None else None, reading.changed)
 
 
@@ -195,7 +213,12 @@ def main(args):
                 line = sys.stdin.readline()
             if not line:
                 return
-            said = line_for(stub, line)
+            try:
+                said = line_for(stub, line)
+            except BaseException:       # A thread that ends quietly would leave the check waiting.
+                traceback.print_exc()
+                sys.stderr.flush()
+                os._exit(3)
             with lock:
                 print(said, flush=True)
 

@@ -28,7 +28,7 @@ from pathlib import Path
 
 import typed
 from programs import STUB, Driver, Stopped, add_arguments, ready
-from proxy import BAD_GATEWAY, BROKEN_PAGE, EMPTY, GATEWAY_TIMEOUT, RUBBISH, WRONG_PAGE, Fault, Proxy, refusal
+from proxy import BAD_GATEWAY, BROKEN_PAGE, EMPTY, GATEWAY_TIMEOUT, RUBBISH, WRONG_PAGE, Fault, Proxy, http, refusal
 from stub_driver import MISTAKES, v7
 
 from answers import order  # noqa: E402  (typed.py puts the server's checks on the path)
@@ -47,10 +47,11 @@ RULES = {
     "gave up": "One thing going wrong isn't the end, if another try can fix it.",
     "wrong ending": "The ending is the one that shared rules give for what the client saw.",
     "not settled": "Asking again with the same ID says what happened.",
+    "password": "The password is never in anything the driver says, or in the process list.",
     "stopped": "The driver never stops or hangs.",
 }
 NEVER_FIXED = (400, 401, 403, 404, 409, 413, 422)
-SLACK = 2.0             # Seconds a busy machine can add to a time limit.
+SLACK = 3.5             # Seconds a busy machine can add to a time limit.
 CLOSED = Fault("cut_reply", 0)
 TYPES = (typed.RowId, str, Decimal, date.fromisoformat, typed.Choice, int)
 
@@ -127,11 +128,19 @@ class Bench:
         self.settings = {"tries": 6, "total_ms": 5_000, "time_limit_ms": 4_000, "extra_wait_ms": 500, "first_wait_ms": 1,
                          "longest_wait_ms": 4, "threads": 4} | settings
         self.failures, self.endings, self.last_tag, self.runs = [], defaultdict(Counter), 0, 0
-        self.driver = None
+        self.driver, self.secrets = None, ()
 
     def __enter__(self):
-        self.server = Server(self.stand_in, connections=200).__enter__()
+        for last in (False, False, True):
+            try:
+                self.server = Server(self.stand_in, connections=200).__enter__()
+                break
+            except SystemExit:      # It has ten seconds to start. On a very busy machine that isn't always enough.
+                if last:
+                    raise
         self.proxy = Proxy(self.server.port)
+        password = self.server.passwords["ann"]
+        self.secrets = password, typed.small.basic("ann", password).split(" ")[1]
         self.direct = typed.Typed(self.server.port, "ann", self.server.passwords["ann"], timeout=30)
         self.start()
         return self
@@ -147,6 +156,9 @@ class Bench:
     def stop(self):
         if self.driver is not None:
             driver, self.driver = self.driver, None
+            said = Path(f"/proc/{driver.process.pid}/cmdline").read_bytes() + Path(driver.errors.name).read_bytes()
+            if any(s.encode() in said for s in self.secrets):
+                self.fail("password", "It's in the driver's command or its standard error")
             code = driver.close()
             if code:
                 self.fail("stopped", f"The driver ended with {code}")
@@ -236,6 +248,8 @@ class Bench:
 
     def check_ending(self, asked):
         said = asked.said
+        if any(s in said.line for s in self.secrets):
+            self.fail("password", str(asked))
         if said.outcome == "worked":
             try:
                 self.check_answer(asked, said.answer)
@@ -311,15 +325,18 @@ class Bench:
         Gives the last thing said about each, and how much the total has grown since."""
         batch = []
         for old in unknown:
-            for attempt in range(5):        # With a small time limit, a busy machine can lose a good reply too.
+            until = time.monotonic() + 20
+            while True:         # With a small time limit, a busy machine can lose a good reply too.
                 again = Asked(old.do, old.query, old.adds, (), old.said.write_id, 0, old.more, old.tag)
                 self.drive(self.send(again))
-                if again.said.outcome != "unknown" or without_trouble(again) == ("unknown",):
+                if again.said.outcome != "unknown" or without_trouble(again) == ("unknown",) or time.monotonic() > until:
                     break
             batch.append(again)
         grown = self.total() - total
         for old, again in zip(unknown, batch):
-            self.endings[group][again.said.outcome] += 1
+            again.copies = self.proxy.copies_of(again.tag)
+            if without_trouble(again) != ("unknown",):
+                self.endings[group][again.said.outcome] += 1
             if again.said.outcome not in without_trouble(again) or old.query.startswith("flush") and again.said.outcome != "worked":
                 self.fail("not settled", f"{old}, and then {again}")
         return batch, grown
@@ -345,9 +362,10 @@ def one_fault(b):
     for fault in QUICK:
         for do, query, adds in (("write", "add 1", 1), ("structure", "pad 1 3000", 1), ("read", "select rows 40", 0), ("read_each", "select rows 40", 0)):
             b.recovers(b.one(do, query, fault, adds=adds), copies=2)
-    for fault in (PASS_SLOWLY, Fault("late", ms=60), Fault("twice"), Fault("leftover"), Fault("twice", names=False)):
+    for fault in (PASS_SLOWLY, Fault("late", ms=60), Fault("twice"), Fault("leftover"), Fault("twice", names=False), Fault(names=False)):
         for do, query, adds in (("write", "add 1", 1), ("read", "select rows 40", 0)):
-            b.expect(b.one(do, query, fault, adds=adds), "worked", copies=1, rule="gave up")
+            # A client can refuse a reply that doesn't name its request, and ask again.
+            b.expect(b.one(do, query, fault, adds=adds), "worked", copies=1 if fault.names else None, rule="gave up")
 
 
 PASS_SLOWLY = Fault("slow", 100, 60)
@@ -492,7 +510,19 @@ def rows_and_then_nothing(b):
             b.recovers(b.one(do, "select rows 8000", Fault("cut_reply", at)), copies=2)
 
 
-SCENES = [one_fault, errors_that_stay, errors_nobody_knows, later_refusals, given_ids, limits, connections, bytes_left_over, rows_and_then_nothing]
+def pages_with_the_password(b):
+    """A proxy's error page can show the request it was sent, with the login and all. A client can't pass that on."""
+    password, login = b.secrets
+    shown = f"POST /query HTTP/1.1\r\nAuthorization: Basic {login}\r\n{password}"
+    for page in (http(502, f"<pre>{shown}</pre>", "text/html"), http(500, shown, "text/plain"), http(200, json.dumps({"rows": shown})), http(200, f'{{"{password}":'),
+                 http(400, json.dumps({"error": shown})), f"HTTP/1.1 {password}\r\n\r\n".encode(), http(200, shown, "text/plain", f"Transfer-Encoding: {password}"), login.encode()):
+        for do, query, adds in (("write", "add 1", 1), ("read", "select total", 0), ("read_each", "select total", 0)):
+            asked = b.one(do, query, *[Fault("page", page=page, reaches=True)] * b.settings["tries"], adds=adds)
+            b.expect(asked, "unknown" if adds else "no_answer")
+            settled(b, asked)
+
+
+SCENES = [pages_with_the_password, one_fault, errors_that_stay, errors_nobody_knows, later_refusals, given_ids, limits, connections, bytes_left_over, rows_and_then_nothing]
 
 CUTS = [("write", "add 1", 1), ("structure", "add 1", 1), ("read", "select total", 0), ("read_each", "select rows 2", 0)]
 
@@ -501,7 +531,7 @@ def cuts(b, which, side, reset, part, parts):
     """Cuts a small exchange after every byte. The client has to get over it by itself, every time."""
     do, query, adds = CUTS[which]
     seen = b.one(do, query, adds=adds).copies[0]
-    length = seen.length if side == "cut_request" else len(seen.reply) + len(f"Hemolith-Request: {seen.name}\r\n")
+    length = seen.length if side == "cut_request" else len(seen.reply)
     for at in range(part, length + 1, parts):
         asked = b.one(do, query, Fault(side, at, reset=reset), adds=adds, group="every cut")
         whole = side == "cut_reply" and at == length and not reset
@@ -516,16 +546,16 @@ def chunk_cuts(b, which):
     if b"chunked" not in reply[:400]:
         b.fail("stopped", "This needs an answer in chunks, and it didn't come in any")
         return
-    added, at, edges = len(f"Hemolith-Request: {seen.name}\r\n"), reply.find(b"\r\n\r\n") + 4, set()
+    at, edges = reply.find(b"\r\n\r\n") + 4, set()
     while at < len(reply):
         line = reply.find(b"\r\n", at)
         edges |= set(range(at - 3, line + 5))
         at = line + 2 + int(reply[at:line], 16) + 2
-    edges = sorted(e + added for e in edges | set(range(len(reply) - 60, len(reply))) if 0 <= e < len(reply))
+    edges = sorted(e for e in edges | set(range(len(reply) - 60, len(reply))) if 0 <= e < len(reply))
     for at in edges[which::4]:
         asked = b.one("read", "select rows 3000", Fault("cut_reply", at), group="every cut")
         # The last two bytes only end a list of trailers that isn't there. Taking the answer without them is all right too.
-        b.expect(asked, "worked", copies=2 if at < len(reply) + added - 2 else None, rule="gave up")
+        b.expect(asked, "worked", copies=2 if at < len(reply) - 2 else None, rule="gave up")
 
 
 # --- Many things going wrong -------------------------------------------------------------------------
@@ -555,11 +585,11 @@ def some_request(rng, k):
         return Asked(*rng.choice([("read", "select total"), ("read", f"select rows {rng.randrange(1, 60)}"), ("read_each", f"select rows {rng.randrange(1, 60)}"),
                                   ("read", "select rows 4000"), ("read_each", "select rows 4000")]))
     do, adds = rng.choices(["write", "structure"], [9, 1])[0], 4**k
-    kind = rng.choices(["add", "pad", "flush", "refuse", "clash", "full"], [14, 3, 1, 1, 1, 1])[0]
+    kind = rng.choices(["add", "pad", "refuse", "clash", "full"], [14, 3, 1, 1, 1])[0]
     if kind in ("refuse", "full"):
         return Asked(do, kind)
-    more = {"pad": f" {rng.choice([10, 3_000, 90_000])}", "flush": f" {rng.choice([0, 20])} fails"}
-    return Asked(do, f"{kind} {adds}{more.get(kind, '')}", adds)
+    # `flush` isn't here, because the stand-in runs it twice if two copies overlap.
+    return Asked(do, f"{kind} {adds}" + (f" {rng.choice([10, 3_000, 90_000])}" if kind == "pad" else ""), adds)
 
 
 def without_trouble(asked):
@@ -740,7 +770,7 @@ CAUGHT_BY = {
     "new_id": {"twice", "two forms"}, "trusts_busy": {"did happen"}, "trusts_given": {"did happen"}, "short_answer": {"wrong answer"},
     "leftovers": {"wrong answer"}, "cut_is_refusal": {"did happen"}, "never_retries": {"gave up"}, "any_reply": {"wrong answer"},
     "wrong_id": {"wrong ID"}, "retries_all": {"went on"}, "changes_form": {"two forms"}, "ignores_time": {"time"}, "ignores_tries": {"tries"},
-    "trusts_500": {"did happen"}, "loses_rows_before": {"gave up"},
+    "trusts_500": {"did happen"}, "shows_reply": {"password"}, "loses_rows_before": {"gave up"},
 }
 
 

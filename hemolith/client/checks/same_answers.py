@@ -4,6 +4,7 @@
     same_answers.py                   with the Blood driver
     same_answers.py --driver stub     with the driver written in Python, which has to pass too
     same_answers.py --only odd        only the checks with this in their name
+    same_answers.py --mistakes        plants mistakes in the Python driver, and fails if nothing notices
 
 Values go to the stand-in and back through both clients, and are compared with what was sent. Then a small server
 sends answers that the stand-in never would. Both have to read the good ones the same, and refuse the bad ones.
@@ -26,7 +27,7 @@ from datetime import time as clock_time
 from decimal import Decimal
 
 import typed
-from programs import Driver, add_arguments, ready
+from programs import STUB, Driver, add_arguments, ready
 from typed import Choice, Json, RowId, Typed
 
 from answers import order
@@ -338,7 +339,7 @@ def cases():
     yield Case("an unknown field before changed", reply(SMALL.replace('"changed"', unknown + ',"changed"')), SMALL_READ)
     yield Case("an unknown field before complete", reply(SMALL.replace('"complete"', unknown + ',"complete"')), SMALL_READ)
     yield Case("an unknown field of a column", reply(SMALL.replace('"name":"cost"', '"new":[1,{"type":"int"}],"name":"cost"')), SMALL_READ)
-    yield Case("no request name", reply(SMALL), SMALL_READ, named=False)
+    yield Case("unclear: no request name", reply(SMALL), ("either", SMALL_READ), named=False)
     yield Case("other headers", reply(SMALL, 200, b"X-New:", b"x-other:   a b \t", b"Via: 1.1 proxy"), SMALL_READ)
     yield Case("a wait first", b"HTTP/1.1 100 Continue\r\n\r\n" + reply(SMALL), SMALL_READ)
     yield Case("chunks with extras", chunked(SMALL, 10, b";a=b"), SMALL_READ)
@@ -431,8 +432,9 @@ class OddServer:
                     case = self.cases[int(re.search(rb"select case (\d+)", held)[1])]
                     name = re.search(rb"(?i)hemolith-request: *([^\r\n]*)", held)
                     held, data = b"", case.reply
-                    if case.named and name and data.count(b"\r\n") and b"HTTP/1.1 100" not in data:
-                        first = data.find(b"\r\n")
+                    if case.named and name and data.startswith(b"HTTP/"):
+                        # It belongs in the last head, after any that only say to wait.
+                        first = data.find(b"\r\n", data.rfind(b"HTTP/1.1 ", 0, data.find(b"HTTP/1.1 2") + 9 if data.startswith(b"HTTP/1.1 100") else 9))
                         data = data[:first] + b"\r\nHemolith-Request: " + name[1] + data[first:]
                     if case.pieces:
                         for i in range(0, len(data), case.pieces):
@@ -482,28 +484,50 @@ def check_odd_answers(command, folder, only):
     return both, unclear
 
 
+def check(stand_in, command, folder, only=None, seed=1):
+    """Everything, or what `only` says. Gives the failures, how much was compared, and the replies that the page leaves open."""
+    failures, count, unclear = [], Counter(), []
+    if only in (None, "values", "shapes"):
+        with Server(stand_in) as server:
+            both = Both(server.port, server.passwords["ann"], command, folder)
+            if only != "shapes":
+                check_values(both, random.Random(seed))
+            if only != "values":
+                check_shapes(both, random.Random(seed))
+            both.close()
+            failures += both.failures
+            count += both.count
+    if only not in ("values", "shapes"):
+        both, unclear = check_odd_answers(command, folder, None if only == "odd" else only)
+        failures += both.failures
+        count += both.count
+    return failures, count, unclear
+
+
+# Mistakes in stub_driver.py, and which part has to notice each.
+CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_arguments(parser)
     parser.add_argument("--only", metavar="WORDS", help="`values`, `shapes`, `odd`, or part of the name of an odd reply")
     parser.add_argument("--seed", type=int, default=1)
-    options = parser.parse_args()
-    started, failures, count, unclear = time.monotonic(), [], Counter(), []
+    parser.add_argument("--mistakes", action="store_true", help="check that planted mistakes are noticed")
+    options, started = parser.parse_args(), time.monotonic()
+    if options.mistakes:
+        options.driver = "stub"
     with ready(options) as (stand_in, command, folder):
-        if options.only in (None, "values", "shapes"):
-            with Server(stand_in) as server:
-                both = Both(server.port, server.passwords["ann"], command, folder)
-                if options.only != "shapes":
-                    check_values(both, random.Random(options.seed))
-                if options.only != "values":
-                    check_shapes(both, random.Random(options.seed))
-                both.close()
-                failures += both.failures
-                count += both.count
-        if options.only not in ("values", "shapes"):
-            both, unclear = check_odd_answers(command, folder, None if options.only == "odd" else options.only)
-            failures += both.failures
-            count += both.count
+        if options.mistakes:
+            missed = 0
+            for mistake, only in CAUGHT_BY.items():
+                failures, _, _ = check(stand_in, [*STUB, "--mistake", mistake], folder, only)
+                # Only the driver has the mistake, so the client in typed.py has to come out clean.
+                good = failures and not any(f.startswith("Python") for f in failures)
+                missed += not good
+                print(f"{'✓' if good else '✗'} {mistake}: {len(failures)} failures, such as {failures[0][:160] if failures else 'none'}", flush=True)
+            return 1 if missed else 0
+        failures, count, unclear = check(stand_in, command, folder, options.only, options.seed)
     print("Checked: " + ", ".join(f"{n:,} {what}" for what, n in count.items()))
     if unclear:
         print("\nThe page doesn't settle these. Either is fine, as long as the value is right:")
