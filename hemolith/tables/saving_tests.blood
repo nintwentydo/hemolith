@@ -194,7 +194,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
 }
 
 @derive(Copy)
-priv enum Caller { Saves { id: u64 }, Settles, Begins, Refuses }
+priv enum Caller { Saves { id: u64 }, Looks, Settles, Begins, Refuses }
 
 /// One caller with a session of its own. It opens `begun` once its request has begun, then waits for `go`. One that has to wait for the
 /// turn opens `begun` just before it does.
@@ -227,6 +227,7 @@ priv fn call_in(schema: hemolith.schema.Schema, who: Caller, begun: std.sync.Lat
         // Nothing reads from before it now, whatever the answer was.
         return
     }
+    if who is .Looks { return save_it()? }
     hemolith.run.Changes.undo()
     if who is .Settles { hemolith.run.Changes.settle()? }
 }
@@ -236,7 +237,7 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
         {
             let db = database_of([new_table("T", [int_field("n")], [], .None)])?
             defer db.close()
-            let (b_begun, c_begun, d_begun, any) = (std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1))
+            let (b_begun, c_begun, d_begun, look, any) = (std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1))
             let (at_once, go, waiting) = (std.sync.Latch.new(0), std.sync.Latch.new(1), std.sync.Latch.new(2))
             Shaker.plan(1, false)
             Shaker.hold()
@@ -245,12 +246,15 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
                 // The first is held in the middle of its flush.
                 let a = fork { call(db, .Saves { id: 1 }, any, at_once) }
                 Shaker.wait_for_hold()
-                // Two that wait for the next flush. One has a row to save, and one only wants to know that what it read is safe.
+                // Three that wait for the next flush. One has a row to save, and the others only want to know that what they read is
+                // safe: one changed nothing, and one was undone.
                 let b = fork { call(db, .Saves { id: 2 }, b_begun, at_once) }
                 b_begun.wait()
                 let c = fork { call(db, .Settles, c_begun, at_once) }
                 c_begun.wait()
-                // One that has the turn, and keeps it until those three have their answers.
+                let l = fork { call(db, .Looks, look, at_once) }
+                look.wait()
+                // One that has the turn, and keeps it until those four have their answers.
                 let d = fork { call(db, .Saves { id: 3 }, d_begun, go) }
                 d_begun.wait()
                 // And two that wait for the turn.
@@ -258,14 +262,14 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
                 let f = fork { call(db, .Refuses, waiting, at_once) }
                 waiting.wait()
                 Shaker.let_go()
-                for t in [a.join_ok(), b.join_ok(), c.join_ok()] { answers.push(t) }
+                for t in [a.join_ok(), b.join_ok(), c.join_ok(), l.join_ok()] { answers.push(t) }
                 go.count_down()
                 for t in [d.join_ok(), e.join_ok(), f.join_ok()] { answers.push(t) }
             }
-            assert answers.view_of()[..3] == [Told.Maybe, .Maybe, .Maybe]
+            assert answers.view_of()[..4] == [Told.Maybe, .Maybe, .Maybe, .Maybe]
             // This one was only handed over after the store had stopped, so either answer is true.
-            assert answers[3] != .Saved
-            assert answers.view_of()[4..] == [Told.NotSaved, .NotSaved]
+            assert answers[4] != .Saved
+            assert answers.view_of()[5..] == [Told.NotSaved, .NotSaved]
             // It stays like that until the database is opened again.
             assert call(db, .Begins, any, at_once) == .NotSaved
         }

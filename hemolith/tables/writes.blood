@@ -129,7 +129,7 @@ fn insert_row(m: Here, plan: Plan, mut d: Desk, table: u32, id: Option<std.Uuid>
         .None => make_id(m, mut d, table)?,
     }
     let number = take_number(m, mut d, table)?
-    fill_pointers(m, plan, mut d, t, number, own, row, false)?
+    fill_pointers(m, plan, mut d, t, number, row, false)?
     d.new.clear()
     d.new.push_bytes(row)
     push_tail(mut d.new, d.pointers, own)
@@ -203,7 +203,7 @@ priv fn take_number(m: Here, mut d: Desk, table: u32) -> u64 needs { std.sys.Fs 
 /// Finds the row number of everything a row points at, for `d.pointers`. A target that isn't there goes on the pending list.
 ///
 /// With `has_old`, `d.old` is the row as it's saved now, and a reference that hasn't changed isn't looked up again.
-priv fn fill_pointers(m: Here, plan: Plan, mut d: Desk, t: u64, number: u64, id: std.Uuid, bytes: [u8], has_old: bool) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn fill_pointers(m: Here, plan: Plan, mut d: Desk, t: u64, number: u64, bytes: [u8], has_old: bool) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     d.pointers.clear()
     if plan.tables[t].references.is_empty() { return }
     let table = plan.tables[t].number
@@ -215,12 +215,9 @@ priv fn fill_pointers(m: Here, plan: Plan, mut d: Desk, t: u64, number: u64, id:
         let target = reference_of(row, part, number) catch { e => fail .Failed(e) }
         let .Some(to) = target else { continue }
         let kept: u64 = if has_old && is_same_target(d.old, part, to) { pointer_of(before, part.slot) } else { 0 }
-        if kept != 0 && !d.work.is_gone(to.table, kept) {
+        // If that row has gone, `finish` finds the entry that still points at it, and refuses.
+        if kept != 0 {
             d.pointers.push(Pointer { slot: part.slot, number: kept })
-            continue
-        }
-        if to.table == table && to.id == id {
-            d.pointers.push(Pointer { slot: part.slot, number })
             continue
         }
         let target_table = table_for(plan, to.table)?
@@ -303,7 +300,7 @@ fn update_row(m: Here, plan: Plan, mut d: Desk, table: u32, number: u64, row: [u
     if !load_old(m, mut d, t, RowKey { table, number })? { fail refused("no_such_row", number) }
     let .Some(saved) = open_saved(d.old) else { fail .Failed(damaged_row(number)) }
     let id = saved.id
-    fill_pointers(m, plan, mut d, t, number, id, row, true)?
+    fill_pointers(m, plan, mut d, t, number, row, true)?
     replace_row(m, plan, mut d, RowKey { table, number }, .Some(row))?
     d.work.has_inserts = true
 }
@@ -414,7 +411,7 @@ priv fn clear_references(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap
         let bytes = without(plan.tables[t], plan.schema, d.old, row.number, slots.get_cloned(key) ?? []) catch { e => fail .Failed(e) }
         let .Some(saved) = open_saved(d.old) else { fail .Failed(damaged_row(row.number)) }
         let id = saved.id
-        fill_pointers(m, plan, mut d, t, row.number, id, bytes, true)?
+        fill_pointers(m, plan, mut d, t, row.number, bytes, true)?
         replace_row(m, plan, mut d, key, .Some(bytes))?
         cleared.push(row)
     }

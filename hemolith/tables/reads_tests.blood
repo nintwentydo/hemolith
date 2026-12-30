@@ -1,0 +1,91 @@
+/// Reads and deletes that go through more entries than are copied out of a tree at a time. See `Trees.walk`.
+namespace hemolith.tables
+
+/// This many rows point at the same one. It takes several parts, and `targets` jumps over some of them.
+priv const MANY: u64 = 700
+
+/// What row `i` has in its index. No two rows have the same.
+priv fn mixed_up(i: u64) -> u64 { i * 97 % 709 }
+
+/// Reads everything there is, with one call for each thing. The last row is the only one that points at 4.
+priv fn read_it_all(schema: hemolith.schema.Schema) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let (p, c) = (number_of_table(schema, "P"), number_of_table(schema, "C"))
+    let all: Vec<u64> = [i for i in 1..=MANY + 1]
+    let rows = hemolith.run.RowBatch.new()
+    rows.reset(MANY + 1, 10_000_000)
+    assert !hemolith.run.Rows.scan(c, .None, mut rows)?
+    assert [rows.number(i) for i in 0..rows.len()] == all
+
+    let .Some(t) = schema.table_named("C") else { assert false; return }
+    let in_order = all.clone()
+    in_order.sort_by { a, b => mixed_up(a).cmp(mixed_up(b)) }
+    let numbers = hemolith.run.NumberBatch.new()
+    for backwards in [false, true] {
+        let place = hemolith.run.Place {}
+        numbers.reset(MANY + 1)
+        assert !hemolith.run.Rows.range(t.indexes[0].number, everything(), backwards, mut place, mut numbers)?
+        assert numbers.numbers() == in_order.view_of()
+        in_order.reverse()
+    }
+
+    for (field, target) in [("stays", 1u64), ("goes", 2), ("clears", 3)] {
+        numbers.reset(MANY)
+        assert !hemolith.run.Rows.links(index_of(schema, "C", field), hemolith.run.RowAt { table: p, number: target }, .None, mut numbers)?
+        assert numbers.numbers() == all.view_of()[..MANY]
+        numbers.reset(MANY)
+        assert !hemolith.run.Rows.targets(index_of(schema, "C", field), p, .None, mut numbers)?
+        assert numbers.numbers() == [target, 4]
+    }
+}
+
+test "reads: one call can go through hundreds of entries, and a delete finds every row that points at it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("C", [int_field("n"), ref_field("stays", ["P"], .Restrict), ref_field("goes", ["P"], .Cascade), ref_field("clears", ["P"], .SetNull)], [], .None),
+            new_index("C", ["n"]),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1u64..=4 { let _ = put_row(schema, "P", i, [])? }
+                for i in 1..=MANY + 1 {
+                    let to: [u64; 3] = if i > MANY { [4, 4, 4] } else { [1, 2, 3] }
+                    let _ = put_row(schema, "C", 1000 + i, [("n", .Int(mixed_up(i).to_i64())), ("stays", ref_to(p, to[0])), ("goes", ref_to(p, to[1])), ("clears", ref_to(p, to[2]))])?
+                }
+                // Once through the write, and once from what was saved.
+                read_it_all(schema)?
+                save_it()?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let c = number_of_table(schema, "C")
+        provide { Tables.Stored(m) } {
+            read_it_all(schema)?
+            begin_now()?
+            let _ = remove(schema, "P", [1], 1)?
+            let first = [uid(1000 + i) for i in 1u64..=5]
+            assert (try save_it()) is .Err(.DeleteBlocked(all)) && all.len() == 1 && all[0].table == c && all[0].count == MANY && all[0].first == first
+            hemolith.run.Changes.undo()
+
+            begin_now()?
+            assert remove(schema, "P", [3], MANY + 1)? == [i for i in 1..=MANY]
+            hemolith.run.Changes.undo()
+
+            begin_now()?
+            assert remove(schema, "P", [2], MANY + 1)?.is_empty()
+            assert rows_text(schema, "C")? == ["701 n=${mixed_up(701)} stays=4 goes=4 clears=4"]
+            save_it()?
+        }
+        check_database(db)?
+    }
+}
