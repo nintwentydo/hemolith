@@ -1,0 +1,24 @@
+/// What a refusal says has to fit what it's marked as.
+namespace hemolith.engine
+
+priv fn a_refusal(kind: hemolith.run.Error.Kind, maybe_done: bool) -> hemolith.wire.Error {
+    let e = hemolith.run.Error { kind: kind.clone(), at: .None, message: "What run said.", blockers: [], hidden_blockers: false, maybe_done }
+    refused(e, "select 1", .None)
+}
+
+test "when nobody knows whether a write was saved, the reply never says that nothing changed" {
+    let kinds: Vec<hemolith.run.Error.Kind> = [.Storage("database_stopped"), .Storage("disk_full"), .Storage("write_too_large"), .Storage("maybe_saved"), .SchemaChanged, .TimeLimit]
+    for kind in kinds {
+        let e = a_refusal(kind, true)
+        assert e.maybe_done()
+        assert e.message == "What run said."
+        assert e.kind == .Broken
+    }
+}
+
+test "a database that stopped before the write is worth another try" {
+    let e = a_refusal(.Storage("database_stopped"), false)
+    assert !e.maybe_done()
+    assert e.code == "database_unavailable"
+    assert e.kind == .Busy
+}

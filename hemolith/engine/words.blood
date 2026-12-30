@@ -104,9 +104,9 @@ priv fn unreadable(e: hemolith.query.Error) -> hemolith.wire.Error {
 
 /// A refusal from `run`, in the form that's sent. `text` is the request's own.
 priv fn refused(e: hemolith.run.Error, text: str, row_limit: Option<u64>) -> hemolith.wire.Error {
-    let r = in_other_words(e, row_limit)
-    if e.at is .Some(span) { r = r.with_position(place(text, span)) }
-    if e.maybe_done { r.with_maybe_done() } else { r }
+    // `run` says what to do now. The words for the same trouble before a write would be wrong, because they say that nothing changed.
+    let r = if e.maybe_done { hemolith.wire.Error.new(.Broken, e.code(), e.message).with_maybe_done() } else { in_other_words(e, row_limit) }
+    if e.at is .Some(span) { r.with_position(place(text, span)) } else { r }
 }
 
 priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolith.wire.Error {
