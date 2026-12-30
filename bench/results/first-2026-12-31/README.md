@@ -332,3 +332,56 @@ Nothing here has been timed yet.
 - Neo4j Community 2026.11: everything
 - PostgreSQL 18: everything
 - SQLite 3.55: everything
+
+## Mistakes made on purpose
+
+`bench.py plant` makes each one, on the tiny data, and says whether the check noticed.
+
+| Mistake | Database | Check | Noticed? |
+| --- | --- | --- | --- |
+| nothing (the same check, with no mistake) | neo4j | the oracle's marking staying quiet | yes |
+| one wrong answer in 90 | neo4j | the oracle's marking | yes |
+| ties go to the lowest ID, not the highest | neo4j | the oracle's marking | yes |
+| friendships made exactly on the date left out | neo4j | the oracle's marking | yes |
+| friendships made up to a day too early let in | neo4j | the oracle's marking | yes |
+| one wrong answer in 90 | neo4j | comparing every timed answer | yes |
+| an order accepted without enough stock | neo4j | comparing every timed answer | yes |
+| a write reported but never sent | neo4j | counts after the run | yes |
+| an order that lost its lines | neo4j | counts after the run | yes |
+| lines saved with the wrong product | neo4j | counts after the run | yes |
+| a status change reported but never sent | neo4j | counts after the run | yes |
+| a server timed before it was warm | neo4j | speeds while settling | yes |
+| another program on the server's cores | neo4j | CPU used by others | yes |
+| a client with no spare CPU | neo4j | client CPU | yes |
+| a container that may swap | neo4j | the caps read back from Linux | yes |
+| nothing (the same check, with no mistake) | postgres | the oracle's marking staying quiet | yes |
+| one wrong answer in 90 | postgres | the oracle's marking | yes |
+| ties go to the lowest ID, not the highest | postgres | the oracle's marking | yes |
+| friendships made exactly on the date left out | postgres | the oracle's marking | yes |
+| friendships made up to a day too early let in | postgres | the oracle's marking | yes |
+| one wrong answer in 90 | postgres | comparing every timed answer | yes |
+| an order accepted without enough stock | postgres | comparing every timed answer | yes |
+| a write reported but never sent | postgres | counts after the run | yes |
+| an order that lost its lines | postgres | counts after the run | yes |
+| lines saved with the wrong product | postgres | counts after the run | yes |
+| a status change reported but never sent | postgres | counts after the run | yes |
+| a server timed before it was warm | postgres | speeds while settling | yes |
+| another program on the server's cores | postgres | CPU used by others | yes |
+| a client with no spare CPU | postgres | client CPU | yes |
+| a container that may swap | postgres | the caps read back from Linux | yes |
+| saving turned off | postgres | counting flushes | yes |
+| nothing (the same check, with no mistake) | sqlite | the oracle's marking staying quiet | yes |
+| one wrong answer in 90 | sqlite | the oracle's marking | yes |
+| ties go to the lowest ID, not the highest | sqlite | the oracle's marking | yes |
+| friendships made exactly on the date left out | sqlite | the oracle's marking | yes |
+| friendships made up to a day too early let in | sqlite | the oracle's marking | yes |
+| one wrong answer in 90 | sqlite | comparing every timed answer | yes |
+| an order accepted without enough stock | sqlite | comparing every timed answer | yes |
+| a write reported but never sent | sqlite | counts after the run | yes |
+| an order that lost its lines | sqlite | counts after the run | yes |
+| lines saved with the wrong product | sqlite | counts after the run | yes |
+| a status change reported but never sent | sqlite | counts after the run | yes |
+| a server timed before it was warm | sqlite | speeds while settling | yes |
+| another program on the server's cores | sqlite | CPU used by others | yes |
+| a container that may swap | sqlite | the caps read back from Linux | yes |
+| saving turned off | sqlite | counting flushes | yes |
