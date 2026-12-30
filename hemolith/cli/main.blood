@@ -87,13 +87,13 @@ priv struct Usage { priv text: str }
 priv fn usage(text: str) -> Usage { Usage { text: text.clone() } }
 
 pub fn main()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads } {
     let code = provide { std.tasks.PoolTasks } { start() catch { e => { say(e.text); WRONG_USAGE } } }
     if code != 0 { std.sys.Process.exit(code) }
 }
 
 priv fn start() -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Usage } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
     refuse_a_password(std.os.args())?
     let read = try cli.try_parse_env_as<Command>("hemolith-cli", "")
     match move read {

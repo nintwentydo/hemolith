@@ -32,8 +32,9 @@ priv fn moves(at: std.sync.Atomic<u32>, from: u32, to: u32) -> bool {
 
 /// Sends a write, and keeps watch for Ctrl-C and for being told to end. `o` is for saying how to send it again.
 priv fn send_watched(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, o: Connection, source: Source) -> Ended
-    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     let at = std.sync.Atomic.new(SENDING)
+    if !has_second_thread() { return send_write(db, ask, structure, o.format, source, at) }
     // Before the thread starts, so that it leaves these signals to this one.
     let opened = try start_watching()
     let watch = match move opened { .Ok(w) => move w, .Err(_) => return send_write(db, ask, structure, o.format, source, at) }
@@ -64,6 +65,17 @@ priv fn send_watched(db: hemolith.client.Client, ask: hemolith.client.Ask, struc
     // In the shell there may be more to come, and it's been told to end. This does what the signal would have.
     if leaving is .Some(signal) { std.sys.Process.kill(std.sys.Process.pid().to_u64(), if signal is .Term { 15 } else { 2 }) ?? () }
     ended
+}
+
+/// Whether the write can have a thread of its own. The system may refuse one, such as at a limit on processes.
+/// The write would then run in this thread, and nothing would look at the signals until it ended.
+priv fn has_second_thread() -> bool needs { std.sys.Threads, std.tasks.Tasks } {
+    // It's also 1 on a machine with one CPU, and that can still start a thread.
+    if std.tasks.Tasks.width() > 1 { return true }
+    match std.sys.Thread.spawn(0u8, std.sys.Thread.Options {}, { move n => n }) {
+        .Ok(thread) => { let _ = std.sys.Thread.join(move thread); true },
+        .Err(_) => false,
+    }
 }
 
 priv fn start_watching() -> Watch needs { std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {

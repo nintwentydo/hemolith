@@ -7,7 +7,7 @@ priv const HELP: str = "End a request with ; at the end of a line. It can take s
 priv struct Unsettled { priv query: str, priv id: std.Uuid }
 
 priv fn run_shell(o: ShellOptions) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Usage } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
     let limit = read_time_limit(o.connection)?
     let db = connect(o.connection)?
     defer hemolith.client.Client.close(move db)
@@ -59,7 +59,7 @@ priv fn run_shell(o: ShellOptions) -> u8
 
 /// Sends a request. If nobody knows how it ended, `again` can ask.
 priv fn send_typed(db: hemolith.client.Client, ask: hemolith.client.Ask, o: Connection, mut unsettled: Option<Unsettled>) -> u8
-    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     let query = ask.query.clone()
     let was_again = ask.write_id.is_some()
     let lost: Option<std.Uuid> = .None

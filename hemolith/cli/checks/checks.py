@@ -556,6 +556,23 @@ def wait_until(ready, seconds=20):
 
 
 @check
+def ctrl_c_works_with_few_threads(b):
+    """With one CPU it's the same as ever. If no thread can start, it ends without a word, but it still ends."""
+    one_cpu = ["taskset", "-c", str(min(os.sched_getaffinity(0)))]
+    for before, codes in ((one_cpu, (4,)), (["bash", "-c", 'ulimit -u 1; exec "$@"', "bash"], (4, -signal.SIGINT))):
+        ends(b.run("run", "change 1"), 0)
+        for ask, stdin in ((["run", "add 1"], b""), (["shell"], b"add 1;\n")):
+            server = hostile.Server(hostile.silent)
+            p = subprocess.Popen([*before, b.tool, *ask, "--password-file", b.other], env=b.env(server.port), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p.stdin.write(stdin)
+            p.stdin.flush()
+            wait_until(lambda: server.seen)
+            p.send_signal(signal.SIGINT)
+            said = p.communicate(timeout=10)[1].decode()
+            assert p.returncode in codes and ("Write ID: " in said) == (p.returncode == 4), (before, p.returncode, said)
+
+
+@check
 def a_write_with_an_answer_is_known_to_have_happened(b):
     """Its answer doesn't fit in the pipe, and nobody reads that, so the tool is stopped while it writes."""
     rows = b",".join(b'["%d","%s"]' % (i, b"x" * 1000) for i in range(1000))

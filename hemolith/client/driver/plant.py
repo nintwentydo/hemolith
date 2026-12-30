@@ -251,6 +251,8 @@ MISTAKES = [
      "    defer { std.sys.Signals.close(move watching) ?? () }\n    let p = new_printer(o.format, false, source)\n", tool("ctrl c anywhere else")),
     ("a stopped write waits for the server", C + "stop.blood",
      "std.sys.Process.exit(say_stopped(ask, o, source))", "let _ = say_stopped(ask, o, source)", tool("a stopped write ends at once")),
+    ("nobody looks at the signals if there's only one thread", C + "stop.blood",
+     "if !has_second_thread() {", "if false {", tool("ctrl c works with few threads")),
     ("an answer that came isn't taken into account", C + "run.blood",
      "if !moves(at, SENDING, HAPPENED) {", "if false {", tool("a write with an answer")),
     ("a stopped shell's command loses its backslashes", C + "stop.blood",
