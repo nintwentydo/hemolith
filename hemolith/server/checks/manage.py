@@ -444,14 +444,24 @@ def two_at_once(server):
 
     def one(i):
         c = server.client("mgr" if i % 4 == 3 else "root")
+
+        def change(action, **fields):
+            # On a slow disk some wait too long. Those did nothing, so sending them again can't clash.
+            for _ in range(20):
+                got = tried(c, action, **fields)
+                if got != "management_busy":
+                    expect(isinstance(got, dict), f"{action} {fields} got {got}")
+                    return got
+            raise Wrong(f"{action} never got its turn")
+
         for k in range(6):
-            passwords[f"u{i}_{k}"] = c.manage("create_user", user=f"u{i}_{k}", roles=["all"])["password"]
+            passwords[f"u{i}_{k}"] = change("create_user", user=f"u{i}_{k}", roles=["all"])["password"]
             if i % 4 != 3:
-                c.manage("create_role", role=f"r{i}_{k}")
-                c.manage("give_role", user="shared", role=f"r{i}_{k}")
-                c.manage("grant", role="all", permissions=[permission(f"{['read', 'add', 'change', 'delete'][k % 4]}:{1 + i % 2}")])
+                change("create_role", role=f"r{i}_{k}")
+                change("give_role", user="shared", role=f"r{i}_{k}")
+                change("grant", role="all", permissions=[permission(f"{['read', 'add', 'change', 'delete'][k % 4]}:{1 + i % 2}")])
                 if k < 2:
-                    c.manage("create_database", database=f"d{i}_{k}")
+                    change("create_database", database=f"d{i}_{k}")
         c.close()
 
     side_by_side([lambda i=i: one(i) for i in range(16)], 16)

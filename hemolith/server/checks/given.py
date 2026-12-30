@@ -57,9 +57,11 @@ class Given:
             root.manage("create_user", user=keeper[0], kind="admin", password=keeper[1])
         self.admins = [keeper, *self.admins]
         root = self.log_in(*keeper)
+        # A manager takes the users it made with it.
+        gone = {keeper[0]}
         for user in root.manage("list_users")["users"]:
-            if user["name"] != keeper[0]:
-                root.manage("remove_user", user=user["name"])
+            if user["name"] not in gone:
+                gone.update(root.manage("remove_user", user=user["name"])["removed"])
         for role in root.manage("list_roles")["roles"]:
             root.manage("remove_role", role=role["name"])
         for database in root.manage("list_databases")["databases"]:
