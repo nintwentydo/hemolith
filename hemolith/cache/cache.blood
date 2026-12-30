@@ -76,6 +76,9 @@ pub struct Stats {
 }
 
 pub const MOST_SEATS: u64 = 4096
+/// How many times to check whether the mutex is free before joining the queue for it. Nobody holds it for long, and Blood's
+/// queue puts a thread to sleep, which takes longer than most waits.
+priv const PATIENCE: u64 = 500
 /// One page has to be able to wait for the file while another is being read.
 priv const LEAST_FRAMES: u64 = 2
 /// `hemolith.pages.read` makes three buffers of a page each when it goes to the file, one of them inside Blood's own file
@@ -154,6 +157,9 @@ pub fn Cache.stats<S: Steps + std.Shareable>(c: Cache<S>) -> Stats {
 @inline
 fn Cache.locked<S: Steps + std.Shareable, R>(c: Cache<S>, body: (mut Books) -> R from { body }) -> R {
     c.steps.at(.WantLock)
+    // Only a hint, so it doesn't matter if someone else gets in first.
+    let left = PATIENCE
+    while left > 0 && c.books.is_locked() { left -= 1; for _ in 0u64..8 { let _ = 0u8.black_box() } }
     let r = c.books.with(body)
     c.steps.at(.LetGo)
     r

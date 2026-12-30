@@ -80,6 +80,7 @@ impl Steps for Announcing {
 
 @derive(Copy)
 pub struct Checking { priv unused: bool = false }
+pub fn Checking.new() -> Checking { Checking {} }
 
 impl Steps for Checking {
     @inline(always) fn at(_s: Self, _step: Step) {}
