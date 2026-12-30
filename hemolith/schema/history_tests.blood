@@ -428,7 +428,7 @@ priv fn note_numbers(s: Schema, mut ledger: std.Map<str, str>, mut gone: std.Map
             notes.push(("slot ${t.number}.${f.slot}", kind))
         }
         for j in 0..t.uniques.len() {
-            let either: str = if t.either_way(t.uniques[j]) is .Some((a, b)) { if a < b { "either way $a $b" } else { "either way $b $a" } } else { "" }
+            let either: str = if t.either_way(t.uniques[j]) is .Some((a, b)) { "either way $a $b" } else { "" }
             notes.push(("tree ${t.uniques[j].number}", "unique ${t.number} ${slots_text(t.uniques[j].fields)} $either"))
         }
         for j in 0..t.indexes.len() { notes.push(("tree ${t.indexes[j].number}", "index ${t.number} ${t.indexes[j].fields[0].slot} ${t.indexes[j].fields[0].descending}")) }

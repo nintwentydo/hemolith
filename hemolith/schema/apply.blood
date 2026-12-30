@@ -743,23 +743,17 @@ priv fn ends_slots(t: Table, ends: NewEnds) -> Ends fails { Error } {
 priv fn set_ends(mut d: Draft, table: str, ends: Option<NewEnds>) fails { Error } {
     let at = find_table(d.schema, table)?
     let was: Vec<Option<(u64, u64)>> = []
-    for i in 0..d.schema.tables[at].uniques.len() { was.push(sorted_ends(d.schema.tables[at], i)) }
+    for i in 0..d.schema.tables[at].uniques.len() { was.push(d.schema.tables[at].either_way(d.schema.tables[at].uniques[i])) }
     d.schema.tables[at].ends = match ends {
         .Some(new) => .Some(ends_slots(d.schema.tables[at], new)?),
         .None => .None,
     }
     for i in 0..was.len() {
-        if sorted_ends(d.schema.tables[at], i) == was[i] { continue }
+        // The same two fields the other way round make the same keys, and `either_way` knows that.
+        if d.schema.tables[at].either_way(d.schema.tables[at].uniques[i]) == was[i] { continue }
         let number = next_number(mut d)?
         d.schema.tables[at].uniques[i].number = number
     }
-}
-
-/// Which two fields of a unique rule are sorted before its key is made, the lower position first.
-/// If this changes, so do the keys.
-priv fn sorted_ends(t: Table, unique: u64) -> Option<(u64, u64)> {
-    let .Some((a, b)) = t.either_way(t.uniques[unique]) else { return .None }
-    if a < b { .Some((a, b)) } else { .Some((b, a)) }
 }
 
 // Enum types.

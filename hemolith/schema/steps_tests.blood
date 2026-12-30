@@ -187,6 +187,9 @@ test "a unique rule gets a new index when other fields become the ends" {
     // The same two the other way round make the same keys.
     let swapped = apply(s, [.SetEnds { table: "Route", ends: .Some(.Between { a: "b", b: "a" }) }], 0)?
     assert swapped.schema.tables[at].uniques[0].number == s.tables[at].uniques[0].number && swapped.steps.is_empty()
+    // So whoever makes the keys has to be told the same thing before and after.
+    assert s.tables[at].either_way(s.tables[at].uniques[0]) == .Some((0, 1))
+    assert swapped.schema.tables[at].either_way(swapped.schema.tables[at].uniques[0]) == .Some((0, 1))
 }
 
 test "a field can be made required before its type changes" {

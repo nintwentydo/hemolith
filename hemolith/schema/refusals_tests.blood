@@ -457,7 +457,8 @@ test "dropping a choice doesn't turn it into missing for older rows" {
 test "a pair in a link that goes both ways has to be sorted" {
     let s = apply(shop()?, [knows(["year", "b", "a"])], 0)?.schema
     let .Some(t) = s.table_named("Knows") else { assert false; return }
-    assert t.either_way(t.uniques[0]) == .Some((2, 1))
+    // The lower position is first, though `b` comes before `a` in this rule.
+    assert t.either_way(t.uniques[0]) == .Some((1, 2))
     // A one-way link has a direction, and so does a rule that has nothing to do with the ends.
     let one = apply(shop()?, [.AddUnique { table: "Shipment", unique: unique(["origin", "destination"]) }], 0)?.schema
     let .Some(shipment) = one.table_named("Shipment") else { assert false; return }

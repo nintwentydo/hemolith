@@ -218,9 +218,10 @@ pub fn Table.slots(t: Table) -> Vec<Option<hemolith.value.FieldType>> {
 
 /// Whether a unique rule has to treat two rows as the same pair whichever way round they are.
 ///
-/// If so, **sort these two before making the key**. They're positions in the rule's own list of
-/// fields, and hold the two ends of a link that goes both ways. Sort them by their key bytes, so
-/// Ana and Ben make the same key as Ben and Ana.
+/// If so, **sort what's in these two before making the key**. They're positions in the rule's own
+/// list of fields, the lower one first, and hold the two ends of a link that goes both ways. Compare
+/// their key bytes, and put the smaller at the first position. Then Ana and Ben make the same key as
+/// Ben and Ana. It doesn't matter which end the table names first.
 pub fn Table.either_way(t: Table, unique: Unique) -> Option<(u64, u64)> {
     let .Some(.Between { a, b }) = t.ends else { return .None }
     let first: Option<u64> = .None
@@ -230,7 +231,7 @@ pub fn Table.either_way(t: Table, unique: Unique) -> Option<(u64, u64)> {
         if unique.fields[i] == b { second = .Some(i) }
     }
     if first is .Some(x) {
-        if second is .Some(y) { return .Some((x, y)) }
+        if second is .Some(y) { return if x < y { .Some((x, y)) } else { .Some((y, x)) } }
     }
     .None
 }
