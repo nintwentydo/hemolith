@@ -1,0 +1,43 @@
+/// Times the page cache: one person's friends of friends with room for all of the pages or a quarter, a cold start, and
+/// one search of one page. `memory` checks that the cache keeps to its limit.
+///
+/// Run: cache-bench all|quarter|cold|searches FOLDER THREADS...
+///      cache-bench memory FOLDER THREADS MEGABYTES
+/// FOLDER is somewhere to put a 50 MB file, which is deleted afterwards. Build with `--release`.
+///
+/// Linux keeps the file in its own memory, so a miss here is much cheaper than reading from a disk.
+namespace hemolith.cache_bench
+
+priv const ROUNDS: u64 = 5
+
+/// The middle time and the least and most, from hundredths of a unit.
+priv fn spread(times: [u64], unit: str) -> str {
+    let t = times.to_vec()
+    t.sort()
+    "${in_full(t[t.len() / 2])} $unit (${in_full(t[0])} to ${in_full(t[t.len() - 1])})"
+}
+
+priv fn in_full(hundredths: u64) -> str { "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}" }
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, hemolith.cache.Error } {
+    let args = std.os.args()
+    let threads: Vec<u64> = []
+    for i in 2u64..std.num.max(args.len(), 2) {
+        let n = (try std.num.parse_u64(args[i])).ok() ?? 0
+        if n > 0 && n <= 64 { threads.push(n) }
+    }
+    if args.len() < 3 || threads.len() != args.len() - 2 {
+        std.sys.Stdio.write_out("usage: cache-bench all|quarter|cold|searches FOLDER THREADS...\n       cache-bench memory FOLDER THREADS MEGABYTES\n")?
+        return
+    }
+    provide { std.tasks.PoolTasks } {
+        match args[0] {
+            "all" => friends_of_friends(args[1], threads, ROUNDS, true)?,
+            "quarter" => friends_of_friends(args[1], threads, ROUNDS, false)?,
+            "cold" => cold(args[1], threads, ROUNDS)?,
+            "searches" => searches(threads, ROUNDS)?,
+            "memory" if threads.len() == 2 => memory(args[1], threads[0], threads[1])?,
+            _ => std.sys.Stdio.write_out("usage: cache-bench all|quarter|cold|searches FOLDER THREADS...\n       cache-bench memory FOLDER THREADS MEGABYTES\n")?,
+        }
+    }
+}
