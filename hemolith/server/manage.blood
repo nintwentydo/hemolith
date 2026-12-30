@@ -84,7 +84,7 @@ priv fn enter(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.access
     // Someone else can have the same name and password by now.
     if by.number() != ready.number { fail bad_login() }
     let kind = s.kind(by)
-    if kind == .Some(.Ordinary) || (needs_admin(ready.wanted) && kind != .Some(.Admin)) { fail say(.NotAllowed) }
+    if kind == .Some(.Ordinary) || (needs_admin(ready.wanted) && kind != .Some(.Admin)) { fail refusal_for(.NotAllowed) }
     by
 }
 
@@ -103,11 +103,11 @@ priv fn needs_admin(m: hemolith.wire.Manage) -> bool {
 priv fn look(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
     let by = enter(s, ready)?
     match ready.wanted {
-        .ListUsers => .Users([user_entry(u) for u in s.list_users(by) catch { e => fail say(e) }]),
+        .ListUsers => .Users([user_entry(u) for u in s.list_users(by) catch { e => fail refusal_for(e) }]),
         .ListRoles => {
             let names = names_now()
             let list: Vec<hemolith.wire.RoleEntry> = []
-            for r in s.list_roles(by) catch { e => fail say(e) } {
+            for r in s.list_roles(by) catch { e => fail refusal_for(e) } {
                 let permissions: Option<Vec<hemolith.wire.Permission>> = match r.permissions { .Some(ps) => .Some(in_words(mut names, ps)), .None => .None }
                 list.push(hemolith.wire.RoleEntry { name: r.name.clone(), permissions })
             }
@@ -126,20 +126,8 @@ priv fn user_entry(u: hemolith.access.UserInfo) -> hemolith.wire.UserEntry {
 
 // --- After a failed save ---------------------------------------------------------------------------
 
-/// Tries again to save the users, for as long as the server runs, whenever nobody knows what's on the disk. What's
-/// in use may be something else than what a restart would find, so that shouldn't last until someone asks.
-priv fn keep_users_sure(shared: Shared) needs { Management, std.sys.Clock } {
-    shared.started.fetch_add(1, .AcqRel)
-    loop {
-        // Often enough that stopping doesn't have to wait for this.
-        for _ in 0..10 {
-            if phase(shared) >= STOPPING { return }
-            std.sys.Clock.sleep(std.time.millis(50))
-        }
-        settle_users()
-    }
-}
-
+/// Tries again to save the users, if nobody knows what's on the disk. What's in use may be something else than what a
+/// restart would find, so that shouldn't last until someone asks. It never waits for a change that's running.
 priv fn settle_users() needs { Management, std.sys.Clock } {
     Management.with_users() { users =>
         // If it fails, there's a next time.
@@ -157,23 +145,23 @@ priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wir
         fail refusal(400, .BadRequest, "password_too_long", "A password can have up to $MAX_PASSWORD_BYTES bytes.")
     }
     if ready.wanted is .Grant { role, permissions } {
-        for p in numbered(permissions)? { s.grant(by, role, p) catch { e => fail say(e) } }
+        for p in numbered(permissions)? { s.grant(by, role, p) catch { e => fail refusal_for(e) } }
         return .Done
     }
     if ready.wanted is .Revoke { role, permissions } {
         let given = numbered(permissions)?
-        for p in given { let _ = s.revoke(by, role, p) catch { e => fail say(e) } }
+        for p in given { let _ = s.revoke(by, role, p) catch { e => fail refusal_for(e) } }
         // Only once they're all gone does it show what's left. Taking one away twice changes nothing.
         let left: Vec<hemolith.access.Permission> = []
         for p in given {
-            for way in s.revoke(by, role, p) catch { e => fail say(e) } { if !left.contains(way) { left.push(way) } }
+            for way in s.revoke(by, role, p) catch { e => fail refusal_for(e) } { if !left.contains(way) { left.push(way) } }
         }
         let names = names_now()
         return .StillAllowedBy(in_words(mut names, left))
     }
     edit_users(mut s, by, ready.wanted) catch {
         hemolith.access.Error.NameTaken { name } => fail name_taken(ready.wanted, name),
-        e => fail say(e),
+        e => fail refusal_for(e),
     }
 }
 
@@ -215,8 +203,8 @@ priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Ma
     let there = Management.databases()
     match ready.wanted {
         .CreateDatabase { database } => {
-            if database.is_empty() { fail say(.NameEmpty) }
-            if database.len() > hemolith.access.MAX_NAME_BYTES { fail say(.NameTooLong) }
+            if database.is_empty() { fail refusal_for(.NameEmpty) }
+            if database.len() > hemolith.access.MAX_NAME_BYTES { fail refusal_for(.NameTooLong) }
             if number_of(there, database) is .Some(_) { fail name_taken(ready.wanted, database) }
             Management.create_database(database) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
         },
@@ -224,7 +212,7 @@ priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Ma
             let .Some(number) = number_of(there, database) else { fail no_such_database(database) }
             Management.remove_database(number) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
         },
-        _ => fail say(.NotAllowed),
+        _ => fail refusal_for(.NotAllowed),
     }
     .Done
 }
@@ -337,7 +325,7 @@ priv fn name_taken(wanted: hemolith.wire.Manage, name: str) -> Refusal {
 }
 
 /// What the users and roles refused, in words.
-priv fn say(e: hemolith.access.Error) -> Refusal {
+priv fn refusal_for(e: hemolith.access.Error) -> Refusal {
     let (status, kind, message): (u16, hemolith.wire.Error.Kind, str) = match e {
         .NotAllowed => (403, .NotAllowed, "This login isn't allowed to do that. Admins can do everything here. Managers can only make ordinary users, and look after the ones they made."),
         .BadLogin => (401, .NotAllowed, "The user name or password is wrong."),

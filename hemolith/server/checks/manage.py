@@ -380,12 +380,17 @@ def unsure_settles_itself(server):
     root.manage("create_user", user="fired", password=good)
     before = everything(root)
     for how in ("by itself", "stopping"):
+        # A slow upkeep keeps the thread busy that would try again, so that only stopping can put things right.
+        slow = "upkeep 600" if how == "stopping" else "upkeep 0"
         for action, fields in [("remove_user", {"user": "fired"}), ("create_user", {"user": "ghost", "password": good}), ("replace_password", {"user": "fired", "password": good + "!"})]:
+            calls = int(root.value(slow))
+            while how == "stopping" and int(root.value("upkeep")) < calls + 2:
+                time.sleep(0.005)
             root.ask("disk wN")
             expect(tried(root, action, **fields) == "not_saved", f"{action} was confirmed")
             if how == "stopping":
                 root.ask("disk y")
-                # An open connection would make this slow enough for the server to have tried again before it stops.
+                # An open connection makes stopping take longer.
                 root.close()
                 server.stop()
                 server.start()

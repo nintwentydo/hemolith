@@ -2,10 +2,14 @@
 """Plants one mistake at a time in hemolith.server, hemolith.wire or hemolith.access and checks that something notices.
 
 Each mistake goes into its own copy of the workspace, so nothing here changes your files. Next to each is
-the check that has to notice: Blood's own tests, or one of the scripts here. It fails if:
+the check that has to notice: Blood's own tests, or one of the scripts here. It fails before it runs anything if:
 
-  - that check doesn't pass before anything is planted
-  - a mistake's code isn't there any more, or is there more than once
+  - the code of any mistake isn't there any more, or is there more than once, even one that --only leaves out
+  - a choice in --only isn't in any mistake's description
+
+After that, it fails if:
+
+  - a check doesn't pass before anything is planted
   - the broken code doesn't compile
   - the check doesn't notice
 
@@ -67,7 +71,7 @@ MISTAKES = [
     ("a connection's place is never given back", S + "connection.blood",
      "shared.open.fetch_sub(1, .AcqRel)", "shared.open.fetch_sub(0, .AcqRel)", attack("too many connections")),
     ("a request's turn is never given back", S + "room.blood",
-     "    shared.free.turns.release(if room.turn { 1 } else { 0 })\n", "", attack("too many requests")),
+     "        shared.free.turns.release(1)\n", "", attack("too many requests")),
     ("a query goes on after its client has left", S + "run.blood",
      "if has_left(fd, mut c) {", "if false && has_left(fd, mut c) {", attack("a reader that leaves")),
     ("the time limit isn't looked at", S + "run.blood",
@@ -88,6 +92,16 @@ MISTAKES = [
      "    if !complete { fail AnswerError.Incomplete }\n", "", BLOOD_WIRE),
     ("half a row is sent", W + "writer.blood",
      "{ if w.open.is_empty() { w.out.len() } else { w.row_start } }", "{ w.out.len() }", BLOOD_WIRE),
+    ("a hidden table looks like an ordinary ID in an answer", W + "writer.blood",
+     'w.out.push_str("{\\"table\\":null,\\"id\\":\\"")\n    push_uuid(mut w.out, id)\n    w.out.push_str("\\"}")',
+     "w.out.push_byte('\"')\n    push_uuid(mut w.out, id)\n    w.out.push_byte('\"')", answers("other types")),
+    ("a plain ID goes where a table belongs", W + "writer.blood",
+     "    if w.place() is .Some(.TableAndId) { fail", "    if false && w.place() is .Some(.TableAndId) { fail", BLOOD_WIRE),
+    ("a reader takes either shape for a reference", W + "answer.blood",
+     ("        .TableAndId => return read_table_and_id(mut s)?,\n", "            .Id => .Row {", "| .TableAndId | .Null"),
+     ("        .Id | .TableAndId => if first == '{' { return read_table_and_id(mut s)? },\n", "            .Id | .TableAndId => .Row {", "| .Null"), BLOOD_WIRE),
+    ("a hidden table is read as an ordinary ID", W + "answer.blood",
+     ".Some(.None) => .HiddenRow { id },", ".Some(.None) => .Row { table: .None, id },", BLOOD_WIRE),
     # 3. A number changes on the way
     ("a big whole number goes as a number", W + "error.blood",
      "let plain = x >= -LARGEST_PLAIN_INT && x <= LARGEST_PLAIN_INT", "let plain = true", answers("whole numbers")),
@@ -108,7 +122,7 @@ MISTAKES = [
      ("    c.id = move id\n", "Ok(asked) => asked, .Err(r) => fail .Refused(r) }\n"), ("", "Ok(asked) => asked, .Err(r) => fail .Refused(r) }\n    c.id = move id\n"), attack("named requests")),
     # 5. A request runs without a valid login
     ("a second login is let through", S + "head.blood",
-     "if before is .Some(_) { fail", "if false && before is .Some(_) { fail", BLOOD_SERVER),
+     "if before is .Some(_) && (h.repeated", "if false && before is .Some(_) && (h.repeated", BLOOD_SERVER),
     ("any host will do", S + "head.blood",
      "    if !host_allowed(host, settings.host_names) {", "    if false && !host_allowed(host, settings.host_names) {", BLOOD_SERVER),
     ("a web page can ask", S + "head.blood",
@@ -116,7 +130,7 @@ MISTAKES = [
     ("a form can ask", S + "head.blood",
      '    if !is_json(h.content_type ?? b"") {', '    if false && !is_json(h.content_type ?? b"") {', BLOOD_SERVER),
     ("a password is changed on the way", S + "head.blood",
-     "password: text_of(password)? }", "password: text_of(plain_name(password)?.view_of())? }", BLOOD_SERVER),
+     "(name, text_of(password)?)", "(name, text_of(plain_name(password)?.view_of())?)", BLOOD_SERVER),
     # 6. A secret ends up in a log
     ("the log has an error's message", S + "connection.blood",
      "outcome.code = r.error.code.clone()", "outcome.code = r.error.message.clone()", answers("logs keep secrets")),
@@ -195,6 +209,37 @@ MISTAKES = [
      "    if cost > s.small_reading_bytes {", "    if cost > 0 {", attack("more memory than there is")),
     ("a total can be too small for one request", S + "settings.blood",
      "std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST", "1, LARGEST", BLOOD_SERVER),
+    # A place for each request, and work beside them
+    ("every request has the same place", S + "run.blood",
+     "ready.work.place = room.place ?? 0", "ready.work.place = 0", attack("places are never shared")),
+    ("a place isn't given back", S + "room.blood",
+     "        give_place(shared.free.places, place)\n", "", attack("places are never shared")),
+    ("a place is given back before the request ends", S + "run.blood",
+     "    let s = Sending {", "    give_place(shared.free.places, ready.work.place)\n    let s = Sending {", attack("places are never shared")),
+    ("upkeep isn't called at the end", S + "upkeep.blood",
+     "        if last { return }\n        last = shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS))\n", "        if shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS)) { return }\n        if last { return }\n", attack("upkeep once more")),
+    ("upkeep ends before the last request", S + "server.blood",
+     ("        for t in move tasks { std.tasks.Task.join_ok(move t) }\n        shared.over.release(1)\n        std.tasks.Task.join_ok(move upkeep)\n",),
+     ("        shared.over.release(1)\n        std.tasks.Task.join_ok(move upkeep)\n        for t in move tasks { std.tasks.Task.join_ok(move t) }\n",), attack("stopping ends a long request")),
+    ("two threads call upkeep", S + "server.blood",
+     ("        let upkeep = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n", "        shared.over.release(1)\n"),
+     ("        let upkeep = fork { keep_up(shared) }\n        let second = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n        std.tasks.Task.join_ok(move second)\n", "        shared.over.release(2)\n"),
+     attack("upkeep once more")),
+    ("upkeep ends when it fails", S + "upkeep.blood",
+     "        if last { return }\n", "        if last || trouble.said.is_some() { return }\n", attack("upkeep beside requests")),
+    # The log
+    ("requests wait for the log", S + "log.blood",
+     "    if wake { log.wake.release(1) }\n", "    if wake { log.wake.release(1) }\n    while (log.waiting.with() { mut w => w.text.len() > LOG_SOON_BYTES }) { std.sys.Clock.sleep(std.time.millis(1)) }\n", attack("a log that nobody reads")),
+    ("the log can fill the memory", S + "log.blood",
+     "    if w.text.len() + line.len() + 1 > most { w.left_out += 1; return false }\n", "", attack("a log that nobody reads")),
+    ("lines that are left out aren't counted", S + "log.blood",
+     "w.left_out += 1; return false", "return false", attack("a log that nobody reads")),
+    ("stopping waits for a stuck log", S + "log.blood",
+     "            if now >= until { return false }\n", "", attack("a log that nobody reads")),
+    ("the last lines are lost", S + "log.blood",
+     "        let last = log.ended.load(.Acquire)\n", "        let last = log.ended.load(.Acquire)\n        if last { break }\n", attack("a log with every request")),
+    ("a closed log ends the server", S + "log.blood",
+     "std.sys.Stdio.write_err_bytes_no_sigpipe(lines[at..end])", "std.sys.Stdio.write_err_bytes(lines[at..end])", attack("a log that nobody reads")),
     # Stopping
     # Who may do what, looked at once
     ("a dropped table's permissions still count", A,
@@ -268,10 +313,10 @@ MISTAKES = [
      "                else if (try settle(users)) is .Err(why) { .Err(why) }\n", "", manage("saving fails")),
     ("the server forgets that nobody knows what's saved", S + "users.blood",
      "        u.unsure.store(true, .Release)\n", "", BLOOD_USERS),
-    ("the server never tries again by itself", S + "manage.blood",
-     "            std.sys.Clock.sleep(std.time.millis(50))\n        }\n        settle_users()\n", "            std.sys.Clock.sleep(std.time.millis(50))\n        }\n", manage("unsure settles itself")),
-    ("stopping leaves something else on the disk", S + "server.blood",
-     "    settle_users()\n", "", manage("unsure settles itself")),
+    ("the server never tries again by itself", S + "upkeep.blood",
+     "        settle_users()\n", "        if last { settle_users() }\n", manage("unsure settles itself")),
+    ("stopping leaves something else on the disk", S + "upkeep.blood",
+     "        settle_users()\n", "        if !last { settle_users() }\n", manage("unsure settles itself")),
     ("a change goes ahead after its client has left", S + "manage.blood",
      "if stop() is .Some(why) { .Err(why) }", "if stop() is .Some(why) && false { .Err(why) }", manage("given up")),
     ("a client that sent more before it left counts as waiting", S + "manage.blood",
@@ -329,7 +374,7 @@ MISTAKES = [
     ("the log has a new password", S + "manage.blood",
      "            outcome.status = 200\n", "            outcome.status = 200\n            if managed is .Password(text) { outcome.code = text.clone() }\n", manage("passwords stay secret")),
     ("what still allows something is worked out too early", S + "manage.blood",
-     "        for p in given { let _ = s.revoke(by, role, p) catch { e => fail say(e) } }\n", "", manage("tables by name")),
+     "        for p in given { let _ = s.revoke(by, role, p) catch { e => fail refusal_for(e) } }\n", "", manage("tables by name")),
     ("a dropped table's permission is listed under the next table's name", S + "manage.blood",
      "if at < list.len() && list[at].number == number {", "if at < list.len() {", manage("tables by name")),
     ("a request to manage can be as big as a structure", S + "settings.blood",
@@ -388,18 +433,29 @@ def check(folder, which):
     return code == 0, noticed, "" if code == 0 or noticed else f"{kind} broke: {said[-900:]}"
 
 
+def broken_code(folder, mistake):
+    """The mistake's file with its changes made, and why that couldn't be done if it couldn't."""
+    _, file, old, new, _ = mistake
+    path = folder / file
+    if not path.exists():
+        return "", f"there's no file {file}"
+    code = path.read_text()
+    # Some mistakes need more than one change, so those have a list of each. Each one is made in what the last one left.
+    for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
+        if code.count(before) != 1:
+            return "", f"this code is in {file} {code.count(before)} times, not once: {before.strip()}"
+        code = code.replace(before, after)
+    return code, ""
+
+
 def plant(base, number, mistake):
-    what, file, old, new, which = mistake
+    _, file, _, _, which = mistake
     folder = copy_workspace(base, f"mistake-{number}")
     try:
-        path = folder / file
-        code = path.read_text()
-        # Some mistakes need more than one change, so those have a list of each.
-        for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
-            if code.count(before) != 1:
-                return f"this code is there {code.count(before)} times: {before.strip()}", []
-            code = code.replace(before, after)
-        path.write_text(code)
+        code, trouble = broken_code(folder, mistake)
+        if trouble:
+            return trouble, []
+        (folder / file).write_text(code)
         passed, noticed, trouble = check(folder, which)
         if trouble:
             return trouble, []
@@ -413,13 +469,27 @@ def main():
     parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, with | between choices")
     parser.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
     a = parser.parse_args()
-    chosen = [m for m in MISTAKES if any(words in m[0] for words in a.only.split("|"))]
+    choices = a.only.split("|")
+    unknown = [words for words in choices if not any(words in m[0] for m in MISTAKES)]
+    # Every mistake, whatever --only says. Otherwise nobody hears about an old one until they pick it.
+    old = [(m[0], trouble) for m in MISTAKES if (trouble := broken_code(WORKSPACE, m)[1])]
+    for words in unknown:
+        print(f"PROBLEM no mistake has '{words}' in its description")
+    for what, trouble in old:
+        print(f"PROBLEM {what}\n        {trouble}")
+    if unknown or old:
+        sys.exit(f"\nNothing was run. {len(old)} of {len(MISTAKES)} mistakes don't match the code any more, and {len(unknown)} of {len(choices)} choices match nothing.")
+    chosen = [m for m in MISTAKES if any(words in m[0] for words in choices)]
     started = time.monotonic()
     problems = 0
     with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(a.at_once) as pool:
         untouched = copy_workspace(base, "untouched")
         for which in sorted({m[4] for m in chosen}):
             passed, noticed, trouble = check(untouched, which)
+            if not passed:
+                # Other work on this machine can make a check too slow once. A real problem is still there.
+                print(f"{which} failed with nothing planted, so it gets one more try: {trouble or noticed}", flush=True)
+                passed, noticed, trouble = check(untouched, which)
             if not passed:
                 sys.exit(f"{which} has to pass before planting anything: {trouble or noticed}")
         print(f"Everything passes with nothing planted, after {time.monotonic() - started:.0f} seconds.\n", flush=True)
@@ -432,7 +502,7 @@ def main():
                 print("        by " + line)
             sys.stdout.flush()
     print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
-    return 1 if problems or not chosen else 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

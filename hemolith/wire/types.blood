@@ -22,8 +22,10 @@ pub enum ColumnType {
     Date,
     Time,
     Timestamp,
-    /// A row's ID, with the name of its table where it could be from several.
+    /// A row's ID. Its table is plain from the query.
     Id,
+    /// A row's ID with the name of its table, for a reference that could be to several.
+    TableAndId,
     /// Never anything but missing, such as a bare `null`.
     Null,
     /// What each item holds. One type means plain values. Several mean that each item is a small row.
@@ -44,7 +46,8 @@ priv fn accepts(t: ColumnType, k: hemolith.value.Kind) -> bool {
         (.Date, .Date) => true,
         (.Time, .Time) => true,
         (.Timestamp, .Timestamp) => true,
-        (.Id, .Reference) => true,
+        // Which of the two shapes it has to be is up to the functions that write them.
+        (.Id | .TableAndId, .Reference) => true,
         _ => false,
     }
 }
@@ -65,6 +68,7 @@ pub fn ColumnType.name(t: ColumnType) -> str {
         .Time => "time",
         .Timestamp => "timestamp",
         .Id => "id",
+        .TableAndId => "table_and_id",
         .Null => "null",
         .List(items) => {
             let names = [item.name() for item in items]
@@ -96,7 +100,7 @@ pub fn ColumnType.from_name(name: str) -> Option<ColumnType> {
 
 priv fn take_type(s: [u8], mut at: u64, depth: u64) -> Option<ColumnType> {
     let start = at
-    while at < s.len() && s[at] >= 'a' && s[at] <= 'z' { at += 1 }
+    while at < s.len() && (s[at] >= 'a' && s[at] <= 'z' || s[at] == '_') { at += 1 }
     let word = s[start..at]
     if word == b"text" { return .Some(.Text) }
     if word == b"boolean" { return .Some(.Bool) }
@@ -109,6 +113,7 @@ priv fn take_type(s: [u8], mut at: u64, depth: u64) -> Option<ColumnType> {
     if word == b"time" { return .Some(.Time) }
     if word == b"timestamp" { return .Some(.Timestamp) }
     if word == b"id" { return .Some(.Id) }
+    if word == b"table_and_id" { return .Some(.TableAndId) }
     if word == b"null" { return .Some(.Null) }
     if word == b"decimal" {
         if !take_if(s, mut at, b"(") { return .Some(.Decimal(.None)) }

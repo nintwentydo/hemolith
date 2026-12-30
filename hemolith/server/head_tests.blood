@@ -86,7 +86,10 @@ test "a header that decides something can't be there twice" {
 }
 
 /// The name for a request in these header lines, or `refused!`.
-priv fn id_in(lines: [u8]) -> str { request_id(read_headers(lines)) catch { _ => "refused!" } }
+priv fn id_in(lines: [u8]) -> str {
+    let id = try request_id(read_headers(lines))
+    match move id { .Ok(x) => x, .Err(r) => if r.error.code == "bad_request_id" { "refused!" } else { r.error.code.clone() } }
+}
 
 test "what a client calls its request is only taken if it's safe to send back" {
     let longest = std.text.repeat("a", MAX_REQUEST_ID_BYTES)

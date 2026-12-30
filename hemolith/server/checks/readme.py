@@ -26,7 +26,8 @@ STATUS = {"BadRequest": 400, "NotAllowed": 403, "NotFound": 404, "Conflict": 409
 # Only the log has this one, because the client has gone.
 NEVER_SENT = {"client_left"}
 # What reading a parameter can say, out of the codes in hemolith.value.
-FROM_VALUES = {"wrong_type", "bad_text", "overflow", "underflow", "inexact", "out_of_range", "no_time_zone", "too_long", "json_too_deep", "bad_json", "bad_utf8"}
+FROM_VALUES = {"wrong_type", "bad_text", "overflow", "underflow", "inexact", "out_of_range", "no_time_zone", "too_long", "json_too_deep", "bad_json", "bad_utf8",
+               "json_name_twice", "json_int_too_big", "json_too_many_digits"}
 
 problems = 0
 
@@ -75,7 +76,7 @@ def codes_in_source():
                 found.add((400, code))
     # What users and roles refuse has its code in one file and its status in another.
     codes = dict(re.findall(r'^        \.(\w+)(?: \{ \.\. \})? => "(\w+)",$', (HEMOLITH / "access/access.blood").read_text(), re.M))
-    said = (HEMOLITH / "server/manage.blood").read_text().split("\npriv fn say(", 1)[1].split("// Nothing here asks for these.", 1)[0]
+    said = (HEMOLITH / "server/manage.blood").read_text().split("\npriv fn refusal_for(", 1)[1].split("// Nothing here asks for these.", 1)[0]
     statuses = {name: int(status) for name, status in re.findall(r"^        \.(\w+)(?: \{[^}]*\})? =>\s*\((\d+), ", said, re.M)}
     check(set(codes) - set(statuses) == {"MissingPermission", "BadBytes"}, f"these refusals have no status: {set(codes) - set(statuses)}")
     found |= {(status, codes[name]) for name, status in statuses.items()}

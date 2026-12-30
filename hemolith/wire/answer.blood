@@ -18,8 +18,11 @@ pub enum Cell {
     /// column's type is.
     Value(hemolith.value.Value),
     Choice(str),
-    /// `table` is only there when the reference could be to several.
+    /// `table` is there in a column of `table_and_id`, and never in a column of `id`.
     Row { table: Option<str>, id: std.Uuid },
+    /// A `table_and_id` whose table this login can't see. That isn't the same as a `Row` with no table,
+    /// whose table is plain from the query.
+    HiddenRow { id: std.Uuid },
     /// If the list's type has several parts, each item is a `List` of its own.
     List(Vec<Cell>),
 }
@@ -171,7 +174,7 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
             if raw == b"false" { return .Value(.Bool(false)) }
             fail wrong(start)
         },
-        .Id => if first == '{' { return read_row_with_table(mut s)? },
+        .TableAndId => return read_table_and_id(mut s)?,
         .Float => {
             if first != '-' && (first < '0' || first > '9') { fail wrong(start) }
             let raw = take_raw(mut s)?
@@ -199,7 +202,7 @@ priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
                 if places is .Some(p) { if d.scale() != p { fail hemolith.value.Error { kind: .BadPlaces } } }
                 .Value(.Decimal(d))
             },
-            .Bool | .Json | .Float | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
+            .Bool | .Json | .Float | .TableAndId | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
         }
         cell
     } catch {
@@ -223,14 +226,18 @@ priv fn read_list(mut s: Scan, parts: [ColumnType]) -> Vec<Cell> fails { Trouble
     items
 }
 
-priv fn read_row_with_table(mut s: Scan) -> Cell fails { Trouble } {
-    let table: Option<str> = .None
+priv fn read_table_and_id(mut s: Scan) -> Cell fails { Trouble } {
+    // It has to say `table`, even if that's null.
+    let table: Option<Option<str>> = .None
     let id: Option<std.Uuid> = .None
     take_byte(mut s, '{')?
     let first = true
     while next_key(mut s, mut first)? is .Some(key) {
         let at = s.at
-        if key == "table" { set_once(mut table, take_text(mut s)?, at)? }
+        if key == "table" {
+            let name: Option<str> = if peek(mut s)? == 'n' { let _ = take_raw(mut s)?; .None } else { .Some(take_text(mut s)?) }
+            set_once(mut table, move name, at)?
+        }
         else if key == "id" {
             let text = take_text(mut s)?
             set_once(mut id, hemolith.value.read_uuid(text) catch { hemolith.value.Error { .. } => fail wrong(at) }, at)?
@@ -238,6 +245,9 @@ priv fn read_row_with_table(mut s: Scan) -> Cell fails { Trouble } {
         else { let _ = take_raw(mut s)? }
     }
     let .Some(id) = id else { fail wrong(s.at) }
-    if table.is_none() { fail wrong(s.at) }
-    .Row { table, id }
+    match move table {
+        .Some(.Some(name)) => .Row { table: .Some(name), id },
+        .Some(.None) => .HiddenRow { id },
+        .None => fail wrong(s.at),
+    }
 }
