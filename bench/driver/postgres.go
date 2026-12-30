@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const pgAddress = "postgres://bench@127.0.0.1:45432/postgres?sslmode=disable"
+var pgPort = port(45432)
 
 func init() {
 	register(Spec{
@@ -22,7 +22,7 @@ func init() {
 		Image: "postgres@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5",
 		Prepare: []Step{{Entrypoint: "initdb", Args: []string{"-D", "/data/pg", "-U", "bench", "--auth=trust", "--encoding=UTF8",
 			"--locale-provider=builtin", "--locale=C.UTF-8"}}},
-		Entrypoint: "postgres", Args: []string{"-c", "config_file=/settings/postgres/postgresql.conf"},
+		Entrypoint: "postgres", Args: []string{"-c", "config_file=/settings/postgres/postgresql.conf", "-c", "port=" + pgPort},
 		Env:        map[string]string{"PGDATA": "/data/pg"},
 		UnsafeArgs: []string{"-c", "fsync=off"},
 		LogDirs:    []string{"pg/pg_wal"},
@@ -66,7 +66,7 @@ func readQueries(path, mark string) (map[string]string, error) {
 }
 
 func (d *pgDB) connect(ctx context.Context) (*pgx.Conn, error) {
-	cfg, err := pgx.ParseConfig(pgAddress)
+	cfg, err := pgx.ParseConfig("postgres://bench@127.0.0.1:" + pgPort + "/postgres?sslmode=disable")
 	if err != nil {
 		return nil, err
 	}

@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
 )
 
 type Order struct {
@@ -164,3 +166,9 @@ var errUnknown = errors.New("the outcome of this write is unknown")
 
 // errNoCustomer is returned when an order names a customer that doesn't exist.
 var errNoCustomer = errors.New("no such customer")
+
+// port moves a server's usual port by PORT_SHIFT, so that a check can run a second server beside a timed run.
+func port(usual int) string {
+	shift, _ := strconv.Atoi(os.Getenv("PORT_SHIFT"))
+	return strconv.Itoa(usual + shift)
+}

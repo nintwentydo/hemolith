@@ -75,6 +75,7 @@ func run(command string, args []string) error {
 		limit     = fs.Float64("limit", 10, "seconds before a slow request counts as failed")
 		cgroup    = fs.String("cgroup", "", "the database container's cgroup folder")
 		disk      = fs.String("disk", "", "major:minor of the disk")
+		cores     = fs.String("cores", "", "the timing cores, such as 24,25,26")
 		count     = fs.Int("n", 200, "how many writes")
 		ledger    = fs.String("ledger", "", "ledger file")
 		plant     = fs.String("plant", "", "a mistake to make on purpose")
@@ -164,7 +165,11 @@ func run(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		b := &Bench{name: *db, db: d, work: work, meter: meter{*cgroup, *disk}, seed: *seed, clients: map[int][]Client{},
+		watched := map[string]bool{}
+		for _, c := range strings.Split(*cores, ",") {
+			watched["cpu"+c] = true
+		}
+		b := &Bench{name: *db, db: d, work: work, meter: meter{*cgroup, *disk, watched}, seed: *seed, clients: map[int][]Client{},
 			limit: time.Duration(*limit * float64(time.Second))}
 		return timeAll(ctx, b, strings.Split(*workloads, ","), counts, *repeats, *warm, *seconds, *settleFor, *out, *plant)
 	}
@@ -191,7 +196,7 @@ func numbers(s string) (out []int, err error) {
 	return out, nil
 }
 
-// timeAll settles, says READY, waits for GO, times everything, and says DONE.
+// timeAll settles, says READY, waits for "GO" and some spare seconds, times everything, and says DONE.
 // bench.py holds the timing lock and moves the containers between GO and DONE.
 func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, repeats int, warm, seconds, settleFor float64, out, plant string) error {
 	secs := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
@@ -211,8 +216,17 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 	runtime.GC()
 	stdin := bufio.NewReader(os.Stdin)
 	fmt.Println("READY")
-	if line, err := stdin.ReadString('\n'); err != nil || strings.TrimSpace(line) != "GO" {
+	line, err := stdin.ReadString('\n')
+	word, spare, _ := strings.Cut(strings.TrimSpace(line), " ")
+	if err != nil || word != "GO" {
 		return fmt.Errorf("told to stop: %q %v", line, err)
+	}
+	if spare != "" { // seconds we may use to repeat what a freeze spoiled
+		s, err := strconv.ParseFloat(spare, 64)
+		if err != nil {
+			return err
+		}
+		b.spare = secs(s)
 	}
 	if plant == "busy-client" {
 		stop := burn(runtime.GOMAXPROCS(0))

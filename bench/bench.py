@@ -13,6 +13,7 @@ import contextlib
 import datetime
 import fcntl
 import glob
+import itertools
 import json
 import os
 import platform
@@ -36,6 +37,8 @@ PRESETS = {
     "final": {"repeats": 5, "seconds": 10.0, "warm": 5.0, "settle": 40.0},
 }
 CLIENTS = [1, 8, 32]
+FRIEND_WORKLOADS = {"friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed"}
+NUMBERS = itertools.count()  # so that containers started side by side never share a name
 LONGEST_TURN = 290  # seconds. The lock may be held for five minutes at most
 
 
@@ -158,7 +161,7 @@ class Bench:
     # ------------------------------------------------------------ containers
 
     def container(self, db):
-        return f"baselines-{db['name']}"
+        return f"baselines-{db['name']}" + (f"-{self.args.port_shift}" if self.args.port_shift else "")
 
     def docker_args(self, db, data, cores, memory=MEMORY):
         a = ["docker", "run", "--name", self.container(db), "--label", f"baselines.run={os.getpid()}", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -197,7 +200,7 @@ class Bench:
         if db.get("embedded") or not db.get("image"):
             yield None
             return
-        with held_lock(os.path.join(self.work, f"{db['name']}.in-use"), False):  # one server of each kind at a time
+        with held_lock(os.path.join(self.work, f"{self.container(db)}.in-use"), False):  # one server of each kind at a time
             with self.running(db, data, cores, extra, memory) as server:
                 yield server
 
@@ -236,7 +239,7 @@ class Bench:
             extra += ["-opt", o]
         if db.get("embedded"):
             a = self.docker_args(db, data, cores or self.args.quiet_cores, memory)
-            a[a.index("--name") + 1] = name or f"baselines-{db['name']}-{command}-{os.getpid()}"
+            a[a.index("--name") + 1] = name or f"baselines-{db['name']}-{command}-{os.getpid()}-{next(NUMBERS)}"
             a += ["--rm", "-i", "-v", f"{self.csv}:/csv:ro", "-v", f"{self.home}:/work"]
             return a + ["--entrypoint", "/driver", self.image(db), command, "-db", db["name"], "-data", "/data",
                         "-settings", "/settings", "-pool", "/pool", *extra]
@@ -366,7 +369,7 @@ class Bench:
         out = os.path.join(self.home, db["name"], "answers")
         self.remove(out)
         os.makedirs(out)
-        data = self.fresh(db, "check") if db["is_database"] else None
+        data = self.fresh(db, f"check-{os.getpid()}") if db["is_database"] else None
         args = ["-out", self.inside(db, out), "-clients", "8"]
         if plant:
             args += ["-plant", plant]
@@ -374,6 +377,8 @@ class Bench:
             args += ["-workloads", self.args.workloads]
         with self.server(db, data, self.args.quiet_cores):
             print(self.drive(db, "ask", *args, data=data, check=False, options=self.args.opt), end="")
+        if data:
+            self.remove(data)
         if not db["is_database"]:
             # The stand-ins hand back the expected answers, with made-up people in the middle of each route.
             self.mark("check", db["name"])
@@ -415,7 +420,7 @@ class Bench:
 
     def count_flushes(self, db, unsafe=False, n=150):
         """Count the flush system calls the database makes while one client saves n of each kind of write."""
-        data = self.fresh(db, "safety")
+        data = self.fresh(db, f"safety-{os.getpid()}")
         extra = (db.get("unsafe_args") or []) if unsafe else []
         embedded = db.get("embedded")
         options = ["synchronous=OFF"] if embedded and unsafe else []
@@ -443,6 +448,7 @@ class Bench:
             tracer.wait()
             p.stdin.close()
             p.wait()
+        self.remove(data)
         calls = {}
         # A call another thread interrupts is printed on two lines. Count the first.
         with open(trace) as f:
@@ -466,28 +472,39 @@ class Bench:
     def turns(self):
         """Plan the turns of the timing lock. Each is a list of (database, workloads).
 
-        A turn takes every database in order, one running at a time. For each it does a few read workloads and then at most
-        one write workload, so every write workload starts from a new copy of the loaded data.
+        A turn takes every database in order, one running at a time. Each does a few workloads, and never more than one that
+        writes, so every write workload starts from a new copy of the loaded data.
         """
         dbs = self.databases()
-        todo = lambda db, w: self.args.again or not os.path.exists(self.result_path(db, w))
         room = max(1, int(min(self.args.turn, LONGEST_TURN - 15) // self.workload_seconds()))
-        reads, writes = self.workloads(writes=False), self.workloads(writes=True)
         if self.args.no_lock:
             room = 10**6  # nothing to share, so each database does everything it can in one go
+        # Writing changes the shop, even while warming up, so only questions about friends can share a write's turn.
+        writes = [[w] for w in self.workloads(writes=True)]
+        shop = [w for w in self.workloads(writes=False) if w not in FRIEND_WORKLOADS]
+        friends = [w for w in self.workloads(writes=False) if w in FRIEND_WORKLOADS]
+        share = max(1, room // len(dbs))
+        jobs = []
+        for w in writes:
+            now, friends = friends[:share - 1], friends[share - 1:]
+            jobs.append(now + w)
+        rest = shop + friends
+        jobs += [rest[i:i + share] for i in range(0, len(rest), share)]
+        waiting = {}
+        for db in dbs:
+            left = [[w for w in job if not self.timed(db, w)] for job in jobs]
+            waiting[db["name"]] = [job for job in left if job]
         out = []
-        while reads or writes:
-            share = max(1, room // len(dbs) - bool(writes))
-            now, reads = reads[:share], reads[share:]
-            now += writes[:1]
-            writes = writes[1:]
-            turn = [(db, [w for w in now if todo(db, w)]) for db in dbs]
-            turn = [(db, ws) for db, ws in turn if ws]
-            while turn:  # split a turn that's too long, which happens when there's room for less than one workload each
-                part = []
-                while turn and (not part or sum(len(ws) for _, ws in part) + len(turn[0][1]) <= room):
-                    part.append(turn.pop(0))
-                out.append(part)
+        while any(waiting.values()):
+            turn, cells = [], 0
+            for db in dbs:
+                queue = waiting[db["name"]]
+                while queue and (not turn or cells + len(queue[0]) <= room):
+                    cells += len(queue[0])
+                    turn.append((db, queue.pop(0)))
+                    if not db.get("embedded"):
+                        break  # two servers of a kind would want the same port. SQLite has no such trouble
+            out.append(turn)
         longest = max((sum(len(ws) for _, ws in t) for t in out), default=0) * self.workload_seconds()
         if longest > LONGEST_TURN and not self.args.no_lock:
             raise SystemExit(f"a turn would hold the timing lock for {longest:.0f} s, and the most allowed is {LONGEST_TURN} s")
@@ -501,20 +518,29 @@ class Bench:
         for turn in turns:
             self.time_turn(turn)
 
+    def timed(self, db, workload):
+        """Is there already a result worth keeping?"""
+        path = self.result_path(db, workload)
+        return not self.args.again and os.path.exists(path) and not any("void" in m["notes"] for m in read_json(path)["measurements"])
+
     def result_path(self, db, workload):
         return os.path.join(self.raw, f"time-{db['name']}{self.args.tag}-{workload}.json")
 
     def time_turn(self, turn, **how):
         """Get everything ready outside the lock, on the quiet cores. Take the lock, measure one at a time, and let go."""
-        runs = [Run(self, db, ws, quiet=k, **how) for k, (db, ws) in enumerate(turn)]
+        runs = [Run(self, db, ws, number=k, **how) for k, (db, ws) in enumerate(turn)]
         try:
             at_once([r.start for r in runs])
             waited = time.time()
             with held_lock(self.args.lock, self.args.no_lock):
                 waited = time.time() - waited
                 began = time.time()
-                for r in runs:
-                    r.measure(None if self.args.no_lock else began + LONGEST_TURN)
+                left = lambda: LONGEST_TURN - (time.time() - began)
+                for i, r in enumerate(runs):
+                    # Whatever the plan doesn't need can go on repeating what a freeze spoiled.
+                    planned = sum(len(x.workloads) for x in runs[i:]) * (self.workload_seconds() + 1)
+                    r.measure(None if self.args.no_lock else began + LONGEST_TURN + 8,
+                              10**6 if self.args.no_lock else max(0, left() - planned))
                 held = time.time() - began
             say(f"held the lock for {held:.0f} s after waiting {waited:.0f} s")
             at_once([r.finish for r in runs])
@@ -645,30 +671,33 @@ def clean_up():
 class Run:
     """One database with a few workloads, from a new copy of the data to saved results."""
 
-    def __init__(self, bench, db, workloads, quiet=0, plant=None, full_copy=False, options=(), save=True):
+    def __init__(self, bench, db, workloads, number=0, plant=None, full_copy=False, options=(), save=True):
         self.bench, self.db, self.workloads, self.plant = bench, db, workloads, plant
         self.full_copy, self.save = full_copy, save
         self.options = [*bench.args.opt, *options]
         self.embedded = bool(db.get("embedded"))
-        self.client = f"baselines-{db['name']}-client-{bench.size}-{os.getpid()}"
+        self.tag = f"{os.getpid()}-{number}"
+        self.client = f"baselines-{db['name']}-client-{bench.size}-{self.tag}"
         self.write = any(w in bench.spec["writes"] for w in workloads)
         spare = bench.args.quiet_sets.split("/")  # so that databases settling together don't share cores
-        self.quiet_cores, self.quiet_client = spare[quiet % len(spare)].split(":")
+        self.quiet_cores, self.quiet_client = spare[number % len(spare)].split(":")
         self.results, self.balance, self.proc, self.data, self.server, self.context = [], None, None, None, None, None
-        self.settings, self.memory, self.lines = {}, None, []
+        self.settings, self.memory, self.lines, self.out = {}, None, [], None
 
     def start(self):
         b, db = self.bench, self.db
         p = PRESETS[b.args.preset]
         if db["is_database"]:
-            self.data = b.fresh(db, "timing", self.full_copy)
+            self.data = b.fresh(db, f"timing-{self.tag}", self.full_copy)
         self.context = b.server(db, self.data, self.quiet_cores)
         self.server = self.context.__enter__()
-        self.out = ensure(os.path.join(b.home, db["name"], "out"))
+        self.out = ensure(os.path.join(b.home, db["name"], f"out-{self.tag}"))
         self.settings = json.loads(b.drive(db, "settings", data=self.data, options=self.options))
         args = ["-workloads", ",".join(self.workloads), "-clients", b.args.clients, "-repeats", str(p["repeats"]),
                 "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(p["settle"]),
                 "-limit", str(b.args.limit), "-out", b.inside(db, self.out), "-disk", b.disk]
+        timing = core_list(b.args.server_cores) + ([] if self.embedded else core_list(b.args.client_cores))
+        args += ["-cores", ",".join(map(str, sorted(set(timing))))]
         if self.embedded:
             args += ["-cgroup", "/sys/fs/cgroup"]
         elif self.server:
@@ -681,7 +710,7 @@ class Run:
         expect(self.proc, "READY")
         self.memory = b.memory_seen(db, self.server, self.client)
 
-    def measure(self, deadline):
+    def measure(self, deadline, spare):
         a = self.bench.args
         guard = None
         if deadline:
@@ -694,7 +723,7 @@ class Run:
                 if self.server:
                     move_container(self.server.name, a.server_cores)
                 move_process(self.proc.pid, a.client_cores)
-            self.proc.stdin.write("GO\n")
+            self.proc.stdin.write(f"GO {spare:.0f}\n")
             self.proc.stdin.flush()
             self.lines = expect(self.proc, "DONE")
         finally:
@@ -737,9 +766,10 @@ class Run:
         if self.context:
             self.context.__exit__(None, None, None)
             self.context = None
-        if self.data:
-            self.bench.remove(self.data)
-            self.data = None
+        for folder in (self.data, self.out):
+            if folder:
+                self.bench.remove(folder)
+        self.data = self.out = None
 
 
 def at_once(jobs):
@@ -870,6 +900,15 @@ def verdict(m, balance):
     busiest = max(r["client_cores"] for r in m["repeats"])
     if m["database"] != "sqlite" and busiest > 0.8 * m["client_cores_allowed"]:
         notes.append("client was the limit")
+    # An embedded database's work is all in the client's figure, and the kernel does a little for everyone.
+    intruders = max(r.get("other_cores", 0) + r.get("stolen_cores", 0) for r in m["repeats"])
+    if intruders > 0.4:
+        notes.append(f"other programs took up to {intruders:.1f} of the timing cores")
+    frozen = max(r.get("frozen_seconds", 0) for r in m["repeats"])
+    if frozen:
+        notes.append(f"the machine froze for {frozen:.1f} s")
+    if m.get("thrown_away"):
+        notes.append(f"{len(m['thrown_away'])} frozen repeats run again")
     if spread(m) > 0.2:
         notes.append(f"unsteady ({100 * spread(m):.0f}% spread)")
     if m.get("stopped_early"):
@@ -912,7 +951,7 @@ def rate(v):
 
 def ms(us):
     v = us / 1000
-    return f"{v:.2f}" if v < 10 else f"{v:,.0f}"
+    return "0" if not us else f"{us / 1000:.3f}" if us < 100 else f"{us / 1000:.2f}" if us < 10_000 else f"{us / 1000:.0f}"
 
 
 def cell_time(m, which, needed):
@@ -929,7 +968,10 @@ def render(folder, spec):
            f"- **One 4 KB write and flush, alone:** {m['flush_us']['p50']} µs in the middle, {m['flush_us']['p95']} µs at the 95th percentile", "",
            "Each client sends its next request as soon as it has the last answer. Speeds are requests per second, the median of the repeats. "
            "Spread is the highest repeat minus the lowest, over the median. Times are in milliseconds. "
-           "A dash means there were too few requests to say.", ""]
+           "A dash means there were too few requests to say.", "",
+           "The whole machine sometimes froze for a second or more, with every program on it. Where there was time, a repeat that was hit "
+           "was run again, and the JSON keeps it under `thrown_away`. The notes say when a frozen repeat had to stay in.", "",
+           "These are not LDBC Benchmark Results, and nothing here comes from a TPC benchmark.", ""]
     for size in ("small", "large"):
         raw = os.path.join(folder, size)
         files = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "time-*.json")))]
@@ -944,6 +986,16 @@ def render(folder, spec):
         if safety:
             out += ["| Saving, one client | Commits | Flushes seen |", "| --- | ---: | ---: |"]
             out += [f"| {n} | {v['commits']:,} | {v['flushes']:,} |" for n, v in safety.items()] + [""]
+        have = {(f["database"], f["workload"]) for f in files if not any("void" in x["notes"] for x in f["measurements"])}
+        gaps = [f"{d['label']}: {', '.join(w)}" for d in spec["databases"] if d["is_database"]
+                if (w := [w for w in spec["workloads"] if (d["name"], w) not in have])]
+        if gaps:
+            out += ["**Not measured yet, or void:**", ""] + [f"- {g}" for g in gaps] + [""]
+        unsure = [f for f in files if f["is_database"] and f.get("balance") and not f["balance"]["ok"]]
+        if unsure:
+            out += ["**Writes that didn't balance, or that we can't be sure about:**", ""]
+            out += [f"- {f['label']}, {f['workload']}: counts off by {f['balance']['off_by'] or 'nothing'}, "
+                    f"{f['balance']['read_back']['wrong']} wrong when read back, {f['balance']['unknown_outcomes']} with an unknown outcome" for f in unsure] + [""]
         for w in spec["workloads"]:
             rows = [(f, x) for f in files if f["workload"] == w for x in f["measurements"]]
             if not rows:
@@ -1022,7 +1074,8 @@ def main():
     p.add_argument("--quiet-client-cores", default="16-19", help="where the client sits outside the lock")
     p.add_argument("--limit", type=float, default=10, help="seconds before a slow request counts as failed")
     p.add_argument("--quiet-sets", default="20-23:16-19/12-15:16-19/8-11:16-19", help="SERVER:CLIENT cores for each database settling at the same time")
-    p.add_argument("--turn", type=float, default=275, help="most seconds to hold the lock at once")
+    p.add_argument("--port-shift", type=int, default=0, help="move the servers' ports, to run a check beside a timed run")
+    p.add_argument("--turn", type=float, default=240, help="most seconds to hold the lock at once")
     p.add_argument("--lock", default="/mnt/data/databases/.timing.lock")
     p.add_argument("--no-lock", action="store_true", help="on a machine nothing else is using")
     p.add_argument("--work", default="/mnt/data/databases/baselines", help="databases go here. It must be a real disk")
@@ -1041,6 +1094,7 @@ def main():
         p.error("only compare takes folders")
     if a.size == "large" and a.step == "plant":
         p.error("plant mistakes on tiny or small data")
+    os.environ["PORT_SHIFT"] = str(a.port_shift)  # for the driver
     os.makedirs(a.work, exist_ok=True)
     atexit.register(clean_up)
     getattr(Bench(a), a.step.replace("-", "_"))()

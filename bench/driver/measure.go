@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,14 +35,21 @@ type Repeat struct {
 	OtherReadBytes  int64   `json:"other_read_bytes"`
 	OtherWriteBytes int64   `json:"other_write_bytes"`
 	Load1           float64 `json:"load_1min"`
+	// Cores' worth of time that other programs, and the machine underneath this virtual one, took from the timing cores.
+	OtherCores  float64 `json:"other_cores"`
+	StolenCores float64 `json:"stolen_cores"`
+	// How long the whole machine froze, counting only gaps over a quarter of a second.
+	FrozenSeconds float64 `json:"frozen_seconds"`
 }
 
 type Measurement struct {
-	Database     string   `json:"database"`
-	Workload     string   `json:"workload"`
-	Clients      int      `json:"clients"`
-	Started      string   `json:"started"`
-	Repeats      []Repeat `json:"repeats"`
+	Database string   `json:"database"`
+	Workload string   `json:"workload"`
+	Clients  int      `json:"clients"`
+	Started  string   `json:"started"`
+	Repeats  []Repeat `json:"repeats"`
+	// Repeats during which the whole machine froze. They were run again, and don't count towards anything below.
+	ThrownAway   []Repeat `json:"thrown_away,omitempty"`
 	Requests     int64    `json:"requests"`
 	P50          float64  `json:"p50_us"`
 	P95          float64  `json:"p95_us"`
@@ -60,13 +68,17 @@ type Measurement struct {
 }
 
 type counters struct {
+	busy, stolen            float64 // seconds, over all the timing cores
 	at                      time.Time
 	client, server          float64 // seconds of CPU
 	read, write, rops, wops int64
 	diskRead, diskWrite     int64
 }
 
-type meter struct{ cgroup, disk string }
+type meter struct {
+	cgroup, disk string
+	cores        map[string]bool // the timing cores, as "cpu24"
+}
 
 func (m meter) now() counters {
 	c := counters{at: time.Now()}
@@ -102,6 +114,22 @@ func (m meter) now() counters {
 			}
 		}
 	}
+	for _, line := range readLines("/proc/stat") {
+		f := strings.Fields(line)
+		if len(f) < 9 || !m.cores[f[0]] {
+			continue
+		}
+		for i, v := range f[1:9] { // user nice system idle iowait irq softirq steal, in hundredths of a second
+			n, _ := strconv.ParseFloat(v, 64)
+			switch i {
+			case 3, 4:
+			case 7:
+				c.stolen += n / 100
+			default:
+				c.busy += n / 100
+			}
+		}
+	}
 	for _, line := range readLines("/proc/diskstats") {
 		f := strings.Fields(line)
 		if len(f) > 9 && f[0]+":"+f[1] == m.disk {
@@ -111,6 +139,34 @@ func (m meter) now() counters {
 		}
 	}
 	return c
+}
+
+// freezes watches for moments when nothing on the machine runs, not even a thread that only sleeps.
+type freezes struct {
+	total atomic.Int64
+	done  atomic.Bool
+}
+
+func watchForFreezes() *freezes {
+	f := &freezes{}
+	go func() {
+		runtime.LockOSThread()
+		nap := syscall.NsecToTimespec(int64(5 * time.Millisecond))
+		for last := time.Now(); !f.done.Load(); {
+			syscall.Nanosleep(&nap, nil)
+			now := time.Now()
+			if gap := now.Sub(last); gap > 250*time.Millisecond {
+				f.total.Add(int64(gap))
+			}
+			last = now
+		}
+	}()
+	return f
+}
+
+func (f *freezes) stop() float64 {
+	f.done.Store(true)
+	return time.Duration(f.total.Load()).Seconds()
 }
 
 func readLines(path string) (out []string) {
@@ -141,6 +197,7 @@ type Bench struct {
 	work    *Work
 	meter   meter
 	limit   time.Duration // the longest one slow request may take
+	spare   time.Duration // how much longer than planned we may take, to run frozen repeats again
 	seed    uint64
 	ledger  Ledger
 	mu      sync.Mutex
@@ -163,7 +220,7 @@ func (b *Bench) connect(ctx context.Context, n int) ([]Client, error) {
 }
 
 type tally struct {
-	latency                 []int64
+	latency                 []float32
 	errors, timeouts, wrong int64
 	examples                []string
 	last                    time.Time
@@ -198,7 +255,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		wg.Go(func() {
 			w := newWorker(b.work, clients[i], i, n, b.seed)
 			t := &tallies[i]
-			t.latency = make([]int64, 0, 1<<14)
+			t.latency = make([]float32, 0, 1<<14)
 			before := time.Now()
 			for before.Before(end) {
 				rctx, cancel := ctx, context.CancelFunc(nil)
@@ -215,7 +272,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 				}
 				switch {
 				case err == nil:
-					t.latency = append(t.latency, int64(after.Sub(before)))
+					t.latency = append(t.latency, float32(after.Sub(before)))
 					if wrong != "" {
 						t.wrong++
 						t.example("wrong: " + wrong)
@@ -266,6 +323,12 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 			if t.last.After(last) {
 				last = t.last
 			}
+			for _, e := range t.examples {
+				if !strings.HasPrefix(e, "error") {
+					continue // wrong answers are counted when it's measured
+				}
+				fmt.Fprintf(os.Stderr, "while settling %s with %d clients: %s\n", workload, n, e)
+			}
 			if t.none {
 				return speeds, nil
 			}
@@ -287,28 +350,20 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 	if _, _, err := b.burst(ctx, workload, n, warm); err != nil {
 		return nil, err
 	}
-	var all []int64
-	for range repeats {
+	var all []float32
+	for len(m.Repeats) < repeats {
 		before := b.meter.now()
+		watch := watchForFreezes()
 		ts, start, err := b.burst(ctx, workload, n, length)
+		frozen := watch.stop()
 		if err != nil {
 			return nil, err
 		}
 		after := b.meter.now()
 		last := start
-		r := Repeat{Load1: load1()}
+		r := Repeat{Load1: load1(), FrozenSeconds: frozen}
 		for _, t := range ts {
-			all = append(all, t.latency...)
 			r.Requests += int64(len(t.latency))
-			m.Errors += t.errors
-			m.Timeouts += t.timeouts
-			m.Wrong += t.wrong
-			for _, e := range t.examples {
-				if len(m.Examples) < 5 {
-					m.Examples = append(m.Examples, e)
-				}
-			}
-			m.StoppedEarly = m.StoppedEarly || t.none
 			if t.last.After(last) {
 				last = t.last
 			}
@@ -321,10 +376,34 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		wall := after.at.Sub(before.at).Seconds()
 		r.ClientCores = (after.client - before.client) / wall
 		r.ServerCores = (after.server - before.server) / wall
+		r.OtherCores = max(0, (after.busy-before.busy)/wall-r.ClientCores-r.ServerCores)
+		r.StolenCores = (after.stolen - before.stolen) / wall
 		r.ReadBytes, r.WriteBytes = after.read-before.read, after.write-before.write
 		r.ReadOps, r.WriteOps = after.rops-before.rops, after.wops-before.wops
 		r.OtherReadBytes = max(0, after.diskRead-before.diskRead-r.ReadBytes)
 		r.OtherWriteBytes = max(0, after.diskWrite-before.diskWrite-r.WriteBytes)
+
+		// Wrong answers and failures always count, frozen or not.
+		for _, t := range ts {
+			m.Errors += t.errors
+			m.Timeouts += t.timeouts
+			m.Wrong += t.wrong
+			for _, e := range t.examples {
+				if len(m.Examples) < 5 {
+					m.Examples = append(m.Examples, e)
+				}
+			}
+			m.StoppedEarly = m.StoppedEarly || t.none
+		}
+		took := after.at.Sub(before.at)
+		if frozen > 0 && b.spare >= took && !m.StoppedEarly {
+			b.spare -= took
+			m.ThrownAway = append(m.ThrownAway, r)
+			continue
+		}
+		for _, t := range ts {
+			all = append(all, t.latency...)
+		}
 		m.Repeats = append(m.Repeats, r)
 		m.Requests += r.Requests
 		if m.StoppedEarly {

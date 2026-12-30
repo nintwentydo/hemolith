@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j/config"
 )
+
+var neoPort = port(47687)
 
 func init() {
 	register(Spec{
@@ -21,6 +24,7 @@ func init() {
 		Entrypoint: "/settings/neo4j/start.sh", Args: []string{"console"},
 		Prepare:   []Step{{Entrypoint: "/settings/neo4j/import.sh"}},
 		PlainCSV:  true,
+		Env:       map[string]string{"BOLT_PORT": neoPort},
 		LogDirs:   []string{"neo4j/transactions"},
 		Isolation: "read committed (its default)",
 		Notes: []string{
@@ -43,7 +47,7 @@ func openNeo4j(ctx context.Context, c Config) (DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := neo4j.NewDriver("bolt://127.0.0.1:47687", neo4j.NoAuth(), func(k *config.Config) {
+	d, err := neo4j.NewDriver("bolt://127.0.0.1:"+neoPort, neo4j.NoAuth(), func(k *config.Config) {
 		k.MaxConnectionPoolSize = 200
 		k.TelemetryDisabled = true
 		k.ConnectionLivenessCheckTimeout = time.Hour
@@ -87,9 +91,9 @@ func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
 		{"customers", "MATCH (n:Customer) RETURN count(n)"},
 		{"products stock", "MATCH (n:Product) RETURN count(n), sum(n.stock)"},
 		{"orders order_total", "MATCH (n:Order) RETURN count(n), sum(n.total)"},
-		{"order_lines line_quantity line_value", "MATCH ()-[l:CONTAINS]->() RETURN count(l), sum(l.quantity), sum(l.quantity * l.price)"},
+		{"order_lines", "MATCH ()-[l:CONTAINS]->() RETURN count(l)"},
 		{"people", "MATCH (n:Person) RETURN count(n)"},
-		{"friendships friend_since_seconds", "MATCH ()-[f:FRIEND]->() RETURN count(f), sum(f.since / 1000)"},
+		{"friendships", "MATCH ()-[f:FRIEND]->() RETURN count(f)"},
 		{"posts", "MATCH (n:Post) RETURN count(n)"},
 		{"likes", "MATCH ()-[l:LIKES]->() RETURN count(l)"},
 	} {
@@ -101,7 +105,69 @@ func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
 			out[n] = rows[0].Values[i].(int64)
 		}
 	}
+	for _, p := range []struct{ label, link, names, sums string }{
+		{"Order", "CONTAINS", "order_lines line_quantity line_value", "sum(l.quantity), sum(l.quantity * l.price)"},
+		{"Person", "FRIEND", "friendships friend_since_seconds", "sum(l.since / 1000)"},
+	} {
+		sums, err := d.sumLinks(ctx, p.label, p.link, p.sums)
+		if err != nil {
+			return nil, err
+		}
+		names := strings.Fields(p.names)
+		if sums[0] != out[names[0]] {
+			return nil, fmt.Errorf("%s: Neo4j says it has %d links, and reading them found %d", p.link, out[names[0]], sums[0])
+		}
+		for i, n := range names[1:] {
+			out[n] = sums[i+1]
+		}
+	}
 	return out, nil
+}
+
+// sumLinks reads every link of one kind, a range of starting nodes at a time. Community runs a query on one core,
+// so a single query over 45 million order lines takes many minutes.
+func (d *neoDB) sumLinks(ctx context.Context, label, link, sums string) ([]int64, error) {
+	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
+	defer c.Close()
+	rows, err := c.run(ctx, "MATCH (n:"+label+") RETURN min(n.id), max(n.id)", nil)
+	if err != nil {
+		return nil, err
+	}
+	low, high := rows[0].Values[0].(int64), rows[0].Values[1].(int64)
+	const parts, workers = 64, 4
+	step := (high-low)/parts + 1
+	query := "MATCH (n:" + label + ") WHERE n.id >= $from AND n.id < $to MATCH (n)-[l:" + link + "]->() RETURN count(l), " + sums
+	var next atomic.Int64
+	totals, errs := make([][]int64, workers), make([]error, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
+			defer c.Close()
+			totals[w] = make([]int64, 1+strings.Count(sums, "sum("))
+			for part := next.Add(1) - 1; part < parts; part = next.Add(1) - 1 {
+				rows, err := c.run(ctx, query, map[string]any{"from": low + part*step, "to": low + (part+1)*step})
+				if err != nil {
+					errs[w] = err
+					return
+				}
+				for i := range totals[w] {
+					totals[w][i] += rows[0].Values[i].(int64)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	all := make([]int64, len(totals[0]))
+	for _, t := range totals {
+		for i, v := range t {
+			all[i] += v
+		}
+	}
+	return all, nil
 }
 
 func (d *neoDB) Settings(ctx context.Context) (map[string]string, error) {
