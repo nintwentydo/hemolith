@@ -258,6 +258,7 @@ fn Session.wait_for(s: Session, logged: u64) needs { std.sys.Fs } fails { Error 
     let seen = s.store.shown.with { mut v => v.state.logged >= logged }
     if seen { return }
     let .Some(log) = s.log else { fail Error.Stopped }
+    if s.store.is_stopped() { fail Error.Stopped }
     if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }
     s.tell_root(logged)?
     s.store.publish(logged)
@@ -327,9 +328,16 @@ fn seal<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move pa
 }
 
 /// Puts new pages in memory, where they stay until a tidy-up has written them to the data file.
-fn put_pages(s: Session, sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } {
+fn put_pages(s: Session, sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } { put_pages_with(s, sealed, { => })? }
+
+/// `put_pages`, for a test that does something at the worst moment: a page is in memory, and nothing says yet that it has to be written.
+fn put_pages_with(s: Session, sealed: hemolith.pages.Sealed, between: () -> ()) needs { std.sys.Fs } fails { Error } {
+    // An older page with the same number may still be waiting to be written, though nobody needs it. It has to go first. Otherwise a
+    // tidy-up could look for it just after the new one took its place.
+    s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }
     for p in sealed.pages {
         let ticket = put_page(s, p)?
+        between()
         s.store.with_desk { mut d => d.unwritten.insert(p.at.page, Unwritten { at: p.at, ticket }) }
     }
 }

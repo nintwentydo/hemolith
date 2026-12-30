@@ -430,36 +430,40 @@ test "full: a root doesn't count on a file that grew after its pages were flushe
     }
 }
 
-/// Everything fitted while it was running, so it has to fit when the same changes are made again. If those went in together, what the
-/// first one saved would still take its space while the last one needs it.
+/// Everything fitted while it was running, so it has to fit when the same changes are made again. If one write deleted the first long value
+/// and saved the next, both would need space at once. Up to three small saves go in front, so that groups of changes would split there.
 test "full: whatever fitted on a full disk still opens" {
     for size in [160_000u64, 60_000, 230_000] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
-            let options = Options { write_bytes: 262_144, kept_back: 16_384, step: 8192, log_limit: 1 << 40, ..small() }
-            create("/db", options)?
-            let there: Vec<bool> = []
-            {
+        for small_ones in 0u64..4 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let options = Options { write_bytes: 262_144, kept_back: 16_384, step: 8192, log_limit: 1 << 40, ..small() }
+                create("/db", options)?
+                {
+                    let db = open<Error>("/db", options, long_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    // This makes the file just long enough.
+                    save_long(s, 0, size)?
+                    save_long(s, 0, 0)?
+                    s.tidy()?
+                    s.tidy()?
+                    // Enough for the small ones, and nowhere near enough for another long one.
+                    Drive.set_faults(Faults { room: used() + 4 * hemolith.pages.PAGE })
+                    for i in 0u64..small_ones { save_long(s, 60 + i, 10)? }
+                    save_long(s, 0, size)?
+                    save_long(s, 0, 0)?
+                    save_long(s, 50, size)?
+                    // A tidy-up would leave nothing to make again.
+                    assert db.stats().tidied == 2
+                }
                 let db = open<Error>("/db", options, long_again)?
                 defer db.close()
                 let s = db.open_session()?
                 defer s.close()
-                // This makes the file just long enough.
-                save_long(s, 0, size)?
-                save_long(s, 0, 0)?
-                s.tidy()?
-                s.tidy()?
-                Drive.set_faults(Faults { room: used() })
-                there = []
-                for i in 0u64..12 { let r = try save_long(s, i, size); if r is .Err(e) { assert e == Error.DiskFull }; there.push(r.is_ok()); save_long(s, i, 0)? }
-                assert there[0]
-                save_long(s, 50, size)?
+                assert db.stats().live * hemolith.pages.PAGE > size
+                is_healthy(s)?
             }
-            let db = open<Error>("/db", options, long_again)?
-            defer db.close()
-            let s = db.open_session()?
-            defer s.close()
-            assert db.stats().live * hemolith.pages.PAGE > size
-            is_healthy(s)?
         }
     }
 }
@@ -664,5 +668,72 @@ test "full: the power goes while the disk is full" (seed: u64) {
                 is_healthy(s)?
             }
         }
+    }
+}
+
+/// The power goes while the file grows by a big step, and part of the step stays. After that a whole step doesn't fit on the disk, but
+/// what the log needs does.
+test "full: opening doesn't need a whole step of room" (seed: u64) {
+    let partly: u64 = 0
+    for mix in seed * 8..seed * 8 + 8 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let options = Options { step: 2_097_152, burst: 8_388_608, write_bytes: 2_097_152, ..small() }
+            create("/db", options)?
+            let room: u64 = 0
+            {
+                let db = open<Error>("/db", options, long_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                save_long(s, 0, 100)?
+                for i in 1u64..5 { save_long(s, i, 940_000)? }
+                room = used()
+                Drive.set_faults(Faults { power: 1 })
+            }
+            Drive.cut(mix)
+            if used() < room { partly += 1 }
+            Drive.set_faults(Faults { room })
+            let db = open<Error>("/db", options, long_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            assert db.stats().live * hemolith.pages.PAGE > 4 * 940_000
+            is_healthy(s)?
+        }
+    }
+    assert partly > 0
+}
+
+/// Deletes can use the space that's kept back, so making them again has to be able to as well.
+test "full: deletes that used what's kept back still open" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let options = Options { log_limit: 1 << 40, step: 4096, ..small() }
+        create("/db", options)?
+        {
+            let db = open<Error>("/db", options, long_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..100 { save_long(s, i, 1000)? }
+            s.tidy()?
+            Drive.set_faults(Faults { room: used() })
+            // Up to here is for anyone. Each of these goes in a leaf that the root still needs, so it takes another page.
+            let last: u64 = 1000
+            while (try save_long(s, last, 3000)).is_ok() { last += 1; assert last < 2000 }
+            let before = db.stats()
+            for i in 0u64..5 { save_long(s, i * 20, 0)? }
+            // They took some more, and there's been no tidy-up to give it back.
+            let after = db.stats()
+            let _ = dbg("before the deletes: $before. After: $after")
+            assert after.pages - after.free > before.pages - before.free && after.tidied == before.tidied
+        }
+        let db = open<Error>("/db", options, long_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let n = s.read()?
+        for i in 0u64..100 { let out: Vec<u8> = []; assert (try { n.tree(1)?.get(number_key(i).view_of(), mut out)? }) == .Ok(i % 20 != 0) }
+        n.close()
+        is_healthy(s)?
     }
 }

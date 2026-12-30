@@ -339,3 +339,29 @@ test "ordinary: a tidy-up doesn't write pages that nobody needs any more" {
         is_healthy(s)?
     }
 }
+
+/// A save flushes the log and nothing else. The one exception is the first save after a tidy-up or after opening. Nobody hears about that
+/// one until the root says that there's something in the log's file, and that takes a flush of the data file.
+test "ordinary: saves don't flush the data file, apart from the first after each tidy-up" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        // Neither of the log's files has to grow, and no tidy-up starts by itself.
+        let options = Options { log_limit: 1 << 40, log: hemolith.log.Options { first_size: 16_777_216, step: 12_288, kept_back: 8192, pending_limit: 20_480 }, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for round in 0u64..3 {
+            Drive.set_faults(Faults {})
+            save(s, 1, "first", "$round")?
+            let first = Drive.counts()
+            Drive.set_faults(Faults {})
+            for i in 0u64..1000 { save(s, 1, "k${i % 50}", "$i")? }
+            let rest = Drive.counts()
+            let _ = dbg("round $round: the first save made ${first.flushes} flushes, ${first.data} of the data file. The next 1,000 made ${rest.flushes}, ${rest.data} of the data file")
+            assert first.flushes == 2 && first.data == 1
+            assert rest.flushes == 1000 && rest.data == 0
+            s.tidy()?
+        }
+    }
+}

@@ -512,3 +512,66 @@ test "damage: a log file that is still growing isn't as long as it looks" {
         assert count_big(files, options)? == .Some(count)
     }
 }
+
+/// A write that fails halfway can leave a log file that ends partway through a block. If the disk is full when that file has to grow, the
+/// log cuts the odd bytes off. Nothing was ever in them, so nothing's missing.
+test "damage: a log file that loses part of a block that it never used still opens" {
+    let odd: u64 = 0
+    for mix in 0u64..16 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                s.store.make_room(0, 100)?
+                save(s, 1, "safe", "yes")?
+                Drive.set_faults(Faults { short: 1 })
+                assert (try save(s, 1, "failed", "z".repeat(16_000))) == .Err(Error.Stopped)
+            }
+            Drive.cut(mix)
+            if Drive.size(2) % 4096 != 0 || Drive.size(3) % 4096 != 0 { odd += 1 }
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert value_of(s, 1, "safe")? == .Some("yes")
+                Drive.set_faults(Faults { room: used() })
+                assert (try save(s, 1, "too much", "z".repeat(24_000))) == .Err(Error.DiskFull)
+                assert Drive.size(2) % 4096 == 0 || Drive.size(3) % 4096 == 0
+                Drive.set_faults(Faults {})
+            }
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            assert value_of(s, 1, "safe")? == .Some("yes")
+            is_healthy(s)?
+        }
+    }
+    assert odd > 0
+}
+
+/// A tidy-up measures both files before it knows that either has grown. Whatever a root says about them, the next one can't say less.
+test "damage: no root ever says that a log file is shorter than an earlier one did" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (most, grew) = ((0u64, 0u64), 0u64)
+        for i in 0u64..60 {
+            let r = stir(seed * 100 + i)
+            if r % 5 == 0 { s.tidy()? } else { save(s, 1, "k${r % 7}", "a".repeat(1 + r % 9000))? }
+            let .Some((_, _, known)) = read_extra(root_now()?.extra) else { assert false; return }
+            if known.sizes.0 < most.0 || known.sizes.1 < most.1 { let _ = dbg("step $i: from $most to ${known.sizes}") }
+            assert known.sizes.0 >= most.0 && known.sizes.1 >= most.1
+            if known.sizes != most { grew += 1 }
+            most = known.sizes
+        }
+        assert grew > 1
+    }
+}

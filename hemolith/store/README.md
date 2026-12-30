@@ -17,7 +17,7 @@ It puts three packages together: [pages](../pages) has the trees, [cache](../cac
 1. `create(folder, options)` once.
 2. `open(folder, options, apply)`. After a crash, `apply` gets each saved record that isn't in the data file yet, oldest first, and has to make the same changes again. Only one program can have a database open.
 3. **Give each thread its own `Session`.** Close it when the thread is done. Every session has to be closed before the database can be, and Blood won't compile code that forgets.
-4. **Call `Session.upkeep` about ten times a second, from a thread and session of its own.** It does the tidy-ups, and leaves a note in the log that everything so far is safe. Without that note, damage to the last few saves looks just like a power cut. About once a second it also lets writes try a disk that was full again. When there's nothing new to say, it writes nothing.
+4. **Call `Session.upkeep` about ten times a second, from a thread and session of its own.** It does the tidy-ups, and leaves a note in the log that everything so far is safe. Without that note, damage to just the last save looks like a power cut. About once a second it also lets writes try a disk that was full again. When there's nothing new to say, it writes nothing.
 5. To read, take a `Snapshot` with `read`, look at its trees, and close it. While it's open the data file keeps every page it might need, so the file can grow.
 6. To write, call `begin`, change what you like, then end it in one of three ways:
 
@@ -48,7 +48,7 @@ A crash at any point leaves the last root and everything it needs.
 
 The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up doesn't leave the disk with everything to do at once.
 
-Sometimes a save has to change what the root says about the log. It then saves the last root again, in between two of a tidy-up's flushes, before anyone hears about the save. That happens once after each tidy-up, and whenever the log's file grows.
+Sometimes a save has to change what the root says about the log. It then saves the last root again, in between two of a tidy-up's flushes, before anyone hears about the save. That happens once after each tidy-up, once after opening, and whenever the log's file grows. Every other save flushes only the log.
 
 After a crash, opening makes each change in the log again in a write of its own, as it was the first time. Several in one write would be faster, but could need more room than the disk has.
 
@@ -57,6 +57,8 @@ After a crash, opening makes each change in the log again in a write of its own,
 | Pages are free once no snapshot, and no root that a crash could bring back, needs them | Otherwise something still in use gets written over |
 | Only one thread at a time flushes the data file. If that fails, it stops the database before anyone else can flush | Linux only reports a failed flush once, so the next one would look fine |
 | A flush that failed is never tried again | Linux forgets what it couldn't write, so a second try looks fine and isn't |
+| If saving the last root again fails, the database stops, though the save that needed it is safe in the log | That flush was of the data file, so pages from a tidy-up that's still running may be lost as well. The next flush would look fine, and a root could then point to pages that aren't there |
+| When a page number is used again, the older page goes off the list of pages to write first | Otherwise a tidy-up could look for the older page in memory, find the new one, and stop the database |
 | After a failed flush, opening keeps the older roots' pages until a new root is safe, and refuses once six openings in a row have failed | The newest root may only be in memory. More tries would write over the last one that's really there |
 | A structure change gets two copies of its root, and a mark in the log | It isn't in the log, so an older root would bring the database back without it. If both copies are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
@@ -111,15 +113,16 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | --- | --- |
 | `power:` | Cut the power at every write and flush of made-up days, keep any mix of the unflushed pieces, and cut it again while opening |
 | `errors:` | Fail each write, flush and read in turn, and fail the same flush again and again |
-| `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room |
+| `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room. Whatever fitted has to open again too |
 | `damage:` | Damage every page and every block of the log, and cut the log's files short |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |
+| `reuse:` | The same for one page number that's used again while a tidy-up writes |
 
 ## What it doesn't do
 
 - No test has cut the power to a real computer. The tests use a pretend disk that keeps any mix of unflushed 512-byte pieces.
-- If the program is killed, and then the log is damaged so that only the last few saves are gone, that looks just like a power cut. They're only safe from that once `upkeep` has left its note, about a tenth of a second later.
+- **If the program is killed, and then the log is wiped from some save right to its end, that looks just like a power cut.** Opening doesn't notice that those saves are gone. The note that `upkeep` leaves doesn't help, because it goes too. It does help when only the last save is damaged and the rest is left. After a clean stop, opening notices both. Closing this gap would take one more flush of the data file each time things go quiet.
 - The data file never gets shorter.
 - It can't tell that the computer has restarted, so `machine_restarted` has to come from a person.

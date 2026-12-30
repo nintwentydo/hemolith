@@ -451,3 +451,72 @@ test "errors: a log file that only looks longer is made longer before anything g
         assert grew > 0
     }
 }
+
+/// A flush of the data file fails, maybe while a save is in the log and not flushed. After that nobody may write anything: not whoever
+/// waits for that save, and not closing, which has a note for the log and something to tell the root.
+test "errors: a save that was waiting, and closing, write nothing after a failed flush" {
+    for (hands_in, waits) in [(true, true), (true, false), (false, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let options = Options { burst: 8192, ..small() }
+            create("/db", options)?
+            {
+                let db = open<Error>("/db", options, long_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                save_long(s, 1, 100)?
+                save_long(s, 2, 100)?
+                let logged = if hands_in { hand_in_long(s, 3, 100)? } else { 0 }
+                Drive.set_faults(Faults { flush: 1, shows_lost: true })
+                assert (try s.write_out()) == .Err(Error.Stopped)
+                Drive.set_faults(Faults {})
+                if waits { assert (try s.wait_for(logged)) == .Err(Error.Stopped) }
+                assert Drive.counts().writes == 0
+            }
+            assert Drive.counts().writes == 0 && Drive.counts().flushes == 0
+        }
+    }
+}
+
+/// After a tidy-up or a load there's a note in the log, which only helps to find damage. But a log that couldn't write it takes nothing
+/// more, so the database has to say that it stopped. What came before the note is safe.
+test "errors: a note that can't be written stops the database" {
+    for loads in [false, true] {
+        let (stopped, write) = (0u64, 1u64)
+        while write > 0 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let done = false
+                {
+                    let db = open<Error>("/db", small(), again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    save(s, 1, "k", "v")?
+                    let .Some(log) = s.log else { assert false; return }
+                    Drive.set_faults(Faults { write })
+                    done = if loads { (try save_by_loading(s, "loaded ".repeat(300))).is_ok() } else { (try s.tidy()).is_ok() }
+                    let over = Drive.counts().writes < write
+                    Drive.set_faults(Faults {})
+                    assert log.why_stopped().is_none() || s.store.is_stopped()
+                    if log.why_stopped().is_some() { stopped += 1 }
+                    write = if over { 0 } else { write + 1 }
+                }
+                Drive.all_let_go()
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert value_of(s, 1, "k")? == .Some("v")
+                if loads && done {
+                    let n = s.read()?
+                    defer n.close()
+                    let out: Vec<u8> = []
+                    assert n.tree(9)?.get(number_key(1).view_of(), mut out)?
+                }
+                is_healthy(s)?
+            }
+        }
+        assert stopped > 0
+    }
+}

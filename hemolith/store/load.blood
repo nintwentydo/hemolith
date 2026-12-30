@@ -27,8 +27,8 @@ pub fn Write.start_load(mut w: Write, s: Session, fill: u64) -> Load {
 /// A key or value that's refused changes nothing, and the load can carry on. After any other error, all that's left is `give_up`.
 pub fn Load.add(mut l: Load, s: Session, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
     if l.store != s.store.id { fail Error.OtherDatabase }
-    // The loader refuses a value that's too long, and that mustn't change anything.
-    if value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }
+    // The loader refuses a key or value that's too long, and that mustn't change anything.
+    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }
     let before = l.out.len()
     let added = s.store.with_desk { mut d =>
         let added = try l.loader.add(mut d.space, key, value, mut l.out)
