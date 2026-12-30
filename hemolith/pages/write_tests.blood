@@ -1,0 +1,95 @@
+namespace hemolith.pages
+
+priv fn key_of(mut t: std.rand.Rng, shape: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    if shape == 0 {
+        key.push_u64_be(t.below(60))
+        key.push_u64_be(t.below(200))
+    } else if shape == 1 {
+        for _ in 0u64..t.below(7) { key.push(t.below(3).to_u8()) }
+    } else if shape == 2 {
+        for _ in 0u64..1000 { key.push(7) }
+        for _ in 0u64..t.below(3) { key.push(t.below(256).to_u8()) }
+    } else {
+        for _ in 0u64..t.below(1025) { key.push(t.below(2).to_u8()) }
+    }
+    key
+}
+
+priv fn val_of(mut t: std.rand.Rng, shape: u64) -> Vec<u8> {
+    let len = if shape == 0 { 8 } else if shape == 1 { t.below(60) } else if shape == 2 { 1900 + t.below(300) } else if t.below(9) == 0 { t.below(30_000) } else { t.below(100) }
+    std.rand.stream_bytes(t.next(), len)
+}
+
+priv fn place_in(all: Vec<Pair>, key: [u8]) -> Spot {
+    let from: u64 = 0
+    let to = all.len()
+    while from < to {
+        let mid = (from + to) / 2
+        match std.bytes.cmp(all[mid].key, key) {
+            .Equal => return Spot { at: mid, exact: true },
+            .Less => from = mid + 1,
+            .Greater => to = mid,
+        }
+    }
+    Spot { at: from, exact: false }
+}
+
+test "trees match a sorted list through puts and deletes, and an old state doesn't change" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let kshape = seed % 4
+        let vshape = t.below(4)
+        let all: Vec<Pair> = []
+        let old: Vec<Pair> = []
+        let old_names = EMPTY
+        let old_names_number: u64 = 0
+        let out: Vec<u8> = []
+        for round in 0u64..24 {
+            // Mostly growing at first, and mostly shrinking later on.
+            let deletes = if round < 12 { 2 } else { 7 }
+            let s = OnShelf { shelf: toy.shelf, file }
+            let w = Write.begin(s, toy.names, toy.number + 1)
+            for _ in 0u64..t.below(200) {
+                let key = key_of(mut t, kshape)
+                let spot = place_in(all, key)
+                if t.below(10) < deletes {
+                    // Half of them go for a key that's there.
+                    if all.len() > 0 && t.below(2) == 0 { spot = Spot { at: t.below(all.len()), exact: true }; key = all[spot.at].key.clone() }
+                    assert w.delete(5, key)? == spot.exact
+                    if spot.exact { let _ = all.try_remove(spot.at) }
+                } else {
+                    let val = val_of(mut t, vshape)
+                    w.put(5, key, val)?
+                    if spot.exact { all[spot.at].val = val } else { all.insert(spot.at, Pair { key, val, long: false })? }
+                }
+                assert w.entries(5)? == all.len()
+            }
+            for _ in 0u64..20 {
+                let key = key_of(mut t, kshape)
+                let spot = place_in(all, key)
+                assert w.get(5, key, mut out)? == spot.exact
+                if spot.exact { assert out == all[spot.at].val }
+            }
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let root = find_tree(s, toy.names, 5)?
+            assert root.entries == all.len()
+            for p in all { assert get(s, root, p.key, mut out)?; assert out == p.val }
+            let before = find_tree(s, old_names, 5)?
+            assert before.entries == old.len()
+            for p in old { assert get(s, before, p.key, mut out)?; assert out == p.val }
+            if round % 5 == 2 {
+                if old.len() > 0 { assert toy.space.release(old_names_number) }
+                assert toy.space.hold(toy.number)
+                old_names_number = toy.number
+                old_names = toy.names
+                old = [Pair { key: p.key.clone(), val: p.val.clone(), long: false } for p in all]
+            }
+        }
+    }
+}

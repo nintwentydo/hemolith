@@ -1,0 +1,50 @@
+/// A store that only lives in memory, for the tests. It keeps every page by number and nothing else.
+namespace hemolith.pages
+
+struct Toy {
+    shelf: Vec<Option<NewPage>>,
+    space: Space,
+    names: Root,
+    number: u64,
+}
+
+@derive(Copy)
+struct OnShelf { shelf: [Option<NewPage>], file: view std.os.Fd }
+
+impl PageReader for OnShelf {
+    @inline
+    fn look(s: Self, at: PageRef, f: PageView -> ()) -> bool {
+        let i = at.page.to_u64()
+        if i >= s.shelf.len() { return false }
+        if s.shelf[i] is .Some(p) {
+            if p.at == at { f(p.words.as_view()); return true }
+        }
+        false
+    }
+    fn file(s: Self) -> view std.os.Fd { s.file }
+    fn keep(_s: Self, _at: PageRef, _page: PageView) {}
+}
+
+fn Toy.new() -> Toy { Toy { shelf: [], space: Space.new(), names: EMPTY, number: 0 } }
+
+fn Toy.shelve(mut toy: Toy, move pages: Vec<NewPage>) {
+    for p in move pages {
+        let i = p.at.page.to_u64()
+        while toy.shelf.len() <= i { toy.shelf.push(.None) }
+        toy.shelf[i] = .Some(p)
+    }
+}
+
+/// Makes a sealed write the newest state.
+fn Toy.accept(mut toy: Toy, move s: Sealed) {
+    toy.space.publish(s)
+    toy.names = s.names
+    toy.number = s.number
+    toy.shelve(std.mem.take(mut s.pages))
+}
+
+/// An empty file, for a reader that should never need one.
+priv fn no_file() -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/none", Vec.new<u8>())?
+    std.sys.Fs.open("/none", .Read)?
+}

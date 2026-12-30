@@ -1,0 +1,194 @@
+/// Which pages of the file are in use, and by whom.
+namespace hemolith.pages
+
+/// How many pages there can be, because a page number is a `u32`.
+priv const MAX_PAGES: u64 = 0x1_0000_0000
+/// The file's header is page 0, and the root slots are pages 1 to 8.
+pub const ROOT_SLOTS: u64 = 8
+priv const FIRST_FREE: u64 = 1 + ROOT_SLOTS
+
+/// One saved map entry covers this many 64-bit words, so that it fits a page of its own.
+priv const CHUNK_WORDS: u64 = WORDS - 8
+priv const CHUNK: u64 = CHUNK_WORDS * 64
+
+/// A set of page numbers, one bit each. A part of the file where none are in the set takes no memory.
+struct Bits {
+    chunks: Vec<Vec<u64>>,
+    ones: u64,
+}
+
+fn Bits.new() -> Bits { Bits { chunks: [], ones: 0 } }
+
+fn Bits.has(b: Bits, n: u64) -> bool {
+    let c = n / CHUNK
+    if c >= b.chunks.len() || b.chunks[c].len() == 0 { return false }
+    let i = n % CHUNK
+    (b.chunks[c][i >> 6] >> (i & 63)) & 1 == 1
+}
+
+/// Whether it's new to the set.
+fn Bits.add(mut b: Bits, n: u64) -> bool {
+    let c = n / CHUNK
+    while b.chunks.len() <= c { b.chunks.push([]) }
+    if b.chunks[c].len() == 0 { b.chunks[c] = Vec.filled<u64>(CHUNK_WORDS, 0) }
+    let i = n % CHUNK
+    let bit = 1u64 << (i & 63)
+    let was = b.chunks[c][i >> 6]
+    if was & bit != 0 { return false }
+    b.chunks[c][i >> 6] = was | bit
+    b.ones += 1
+    true
+}
+
+/// Whether it was in the set.
+fn Bits.remove(mut b: Bits, n: u64) -> bool {
+    if !b.has(n) { return false }
+    let c = n / CHUNK
+    let i = n % CHUNK
+    b.chunks[c][i >> 6] = b.chunks[c][i >> 6] ^ (1u64 << (i & 63))
+    b.ones -= 1
+    true
+}
+
+/// The first number from `n` up that isn't in the set.
+fn Bits.first_gap(b: Bits, n: u64) -> u64 {
+    let at = n
+    while true {
+        let c = at / CHUNK
+        if c >= b.chunks.len() || b.chunks[c].len() == 0 { return at }
+        let i = at % CHUNK
+        let gaps = (std.u64.MAX - b.chunks[c][i >> 6]) >> (i & 63)
+        if gaps != 0 { return at + gaps.trailing_zeros() }
+        at += 64 - (i & 63)
+    }
+    at
+}
+
+/// A page that a write no longer needs, and the number of the write that made it.
+@derive(Copy, Eq, Show)
+pub struct Replaced { pub page: u32, pub born: u64 }
+
+/// A state that has to stay readable, and the pages that only it and older ones still need.
+priv struct Held { number: u64, holders: u64, waiting: Vec<Replaced> }
+
+/// Keeps track of which pages can be written to.
+///
+/// A state is what the trees held after one write, and goes by that write's number. A page is handed out only if the newest
+/// state doesn't use it, and no held state could still reach it.
+///
+/// Hold a state before you read from it, and release it afterwards. A root that's saved in the file counts too: hold its
+/// number until a newer root is safe.
+pub struct Space {
+    /// The pages that the newest state's trees use. This is what gets saved.
+    priv live: Bits,
+    /// The pages that can't be handed out, which is all of those and more.
+    priv busy: Bits,
+    priv pages: u64,
+    /// Every page before this one is busy.
+    priv from: u64,
+    /// In order of their numbers.
+    priv held: Vec<Held>,
+    priv newest: u64,
+    /// Which parts of `live` have changed since the last save.
+    priv changed: Vec<bool>,
+}
+
+/// For a new file.
+pub fn Space.new() -> Space {
+    let sp = Space { live: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: [] }
+    for n in 0u64..FIRST_FREE { let _ = sp.busy.add(n) }
+    sp
+}
+
+/// How long the file is, in pages.
+pub fn Space.pages(sp: Space) -> u64 { sp.pages }
+/// How many pages of the file can be handed out now, without making it longer.
+pub fn Space.free(sp: Space) -> u64 { sp.pages - sp.busy.ones }
+/// How many pages the newest state's trees use.
+pub fn Space.live(sp: Space) -> u64 { sp.live.ones }
+/// The number of the newest state.
+pub fn Space.newest(sp: Space) -> u64 { sp.newest }
+/// Whether this page could be handed out now.
+pub fn Space.is_free(sp: Space, page: u32) -> bool { !sp.busy.has(page.to_u64()) }
+
+/// Hands out `n` pages, lowest numbers first, or none at all if there aren't that many.
+priv fn take_pages(mut sp: Space, n: u64, mut out: Vec<u32>) fails { Error } {
+    if n > sp.free() + (MAX_PAGES - sp.pages) { fail Error.Full }
+    for _ in 0u64..n {
+        let page = sp.busy.first_gap(sp.from)
+        let _ = sp.busy.add(page)
+        sp.from = page + 1
+        if page >= sp.pages { sp.pages = page + 1 }
+        out.push(page.to_u32())
+    }
+}
+
+/// Makes a page available again.
+priv fn free_page(mut sp: Space, page: u32) {
+    let n = page.to_u64()
+    if sp.busy.remove(n) && n < sp.from { sp.from = n }
+}
+
+priv fn mark_changed(mut sp: Space, page: u32) {
+    let c = page.to_u64() / CHUNK
+    while sp.changed.len() <= c { sp.changed.push(false) }
+    sp.changed[c] = true
+}
+
+/// How many of the held states have a number below `number`.
+priv fn held_below(held: [Held], number: u64) -> u64 {
+    let from: u64 = 0
+    let to = held.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if held[mid].number < number { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// Keeps state `number` readable until `release`. It can be held more than once.
+///
+/// False if it's too late. Only the newest state, or one that's held already, still has all its pages.
+pub fn Space.hold(mut sp: Space, number: u64) -> bool {
+    let i = held_below(sp.held, number)
+    if i < sp.held.len() && sp.held[i].number == number { sp.held[i].holders += 1; return true }
+    if number != sp.newest { return false }
+    sp.held.push(Held { number, holders: 1, waiting: [] })
+    true
+}
+
+/// Lets go of a state. Its pages become free, apart from those that something else needs. False if it wasn't held.
+pub fn Space.release(mut sp: Space, number: u64) -> bool {
+    let i = held_below(sp.held, number)
+    if i >= sp.held.len() || sp.held[i].number != number { return false }
+    if sp.held[i].holders > 1 { sp.held[i].holders -= 1; return true }
+    let .Some(gone) = sp.held.try_remove(i) else { return false }
+    for r in gone.waiting { keep_or_free(mut sp, r, number) }
+    true
+}
+
+/// A page is needed by the states from the write that made it up to the one before the write that replaced it. So it waits
+/// for the newest held state among those, and is free if there are none.
+priv fn keep_or_free(mut sp: Space, r: Replaced, before: u64) {
+    let i = held_below(sp.held, before)
+    if i > 0 && sp.held[i - 1].number >= r.born { sp.held[i - 1].waiting.push(r) } else { free_page(mut sp, r.page) }
+}
+
+/// Makes a sealed write the newest state. Do this when readers are first allowed to see it.
+pub fn Space.publish(mut sp: Space, s: Sealed) {
+    for p in s.pages {
+        let _ = sp.live.add(p.at.page.to_u64())
+        mark_changed(mut sp, p.at.page)
+    }
+    for r in s.replaced {
+        let _ = sp.live.remove(r.page.to_u64())
+        mark_changed(mut sp, r.page)
+        keep_or_free(mut sp, r, s.number)
+    }
+    sp.newest = s.number
+}
+
+/// Forgets a sealed write that was never published. Its pages can be used again.
+pub fn Space.forget(mut sp: Space, s: Sealed) {
+    for p in s.pages { free_page(mut sp, p.at.page) }
+}
