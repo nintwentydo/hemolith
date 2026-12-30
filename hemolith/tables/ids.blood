@@ -39,7 +39,7 @@ priv const TAG_BITS: u64 = 0xffff_ffff_ffff
 
 /// The tag that an ID of ours would have in this table.
 @inline
-priv fn tag_of(key: std.crypto.SipKey, table: u32, id: std.Uuid) -> u64 {
+fn tag_of(key: std.crypto.SipKey, table: u32, id: std.Uuid) -> u64 {
     let hi = number_key(id.hi)
     let b: [u8; 14] = [(table >> 24).to_u8(), (table >> 16 & 255).to_u8(), (table >> 8 & 255).to_u8(), (table & 255).to_u8(),
         hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7], (id.lo >> 56).to_u8(), (id.lo >> 48 & 255).to_u8()]
