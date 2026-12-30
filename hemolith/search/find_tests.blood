@@ -103,6 +103,9 @@ test "typing the same words again and again takes no longer" {
         assert find_on_a_budget(index, read_search(typed)?)? == [n for n in 0u64..1_000]
     }
     assert find_on_a_budget(with_pasted, read_search(every_pair)?)? == [n for n in 0u64..1_001]
+    // No row has `a` or `b` alone, so only the joined form is ever found.
+    let joined = index_of([Row { row: n, text: count_words("ab") } for n in 0u64..1_000])?
+    assert find_on_a_budget(joined, read_search("a-b ".repeat(600))?)? == [n for n in 0u64..1_000]
 }
 
 priv const LETTERS: [str; 24] = [

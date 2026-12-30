@@ -31,8 +31,8 @@ priv fn is_unspaced(c: u32) -> bool {
     false
 }
 
-/// A script is here if Unicode's line-breaking rules let a line end between its letters.
-priv const UNSPACED: [(u32, u32); 31] = [
+/// The rest of them. A script counts if Unicode's line-breaking rules let a line end between its letters.
+priv const UNSPACED: [(u32, u32); 30] = [
     (0x3038, 0x318F), // Han numbers, kana, Bopomofo and Hangul letter parts
     (0xE00, 0xEFF), // Thai and Lao
     (0x1000, 0x109F), // Burmese
@@ -63,7 +63,6 @@ priv const UNSPACED: [(u32, u32); 31] = [
     (0x18D00, 0x191FF), // more Tangut, and Jurchen
     (0x1AFF0, 0x1B2FF), // more kana, and Nushu
     (0x20000, 0x3FFFF), // rare Han, and Seal
-    (0xAC00, 0xD7FF), // Hangul
 ]
 
 /// Letters that folding never changes. They're most of Japanese, Chinese and Korean text, and this

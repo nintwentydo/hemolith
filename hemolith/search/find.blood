@@ -38,7 +38,8 @@ pub struct RowTimes { pub rows: Vec<u64>, pub times: Vec<u64> }
 /// }
 /// ```
 ///
-/// The `else` is only for a layer that forgot to keep its error.
+/// The `else` is only for a layer that forgot to keep its error. A `Cell` only takes a `Copy` error, so
+/// one that holds text needs a smaller error made from it, with a page number for example.
 ///
 /// It has to give the same answers for as long as one search uses it. A search that catches it out
 /// fails with `DamagedIndex`. It never traps or runs forever.
@@ -342,6 +343,7 @@ priv fn scores_of(mut t: Table, words: Lookup) -> Vec<f64> needs { TextIndex } f
 /// How many words each row has. A row the index doesn't know has 0, and so does an empty text.
 priv fn lengths_of(rows: [u64]) -> Vec<u64> needs { TextIndex } fails { Error, ReadFailed } {
     let out: Vec<u64> = Vec.with_capacity(rows.len())
+    if rows.is_empty() { return out }
     TextIndex.row_words(rows, mut out)?
     if out.len() != rows.len() { fail damaged(.None) }
     out
