@@ -135,14 +135,15 @@ costs one, and one more if it's on the far side.
 buffer grows, and counts the old and new copies together. Once the buffers are
 big enough, a walk allocates nothing.
 
-With one row pinned on each side, a walk starts from the end with fewer links. It
-finds that end by counting some links at each, which can read a few times as many
-links as the quieter row has. So a pair with one very busy row is cheap if the
-other row is quiet. If both are busy, the counting can double the cost. `Reachable`
-stops counting if it finds a link straight from one row to the other.
+With a different row pinned on each side, a walk starts from the end with fewer
+links. It finds that end by counting some links at each, which can read a few times
+as many links as the quieter row has. So a pair with one very busy row is cheap if
+the other row is quiet. If both are busy, the counting can double the cost.
+`Reachable` stops counting if it finds a link straight from one row to the other.
 
-`Paths` of more than 16 steps also checks that both ends can reach enough links. A
-route can't use a link twice, so if one end can't, there's no route.
+A route can't use a link twice, so a long one needs enough links within reach. For
+more than 16 steps, `Paths` checks that first. With one row pinned on each side, it
+checks both ends. Otherwise it only checks the near side.
 
 Five cases can use a lot of work for few answers:
 
