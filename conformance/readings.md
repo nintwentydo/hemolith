@@ -4,6 +4,19 @@ The language design leaves some things open. Hemolith can't, because two impleme
 
 **These are choices made while building the tests. George hasn't decided them.** Each one is the exact and cautious reading, and most refuse something that's easy to allow later. A question that depends on one names it, so `python3 conformance/run.py --reading own-names-first` shows what changes if a choice does.
 
+## The six you'd notice first
+
+Someone building an app would run into these before the rest. The tables further down give each one in full.
+
+| Name | What you'd see | The other option, and what it costs |
+| --- | --- | --- |
+| `exact-division` | `1 / 3` is refused, and so are most averages, because the answer never ends. | Round to a set number of places. Averages would nearly always work, but they'd no longer be exact, and someone has to choose the places. |
+| `dotted-total` | `sum(shipment.cost)` is refused until you write `sum(all shipment.cost)`, even where no row can repeat. | Allow it when a unique rule proves it's safe. It's easier to write, but dropping that rule would then break queries. |
+| `float-apart` | A `float` field and a `decimal` field can't meet in one sum. | Turn the decimal into a float. It's handy, but money can stop being exact without anyone noticing. |
+| `errors-before-limit` | `limit 10` can fail because of a row that isn't one of the ten. | Stop early. It's quicker, but the same request can work one day and fail the next. |
+| `own-id` | An ID can't be used again, even after its row is gone. | Only look at rows that still exist. Nothing has to remember deleted IDs, but an old link in an app could open a different row. |
+| `two-way-ends` | On a link that goes both ways, you can't ask which row was saved as `a`. | Allow it. A filter on `a` would then miss the links saved the other way round. |
+
 ## Reading the text
 
 | Name | What the reference does |
