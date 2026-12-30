@@ -6,6 +6,7 @@
 
 import argparse
 import collections
+import json
 import os
 import re
 import shlex
@@ -22,6 +23,15 @@ sys.path.insert(0, str(WORKSPACE))
 import conformance.run  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+
+# Codes that only a request over HTTP can get, beside the ones in hemolith/conform/codes.json.
+OVER_HTTP = {"overflow": "bad_value", "bad_utf8": "bad_value"}
+
+# Questions that can't get the same answer over HTTP, and why. They still have to fail in just the way they're expected to.
+DIFFERENT = {
+    "A JSON number keeps its minus, however it's sent": ("it has {", "It sends one -0.0 to a JSON field and a float. Over HTTP a plain -0.0 is an exact decimal, "
+                                                         "which has no minus zero. An app that wants the minus sends {\"json\": -0.0}, and gets it back."),
+}
 
 
 class Pairs(conformance.run.Expected):
@@ -47,7 +57,30 @@ def ask_here(program, name):
     """One file, in this process."""
     conformance.run.Expected = Pairs
     target = shlex.join([sys.executable, str(HERE / "over_http.py"), "--program", program])
-    return conformance.run.main(["--file", name, "--target", target, "--codes", str(WORKSPACE / "hemolith/conform/codes.json"), "--timeout", "120"])
+    codes = json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | OVER_HTTP
+    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
+        json.dump(codes, f)
+        f.flush()
+        return conformance.run.main(["--file", name, "--target", target, "--codes", f.name, "--timeout", "120"])
+
+
+def marks(name, said):
+    """How a file went, from what the runner said."""
+    count = re.search(r"^(\d+) passed, (\d+) failed", said, re.M)
+    if not count:
+        return collections.Counter(broken=1)
+    found = collections.Counter(passed=int(count[1]), failed=int(count[2]))
+    for title, (how, why) in DIFFERENT.items():
+        if f"=== {title}\n" not in (WORKSPACE / f"conformance/questions/{name}.txt").read_text():
+            continue
+        part = re.search(rf"^✗ {re.escape(title)}\n.*?(?=^✗ |^\d+ passed)", said, re.M | re.S)
+        if part and how in part[0]:
+            found.update(failed=-1, different=1)
+            print(f"  Different over HTTP, as expected: {title}\n    {why}")
+        elif not part:
+            found.update(failed=1)
+            print(f"✗ {title}\n    This is meant to be different over HTTP, and it wasn't. Look again at DIFFERENT in questions.py.")
+    return found
 
 
 def ask(program, folder, name):
@@ -74,12 +107,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hemolith-questions-", dir=os.environ.get("CHECK_FOLDER")) as folder, ThreadPoolExecutor(given.at_once) as pool:
         for job in as_completed([pool.submit(ask, str(program), folder, f) for f in files]):
             name, said, took = job.result()
-            count = re.search(r"^(\d+) passed, (\d+) failed", said, re.M)
-            totals += collections.Counter(passed=int(count[1]), failed=int(count[2])) if count else collections.Counter(broken=1)
-            if not count or int(count[2]):
+            found = marks(name, said)
+            totals.update(found)
+            if found["failed"] or found["broken"]:
                 print(said)
-            print(f"{name}: {count[0] if count else 'it broke'}, in {took:.0f} s", flush=True)
-    print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['broken']} files broke" if totals["broken"] else ""))
+            print(f"{name}: {found['passed']} passed, {found['failed']} failed{', and it broke' if found['broken'] else ''}, in {took:.0f} s", flush=True)
+    print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['different']} can't be the same over HTTP" if totals["different"] else "") + (f", {totals['broken']} files broke" if totals["broken"] else ""))
     return 1 if totals["failed"] or totals["broken"] or not totals["passed"] else 0
 
 

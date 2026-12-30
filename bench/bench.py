@@ -114,6 +114,8 @@ class Bench:
             raise SystemExit(f"unknown workloads {sorted(unknown)}; there are {self.spec['workloads']}")
         if db and not db["is_database"] and not self.args.workloads:
             names = STAND_INS_ASK
+        if db:
+            names = [w for w in names if w not in (db.get("cannot") or {})]
         return [w for w in names if writes is None or (w in self.spec["writes"]) == writes]
 
     def data_id(self):
@@ -150,6 +152,8 @@ class Bench:
         if step == "load":
             return out
         out |= {"settings": self.settings_id(db), "options": self.args.opt}
+        if db.get("program"):
+            out["program"] = file_id(self.program(db))
         if step == "check":
             return out | {"answers": self.marker("answers").get("answers")}
         if step == "time":
@@ -235,9 +239,14 @@ class Bench:
             a += ["-v", f"{data}:/data"]
         if db.get("needs_pool") or db.get("embedded"):
             a += ["-v", f"{self.driver}:/driver:ro", "-v", f"{self.pool}:/pool:ro"]
+        if db.get("program"):
+            a += ["-v", f"{self.program(db)}:/program:ro"]
         for k, v in (db.get("env") or {}).items():
             a += ["-e", f"{k}={v}"]
         return a
+
+    def program(self, db):
+        return os.path.join(self.bin, db["name"])
 
     def passwd(self):
         """Some servers refuse to run as a user the image doesn't know."""
@@ -269,6 +278,9 @@ class Bench:
     @contextlib.contextmanager
     def running(self, db, data, cores, extra, memory):
         self.stop(db)
+        if db.get("password_file"):
+            with open(os.path.join(data, db["password_file"])) as f:
+                os.environ["BENCH_PASSWORD"] = f.read().strip()  # for the driver
         command = self.docker_args(db, data, cores, memory) + ["-d"]
         if db.get("entrypoint"):
             command += ["--entrypoint", db["entrypoint"]]
@@ -330,6 +342,14 @@ class Bench:
             run(["docker", "build", "-q", "-t", TOOLS, DRIVER_DIR], stdout=subprocess.DEVNULL)
         run([os.path.join(DRIVER_DIR, "build.sh"), self.args.cache, self.bin])
         say("driver built")
+        self._spec = None
+        for db in self.databases():
+            if db.get("program"):
+                if self.args.program:
+                    shutil.copy(self.args.program, self.program(db))
+                else:
+                    run(["blood", "build", db["program"], "--release", "-o", self.program(db)], cwd=os.path.dirname(HERE))
+                say(f"{db['name']} built")
 
     def gen(self):
         if self.skip("gen"):
@@ -435,10 +455,12 @@ class Bench:
         os.makedirs(out)
         data = self.fresh(db, f"check-{os.getpid()}") if db["is_database"] else None
         args = ["-out", self.inside(db, out), "-clients", "8"]
+        # Everything, unless we were asked for a few or it can't do them all.
+        only = ",".join(self.workloads(writes=False, db=db)) if db.get("cannot") else self.args.workloads
         if plant:
             args += ["-plant", plant]
-        if self.args.workloads:
-            args += ["-workloads", self.args.workloads]
+        if only:
+            args += ["-workloads", only]
         with self.server(db, data, self.args.quiet_cores):
             c = self.driver_command(db, "ask", *args, data=data, options=self.args.opt)
             asked = subprocess.run(c, text=True, stdout=subprocess.PIPE)
@@ -455,7 +477,7 @@ class Bench:
             say(f"{db['name']}: " + ("the driver was happy with every answer" if asked.returncode == 0 else f"THE DRIVER FAILED, exit code {asked.returncode}"))
             return asked.returncode == 0
         r = subprocess.run(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "compare", "--csv", self.csv,
-                            "--pool", self.pool, "--got", out, "--only", self.args.workloads], text=True, capture_output=True)
+                            "--pool", self.pool, "--got", out, "--only", only], text=True, capture_output=True)
         print(r.stdout[-2500:], end="")
         self.last_problems = [line.strip() for line in r.stdout.split("\n") if "WRONG" in line]
         if r.returncode not in (0, 1) or r.stderr:
@@ -1343,9 +1365,12 @@ def render(folder, spec, now):
             out += clone_table(read_json(clones))
         have = {(f["database"], f["workload"]) for f in files if not f.get("options") and not any("void" in x["notes"] for x in f["measurements"])}
         gaps = [f"{d['label']}: {', '.join(w) if len(w) < len(spec['workloads']) else 'everything'}" for d in spec["databases"] if d["is_database"]
-                if (w := [w for w in spec["workloads"] if (d["name"], w) not in have])]
+                if (w := [w for w in spec["workloads"] if (d["name"], w) not in have and w not in (d.get("cannot") or {})])]
         if gaps:
             out += ["**Not measured yet, or void:**", ""] + [f"- {g}" for g in gaps] + [""]
+        cannot = [f"- {d['label']}: {w}, because {why}" for d in spec["databases"] for w, why in (d.get("cannot") or {}).items()]
+        if cannot:
+            out += ["**Can't be asked yet:**", "", *cannot, ""]
         unsure = [f for f in files if f["is_database"] and f.get("balance") and not f["balance"]["ok"]]
         if unsure:
             out += ["**Writes that didn't balance, or that we can't be sure about:**", ""]
@@ -1454,6 +1479,7 @@ def main():
     p.add_argument("--db", default="", help="only these databases, comma-separated")
     p.add_argument("--workloads", default="", help="only these workloads, comma-separated")
     p.add_argument("--clients", default=",".join(map(str, CLIENTS)))
+    p.add_argument("--program", help="a Hemolith server that's already built, for the build step to use")
     p.add_argument("--opt", action="append", default=[], help="name=value for the adapter, such as isolation=serializable")
     p.add_argument("--tag", default="", help="added to the database's name in the results, for a second configuration")
     p.add_argument("--server-cores", default="24-27")

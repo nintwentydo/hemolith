@@ -132,8 +132,13 @@ type Spec struct {
 	PlainCSV   bool              `json:"plain_csv,omitempty"`   // also wants the CSV files without their header line
 	UnsafeArgs []string          `json:"unsafe_args,omitempty"` // turns saving off, to prove the safety check notices
 	LoadFiles  []string          `json:"load_files,omitempty"`  // its settings files that shape the loaded data. Changing one means loading again
-	Isolation  string            `json:"isolation"`
-	Notes      []string          `json:"notes,omitempty"`
+	// For a server that's built from this repository: its package, which goes in the container as /program, and the file under /data
+	// that has the password. The driver gets that in BENCH_PASSWORD.
+	Program      string            `json:"program,omitempty"`
+	PasswordFile string            `json:"password_file,omitempty"`
+	Cannot       map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
+	Isolation    string            `json:"isolation"`
+	Notes        []string          `json:"notes,omitempty"`
 }
 
 type adapter struct {

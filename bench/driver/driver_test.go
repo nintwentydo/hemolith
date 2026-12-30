@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -303,16 +305,28 @@ func TestPlantingNeedsSomethingToBreak(t *testing.T) {
 	}
 }
 
-func TestHemolithIsOnlyAPlaceholder(t *testing.T) {
-	if _, there := adapters["hemolith"]; there {
-		t.Skip("Hemolith is registered now, so this test has done its job. Delete it.")
+func TestHemolithIDsKeepTheirNumbersAndTheirOrder(t *testing.T) {
+	shape := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	last := ""
+	for _, n := range []int64{0, 1, 2, 65535, 65536, 65537, 45_000_000, newOrderBase, newOrderBase + 1, 2 * newOrderBase} {
+		id := hemolithID(n)
+		if !shape.MatchString(id) {
+			t.Errorf("%d became %s, which isn't a UUIDv7", n, id)
+		}
+		if id <= last || id != hemolithID(n) {
+			t.Errorf("%d became %s, after %s", n, id, last)
+		}
+		last = id
+		var back asNumber
+		if err := json.Unmarshal([]byte(`"`+id+`"`), &back); err != nil || int64(back) != n {
+			t.Errorf("%d became %s and came back as %d (%v)", n, id, back, err)
+		}
 	}
-	ctx := context.Background()
-	if _, err := (hemolithDB{}).Client(ctx); err != errNotBuilt {
-		t.Error(err)
-	}
-	if _, found, err := (hemolithClient{}).OrderByID(ctx, 1); found || err != errNotBuilt {
-		t.Error(found, err)
+	var back asNumber
+	for _, bad := range []string{`"5"`, `null`, `""`, `"zzzzzzzz-zzzz-7000-8000-000000000000"`} {
+		if json.Unmarshal([]byte(bad), &back) == nil && bad != "null" {
+			t.Errorf("%s was read as an ID", bad)
+		}
 	}
 }
 
