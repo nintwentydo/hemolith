@@ -179,8 +179,9 @@ A few rows have most of the links. The busiest has about one link in 50.
 | Cheapest for one pair, from both ends | 2.1 ms | 12 ms | 1 | 35,514 | 101 ns |
 | Cheapest for one pair, from one end | 142 ms | 1,080 ms | 1 | 841,264 | 183 ns |
 
-The machine was overloaded at the time, so expect better on a quiet one. The
-slowest 1% are especially rough.
+The machine was overloaded at the time, so expect better on a quiet one. A second
+run at a busier moment took 1.1 to 2.1 times as long, line for line. The slowest 1%
+are especially rough.
 
 Answers and work are averages for one question. One or two busy rows can push
 them well above what the median question needs. "From one end" shows what searching
