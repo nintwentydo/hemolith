@@ -28,7 +28,8 @@ fn look_earlier(m: Here, mut w: hemolith.store.Write, write: hemolith.run.WriteK
     let floor: Vec<u8> = []
     let has_floor = w.get(m.s.inner, META, b"floor", mut floor) catch { e => fail page_refusal(e) }
     if !has_floor { return .New }
-    if floor.len() != 16 { fail read_refusal(bad_meta(7)) }
+    // If it's damaged, anything could seem to be below it.
+    if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }
     if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }
     .New
 }

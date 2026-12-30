@@ -495,3 +495,55 @@ test "saving: a structure change that didn't fit on the disk leaves the old stru
         }
     }
 }
+
+test "saving: rows can be deleted from a disk that's full, and then there's room again" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for size in [3000u64, 40_000] {
+            let folder = "/db$size"
+            create(folder, small())?
+            let db = open(folder, small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
+            let body: [(str, hemolith.value.Value)] = [("body", .Text("x".repeat(size)))]
+            {
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    let there: Vec<u64> = []
+                    let is_full = false
+                    while !is_full && there.len() < 200 {
+                        if there.len() == 10 { Shaker.fill(true) }
+                        begin_now()?
+                        let number = put_row(m.schema(), "T", there.len(), body)?
+                        match (try save_it()) {
+                            .Ok(_) => { there.push(number) },
+                            .Err(e) => {
+                                assert e is .Failed(why) && why.code == "disk_full"
+                                hemolith.run.Changes.undo()
+                                is_full = true
+                            },
+                        }
+                    }
+                    assert is_full && there.len() >= 10
+                    for number in there {
+                        begin_now()?
+                        let _ = remove(m.schema(), "T", [number], 1)?
+                        save_it()?
+                    }
+                }
+            }
+            s.tidy()?
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", 999, body)?
+                save_it()?
+            }
+            Shaker.fill(false)
+            check_database(db)?
+        }
+    }
+}

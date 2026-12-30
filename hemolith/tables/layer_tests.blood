@@ -267,8 +267,8 @@ test "layer: once a change is saved, nothing reads from before it, however the n
                         begin_now()?
                         let _ = put_row(schema, "T", 200, [("n", .Int(way.to_i64()))])?
                         assert (try save_it()) is .Err(.UniqueClash { .. })
-                        // This request can still read what it did.
-                        assert rows_text(schema, "T")?.len() == before.len() + 2
+                        // Not even what this request did, because after a failure that could be half of a change.
+                        assert (try rows_text(schema, "T")) == Result<Vec<str>, hemolith.run.ReadError>.Err(fault("must_undo", 0))
                         hemolith.run.Changes.undo()
                         hemolith.run.Changes.undo()
                     },
@@ -289,5 +289,142 @@ test "layer: once a change is saved, nothing reads from before it, however the n
             assert count == way
         }
         check_all_is_well(mut other)?
+    }
+}
+
+test "layer: a row has to be written for the table as it is now" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("a"), int_field("b")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let old: Vec<u8> = []
+        {
+            let m = s.start()?
+            defer m.close()
+            old = row_of(m.schema(), "T", [("a", .Int(1)), ("b", .Int(2))])?
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", 1, [("a", .Int(5))])?
+                save_it()?
+            }
+        }
+        // The slot of a field that's dropped stays, so the old row has the right number of them. It still has a value in that one.
+        restructure_now(mut s, [.DropField { table: "T", field: "b" }])?
+        {
+            let m = s.start()?
+            defer m.close()
+            let t = number_of_table(m.schema(), "T")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try hemolith.run.Changes.insert(t, .None, old)) is .Err(.Failed(e)) && e == fault("old_row_version", 1)
+                hemolith.run.Changes.undo()
+                begin_now()?
+                assert (try hemolith.run.Changes.update(t, 1, old)) == Result<(), hemolith.run.ChangeError>.Err(refused("old_row_version", 1))
+                hemolith.run.Changes.undo()
+                begin_now()?
+                hemolith.run.Changes.update(t, 1, row_of(m.schema(), "T", [("a", .Int(6))])?)?
+                save_it()?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
+
+test "layer: after a change that failed, nothing can be read until it's undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("p", ["P"], .Restrict)], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            let batch = hemolith.run.RowBatch.new()
+            let numbers = hemolith.run.NumberBatch.new()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(schema, "P", 1, [])?
+                // The number of a table that isn't there.
+                assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [])).is_err()
+                let no = fault("must_undo", 0)
+                batch.reset(5, 1000)
+                numbers.reset(5)
+                assert (try hemolith.run.Rows.scan(p, .None, mut batch)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())
+                assert (try hemolith.run.Rows.get(p, [1], mut batch)) == Result<(), hemolith.run.ReadError>.Err(no.clone())
+                assert (try hemolith.run.Rows.find(p, [uid(1)], mut batch)) == Result<(), hemolith.run.ReadError>.Err(no.clone())
+                assert (try hemolith.run.Rows.number_of(p, uid(1))) == Result<Option<u64>, hemolith.run.ReadError>.Err(no.clone())
+                let link = index_of(schema, "C", "p")
+                assert (try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: p, number: 1 }, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())
+                assert (try hemolith.run.Rows.targets(link, p, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no)
+                assert hemolith.run.Rows.highest(p).is_none()
+                hemolith.run.Changes.undo()
+                assert rows_text(schema, "P")?.is_empty()
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
+
+/// Fields with this much text make a row that takes exactly as many bytes as one can, once its ID is on the end.
+priv fn fullest(schema: hemolith.schema.Schema, given: [(str, hemolith.value.Value)], pointers: [Pointer]) -> Vec<(str, hemolith.value.Value)> fails { hemolith.value.Error } {
+    let out = given.to_vec()
+    out.push(("a", .Text("a".repeat(1_000_000))))
+    out.push(("b", .Text("b".repeat(100_000))))
+    let row = row_of(schema, "T", out)?
+    push_tail(mut row, pointers, uid(1))
+    out[out.len() - 1] = ("b", .Text("b".repeat(100_000 + hemolith.pages.MAX_VALUE - row.len())))
+    out
+}
+
+test "layer: a row can be exactly as long as a tree takes, and no longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", roomy())?
+        let db = open("/db", roomy())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        restructure_now(mut s, [new_table("P", [int_field("n")], [], .None), new_table("T", [text_field("a"), text_field("b"), ref_field("p", ["P"], .SetNull)], [], .None)])?
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            // A row's pointers take a few bytes too, so the one that has a reference is a bit shorter by itself.
+            let alone = fullest(schema, [], [])?
+            let pointing = fullest(schema, [("p", ref_to(p, 1))], [Pointer { slot: 2, number: 1 }])?
+            let over = alone.clone()
+            if over[1].1 is .Text(b) { over[1] = ("b", .Text("${b}b")) }
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(schema, "P", 1, [])?
+                let _ = put_row(schema, "T", 1, pointing)?
+                save_it()?
+                begin_now()?
+                let _ = put_row(schema, "T", 2, alone)?
+                save_it()?
+                begin_now()?
+                assert (try put_row(schema, "T", 3, over)) == Result<u64, hemolith.run.ChangeError>.Err(refused("row_too_long", 3))
+                hemolith.run.Changes.undo()
+                begin_now()?
+                assert (try change_it(schema, "T", 2, over)) == Result<(), hemolith.run.ChangeError>.Err(refused("row_too_long", 2))
+                hemolith.run.Changes.undo()
+            }
+        }
+        check_all_is_well(mut s)?
+        // Row 1 is older than this field, so it has the default without having the bytes. Clearing its reference writes it all out.
+        for (name, size) in [("c", 60u64), ("d", 200)] {
+            restructure_now(mut s, [.AddField { table: "T", field: hemolith.schema.NewField { default: .Some(.Value(.Text("c".repeat(size)))), ..text_field(name) } }])?
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try remove(m.schema(), "P", [1], 9)) == Result<Vec<u64>, hemolith.run.ChangeError>.Err(refused("row_too_long", 1))
+                hemolith.run.Changes.undo()
+            }
+        }
+        check_all_is_well(mut s)?
     }
 }

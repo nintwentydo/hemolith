@@ -621,6 +621,61 @@ test "stopping: every long part of a request looks at each row, or each tree it 
 
 priv fn with_look_at_each(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { look_at_each(w)? } }
 
+/// How often `finish` looks after a delete of `LONG` rows that nothing points at. `with_target` deletes one more row, which many other
+/// references could point at.
+priv fn looks_at_strangers(db: Database, w: Watch, with_target: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let from: u64 = if with_target { 5000 } else { 1000 }
+        let numbers: Vec<u64> = []
+        for i in 1..=LONG { numbers.push(put_row(schema, "Loose", from + i, [])?) }
+        let _ = remove(schema, "Loose", numbers, LONG)?
+        if with_target { let _ = remove(schema, "P", [2], 1)? }
+        cut_at_look(w, 0, false)
+        hemolith.run.Changes.finish(.None, cutoff_of(w))?
+        count_in(w.looks)
+    }
+}
+
+priv const STRANGERS: u64 = 20
+
+priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let fields = [ref_field("r$i", ["P"], .Restrict) for i in 1..=STRANGERS]
+    let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Loose", [int_field("n")], [], .None), new_table("C", fields, [], .None)])?
+    defer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let p = number_of_table(m.schema(), "P")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1u64..=2 { let _ = put_row(m.schema(), "P", i, [])? }
+            // So that no index is empty.
+            let _ = put_row(m.schema(), "C", 1, [("r$i", ref_to(p, 1)) for i in 1..=STRANGERS])?
+            save_it()?
+        }
+    }
+    // None of the references can point at what went, so it goes through the rows once, and not once for each reference.
+    let few = looks_at_strangers(db, w, false)?
+    assert few >= LONG && few < LONG * 2
+    // Now they all can. Most of the rows are still nothing to them, and it looks at each of those as well.
+    assert looks_at_strangers(db, w, true)? >= LONG * STRANGERS
+    check_database(db)?
+}
+
+test "stopping: finish looks at every deleted row, even ones that nothing can point at" {
+    provide { std.sys.Random.Fixed } { with_look_past_strangers(new_watch())? }
+}
+
+priv fn with_look_past_strangers(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { look_past_strangers(w)? } }
+
 /// It gives up just after it gets its turn, and nobody undoes anything.
 priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
     make_ready()?
