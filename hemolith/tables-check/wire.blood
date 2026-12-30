@@ -29,8 +29,10 @@ priv enum Ask {
     /// The layer's own full check of this moment.
     Check,
     Look { look: Look },
-    /// `structure` is the number to begin with, if it isn't the one this moment has.
-    Begin { structure: Option<u64> },
+    /// `structure` and `opened` are what to begin with, if it isn't the structure that this moment has.
+    Begin { structure: Option<u64>, opened: Option<str> },
+    /// The structure as it is by now, even in the middle of a request.
+    Structure,
     Earlier { key: Key },
     Insert { table: u32, id: Option<str>, values: Vec<Option<str>> },
     Update { table: u32, number: u64, values: Vec<Option<str>> },
@@ -143,7 +145,7 @@ priv struct Refusal {
 priv struct BlockerSays { table: u32, slot: u16, count: u64, first: Vec<str> }
 
 @derive(std.Json)
-priv struct StructureSays { number: u64, tables: Vec<TableSays> }
+priv struct StructureSays { opened: str, number: u64, tables: Vec<TableSays> }
 
 @derive(std.Json)
 priv struct TableSays { number: u32, name: str, fields: Vec<FieldSays>, uniques: Vec<UniqueSays>, indexes: Vec<IndexSays> }

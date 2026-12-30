@@ -230,11 +230,14 @@ def many_made_ids():
     return events + [["clock", {"ms": 400 * DAY}]] + request(*some("h", 5)) + [["reopen"]] + request(*some("i", 5))
 
 
-@story("an ID that Hemolith made, on a clock that went back", needs="tags", also=["remembers_undone_ids"])
-def ids_from_a_request_that_was_undone():
-    """The limit that IDs start after when a database opens has to be above these too, though none of the request was saved."""
-    events = restructure(table("A", field("n", "int"))) + request(put("a", "A", own=False), end="undo")
-    return events + [["reopen"], ["clock", {"ms": -3_600_000}]] + request(put("b", "A", own=False)) + request(put("c", "A", own=False))
+@story("an ID that Hemolith made, on a clock that went back", "refusals kept", needs="tags")
+def ids_that_a_kept_refusal_can_name():
+    """None of the rows was saved, but the refusal was, and it names their IDs. So later IDs have to come after them."""
+    events = restructure(table("A", field("n", "int"), unique=[("n",)]))
+    for i, end in enumerate((["reopen"], ["kill"])):
+        events += request(put(f"a{i}", "A", own=False, n="1"), put(f"b{i}", "A", own=False, n="1"), key=f"k{i}", print=1)
+        events += [end, ["clock", {"ms": -3_600_000}]] + request(put(f"c{i}", "A", own=False, n="1")) + request(put(f"d{i}", "A", own=False)) + request(delete(f"c{i}"))
+    return events
 
 
 # Keys

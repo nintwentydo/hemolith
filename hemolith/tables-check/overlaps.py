@@ -38,8 +38,8 @@ class Script:
         self.structure = self.ask("Start")["structure"]
         self.tables = {t["name"]: t for t in self.structure["tables"]}
 
-    def begin(self, structure=None, refused=None):
-        self.ask("Begin", structure=structure, refused=refused)
+    def begin(self, structure=None, opened=None, refused=None):
+        self.ask("Begin", structure=structure, opened=opened, refused=refused)
 
     def move_clock(self, ms):
         self.clock += ms
@@ -235,6 +235,56 @@ def the_structure_moved_on(s):
     s.begin()
     s.insert("B", "r5", "x")
     s.finish()
+    s.ask("End")
+
+
+@script
+def the_same_number_from_another_time(s):
+    """Two databases both have a structure 2. So does a database before and after it was opened again. They can't be mixed up."""
+    simple(s)
+    s.start()
+    before = s.structure
+    s.ask("End")
+    s.ask("Close")
+    s.ask("Open", folder=s.folder, make=False, log_limit=None)
+    s.start()
+    s.expect((s.structure["number"], s.structure["tables"]), (before["number"], before["tables"]), "the structure after opening again")
+    s.begin(opened=before["opened"], refused="structure_changed")
+    s.begin()
+    s.ask("Undo")
+    s.ask("End")
+    s.ask("Close")
+    s.ask("Open", folder=s.folder + "-2", make=True, log_limit=None)
+    simple(s)
+    s.start()
+    s.expect(s.structure["number"], before["number"], "the other database's number")
+    s.begin(opened=before["opened"], refused="structure_changed")
+    s.begin()
+    s.ask("Undo")
+    s.ask("End")
+
+
+@script
+def a_structure_that_was_undone(s):
+    """Someone can read a structure in the middle of the request that makes it. If that's undone, its number must never come back."""
+    simple(s)
+    s.start()
+    seen = [s.structure["number"]]
+    for name in ("B", "C"):
+        s.begin()
+        s.restructure(table(name, field("x")))
+        seen.append(s.ask("Structure")["structure"]["number"])
+        s.ask("Undo")
+        s.ask("Settle")
+    s.begin()
+    s.restructure(table("D", field("x")))
+    s.finish()
+    s.ask("End")
+    s.start()
+    s.expect(sorted(s.tables), ["A", "D"], "tables")
+    s.expect(s.structure["number"] > max(seen) and len(set(seen)) == 3, True, f"{s.structure['number']} is new after {seen}")
+    for number in seen:
+        s.begin(structure=number, refused="structure_changed")
     s.ask("End")
 
 

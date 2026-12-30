@@ -67,7 +67,7 @@ priv fn at_moment(db: hemolith.tables.Database, mut s: hemolith.tables.Session, 
     defer m.close()
     provide { hemolith.tables.Tables.Stored(m) } {
         let c = new_caller(hemolith.run.Structure.unknown()) catch { hemolith.run.ReadError { code, detail, .. } => return send(refused(code, detail)) }
-        let going = send(.Structure { structure: say_structure(c.known.number, c.known.schema) })
+        let going = send(.Structure { structure: say_structure(c.known.id, c.known.schema) })
         while going {
             let .Some(ask) = next_ask(mut lines) else { return false }
             going = match ask {

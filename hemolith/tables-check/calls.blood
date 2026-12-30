@@ -10,7 +10,7 @@ priv struct Caller {
 
 /// Starts a caller at a new moment. `known` is what the last one knew, as a server would keep it.
 priv fn new_caller(known: hemolith.run.Structure) -> Caller needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
-    let own = hemolith.run.Structure { number: known.number, schema: known.schema.clone() }
+    let own = hemolith.run.Structure { id: known.id, schema: known.schema.clone() }
     hemolith.run.Rows.structure(mut own)?
     Caller { schema: own.schema.clone(), known: own }
 }
@@ -26,7 +26,12 @@ priv fn answer_call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows
 priv fn call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemolith.run.Changes } fails { BadLine, hemolith.run.ReadError } {
     match ask {
         .Look { look } => .Seen { seen: look_at(c.schema, look)? },
-        .Begin { structure } => say(try hemolith.run.Changes.begin(structure ?? c.known.number)),
+        .Begin { structure, opened } => {
+            let own = c.known.id
+            if structure is .Some(n) { own.number = n }
+            if opened is .Some(text) { own.opened = read_id(text)? }
+            say(try hemolith.run.Changes.begin(own))
+        },
         .Earlier { key } => say_earlier(try hemolith.run.Changes.earlier(make_key(key)?)),
         .Insert { table, id, values } => {
             let row = make_row(c.schema, table, values)?
@@ -63,6 +68,11 @@ priv fn call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemol
             c.schema = c.known.schema.clone()
             .Fine
         },
+        .Structure => {
+            let now = hemolith.run.Structure { id: c.known.id, schema: c.known.schema.clone() }
+            hemolith.run.Rows.structure(mut now)?
+            .Structure { structure: say_structure(now.id, now.schema) }
+        },
         .Settle => say(try hemolith.run.Changes.settle()),
         .Open { .. } | .Close | .Clock { .. } | .Start | .End | .Tidy | .Check => fail bad_line("this doesn't go to a layer"),
     }
@@ -78,7 +88,7 @@ priv fn restructure(changes: Vec<Change>, mut c: Caller) -> Answer needs { hemol
     match (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) {
         .Ok(_) => {
             c.schema = applied.schema.clone()
-            .Structure { structure: say_structure(0, c.schema) }
+            .Structure { structure: say_structure(hemolith.run.Structure.unknown().id, c.schema) }
         },
         .Err(e) => {
             let why = say_refusal(e)
