@@ -360,3 +360,81 @@ test "numbers too big to count on from are refused" {
         assert (slots[0] is .Valid { .. }) && (slots[1] is .Damaged) && (slots[2] is .Damaged)
     }
 }
+
+/// Every page that a saved root needs: its trees, and its map.
+priv fn pages_of(s: Uncached, r: SavedRoot, mut out: Bits) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let own = Bits.new()
+    assert tree_pages(Source { s, drafts: .None }, r.map, mut own)?
+    let k = Checker { seen: Bits.new(), problems: [] }
+    k.names(s, r.names, r.number)
+    no_problems(k.problems)
+    for n in pages_in(own, .None) { let _ = out.add(n) }
+    for n in pages_in(k.seen, .None) { let _ = out.add(n) }
+}
+
+test "after opening, a page is kept until every older root that needs it is released, in any order" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let t = std.rand.seeded(seed + 1100)
+        let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+        for _ in 0u64..5 {
+            for _ in 0u64..1 + t.below(2) { some_write(mut shop, file, mut t)? }
+            save(mut shop, file, mut t, 0)?
+            // Held once more, so that saving the next root doesn't let its pages go.
+            assert shop.space.hold(shop.number)
+        }
+        let (first, older) = reopen(file)?
+        assert older.len() == 4 && first.space.held.len() == 5
+        let newest = SavedRoot { generation: first.generation, number: first.number, names: first.names, map: first.map, pages: 0, extra: [] }
+        for _ in 0u64..6 {
+            let (shop, _) = reopen(file)?
+            let order = [i for i in 0u64..older.len()]
+            t.shuffle(mut order)
+            for go in 0u64..=order.len() {
+                if go > 0 { assert shop.space.release(older[order[go - 1]].number) }
+                let needed = Bits.new()
+                pages_of(Uncached { file }, newest, mut needed)?
+                for i in order.view_of()[go..] { pages_of(Uncached { file }, older[i], mut needed)? }
+                for n in FIRST_FREE..shop.space.pages() { assert shop.space.is_free(n.to_u32()) == !needed.has(n) }
+            }
+        }
+    }
+}
+
+test "a change is saved in every part of the map that it touches" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        // Everything in the first part looks used, so the first write goes in the second.
+        for n in FIRST_FREE..CHUNK { let _ = toy.space.busy.add(n) }
+        toy.space.pages = CHUNK
+        let map = EMPTY
+        for number in 1u64..=4 {
+            // After the first, the first part is free, and what a write replaces is in the other one.
+            if number == 2 { for n in FIRST_FREE..CHUNK { free_page(mut toy.space, n.to_u32()) } }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, number)
+            for i in 0u64..400 { if number == 1 || i % 100 == 0 { w.put(1, even_key(i), Vec.filled<u8>(100, number.to_u8()))? } }
+            if number == 4 { w.clear(1)? }
+            let sealed = w.seal(mut toy.space)?
+            for p in sealed.pages { assert (p.at.page.to_u64() >= CHUNK) == (number == 1) }
+            toy.accept(move sealed)
+            let changes = toy.space.map_changes()
+            let sealed = save_map(toy.shelf, file, map, changes, mut toy.space)?
+            toy.space.publish_map(sealed)
+            map = sealed.names
+            toy.shelve(std.mem.take(mut sealed.pages))
+            assert map.entries == (if number == 1 { 1 } else if number == 4 { 0 } else { 2 })
+            let root = SavedRoot { generation: number, number, names: toy.names, map, pages: toy.space.pages(), extra: [] }
+            no_problems(check_saved(OnShelf { shelf: toy.shelf, file }, root))
+        }
+    }
+}
+
+priv fn save_map(shelf: [Option<NewPage>], file: std.os.Fd, map: Root, changes: MapChanges, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
+    let w = write_map(OnShelf { shelf, file }, map, changes)?
+    w.seal(mut space)?
+}

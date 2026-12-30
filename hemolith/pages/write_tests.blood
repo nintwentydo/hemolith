@@ -99,3 +99,131 @@ test "trees match a sorted list through puts and deletes, and an old state doesn
         }
     }
 }
+
+/// Keys that are the same for 40 bytes, so that branches keep more than 16 bytes of them, and long enough for a tall tree.
+priv fn tall_key(i: u64) -> Vec<u8> {
+    let key = Vec.filled<u8>(40, 7)
+    key.push_u64_be(i)
+    key.resize_u8(600, 0)
+    key
+}
+
+test "gaps in a tall tree can be made and filled again, and it gets shorter as it empties" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 900)
+        let toy = Toy.new()
+        let n: u64 = 4000
+        let there = Vec.filled<bool>(n, true)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 1)
+        for i in 0u64..n { w.put(1, tall_key(i), [1u8])? }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        assert find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 1)?.height() == 3
+        for round in 0u64..24 {
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+            // A gap of up to forty pages, and then a few entries put back in it.
+            let from = t.below(n)
+            let to = std.num.min(n, from + t.below(500))
+            for i in from..to { assert w.delete(1, tall_key(i))? == there[i]; there[i] = false }
+            for _ in 0u64..t.below(12) {
+                let i = std.num.min(n - 1, from + t.below(to - from + 1))
+                w.put(1, tall_key(i), [round.to_u8()])?
+                there[i] = true
+            }
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+        }
+        let left = there.count({ x => x })
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+        for i in 0u64..n { if there[i] && left > 3 { assert w.delete(1, tall_key(i))?; there[i] = false; left -= 1 } }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let s = OnShelf { shelf: toy.shelf, file }
+        no_problems(check_space(s, toy.space, toy.names, []))
+        // One leaf, and one page for the names.
+        let root = find_tree(s, toy.names, 1)?
+        assert root.entries == 3 && root.height() == 1 && toy.space.live() == 2
+    }
+}
+
+test "keys and values can be as long as the limits, and one byte more changes nothing" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        let key = std.rand.stream_bytes(1, MAX_KEY)
+        let val = std.rand.stream_bytes(2, MAX_VALUE)
+        w.put(1, key, val)?
+        w.put(1, [], [])?
+        let more = key.clone()
+        more.push(0)
+        let longer = val.clone()
+        longer.push(0)
+        assert (try w.put(1, more, [])) == .Err(Error.KeyTooLong { len: MAX_KEY + 1 })
+        assert (try w.put(1, [], longer)) == .Err(Error.ValueTooLong { len: MAX_VALUE + 1 })
+        assert w.delete(1, more)? == false
+        let l = w.loader(100)
+        let pages: Vec<NewPage> = []
+        l.add(mut toy.space, key, val, mut pages)?
+        assert (try l.add(mut toy.space, more, [], mut pages)) == .Err(Error.KeyTooLong { len: MAX_KEY + 1 })
+        assert (try l.add(mut toy.space, more.view_of()[..MAX_KEY], longer, mut pages)) == .Err(Error.ValueTooLong { len: MAX_VALUE + 1 })
+        w.adopt(2, l.finish(mut toy.space, mut pages)?)?
+        let sealed = w.seal(mut toy.space)?
+        toy.shelve(move pages)
+        toy.accept(move sealed)
+        let s = OnShelf { shelf: toy.shelf, file }
+        let out: Vec<u8> = []
+        assert find_tree(s, toy.names, 1)?.entries == 2 && find_tree(s, toy.names, 2)?.entries == 1
+        assert get(s, find_tree(s, toy.names, 1)?, key, mut out)? && out == val
+        assert get(s, find_tree(s, toy.names, 1)?, [], mut out)? && out.len() == 0
+        assert get(s, find_tree(s, toy.names, 2)?, key, mut out)? && out == val
+        no_problems(check_space(s, toy.space, toy.names, []))
+    }
+}
+
+test "entries added in order leave full pages behind them" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for uneven in [false, true] {
+            let toy = Toy.new()
+            let bytes: u64 = 0
+            for part in 0u64..4 {
+                let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+                for i in part * 5000..part * 5000 + 5000 {
+                    let key: Vec<u8> = []
+                    key.push_u64_be(i)
+                    let val = Vec.filled<u8>(if uneven { 20 + i % 9 } else { 24 }, 1)
+                    // At least two bytes of the key are always the same for a whole page.
+                    bytes += key.len() - 2 + val.len() + (if uneven { 10 } else { 0 })
+                    w.put(1, key, val)?
+                }
+                let sealed = w.seal(mut toy.space)?
+                toy.accept(move sealed)
+            }
+            assert toy.space.live() * PAGE * 90 / 100 <= bytes
+        }
+    }
+}
+
+test "a page that says it's newer than the write is refused" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // If it were believed, the page would be free as soon as it's replaced, even if an older state is held.
+        let toy = build(.Newer)
+        let s = OnShelf { shelf: toy.shelf, file }
+        let refused = Error.Damaged { page: 11, what: .Contents }
+        let w = Write.begin(s, toy.names, 5)
+        assert (try w.put(1, [5u8], [9u8])) == .Err(refused)
+        // Taking an entry out of page 10 makes it look at page 11, to see if they fit on one.
+        let w = Write.begin(s, toy.names, 5)
+        assert (try w.delete(1, [1u8])) == .Err(refused)
+        let w = Write.begin(s, toy.names, 5)
+        assert (try w.clear(1)) == .Err(refused)
+    }
+}

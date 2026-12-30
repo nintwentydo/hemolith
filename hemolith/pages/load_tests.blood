@@ -96,6 +96,13 @@ test "a load that finds the file full gives its pages back" {
         assert got == .Err(Error.Full) && pages.len() == 3
         l.abandon(mut toy.space)
         assert toy.space.free() == 3
+        // Three leaves fit, but not the branch above them, so it's only at the end that there's no room.
+        let l = w.loader(100)
+        let pages: Vec<NewPage> = []
+        let n: u64 = 0
+        while pages.len() < 2 { l.add(mut toy.space, name_key(n), Vec.filled<u8>(100, 1), mut pages)?; n += 1 }
+        assert (try l.finish(mut toy.space, mut pages)) is .Err(.Full) && pages.len() == 3
+        assert toy.space.free() == 3
         assert (try w.adopt(1, Loaded { number: 9, root: EMPTY, pages: Bits.new() })) == .Err(Error.OtherWritesLoad)
     }
 }

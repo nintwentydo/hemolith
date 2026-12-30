@@ -44,7 +44,7 @@ priv fn Toy.place(mut toy: Toy, page: u32, b: Vec<u8>) -> PageRef {
 
 /// What each build does differently. Everything else about it is right.
 @derive(Copy, Eq, Show)
-priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, Twice, TwiceNamed, Newer, NewerNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength }
+priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, Twice, TwiceNamed, Newer, NewerNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength, LongBorn }
 
 /// Tree 1 is a branch (page 12) over two leaves (10 and 11). Tree 2 is a leaf (13) with a long value (14). The names are 15.
 /// Everything was made by write 5.
@@ -57,7 +57,7 @@ priv fn build(wrong: Wrong) -> Toy {
     let long = long_page(PIECE, 5000, 5)
     long.resize_u8(PAGE, 9)
     let stub: Vec<u8> = []
-    push_long(LongValue { len: if wrong == .LongLength { 5001 } else { 5000 }, at: toy.place(14, long), born: 5 }, mut stub)
+    push_long(LongValue { len: if wrong == .LongLength { 5001 } else { 5000 }, at: toy.place(14, long), born: if wrong == .LongBorn { 4 } else { 5 } }, mut stub)
     let run = Run.new()
     run.push([1u8], stub, true)
     if wrong == .LongTwice { run.push([2u8], stub, true) }
@@ -116,7 +116,7 @@ priv fn expected(wrong: Wrong) -> Vec<Problem> {
         .Extra => [anywhere(20, .OnlyInMap)],
         .Free => [anywhere(11, .FreeButNeeded)],
         .LongTwice => [Problem { page: 14, tree: .Some(2), what: .UsedTwice }],
-        .LongLength => [Problem { page: 14, tree: .Some(2), what: .Unreadable { error: damaged(14) } }],
+        .LongLength | .LongBorn => [Problem { page: 14, tree: .Some(2), what: .Unreadable { error: damaged(14) } }],
     }
 }
 
@@ -124,7 +124,7 @@ test "the full check finds each kind of trouble, and nothing else" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .Twice, .TwiceNamed, .Newer, .NewerNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength] {
+        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .Twice, .TwiceNamed, .Newer, .NewerNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength, .LongBorn] {
             let toy = build(wrong)
             finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), expected(wrong), "$wrong")
         }
@@ -144,4 +144,67 @@ priv fn finds(got: Vec<Problem>, want: Vec<Problem>, what: str) needs { std.test
     let same = got.len() == want.len()
     if same { for i in 0u64..got.len() { same = same && got[i].page == want[i].page && got[i].tree == want[i].tree && got[i].what == want[i].what } }
     if !same { std.test.fail_msg("$what: found ${[("$p") for p in got]}, but wanted ${[("$p") for p in want]}") }
+}
+
+/// Everything that reads tree 1 from start to end.
+priv fn reads_fail(toy: Toy, file: std.os.Fd, want: Error, what: str) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let s = OnShelf { shelf: toy.shelf, file }
+    let root = find_tree(s, toy.names, 1)?
+    let got = Entries.new()
+    if (try under(s, root, [], mut got)) != .Err(want) || got.len() != 0 { std.test.fail_msg("$what: under") }
+    for way in [Direction.Forwards, .Backwards] {
+        let c = Cursor.open(s, root, [], .None, way)
+        let end = try { while c.next()? {} }
+        if end != .Err(want) { std.test.fail_msg("$what: cursor") }
+        // It says so again, and doesn't carry on.
+        if (try c.next()) != .Err(want) { std.test.fail_msg("$what: cursor again") }
+    }
+}
+
+test "a page that's in the wrong place is refused, even with the right checksum" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Page 12 says it's at level 2, and the root says 1.
+        let toy = build(.Level)
+        let s = OnShelf { shelf: toy.shelf, file }
+        let refused = Error.Damaged { page: 12, what: .Contents }
+        let root = find_tree(s, toy.names, 1)?
+        let val: Vec<u8> = []
+        assert (try get(s, root, [1u8], mut val)) == .Err(refused)
+        reads_fail(toy, file, refused, "level")?
+        let w = Write.begin(s, toy.names, 6)
+        assert (try w.put(1, [1u8], [])) == .Err(refused)
+        assert (try copy_page(mut w, root.at, 1)) == .Err(refused)
+        let w = Write.begin(s, toy.names, 6)
+        assert (try w.clear(1)) == .Err(refused)
+        // The same leaf twice, so its entries come again after themselves.
+        reads_fail(build(.Twice), file, Error.Damaged { page: 10, what: .Contents }, "twice")?
+        // Long values whose page has another length, or was made by another write.
+        for wrong in [Wrong.LongLength, .LongBorn] {
+            let toy = build(wrong)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let val = Vec.filled<u8>(3, 3)
+            assert (try get(s, find_tree(s, toy.names, 2)?, [1u8], mut val)) == .Err(Error.Damaged { page: 14, what: .Contents }) && val.len() == 0
+        }
+    }
+}
+
+test "an entry that isn't all inside its page is never used" {
+    let run = Run.new()
+    for i in 0u64..20 { run.push(Vec.filled<u8>(i + 1, i.to_u8()), Vec.filled<u8>(30 - i, 1), false) }
+    let good = page_of(run, 0, 1)
+    let .Some(h) = head_of(Plain { bytes: good }) else { std.test.fail_msg("no head"); return }
+    assert !h.fixed && is_whole_tree_page(Plain { bytes: good })
+    for i in 0u64..h.count {
+        let .Some(e) = entry_of(Plain { bytes: good }, h, i) else { std.test.fail_msg("no entry"); return }
+        // One byte more than there's room for between the entry and the end of the page.
+        let b = good.clone()
+        b.put_u16_le(e.key - 2, (PAGE - e.val + 1).to_u16())
+        assert entry_of(Plain { bytes: b }, h, i).is_none() && !is_whole_tree_page(Plain { bytes: b })
+        // One that starts among the slots.
+        let b = good.clone()
+        b.put_u16_le(h.keys + i * 8, (h.vals - 1).to_u16())
+        assert entry_of(Plain { bytes: b }, h, i).is_none() && !is_whole_tree_page(Plain { bytes: b })
+    }
 }

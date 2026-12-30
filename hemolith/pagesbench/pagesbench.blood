@@ -30,7 +30,9 @@ impl hemolith.pages.PageReader for InMemory {
 fn Shelf.add(mut shelf: Shelf, move pages: Vec<hemolith.pages.NewPage>) {
     for p in move pages {
         let i = p.at.page.to_u64()
-        while shelf.pages.len() <= i { shelf.pages.push(.None) }
+        let need = i + 1
+        if shelf.pages.len() < need { shelf.pages.reserve(need - shelf.pages.len()) }
+        while shelf.pages.len() < need { shelf.pages.push(.None) }
         shelf.pages[i] = .Some(p)
     }
 }
@@ -51,7 +53,7 @@ pub fn main() fails { std.sys.IoError, hemolith.pages.Error, std.Malformed, std.
         let n = std.num.parse_u64(a[0])?
         let file = std.sys.Fs.open("/dev/null", .Read)?
         defer std.sys.Fs.close_quiet(move file)
-        run(n, a.len() > 1, file)?
+        if a.len() > 1 && a[1] == "uneven" { uneven(n, file)? } else { run(n, a.len() > 1, file)? }
     }
 }
 
@@ -195,4 +197,51 @@ priv fn puts(mut shelf: Shelf, mut space: hemolith.pages.Space, file: std.os.Fd,
     say("  sealing", parts[1], small)?
     say("  telling the space", parts[2], small)?
     say("  pages for each, ×1", pages, small)?
+}
+
+/// The same key, with up to seven bytes more. So entries have different lengths, and pages have slots.
+priv fn put_uneven_key(mut k: Vec<u8>, i: u64) { put_key(mut k, i); for j in 0u64..i % 8 { k.push(j.to_u8()) } }
+
+/// Lookups in a tree of uneven entries.
+priv fn uneven(n: u64, file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.pages.Error } {
+    let shelf = Shelf { pages: [] }
+    let space = hemolith.pages.Space.new()
+    let key: Vec<u8> = []
+    let val: Vec<u8> = []
+    let w = hemolith.pages.Write.begin(InMemory { pages: shelf.pages, file }, hemolith.pages.EMPTY, 1)
+    let l = w.loader(100)
+    let pages: Vec<hemolith.pages.NewPage> = []
+    let bytes: u64 = 0
+    for i in 0u64..n {
+        put_uneven_key(mut key, i)
+        val.clear()
+        val.resize_u8(8 + i % 5 * 8, 1)
+        bytes += key.len() + val.len()
+        l.add(mut space, key, val, mut pages)?
+    }
+    let loaded = l.finish(mut space, mut pages)?
+    std.sys.Stdio.write_out("loaded: ${pages.len()} pages, ${pages.len() * hemolith.pages.PAGE * 10 / n} tenths of a byte each, and ${bytes * 10 / n} before that\n")?
+    shelf.add(move pages)
+    let names = finish_load(shelf, file, move loaded, mut space)?
+    let root_names = names.names
+    shelf.add(move names.pages)
+    let s = InMemory { pages: shelf.pages, file }
+    let root = hemolith.pages.find_tree(s, root_names, 1)?
+    let got = hemolith.pages.Entries.new()
+    let looks: u64 = 500_000
+    for _ in 0u64..3 {
+        let sum: u64 = 0
+        let t = std.perf.now_ns()
+        for i in 0u64..looks {
+            key.clear()
+            key.push_u64_be(std.hash.mix64(i) % (n / PER))
+            hemolith.pages.under(s, root, key, mut got)?
+            sum += got.len()
+        }
+        say("under, 20 uneven entries", std.perf.now_ns() - t, looks)?
+        let t = std.perf.now_ns()
+        for i in 0u64..looks { put_uneven_key(mut key, std.hash.mix64(i) % n); if hemolith.pages.get(s, root, key, mut val)? { sum += 1 } }
+        say("get, uneven", std.perf.now_ns() - t, looks)?
+        assert sum == looks * (PER + 1)
+    }
 }
