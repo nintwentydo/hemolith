@@ -31,6 +31,16 @@ PACKAGE = Path("hemolith/tables")
 BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:", "whole:")
 THE_REST = ("random:", "compare:", "saving:", "power:")
 
+# The end of the store's `Write.finish`, and a start for it that also finds out if this save had the root written again.
+LAST_OF_A_SAVE = """    s.wait_for(done?)?
+    // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
+    s.tidy_if_due() ?? {}
+"""
+LOOKS_AT_THE_ROOT = """    let before = s.store.with_desk { mut d => d.saved.generation }
+    s.wait_for(done?)?
+    let again = s.store.with_desk({ mut d => d.saved.generation }) != before
+"""
+
 # What goes wrong, the file, the code as it is, and the broken version.
 MISTAKES = [
     # What belongs in a tree
@@ -212,6 +222,11 @@ MISTAKES = [
      "    forget_waits(m, mut d)\n}", "    m.s.inner.tidy() ?? {}\n    forget_waits(m, mut d)\n}"),
     ("a saved write is reported as an error", "finish.blood",
      "    forget_waits(m, mut d)\n}", "    settle_all(m, mut d)?\n}"),
+    # This one is the store's. After some saves it writes its root again, and after others it doesn't, so there are two of them.
+    ("a tidy-up that fails after the first save since the last one says that nobody knows", "../store/write.blood", LAST_OF_A_SAVE,
+     LOOKS_AT_THE_ROOT + "    if again { s.tidy_if_due()? } else { s.tidy_if_due() ?? {} }\n"),
+    ("a tidy-up that fails after a later save says that nobody knows", "../store/write.blood", LAST_OF_A_SAVE,
+     LOOKS_AT_THE_ROOT + "    if again { s.tidy_if_due() ?? {} } else { s.tidy_if_due()? }\n"),
     ("nobody waits for what an undone request read", "layer.blood",
      "            .Ok(u) => if (try u.wait(m.s.inner)) is .Err(e) { why = .Some(e) },", "            .Ok(u) => wait_quietly(m.s.inner, move u),"),
     ("a request that changed nothing doesn't wait for what it read", "finish.blood",
