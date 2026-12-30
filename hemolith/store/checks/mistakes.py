@@ -39,6 +39,10 @@ RELEASE = '        let _ = d.space.release(saved.number)\n'
 LOG_WAIT = '    if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }\n'
 TELL = '    s.tell_root(logged)?\n'
 PUBLISH = '    s.store.publish(logged)\n'
+# The store looks again closer to the disk, so a mistake that skips the first look has to skip these too.
+STOPPED_IN_WAIT = '    if s.store.is_stopped() { fail Error.Stopped }\n    if (try log.wait'
+STOPPED_IN_ROOM = '    // The database may have stopped while this write was making room.\n    if s.store.is_stopped() { fail Error.Stopped }\n'
+STOPPED_IN_BATCH = "        // Somebody else's flush may have failed since the last batch.\n        if s.store.is_stopped() { fail Error.Stopped }\n"
 LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
@@ -151,7 +155,8 @@ MISTAKES = [
     ("a write with a bad time keeps the tree it loaded", 'ordinary: after a write', '', [(WRITE, 'if time == NO_TIME { s.drop_pages(move inner); ', 'if time == NO_TIME { ')]),
     ("starts a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }\n', '')]),
     ("reads after the database has stopped", 'errors: nothing', '', [(SESSION, 'if v.stopped { Option<State>.None } else {', 'if v.stopped && false { Option<State>.None } else {')]),
-    ("saves a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {')]),
+    ("saves a write after the database has stopped", 'errors: nothing', '', [
+        (WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {'), (WRITE, STOPPED_IN_ROOM, ''), (WRITE, STOPPED_IN_WAIT, '    if (try log.wait')]),
     ("saves the size that a log file has now, even if it's still growing", 'damage: a log file that is still', '', [(TIDY, 'save_again(store, next) catch', 'save_again(store, Known { sizes: log_sizes(store.folder)?, ..next }) catch')]),
     ("a flush doesn't notice that the one before it failed", 'threads: a tidy-up doesn', '', [(TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", '')]),
     ("a tidy-up puts the old size of a log file back", 'damage: a log file that has', '', [(TIDY, 'sizes: larger(d.known.sizes, log_sizes)', 'sizes: log_sizes')]),
@@ -182,7 +187,8 @@ MISTAKES = [
     # After it has stopped, and what the second review found.
     ("a tidy-up with nothing to do says that a stopped database is fine", 'errors: a tidy-up says', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    if state.number', '    if state.number')]),
     ("a load writes after the database has stopped", 'errors: whatever', '', [(LOAD, '    if store.is_stopped() { fail Error.Stopped }\n', '')]),
-    ("pages go to the file after the database has stopped", 'errors: whatever', '', [(TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    let waiting', '    let waiting')]),
+    ("pages go to the file after the database has stopped", 'errors: whatever', '', [
+        (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    let waiting', '    let waiting'), (TIDY, STOPPED_IN_BATCH, '')]),
     ("a root is saved again after the database has stopped", 'errors: whatever', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    // Somebody', '    // Somebody')]),
     ("the data file grows after the database has stopped", 'errors: whatever', '', [(TIDY, '        if s.is_stopped() { fail Error.Stopped }\n        let .Err(e) = (try write_zeros', '        let .Err(e) = (try write_zeros')]),
     ("makes several changes again in one write", 'full: whatever', '', [
@@ -219,13 +225,13 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("a full disk is just an error when it makes a database", 'full: making', '', [(STORE, 'if is_full(e.kind) { .DiskFull } else { .Disk { kind: e.kind } }', '.Disk { kind: e.kind }')]),
     # What the third review and the kill runs found.
     ("leaves the older page waiting when its number is used again", 'threads: a page', '', [(WRITE, '    s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }\n', '')]),
-    ("a save that was waiting writes to the log after the database has stopped", 'errors: a save', '', [(WRITE, '    if s.store.is_stopped() { fail Error.Stopped }\n    if (try log.wait', '    if (try log.wait')]),
+    ("a save that was waiting writes to the log after the database has stopped", 'errors: a save', '', [(WRITE, STOPPED_IN_WAIT, '    if (try log.wait')]),
     ("closing writes after the database has stopped", 'errors: a save', '', [(STORE, 'if !core.is_stopped() { core', 'if true { core')]),
-    ("a save goes in the log after the database has stopped", 'threads: a save', '', [(WRITE, '    // The database may have stopped while this write was making room.\n    if s.store.is_stopped() { fail Error.Stopped }\n', '')]),
+    ("a save goes in the log after the database has stopped", 'threads: a save', '', [(WRITE, STOPPED_IN_ROOM, '')]),
     ("a full disk is just an error for the first root", 'full: making', '', [(OPEN, 'root) catch { e => fail new_file_error(e) }', 'root) catch { e => fail page_error(e) }')]),
     ("a tidy-up doesn't say that its note stopped the log", 'errors: a note', '', [(TIDY, 'log.note() catch { _ => { store.stop(); fail Error.Stopped } }', 'log.note() ?? {}')]),
     ("a structure change doesn't say that its note stopped the log", 'errors: a note', '', [(TIDY, 'if (try log.note()).is_err() { store.stop() }', 'log.note() ?? {}')]),
-    ("a tidy-up starts on another piece after the database has stopped", 'threads: a tidy-up', '', [(TIDY, "        // Somebody else's flush may have failed since the last batch.\n        if s.store.is_stopped() { fail Error.Stopped }\n", '')]),
+    ("a tidy-up starts on another piece after the database has stopped", 'threads: a tidy-up', '', [(TIDY, STOPPED_IN_BATCH, '')]),
     ("a tidy-up writes its list of pages after the database has stopped", 'threads: a tidy-up', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    let placed', '    let placed')]),
     ("a root forgets that a log file had grown", 'damage: no root', '', [(TIDY, 'Known { sizes: larger(d.known.sizes, d.log_sizes), reached }', 'Known { sizes: d.log_sizes, reached }')]),
     ("counts part of a block as part of a log file", 'damage: a log file that loses', '', [(OPEN, '    size / LOG_BLOCK * LOG_BLOCK\n', '    size\n')]),
