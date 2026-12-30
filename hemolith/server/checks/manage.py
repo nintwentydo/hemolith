@@ -385,6 +385,8 @@ def unsure_settles_itself(server):
             expect(tried(root, action, **fields) == "not_saved", f"{action} was confirmed")
             if how == "stopping":
                 root.ask("disk y")
+                # An open connection would make this slow enough for the server to have tried again before it stops.
+                root.close()
                 server.stop()
                 server.start()
             else:
