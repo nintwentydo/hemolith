@@ -154,7 +154,9 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         .RenameChoice { of, choice, to } => {
             let at = find_enum(d.schema, of)?
             let c = find_choice(d.schema, at, choice)?
-            if choice != to { check_free_choice(d.schema, at, to)? }
+            if choice == to { return }
+            check_free_choice(d.schema, at, to)?
+            check_not_quoted(d.schema, at, choice)?
             d.schema.enums[at].choices[c].text = to.clone()
         },
         .DropChoice { of, choice } => {
@@ -772,6 +774,7 @@ priv fn add_choice(mut s: Schema, at: u64, text: str) fails { Error } {
 
 priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
     let c = find_choice(d.schema, at, text)?
+    check_not_quoted(d.schema, at, text)?
     let number = d.schema.enums[at].number
     let gone = hemolith.value.EnumChoice { enum_type: number, choice: d.schema.enums[at].choices[c].number }
     for i in 0..d.schema.tables.len() {
@@ -789,6 +792,25 @@ priv fn drop_choice(mut d: Draft, at: u64, text: str) fails { Error } {
     }
     note(mut d, 0, .DroppedChoice(gone))
     let _ = d.schema.enums[at].choices.try_remove(c)
+}
+
+/// Refuses to rename or drop a choice that a check has in quotes, on a table that uses the type.
+///
+/// A check is saved as text. If `sent` became `gone` and `open` then became `sent`, a check on `sent`
+/// would mean the other one, and nobody would be told. A text that only looks like the choice is
+/// refused too, because we can't tell them apart.
+priv fn check_not_quoted(s: Schema, at: u64, choice: str) fails { Error } {
+    let kind: hemolith.value.FieldType = .Enum(s.enums[at].number)
+    for i in 0..s.tables.len() {
+        let uses = false
+        for j in 0..s.tables[i].fields.len() { if s.tables[i].fields[j].kind == kind { uses = true } }
+        if !uses { continue }
+        for j in 0..s.tables[i].checks.len() {
+            if quotes(s.tables[i].checks[j].text, choice) {
+                fail clash(.ChoiceInCheck, enum_label(s, s.enums[at]), choice, "${s.tables[i].name}'s ${check_text(s.tables[i].checks[j])}")
+            }
+        }
+    }
 }
 
 /// Drops the enum type of a field that's going, if the type was written on the field.

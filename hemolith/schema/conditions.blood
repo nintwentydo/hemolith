@@ -1,12 +1,14 @@
 // What we can tell about a check from its text.
 //
 // This package can't read an expression. The query package can, and it depends on this one. So a
-// check is only text here, and there are exactly two things we find out about it:
+// check is only text here, and there are exactly three things we find out about it:
 //
 // - Whether it's safe to print between brackets. If quotes and brackets close, and there's no
 //   comment, semicolon or parameter, it can't spill into the rest of the command.
 // - Which words are in it, outside quotes. A field is always written as a bare word that matches
 //   exactly, so a check that uses a field always has its name as a word. We never miss a use.
+// - Which texts are quoted in it. A choice of an enum is always written that way, so renaming or
+//   dropping one can't quietly change what a check means.
 //
 // We can't tell a field from something else with the same name. If a table has a field called
 // `date`, then `day > date '2026-01-01'` looks as if it uses that field. So we sometimes refuse to
@@ -62,6 +64,25 @@ priv fn mentions(text: str, name: str) -> bool {
         let start = at
         while at < bytes.len() && is_word_byte(bytes[at]) { at += 1 }
         if bytes[start..at] == wanted { return true }
+    }
+    false
+}
+
+/// Whether `choice` is one of the quoted texts in a condition.
+priv fn quotes(text: str, choice: str) -> bool {
+    let bytes: [u8] = text
+    // A quote inside a text is written twice, so the choice is compared the way it would be written.
+    let written = choice.replace("'", "''")
+    let wanted: [u8] = written
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] != '\'' {
+            at += 1
+            continue
+        }
+        let .Some(end) = quote_end(bytes, at) else { return false }
+        if bytes[at + 1..end - 1] == wanted { return true }
+        at = end
     }
     false
 }

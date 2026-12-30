@@ -269,6 +269,36 @@ test "something still in use can't be dropped" {
     assert refusal([.AddChoice { of: .On { table: "Shipment", field: "status" }, choice: "lost" }])?.starts_with("choices_are_shared")
 }
 
+/// `Shipment.status` is a `Status`, which has a choice called `sent`.
+priv fn sent_check(text: str) -> Change { .AddCheck { table: "Shipment", check: check(text) } }
+priv fn rename_choice(from: str, to: str) -> Change { .RenameChoice { of: .Named("Status"), choice: from.clone(), to: to.clone() } }
+
+test "a choice that a check mentions can't be renamed or dropped" {
+    let mentions_sent = "status <> 'sent' or cost > 0"
+    assert refusal([sent_check(mentions_sent), rename_choice("sent", "gone")])?
+        == "choice_in_check 1: 'sent' can't be renamed or dropped from Status, because Shipment's check (status <> 'sent' or cost > 0) mentions it. Drop that first. One request can do both."
+    // This is what it's for. The check would have come to mean the choice that used to be `open`.
+    assert refusal([sent_check(mentions_sent), rename_choice("sent", "gone"), rename_choice("open", "sent")])?.starts_with("choice_in_check 1")
+    assert refusal([sent_check(mentions_sent), .DropChoice { of: .Named("Status"), choice: "sent" }])?.starts_with("choice_in_check 1")
+    // A list of choices written again without it drops it too.
+    assert refusal([.AddCheck { table: "Shipment", check: check("size = 'large'") }, to("size", .Choices(["small"]))])?.starts_with("choice_in_check 1")
+    assert refusal([sent_check(mentions_sent), rename_choice("sent", "sent")])? == "allowed"
+    // Dropping the check, renaming and adding it back can all be one list.
+    assert refusal([sent_check(mentions_sent), .DropRule { table: "Shipment", rule: .Check(mentions_sent) }, rename_choice("sent", "gone"),
+        sent_check("status <> 'gone' or cost > 0")])? == "allowed"
+    // Only the whole text counts, and only in quotes.
+    for text in ["status <> 'not sent'", "status <> 'Sent'", "sent > 0", "status <> 'it''s sent'", "status <> ''"] {
+        assert refusal([sent_check(text), rename_choice("sent", "gone")])? == "allowed"
+    }
+    // It can be anywhere in the check.
+    assert refusal([sent_check("status <> 'open' and status <> 'sent'"), rename_choice("sent", "gone")])?.starts_with("choice_in_check 1")
+    // A choice with a quote in it is written with two.
+    assert refusal([.AddChoice { of: .Named("Status"), choice: "it's" }, sent_check("cost > 0 and status <> 'it''s'"), rename_choice("it's", "gone")])?
+        .starts_with("choice_in_check 2")
+    // A table that doesn't use the type can say what it likes.
+    assert refusal([.AddCheck { table: "Warehouse", check: check("name <> 'sent'") }, rename_choice("sent", "gone")])? == "allowed"
+}
+
 test "a list can go on talking about something it has already dropped" {
     let on_status: EnumName = .On { table: "Shipment", field: "status" }
     assert refusal([.DropType("Status"), .AddChoice { of: on_status, choice: "x" }])?.starts_with("unknown_type 1")
