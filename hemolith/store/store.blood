@@ -1,0 +1,271 @@
+/// One database in one folder: a data file, two log files and a lock.
+///
+/// It keeps trees of bytes that go by a number, and knows nothing about tables. README.md has the order to use it in.
+namespace hemolith.store
+
+pub struct Options {
+    /// Memory for busy pages. It never uses more than this for them.
+    pub cache_bytes: u64 = 67_108_864,
+    /// The most sessions that can be open at once.
+    pub sessions: u64 = 64,
+    /// The most memory one write can use for its new pages. A bigger write is refused.
+    pub write_bytes: u64 = 268_435_456,
+    /// How much the data file grows by when it runs out.
+    pub step: u64 = 16_777_216,
+    /// How much of the data file only a write that frees space can use. Tidy-ups need it too.
+    pub kept_back: u64 = 4_194_304,
+    /// A tidy-up is due once this much is in the log.
+    pub log_limit: u64 = 67_108_864,
+    pub log: hemolith.log.Options = hemolith.log.Options {},
+    /// Only for someone who has looked into `Error.DiskKeepsFailing`, and has restarted the machine since. It says that what we
+    /// read now is what's really on the disk.
+    pub machine_restarted: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// There's a database in this folder already, or part of one.
+    AlreadyThere,
+    /// There's no database in this folder. If someone started making one, it was never finished.
+    NotThere,
+    /// Another program has this database open, or this one has it open twice.
+    InUse,
+    /// None of the root slots makes sense, or the newest one says something impossible.
+    BadRoot,
+    /// New roots keep failing to reach the disk, and another try would go over the last one we're sure of.
+    DiskKeepsFailing,
+    /// A write or flush failed, so the database has to be opened again. **A write that was being saved may or may not be there.**
+    Stopped,
+    /// There's no room on the disk. Reading still works, and so does a write that frees space.
+    DiskFull,
+    /// The write needs more memory for its new pages than it's allowed.
+    WriteTooLarge { most: u64 },
+    /// Every session is in use.
+    TooManySessions,
+    /// A page couldn't be used, or a key or value was refused.
+    Page { error: hemolith.pages.Error },
+    Log { error: hemolith.log.Error },
+    Cache { error: hemolith.cache.Error },
+    /// The disk refused something else, such as opening a file.
+    Disk { kind: std.sys.IoKind },
+}
+
+/// A short name for each error that won't change, for passing on to an app.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .AlreadyThere => "database_exists",
+        .NotThere => "database_not_found",
+        .InUse => "database_in_use",
+        .BadRoot => "bad_root",
+        .DiskKeepsFailing => "disk_keeps_failing",
+        .Stopped => "database_stopped",
+        .DiskFull => "disk_full",
+        .WriteTooLarge { .. } => "write_too_large",
+        .TooManySessions => "too_many_sessions",
+        .Page { error } => error.code(),
+        .Log { error } => error.code(),
+        .Cache { error } => error.code(),
+        .Disk { .. } => "disk_error",
+    }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .AlreadyThere => s.push("this folder already has a database in it, or part of one"),
+            .NotThere => s.push("this folder doesn't have a finished database in it"),
+            .InUse => s.push("this database is already open"),
+            .BadRoot => s.push("the start of the data file is damaged"),
+            .DiskKeepsFailing => s.push("changes keep failing to reach the disk. Check the disk, then restart the machine"),
+            .Stopped => s.push("the disk refused a write, so the database has to be opened again"),
+            .DiskFull => s.push("the disk is full"),
+            .WriteTooLarge { most } => s.push("this write needs more than the $most bytes of memory it can have"),
+            .TooManySessions => s.push("too many things are using this database at once"),
+            .Page { error } => s.push("$error"),
+            .Log { error } => s.push("the log: $error"),
+            .Cache { error } => s.push("$error"),
+            .Disk { kind } => s.push("the disk said: ${std.sys.IoKind.message(kind)}"),
+        }
+    }
+}
+
+/// What the trees held after one write.
+@derive(Copy)
+struct State {
+    /// Goes up by one with each write, logged or not.
+    number: u64,
+    /// The newest log record that's in it.
+    logged: u64,
+    names: hemolith.pages.Root,
+}
+
+/// A write that's in the log, but might not be flushed yet.
+struct Coming { state: State, sealed: hemolith.pages.Sealed }
+
+/// A page that's in memory and not in the data file.
+@derive(Copy)
+struct Unwritten { at: hemolith.pages.PageRef, ticket: hemolith.cache.Ticket }
+
+/// The newest root that's safe.
+@derive(Copy)
+struct Saved { number: u64, generation: u64, map: hemolith.pages.Root }
+
+/// Everything that writers and tidy-ups share. Readers never wait for this.
+struct Desk {
+    space: hemolith.pages.Space,
+    /// How many pages of the data file have room on the disk.
+    room: u64,
+    /// The disk had no room for the file to be this many pages. Trying takes the last free space from everyone else, so nothing
+    /// tries that again until the next tidy-up.
+    no_room_for: u64,
+    unwritten: Map<u32, Unwritten>,
+    /// Where the next write starts from.
+    newest: State,
+    /// Oldest first.
+    coming: std.VecDeque<Coming>,
+    saved: Saved,
+    /// How many roots before the next can't be shown to have reached the disk. See `open`.
+    unsure: u64,
+}
+
+/// How many snapshots are open on one state.
+@derive(Copy)
+struct Readers { number: u64, count: u64 }
+
+/// The state that new readers get. It's only ever held for a moment.
+struct Shown {
+    state: State,
+    stopped: bool,
+    readers: Vec<Readers>,
+    /// States that nobody reads any more. Writers let go of them when they next publish.
+    gone: Vec<u64>,
+}
+
+/// An open database. Many threads can share it, each with a session of its own.
+pub linear struct Store { priv core: Core, priv log: hemolith.log.Log }
+
+/// Everything but the log, which isn't there yet while a database is being opened.
+///
+/// Locks are always taken in this order: `turn`, `file_turn`, `growing`, `desk`, `shown`.
+linear struct Core {
+    priv options: Options,
+    priv lock: std.os.Fd,
+    priv data: std.os.Fd,
+    priv cache: hemolith.cache.Cache<hemolith.cache.NoSteps>,
+    /// Whoever has this is the one write that's running.
+    priv turn: std.sync.Semaphore,
+    /// Whoever has this is the only one who can write to the data file.
+    priv file_turn: std.sync.Semaphore,
+    /// Whoever has this is the only one who can make the data file longer.
+    priv growing: std.sync.Semaphore,
+    /// Whoever has this is the only one who can use `desk`. Go through `with_desk`.
+    priv desk_turn: std.sync.Semaphore,
+    priv desk: std.sync.Mutex<Desk>,
+    priv shown: std.sync.Mutex<Shown>,
+}
+
+fn page_error(e: hemolith.pages.Error) -> Error { Error.Page { error: e } }
+fn disk_error(e: std.sys.IoError) -> Error { if is_full(e.kind) { .DiskFull } else { .Disk { kind: e.kind } } }
+
+/// Linux's code for a disk quota that has run out, or macOS's.
+priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
+/// Whether a write ran out of room. Never ask this about a flush.
+fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
+
+/// Runs `body` with the desk, while nobody else can use it. It must not reach the disk.
+@inline
+fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body } fails E) -> R fails E {
+    s.desk_turn.acquire(1)
+    defer s.desk_turn.release(1)
+    s.desk.with(body)?
+}
+
+/// Refuses everything new from here on.
+fn Core.stop(s: Core) { s.shown.with { mut v => v.stopped = true } }
+fn Core.is_stopped(s: Core) -> bool { s.shown.with { mut v => v.stopped } }
+
+/// Makes a write the one that the next one starts from. Readers can't see it yet.
+fn Core.add(s: Core, state: State, move sealed: hemolith.pages.Sealed) {
+    let coming: Option<Coming> = .Some(Coming { state, sealed: move sealed })
+    s.with_desk { mut d =>
+        d.newest = state
+        if std.mem.take(mut coming) is .Some(c) { d.coming.push_back(c) }
+    }
+}
+
+/// Makes every write up to log record `logged` the state that readers get. Those records have to be safe.
+fn Core.publish(s: Core, logged: u64) {
+    s.with_desk { mut d =>
+        let last: Option<State> = .None
+        while d.coming.front() is .Some(c) {
+            if c.state.logged > logged { break }
+            let .Some(next) = d.coming.pop_front() else { break }
+            d.space.publish(next.sealed)
+            drop_freed(s, mut d, next.sealed)
+            last = .Some(next.state)
+        }
+        if last is .Some(state) { show(s, mut d, state) }
+    }
+}
+
+/// Makes the newest published state the one that readers get, and lets go of those that nobody can get to any more.
+fn show(s: Core, mut d: Desk, state: State) {
+    let _ = d.space.hold(state.number)
+    let gone = s.shown.with { mut v =>
+        let old = v.state.number
+        v.state = state
+        let gone = std.mem.take(mut v.gone)
+        if !v.readers.any({ r => r.number == old }) { gone.push(old) }
+        gone
+    }
+    for number in gone { let _ = d.space.release(number) }
+}
+
+/// Pages that came and went before they ever reached the file don't need to stay in memory.
+priv fn drop_freed(s: Core, mut d: Desk, sealed: hemolith.pages.Sealed) {
+    for r in sealed.replaced { if d.space.is_free(r.page) { forget_page(s, mut d, r.page) } }
+}
+
+/// Takes a page out of memory if it's waiting to be written.
+fn forget_page(s: Core, mut d: Desk, page: u32) { if d.unwritten.remove(page) is .Some(_) { s.cache.forget(page) } }
+
+/// What the store has been doing.
+@derive(Copy, Show)
+pub struct Stats {
+    /// How long the data file is, how much of it the newest state uses, and how much is free, in pages.
+    pub pages: u64,
+    pub live: u64,
+    pub free: u64,
+    /// How many pages are in memory and not in the data file yet.
+    pub unwritten: u64,
+    /// How many bytes of the log are in use.
+    pub log_bytes: u64,
+    /// How many states somebody is reading.
+    pub states_read: u64,
+}
+
+pub fn Store.stats(s: Store) -> Stats {
+    let states_read = s.core.shown.with { mut v => v.readers.len() }
+    let log_bytes = s.log.used()
+    s.core.with_desk { mut d =>
+        Stats { pages: d.space.pages(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read }
+    }
+}
+
+/// Closes the files. Every session has to be closed first, which Blood checks. Every write that finished is safe already.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { core, log } = move s
+    // So that damage to the last flush can't pass for a power cut. It's only a help, so it doesn't matter if it fails.
+    log.note() ?? {}
+    log.close()
+    core.close()
+}
+
+fn Core.close(move c: Core) needs { std.sys.Fs } {
+    let Core { lock, data, cache, desk, shown, .. } = move c
+    cache.close()
+    let _ = std.sync.Mutex.into_inner(move desk)
+    let _ = std.sync.Mutex.into_inner(move shown)
+    std.sys.Fs.close_quiet(move data)
+    std.sys.Fs.close_quiet(move lock)
+}

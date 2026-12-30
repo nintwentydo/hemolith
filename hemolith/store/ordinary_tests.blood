@@ -1,0 +1,110 @@
+/// The ordinary things: make a database, change it, read it, and open it again.
+namespace hemolith.store
+
+/// Small files, so that tests switch, grow and fill them often.
+priv fn small() -> Options {
+    Options {
+        cache_bytes: 1_048_576, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 16_384, log_limit: 65_536,
+        log: hemolith.log.Options { first_size: 32_768, step: 12_288, kept_back: 8192, pending_limit: 20_480 },
+    }
+}
+
+/// The record that tests save: the tree, then the key, then the value. An empty value means that the key goes.
+priv fn change(tree: u64, key: str, value: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(tree)
+    b.push_u64_le(key.len())
+    b.push_bytes(std.bytes.of_str(key).view_of())
+    b.push_bytes(std.bytes.of_str(value).view_of())
+    b
+}
+
+priv fn make(mut w: Write, s: Session, record: [u8]) needs { std.sys.Fs } fails { Error } {
+    let tree = std.bytes.load_u64_le(record, 0)
+    let n = std.bytes.load_u64_le(record, 8)
+    if record.len == 16 + n { let _ = w.delete(s, tree, record[16..16 + n])? } else { w.put(s, tree, record[16..16 + n], record[16 + n..record.len])? }
+}
+
+priv fn again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { Error } { make(mut w, s, r.bytes.view_of())? }
+
+priv fn save(s: Session, tree: u64, key: str, value: str) needs { std.sys.Fs } fails { Error } {
+    let record = change(tree, key, value)
+    let w = s.begin()?
+    let made = try make(mut w, s, record.view_of())
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish(s, 0, record.view_of(), if value == "" { .Frees } else { .Ordinary })?
+}
+
+/// What a key has in the newest snapshot, or nothing.
+priv fn value_of(s: Session, tree: u64, key: str) -> Option<str> needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let n = s.read()?
+    defer n.close()
+    let out: Vec<u8> = []
+    if n.tree(tree)?.get(std.bytes.of_str(key).view_of(), mut out)? { .Some(str.from_utf8_lossy(out)) } else { .None }
+}
+
+test "ordinary: a change is there after opening again" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 7, "a", "one")?
+            save(s, 7, "b", "two")?
+            assert value_of(s, 7, "a")? == .Some("one")
+            assert value_of(s, 8, "a")? == .None
+        }
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert value_of(s, 7, "a")? == .Some("one")
+        assert value_of(s, 7, "b")? == .Some("two")
+        save(s, 7, "a", "")?
+        assert value_of(s, 7, "a")? == .None
+    }
+}
+
+test "ordinary: a snapshot stays the same while writes and tidy-ups go on" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "k", "old")?
+        let n = s.read()?
+        defer n.close()
+        for i in 0u64..300 { save(s, 1, "k", "new $i")?; save(s, 1, "x$i", "y")?; if i % 50 == 0 { s.tidy()? } }
+        let t = n.tree(1)?
+        let out: Vec<u8> = []
+        assert t.get(std.bytes.of_str("k").view_of(), mut out)?
+        assert str.from_utf8_lossy(out) == "old"
+        assert t.entries() == 1
+        assert value_of(s, 1, "k")? == .Some("new 299")
+    }
+}
+
+test "ordinary: giving up leaves nothing behind, and its answer comes out" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "k", "old")?
+        let before = db.stats()
+        let w = s.begin()?
+        let put = try w.put(s, 1, std.bytes.of_str("k").view_of(), std.bytes.of_str("new").view_of())
+        let out: Vec<u8> = []
+        let got = try w.get(s, 1, std.bytes.of_str("k").view_of(), mut out)
+        let u = w.give_up(s, 42u64)
+        assert put.is_ok() && got == .Ok(true)
+        assert str.from_utf8_lossy(out) == "new"
+        assert u.wait(s)? == 42
+        assert value_of(s, 1, "k")? == .Some("old")
+        assert db.stats().free == before.free
+    }
+}
