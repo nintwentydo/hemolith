@@ -159,6 +159,9 @@ test "values that aren't right are refused, with the name of the parameter" {
         (r#"{"id":"019b"}"#, "bad_text"), (r#"{"id":[]}"#, "bad_parameter"), (r#"{"text":5}"#, "wrong_type"), (r#"{"text":null}"#, "wrong_type"), (r#"{"date":5}"#, "wrong_type"),
         (r#"{"int":true}"#, "wrong_type"), (r#"{"int":1.5}"#, "bad_text"), (r#"{"boolean":"true"}"#, "bad_text"), (r#"{"boolean":1}"#, "bad_text"),
         (r#"{"bytes":"0"}"#, "bad_text"), (r#"{"date":"2026-02-30"}"#, "out_of_range"), (r#"{"timestamp":"2026-12-31T09:30:00"}"#, "no_time_zone"),
+        // The full form is the only one.
+        (r#"{"time":"09:30"}"#, "bad_text"), (r#"{"timestamp":"2026-12-31T09:30Z"}"#, "bad_text"), (r#"{"timestamp":"2026-12-31 09:30:00Z"}"#, "bad_text"),
+        (r#"{"timestamp":"2026-12-31T19:30:00+10"}"#, "bad_text"),
         (r#"{"float":"nan"}"#, "bad_text"), (r#"{"float":1e999}"#, "overflow"), (r#"{"json":"\ud800"}"#, "bad_json"), (r#"{"timestmap":"2026"}"#, "bad_parameter"),
     ]
     for (json, code) in cases {
