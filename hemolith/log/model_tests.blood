@@ -1,0 +1,637 @@
+/// The log's design with the code taken away: only what happens, and in what order. `verify` tries every order there is.
+///
+/// The first model is the files. A trouble is a power cut, the program dying, or a failed flush, and it can happen at any moment,
+/// including while opening after the last one. A power cut keeps any mix of the blocks that weren't flushed, whole or torn. After
+/// a failed flush, reads still show the new blocks even though they may never reach the disk, which is what Linux can do.
+///
+/// The second model is the callers who share a flush, one lock at a time.
+///
+/// Making a file bigger isn't in the first, and neither is damage. The other tests cover those.
+namespace hemolith.log
+
+priv const PLACES: u8 = 4
+priv const UNSET: u8 = 255
+
+/// A history is a 1, then one base-4 digit for each record, saying how many troubles came before it. So a record that was lost
+/// and a different one made later in its place never look the same. 3 is rubbish from a torn block.
+priv const EMPTY: u16 = 1
+
+@derive(Eq, Copy, Show)
+priv enum Flaw {
+    Nothing, SavedTooSoon, FlushRetried, NoChecksum, NoGeneration, OneFile, SameGeneration, FirstNoteTooSoon, RootFailureIgnored,
+    NotedTooSoon, SwitchDoesNotFlush, LastBlockRewritten, WritesInTheOldFile,
+}
+
+@derive(Eq, Hash, Copy)
+priv struct MBlock {
+    priv whole: bool,
+    /// 0 is a blank block.
+    priv generation: u8,
+    priv safe_blocks: u8,
+    priv previous: u8,
+    priv base: u8,
+    priv root: u8,
+    priv note: bool,
+    /// The records that end in this block, and the number of the first of them.
+    priv ends: u16,
+    priv first: u8,
+    /// 1 if a record starts here and carries on into the next block, 2 if this is the rest of one.
+    priv half: u8,
+}
+
+/// A write that isn't flushed, to file 0, 1 or 2. File 2 is the caller's root, which only has a generation and a history.
+/// `stuck` ones were in a failed flush, so no later flush lands them.
+@derive(Eq, Hash, Copy)
+priv struct Unflushed { priv file: u8, priv place: u8, priv block: MBlock, priv stuck: bool }
+
+@derive(Eq, Hash, Copy)
+priv enum Mode { Running, Stopped, Down, Opening, WontOpen, Lost, Ghost, FalseProof }
+
+@derive(Eq, Hash)
+priv struct World {
+    priv disk: Vec<MBlock>,
+    /// The newest root that's on the disk.
+    priv root: MBlock,
+    priv going: Vec<Unflushed>,
+    priv mode: Mode,
+    /// How many more of each there can be.
+    priv troubles: u8,
+    priv records: u8,
+    priv notes: u8,
+    priv switches: u8,
+    /// The newest history, the newest anyone was told is safe, and the newest that was ever written.
+    priv now: u16,
+    priv said: u16,
+    priv tried: u16,
+    priv generation: u8,
+    priv place: u8,
+    priv safe_blocks: u8,
+    priv previous: u8,
+    priv base: u8,
+    priv known_root: u8,
+    priv nothing_new: bool,
+    /// The generation that the running turn has to flush, or 0.
+    priv turn: u8,
+    /// 1 while the caller still has to write the new root, 2 while it has to flush it. And what the root has to hold.
+    priv switching: u8,
+    priv mark: u16,
+    /// How far opening has got.
+    priv step: u8,
+}
+
+/// A batch is one block with one record, two blocks with one record, or two blocks with a record each. A switch can have none.
+@derive(Eq, Copy)
+priv enum Act { Write { batch: u8 }, Note, Flush, FlushFails, Switch { batch: u8 }, WriteRoot, FlushRoot, RootFails, Dies, Cut { keep: u16 }, Open, Go }
+
+@derive(Copy)
+priv struct OnDisk { priv flaw: Flaw, priv records: u8, priv notes: u8, priv switches: u8, priv troubles: u8 }
+
+priv fn blank() -> MBlock { MBlock { whole: false, generation: 0, safe_blocks: 0, previous: 0, base: 0, root: 0, note: false, ends: EMPTY, first: 0, half: 0 } }
+
+priv fn len_of(history: u16) -> u8 {
+    let n: u8 = 0
+    let h = history
+    while h > 1 { h = h / 4; n += 1 }
+    n
+}
+
+/// Whether `later` starts with all of `early`.
+priv fn starts_with(later: u16, early: u16) -> bool {
+    let h = later
+    while h > early { h = h / 4 }
+    h == early
+}
+
+/// `history` with all of `more` after it.
+priv fn joined(history: u16, more: u16) -> u16 {
+    let size: u16 = 1
+    while size * 4 <= more { size = size * 4 }
+    history * size + (more - size)
+}
+
+priv fn m_file(generation: u8, flaw: Flaw) -> u8 { if flaw == .OneFile { 0 } else { generation % 2 } }
+
+/// Reads see the newest write to a block, flushed or not.
+priv fn m_read(w: World, file: u8, place: u8) -> MBlock {
+    for i in 0u64..w.going.len() { let g = w.going[i]; if g.file == file && g.place == place { return g.block } }
+    w.disk[(file * PLACES + place).to_u64()]
+}
+
+priv fn newest(w: World) -> MBlock {
+    let best = w.root
+    for i in 0u64..w.going.len() { let g = w.going[i]; if g.file == 2 && g.block.generation > best.generation { best = g.block } }
+    best
+}
+
+/// Puts a write in the drive's queue. It replaces an older one to the same block.
+priv fn queue(mut w: World, file: u8, place: u8, block: MBlock) {
+    w.going.retain { g => g.file != file || g.place != place }
+    w.going.push(Unflushed { file, place, block, stuck: false })
+}
+
+priv fn land(mut w: World, g: Unflushed, torn: bool) {
+    if g.file == 2 {
+        if !torn && g.block.generation > w.root.generation { w.root = g.block }
+        return
+    }
+    let rubbish = if g.block.ends > EMPTY { g.block.ends / 4 * 4 + 3 } else { EMPTY }
+    w.disk[(g.file * PLACES + g.place).to_u64()] = if torn { MBlock { whole: false, ends: rubbish, ..g.block } } else { g.block }
+}
+
+priv fn m_flush(mut w: World, file: u8) {
+    let all = w.going.clone()
+    for g in all { if g.file == file && !g.stuck { land(mut w, g, false) } }
+    w.going.retain { g => g.file != file || g.stuck }
+}
+
+priv fn flush_fails(mut w: World, file: u8) {
+    for i in 0u64..w.going.len() { if w.going[i].file == file { w.going[i].stuck = true } }
+    w.troubles -= 1
+}
+
+/// How many ways a power cut can treat the writes that weren't flushed. Each one lands, doesn't, or tears.
+priv fn mixes(w: World) -> u16 {
+    let n: u16 = 1
+    for _ in 0u64..w.going.len() { n = n * 3 }
+    n
+}
+
+priv fn cut(mut w: World, keep: u16) {
+    let left = keep
+    let all = w.going.clone()
+    for g in all {
+        if left % 3 > 0 { land(mut w, g, left % 3 == 2) }
+        left = left / 3
+    }
+    w.going.clear()
+}
+
+/// The program is gone, and what it had in memory goes with it. Clearing what's left keeps the search small.
+priv fn down(mut w: World) {
+    w.mode = .Down
+    w.generation = 0; w.place = 0; w.safe_blocks = 0; w.previous = 0; w.base = 0; w.known_root = 0
+    w.nothing_new = false; w.turn = 0; w.switching = 0; w.mark = 0; w.step = 0; w.now = 0
+}
+
+priv fn m_header(w: World) -> MBlock {
+    MBlock { whole: true, generation: w.generation, safe_blocks: w.safe_blocks, previous: w.previous, base: w.base, root: w.known_root, note: false, ends: EMPTY, first: 0, half: 0 }
+}
+
+/// Writes a batch, without flushing it.
+priv fn write_batch(mut w: World, batch: u8, who: u16, flaw: Flaw) {
+    let file = m_file(w.generation, flaw)
+    let b = MBlock { first: len_of(w.now) + 1, ..m_header(w) }
+    let one = EMPTY * 4 + who
+    if batch == 1 {
+        let before = if w.place > 0 { m_read(w, file, w.place - 1) } else { blank() }
+        if flaw == .LastBlockRewritten && before.generation == w.generation && !before.note {
+            queue(mut w, file, w.place - 1, MBlock { ends: before.ends * 4 + who, ..before })
+        } else {
+            queue(mut w, file, w.place, MBlock { ends: one, ..b })
+            w.place += 1
+        }
+    } else {
+        queue(mut w, file, w.place, if batch == 2 { MBlock { half: 1, ..b } } else { MBlock { ends: one, ..b } })
+        queue(mut w, file, w.place + 1, if batch == 2 { MBlock { half: 2, ends: one, ..b } } else { MBlock { ends: one, first: b.first + 1, ..b } })
+        w.place += 2
+    }
+    w.now = if batch == 3 { (w.now * 4 + who) * 4 + who } else { w.now * 4 + who }
+    w.tried = w.now
+    w.records -= if batch == 3 { 2 } else { 1 }
+    w.turn = w.generation
+}
+
+/// What reading one generation finds, by the same rules as `walk` and `open`.
+priv struct MWalk { priv found: u8, priv safe: u8, priv history: u16, priv cut: bool, priv began: u8, priv base: u8, priv previous: u8, priv bad: bool, priv proven: bool }
+
+priv fn m_walk(w: World, generation: u8, history: u16, root: u8, flaw: Flaw) -> MWalk {
+    let r = MWalk { found: 0, safe: 0, history, cut: false, began: 0, base: UNSET, previous: UNSET, bad: false, proven: false }
+    let ended = false
+    for place in 0u8..PLACES {
+        let b = m_read(w, m_file(generation, flaw), place)
+        if b.generation == 0 || (!b.whole && flaw != .NoChecksum) { ended = true; continue }
+        if b.generation > root + 1 || b.root > root || b.safe_blocks > place { r.bad = true }
+        if b.root == root { r.proven = true }
+        if b.generation != generation && flaw != .NoGeneration { ended = true; continue }
+        if r.base != UNSET && flaw != .NoGeneration && (b.base != r.base || b.previous != r.previous) { r.bad = true }
+        r.base = b.base
+        r.previous = b.previous
+        r.safe = std.num.max(r.safe, b.safe_blocks)
+        if ended { continue }
+        if r.cut != (b.half == 2) || (!b.note && b.first != len_of(r.history) + 1) {
+            // Without the generation, this is the only thing that says a block is an old one.
+            if flaw == .NoGeneration { ended = true; continue }
+            r.bad = true
+        }
+        if b.half == 1 { r.cut = true; r.began = place } else { r.cut = false }
+        r.history = joined(r.history, b.ends)
+        r.found += 1
+    }
+    r
+}
+
+priv fn m_open(mut w: World, flaw: Flaw) {
+    let root = newest(w)
+    let a = m_walk(w, root.generation, root.ends, root.generation, flaw)
+    let b = m_walk(w, root.generation + 1, a.history, root.generation, flaw)
+    // Nothing in this model damages the disk, so refusing is always wrong.
+    let bad = a.bad || b.bad || (a.base != UNSET && a.base != len_of(root.ends)) || a.safe > a.found || (a.cut && a.safe > a.began)
+        || (b.base != UNSET && (b.base != len_of(a.history) || b.previous > a.found || a.cut)) || b.safe > b.found || (b.cut && b.safe > b.began)
+    if bad { w.mode = .WontOpen; return }
+    if (a.proven || b.proven) && root.generation != w.root.generation { w.mode = .FalseProof; return }
+    w.now = b.history
+    if !starts_with(w.now, w.said) { w.mode = .Lost; return }
+    if !starts_with(w.tried, w.now) { w.mode = .Ghost; return }
+    if flaw == .SameGeneration {
+        let last = if b.found > 0 { b } else { a }
+        w.generation = if b.found > 0 { root.generation + 1 } else { root.generation }
+        w.place = last.found; w.safe_blocks = last.found; w.known_root = root.generation
+        w.base = if last.base == UNSET { len_of(root.ends) } else { last.base }
+        w.previous = if last.previous == UNSET { 0 } else { last.previous }
+        w.said = w.now; w.tried = w.now; w.nothing_new = true; w.mode = .Running
+        return
+    }
+    w.generation = root.generation + 2
+    w.mode = .Opening
+    w.step = 1
+}
+
+priv fn write_root(mut w: World, history: u16) { let generation = w.generation; queue(mut w, 2, generation, MBlock { whole: true, generation, ends: history, ..blank() }) }
+
+/// The new root, its flush, the first note, and its flush.
+priv fn open_step(mut w: World, flaw: Flaw) {
+    let step = if flaw == .FirstNoteTooSoon { (w.step + 1) % 4 + 1 } else { w.step }
+    if step == 1 { let now = w.now; write_root(mut w, now) }
+    else if step == 2 { m_flush(mut w, 2); w.said = w.now; w.tried = w.now }
+    else if step == 3 {
+        w.known_root = w.generation
+        w.base = len_of(w.now)
+        let file = m_file(w.generation, flaw)
+        let block = MBlock { note: true, ..m_header(w) }
+        queue(mut w, file, 0, block)
+    } else { let file = m_file(w.generation, flaw); m_flush(mut w, file) }
+    w.step += 1
+    if w.step == 5 { w.step = 0; w.mode = .Running; w.place = 1; w.safe_blocks = 1; w.nothing_new = true }
+}
+
+/// Whether the running turn is a switch's, which nothing else can overtake.
+priv fn still_leaving(w: World) -> bool { w.turn != 0 && w.turn != w.generation }
+
+impl verify.Model<World, Act> for OnDisk {
+    /// Just after `create`.
+    fn init(m: Self, mut out: Vec<World>) {
+        out.push(World {
+            disk: Vec.filled<MBlock>((PLACES * 2).to_u64(), blank()), root: MBlock { whole: true, generation: 1, ..blank() }, going: Vec.new<Unflushed>(), mode: .Down,
+            troubles: m.troubles, records: m.records, notes: m.notes, switches: m.switches, now: 0, said: EMPTY, tried: EMPTY, generation: 0, place: 0, safe_blocks: 0,
+            previous: 0, base: 0, known_root: 0, nothing_new: false, turn: 0, switching: 0, mark: 0, step: 0,
+        })
+    }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        if s.mode is .WontOpen | .Lost | .Ghost | .FalseProof { return }
+        if s.mode == .Down { out.push(.Open) }
+        // With no trouble left, nothing after this can go wrong in a new way.
+        if s.troubles == 0 { return }
+        if s.mode == .Opening {
+            out.push(.Go)
+            if s.step == 2 { out.push(.RootFails) }
+            if s.step == 4 { out.push(.FlushFails) }
+        }
+        if s.mode == .Running {
+            for batch in 1u8..4 {
+                let fits = s.records >= (if batch == 3 { 2 } else { 1 }) && s.place + (if batch == 1 { 1 } else { 2 }) <= PLACES
+                if fits && s.turn == 0 { out.push(.Write { batch }) }
+                if fits && s.turn == 0 && s.switching == 0 && s.switches > 0 { out.push(.Switch { batch }) }
+            }
+            if s.turn == 0 && s.switching == 0 && s.switches > 0 { out.push(.Switch { batch: 0 }) }
+            if s.notes > 0 && s.place < PLACES && !s.nothing_new && !still_leaving(s) && (s.turn == 0 || m.flaw == .NotedTooSoon) { out.push(.Note) }
+            if s.turn != 0 { out.push(.Flush); out.push(.FlushFails) }
+            if s.switching == 1 && !still_leaving(s) { out.push(.WriteRoot) }
+        }
+        // The caller may still be busy with a root when a flush stops the log.
+        if s.mode is .Running | .Stopped && s.switching == 2 { out.push(.FlushRoot); out.push(.RootFails) }
+        if s.mode != .Down { out.push(.Dies) }
+        for keep in 0u16..mixes(s) { out.push(.Cut { keep }) }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let w = s.clone()
+        let flaw = m.flaw
+        let who = (m.troubles - s.troubles).to_u16()
+        match a {
+            .Write { batch } => write_batch(mut w, batch, who, flaw),
+            .Note => {
+                let block = MBlock { note: true, safe_blocks: if flaw == .NotedTooSoon { s.place } else { s.safe_blocks }, ..m_header(s) }
+                queue(mut w, m_file(s.generation, flaw), s.place, block)
+                w.place += 1
+                w.notes -= 1
+                w.nothing_new = true
+            },
+            .Flush => {
+                if flaw != .SavedTooSoon { m_flush(mut w, m_file(s.turn, flaw)) }
+                w.said = s.now
+                if !still_leaving(s) { w.safe_blocks = s.place }
+                w.nothing_new = false
+                w.turn = 0
+            },
+            .FlushFails => {
+                flush_fails(mut w, m_file(if s.mode == .Opening { s.generation } else { s.turn }, flaw))
+                // Trying again works, because the drive's queue looks empty.
+                if flaw == .FlushRetried && s.mode == .Running { w.said = s.now; w.safe_blocks = s.place; w.turn = 0 }
+                else if s.mode == .Opening { down(mut w) }
+                else { w.mode = .Stopped }
+            },
+            .Switch { batch } => {
+                if batch > 0 { write_batch(mut w, batch, who, flaw) }
+                if flaw == .SwitchDoesNotFlush { w.turn = 0; w.said = w.now }
+                w.previous = if batch > 0 { w.place } else { s.safe_blocks }
+                w.generation += if flaw == .WritesInTheOldFile { 2 } else { 1 }
+                w.base = len_of(w.now)
+                w.mark = w.now
+                w.place = 0
+                w.safe_blocks = 0
+                w.switching = 1
+                w.switches -= 1
+            },
+            .WriteRoot => { write_root(mut w, s.mark); w.switching = 2 },
+            .FlushRoot => { m_flush(mut w, 2); w.switching = 0; w.known_root = s.generation; w.nothing_new = false },
+            .RootFails => {
+                flush_fails(mut w, 2)
+                if s.mode == .Opening { down(mut w) }
+                else if flaw == .RootFailureIgnored { w.switching = 0; w.known_root = s.generation; w.nothing_new = false }
+                else { w.mode = .Stopped; w.switching = 0 }
+            },
+            // Once it's stopped, closing it is no trouble.
+            .Dies => { if s.mode != .Stopped { w.troubles -= 1 }; down(mut w) },
+            .Cut { keep } => { cut(mut w, keep); w.troubles -= 1; down(mut w) },
+            .Open => m_open(mut w, flaw),
+            .Go => open_step(mut w, flaw),
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, s: World, mut out: Vec<verify.FailureId>) {
+        let wrong = match s.mode { .WontOpen => ("open", "it won't open"), .Lost => ("saved", "a saved record is missing"), .Ghost => ("ghost", "a record came back that was never written"),
+            .FalseProof => ("proof", "it vouched for a root that isn't on the disk"), _ => ("", "") }
+        if wrong.0 != "" { out.push(verify.FailureId.invariant(wrong.0, .Custom(wrong.1))) }
+    }
+}
+
+impl verify.Named<Act> for OnDisk {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Write { batch } => "write batch $batch", .Note => "note", .Flush => "flush", .FlushFails => "flush fails", .Switch { batch } => "switch with batch $batch", .WriteRoot => "write root",
+            .FlushRoot => "flush root", .RootFails => "root flush fails", .Dies => "program dies", .Cut { keep } => "power cut ($keep)", .Open => "open", .Go => "opening goes on",
+        }
+    }
+}
+
+priv fn told<A, M: verify.Named<A>>(m: M, proof: verify.Proof<A>) -> str {
+    match proof {
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            let names = [m.action_name(a) for a in steps]
+            "${id.text()}: ${std.text.join(names, ", ")}"
+        },
+        .Proved { .. } => "nothing found",
+        _ => "not decided",
+    }
+}
+
+priv fn holds_with(records: u8, notes: u8, switches: u8, troubles: u8) needs { std.test.Asserts } {
+    let m = OnDisk { flaw: .Nothing, records, notes, switches, troubles }
+    let found = verify.spec<OnDisk, World, Act>(m).try_explore(.{ name: "files" })
+    let _ = dbg("$records records, $notes notes, $switches switches, $troubles troubles: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Act, OnDisk>(m, found.verdict)}")
+    found.verdict.assert_proved()
+}
+
+test "model of the files: four records, a note and a switch, with two troubles" { holds_with(4, 1, 1, 2) }
+
+test "model of the files: three records, a note and two switches, with two troubles" { holds_with(3, 1, 2, 2) }
+
+test "model of the files: two records, a note and a switch, with three troubles" { holds_with(2, 1, 1, 3) }
+
+test "model of the files: notices the planted mistakes" (seed: u64) {
+    let all: [(Flaw, str); 12] = [
+        (.SavedTooSoon, "saved"), (.FlushRetried, "saved"), (.NoChecksum, "ghost"), (.NoGeneration, "open"), (.OneFile, "open"), (.SameGeneration, "saved"),
+        (.FirstNoteTooSoon, "open"), (.RootFailureIgnored, "proof"), (.NotedTooSoon, "open"), (.SwitchDoesNotFlush, "saved"), (.LastBlockRewritten, "saved"), (.WritesInTheOldFile, "open"),
+    ]
+    for i in [seed * 2 % 12, (seed * 2 + 1) % 12] {
+        let (flaw, breaks) = all[i]
+        let m = OnDisk { flaw, records: 3, notes: 1, switches: 1, troubles: 2 }
+        let found = verify.spec<OnDisk, World, Act>(m).try_explore(.{ name: "files" })
+        let _ = dbg("$flaw: ${told<Act, OnDisk>(m, found.verdict)}")
+        verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()
+    }
+}
+
+// ---- The callers who share a flush ----
+
+@derive(Eq, Copy, Show)
+priv enum Slip { Nothing, ToldByTheFlushBefore, NoStopCheck, FailureIgnored, NextNotWoken, NextLeaderLeaves, LedNeverCleared, StopWakesOnlySome, NewestCountsAsSaved, FlushSaysNothing }
+
+/// Where a caller has got to. Each step is one go under the lock, or one thing done without it.
+@derive(Eq, Hash, Copy)
+priv enum Place { Append, Growing, Look, Waiting, Flushing, StopLocks, StopOpensNow, StopOpensNext, Counts, LetsGo, Opens, Told, Refused }
+
+@derive(Eq, Hash, Copy)
+priv struct Caller {
+    priv at: Place,
+    /// The record it's saving, and how many more it will.
+    priv number: u8,
+    priv more: u8,
+    /// The gates it's waiting at or about to open.
+    priv gate: u8,
+    priv gate2: u8,
+    /// Where it goes once it's through.
+    priv then: Place,
+    priv leads: bool,
+}
+
+@derive(Eq, Hash)
+priv struct Queue {
+    priv callers: Vec<Caller>,
+    priv busy: bool,
+    priv led: bool,
+    priv now: u8,
+    priv next: u8,
+    /// One bit for each gate that's open.
+    priv open: u16,
+    priv last: u8,
+    priv taken: u8,
+    priv safe: u8,
+    priv stopped: bool,
+    /// The newest record that's really on the disk.
+    priv flushed: u8,
+    priv failures: u8,
+    priv grows: u8,
+}
+
+@derive(Eq, Copy)
+priv enum Move { Goes { who: u8 }, Grows { who: u8 }, Fails { who: u8 }, Leaves { who: u8 }, Rest }
+
+@derive(Copy)
+priv struct Sharing { priv slip: Slip, priv callers: u8, priv each: u8, priv failures: u8, priv grows: u8 }
+
+@derive(Eq, Copy)
+priv enum Hope { EveryoneHears }
+
+@derive(Eq, Copy)
+priv struct Fair { priv who: u8 }
+
+/// A gate nobody is using any more.
+priv fn unused_gate(q: Queue) -> u8 {
+    let used = (1u16 << q.now) | (1u16 << q.next)
+    for i in 0u64..q.callers.len() {
+        let c = q.callers[i]
+        if c.gate != UNSET { used = used | (1u16 << c.gate) }
+        if c.gate2 != UNSET { used = used | (1u16 << c.gate2) }
+    }
+    for g in 0u8..16 { if used & (1u16 << g) == 0 { return g } }
+    0
+}
+
+priv fn q_begin(mut q: Queue, slip: Slip) {
+    q.busy = true
+    if slip != .LedNeverCleared { q.led = false }
+    q.now = q.next
+    q.next = 15
+    let fresh = unused_gate(q)
+    q.next = fresh
+    q.open = q.open & ~(1u16 << fresh)
+}
+
+priv fn q_line_up(mut q: Queue, mut c: Caller) {
+    c.at = .Waiting
+    if q.led { c.gate = q.next } else { q.led = true; c.gate = q.now; c.leads = true }
+}
+
+priv fn q_step(mut q: Queue, who: u64, slip: Slip) {
+    let c = q.callers[who]
+    match c.at {
+        .Append => { q.last += 1; c.number = q.last; c.at = if q.stopped { .Refused } else { .Look } },
+        .Growing => c.at = .LetsGo,
+        .Look => {
+            if slip == .NoStopCheck && c.number <= q.safe { c.at = .Told }
+            else if q.stopped { c.at = .Refused }
+            else if c.number <= q.safe { c.at = .Told }
+            else if !q.busy { q_begin(mut q, slip); q.taken = q.last; c.at = .Flushing; c.then = .Look }
+            else if c.number <= q.taken { c.at = .Waiting; c.gate = q.now; c.then = .Look }
+            else if slip == .ToldByTheFlushBefore { c.at = .Waiting; c.gate = q.now; c.then = .Told }
+            else { c.then = .Look; q_line_up(mut q, mut c) }
+        },
+        .Waiting => { c.at = c.then; c.gate = UNSET; c.leads = false },
+        .Flushing => { if slip != .FlushSaysNothing { q.flushed = q.taken }; c.at = .Counts },
+        .StopLocks => { if slip != .FailureIgnored { q.stopped = true }; c.gate = q.now; c.gate2 = q.next; c.at = .StopOpensNow },
+        .StopOpensNow => { q.open = q.open | (1u16 << c.gate); c.gate = UNSET; c.at = .StopOpensNext },
+        .StopOpensNext => { if slip != .StopWakesOnlySome { q.open = q.open | (1u16 << c.gate2) }; c.gate2 = UNSET; c.at = .Counts },
+        .Counts => { if !q.stopped || slip == .NoStopCheck { q.safe = if slip == .NewestCountsAsSaved { q.last } else { q.taken } }; c.at = .LetsGo },
+        .LetsGo => { q.busy = false; c.gate = q.now; c.at = .Opens },
+        .Opens => { if slip != .NextNotWoken { q.open = q.open | (1u16 << c.gate) }; c.gate = UNSET; c.at = c.then },
+        .Told | .Refused => { c.more -= 1; c.number = 0; c.at = .Append },
+    }
+    q.callers[who] = c
+}
+
+/// Whether this caller can do anything now.
+priv fn can_go(q: Queue, c: Caller) -> bool {
+    match c.at { .Waiting => q.open & (1u16 << c.gate) != 0, .Told | .Refused => c.more > 0, _ => true }
+}
+
+priv fn all_done(q: Queue) -> bool {
+    for i in 0u64..q.callers.len() { let c = q.callers[i]; if !(c.at is .Told | .Refused) || c.more > 0 { return false } }
+    true
+}
+
+impl verify.Model<Queue, Move> for Sharing {
+    fn init(m: Self, mut out: Vec<Queue>) {
+        let one = Caller { at: .Append, number: 0, more: m.each - 1, gate: UNSET, gate2: UNSET, then: .Look, leads: false }
+        out.push(Queue {
+            callers: Vec.filled<Caller>(m.callers.to_u64(), one), busy: false, led: false, now: 0, next: 1, open: 1, last: 0, taken: 0, safe: 0,
+            stopped: false, flushed: 0, failures: m.failures, grows: m.grows,
+        })
+    }
+
+    fn actions(m: Self, q: Queue, mut out: Vec<Move>) {
+        for i in 0u64..q.callers.len() {
+            let c = q.callers[i]
+            let who = i.to_u8()
+            if can_go(q, c) { out.push(.Goes { who }) }
+            // Appending found the file full, so it has to grow first.
+            if c.at == .Append && q.grows > 0 && !q.stopped { out.push(.Grows { who }) }
+            if c.at == .Flushing && q.failures > 0 { out.push(.Fails { who }) }
+            if m.slip == .NextLeaderLeaves && c.at == .Waiting && c.leads { out.push(.Leaves { who }) }
+        }
+        // So that finishing isn't the same as getting stuck.
+        if all_done(q) { out.push(.Rest) }
+    }
+
+    fn step(m: Self, s: Queue, a: Move) -> Option<Queue> {
+        let q = s.clone()
+        match a {
+            .Goes { who } => q_step(mut q, who.to_u64(), m.slip),
+            .Grows { who } => {
+                let c = q.callers[who.to_u64()]
+                c.then = .Append
+                if q.busy { q_line_up(mut q, mut c) } else { q_begin(mut q, m.slip); q.taken = q.safe; q.grows -= 1; c.at = .Growing }
+                q.callers[who.to_u64()] = c
+            },
+            .Fails { who } => { q.failures -= 1; q.callers[who.to_u64()].at = .StopLocks },
+            .Leaves { who } => { let c = q.callers[who.to_u64()]; q.callers[who.to_u64()] = Caller { at: .Refused, gate: UNSET, leads: false, ..c } },
+            .Rest => {},
+        }
+        .Some(q)
+    }
+
+    fn check(_m: Self, q: Queue, mut out: Vec<verify.FailureId>) {
+        for i in 0u64..q.callers.len() {
+            let c = q.callers[i]
+            if c.at == .Told && c.number > q.flushed { out.push(verify.FailureId.invariant("told", .Custom("a caller heard saved too early"))); return }
+        }
+    }
+}
+
+impl verify.Temporal<Queue, Move, Hope, Fair> for Sharing {
+    fn holds(_m: Self, _p: Hope, q: Queue) -> bool { all_done(q) }
+    /// Everyone who can take a step does in the end. Nothing else is promised.
+    fn law(_m: Self, a: Move) -> Option<Fair> { match a { .Goes { who } => .Some(Fair { who }), _ => .None } }
+    fn law_bit(_m: Self, f: Fair) -> u8 { f.who }
+    fn properties(m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.AlwaysEventually { pred: .EveryoneHears })
+        for who in 0u8..m.callers { fair.push(.Weak { law: Fair { who } }) }
+    }
+}
+
+impl verify.Named<Move> for Sharing {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a { .Goes { who } => "caller $who goes on", .Grows { who } => "caller $who needs a bigger file", .Fails { who } => "caller $who's flush fails", .Leaves { who } => "caller $who is cancelled", .Rest => "rest" }
+    }
+}
+
+priv fn sharing_holds(callers: u8, each: u8, failures: u8, grows: u8) needs { std.test.Asserts } {
+    let m = Sharing { slip: .Nothing, callers, each, failures, grows }
+    let spec = verify.spec<Sharing, Queue, Move>(m)
+    let found = spec.try_explore(.{ name: "callers", deadlock: true })
+    let _ = dbg("$callers callers, $each each, $failures failures, $grows grows: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Move, Sharing>(m, found.verdict)}")
+    found.verdict.assert_proved()
+    spec.try_liveness(found.space, .{ name: "callers" }).assert_proved()
+}
+
+test "model of the callers: three callers, two saves each, one failed flush" { sharing_holds(3, 2, 1, 0) }
+
+test "model of the callers: four callers, one failed flush" { sharing_holds(4, 1, 1, 0) }
+
+test "model of the callers: three callers, one failed flush, and the file growing" { sharing_holds(3, 1, 1, 1) }
+
+test "model of the callers: notices the planted mistakes" {
+    let all: [(Slip, str); 9] = [
+        (.ToldByTheFlushBefore, "told"), (.NoStopCheck, "told"), (.FailureIgnored, "told"), (.NewestCountsAsSaved, "told"), (.FlushSaysNothing, "told"),
+        (.NextNotWoken, "state"), (.NextLeaderLeaves, "state"), (.LedNeverCleared, "state"), (.StopWakesOnlySome, "state"),
+    ]
+    for i in 0u64..9 {
+        let (slip, breaks) = all[i]
+        let m = Sharing { slip, callers: 3, each: 1, failures: 1, grows: 0 }
+        let found = verify.spec<Sharing, Queue, Move>(m).try_explore(.{ name: "callers", deadlock: true })
+        let _ = dbg("$slip: ${told<Move, Sharing>(m, found.verdict)}")
+        verify.breaks("$slip", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()
+    }
+}
