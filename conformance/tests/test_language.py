@@ -182,10 +182,10 @@ class Values(Case):
         self.gives("select at, clock from Item where number = 1", [["2025-12-31T23:00:00.25Z", "09:30:00.5"]])
         self.refuses("bad_value", "update Item set at = $t where true", t="0001-01-01T00:00:00+01:00")
         self.refuses("bad_value", "update Item set at = '2026-01-01T00:00:00.1234567Z' where true")
-        for zone in ("+24:00", "-24:00", "+25:00", "+00:60", "+99:99"):
+        for zone in ("+16:00", "-16:00", "+24:00", "+25:00", "+00:60", "+99:99"):
             self.refuses("bad_value", "update Item set at = $t where true", t=f"2026-01-01T00:00:00{zone}")
-        self.assertEqual(self.ask("update Item set at = $t where number = 1", t="2026-01-01T00:00:00-23:59"), {"changed": 1})
-        self.gives("select at from Item where number = 1", [["2026-01-01T23:59:00Z"]])
+        self.assertEqual(self.ask("update Item set at = $t where number = 1", t="2026-01-01T00:00:00-15:59"), {"changed": 1})
+        self.gives("select at from Item where number = 1", [["2026-01-01T15:59:00Z"]])
 
     def test_enums_sort_as_declared_and_text_by_code_point(self):
         self.gives("select status from Item order by status desc", [["done"], ["paid"], ["open"]])

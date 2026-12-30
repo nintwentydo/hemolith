@@ -356,6 +356,82 @@ select cost + 1 + count(*) as x from Parcel group by cost + $z
 {"z": 1}
 --- refuse not_fixed
 
+=== Two parameters that hold the same are still two, whatever their type
+why: Text takes the type of the field it meets, and that doesn't make two parameters one. There's one row, so each group key has one value. The same parameter twice is one expression, and row p is equal to what it holds.
+reading: group-expression, text-takes-type, text-numbers
+--- schema
+create table Item (day date, clock time, at timestamp, state enum('open', 'paid'), code bytes, price decimal(2), number int, title text, rate float, done boolean, parent references Item optional)
+--- rows
+table Item day clock at state code price number title rate done parent
+p ["2026-12-31", "09:30:00", "2026-12-31T09:30:00Z", "open", "00ff", "1.50", 5, "a", 0.5, true, "@p"]
+--- ask
+select id = $b as same from Item group by id = $a
+--- params
+{"a": "@p", "b": "@p"}
+--- refuse not_fixed
+--- ask
+select day = $b as same from Item group by day = $a
+--- params
+{"a": "2026-12-31", "b": "2026-12-31"}
+--- refuse not_fixed
+--- ask
+select clock = $b as same from Item group by clock = $a
+--- params
+{"a": "09:30:00", "b": "09:30:00"}
+--- refuse not_fixed
+--- ask
+select at = $b as same from Item group by at = $a
+--- params
+{"a": "2026-12-31T09:30:00Z", "b": "2026-12-31T09:30:00Z"}
+--- refuse not_fixed
+--- ask
+select state = $b as same from Item group by state = $a
+--- params
+{"a": "open", "b": "open"}
+--- refuse not_fixed
+--- ask
+select code = $b as same from Item group by code = $a
+--- params
+{"a": "00ff", "b": "00ff"}
+--- refuse not_fixed
+--- ask
+select price = $b as same from Item group by price = $a
+--- params
+{"a": "1.50", "b": "1.50"}
+--- refuse not_fixed
+--- ask
+select number = $b as same from Item group by number = $a
+--- params
+{"a": "5", "b": "5"}
+--- refuse not_fixed
+--- ask
+select title = $b as same from Item group by title = $a
+--- params
+{"a": "a", "b": "a"}
+--- refuse not_fixed
+--- ask
+select rate = $b as same from Item group by rate = $a
+--- params
+{"a": 0.5, "b": 0.5}
+--- refuse not_fixed
+--- ask
+select done = $b as same from Item group by done = $a
+--- params
+{"a": true, "b": true}
+--- refuse not_fixed
+--- ask
+select parent = $b as same from Item group by parent = $a
+--- params
+{"a": "@p", "b": "@p"}
+--- refuse not_fixed
+--- ask
+select id = $id as i0, day = $day as d1, clock = $clock as c2, at = $at as a3, state = $state as s4, code = $code as c5, price = $price as p6, number = $number as n7, title = $title as t8, rate = $rate as r9, done = $done as d10, parent = $parent as p11 from Item group by id = $id, day = $day, clock = $clock, at = $at, state = $state, code = $code, price = $price, number = $number, title = $title, rate = $rate, done = $done, parent = $parent
+--- params
+{"id": "@p", "day": "2026-12-31", "clock": "09:30:00", "at": "2026-12-31T09:30:00Z", "state": "open", "code": "00ff", "price": "1.50", "number": "5", "title": "a", "rate": 0.5, "done": true, "parent": "@p"}
+--- answer
+{"i0": "boolean", "d1": "boolean", "c2": "boolean", "a3": "boolean", "s4": "boolean", "c5": "boolean", "p6": "boolean", "n7": "boolean", "t8": "boolean", "r9": "boolean", "d10": "boolean", "p11": "boolean"}
+[true, true, true, true, true, true, true, true, true, true, true, true]
+
 === A longer sum can start with the group's expression
 why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.
 reading: group-expression

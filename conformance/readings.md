@@ -54,7 +54,8 @@ Someone building an app would run into these before the rest. The tables further
 | `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. For the same reason, `a` and `b` can't have an `inverse` each (`end_inverse`). The pair can, as in `two-way`. |
 | `two-way-unique` | `unique (a, b)` treats both orders as one pair. A unique rule on only one of the two ends is refused. |
 | `check-own-row` | A check reads its own row and nothing else. It can't follow a reference. |
-| `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. A dot through it is `unsupported`. |
+| `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. `owner.id` gives its table and ID together, and it's missing if the reference is. You can do the same things with `owner.id` as with `owner`, and also show it, count it and use `select distinct`. Two are equal if the table and the ID both are. It can't be sorted (`type_mismatch`), because nothing says which table comes first. That goes for `<`, `min` and `max` too. It can't meet an ID on its own, such as `uuid '…'`, because that doesn't say which table it's from. Any other field after the dot is `unsupported`. |
+| `reference-parameter` | A parameter can be `{"table": "Post", "id": "…"}`. It can be compared with, or set into, any reference that can name that table, whether it names one table or several. It can also be compared with `owner.id`, and with the ID of a row in that table. If the reference can't name that table, it's `type_mismatch`. If there's no such table, it's `unknown_table`. A row that isn't there is equal to nothing, and setting it is `missing_row`. An ID that isn't a UUIDv7 is `bad_value`. It can't be sorted either. In a JSON field it's only JSON, and so is an object with anything else in it. |
 
 ## Values
 
@@ -74,6 +75,7 @@ Someone building an app would run into these before the rest. The tables further
 | `json-exact` | JSON comes back with the values it had, or it's refused (`bad_value`). So a name can't appear twice in one object, a whole number has to fit an `int`, and any other number can't change when it becomes a float. `0e99999999999999999999` is exactly 0, so it's fine. `-0.0` stays as it is. Spacing and the order of names can change. |
 | `bytes-hex` | Bytes are written in hex, such as `'00ff'`, and come back in lower case. |
 | `time-digits` | Times go down to a microsecond. More digits are refused. |
+| `time-zone` | A timestamp has a `T` in the middle, then `Z` or how far its zone is from UTC, up to 15:59 either way. That's a sign, two digits, a colon and two digits, and `-00:00` is UTC. So `2026-12-31T09:30:00+10:00` works, and `+16:00`, `+10`, `+1000`, a small `z` or a space in place of the `T` is `bad_value`. |
 | `sortable` | Text sorts by code point, `false` before `true`, and an enum in the order it was declared. `<`, `order by`, `min` and `max` all agree. |
 | `enum-apart` | Two enum fields can be compared only if they declare the same choices in the same order. Otherwise it's `type_mismatch`. |
 
@@ -124,6 +126,7 @@ Someone building an app would run into these before the rest. The tables further
 | --- | --- |
 | `row-rules-now` | Types, required fields and checks apply as each statement runs. Unique rules and references are looked at once, at the end of the request. |
 | `cascade-now` | `cascade` and `set null` happen with the delete, so the next statement sees them. |
+| `row-gone` | Until the request ends, a reference can point at a row that an earlier statement deleted, or that a later one will add. It can still be compared, changed and tested with `is null`. Reading anything through it is `missing_row`, its `id` and its ways back included. A link with an end that isn't there is left out of `paths`, `reachable`, `shortest` and `cheapest`, and out of a way back that goes both ways, such as `friends`. It's still a row of its own table. |
 | `blocked-at-end` | A delete is refused if a row that still exists at the end of the request points at something it removed. |
 | `count-changed` | `changed` counts the rows each statement matched or added. It leaves out rows that went because of a delete rule. |
 | `set-by-id` | A reference can be set to a row's ID. That's how two rows that need each other can be added together. If the ID's table is known, the reference has to allow that table. |

@@ -348,19 +348,28 @@ class Lists(unittest.TestCase):
             with self.subTest(type=type, a=a, b=b):
                 self.assertFalse(fits(type, a, b))
                 self.assertFalse(fits(type, b, a))
+        post = {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}
+        for other in ({**post, "table": "Photo"}, {**post, "table": None}, {**post, "id": post["id"].upper()}, {**post, "n": 1}, {"table": "Post"}, post["id"], None):
+            self.assertFalse(fits("table_and_id", post, other), other)
+            self.assertFalse(fits("list(table_and_id)", [post], [other]), other)
+        self.assertTrue(fits("table_and_id", post, {"id": post["id"], "table": "Post"}))
         self.assertTrue(fits("float", 5.0, 5))
         self.assertTrue(fits("json", {"a": 1, "b": 2}, {"b": 2, "a": 1}))
 
     def test_impossible_expectations(self):
+        row_id = "019b0000-0000-7000-8000-00000000000a"
         for type, value in [("int", 2**53), ("int", "5"), ("decimal(2)", "1.5"), ("decimal", "1.50"), ("decimal", 1),
                             ("time", "09:30:00.50"), ("timestamp", "2026-01-01 00:00:00Z"), ("bytes", "0F"),
                             ("list(int)", 1), ("null", 0), ("float", -0.0), ("decimal", "-0"), ("decimal(0)", "-0"), ("decimal(2)", "-0.00"),
                             ("list(float)", [1.0, -0.0]), ("list(decimal(2))", Loose.any_order(["0.00", "-0.00"])),
-                            ("list(int, float)", [[1, -0.0]]), ("list(list(decimal))", [["0"], ["-0"]])]:
+                            ("list(int, float)", [[1, -0.0]]), ("list(list(decimal))", [["0"], ["-0"]]),
+                            *(("table_and_id", v) for v in (row_id, {"table": "Post"}, {"id": row_id}, {"table": "Post", "id": None}, {"table": None, "id": row_id}, {"table": "", "id": row_id},
+                                                            {"table": "Post", "id": row_id.upper()}, {"table": "Post", "id": row_id, "n": 1}, ["Post", row_id]))]:
             with self.subTest(type=type, value=value):
                 self.assertIsNotNone(problem(type, value))
         for type, value in [("float", 0.0), ("float", 0), ("float", -0.5), ("decimal", "0"), ("decimal", "-0.5"), ("decimal(2)", "-0.01"),
-                            ("decimal(0)", "-10"), ("json", -0.0), ("list(json)", [-0.0]), ("text", "-0"), ("list(float)", [0.0, -1.0])]:
+                            ("decimal(0)", "-10"), ("json", -0.0), ("list(json)", [-0.0]), ("text", "-0"), ("list(float)", [0.0, -1.0]),
+                            ("table_and_id", {"table": "Post", "id": row_id})]:
             with self.subTest(type=type, value=value):
                 self.assertIsNone(problem(type, value))
 
