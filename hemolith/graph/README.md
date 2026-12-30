@@ -1,0 +1,157 @@
+# Graph walks
+
+This package follows links between rows and lists the routes it finds. A link is
+a table row that joins two rows, such as a shipment between two warehouses.
+
+It isn't connected to real tables yet. It reads links through a trait called
+`Links`. `SortedLinks` is an in-memory version for tests and small graphs.
+
+## What you can ask
+
+| Ask | Answer |
+| --- | --- |
+| `Paths { steps }` | every route of exactly that many steps |
+| `Reachable` | each start and end once, with the fewest steps |
+| `Shortest` | every route tied for the fewest steps between its start and end |
+| `Cheapest` | every route tied for the lowest total cost between its start and end |
+
+- A route has at least one step. It can visit a row again, but it can't use the
+  same link twice.
+- Two links between the same rows are different links. A link from a row to
+  itself is an ordinary link.
+- A ring of links can lead a row back to itself. That counts as an answer.
+- In a two-way table, a link can be followed from either side. Going out and
+  back over one link isn't a route.
+- You can pin the starts, the ends or both. That picks from the same answers and
+  never changes what they are. It can change their order, as set out below.
+- An empty list of rows means no answers. It never means "any row".
+
+```blood
+let limits = Limits { work: 1_000_000, memory: 64_000_000 }
+let walk = Walk.new(.Cheapest, .Rows([1]), .Rows([4]), limits)?
+while walk.next(source)? {
+    if walk.answer() is .Some(route) { show(route.links, route.cost) }
+}
+```
+
+An answer borrows from the walk, so read it before you ask for the next one.
+Costs are exact whole numbers up to 128 bits, in the cost field's smallest unit.
+
+## Errors
+
+If `next` fails, the answers so far aren't the whole answer. Every later call
+gives the same error. `next` only returns `false` when the answer is complete.
+
+`error.code()` gives a short name that won't change:
+
+| Code | Meaning |
+| --- | --- |
+| `work_limit`, `memory_limit` | the walk needed more than its limits allow |
+| `negative_cost`, `missing_cost` | a link the walk read has a bad cost, and the error names it |
+| `cost_overflow` | the lowest total for a wanted pair is 2^128 - 1 or more |
+| `no_steps` | someone asked for a route with no steps |
+| `broken_source` | the source broke one of the promises below |
+| `source_failed` | the source couldn't read, and the error carries its own code |
+
+## Order
+
+The order is fixed. Callers can rely on it.
+
+The walk searches from the starts. It searches from the ends instead if only the
+ends are pinned, or if both are pinned and there are fewer ends. The side it
+searches from is the near side. The other is the far side.
+
+1. Near rows come in ascending row number.
+2. `Paths`: routes compare by link number, reading from the near side.
+3. `Reachable` and `Shortest`: far rows with fewer steps come first. Ties compare
+   each row's first shortest route by link number, reading from the near side.
+4. `Cheapest`: far rows with a lower cost come first, then lower row numbers.
+5. In 3 and 4, a near row's way back to itself comes after its other far rows.
+6. `Shortest` and `Cheapest`: routes between the same two rows compare by link
+   number, reading from the **far** side.
+
+The first difference decides. If one route runs out first, it comes first.
+
+## What a source must promise
+
+- Links come in strictly ascending link number, starting after the one asked for.
+- It adds no more than there's room for.
+- It says there are more only if it added at least one.
+- Rows follow the same rules.
+- In a two-way table, both ways give the same links, and a link from a row to
+  itself comes once.
+- It gives the same answers for as long as one walk uses it.
+- It gives every cost when the walk asks for costs. Calling `add` instead of
+  `add_cost` counts as a missing cost.
+
+The walk checks the order, the room, the "more" answer and the costs as it reads,
+and fails if one is wrong. It can't check that a source gives the same answers
+each time, or the same links both ways. If a source breaks those promises, the
+answers can be wrong, but the walk still stops at its limits and doesn't crash.
+
+## Limits
+
+The limits cover the whole walk, not each answer.
+
+**Work** is one unit for each link or row read, each row opened, and each step
+taken to put a route together or check for a dead end. Unusually long searches
+in the table of visited rows cost work too, so awkward row numbers can't slow a
+walk down for free. Sorting costs only one unit for each item sorted.
+
+**Memory** is every byte held in the walk's buffers. The walk checks before a
+buffer grows, and counts the old and new copies together. Once the buffers are
+big enough, a walk allocates nothing.
+
+Two cases can use a lot of work for few answers:
+
+- `Paths` with both sides pinned can try many routes that fail because they'd
+  use a link twice. Only the work limit stops this.
+- `Cheapest` checks for a way out each time it follows a link that costs
+  nothing. In a large group of rows joined by free links, each check can read
+  the whole group.
+
+## Speed
+
+Times are for one thread and a random graph of 150,000 rows and 1,150,000 links.
+A few rows have most of the links. The busiest has about one link in 50.
+
+| Question | Median | Slowest 1% start at | Answers | Work | Per unit of work |
+| --- | --- | --- | --- | --- | --- |
+| Friends of friends, all | 7.0 µs | 0.81 ms | 2,887 | 2,902 | 23 ns |
+| Friends of friends, first 10 | 1.2 µs | 2.4 µs | 9 | 24 | 56 ns |
+| Reachable, all | 80 ms | 123 ms | 150,000 | 1,314,251 | 62 ns |
+| Reachable, first 10 | 0.9 µs | 1.5 µs | 10 | 17 | 56 ns |
+| Reachable, one pair | 12 µs | 0.69 ms | 1 | 793 | 38 ns |
+| Shortest for one pair, from both ends | 64 µs | 1.5 ms | 63 | 5,092 | 41 ns |
+| Shortest for one pair, from one end | 32 ms | 96 ms | 72 | 583,980 | 63 ns |
+| Cheapest for one pair, from both ends | 2.7 ms | 5.1 ms | 1 | 35,514 | 76 ns |
+| Cheapest for one pair, from one end | 110 ms | 196 ms | 1 | 841,264 | 129 ns |
+
+Answers and work are averages for one question. One or two busy rows can push
+them well above what the median question needs. The questions from one end used
+fewer pairs than the ones from both ends, so their answers differ a little.
+
+"From one end" shows what searching from both ends saves. The machine was busy
+with other builds, so the slowest 1% are rough. The in-memory source finds a row
+almost at once. Real tables will be slower.
+
+To run it again:
+
+```sh
+HEMOLITH_GRAPH_MEASURE=1 blood test --release --show-output hemolith/graph -k measure
+```
+
+Use `friends`, `reachable`, `shortest` or `cheapest` instead of `1` to run only
+that part.
+
+## Checking the answers
+
+`compare/compare.py` works out answers the slow, obvious way and shares no code
+with this package. The tests compare every answer with `compare/cases.txt`, in
+order, for about 2,500 small graphs. To try different graphs, make a file with at
+least 2,000 (it makes 2,500 unless you say otherwise):
+
+```sh
+python3 hemolith/graph/compare/compare.py /tmp/more.txt --seed 9 --links 9
+HEMOLITH_GRAPH_CASES=/tmp/more.txt blood test --release hemolith/graph -k compare.py
+```
