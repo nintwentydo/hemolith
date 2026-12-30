@@ -1,0 +1,578 @@
+# Creating tables, and the rules they carry.
+
+=== Every kind of field, then every starting value
+why: Nothing is given but n, so each field with a starting value takes it, and the optional one is missing.
+reading: default-words, type-words
+--- schema
+create table Unused (n int)
+--- rows
+table Unused n
+--- ask
+create table Thing (
+  n int unique,
+  t text default 'it''s',
+  b boolean default true,
+  i int default -5,
+  d decimal(2) default 1.5,
+  f float default 0.5,
+  day date default '2026-12-31',
+  tm time default '09:00:00',
+  s enum('open', 'paid') default 'paid',
+  note text optional
+);
+insert into Thing set n = 1;
+select n, t, b, i, d, f, day, tm, s, note from Thing
+--- answer
+{"n": "int", "t": "text", "b": "boolean", "i": "int", "d": "decimal(2)", "f": "float", "day": "date", "tm": "time", "s": "enum", "note": "text"}
+[1, "it's", true, -5, "1.50", 0.5, "2026-12-31", "09:00:00", "paid", null]
+--- changed 1
+--- after
++ table Thing
++ Thing {"n": 1, "t": "it's", "b": true, "i": -5, "d": "1.50", "f": 0.5, "day": "2026-12-31", "tm": "09:00:00", "s": "paid", "note": null}
+
+=== A given value beats the starting value, even a missing one
+why: x starts at 5. Leaving it out gives 5, and saying null gives a missing value, as in SQL.
+reading: default-words
+--- schema
+create table Thing (n int, x int optional default 5)
+--- rows
+table Thing n x
+--- ask
+insert into Thing set n = 1;
+insert into Thing set n = 2, x = null;
+insert into Thing set n = 3, x = 7;
+select n, x from Thing order by n
+--- answer
+{"n": "int", "x": "int"}
+[1, 5]
+[2, null]
+[3, 7]
+--- changed 3
+--- after
++ Thing {"n": 1, "x": 5}
++ Thing {"n": 2, "x": null}
++ Thing {"n": 3, "x": 7}
+
+=== Now is one moment for the whole request
+why: Both rows were added in one request, so all four times are the same. If any differed, "update one" would find nothing and the request would fail. Two rows added, one changed and two deleted make 5. Any correct clock is past the start of 2026.
+reading: default-words
+--- schema
+create table Log (n int, made timestamp default now(), seen timestamp default now())
+--- rows
+table Log n made seen
+--- ask
+insert into Log set n = 1;
+insert into Log set n = 2;
+update one Log set n = 3 where n = 1 and made = seen and made = one(Log where n = 2).made and made > '2026-01-01T00:00:00Z';
+delete from Log where true
+--- changed 5
+--- after
+--- ask
+insert into Log set n = 1, seen = '2000-01-01T00:00:00Z', made = '2001-01-01T00:00:00Z';
+select n, made, seen from Log
+--- answer
+{"n": "int", "made": "timestamp", "seen": "timestamp"}
+[1, "2001-01-01T00:00:00Z", "2000-01-01T00:00:00Z"]
+--- changed 1
+--- after
++ Log {"n": 1, "made": "2001-01-01T00:00:00Z", "seen": "2000-01-01T00:00:00Z"}
+
+=== Now works only as a starting value
+why: The design gives it no other place.
+reading: default-words
+--- schema
+create table Log (n int, made timestamp)
+--- rows
+table Log n made
+--- ask
+select n from Log where made < now()
+--- refuse unsupported
+
+=== A unique pair
+why: One like per person per post. (1, 1) is taken, but (1, 2) and (2, 1) are different pairs.
+reading: table-rules
+--- schema
+create table Like (person int, post int, unique (person, post))
+--- rows
+table Like person post
+a [1, 1]
+--- ask
+insert into Like set person = 1, post = 2;
+insert into Like set person = 2, post = 1
+--- changed 2
+--- after
++ Like {"person": 1, "post": 2}
++ Like {"person": 2, "post": 1}
+--- ask
+insert into Like set person = 1, post = 1
+--- refuse unique_clash
+
+=== Missing values don't clash
+why: The decided rule, as in Postgres. Two rows with no email are fine, and so are two (1, missing) pairs. ("x", 1) twice isn't.
+--- schema
+create table Member (n int unique, email text optional unique, a int optional, b int optional, unique (a, b))
+--- rows
+table Member n email a b
+m [1, null, 1, null]
+--- ask
+insert into Member set n = 2, a = 1;
+insert into Member set n = 3, email = 'x', a = 1, b = 1
+--- changed 2
+--- after
++ Member {"n": 2, "email": null, "a": 1, "b": null}
++ Member {"n": 3, "email": "x", "a": 1, "b": 1}
+--- ask
+insert into Member set n = 4, email = 'x'
+--- refuse unique_clash
+mentions email
+--- ask
+insert into Member set n = 4, a = 1, b = 1
+--- refuse unique_clash
+--- ask
+insert into Member set n = 4, email = 'X'
+--- changed 1
+--- after
++ Member {"n": 4, "email": "X", "a": null, "b": null}
+
+=== A check that's unknown passes
+why: The decided rule. Only a definite false fails, so a missing width is fine. 5 < 5 is false.
+--- schema
+create table Box (n int, low int optional, high int optional, check (low < high))
+--- rows
+table Box n low high
+--- ask
+insert into Box set n = 1, low = 5;
+insert into Box set n = 2, low = 5, high = 6
+--- changed 2
+--- after
++ Box {"n": 1, "low": 5, "high": null}
++ Box {"n": 2, "low": 5, "high": 6}
+--- ask
+insert into Box set n = 3, low = 5, high = 5
+--- refuse check_failed
+--- ask
+update Box set high = 4 where true
+--- refuse check_failed
+
+=== A check can use every connective
+why: Either a phone or an email has to be there. Neither is a definite false, because "is not null" is never unknown.
+--- schema
+create table Member (n int, phone text optional, email text optional, check (phone is not null or email is not null))
+--- rows
+table Member n phone email
+--- ask
+insert into Member set n = 1, email = 'a@x'
+--- changed 1
+--- after
++ Member {"n": 1, "phone": null, "email": "a@x"}
+--- ask
+insert into Member set n = 2
+--- refuse check_failed
+--- ask
+update Member set email = null where n = 1
+--- refuse check_failed
+
+=== A check can't look past its own row
+why: Rules over several rows belong in the app.
+reading: check-own-row
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table Trip (n int, a references Place, check (a.name = 'A'))
+--- refuse bad_rule
+--- ask
+create table Trip (n int, check (n > count(Place)))
+--- refuse bad_rule
+--- ask
+create table Trip (n int, check (n + 1))
+--- refuse type_mismatch
+--- ask
+create table Trip (n int, check (m > 1))
+--- refuse unknown_field
+
+=== Two references in a check compare by row
+why: A trip can't start and end at the same place.
+--- schema
+create table Place (name text unique);
+create table Trip (n int, a references Place, b references Place, check (a != b), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+table Trip n a b
+--- ask
+insert into Trip set n = 1, a = one(Place where name = 'P'), b = one(Place where name = 'Q')
+--- changed 1
+--- after
++ Trip {"n": 1, "a": "@p", "b": "@q"}
+--- ask
+insert into Trip set n = 2, a = one(Place where name = 'P'), b = one(Place where name = 'P')
+--- refuse check_failed
+
+=== A table that already exists
+why: The name is taken.
+data: shipments
+--- ask
+create table Shipment (n int)
+--- refuse duplicate_name
+mentions Shipment
+
+=== Names that clash inside a table
+why: Two fields, a field and a way back, or two ways back can't share a name on one table.
+data: shipments
+--- ask
+create table T (a int, a text)
+--- refuse duplicate_name
+--- ask
+create table T (w references Warehouse inverse name)
+--- refuse duplicate_name
+--- ask
+create table T (w references Warehouse inverse departures)
+--- refuse duplicate_name
+mentions departures
+--- ask
+create table T (a references Warehouse inverse ts, b references Warehouse inverse ts)
+--- refuse duplicate_name
+--- ask
+create table T (id int)
+--- refuse duplicate_name
+
+=== The same way back on two tables is fine
+why: The design's own example. Inspector and Shipment each have one called inspections.
+data: shipments
+--- ask
+create table Repair (n int, w references Warehouse inverse repairs, i references Inspector inverse repairs);
+select name, count(repairs) as n from Warehouse where name = 'A'
+--- answer
+{"name": "text", "n": "int"}
+["A", 0]
+--- changed 0
+--- after
++ table Repair
+
+=== A reference to a table that isn't there
+why: Nothing is called Nowhere.
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a references Nowhere)
+--- refuse unknown_table
+mentions Nowhere
+
+=== A table can refer to itself
+why: Ann runs Bob and Cat, and Bob runs Dee.
+--- schema
+create table Person (name text unique, boss references Person optional inverse team)
+--- rows
+table Person name boss
+ann ["Ann", null]
+bob ["Bob", "@ann"]
+cat ["Cat", "@ann"]
+dee ["Dee", "@bob"]
+--- ask
+select name, list(name from team order by name) as team from Person order by name
+--- answer
+{"name": "text", "team": "list(text)"}
+["Ann", ["Bob", "Cat"]]
+["Bob", ["Dee"]]
+["Cat", []]
+["Dee", []]
+
+=== Two new tables can point at each other
+why: Whichever comes first has to name a table that isn't there yet.
+reading: later-tables
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table Team (name text, leader references Player optional);
+create table Player (name text, team references Team inverse players);
+insert into Team set name = 'Reds';
+insert into Player set name = 'Ann', team = one(Team);
+update one Team set leader = one(Player) where true;
+select leader.name as leader, count(players) as players from Team
+--- answer
+{"leader": "text", "players": "int"}
+["Ann", 1]
+--- changed 3
+--- after
++ table Team
++ table Player
++ Team t {"name": "Reds", "leader": "@a"}
++ Player a {"name": "Ann", "team": "@t"}
+
+=== A starting value can be negative, with or without a space
+why: - 5 is the same number as -5 everywhere else.
+reading: smallest-int, default-words
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (n int, a int default - 5, b decimal(2) default - 1.50, c int default -7);
+insert into T set n = 1;
+select a, b, c from T
+--- answer
+{"a": "int", "b": "decimal(2)", "c": "int"}
+[-5, "-1.50", -7]
+--- changed 1
+--- after
++ table T
++ T {"n": 1, "a": -5, "b": "-1.50", "c": -7}
+
+=== Ends that can't make a link
+why: The design wants two different, required references.
+reading: ends-rules
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a references Place, b references Place, from a to a)
+--- refuse bad_ends
+--- ask
+create table T (a references Place, b references Place optional, from a to b)
+--- refuse bad_ends
+--- ask
+create table T (a references Place, b int, from a to b)
+--- refuse bad_ends
+--- ask
+create table T (a references Place, from a to c)
+--- refuse unknown_field
+
+=== Rules that can't work
+why: A required reference can't be cleared, a decimal has at most 28 places, and a choice listed twice is a slip.
+reading: delete-words, type-words, json-opaque
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a references Place on delete set null)
+--- refuse bad_rule
+--- ask
+create table T (a decimal(29))
+--- refuse bad_rule
+--- ask
+create table T (a enum('x', 'x'))
+--- refuse duplicate_name
+--- ask
+create table T (a json unique)
+--- refuse bad_rule
+--- ask
+create table T (a int, unique (b))
+--- refuse unknown_field
+
+=== Words that can't be names
+why: "select select from from" can't be read safely.
+reading: reserved
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (select int)
+--- refuse reserved_name
+--- ask
+create table T (Null int)
+--- refuse reserved_name
+--- ask
+create table from (a int)
+--- refuse reserved_name
+
+=== A type that isn't one
+why: varchar isn't on the decided list.
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a varchar)
+--- refuse syntax
+--- ask
+create table T (a decimal)
+--- refuse syntax
+--- ask
+create table T ()
+--- refuse syntax
+
+=== Every reserved word is refused as a field, and order isn't one
+why: These are the 26 words on the reserved list. The design's own example has a field called order.
+reading: reserved
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a int, select int)
+--- refuse reserved_name
+--- ask
+create table T (a int, from int)
+--- refuse reserved_name
+--- ask
+create table T (a int, where int)
+--- refuse reserved_name
+--- ask
+create table T (a int, group int)
+--- refuse reserved_name
+--- ask
+create table T (a int, having int)
+--- refuse reserved_name
+--- ask
+create table T (a int, limit int)
+--- refuse reserved_name
+--- ask
+create table T (a int, offset int)
+--- refuse reserved_name
+--- ask
+create table T (a int, as int)
+--- refuse reserved_name
+--- ask
+create table T (a int, and int)
+--- refuse reserved_name
+--- ask
+create table T (a int, or int)
+--- refuse reserved_name
+--- ask
+create table T (a int, not int)
+--- refuse reserved_name
+--- ask
+create table T (a int, is int)
+--- refuse reserved_name
+--- ask
+create table T (a int, null int)
+--- refuse reserved_name
+--- ask
+create table T (a int, true int)
+--- refuse reserved_name
+--- ask
+create table T (a int, false int)
+--- refuse reserved_name
+--- ask
+create table T (a int, distinct int)
+--- refuse reserved_name
+--- ask
+create table T (a int, all int)
+--- refuse reserved_name
+--- ask
+create table T (a int, asc int)
+--- refuse reserved_name
+--- ask
+create table T (a int, desc int)
+--- refuse reserved_name
+--- ask
+create table T (a int, by int)
+--- refuse reserved_name
+--- ask
+create table T (a int, one int)
+--- refuse reserved_name
+--- ask
+create table T (a int, set int)
+--- refuse reserved_name
+--- ask
+create table T (a int, unique int)
+--- refuse reserved_name
+--- ask
+create table T (a int, check int)
+--- refuse reserved_name
+--- ask
+create table T (a int, index int)
+--- refuse reserved_name
+--- ask
+create table T (a int, between int)
+--- refuse reserved_name
+--- ask
+create table T (a int, order int)
+--- changed 0
+--- after
++ table T
+
+=== A starting value of the wrong type
+why: 'x' isn't a number, and closed isn't one of the choices.
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (a int default 'x')
+--- refuse bad_rule
+--- ask
+create table T (a enum('open') default 'closed')
+--- refuse bad_rule
+--- ask
+create table T (a decimal(1) default 0.25)
+--- refuse bad_rule
+
+=== A new table is undone with everything else
+why: The insert fails, so the table was never made. Making it again works.
+--- schema
+create table Place (name text unique)
+--- rows
+table Place name
+p ["P"]
+--- ask
+create table T (a int check (a > 0));
+insert into T set a = 1;
+insert into T set a = 0
+--- refuse check_failed
+--- ask
+select a from T
+--- refuse unknown_table
+--- ask
+create table T (b text);
+insert into T set b = 'new';
+select b from T
+--- answer
+{"b": "text"}
+["new"]
+--- changed 1
+--- after
++ table T
++ T {"b": "new"}
+
+=== A way back is undone with its table
+why: The second table fails, so Place never gets trips.
+--- schema
+create table Place (name text unique)
+--- rows
+table Place name
+p ["P"]
+--- ask
+create table Trip (a references Place inverse trips);
+create table Trip (b int)
+--- refuse duplicate_name
+--- ask
+select count(trips) from Place
+--- refuse unknown_field
+
+=== An index changes no answers
+why: Shown twice with the same rows. Both are 2 and 3.
+--- schema
+create table Plain (n int, x int optional);
+create table Quick (n int, x int optional, index (x), index (x, n))
+--- rows
+table Plain n x
+a [1, null]
+b [2, 5]
+c [3, 5]
+table Quick n x
+d [1, null]
+e [2, 5]
+f [3, 5]
+--- ask
+select n from Plain where x = 5 order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+--- ask
+select n from Quick where x = 5 order by n
+--- answer
+{"n": "int"}
+[2]
+[3]

@@ -1,0 +1,232 @@
+"""Compares answers exactly. It knows JSON and type names, and nothing about how an answer was made."""
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Loose:
+    """Rows or list items whose order isn't fully fixed. Each group holds (members, how many to take)."""
+    groups: tuple
+
+    @staticmethod
+    def any_order(members):
+        return Loose(((tuple(members), len(members)),)) if members else Loose(())
+
+    @staticmethod
+    def in_order(members):
+        return Loose(tuple(((m,), 1) for m in members))
+
+
+def split_type(text):
+    """`list(int, list(text))` becomes ("list", ["int", "list(text)"])."""
+    if not (text.startswith("list(") and text.endswith(")")):
+        return text, []
+    items, depth, start = [], 0, 5
+    for at in range(5, len(text) - 1):
+        depth += {"(": 1, ")": -1}.get(text[at], 0)
+        if text[at] == "," and depth == 0:
+            items.append(text[start:at].strip())
+            start = at + 1
+    return "list", [*items, text[start:-1].strip()]
+
+
+def key(type, value):
+    """Something equal only for values that are exactly the same. 1, 1.0, "1" and true all differ,
+    except that a float column can say 5 or 5.0."""
+    name, items = split_type(type) if type else ("", [])
+    if name == "float" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return "number", repr(float(value))
+        except OverflowError:       # A whole number too big for any float, so it matches nothing.
+            return "too big", value
+    if name == "list" and isinstance(value, list):
+        if len(items) == 1:
+            return "list", tuple(key(items[0], v) for v in value)
+        return "list", tuple(row_key(items, v) for v in value)
+    if isinstance(value, list):
+        return "list", tuple(key("", v) for v in value)
+    if isinstance(value, dict):
+        return "object", tuple(sorted((k, key("", v)) for k, v in value.items()))
+    if isinstance(value, float):
+        return "float", repr(value)
+    return value.__class__.__name__, value
+
+
+def row_key(types, row):
+    if not isinstance(row, list) or len(row) != len(types):
+        return "wrong shape", json.dumps(row)
+    return "row", tuple(key(t, v) for t, v in zip(types, row))
+
+
+def is_loose(value):
+    return isinstance(value, Loose) or isinstance(value, (list, tuple)) and any(map(is_loose, value))
+
+
+def same(type, expected, actual):
+    if not is_loose(expected):
+        return key(type, expected) == key(type, actual)
+    _, items = split_type(type)
+    if not isinstance(actual, list):
+        return False
+    if len(items) == 1:
+        def one(e, a):
+            return same(items[0], e, a)
+    else:
+        def one(e, a):
+            return same_row(items, e, a)
+    loose = expected if isinstance(expected, Loose) else Loose.in_order(expected)
+    return follows(loose, actual, one)
+
+
+def same_row(types, expected, actual):
+    return (isinstance(actual, list) and len(actual) == len(types) == len(expected)
+            and all(same(t, e, a) for t, e, a in zip(types, expected, actual)))
+
+
+def follows(loose, actual, same_item):
+    """Whether `actual` is one of the orders that `loose` allows."""
+    if len(actual) != sum(take for _, take in loose.groups):
+        return False
+    at = 0
+    for members, take in loose.groups:
+        if not pairs_up(members, actual[at:at + take], same_item):
+            return False
+        at += take
+    return True
+
+
+def pairs_up(members, actual, same_item):
+    """Whether each actual item can be paired with a member of its own."""
+    if len(members) == len(actual) and all(map(same_item, members, actual)):
+        return True
+    fits = [[i for i, m in enumerate(members) if same_item(m, a)] for a in actual]
+    owner = {}
+
+    def pair(j, tried):
+        for i in fits[j]:
+            if i not in tried:
+                tried.add(i)
+                if i not in owner or pair(owner[i], tried):
+                    owner[i] = j
+                    return True
+        return False
+    return all(pair(j, set()) for j in range(len(actual)))
+
+
+def rows_fit(types, loose, actual):
+    if any(is_loose(row) for members, _ in loose.groups for row in members) or not all(
+            isinstance(r, list) for r in actual):
+        return follows(loose, actual, lambda e, a: same_row(types, e, a))
+    # Without loose lists inside, counting each different row is enough, and much quicker.
+    at = 0
+    for members, take in loose.groups:
+        found = Counter(row_key(types, r) for r in actual[at:at + take])
+        if found - Counter(row_key(types, r) for r in members):
+            return False
+        at += take
+    return at == len(actual)
+
+
+def show(value):
+    """Loose values, printed the way a question writes them."""
+    if isinstance(value, Loose):
+        if all(len(m) == 1 for m, _ in value.groups):
+            return "[" + ", ".join(show(m[0]) for m, _ in value.groups) + "]"
+        if len(value.groups) == 1 and value.groups[0][1] == len(value.groups[0][0]):
+            return '{"any order": [' + ", ".join(map(show, value.groups[0][0])) + "]}"
+        return " then ".join(f"{t} of [{', '.join(map(show, m))}]" for m, t in value.groups)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(map(show, value)) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def difference(columns, loose, actual):
+    """Says how an answer differs, as briefly as it can, or gives None if it's right."""
+    if not isinstance(actual.get("columns"), list) or not isinstance(actual.get("rows"), list):
+        return "The reply has no columns or no rows."
+    if actual["columns"] != [list(c) for c in columns]:
+        return f"The columns should be {show(columns)}, and they are {show(actual['columns'])}."
+    types, rows = [t for _, t in columns], actual["rows"]
+    if rows_fit(types, loose, rows):
+        return None
+    wanted, at = sum(take for _, take in loose.groups), 0
+    count = "" if len(rows) == wanted else f" It should have {wanted} row{'s' * (wanted != 1)}, and it has {len(rows)}."
+    for members, take in loose.groups:
+        part = rows[at:at + take]
+        spare = list(members)
+        for i, row in enumerate(part):
+            hit = next((m for m in spare if same_row(types, m, row)), None)
+            if hit is None:
+                place = f"row {at + i + 1}"
+                if len(members) == 1:
+                    return f"In {place}, {cell(columns, members[0], row)}.{count}"
+                return f"{place[0].upper()}{place[1:]} is {show(row)}, which isn't one of the rows that can go there.{count}"
+            spare.remove(hit)
+        if len(part) < take:
+            return f"The row {show(spare[0])} is missing.{count}"
+        at += take
+    if len(rows) > at:
+        return f"The row {show(rows[at])} shouldn't be there.{count}"
+    return f"The rows can't be paired up with the ones expected.{count}"
+
+
+def cell(columns, expected, row):
+    if not isinstance(row, list) or len(row) != len(columns):
+        return f"there should be {len(columns)} values, and it is {show(row)}"
+    for (heading, type), e, a in zip(columns, expected, row):
+        if not same(type, e, a):
+            return f"{heading!r} should be {show(e)}, and it is {show(a)}"
+    return f"the row should be {show(expected)}, and it is {show(row)}"
+
+
+FORMS = {
+    "text": r"(?s).*", "enum": r"(?s).*", "bytes": r"([0-9a-f]{2})*", "date": r"\d{4}-\d\d-\d\d",
+    "time": r"\d\d:\d\d:\d\d(\.\d{0,5}[1-9])?", "timestamp": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{0,5}[1-9])?Z",
+    "id": r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+    "decimal": r"-?(0|[1-9]\d*)(\.\d*[1-9])?",
+}
+
+
+def problem(type, value):
+    """What's wrong with the form of a value, or None. It catches an expected answer that no program could give."""
+    if value is None:
+        return None
+    name, items = split_type(type)
+    said = f"{show(value)} isn't how {type} is written"
+    if name == "list":
+        if isinstance(value, Loose):
+            value = [m for members, _ in value.groups for m in members]
+        if not isinstance(value, list):
+            return said
+        if len(items) == 1:
+            return next(filter(None, (problem(items[0], v) for v in value)), None)
+        return next(filter(None, (row_problem(items, v) for v in value)), None)
+    if name == "json":
+        return None
+    if name == "boolean":
+        return None if isinstance(value, bool) else said
+    if name == "float":
+        return None if isinstance(value, (int, float)) and not isinstance(value, bool) else said
+    if name == "int":
+        if isinstance(value, str) and re.fullmatch(r"-?[1-9]\d{15,18}", value, re.ASCII):
+            return None if abs(int(value)) > 2**53 - 1 else said
+        return None if type_is_int(value) and abs(value) <= 2**53 - 1 else said
+    places = re.fullmatch(r"decimal\((\d+)\)", name)
+    form = FORMS.get(name)
+    if places:
+        form = r"-?(0|[1-9]\d*)" + (r"\.\d{%s}" % places[1] if int(places[1]) else "")
+    if form is None:
+        return f"There's no type called {type}" if name != "null" else said
+    return None if isinstance(value, str) and re.fullmatch(form, value, re.ASCII) else said
+
+
+def type_is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def row_problem(types, row):
+    if not isinstance(row, list) or len(row) != len(types):
+        return f"{show(row)} should have {len(types)} values"
+    return next(filter(None, (problem(t, v) for t, v in zip(types, row))), None)

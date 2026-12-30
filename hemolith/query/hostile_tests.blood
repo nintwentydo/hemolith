@@ -1,0 +1,169 @@
+namespace hemolith.query
+
+// Requests built to be slow, at a sixteenth of the longest length and at the longest. Sixteen times
+// the text should take about sixteen times as long. Work that grows with the square takes 256 times.
+// The limit is far from both, because a busy machine or a full cache can easily double a time.
+
+priv const SHORTER: u64 = MAX_TEXT_BYTES / 16
+priv const MOST_TIMES: u64 = 64
+priv const MOST_NANOS: u64 = 1_000_000_000
+
+/// `unit` over and over between `start` and `end`, `bytes` long or a little less.
+priv fn filled(start: str, unit: str, end: str, bytes: u64) -> str {
+    "$start${times(unit, (bytes - start.len() - end.len()) / unit.len())}$end"
+}
+
+/// Different names in a row, such as `c0 int, c1 int`. `$` in the unit is the number.
+priv fn numbered(start: str, unit: str, between: str, end: str, bytes: u64) -> str {
+    let parts = unit.split("#")
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    out.push_str(start)
+    let i: u64 = 0
+    while out.len() + unit.len() + between.len() + end.len() + 16 < bytes {
+        if i > 0 { out.push_str(between) }
+        for j in 0..parts.len() {
+            if j > 0 { out.push_str("$i") }
+            out.push_str(parts[j])
+        }
+        i += 1
+    }
+    out.push_str(end)
+    out.to_str() ?? ""
+}
+
+/// The least time of a few that parsing takes, and printing too if it's accepted.
+priv fn nanos(text: str) -> (u64, str) {
+    let least: u64 = 0xffff_ffff_ffff
+    let said: str = ""
+    for _ in 0..3 {
+        let from = std.perf.now_ns()
+        match try hemolith.query.parse(text) {
+            .Ok(request) => {
+                let printed = print(request)
+                least = std.num.min(least, std.perf.now_ns() - from)
+                said = "ok"
+                assert printed.len() > 0
+                assert holds_up(request)
+            },
+            .Err(e) => {
+                least = std.num.min(least, std.perf.now_ns() - from)
+                said = e.code.name()
+            },
+        }
+    }
+    (least, said)
+}
+
+/// Checks one kind of request at both lengths. `want` is `ok` or the error's code.
+priv fn grows_evenly(what: str, small: str, large: str, want: str) {
+    let short: u64 = 0xffff_ffff_ffff
+    let whole: u64 = 0xffff_ffff_ffff
+    let shown = if what.len() > 40 { "${what[..40]}..." } else { what.clone() }
+    // A busy machine can make any one time too long, so a bad result has to come up every time.
+    for _ in 0..4 {
+        let (short_again, _) = nanos(small)
+        let (long_again, said) = nanos(large)
+        assert said == want
+        short = std.num.min(short, short_again)
+        whole = std.num.min(whole, long_again)
+        // Very short times are mostly noise.
+        if whole < 500_000 || (whole < MOST_NANOS && whole < short * MOST_TIMES) {
+            let _ = dbg("$shown: ${short / 1000} us, then ${whole / 1000} us, $want")
+            return
+        }
+    }
+    let _ = dbg("$shown: ${short / 1000} us, then ${whole / 1000} us, which is too slow")
+    assert false
+}
+
+test "hostile: one thing over and over" {
+    // Each of these has as many levels as it's allowed.
+    let right = "${times("a + (", MAX_DEPTH - 1)}a${times(")", MAX_DEPTH - 1)}, "
+    let runs = "${times("(a and b or ", MAX_DEPTH / 2 - 1)}a${times(")", MAX_DEPTH / 2 - 1)}, "
+    let calls = "${times("list(a, b, ", MAX_DEPTH - 1)}a${times(" from T)", MAX_DEPTH - 1)}, "
+    let cases: [(str, str, str, str); 49] = [
+        ("select a from T order by ", right, "a", "ok"),
+        ("select a from T order by ", runs, "a", "ok"),
+        ("select a from T order by ", calls, "a", "ok"),
+        ("select ", "(", "", "too_deep"),
+        ("select ", "not ", "", "too_deep"),
+        ("select ", "- ", "", "too_deep"),
+        ("select ", "-", "", "expected"),
+        ("select ", "1+", "1 from T", "too_deep"),
+        ("select ", "a.", "a from T", "ok"),
+        ("select ", "a,", "a from T", "duplicate_heading"),
+        ("", ";", "", "empty_statement"),
+        ("select a from T", ";", "", "empty_statement"),
+        ("select ", "'", "", "unclosed_text"),
+        ("select ", "''", " from T", "ok"),
+        ("select a from T where ", "$$a and ", "a", "ok"),
+        ("select a from T where ", "a or b and ", "a", "ok"),
+        ("select a from T where ", "a = b and ", "a", "ok"),
+        ("select a from T where ", "a = ", "a", "comparison_chain"),
+        ("select a from T where ", "not a or ", "a", "ok"),
+        ("select ", "count(", "", "too_deep"),
+        ("select ", "exists(T where ", "", "too_deep"),
+        ("select ", "list(a from T order by ", "", "too_deep"),
+        ("select ", "one(T where ", "", "too_deep"),
+        ("", "select a from T;", "", "ok"),
+        ("select a from T order by ", "a,", "a", "ok"),
+        ("select a from T group by ", "a,", "a", "ok"),
+        ("select a from T ", " ", "", "ok"),
+        ("select a from T ", "\n", "]", "unexpected_character"),
+        ("select a from T ", "--\n", "", "ok"),
+        ("select a ", "\r", "b c d", "implicit_alias"),
+        ("select ", "é", "", "bad_name"),
+        ("select ", "9", " from T", "number_out_of_range"),
+        ("select ", "0", " from T", "bad_number"),
+        ("select 1.", "0", " from T", "number_out_of_range"),
+        ("select ", "a", " from T", "bad_name"),
+        ("select a from T where a ", "b ", "", "expected"),
+        ("select json '[", "[],", "[]]' from T", "ok"),
+        ("select bytes '", "00", "' from T", "ok"),
+        ("select a from ", "[", "", "unexpected_character"),
+        ("", "drop index on T (a);", "", "ok"),
+        ("alter table T ", "drop check (a), ", "drop check (a)", "ok"),
+        ("alter table T ", "alter column a add value '', ", "add named by a", "ok"),
+        ("create table T (a S, ", "named by a, ", "b S)", "duplicate_name"),
+        ("create table T (a S", "(", "", "unknown_type"),
+        ("create table T (a S", "()", ")", "unknown_type"),
+        ("create table T (a ", "S ", ")", "expected"),
+        ("create index on T (", "a desc, ", "a)", "duplicate_name"),
+        ("create type S as enum (", "'a', ", "'a')", "duplicate_name"),
+        ("drop ", "type ", "", "expected"),
+    ]
+    for i in 0..cases.len() {
+        let (start, unit, end, want) = cases[i]
+        grows_evenly("$start$unit", filled(start, unit, end, SHORTER), filled(start, unit, end, MAX_TEXT_BYTES), want)
+    }
+}
+
+test "hostile: thousands of different things" {
+    // The names share a long front and differ at the end, which is the slowest to compare.
+    let cases: [(str, str, str, str, str); 20] = [
+        ("select ", "c#", ", ", " from T", "ok"),
+        ("select a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a from T", "duplicate_heading"),
+        ("select ", "a + b * c + #", ", ", " from T", "ok"),
+        ("select ", "sum(a from T where b = #)", ", ", " from T", "ok"),
+        ("insert into T set ", "c# = 1", ", ", "", "ok"),
+        ("update T set a = 1, ", "c# = 1", ", ", ", a = 2 where true", "duplicate_name"),
+        ("create table T (", "c# int", ", ", ")", "ok"),
+        ("create table T (a int, ", "c# references T optional default 1", ", ", ", a int)", "duplicate_name"),
+        ("create table T (a enum (", "'v#'", ", ", "))", "ok"),
+        ("create table T (a enum ('x', ", "'vvvvvvvvvvvvvvvvvvvvvvvvvvvvvv#'", ", ", ", 'x'))", "duplicate_name"),
+        ("create table T (a references ", "T#", " | ", ")", "ok"),
+        ("create table T (", "c# int check (a = #) default #", ", ", ")", "ok"),
+        ("alter table T ", "add column c# int check (a = #) default #", ", ", "", "ok"),
+        ("create table T (", "c# S#", ", ", ", named by c0)", "ok"),
+        ("create table T (a S, ", "check (a = #), unique (a)", ", ", ")", "ok"),
+        ("create index on T (", "c# desc", ", ", ")", "ok"),
+        ("create index on T (a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a desc)", "duplicate_name"),
+        ("create type S as enum (", "'v#'", ", ", ")", "ok"),
+        ("alter table T drop unique (a, ", "c#", ", ", ")", "ok"),
+        ("", "alter type S# rename value 'a' to '#'", ";", "", "ok"),
+    ]
+    for i in 0..cases.len() {
+        let (start, unit, between, end, want) = cases[i]
+        grows_evenly("$start$unit", numbered(start, unit, between, end, SHORTER), numbered(start, unit, between, end, MAX_TEXT_BYTES), want)
+    }
+}

@@ -1,0 +1,232 @@
+/// Finds the nearest rows from an anchor, with every link that ties for the shortest way there.
+namespace hemolith.graph
+
+/// A search outward from one row, in steps or in cost.
+///
+/// `nodes` holds each row it has met. A row's links back are the ones that tie for its smallest
+/// distance so far, and they're complete once every row at that distance has been followed.
+priv struct Search<D> {
+    priv table: RowTable,
+    priv nodes: Nodes,
+    /// The smallest distance found to each node.
+    priv distances: Vec<D>,
+    priv way: Way,
+
+    /// Rows met and not followed yet. Steps don't need it, because rows are met in order of steps.
+    priv heap: Heap<D>,
+    /// For steps, the first node not followed yet.
+    priv next: u64,
+
+    /// The nodes followed by the last call to `follow_nearest`. For steps, only if `is_round`.
+    priv followed: Vec<u32>,
+    /// The nodes that call found a smaller distance for, if the search `is_paired`.
+    priv improved: Vec<u32>,
+    priv is_paired: bool,
+
+    /// Whether to look for the anchor's way back in a one-way table, and what's been found.
+    /// It's kept apart from the anchor's own node, which is where routes begin.
+    priv wants_home: bool,
+    priv home: Option<D>,
+    priv home_head: u32,
+
+    /// Set to look for the anchor's way back in a two-way table.
+    priv is_round: bool,
+    priv crossings: Vec<Crossing<D>>,
+}
+
+/// A link that joins two followed rows, which might be the middle of a round trip.
+@derive(Copy)
+priv struct Crossing<D> {
+    priv a: u32,
+    priv b: u32,
+    priv link: u64,
+    priv total: D,
+}
+
+priv fn new_search<D: Distance + Copy>() -> Search<D> {
+    Search {
+        table: new_row_table(),
+        nodes: new_nodes(),
+        distances: [],
+        way: .Out,
+        heap: Heap { items: [] },
+        next: 0,
+        followed: [],
+        improved: [],
+        is_paired: false,
+        wants_home: false,
+        home: .None,
+        home_head: NONE,
+        is_round: false,
+        crossings: [],
+    }
+}
+
+/// Starts again from `anchor`, which becomes node 0. `is_round` looks for the anchor's way back
+/// in a two-way table.
+priv fn start_search<D: Distance + Copy>(mut s: Search<D>, anchor: u64, way: Way, is_round: bool, mut meter: Meter) fails { Stop } {
+    clear_table(mut s.table)
+    clear_nodes(mut s.nodes)
+    s.distances.clear()
+    s.heap.items.clear()
+    s.followed.clear()
+    s.improved.clear()
+    s.crossings.clear()
+    s.next = 0
+    s.way = way
+    s.is_paired = false
+    s.wants_home = false
+    s.home = .None
+    s.home_head = NONE
+    s.is_round = is_round
+    let _ = find_or_add(mut s.table, anchor, s.nodes.rows, 0, mut meter)?
+    meet_row(mut s, anchor, Distance.zero<D>(), mut meter)?
+}
+
+/// Adds a row that the search hasn't met before.
+@inline
+priv fn meet_row<D: Distance + Copy>(mut s: Search<D>, row: u64, distance: D, mut meter: Meter) fails { Stop } {
+    let node = add_node(mut s.nodes, row, mut meter)?
+    make_room(mut meter, mut s.distances, 1)?
+    s.distances.push(distance)
+    if s.is_round {
+        make_room(mut meter, mut s.nodes.firsts, 1)?
+        s.nodes.firsts.push(NO_FIRSTS)
+    }
+    if !Distance.by_steps<D>() { push_waiting(mut s.heap, distance, node, mut meter)? }
+}
+
+/// The distance of the nearest row not followed yet.
+priv fn nearest<D: Distance + Copy>(mut s: Search<D>) -> Option<D> {
+    if Distance.by_steps<D>() {
+        return if s.next < s.distances.len() { .Some(s.distances[s.next].clone()) } else { .None }
+    }
+    while s.heap.items.len() > 0 {
+        let top: Waiting<D> = s.heap.items[0].clone()
+        if Distance.same<D>(top.distance, s.distances[top.node.to_u64()]) { return .Some(top.distance.clone()) }
+        // A smaller distance was found after this one was put in the heap.
+        drop_nearest(mut s.heap)
+    }
+    .None
+}
+
+/// How many rows are waiting to be followed, roughly.
+priv fn waiting<D: Distance + Copy>(s: Search<D>) -> u64 {
+    if Distance.by_steps<D>() { s.distances.len() - s.next } else { s.heap.items.len() }
+}
+
+/// Follows the links of every row at the nearest distance, including rows that free links add at
+/// that same distance on the way. Returns false if there's nothing left to follow.
+priv fn follow_nearest<D: Distance + Copy>(mut s: Search<D>, mut kit: Kit) -> bool needs { Links } fails { Stop } {
+    s.followed.clear()
+    s.improved.clear()
+    let .Some(distance) = nearest(mut s) else { return false }
+    if Distance.by_steps<D>() {
+        let end = s.distances.len()
+        if s.is_round { make_room(mut kit.meter, mut s.followed, end - s.next)? }
+        while s.next < end {
+            let node = s.next.to_u32()
+            s.next = s.next + 1
+            if s.is_round { s.followed.push(node) }
+            follow(mut s, node, mut kit)?
+        }
+        return true
+    }
+    while true {
+        let .Some(now) = nearest(mut s) else { break }
+        if !Distance.same<D>(now, distance) { break }
+        let node = s.heap.items[0].node
+        drop_nearest(mut s.heap)
+        make_room(mut kit.meter, mut s.followed, 1)?
+        s.followed.push(node)
+        follow(mut s, node, mut kit)?
+    }
+    true
+}
+
+/// Reads every link of one row and updates the rows they lead to.
+priv fn follow<D: Distance + Copy>(mut s: Search<D>, node: u32, mut kit: Kit) needs { Links } fails { Stop } {
+    spend(mut kit.meter, 1)?
+    let row = s.nodes.rows[node.to_u64()]
+    let here: D = s.distances[node.to_u64()].clone()
+    if s.is_round { s.nodes.firsts[node.to_u64()].followed = true }
+    let after: Option<u64> = .None
+    while true {
+        keep_links(mut kit.batch, 0)
+        let more = read_links(mut kit, row, s.way, after, kit.room)?
+        let count = kit.batch.links.len()
+        touch_slots(s.table, kit.batch.rows)
+        for i in 0..count {
+            let distance = Distance.plus<D>(here, Distance.of_link<D>(kit.batch, i))
+            meet(mut s, node, here, kit.batch.links[i], kit.batch.rows[i], distance, mut kit.meter)?
+        }
+        if !more { return }
+        after = .Some(kit.batch.links[count - 1])
+        kit.room = std.num.min(kit.room * 4, MOST_ROOM)
+    }
+}
+
+/// Follows one link from `from` to `row`, which puts `row` at `distance`.
+@inline
+priv fn meet<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link: u64, row: u64, distance: D, mut meter: Meter) fails { Stop } {
+    let count = s.nodes.rows.len()
+    let node = find_or_add(mut s.table, row, s.nodes.rows, 0, mut meter)?
+    let at = node.to_u64()
+    if at == count {
+        meet_row(mut s, row, distance, mut meter)?
+        add_back(mut s.nodes, node, link, toward_of(from, here, distance), mut meter)?
+        if s.is_paired && !Distance.by_steps<D>() { note_improved(mut s, node, mut meter)? }
+        return
+    }
+    if s.is_round && (s.nodes.firsts[at].followed || at == 0) { note_crossing(mut s, from, node, link, distance, mut meter)? }
+    let best: D = s.distances[at].clone()
+    if at == 0 && s.wants_home { come_home(mut s, from, here, link, distance, mut meter)? }
+    if Distance.less<D>(distance, best) {
+        s.distances[at] = distance
+        restart_backs(mut s.nodes, node, link, toward_of(from, here, distance), mut meter)?
+        push_waiting(mut s.heap, distance, node, mut meter)?
+        if s.is_paired { note_improved(mut s, node, mut meter)? }
+    } else if Distance.same<D>(distance, best) {
+        add_back(mut s.nodes, node, link, toward_of(from, here, distance), mut meter)?
+    }
+}
+
+/// A link back to `from`, flagged if the link costs nothing.
+@inline(always)
+priv fn toward_of<D: Distance + Copy>(from: u32, here: D, distance: D) -> u32 {
+    if !Distance.by_steps<D>() && Distance.same<D>(here, distance) { from | FLAG } else { from }
+}
+
+priv fn note_improved<D: Distance + Copy>(mut s: Search<D>, node: u32, mut meter: Meter) fails { Stop } {
+    make_room(mut meter, mut s.improved, 1)?
+    s.improved.push(node)
+}
+
+/// Keeps a link that leads back to the anchor, if it ties for the smallest total.
+priv fn come_home<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link: u64, total: D, mut meter: Meter) fails { Stop } {
+    let next = NONE
+    if s.home is .Some(best) {
+        if Distance.less<D>(best, total) { return }
+        if Distance.same<D>(best, total) { next = s.home_head }
+    }
+    make_room(mut meter, mut s.nodes.backs, 1)?
+    s.home = .Some(total)
+    s.home_head = s.nodes.backs.len().to_u32()
+    s.nodes.backs.push(Back { link, toward: toward_of(from, here, total), next })
+}
+
+/// Keeps a link between two rows that have both been followed. It's noted once, when the second
+/// of them is followed. Only a loop at the anchor matters, because any other loop just adds to a
+/// round trip.
+priv fn note_crossing<D: Distance + Copy>(mut s: Search<D>, a: u32, b: u32, link: u64, distance: D, mut meter: Meter) fails { Stop } {
+    if a == b && a != 0 { return }
+    make_room(mut meter, mut s.crossings, 1)?
+    let total = Distance.plus<D>(distance, s.distances[b.to_u64()])
+    s.crossings.push(Crossing { a, b, link, total })
+}
+
+/// Whether a search that has found the total `best` can still find one that ties with it.
+priv fn is_final<D: Distance + Copy>(mut s: Search<D>, best: D) -> bool {
+    let .Some(now) = nearest(mut s) else { return true }
+    Distance.is_settled<D>(now, Distance.zero<D>(), best)
+}

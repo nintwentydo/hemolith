@@ -1,0 +1,284 @@
+namespace hemolith.query
+
+/// One field or rule per line, so a whole database's structure is easy to read.
+priv fn put_create_table(mut out: str, r: Request, table: CreateTable) {
+    out.push("create table ")
+    out.push(table.name.text)
+    out.push(" (")
+    for i in 0..table.fields.len() {
+        out.push(if i > 0 { ",\n  " } else { "\n  " })
+        put_field(mut out, r, table.fields[i])
+    }
+    for i in 0..table.rules.len() {
+        out.push(",\n  ")
+        put_rule(mut out, r, table.rules[i])
+    }
+    if table.ends is .Some(ends) {
+        out.push(",\n  ")
+        put_ends(mut out, ends)
+    }
+    if table.named_by is .Some(field) { put_words(mut out, ",\n  named by ", field) }
+    out.push("\n)")
+}
+
+/// `T (a, b desc)`. Going up isn't written out.
+priv fn put_indexed(mut out: str, table: Name, fields: Vec<IndexField>) {
+    out.push(table.text)
+    out.push(" (")
+    for i in 0..fields.len() {
+        if i > 0 { out.push(", ") }
+        out.push(fields[i].name.text)
+        if fields[i].descending { out.push(" desc") }
+    }
+    out.push(")")
+}
+
+/// ` add value 'c'` and the like, which follows the name of a type or a field.
+priv fn put_value_change(mut out: str, change: ValueChange) {
+    match change {
+        .Add(value) => {
+            out.push(" add value ")
+            put_text(mut out, value.text)
+        },
+        .Rename { from, to } => {
+            out.push(" rename value ")
+            put_text(mut out, from.text)
+            out.push(" to ")
+            put_text(mut out, to.text)
+        },
+        .Drop(value) => {
+            out.push(" drop value ")
+            put_text(mut out, value.text)
+        },
+    }
+}
+
+/// Options come in this order whatever order they were written in. `on delete restrict` is left out,
+/// because it's the rule a reference has anyway.
+priv fn put_field(mut out: str, r: Request, field: Field) {
+    out.push(field.name.text)
+    out.push(" ")
+    match field.kind {
+        .Value(kind) => put_type(mut out, kind),
+        .Reference { tables, inverse, .. } => {
+            put_references(mut out, tables)
+            if inverse is .Some(name) {
+                out.push(" inverse ")
+                out.push(name.text)
+            }
+        },
+    }
+    if field.optional { out.push(" optional") }
+    if field.unique is .Some(unique) {
+        put_constraint(mut out, unique.name)
+        out.push(" unique")
+    }
+    put_clause(mut out, r, " default ", field.default)
+    if field.check is .Some(check) {
+        out.push(" ")
+        put_check(mut out, r, check)
+    }
+    if field.kind is .Reference { on_delete, .. } {
+        if on_delete != .Restrict {
+            out.push(" on delete ")
+            out.push(delete_rule_text(on_delete))
+        }
+    }
+}
+
+priv fn put_type(mut out: str, kind: ValueType) {
+    match kind {
+        .Text => out.push("text"),
+        .Boolean => out.push("boolean"),
+        .Bytes => out.push("bytes"),
+        .Json => out.push("json"),
+        .Enum(values) => put_enum(mut out, values),
+        .Int => out.push("int"),
+        .Decimal(places) => {
+            out.push("decimal(")
+            std.text.push_u64(mut out, places.to_u64())
+            out.push(")")
+        },
+        .Float => out.push("float"),
+        .Date => out.push("date"),
+        .Time => out.push("time"),
+        .Timestamp => out.push("timestamp"),
+        .Named(name) => out.push(name.text),
+    }
+}
+
+priv fn put_enum(mut out: str, values: Vec<EnumValue>) {
+    out.push("enum (")
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        put_text(mut out, values[i].text)
+    }
+    out.push(")")
+}
+
+priv fn put_references(mut out: str, tables: Vec<Name>) {
+    out.push("references ")
+    for i in 0..tables.len() {
+        if i > 0 { out.push(" | ") }
+        out.push(tables[i].text)
+    }
+}
+
+/// ` constraint name`, if it has one.
+priv fn put_constraint(mut out: str, name: Option<Name>) {
+    if name is .Some(own) {
+        out.push(" constraint ")
+        out.push(own.text)
+    }
+}
+
+priv fn put_check(mut out: str, r: Request, check: Check) {
+    if check.name is .Some(own) {
+        out.push("constraint ")
+        out.push(own.text)
+        out.push(" ")
+    }
+    out.push("check (")
+    put_expr(mut out, r, check.condition, OR)
+    out.push(")")
+}
+
+priv fn put_rule(mut out: str, r: Request, rule: Rule) {
+    match rule {
+        .Unique { name, fields } => {
+            if name is .Some(own) {
+                out.push("constraint ")
+                out.push(own.text)
+                out.push(" ")
+            }
+            out.push("unique ")
+            put_names(mut out, fields)
+        },
+        .Check(check) => put_check(mut out, r, check),
+    }
+}
+
+priv fn put_ends(mut out: str, ends: Ends) {
+    match ends {
+        .From { start, end } => {
+            out.push("from ")
+            out.push(start.text)
+            out.push(" to ")
+            out.push(end.text)
+        },
+        .Between { a, b, inverse } => {
+            out.push("between ")
+            out.push(a.text)
+            out.push(" and ")
+            out.push(b.text)
+            if inverse is .Some(own) { put_words(mut out, " inverse ", own) }
+        },
+    }
+}
+
+priv fn delete_rule_text(rule: DeleteRule) -> str {
+    match rule {
+        .Restrict => "restrict",
+        .Cascade => "cascade",
+        .SetNull => "set null",
+    }
+}
+
+priv fn put_alter_table(mut out: str, r: Request, table: Name, changes: Vec<Change>) {
+    out.push("alter table ")
+    out.push(table.text)
+    for i in 0..changes.len() {
+        out.push(if i > 0 { ",\n  " } else { " " })
+        put_change(mut out, r, changes[i])
+    }
+}
+
+priv fn put_change(mut out: str, r: Request, change: Change) {
+    match change {
+        .AddColumn(field) => {
+            out.push("add column ")
+            put_field(mut out, r, field)
+        },
+        .DropColumn { column, with_data } => {
+            put_words(mut out, "drop column ", column)
+            if with_data { out.push(" with data") }
+        },
+        .RenameTable(name) => put_words(mut out, "rename to ", name),
+        .RenameColumn { from, to } => {
+            put_words(mut out, "rename column ", from)
+            put_words(mut out, " to ", to)
+        },
+        .SetType { column, kind } => {
+            put_words(mut out, "alter column ", column)
+            out.push(" type ")
+            match kind {
+                .Value(value) => put_type(mut out, value),
+                .References(tables) => put_references(mut out, tables),
+            }
+        },
+        .SetDefault { column, value } => {
+            put_words(mut out, "alter column ", column)
+            put_clause(mut out, r, " set default ", .Some(value))
+        },
+        .DropDefault(column) => {
+            put_words(mut out, "alter column ", column)
+            out.push(" drop default")
+        },
+        .SetOptional(column) => {
+            put_words(mut out, "alter column ", column)
+            out.push(" set optional")
+        },
+        .DropOptional(column) => {
+            put_words(mut out, "alter column ", column)
+            out.push(" drop optional")
+        },
+        .SetDeleteRule { column, rule } => {
+            put_words(mut out, "alter column ", column)
+            out.push(" set on delete ")
+            out.push(delete_rule_text(rule))
+        },
+        .SetInverse { column, inverse } => {
+            put_words(mut out, "alter column ", column)
+            put_words(mut out, " set inverse ", inverse)
+        },
+        .DropInverse(column) => {
+            put_words(mut out, "alter column ", column)
+            out.push(" drop inverse")
+        },
+        .ChangeValue { column, change: values } => {
+            put_words(mut out, "alter column ", column)
+            put_value_change(mut out, values)
+        },
+        .AddRule(rule) => {
+            out.push("add ")
+            put_rule(mut out, r, rule)
+        },
+        .DropConstraint(name) => put_words(mut out, "drop constraint ", name),
+        .DropUnique(fields) => {
+            out.push("drop unique ")
+            put_names(mut out, fields)
+        },
+        .DropCheck(condition) => {
+            out.push("drop ")
+            put_check(mut out, r, Check { name: .None, condition })
+        },
+        .AddEnds(ends) => {
+            out.push("add ")
+            put_ends(mut out, ends)
+        },
+        .DropEnds(ends) => {
+            out.push("drop ")
+            put_ends(mut out, ends)
+        },
+        .SetPairInverse(name) => put_words(mut out, "set inverse ", name),
+        .DropPairInverse => out.push("drop inverse"),
+        .AddNamedBy(field) => put_words(mut out, "add named by ", field),
+        .DropNamedBy(field) => put_words(mut out, "drop named by ", field),
+    }
+}
+
+/// Some keywords and then a name.
+priv fn put_words(mut out: str, words: str, name: Name) {
+    out.push(words)
+    out.push(name.text)
+}

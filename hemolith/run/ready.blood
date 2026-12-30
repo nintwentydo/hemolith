@@ -1,0 +1,120 @@
+/// A request that's been checked: every name found, every type settled, and the steps chosen.
+namespace hemolith.run
+
+/// Something a request does to a table, for checking permissions.
+@derive(Copy, Eq, Show)
+pub struct Need {
+    pub action: Action,
+    /// 0 for `Structure`, which is about the whole database.
+    pub table: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Read, Add, Change, Delete, Structure }
+
+/// It only makes sense with the schema it was checked against, and holds on to it.
+pub struct Ready {
+    priv plan: Plan,
+    priv steps: Vec<Step>,
+    priv needs: Vec<Need>,
+    priv schema: view hemolith.schema.Schema,
+    /// The enum types and tables that messages and answers need, once the structure has changed.
+    priv next: Option<hemolith.schema.Schema>,
+    priv changes: bool,
+}
+
+/// Checks a request before anything runs. `text` is what was parsed. `now` is the moment the request
+/// started, in microseconds since 1970, and it's what `now()` gives.
+///
+/// Every statement is checked before any of them runs, so a mistake in the last one beats a failure in
+/// the first.
+pub fn check(request: hemolith.query.Request, text: [u8], schema: view hemolith.schema.Schema, params: Params, now: i64) -> Ready from { schema } fails { Error } {
+    check_as(request, text, schema, params, now, true)?
+}
+
+/// [[check]], with every shortcut turned off: it looks at every row and follows every route. The answers
+/// have to be the same. It's for tests that make sure of that.
+pub fn check_plainly(request: hemolith.query.Request, text: [u8], schema: view hemolith.schema.Schema, params: Params, now: i64) -> Ready from { schema } fails { Error } {
+    check_as(request, text, schema, params, now, false)?
+}
+
+priv fn check_as(request: hemolith.query.Request, text: [u8], schema: view hemolith.schema.Schema, params: Params, now: i64, shortcuts: bool) -> Ready from { schema } fails { Error } {
+    let c = new_checker(shortcuts)
+    let result = try statements(mut c, request, text, schema, params, now)
+    match move result {
+        .Ok((steps, next)) => {
+            let changes = false
+            for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
+            let Checker { plan, needs, .. } = move c
+            Ready { plan, steps, needs, schema, next, changes }
+        },
+        .Err(_) => {
+            let Checker { problem, .. } = move c
+            fail move problem ?? refusal(.Unsupported, .None, "This request can't be run.")
+        },
+    }
+}
+
+priv fn statements(mut c: Checker, request: hemolith.query.Request, text: [u8], schema: hemolith.schema.Schema, params: Params, now: i64) -> (Vec<Step>, Option<hemolith.schema.Schema>) fails { Stop } {
+    let steps: Vec<Step> = []
+    let next: Option<hemolith.schema.Schema> = .None
+    let at: u64 = 0
+    while at < request.statements.len() {
+        c.levels.clear()
+        c.totals = .Fine
+        let newer: Option<hemolith.schema.Schema> = .None
+        {
+            let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { schema }
+            let q = Asked { request, text, schema: latest, params, now }
+            if is_structure(request.statements[at]) {
+                // Commands that follow each other are made together, so new tables can point at each other.
+                let end = at + 1
+                while end < request.statements.len() && is_structure(request.statements[end]) { end += 1 }
+                let step = structure(mut c, q, request.statements[at..end])?
+                newer = .Some(step.next.clone())
+                steps.push(.Structure(move step))
+                at = end
+            } else {
+                steps.push(statement(mut c, q, request.statements[at])?)
+                at += 1
+            }
+        }
+        if newer.is_some() { next = move newer }
+    }
+    (steps, next)
+}
+
+priv fn statement(mut c: Checker, q: Asked, s: hemolith.query.Statement) -> Step fails { Stop } {
+    match s {
+        .Select(found) => .Read(select(mut c, q, found)?),
+        .Insert { table, sets } => {
+            let step = insert(mut c, q, table, sets)?
+            c.changed = true
+            .Insert(move step)
+        },
+        .Update { one, table, sets, filter } => {
+            let step = update(mut c, q, one, table, sets, filter)?
+            c.changed = true
+            .Update(move step)
+        },
+        .Delete { one, table, filter } => {
+            let step = delete(mut c, q, one, table, filter)?
+            c.changed = true
+            .Delete(move step)
+        },
+        _ => fail refuse(mut c, .Unsupported, NOWHERE, "That can't be run here."),
+    }
+}
+
+/// Whether it needs [[Changes]]. If not, use [[read]].
+pub fn Ready.changes(r: Ready) -> bool { r.changes }
+
+/// Every table the request touches and what it does there, each once. That includes tables that a path
+/// goes through and tables that a delete could reach.
+pub fn Ready.needs(r: Ready) -> [Need] from { r } { r.needs }
+
+/// The schema once the request has run. It's only different if the request changes the structure.
+pub fn Ready.schema(r: Ready) -> view hemolith.schema.Schema from { r } {
+    if r.next is .Some(made) { return made }
+    r.schema
+}

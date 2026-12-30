@@ -1,0 +1,282 @@
+namespace hemolith.query
+
+// Only a few keywords are reserved. Here every other one is used as a name, in every place a name
+// can go, to show that it never changes what the rest of the request means.
+
+/// `#` is a name. Each of these also works with any other name.
+priv const PLACES: [str; 59] = [
+    "select a, b as # from # as t",
+    "select # from T as #",
+    "select #.#.a from T",
+    "select $$# from T",
+    "select a from paths(#, $$#)",
+    "select a from reachable(#) as #",
+    "select a from shortest(#)",
+    "select a from cheapest(#, #) where #",
+    "select count(#), count(all #), count(distinct #) from T",
+    "select count(# where #) from T",
+    "select count(distinct #.# where #) from T",
+    "select count(* from # as # where # order by # limit $$# offset $$#) from T",
+    "select sum(# from #.# as # where # order by # desc, # asc, #) from T",
+    "select list(#, a from # order by #) from T",
+    "select list(distinct # from #) from T",
+    "select exists(#), exists(# as #) from T",
+    "select one(# where #).#.# from T",
+    "select (#).# from T",
+    "select a from T where # and # or not # and (# or #)",
+    "select a from T where # is null and # is not null",
+    "select a from T where # = # and # != -#",
+    "select # + # * # - # / # from T",
+    "select -# as a from T",
+    "select a from # group by #, #.# having #",
+    "select a from # order by #",
+    "select a from # order by # desc limit 1",
+    "select a from # as # order by # asc, # limit $$# offset $$#",
+    "select distinct # from # limit 1",
+    "select # from #; select # from #",
+    "insert into # set # = #",
+    "insert into # set # = #, a = #",
+    "update # set # = # where #",
+    "update one # set # = # where #",
+    "update # set # = #, a = # where # = #",
+    "delete from # where #",
+    "delete one from # where #",
+    "create table # (# int)",
+    "create table # (# decimal(2) optional default # check (#), a references # | U inverse # on delete cascade, unique (#), from # to a)",
+    "create table # (# references # default # unique, f2 references U, constraint # check (#), between f2 and #)",
+    "create table T (a int constraint # unique default #, # enum ('a'))",
+    "create index on # (#)",
+    "create index # on # (#, a)",
+    "drop index #",
+    "drop table #; drop table # with data",
+    "alter table # add column # int default #, drop column #, drop column # with data",
+    "alter table # rename to #, rename column # to #",
+    "alter table # alter column # type references # | U, alter column # type text",
+    "alter table # alter column # set default #, alter column # drop default, alter column # set optional, alter column # drop optional",
+    "alter table # alter column # set inverse #, alter column # drop inverse, alter column # set on delete set null",
+    "alter table # add constraint # unique (#), drop constraint #, add from # to a, drop between a and #",
+    "alter table # drop unique (#), drop unique (a, #), drop check (#), drop check (# = 1)",
+    "alter table # add named by #, drop named by #",
+    "alter table # alter column # add value 'a', alter column # rename value 'a' to 'b', alter column # drop value 'a'",
+    "create table # (# int, named by #)",
+    "create table # (named by #, a int, # T)",
+    "create index # on # (# desc, a asc)",
+    "drop index on # (#)",
+    "drop index on # (a, # desc); drop index on # (# asc)",
+    "drop type #; alter type # add value 'a'; alter type # rename value 'a' to 'b'; alter type # drop value 'a'",
+]
+
+/// The same for what a new type can be called. A few more words can't go here.
+priv const TYPE_PLACES: [str; 7] = [
+    "create type # as enum ('a')",
+    "alter type T rename to #",
+    "create table T (a #)",
+    "create table T (a # optional constraint b unique default 1 check (a), b #, named by b)",
+    "create table T (a # unique, b # check (a), c # default 1, unique (a), from a to b)",
+    "alter table T add column a #, add column b # optional",
+    "alter table T alter column a type #, alter column b type #",
+]
+
+/// `#` and `@` are names, for hints that look at two words, such as `case ... when`. They're short
+/// because there are about a hundred thousand pairs.
+priv const PAIRS: [str; 14] = [
+    "select # from @",
+    "select # as @, -# from T",
+    "select a from T as # where @ and # = @",
+    "select count(# where @) from T",
+    "select list(#, @ from T order by # desc) from T",
+    "select a from T order by @, # limit 1",
+    "insert into # set @ = #",
+    "update # set @ = # where @",
+    "create table # (f1 int constraint @ check (#) default @)",
+    "create table T (# int default @, f2 references # inverse @)",
+    "create index # on @ (#)",
+    "alter table # drop column @, rename column # to @",
+    "drop index on # (@ desc, #x)",
+    "alter table # drop unique (@), add named by #",
+]
+
+/// `#` is what a field is called, and `@` is its type. Two words with a meaning together, such as
+/// `named by` and `primary key`, would go wrong here.
+priv const TYPE_PAIRS: [str; 2] = [
+    "create table T (# @, #x @ optional)",
+    "alter table T add column # @",
+]
+
+/// Whether a request with names in it means what it does with names that have no other meaning.
+/// It gives what's wrong, or an empty text.
+priv fn read_as_names(request: str, want: str) -> str {
+    match try hemolith.query.parse(request) {
+        .Ok(found) => {
+            if neutral(found) != want { return "\nAnother meaning: $request" }
+            if !holds_up(found) { return "\nDoesn't hold up: $request" }
+            ""
+        },
+        // An index can't have this one name.
+        .Err(_) if request.ascii_lower_str().contains("create index concurrently") => "",
+        .Err(e) => "\nRefused: $request\n  $e",
+    }
+}
+
+/// Every word in quotes in the parser's own source that could be a name. That's each word any hint
+/// looks for, so a new hint is covered as soon as it's written.
+priv fn hint_words() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Set<str> = Set.new()
+    for entry in std.sys.Fs.list("hemolith/query")? {
+        if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+        let text = std.sys.Fs.read_text("hemolith/query/${entry.name}")?
+        for line in text.lines() {
+            if line.trim_start_view().starts_with("//") { continue }
+            // A quote in single quotes is a character, not the start of a text.
+            let parts = line.replace("'\"'", "").replace("\\\"", "").split("\"")
+            for i in 0..parts.len() {
+                let word = parts[i].clone()
+                let is_name = i % 2 == 1 && word.len() > 0 && word_end(word, 0) == word.len() && !is_digit(word.byte(0))
+                if is_name && word.ascii_lower_str() == word && !is_reserved(word_at(word, 0, word.len())) { let _ = found.insert(word) }
+            }
+        }
+    }
+    let words: Vec<str> = []
+    found.for_each({ word => words.push(word.clone()) })
+    words.sort()
+    words
+}
+
+test "names: every word that isn't reserved is an ordinary name" {
+    provide { std.sys.SystemFs } {
+        let words = hint_words()?
+        for (word, text) in WORDS {
+            if !is_reserved(word) && !words.contains(text) { words.push(text.clone()) }
+        }
+        // The words of a few hints, to show that the list isn't missing any.
+        for word in ["case", "when", "if", "key", "primary", "using", "join", "on", "conflict", "top", "interval", "action", "sort"] { assert words.contains(word) }
+        let tried: u64 = 0
+        let wrong: str = ""
+        for place in PLACES {
+            // A name with no other meaning says what the request should mean.
+            let plain = neutral(read(place.replace("#", "zzzz")))
+            for text in words {
+                for spelled in [text.clone(), text.ascii_upper_str()] {
+                    wrong.push(read_as_names(place.replace("#", spelled), plain.replace("zzzz", spelled)))
+                    tried += 1
+                }
+            }
+        }
+        let _ = dbg("$tried requests, ${words.len()} words")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+    }
+}
+
+/// Whether a type can have this name, worked out from the rule and not from the parser. The words are
+/// every type there is here, every type in another database that has a hint, and what follows a type.
+priv fn can_be_type(word: str) -> bool {
+    let text = word.ascii_lower_str()
+    let own = "text boolean bytes json enum int decimal float date time timestamp"
+    let after = "optional default inverse on by key"
+    let others = "integer bigint smallint tinyint mediumint int2 int4 int8 number serial bigserial smallserial varchar varchar2 char character nvarchar nchar"
+    let more = "string str clob tinytext mediumtext longtext citext numeric dec money real double float4 float8 bool bit bytea blob tinyblob mediumblob"
+    let most = "longblob binary varbinary image jsonb object timestamptz datetime datetime2 datetimeoffset smalldatetime timetz uuid uniqueidentifier"
+    let rest = "interval array set vector tsvector xml inet cidr point year reference"
+    !"$own $after $others $more $most $rest".split(" ").contains(text)
+}
+
+test "names: what a type can be called" {
+    provide { std.sys.SystemFs } {
+        let words = hint_words()?
+        for (word, text) in WORDS { if !is_reserved(word) && !words.contains(text) { words.push(text.clone()) } }
+        let refused: u64 = 0
+        let wrong: str = ""
+        for place in TYPE_PLACES {
+            let plain = neutral(read(place.replace("#", "zzzz")))
+            for text in words {
+                for spelled in [text.clone(), text.ascii_upper_str()] {
+                    let request = place.replace("#", spelled)
+                    if can_be_type(text) {
+                        wrong.push(read_as_names(request, plain.replace("zzzz", spelled)))
+                        continue
+                    }
+                    refused += 1
+                    // A type we have can go in a field, and then it isn't a name.
+                    match try hemolith.query.parse(request) {
+                        .Ok(found) => if neutral(found).contains("(type $spelled)") || place.contains(" rename to ") || place.starts_with("create type") { wrong.push("\nAccepted: $request") },
+                        .Err(_) => (),
+                    }
+                }
+            }
+        }
+        let _ = dbg("${words.len()} words, $refused refused")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        // 11 types here, 63 from other databases and 6 more words, in two spellings and every place.
+        assert refused == (11 + 63 + 6) * 2 * TYPE_PLACES.len()
+    }
+}
+
+/// Tries every pair of words, with the first ones being one in every four.
+priv fn try_pairs(part: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let words = hint_words()?
+    let wrong: str = ""
+    for pair in TYPE_PAIRS {
+        let plain = neutral(read(pair.replace("#", "zzzz").replace("@", "yyyy")))
+        for i in 0..words.len() {
+            if i % 4 != part { continue }
+            let half = pair.replace("#", words[i])
+            let half_plain = plain.replace("zzzz", words[i])
+            for second in words { if can_be_type(second) { wrong.push(read_as_names(half.replace("@", second), half_plain.replace("yyyy", second))) } }
+        }
+    }
+    for pair in PAIRS {
+        let plain = neutral(read(pair.replace("#", "zzzz").replace("@", "yyyy")))
+        for i in 0..words.len() {
+            if i % 4 != part { continue }
+            let half = pair.replace("#", words[i])
+            let half_plain = plain.replace("zzzz", words[i])
+            for second in words { wrong.push(read_as_names(half.replace("@", second), half_plain.replace("yyyy", second))) }
+        }
+    }
+    let _ = dbg("${words.len()} words")
+    let _ = dbg(shorten(wrong, 0, wrong.len()))
+    assert wrong.is_empty()
+}
+
+// These are apart so that they can run at the same time.
+test "names: any two words are ordinary names together, first quarter" { provide { std.sys.SystemFs } { try_pairs(0)? } }
+test "names: any two words are ordinary names together, second quarter" { provide { std.sys.SystemFs } { try_pairs(1)? } }
+test "names: any two words are ordinary names together, third quarter" { provide { std.sys.SystemFs } { try_pairs(2)? } }
+test "names: any two words are ordinary names together, last quarter" { provide { std.sys.SystemFs } { try_pairs(3)? } }
+
+test "names: an index can't be called concurrently" {
+    assert verdict("create index concurrently on T (a)") == "not_supported"
+    assert verdict("CREATE INDEX CONCURRENTLY ON T (a)") == "not_supported"
+    assert verdict("create index on concurrently (concurrently)") == "ok"
+    assert verdict("drop index concurrently") == "ok"
+}
+
+test "names: a reserved word is never a name" {
+    for i in 0..WORD_COUNT {
+        let (word, text) = WORDS[i]
+        if !is_reserved(word) { continue }
+        for request in ["select a from $text", "select a.$text from T", "select a as $text from T", "insert into $text set a = 1", "insert into T set $text = 1", "drop table $text", "create index $text on T (a)", "create table T (a references $text)"] {
+            if (try hemolith.query.parse(request)) is .Ok(_) { let _ = dbg(request.clone()) }
+            assert (try hemolith.query.parse(request)) is .Err(_)
+        }
+    }
+}
+
+test "names: a keyword is found whatever its case, and nothing else is one" {
+    for i in 0..WORD_COUNT {
+        let (word, text) = WORDS[i]
+        let upper: str = text.ascii_upper_str()
+        assert word_at(text, 0, text.len()) == word
+        assert word_at(upper, 0, upper.len()) == word
+        // In the middle of a longer text, and with its last letter lost, doubled or changed.
+        let inside = " $text;padding"
+        assert word_at(inside, 1, 1 + text.len()) == word
+        assert word_at("${text}x", 0, text.len() + 1) != word
+        assert word_at("${text}_", 0, text.len() + 1) == .Name
+        assert word_at("_$text", 0, text.len() + 1) == .Name
+        assert word_at("${text[..text.len() - 1]}0", 0, text.len()) == .Name
+        assert word_at("${text[..text.len() - 1]}_", 0, text.len()) == .Name
+    }
+}

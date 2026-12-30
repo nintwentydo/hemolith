@@ -1,0 +1,403 @@
+// Turning commands that change the structure into `schema.Change`s.
+//
+// Structure commands that follow each other are made together, so that two new tables can point at each
+// other. `schema.apply` decides whether they can be done. What it can't do is read a `check`, so every
+// check in the database is read again here, against the new structure.
+namespace hemolith.run
+
+/// One change, with where it was and what it would lose.
+priv struct Asking {
+    priv changes: Vec<hemolith.schema.Change>,
+    priv places: Vec<hemolith.query.Span>,
+    /// For each change, whether the request says `with data`.
+    priv agreed: Vec<bool>,
+    priv checks: Vec<NewCheck>,
+}
+
+/// A check written in this request, so that a mistake in it can be pointed at.
+priv struct NewCheck { priv table: str, priv condition: hemolith.query.ExprId }
+
+priv fn is_structure(s: hemolith.query.Statement) -> bool { !(s is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) }
+
+priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statement]) -> StructureStep fails { Stop } {
+    need(mut c, .Structure, 0)
+    let a = Asking { changes: [], places: [], agreed: [], checks: [] }
+    for i in 0..statements.len() { ask(mut c, q, mut a, statements[i])? }
+    let made = try hemolith.schema.apply(q.schema, a.changes, q.now)
+    let applied = match move made {
+        .Ok(done) => move done,
+        .Err(e) => {
+            let at = if e.change is .Some(i) { a.places[i] } else { a.places[0] }
+            fail refuse(mut c, .Structure(e.code()), at, e.message())
+        },
+    }
+    let hemolith.schema.Applied { schema: next, steps } = move applied
+
+    let after = Asked { request: q.request, text: q.text, schema: next, params: q.params, now: q.now }
+    for i in 0..a.checks.len() {
+        if next.table_named(a.checks[i].table) is .Some(t) { let _ = rule(mut c, after, t, a.checks[i].condition)? }
+    }
+    for t in next.tables() {
+        if !t.checks.is_empty() { let _ = table_plan(mut c, after, t)? }
+    }
+    let again: Vec<TablePlan> = []
+    let unsaid: Vec<Unsaid> = []
+    for i in 0..steps.len() {
+        let step: view hemolith.schema.Step = steps[i]
+        match step.work {
+            .CheckRows => {
+                let listed = false
+                for j in 0..again.len() { if again[j].number == step.table { listed = true } }
+                if !listed { if next.table(step.table) is .Some(t) { again.push(table_plan(mut c, after, t)?) } }
+            },
+            .LosesData => {
+                if step.change < a.agreed.len() && !a.agreed[step.change] {
+                    unsaid.push(Unsaid { table: step.table, what: lost_thing(a.changes[step.change]), at: a.places[step.change] })
+                }
+            },
+            .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows | .Rewrite { .. } => {},
+        }
+    }
+    let Asking { places, .. } = move a
+    StructureStep { next, steps, again, unsaid, places }
+}
+
+priv fn lost_thing(change: hemolith.schema.Change) -> str {
+    match change {
+        .DropTable(name) => "the rows of $name",
+        .DropField { table, field } => "what's in $table.$field",
+        _ => "data",
+    }
+}
+
+priv fn add(mut a: Asking, move change: hemolith.schema.Change, at: hemolith.query.Span) {
+    a.changes.push(move change)
+    a.places.push(at)
+    a.agreed.push(false)
+}
+
+priv fn add_agreed(mut a: Asking, move change: hemolith.schema.Change, at: hemolith.query.Span, agreed: bool) {
+    a.changes.push(move change)
+    a.places.push(at)
+    a.agreed.push(agreed)
+}
+
+priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement) fails { Stop } {
+    match s {
+        .CreateTable(t) => create_table(mut c, q, mut a, t)?,
+        .AlterTable { table, changes } => {
+            // The rest of the list goes by the new name once a table is renamed.
+            let name = table.text.clone()
+            for i in 0..changes.len() {
+                alter(mut c, q, mut a, name, table.span, changes[i])?
+                if changes[i] is .RenameTable(to) { name = to.text.clone() }
+            }
+        },
+        .DropTable { table, with_data } => add_agreed(mut a, .DropTable(table.text.clone()), table.span, with_data),
+        .CreateIndex { name, table, fields } => {
+            add(mut a, .CreateIndex { table: table.text.clone(), index: hemolith.schema.NewIndex { name: optional_text(name), fields: index_fields(fields) } }, table.span)
+        },
+        .DropIndex(.Named(name)) => add(mut a, .DropIndex(.Named(name.text.clone())), name.span),
+        .DropIndex(.On { table, fields }) => add(mut a, .DropIndex(.On { table: table.text.clone(), fields: index_fields(fields) }), table.span),
+        .CreateType { name, values } => {
+            let choices: Vec<str> = [v.text.clone() for v in values]
+            add(mut a, .CreateType { name: name.text.clone(), choices }, name.span)
+        },
+        .AlterType { name, change } => match change {
+            .Rename(to) => add(mut a, .RenameType { name: name.text.clone(), to: to.text.clone() }, to.span),
+            .Value(v) => change_choice(mut a, .Named(name.text.clone()), v),
+        },
+        .DropType { name } => add(mut a, .DropType(name.text.clone()), name.span),
+        .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => {},
+    }
+}
+
+priv fn optional_text(name: Option<hemolith.query.Name>) -> Option<str> {
+    match name {
+        .Some(n) => .Some(n.text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn index_fields(fields: Vec<hemolith.query.IndexField>) -> Vec<hemolith.schema.NewIndexField> {
+    let out: Vec<hemolith.schema.NewIndexField> = []
+    for i in 0..fields.len() {
+        out.push(hemolith.schema.NewIndexField { name: fields[i].name.text.clone(), descending: fields[i].descending })
+    }
+    out
+}
+
+priv fn change_choice(mut a: Asking, move of: hemolith.schema.EnumName, change: hemolith.query.ValueChange) {
+    match change {
+        .Add(v) => add(mut a, .AddChoice { of, choice: v.text.clone() }, v.span),
+        .Rename { from, to } => add(mut a, .RenameChoice { of, choice: from.text.clone(), to: to.text.clone() }, from.span),
+        .Drop(v) => add(mut a, .DropChoice { of, choice: v.text.clone() }, v.span),
+    }
+}
+
+priv fn create_table(mut c: Checker, q: Asked, mut a: Asking, t: hemolith.query.CreateTable) fails { Stop } {
+    let fields: Vec<hemolith.schema.NewField> = []
+    let uniques: Vec<hemolith.schema.NewUnique> = []
+    let checks: Vec<hemolith.schema.Check> = []
+    for i in 0..t.fields.len() {
+        let f: view hemolith.query.Field = t.fields[i]
+        fields.push(new_field(mut c, q, f)?)
+        if f.unique is .Some(u) { uniques.push(hemolith.schema.NewUnique { name: optional_text(u.name), fields: [f.name.text.clone()] }) }
+        if f.check is .Some(k) {
+            checks.push(new_check(q, k))
+            a.checks.push(NewCheck { table: t.name.text.clone(), condition: k.condition })
+        }
+    }
+    for i in 0..t.rules.len() {
+        match t.rules[i] {
+            .Unique { name, fields: names } => uniques.push(hemolith.schema.NewUnique { name: optional_text(name), fields: [n.text.clone() for n in names] }),
+            .Check(k) => {
+                checks.push(new_check(q, k))
+                a.checks.push(NewCheck { table: t.name.text.clone(), condition: k.condition })
+            },
+        }
+    }
+    let ends: Option<hemolith.schema.NewEnds> = if t.ends is .Some(e) { .Some(new_ends(e)) } else { .None }
+    add(mut a, .CreateTable(hemolith.schema.NewTable { name: t.name.text.clone(), fields, uniques, checks, ends, named_by: optional_text(t.named_by) }), t.name.span)
+}
+
+priv fn new_check(q: Asked, k: hemolith.query.Check) -> hemolith.schema.Check {
+    hemolith.schema.Check { name: optional_text(k.name), text: hemolith.query.print_expr(q.request, k.condition) }
+}
+
+priv fn new_ends(e: hemolith.query.Ends) -> hemolith.schema.NewEnds {
+    match e {
+        .From { start, end } => .From { start: start.text.clone(), end: end.text.clone() },
+        .Between { a, b, inverse } => .Between { a: a.text.clone(), b: b.text.clone(), inverse: optional_text(inverse) },
+    }
+}
+
+priv fn new_field(mut c: Checker, q: Asked, f: hemolith.query.Field) -> hemolith.schema.NewField fails { Stop } {
+    let kind = new_kind(f.kind)
+    let default: Option<hemolith.schema.NewDefault> = if f.default is .Some(value) { .Some(new_default(mut c, q, f.name.text, value, plain_kind(kind))?) } else { .None }
+    let (on_delete, inverse): (hemolith.schema.OnDelete, Option<str>) = match f.kind {
+        .Value(_) => (.Restrict, .None),
+        .Reference { inverse, on_delete, .. } => (delete_rule(on_delete), optional_text(inverse)),
+    }
+    hemolith.schema.NewField { name: f.name.text.clone(), kind, optional: f.optional, default, on_delete, inverse }
+}
+
+priv fn delete_rule(r: hemolith.query.DeleteRule) -> hemolith.schema.OnDelete {
+    match r {
+        .Restrict => .Restrict,
+        .Cascade => .Cascade,
+        .SetNull => .SetNull,
+    }
+}
+
+priv fn new_kind(k: hemolith.query.FieldKind) -> hemolith.schema.NewType {
+    match k {
+        .Value(v) => value_kind(v),
+        .Reference { tables, .. } => .Reference([t.text.clone() for t in tables]),
+    }
+}
+
+priv fn value_kind(v: hemolith.query.ValueType) -> hemolith.schema.NewType {
+    match v {
+        .Text => .Text,
+        .Boolean => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Enum(values) => .Choices([x.text.clone() for x in values]),
+        .Int => .Int,
+        .Decimal(places) => .Decimal(places),
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        .Named(name) => .Enum(name.text.clone()),
+    }
+}
+
+/// The field type that a starting value is read as. `.None` for an enum or a reference, whose text the
+/// schema reads itself.
+priv fn plain_kind(k: hemolith.schema.NewType) -> Option<hemolith.value.FieldType> {
+    match k {
+        .Text => .Some(.Text),
+        .Bool => .Some(.Bool),
+        .Bytes => .Some(.Bytes),
+        .Json => .Some(.Json),
+        .Int => .Some(.Int),
+        .Decimal(places) => .Some(.Decimal(places)),
+        .Float => .Some(.Float),
+        .Date => .Some(.Date),
+        .Time => .Some(.Time),
+        .Timestamp => .Some(.Timestamp),
+        .Choices(_) | .Enum(_) | .Reference(_) => .None,
+    }
+}
+
+/// Reads what comes after `default`. Text in quotes takes the type of the field, as it does anywhere.
+priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.ExprId, kind: Option<hemolith.value.FieldType>) -> hemolith.schema.NewDefault fails { Stop } {
+    let at = q.request.span(id)
+    match q.request.expr(id) {
+        .Now => return .Now,
+        .Literal(.Null) => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value. Leave default out, and mark the field optional if it can be missing."),
+        .Literal(.Text(text)) => {
+            if kind is .Some(k) {
+                if k is .Date | .Time | .Timestamp | .Bytes | .Json {
+                    let owned = text.clone()
+                    let read = try hemolith.value.read_text(owned, k)
+                    match move read {
+                        .Ok(v) => return .Value(move v),
+                        .Err(e) => fail refuse(mut c, .BadRule, at, "The starting value of '$field' doesn't fit. ${e.message()}"),
+                    }
+                }
+            }
+            return .Value(.Text(text.clone()))
+        },
+        .Literal(l) => {
+            // It only goes in the plan for a moment, to be turned into a value the usual way.
+            let found = literal(mut c, q, l, at)?
+            let .Some(cell) = constant_cell(c, found.node) else { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value.") }
+            return .Value(value_of(c.plan.constants, cell))
+        },
+        _ => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value, or now() for a timestamp."),
+    }
+}
+
+/// A cell as a value of its own. Only for one whose bytes are in `h`.
+priv fn value_of(h: Held, cell: Cell) -> hemolith.value.Value {
+    match cell {
+        .Missing | .List(_) => .Missing,
+        .Bool(x) => .Bool(x),
+        .Int(x) => .Int(x),
+        .Decimal(x) => .Decimal(x),
+        .Float(x) => .Float(x),
+        .Date(x) => .Date(x),
+        .Time(x) => .Time(x),
+        .Timestamp(x) => .Timestamp(x),
+        .Enum(x) => .Enum(x),
+        .Ref(x) => .Reference(x),
+        .Text(at) => .Text(std.text.from_utf8_lossy(lend(h, at))),
+        .Bytes(at) => .Bytes(lend(h, at).to_vec()),
+        .Json(at) => (try hemolith.value.read_json(std.text.from_utf8_lossy(lend(h, at)))).ok() ?? .Missing,
+    }
+}
+
+priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.query.Span, change: hemolith.query.Change) fails { Stop } {
+    let t = table.clone()
+    match change {
+        .AddColumn(f) => {
+            add(mut a, .AddField { table: t.clone(), field: new_field(mut c, q, f)? }, f.name.span)
+            if f.unique is .Some(u) {
+                add(mut a, .AddUnique { table: t.clone(), unique: hemolith.schema.NewUnique { name: optional_text(u.name), fields: [f.name.text.clone()] } }, f.name.span)
+            }
+            if f.check is .Some(k) { add_check(q, mut a, t, k) }
+        },
+        .DropColumn { column, with_data } => add_agreed(mut a, .DropField { table: t, field: column.text.clone() }, column.span, with_data),
+        .RenameTable(to) => add(mut a, .RenameTable { table: t, to: to.text.clone() }, to.span),
+        .RenameColumn { from, to } => add(mut a, .RenameField { table: t, field: from.text.clone(), to: to.text.clone() }, from.span),
+        .SetType { column, kind } => {
+            let new: hemolith.schema.NewType = match kind {
+                .Value(v) => value_kind(v),
+                .References(tables) => .Reference([x.text.clone() for x in tables]),
+            }
+            add(mut a, .SetType { table: t, field: column.text.clone(), kind: new }, column.span)
+        },
+        .SetDefault { column, value } => {
+            let default = new_default(mut c, q, column.text, value, kind_so_far(q, a, t, column.text))?
+            add(mut a, .SetDefault { table: t, field: column.text.clone(), default: .Some(move default) }, column.span)
+        },
+        .DropDefault(column) => add(mut a, .SetDefault { table: t, field: column.text.clone(), default: .None }, column.span),
+        .SetOptional(column) => add(mut a, .SetOptional { table: t, field: column.text.clone(), optional: true }, column.span),
+        .DropOptional(column) => add(mut a, .SetOptional { table: t, field: column.text.clone(), optional: false }, column.span),
+        .SetDeleteRule { column, rule } => add(mut a, .SetOnDelete { table: t, field: column.text.clone(), rule: delete_rule(rule) }, column.span),
+        .SetInverse { column, inverse } => add(mut a, .SetInverse { table: t, field: column.text.clone(), inverse: .Some(inverse.text.clone()) }, inverse.span),
+        .DropInverse(column) => add(mut a, .SetInverse { table: t, field: column.text.clone(), inverse: .None }, column.span),
+        .ChangeValue { column, change: v } => change_choice(mut a, .On { table: t, field: column.text.clone() }, v),
+        .AddRule(.Unique { name, fields }) => {
+            let names: Vec<str> = [n.text.clone() for n in fields]
+            let place = if fields.is_empty() { at } else { fields[0].span }
+            add(mut a, .AddUnique { table: t, unique: hemolith.schema.NewUnique { name: optional_text(name), fields: names } }, place)
+        },
+        .AddRule(.Check(k)) => add_check(q, mut a, t, k),
+        .DropConstraint(name) => add(mut a, .DropRule { table: t, rule: .Named(name.text.clone()) }, name.span),
+        .DropUnique(fields) => {
+            let place = if fields.is_empty() { at } else { fields[0].span }
+            add(mut a, .DropRule { table: t, rule: .Unique([n.text.clone() for n in fields]) }, place)
+        },
+        .DropCheck(condition) => add(mut a, .DropRule { table: t, rule: .Check(hemolith.query.print_expr(q.request, condition)) }, q.request.span(condition)),
+        .AddEnds(ends) => add(mut a, .SetEnds { table: t, ends: .Some(new_ends(ends)) }, at),
+        .DropEnds(ends) => {
+            check_ends(mut c, q, a, t, ends, at)?
+            add(mut a, .SetEnds { table: t, ends: .None }, at)
+        },
+        .SetPairInverse(name) => set_pair(mut c, q, mut a, t, .Some(name.text.clone()), name.span)?,
+        .DropPairInverse => set_pair(mut c, q, mut a, t, .None, at)?,
+        .AddNamedBy(field) => add(mut a, .SetNamedBy { table: t, field: .Some(field.text.clone()) }, field.span),
+        .DropNamedBy(field) => {
+            if q.schema.table_named(t) is .Some(old) {
+                let same_field = if old.named_by is .Some(slot) { if old.field(slot) is .Some(f) { f.name == field.text } else { false } } else { false }
+                if !same_field && a.changes.is_empty() { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
+            }
+            add(mut a, .SetNamedBy { table: t, field: .None }, field.span)
+        },
+    }
+}
+
+priv fn add_check(q: Asked, mut a: Asking, table: str, k: hemolith.query.Check) {
+    a.checks.push(NewCheck { table: table.clone(), condition: k.condition })
+    add(mut a, .AddCheck { table: table.clone(), check: new_check(q, k) }, q.request.span(k.condition))
+}
+
+/// The type a field has by now: from the last change in this list that gives it one, or as it was saved.
+priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemolith.value.FieldType> {
+    for i in 0..a.changes.len() {
+        match a.changes[a.changes.len() - 1 - i] {
+            .SetType { table: t, field: f, kind } if t == table && f == field => return plain_kind(kind),
+            .AddField { table: t, field: f } if t == table && f.name == field => return plain_kind(f.kind),
+            .CreateTable(t) if t.name == table => {
+                for j in 0..t.fields.len() { if t.fields[j].name == field { return plain_kind(t.fields[j].kind) } }
+            },
+            _ => {},
+        }
+    }
+    let .Some(t) = q.schema.table_named(table) else { return .None }
+    let .Some(f) = t.field_named(field) else { return .None }
+    match f.kind {
+        .Enum(_) | .Reference(_) => .None,
+        _ => .Some(f.kind.clone()),
+    }
+}
+
+priv fn field_name(t: hemolith.schema.Table, slot: u16) -> str { if t.field(slot) is .Some(f) { f.name.clone() } else { "" } }
+
+/// The ends a table has by now, by name.
+priv fn ends_so_far(q: Asked, a: Asking, table: str) -> Option<hemolith.schema.NewEnds> {
+    for i in 0..a.changes.len() {
+        match a.changes[a.changes.len() - 1 - i] {
+            .SetEnds { table: t, ends } if t == table => return ends.clone(),
+            .CreateTable(t) if t.name == table => return t.ends.clone(),
+            _ => {},
+        }
+    }
+    let .Some(t) = q.schema.table_named(table) else { return .None }
+    match t.ends {
+        .Some(.From { start, end }) => .Some(.From { start: field_name(t, start), end: field_name(t, end) }),
+        .Some(.Between { a: x, b: y, inverse }) => .Some(.Between { a: field_name(t, x), b: field_name(t, y), inverse: inverse.clone() }),
+        .None => .None,
+    }
+}
+
+/// Dropping ends says which ones, and they have to be the ones the table has.
+priv fn check_ends(mut c: Checker, q: Asked, a: Asking, table: str, ends: hemolith.query.Ends, at: hemolith.query.Span) fails { Stop } {
+    let right = match (ends_so_far(q, a, table), new_ends(ends)) {
+        (.Some(.From { start, end }), .From { start: s, end: e }) => start == s && end == e,
+        (.Some(.Between { a: x, b: y, .. }), .Between { a: s, b: e, .. }) => x == s && y == e || x == e && y == s,
+        _ => false,
+    }
+    if !right { fail refuse(mut c, .BadEnds, at, "$table doesn't have those ends, so there's nothing to drop.") }
+}
+
+priv fn set_pair(mut c: Checker, q: Asked, mut a: Asking, table: str, move inverse: Option<str>, at: hemolith.query.Span) fails { Stop } {
+    let .Some(.Between { a: x, b: y, .. }) = ends_so_far(q, a, table) else {
+        fail refuse(mut c, .BadEnds, at, "$table doesn't go both ways, so it has no pair to name. An inverse goes on a reference field.")
+    }
+    add(mut a, .SetEnds { table: table.clone(), ends: .Some(.Between { a: x, b: y, inverse }) }, at)
+}

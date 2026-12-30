@@ -1,0 +1,483 @@
+"""One test for each name in readings.md, in the same order, so the page and the reference can't drift apart."""
+import json
+import unittest
+
+from conformance.reader import known_readings
+from conformance.reference.serve import Server
+from conformance.tests.test_language import ANA, BO, CY, Case, row_id
+
+LEFT = "create table A (n int);\n"
+
+
+class Readings(Case):
+    def table(self, code, *schemas):
+        for schema in schemas:
+            with self.subTest(schema):
+                reply = Server().answer(json.dumps({"open": {"schema": schema, "rows": {}}}).encode())
+                self.assertEqual(reply.get("error", {}).get("code"), code, reply)
+
+    def works(self, text, changed=None, **params):
+        reply = self.ask(text, **params)
+        self.assertNotIn("error", reply, text)
+        if changed is not None:
+            self.assertEqual(reply["changed"], changed, text)
+
+    # Reading the text
+
+    def test_whole_request_first(self):
+        self.refuses("unknown_field", "update Item set qty = 0 where true; select nothing from Item")
+        self.refuses("syntax", "select nothing from Item; select number from Item limit")
+
+    def test_plain_names(self):
+        self.table(None, "create table _a1 (_b int, B9 text)")
+        self.table("syntax", "create table Café (n int)", "create table A (é int)", "create table 1a (n int)", "create table A (a-b int)")
+
+    def test_reserved(self):
+        words = ("select from where group having limit offset as and or not is null true false distinct all asc desc by one set "
+                 "unique check index between").split()
+        for word in words:
+            self.table("reserved_name", f"create table A ({word} int)", f"create table {word} (n int)", f"create table A (n int, up references A optional inverse {word})")
+            self.refuses("reserved_name", f"select number from Item as {word}")
+        self.table(None, "create table order (order int, up references order optional inverse from1)")
+        self.works("select order.name from Person as order")
+
+    def test_builtin_case(self):
+        self.table(None, "CREATE TABLE A (b INT, c Decimal(2), d ENUM('x'), at TimeStamp DEFAULT NOW())")
+        self.gives("SELECT COUNT(*) AS n, Sum(qty) AS q FROM Item", [[3, 7]])
+        self.gives("select count(*) as n from PATHS(Road, 1)", [[5]])
+        self.refuses("unknown_table", "select number from item")
+        self.refuses("unknown_field", "select Number from Item")
+
+    def test_not_equal(self):
+        self.gives("select number from Item where number != 1 order by number", [[2], [3]])
+        self.refuses("syntax", "select number from Item where number <> 1", "select number from Item where number == 1",
+                     "select number from Item where number = = 1")
+
+    def test_no_chains(self):
+        self.refuses("syntax", "select number from Item where 1 < number < 5", "select number from Item where flag = flag is null")
+        self.gives("select number from Item where (order = 5) is null order by number", [[2], [3]])
+
+    def test_smallest_int(self):
+        self.gives("select -9223372036854775808 as a from Item limit 1", [["-9223372036854775808"]], ["int"])
+        self.refuses("bad_value", "select 9223372036854775808 as a from Item", "select - 9223372036854775808 as a from Item")
+        self.works("create table Low (t text, n int default - 5, d decimal(2) default - 1.50, "
+                   "f float default -0.5, m int default -9223372036854775808)")
+        self.works("insert into Low set t = 'x'", 1)
+        self.gives("select n, d, f, m from Low", [[-5, "-1.50", -0.5, "-9223372036854775808"]])
+
+    def test_number_forms(self):
+        self.gives("select 12 as a, 12.50 as b from Item limit 1", [[12, "12.50"]], ["int", "decimal(2)"])
+        self.refuses("syntax", *(f"select {n} as a from Item" for n in (".5", "5.", "1e3", "1.5e3", "0x1")))
+
+    def test_syntax_or_unsupported(self):
+        self.refuses("syntax", "select number from Item where number in (1)", "select number from Item where status like 'o'",
+                     "select number from Item join Tag", "select * from Item")
+        self.refuses("unsupported", "select about.title from Item", "select now() as a from Item")
+
+    def test_deep_nesting(self):
+        def nest(n):
+            return f"select number from Item where {'(' * n}true{')' * n}"
+        self.works(nest(90))
+        self.refuses("too_deep", nest(101), nest(20_000), f"select {'- ' * 5000}1 as a from Item", f"select number from Item where {'not ' * 5000}true",
+                     f"select number from Item where {'exists(Item where ' * 500}true{')' * 500}")
+        # 100 dots are fine, and 101 aren't. Brackets don't start a chain that never ends.
+        self.gives(f"select {'boss.' * 100}name from Customer", [[None]] * 3)
+        self.refuses("too_deep", f"select {'boss.' * 101}name from Customer", f"select {'boss.' * 9000}name from Customer",
+                     f"select number from Item where exists({'customer.' * 101}items)")
+
+    # Tables
+
+    def test_delete_words(self):
+        self.table(None, *(f"create table A (up references A optional{rule})" for rule in
+                           ("", " on delete restrict", " on delete cascade", " on delete set null")))
+        self.table("syntax", "create table A (up references A optional on delete no action)")
+        self.table("bad_rule", LEFT + "create table B (a references A on delete set null)")
+        self.refuses("delete_blocked", "delete from Customer where email = 'bo'")
+
+    def test_default_words(self):
+        self.table(None, "create table A (a timestamp default now(), b int default -1, c text default 'x', d boolean default true)")
+        self.table("syntax", "create table A (a int default 1 + 1)")
+        self.table("bad_rule", "create table A (a date default now())")
+        self.refuses("unsupported", "select now() as a from Item", "update Item set at = now() where true")
+        self.works("create table Seen (at timestamp default now(), n int)")
+        self.works("insert into Seen set n = 1; insert into Seen set n = 2", 2)
+        self.gives("select count(distinct at) as a, count(at) as b from Seen", [[1, 2]])
+
+    def test_type_words(self):
+        self.table(None, "create table A (a text, b boolean, c bytes, d json, e int, f float, g date, h time, i timestamp, "
+                         "j decimal(0), k decimal(28), l enum('open', 'paid'))")
+        self.table("syntax", "create table A (a decimal)", "create table A (a varchar)", "create table A (a integer)", "create table A (a enum)")
+        self.table("bad_rule", "create table A (a decimal(29))")
+
+    def test_table_rules(self):
+        self.table(None, "create table A (a int, unique (a, b), b int, index (a, b), check (a < b))",
+                   LEFT + "create table B (a references A, from a to b, b references A)",
+                   LEFT + "create table B (a references A, between a and b, b references A)")
+        self.table("bad_ends", LEFT + "create table B (a references A, b references A, from a to b, between a and b)")
+
+    def test_later_tables(self):
+        self.works("create table Hen (first_egg references Egg optional inverse layer, n int); create table Egg (hen references Hen optional inverse eggs)")
+        self.works("insert into Hen set n = 1; insert into Egg set hen = one(Hen); update Hen set first_egg = one(Egg) where true", 3)
+        self.gives("select count(eggs) as a, first_egg.hen.n as b from Hen", [[1, 1]])
+        self.gives("select count(layer) as a from Egg", [[1]])
+        self.refuses("unknown_table", "create table A (b references B optional)", "create table A (b references B optional); select number from Item")
+
+    def test_row_id(self):
+        self.gives(f"select id from Customer where id != '{ANA}' order by id desc", [[CY], [BO]])
+        self.works(f"insert into Post set id = '{row_id(900)}', title = 'n'", 1)
+        self.gives(f"select title from Post where id = '{row_id(900)}'", [["n"]])
+        self.refuses("id_fixed", f"update Post set id = '{row_id(901)}' where true")
+
+    def test_own_id(self):
+        self.refuses("bad_value", "insert into Post set id = '6f1c0000-0000-4000-8000-000000000001', title = 'n'")
+        self.works("delete from Photo where true", 1)
+        self.refuses("id_taken", f"insert into Photo set id = '{row_id(10)}', title = 'again'")
+        self.refuses("id_taken", f"insert into Post set id = '{row_id(10)}', title = 'again'")
+        self.refuses("needs_value", "insert into Post set id = null, title = 'n'")
+        self.refuses("needs_value", "insert into Post set id = $id, title = 'n'", id=None)
+
+    def test_ends_rules(self):
+        self.table("bad_ends", LEFT + "create table B (a references A, from a to a)",
+                   LEFT + "create table B (a references A optional, b references A, from a to b)",
+                   LEFT + "create table B (a references A, b int, from a to b)",
+                   LEFT + "create table C (n int);\ncreate table B (a references A | C, b references A, from a to b)")
+        self.table(None, LEFT + "create table C (n int);\ncreate table B (a references A, b references C, from a to b)")
+
+    def test_two_way(self):
+        self.table("bad_ends", LEFT + "create table C (n int);\ncreate table B (a references A, b references C, between a and b)")
+        self.gives("select name, list(name from friends order by name) as f from Person order by name",
+                   [["p", ["q", "r"]], ["q", ["p", "s"]], ["r", ["p"]], ["s", ["q"]], ["t", ["t"]]])
+        # Once per link, so two links to one person give that person twice.
+        self.works("create table Met (a references Person, b references Person, between a and b inverse met)")
+        self.works("insert into Met set a = one(Person where name = 'p'), b = one(Person where name = 'q'); "
+                   "insert into Met set a = one(Person where name = 'q'), b = one(Person where name = 'p')", 2)
+        self.gives("select list(name from met) as f from Person where name = 'p'", [[["q", "q"]]])
+
+    def test_two_way_ends(self):
+        self.refuses("unsupported", "select a.name from Knows", "select since from Knows where b = one(Person where name = 'p')",
+                     "delete from Knows where a = one(Person where name = 'p')")
+        self.table(None, LEFT + "create table B (a references A, b references A, check (a != b), between a and b)")
+        self.works("update Knows set a = one(Person where name = 'r') where since = 0", 1)
+        self.gives("select first.since from paths(Knows, 1) where start.name = 't'", [[3]])
+
+    def test_two_way_unique(self):
+        self.refuses("unique_clash", "insert into Knows set a = one(Person where name = 'q'), b = one(Person where name = 'p')")
+        self.table("bad_rule", LEFT + "create table B (a references A unique, b references A, between a and b)",
+                   LEFT + "create table B (a references A, b references A, n int, unique (a, n), between a and b)")
+
+    def test_check_own_row(self):
+        self.table("bad_rule", LEFT + "create table B (a references A, check (a.n > 1))",
+                   LEFT + "create table B (n int, check (exists(A)))", LEFT + "create table B (n int check (n > count(A)))")
+        self.table(None, "create table B (n int, m int, check (n > m))")
+
+    def test_several_tables(self):
+        self.gives("select number from Item where about is null", [[3]])
+        self.gives("select number from Item where about = one(Post)", [[1]])
+        self.gives("select count(distinct about) as n from Item", [[2]])
+        self.gives("select count(*) as n from Item group by about order by n", [[1], [1], [1]])
+        self.works("update Item set about = one(Photo) where number = 1", 1)
+        self.refuses("unsupported", "select about.id from Item", "select number from Item where about.title = 'P'")
+
+    # Values
+
+    def test_text_takes_type(self):
+        self.gives("select number from Item where due = '2026-01-31' and status = 'done' and raw = '00FF'", [[3]])
+        self.gives("select number from Item where due = $d and customer = $c", [[3]], d="2026-01-31", c=BO)
+        self.works("update Item set data = '[1]' where number = 1", 1)
+        self.gives("select data from Item where number = 1", [[[1]]])
+        self.refuses("type_mismatch", "select number from Item where status = customer.name", "select number from Item where due = customer.name")
+        self.refuses("bad_value", "select number from Item where due = '2026-02-30'", "select number from Item where status = 'lost'",
+                     "select id from Customer where id = 'x' and false")
+
+    def test_text_numbers(self):
+        self.gives("select number from Item where qty = $a and price = $b", [[2]], a="1", b="9.50")
+        self.refuses("type_mismatch", "select number from Item where qty = '1'", "select number from Item where price = '9.50'")
+
+    def test_float_apart(self):
+        self.gives("select number from Item where rate > 0.15 and rate + 1 < $n order by number", [[2]], n=1.25)
+        self.refuses("type_mismatch", "select rate + qty as a from Item", "select number from Item where rate < price")
+
+    def test_float_finite(self):
+        self.refuses("number_overflow", "select $x * 10 as a from Item", "select sum($x) as a from Item", "update Item set rate = $x * -10 where true",
+                     "select sum(all $x from Item) as a from Post", x=1e308)
+        self.refuses("divide_by_zero", "select rate / 0 as a from Item")
+        self.works("update Item set rate = $x where number = 1; update Item set rate = rate * -0.0 where number = 2", 2, x=-0.0)
+        self.gives("select rate, $x as a from Item where number < 3", [[0.0, 0.0], [0.0, 0.0]], ["float", "float"], x=-0.0)
+
+    def test_decimal_size(self):
+        big = 2**96 - 1
+        self.gives(f"select {str(big)[:-2]}.{str(big)[-2:]} as a from Item limit 1", [[f"{str(big)[:-2]}.{str(big)[-2:]}"]], ["decimal(2)"])
+        self.refuses("number_overflow", f"select {str(big)[:-2]}.{str(big)[-2:]} + 0.01 as a from Item")
+
+    def test_decimal_places(self):
+        self.gives("select 1.5 + 1.25 as a, 1.25 - 1 as b, 1.5 * 1.25 as c, 5.00 / 2 as d from Item limit 1",
+                   [["2.75", "0.25", "1.875", "2.5"]], ["decimal(2)", "decimal(2)", "decimal(3)", "decimal"])
+        self.gives("select sum(price) as a, min(price) as b, max(price) as c, avg(price) as d from Item where number < 3",
+                   [["17.50", "8.00", "9.50", "8.75"]], ["decimal(2)", "decimal(2)", "decimal(2)", "decimal"])
+
+    def test_fits_by_value(self):
+        self.works("update Item set price = 1.250 where number = 1", 1)
+        self.gives("select price from Item where number = 1", [["1.25"]])
+        self.refuses("bad_value", "update Item set price = 1.255 where number = 1")
+        self.works("update Item set price = 3 where number = 1", 1)
+        self.refuses("type_mismatch", "update Item set qty = 3.0 where number = 1")
+
+    def test_exact_division(self):
+        self.gives("select 7 / 2 as a, 6 / 2 as b from Item limit 1", [["3.5", "3"]], ["decimal", "decimal"])
+        self.refuses("inexact", "select 1 / 3 as a from Item", "select avg(qty) as a from Item")
+
+    def test_float_total(self):
+        # The exact total of the three nearest floats rounds to 0.6. Adding them in order gives 0.6000000000000001.
+        self.gives("select sum(rate) as a from Item", [[0.6]], ["float"])
+
+    def test_sum_end_only(self):
+        self.works("update Item set order = 9223372036854775807 where number < 3; update Item set order = -9223372036854775807 where number = 3", 3)
+        self.gives("select sum(order) as a from Item", [["9223372036854775807"]])
+        self.refuses("number_overflow", "select sum(order) as a from Item where number < 3")
+
+    def test_json_opaque(self):
+        self.gives("select data from Item where data is not null", [[{"a": [1]}]])
+        self.refuses("type_mismatch", "select number from Item where data = '[1]'", "select number from Item order by data",
+                     "select count(*) as n from Item group by data", "select distinct data from Item")
+        self.table("bad_rule", "create table A (a json unique)")
+        self.refuses("bad_value", "update Item set data = 'null' where number = 1")
+
+    def test_json_exact(self):
+        for text in ('{"a": 1, "a": 1}', '[{"b": {"a": 1, "a": 2}}]', "[9223372036854775808]", "[0.12345678901234567890]",
+                     "[1e400]", "[1e-400]", "[1e-99999999999999999999]"):
+            self.refuses("bad_value", f"update Item set data = '{text}' where number = 1")
+            line = '{"ask": "update Item set data = $x where number = 1", "params": {"x": %s}}' % text
+            self.assertEqual(self.server.answer(line.encode())["error"]["code"], "bad_value", text)
+        self.works("update Item set data = '[9223372036854775807, 0.1, 1.50, 1e2]' where number = 1", 1)
+        self.gives("select data from Item where number = 1", [[[9223372036854775807, 0.1, 1.5, 100.0]]])
+
+    def test_bytes_hex(self):
+        self.works("update Item set raw = 'AB0f' where number = 1", 1)
+        self.gives("select raw from Item where number = 1", [["ab0f"]])
+        self.refuses("bad_value", "update Item set raw = 'abc' where number = 1", "update Item set raw = 'zz' where number = 1")
+
+    def test_time_digits(self):
+        self.works("update Item set clock = '09:30:00.123456', at = '2026-01-31T09:30:00.123456Z' where number = 1", 1)
+        self.gives("select clock, at from Item where number = 1", [["09:30:00.123456", "2026-01-31T09:30:00.123456Z"]])
+        self.refuses("bad_value", "update Item set clock = '09:30:00.1234567' where number = 1",
+                     "update Item set at = '2026-01-31T09:30:00.1234567Z' where number = 1")
+
+    def test_sortable(self):
+        for n, title in enumerate(["\uffff", "\U0001f600", "a", "B", "e\u0301", "\u00e9"]):
+            self.works(f"insert into Post set id = '{row_id(910 + n)}', title = $t", 1, t=title)
+        self.gives("select title from Post order by title", [["B"], ["P"], ["a"], ["e\u0301"], ["\u00e9"], ["\uffff"], ["\U0001f600"]])
+        self.gives("select max(title) as a, min(title) as b from Post", [["\U0001f600", "B"]])
+        self.gives("select number, status from Item where status < 'done' order by status desc", [[2, "paid"], [1, "open"]])
+        self.gives("select max(status) as a, min(flag) as b, max(flag) as c from Item", [["done", False, True]])
+        self.gives("select number from Item order by flag desc, number", [[2], [1], [3]])
+
+    def test_enum_apart(self):
+        self.works("create table Job (a enum('open', 'paid', 'done'), b enum('open', 'paid'), c enum('paid', 'open', 'done'))")
+        self.works("insert into Job set a = 'paid', b = 'paid', c = 'paid'", 1)
+        self.gives("select list(number from Item where status = j.a) as x from Job as j", [[[2]]])
+        self.refuses("type_mismatch", "select a from Job where a = b", "select a from Job where c != a", "select a from Job where a < c",
+                     "update Job set b = a where true", "select number from Item as i where exists(Job as j where j.b = i.status)")
+
+    # Conditions
+
+    def test_left_to_right(self):
+        self.gives("select number from Item where number != 1 and 6 / (number - 1) > 3", [[2]])
+        self.gives("select number from Item where number = 1 or 6 / (number - 1) > 3 order by number", [[1], [2]])
+        self.refuses("divide_by_zero", "select number from Item where 6 / (number - 1) > 3 and number != 1")
+
+    def test_null_parameter(self):
+        self.gives("select number from Item where order = $n", [], n=None)
+        self.gives("select number from Item where order != $n", [], n=None)
+        self.refuses("use_is_null", "select number from Item where order = null", "select number from Item where null != order")
+
+    def test_same_both_sides(self):
+        self.refuses("same_both_sides", "select number from Item where customer = customer", "select number from Item as i where i.qty < qty",
+                     "select number from Item where exists(tags where item = item)")
+
+    def test_own_names_first(self):
+        self.gives("select number from Item as word where exists(tags where word = 'x')", [[1]])
+        self.gives("select name from Customer where exists(items) order by email", [["Ana"], ["Ana"]])
+        self.works("create table items (n int)")
+        self.gives("select name from Customer where exists(items) order by email", [["Ana"], ["Ana"]])
+
+    def test_alias_names(self):
+        # Item has a field `qty` and a way back `tags`. Two small tables beside each other can share a name.
+        self.refuses("duplicate_name", "select number from Item as qty", "select number from Item as tags", "select number from Item as id",
+                     "select hops from paths(Road, 1) as hops", "select number from Item as i where exists(Tag as i)",
+                     "select number from Item as i where exists(Tag as x where exists(Post as i))",
+                     "select count(* from Tag as word) as n from Item")
+        self.gives("select count(* from Tag as x) as a, count(* from Post as x) as b from Photo as p", [[2, 1]])
+
+    def test_one_looks_first(self):
+        self.refuses("not_one", "select one(Item where number = 9).qty as a from Item where false",
+                     "update Item set qty = one(Item where number > 0).qty where false")
+        self.gives("select one(Customer as c where c = i.customer.boss).name as a from Item as i where i.customer.boss is not null", [["Ana"]])
+
+    # Totals, groups and lists
+
+    def test_other_totals(self):
+        self.gives("select sum(qty) as a, min(qty) as b, max(qty) as c, avg(qty) as d from Item where false", [[0, None, None, None]])
+        self.gives("select min(qty) as b, max(qty) as c, avg(qty) as d from Item where number < 3", [[1, 2, "1.5"]])
+
+    def test_dotted_total(self):
+        self.refuses("repeats", "select sum(item.qty) as a from Tag", "select avg(item.qty) as a from Tag",
+                     "select sum(item.qty from Tag) as a from Post")
+        self.gives("select sum(all item.qty) as a, max(item.qty) as b from Tag", [[4, 2]])
+        self.table(None, one := LEFT + "create table B (a references A unique)")
+        server = Server()
+        server.answer(json.dumps({"open": {"schema": one, "rows": {}}}).encode())
+        self.assertEqual(server.answer(b'{"ask": "select sum(a.n) as s from B", "params": {}}')["error"]["code"], "repeats")
+
+    def test_count_reference(self):
+        self.refuses("count_row", "select count(customer) as a from Item")
+        self.gives("select count(distinct customer) as a, count(*) as b from Item", [[2, 3]])
+
+    def test_count_table(self):
+        self.gives("select count(items where qty > 1) as a, count(* from items where qty > 1) as b, count(items) as c from Customer order by email",
+                   [[1, 1, 2], [1, 1, 1], [0, 0, 0]])
+        self.works("create table Met (a references Person, b references Person, between a and b inverse met)")
+        for a, b in ("pq", "qp", "pr"):
+            self.works(f"insert into Met set a = one(Person where name = '{a}'), b = one(Person where name = '{b}')", 1)
+        # p met q twice and r once.
+        self.gives("select count(met) as a, count(distinct met) as b, count(distinct met as m where m.name = 'q') as c, count(distinct Met) as d "
+                   "from Person where name = 'p'", [[3, 2, 1, 3]])
+        self.refuses("syntax", "select count(* where true) as a from Item", "select count(* as x) as a from Item", "select count(distinct *) as a from Item")
+
+    def test_missing_group(self):
+        self.gives("select order, count(*) as n from Item group by order order by order", [[5, 1], [None, 2]])
+        self.gives("select distinct order from Item order by order", [[5], [None]])
+
+    def test_group_expression(self):
+        self.gives("select qty > 1 as big, count(*) as n from Item group by qty > 1 order by big", [[False, 1], [True, 2]])
+        self.refuses("not_fixed", "select qty > 2 as big from Item group by qty > 1")
+
+    def test_having_needs_group(self):
+        self.refuses("having_needs_group", "select number from Item having number > 1")
+        self.gives("select count(*) as n from Item having count(*) > 5", [])
+        self.gives("select customer.email from Item group by customer having count(*) > 1", [["ana"]])
+
+    def test_having_first(self):
+        self.gives("select 1 / (count(*) - 1) as a from Item group by customer having count(*) > 1", [["1"]])
+        self.refuses("divide_by_zero", "select 1 / (count(*) - 1) as a from Item group by customer")
+
+    def test_errors_before_limit(self):
+        self.refuses("divide_by_zero", "select 1 / (number - 3) as a from Item order by number limit 1")
+
+    def test_output_name_wins(self):
+        self.gives("select number, 0 - number as qty from Item order by qty", [[3, -3], [2, -2], [1, -1]])
+        # The heading here is `id`, so these sort by the boss's ID and not the customer's.
+        self.gives("select boss.id from Customer where boss is null or email = 'cy' order by id", [[ANA], [None]])
+        self.refuses("unknown_field", "select qty + 1 as more from Item where more > 1", "select qty + 1 as more from Item group by more")
+
+    def test_no_positions(self):
+        self.refuses("bad_sort", "select number from Item order by 1", "select count(*) as n from Item group by 1")
+
+    def test_limit_forms(self):
+        self.gives("select number from Item order by number limit $n offset 1", [[2]], n=1)
+        self.gives("select count(*) as n from paths(Road, $n)", [[5]], n=1)
+        self.refuses("syntax", "select number from Item limit 1 + 1", "select number from Item offset number", "select hops from paths(Road, 1 + 1)")
+        self.refuses("bad_count", "select number from Item limit -1", "select number from Item limit 1.5")
+
+    def test_list_only_tail(self):
+        self.gives("select list(number from items order by number desc limit 1 offset 1) as a from Customer where email = 'ana'", [[[1]]])
+        self.refuses("syntax", *(f"select number from Item where {small} is null" for small in
+                                 ("one(Item order by number)", "exists(Item limit 1)", "count(Item limit 1)", "sum(qty from Item order by qty)",
+                                  "max(qty from Item offset 1)")))
+
+    def test_list_distinct(self):
+        self.gives("select list(distinct price from Item order by price desc) as a from Post", [[["9.50", "8.00"]]])
+        self.gives("select list(distinct order from Item order by order) as a from Post", [[[5, None]]])
+        self.refuses("distinct_order", "select list(distinct price from Item order by number) as a from Post",
+                     "select distinct price from Item order by number")
+
+    def test_list_opaque(self):
+        lists = "list(word from tags)"
+        self.refuses("type_mismatch", f"select number from Item where {lists} = {lists.replace('tags', 'Tag')}", f"select number from Item order by {lists}",
+                     f"select count(*) as n from Item group by {lists}", f"select distinct {lists} as a from Item",
+                     f"select count(distinct {lists}) as a from Item")
+
+    # Graph sources
+
+    def test_cost_rule(self):
+        self.works("select hops from cheapest(Road, cost)")
+        self.refuses("bad_cost", "select hops from cheapest(Road, toll)", "select hops from cheapest(Knows, since)")
+        # -1 is the most a whole number can be more than and still never be negative.
+        rules = [("cost > -1", True), ("0 <= cost", True), ("-1 < cost", True), ("cost > -2", False), ("-2 < cost", False),
+                           ("cost >= -1", False), ("cost != -1", False), ("cost >= 0 or cost = 5", False), ("cost < 9", False)]
+        for i, (rule, fine) in enumerate(rules):
+            for where, field in [("Beside", f"cost int check ({rule})"), ("Alone", f"cost int, check ({rule})")]:
+                table = f"{where}{i}"
+                self.works(f"create table {table} (a references Person, b references Person, {field}, from a to b)")
+                if fine:
+                    self.works(f"select hops from cheapest({table}, cost)")
+                else:
+                    self.refuses("bad_cost", f"select hops from cheapest({table}, cost)")
+
+    def test_cost_overflow(self):
+        self.works("update Road set cost = 9223372036854775807 where number > 3", 2)
+        # Even the least way from q to p is too much now.
+        self.refuses("number_overflow", "select hops from cheapest(Road, cost)")
+        self.works("update Road set cost = 5 where number = 4; update Road set cost = 9223372036854775797 where number = 5", 2)
+        # The least p to p is 5 + 5 + 9223372036854775797, which is the largest int. Every dearer way round is ignored.
+        self.gives("select distinct hops from cheapest(Road, cost) where start.name = 'p' and end.name = 'p' order by hops", [[3], [4]])
+
+    def test_steps_from_one(self):
+        self.refuses("bad_count", "select hops from paths(Road, 0)")
+        self.refuses("bad_count", "select hops from paths(Road, $n)", n=0)
+
+    def test_two_way_loop(self):
+        self.gives("select count(*) as n from paths(Knows, 1) where start.name = 't'", [[1]])
+        self.gives("select count(*) as n from paths(Knows, 1)", [[7]])
+
+    # Changes
+
+    def test_row_rules_now(self):
+        self.refuses("check_failed", "update Item set qty = 0 where number = 1; update Item set qty = 5 where number = 1")
+        self.refuses("needs_value", "insert into Post set id = $i; update Post set title = 'x' where true", i=row_id(920))
+        self.works("update Item set number = 2 where number = 1; update Item set number = 1 where status = 'paid'", 2)
+
+    def test_cascade_now(self):
+        # A reference to several tables cascades too, and only from the row it names. This Post and Photo share an ID.
+        self.works("create table Pin (about references Post | Photo on delete cascade, n int)")
+        self.works("insert into Pin set about = one(Post), n = 1; insert into Pin set about = one(Photo), n = 2; delete from Post where true", 3)
+        self.gives("select n from Pin", [[2]])
+        self.works("delete from Item where number = 1; insert into Post set title = 'n'", 2)
+        self.gives("select count(*) as n from Tag", [[0]])
+        self.gives("delete from Photo where true; select number from Item where about is null order by number", [[2], [3]])
+
+    def test_blocked_at_end(self):
+        self.refuses("delete_blocked", "delete from Customer where email = 'bo'")
+        self.works("delete from Customer where email = 'bo'; delete from Item where number = 3", 2)
+
+    def test_count_changed(self):
+        self.works("delete from Item where number = 1", 1)          # Its two tags went as well.
+        self.works("delete from Photo where true", 1)               # Item 2 was changed as well.
+        self.works("update Item set qty = qty where true", 2)       # Matched, though nothing is different.
+
+    def test_set_by_id(self):
+        self.works("create table Pair (other references Pair)")
+        self.works("insert into Pair set id = $a, other = $b; insert into Pair set id = $b, other = $a", 2, a=row_id(930), b=row_id(931))
+        self.gives("select id, other.id as other from Pair order by id", [[row_id(930), row_id(931)], [row_id(931), row_id(930)]])
+        self.refuses("missing_row", "insert into Pair set other = $a", a=row_id(999))
+        # The one Post and the one Photo have the same ID, so only its table can tell them apart.
+        self.works("update Item set about = one(Photo).id where number = 1; update Item set about = one(Post).id where number = 2", 2)
+        self.gives("select number from Item where about = one(Photo)", [[1]])
+        self.gives("select number from Item where about = one(Post)", [[2]])
+        self.refuses("type_mismatch", "update Item set about = one(Customer where email = 'bo').id where true",
+                     f"update Item set about = '{row_id(10)}' where true")
+
+    # Headings
+
+    def test_heading_text(self):
+        reply = self.ask("select number, customer.name, qty +  1, sum(1 from tags), one(Post).title from Item limit 1")
+        self.assertEqual([h for h, _ in reply["columns"]], ["number", "name", "qty +  1", "sum(1 from tags)", "title"])
+
+    def test_every_reading_has_a_test(self):
+        tested = {name[5:].replace("_", "-") for name in dir(self) if name.startswith("test_")} - {"every-reading-has-a-test"}
+        self.assertEqual(tested, set(known_readings()))
+
+
+del Case      # Or its own tests would run here again.
+
+if __name__ == "__main__":
+    unittest.main()

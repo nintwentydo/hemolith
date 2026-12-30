@@ -1,0 +1,494 @@
+namespace hemolith.query
+
+/// Writes a request as query text. Reading it back gives an equal request.
+///
+/// Keywords are in lower case, brackets are only where the meaning needs them, and each statement
+/// starts on a new line.
+pub fn print(request: Request) -> str {
+    let out = std.text.with_capacity(request.exprs.len() * 12 + 64)
+    for i in 0..request.statements.len() {
+        if i > 0 { out.push(";\n") }
+        put_statement(mut out, request, request.statements[i])
+    }
+    out
+}
+
+/// Writes one expression of a request as query text.
+pub fn print_expr(request: Request, id: ExprId) -> str {
+    let out: str = ""
+    put_expr(mut out, request, id, OR)
+    out
+}
+
+/// Writes one statement of a request as query text, without a `;`.
+pub fn print_statement(request: Request, statement: Statement) -> str {
+    let out: str = ""
+    put_statement(mut out, request, statement)
+    out
+}
+
+priv fn put_statement(mut out: str, r: Request, statement: Statement) {
+    match statement {
+        .Select(select) => put_select(mut out, r, select),
+        .Insert { table, sets } => {
+            out.push("insert into ")
+            out.push(table.text)
+            put_sets(mut out, r, sets)
+        },
+        .Update { one, table, sets, filter } => {
+            out.push(if one { "update one " } else { "update " })
+            out.push(table.text)
+            put_sets(mut out, r, sets)
+            put_clause(mut out, r, " where ", .Some(filter))
+        },
+        .Delete { one, table, filter } => {
+            out.push(if one { "delete one from " } else { "delete from " })
+            out.push(table.text)
+            put_clause(mut out, r, " where ", .Some(filter))
+        },
+        .CreateTable(table) => put_create_table(mut out, r, table),
+        .AlterTable { table, changes } => put_alter_table(mut out, r, table, changes),
+        .DropTable { table, with_data } => {
+            out.push("drop table ")
+            out.push(table.text)
+            if with_data { out.push(" with data") }
+        },
+        .CreateIndex { name, table, fields } => {
+            out.push("create index ")
+            if name is .Some(own) {
+                out.push(own.text)
+                out.push(" ")
+            }
+            out.push("on ")
+            put_indexed(mut out, table, fields)
+        },
+        .DropIndex(.Named(name)) => put_words(mut out, "drop index ", name),
+        .DropIndex(.On { table, fields }) => {
+            out.push("drop index on ")
+            put_indexed(mut out, table, fields)
+        },
+        .CreateType { name, values } => {
+            put_words(mut out, "create type ", name)
+            out.push(" as ")
+            put_enum(mut out, values)
+        },
+        .AlterType { name, change } => {
+            put_words(mut out, "alter type ", name)
+            match change {
+                .Rename(to) => put_words(mut out, " rename to ", to),
+                .Value(value) => put_value_change(mut out, value),
+            }
+        },
+        .DropType { name } => put_words(mut out, "drop type ", name),
+    }
+}
+
+priv fn put_select(mut out: str, r: Request, select: Select) {
+    out.push(if select.distinct { "select distinct " } else { "select " })
+    for i in 0..select.columns.len() {
+        if i > 0 { out.push(", ") }
+        put_expr(mut out, r, select.columns[i].value, OR)
+        put_alias(mut out, select.columns[i].alias)
+    }
+    out.push(" from ")
+    put_source(mut out, select.from)
+    put_alias(mut out, select.alias)
+    put_clause(mut out, r, " where ", select.filter)
+    if select.group.len() > 0 {
+        out.push(" group by ")
+        put_exprs(mut out, r, select.group)
+    }
+    put_clause(mut out, r, " having ", select.having)
+    put_tail(mut out, r, select.order, select.limit, select.offset)
+}
+
+priv fn put_source(mut out: str, source: Source) {
+    match source {
+        .Table(name) => out.push(name.text),
+        .Paths { table, steps } => {
+            out.push("paths(")
+            out.push(table.text)
+            out.push(", ")
+            put_whole(mut out, steps)
+            out.push(")")
+        },
+        .Reachable(name) => {
+            out.push("reachable(")
+            out.push(name.text)
+            out.push(")")
+        },
+        .Shortest(name) => {
+            out.push("shortest(")
+            out.push(name.text)
+            out.push(")")
+        },
+        .Cheapest { table, cost } => {
+            out.push("cheapest(")
+            out.push(table.text)
+            out.push(", ")
+            out.push(cost.text)
+            out.push(")")
+        },
+    }
+}
+
+priv fn put_sets(mut out: str, r: Request, sets: Vec<Assignment>) {
+    out.push(" set ")
+    for i in 0..sets.len() {
+        if i > 0 { out.push(", ") }
+        out.push(sets[i].field.text)
+        out.push(" = ")
+        put_expr(mut out, r, sets[i].value, OR)
+    }
+}
+
+priv fn put_alias(mut out: str, alias: Option<Name>) {
+    if alias is .Some(name) {
+        out.push(" as ")
+        out.push(name.text)
+    }
+}
+
+priv fn put_clause(mut out: str, r: Request, word: str, expr: Option<ExprId>) {
+    if expr is .Some(id) {
+        out.push(word)
+        put_expr(mut out, r, id, OR)
+    }
+}
+
+priv fn put_tail(mut out: str, r: Request, order: Order, limit: Option<Whole>, offset: Option<Whole>) {
+    if order.len() > 0 {
+        out.push(" order by ")
+        let keys = r.order(order)
+        for i in 0..keys.len() {
+            if i > 0 { out.push(", ") }
+            put_expr(mut out, r, keys[i].value, OR)
+            if keys[i].descending { out.push(" desc") }
+        }
+    }
+    if limit is .Some(count) {
+        out.push(" limit ")
+        put_whole(mut out, count)
+    }
+    if offset is .Some(count) {
+        out.push(" offset ")
+        put_whole(mut out, count)
+    }
+}
+
+priv fn put_whole(mut out: str, whole: Whole) {
+    match whole {
+        .Number(n) => std.text.push_u64(mut out, n),
+        .Parameter(name) => {
+            out.push("$$")
+            out.push(name.text)
+        },
+    }
+}
+
+priv fn put_exprs(mut out: str, r: Request, list: ExprList) {
+    let ids = r.list(list)
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        put_expr(mut out, r, ids[i], OR)
+    }
+}
+
+priv fn put_path(mut out: str, r: Request, path: Path) {
+    let names = r.path(path)
+    for i in 0..names.len() {
+        if i > 0 { out.push(".") }
+        out.push(names[i].text)
+    }
+}
+
+/// `(a, b)`.
+priv fn put_names(mut out: str, names: Vec<Name>) {
+    out.push("(")
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push(names[i].text)
+    }
+    out.push(")")
+}
+
+/// How tightly an expression's outermost operator holds, as in [[expression]].
+priv fn level_of(expr: Expr) -> u8 {
+    match expr {
+        .Or(_) => OR,
+        .And(_) => AND,
+        .Not(_) => NOT,
+        .Compare { .. } | .IsNull { .. } => COMPARE,
+        .Math { op, .. } => math_level(op),
+        .Negate(_) => NEGATE,
+        _ => WHOLE,
+    }
+}
+
+priv fn math_level(op: MathOp) -> u8 { if op is .Add | .Subtract { ADD } else { MULTIPLY } }
+
+/// Writes an expression, with brackets if it holds less tightly than `min`. It goes as deep as the
+/// expression does, which is at most [[MAX_DEPTH]].
+priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
+    let expr = r.expr(id)
+    let level = level_of(expr)
+    if level < min { out.push("(") }
+    match expr {
+        .Literal(literal) => put_literal(mut out, literal),
+        .Parameter(name) => {
+            out.push("$$")
+            out.push(name.text)
+        },
+        .Field(path) => put_path(mut out, r, path),
+        .Negate(value) => put_negate(mut out, r, value),
+        .Math { op, left, right } => {
+            put_expr(mut out, r, left, level)
+            out.push(math_sign(op))
+            put_expr(mut out, r, right, level + 1)
+        },
+        .Compare { op, left, right } => {
+            put_expr(mut out, r, left, ADD)
+            out.push(compare_sign(op))
+            put_expr(mut out, r, right, ADD)
+        },
+        .IsNull { value, negated } => {
+            put_expr(mut out, r, value, ADD)
+            out.push(if negated { " is not null" } else { " is null" })
+        },
+        .Not(value) => {
+            out.push("not ")
+            put_expr(mut out, r, value, NOT)
+        },
+        .And(list) => put_run(mut out, r, list, " and ", NOT),
+        .Or(list) => put_run(mut out, r, list, " or ", AND),
+        .Now => out.push("now()"),
+        .Exists(rows) => {
+            out.push("exists(")
+            put_rows(mut out, r, rows)
+            out.push(")")
+        },
+        .One { rows, path } => {
+            out.push("one(")
+            put_rows(mut out, r, rows)
+            out.push(")")
+            if path.len() > 0 {
+                out.push(".")
+                put_path(mut out, r, path)
+            }
+        },
+        .CountAll => out.push("count(*)"),
+        .CountRows { distinct, from } => {
+            // The short form needs a `where`, and has no room for another name.
+            let short = distinct || (from.rows.filter.is_some() && from.rows.alias.is_none())
+            out.push(if distinct { "count(distinct " } else if short { "count(" } else { "count(* from " })
+            put_sorted_rows(mut out, r, from)
+            out.push(")")
+        },
+        .Total { of, repeats, value, from } => {
+            out.push(total_name(of))
+            out.push(match repeats {
+                .Any => "(",
+                .All => "(all ",
+                .Distinct => "(distinct ",
+            })
+            put_expr(mut out, r, value, OR)
+            if from is .Some(rows) {
+                out.push(" from ")
+                put_sorted_rows(mut out, r, rows)
+            }
+            out.push(")")
+        },
+        .List { distinct, values, from } => {
+            out.push(if distinct { "list(distinct " } else { "list(" })
+            put_exprs(mut out, r, values)
+            out.push(" from ")
+            put_sorted_rows(mut out, r, from)
+            out.push(")")
+        },
+    }
+    if level < min { out.push(")") }
+}
+
+/// `-x`. Two minus signs together would start a comment, so there's a space between them, and
+/// `-(5)` keeps its brackets because `-5` is a different tree.
+priv fn put_negate(mut out: str, r: Request, value: ExprId) {
+    out.push("-")
+    match r.expr(value) {
+        .Literal(.Int(n)) => put_after_minus(mut out, r, value, n < 0),
+        .Literal(.Decimal(d)) => put_after_minus(mut out, r, value, d.text.starts_with("-")),
+        .Literal(.Float(x)) => put_after_minus(mut out, r, value, x < 0.0),
+        .Negate(_) => put_after_minus(mut out, r, value, true),
+        _ => put_expr(mut out, r, value, NEGATE),
+    }
+}
+
+priv fn put_after_minus(mut out: str, r: Request, value: ExprId, has_minus: bool) {
+    out.push(if has_minus { " " } else { "(" })
+    put_expr(mut out, r, value, NEGATE)
+    if !has_minus { out.push(")") }
+}
+
+priv fn put_run(mut out: str, r: Request, list: ExprList, word: str, min: u8) {
+    let ids = r.list(list)
+    for i in 0..ids.len() {
+        if i > 0 { out.push(word) }
+        put_expr(mut out, r, ids[i], min)
+    }
+}
+
+priv fn put_rows(mut out: str, r: Request, rows: Rows) {
+    put_path(mut out, r, rows.path)
+    put_alias(mut out, rows.alias)
+    put_clause(mut out, r, " where ", rows.filter)
+}
+
+priv fn put_sorted_rows(mut out: str, r: Request, from: SortedRows) {
+    put_rows(mut out, r, from.rows)
+    put_tail(mut out, r, from.order, from.limit, from.offset)
+}
+
+priv fn math_sign(op: MathOp) -> str {
+    match op {
+        .Add => " + ",
+        .Subtract => " - ",
+        .Multiply => " * ",
+        .Divide => " / ",
+    }
+}
+
+priv fn compare_sign(op: CompareOp) -> str {
+    match op {
+        .Equal => " = ",
+        .NotEqual => " != ",
+        .Less => " < ",
+        .LessEqual => " <= ",
+        .Greater => " > ",
+        .GreaterEqual => " >= ",
+    }
+}
+
+priv fn total_name(of: TotalKind) -> str {
+    match of {
+        .Count => "count",
+        .Sum => "sum",
+        .Min => "min",
+        .Max => "max",
+        .Avg => "avg",
+    }
+}
+
+priv fn put_text(mut out: str, text: str) {
+    out.push("'")
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len() {
+        let quote = bytes.find_byte(from, bytes.len(), '\'')
+        out.push(text[from..quote])
+        if quote < bytes.len() { out.push("''") }
+        from = quote + 1
+    }
+    out.push("'")
+}
+
+priv fn put_literal(mut out: str, literal: Literal) {
+    match literal {
+        .Null => out.push("null"),
+        .Bool(value) => out.push(if value { "true" } else { "false" }),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Decimal(d) => out.push(d.text),
+        .Float(x) => put_float(mut out, x),
+        .Text(text) => put_text(mut out, text),
+        .Date(date) => {
+            out.push("date '")
+            put_date(mut out, date)
+            out.push("'")
+        },
+        .Time(time) => {
+            out.push("time '")
+            let seconds = time.hour.to_u64() * 3600 + time.minute.to_u64() * 60 + time.second.to_u64()
+            put_clock(mut out, seconds, time.nano.to_u64() / 1000)
+            out.push("'")
+        },
+        .Timestamp { micros } => {
+            out.push("timestamp '")
+            put_moment(mut out, micros)
+            out.push("'")
+        },
+        .Bytes(bytes) => {
+            out.push("bytes '")
+            for b in bytes { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+            out.push("'")
+        },
+        .Json(text) => {
+            out.push("json ")
+            put_text(mut out, text)
+        },
+        .Uuid { high, low } => {
+            out.push("uuid '")
+            std.text.push_hex_u64(mut out, high >> 32, 8)
+            out.push("-")
+            std.text.push_hex_u64(mut out, (high >> 16) & 0xffff, 4)
+            out.push("-")
+            std.text.push_hex_u64(mut out, high & 0xffff, 4)
+            out.push("-")
+            std.text.push_hex_u64(mut out, low >> 48, 4)
+            out.push("-")
+            std.text.push_hex_u64(mut out, low & 0xffff_ffff_ffff, 12)
+            out.push("'")
+        },
+    }
+}
+
+/// The shortest digits that give the same float, always with an exponent. Without one, reading it
+/// back would give a decimal.
+priv fn put_float(mut out: str, x: f64) {
+    let start = out.len()
+    out.push_f64_shortest_compact(x)
+    let written: view str = out[start..]
+    let has_exponent = written.contains("e")
+    if !has_exponent { out.push("e0") }
+}
+
+priv fn put_digits(mut out: str, n: u64, width: u64) { std.text.push_u64_pad_start(mut out, n, width, std.text.Char(48)) }
+
+priv fn put_date(mut out: str, date: std.time.Date) {
+    put_digits(mut out, date.year.to_u64(), 4)
+    out.push("-")
+    put_digits(mut out, date.month.to_u64(), 2)
+    out.push("-")
+    put_digits(mut out, date.day.to_u64(), 2)
+}
+
+/// `09:30:00`, and as much of a fraction as it needs, from the seconds since midnight.
+priv fn put_clock(mut out: str, seconds: u64, fraction: u64) {
+    put_digits(mut out, seconds / 3600, 2)
+    out.push(":")
+    put_digits(mut out, seconds / 60 % 60, 2)
+    out.push(":")
+    put_digits(mut out, seconds % 60, 2)
+    let micros = fraction
+    if micros == 0 { return }
+    let width: u64 = 6
+    while micros % 10 == 0 {
+        micros = micros / 10
+        width -= 1
+    }
+    out.push(".")
+    put_digits(mut out, micros, width)
+}
+
+/// A moment in UTC, such as `2026-12-30T22:30:00Z`.
+priv fn put_moment(mut out: str, micros: i64) {
+    // Division rounds towards zero, so a moment before 1970 needs the day before.
+    let day = micros / DAY_MICROS
+    let rest = micros % DAY_MICROS
+    if rest < 0 {
+        day -= 1
+        rest += DAY_MICROS
+    }
+    let seconds = (rest / 1_000_000).to_u64()
+    put_date(mut out, std.time.civil_from_days(day))
+    out.push("T")
+    put_clock(mut out, seconds, (rest % 1_000_000).to_u64())
+    out.push("Z")
+}

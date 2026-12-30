@@ -1,0 +1,880 @@
+namespace hemolith.query
+
+// What's wrong when the next token doesn't fit. All of this only runs once a request has failed.
+
+/// The next token isn't what has to be here. `expected` says what is, for a sentence, and `wanted`
+/// is any keywords the token might be a misspelling of.
+@cold
+priv fn unexpected(mut p: Parser, expected: str, wanted: [Word]) -> Stop {
+    if at_end(p) { return stopped_early(mut p, "Write $expected next.") }
+    if at_kind(p, .Close) && p.brackets.is_empty() { return extra_bracket(mut p) }
+    if recognised(mut p, wanted) is .Some(found) { return found }
+    let token = peek(p)
+    let text = shown(p, token)
+    stop(mut p, .Expected, span_of(token), "Write $expected here, not $text.", .None)
+}
+
+/// The request or statement ends too soon. Points at the bracket if one is still open, and at the
+/// last thing written if not, because there's nothing to show after it.
+@cold
+priv fn stopped_early(mut p: Parser, move next: str) -> Stop {
+    if !p.brackets.is_empty() { return unclosed_bracket(mut p) }
+    let last = previous(p)
+    let text = shown(p, last)
+    stop(mut p, .Expected, span_of(last), "The statement stops after $text. $next", .None)
+}
+
+@cold
+priv fn unclosed_bracket(mut p: Parser) -> Stop {
+    let open = p.brackets[p.brackets.len() - 1]
+    stop(mut p, .UnclosedBracket, span_of(open), "This bracket is never closed. Add a ).", .None)
+}
+
+@cold
+priv fn extra_bracket(mut p: Parser) -> Stop {
+    let steps: u64 = 0
+    while look(p, steps + 1).kind == .Close { steps += 1 }
+    let span = joined(span_of(peek(p)), span_of(look(p, steps)))
+    let message = if steps == 0 { "This bracket doesn't close anything. Take it out." } else { "These brackets don't close anything. Take them out." }
+    stop(mut p, .ExtraBracket, span, message, .Some(""))
+}
+
+@cold
+priv fn too_deep(mut p: Parser) -> Stop {
+    let token = previous(p)
+    stop(mut p, .TooDeep, span_of(token), "This expression is nested too deeply. The most is $MAX_DEPTH levels. A long run of and or or counts once, so use those where you can.", .None)
+}
+
+/// Something other than `)` or an operator inside brackets.
+@cold
+priv fn not_closed(mut p: Parser, expected: str) -> Stop {
+    let word = peek(p).word
+    if at_end(p) || word is .Select | .From | .Where | .Having { return unclosed_bracket(mut p) }
+    if (word is .Order | .Group && look(p, 1).word == .By) || (word is .Limit | .Offset && look(p, 1).kind is .Integer | .Parameter) {
+        return unclosed_bracket(mut p)
+    }
+    unexpected(mut p, expected, [.And, .Or, .Is, .From, .Where, .Order, .Limit, .Offset, .As, .Asc, .Desc])
+}
+
+/// What's wrong if the last thing read is a comma with nothing after it, or with another one after it.
+@cold
+priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
+    let last = previous(p)
+    if last.kind != .Comma || p.at == 0 { return .None }
+    let more: u64 = 0
+    while look(p, more).kind == .Comma { more += 1 }
+    let next = look(p, more)
+    let closes = next.kind is .Close | .End | .Semicolon || next.word is .From | .Where | .Having
+        || (next.word is .Order | .Group && look(p, more + 1).word == .By)
+    if !closes && more == 0 { return .None }
+    // In `a,, b` one of them has to stay.
+    let extra = if closes { more } else { more - 1 }
+    let span = if extra > 0 { joined(span_of(last), span_of(look(p, extra - 1))) } else { span_of(last) }
+    let message = if extra > 0 { "Nothing comes after these commas. Take them out." } else { "Nothing comes after this comma. Take it out." }
+    .Some(stop(mut p, .TrailingComma, span, message, .Some("")))
+}
+
+/// A name has to be here, and what's here can't be one. `what` is what it names, such as `the name
+/// of a table`.
+@cold
+priv fn no_name(mut p: Parser, what: str) -> Stop {
+    if trailing_comma(mut p) is .Some(found) { return found }
+    if at_end(p) { return stopped_early(mut p, "Write $what next.") }
+    let token = peek(p)
+    let text = shown(p, token)
+    match token.kind {
+        .Star => {
+            if previous(p).kind == .Dot { return select_star(mut p) }
+            stop(mut p, .Expected, span_of(token), "Write $what here, not *.", .None)
+        },
+        .Text => {
+            let inside = unquote(p, token)
+            if is_legal_name(inside) { return stop(mut p, .WrongQuotes, span_of(token), "Write $what here. Names don't need quotes.", .Some(inside)) }
+            stop(mut p, .WrongQuotes, span_of(token), "Write $what here, not text.", .None)
+        },
+        .Quoted => wrong_quotes(mut p, .Name),
+        .Parameter | .Marked => stop(mut p, .BadParameter, span_of(token), "Write $what here. A parameter holds a value, so it can't be a name.", .None),
+        .Word => stop(mut p, .ReservedWord, span_of(token), "Write $what here. $text can't be a name because it's a keyword.", .None),
+        _ => stop(mut p, .Expected, span_of(token), "Write $what here, not $text.", .None),
+    }
+}
+
+/// Nothing an expression can start with.
+@cold
+priv fn no_expression(mut p: Parser) -> Stop {
+    if trailing_comma(mut p) is .Some(found) { return found }
+    if at_end(p) { return stopped_early(mut p, "Write a value next.") }
+    let token = peek(p)
+    let text = shown(p, token)
+    match token.kind {
+        .Star => return select_star(mut p),
+        .Close => {
+            if p.brackets.is_empty() { return extra_bracket(mut p) }
+            return stop(mut p, .Expected, span_of(token), "Write a value before this bracket.", .None)
+        },
+        .Quoted => {
+            // Text fits after `=` or another comparison, and in a default, which can't use a field.
+            let last = previous(p)
+            let is_text = last.kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual || last.word == .Default
+            return wrong_quotes(mut p, if is_text { .Text } else { .Either })
+        },
+        .Marked => return other_parameter(mut p, true),
+        .Word => (),
+        _ => return stop(mut p, .Expected, span_of(token), "Write a value here, not $text.", .None),
+    }
+    match token.word {
+        .Select => nested_select(mut p),
+        .Distinct | .All => stop(mut p, .BadFunctionUse, span_of(token), "$text goes straight after select, or first inside a total such as count($text customer).", .None),
+        .From | .Where | .Having | .And | .Or | .Is | .As | .Between => stop(mut p, .Expected, span_of(token), "Write a value before $text.", .None),
+        _ => stop(mut p, .ReservedWord, span_of(token), "Write a value here. $text can't be a field's name because it's a keyword.", .None),
+    }
+}
+
+@cold
+priv fn select_star(mut p: Parser) -> Stop {
+    let star = peek(p)
+    let span = span_of(star)
+    // `T.*` arrives as a name, a dot and a star.
+    if previous(p).kind == .Dot && p.at >= 2 { span.start = p.tokens[p.at - 2].start }
+    stop(mut p, .SelectStar, span, "Name the fields you want. * only works in count(*).", .None)
+}
+
+@cold
+priv fn nested_select(mut p: Parser) -> Stop {
+    let at = if at_kind(p, .Open) { look(p, 1) } else { peek(p) }
+    stop(mut p, .NotSupported, span_of(at), "A select can't go inside another one. Use exists(Table where ...), one(Table where ...), or a total such as sum(cost from departures).", .None)
+}
+
+/// A second comparison straight after the first, as in `a < b < c`.
+@cold
+priv fn chained(mut p: Parser, first: Parsed) -> Stop {
+    let token = peek(p)
+    let is_order = token.kind is .Less | .LessEqual | .Greater | .GreaterEqual
+    let first_is_order = p.request.exprs[first.id.at.to_u64()] is .Compare { op, .. } && op is .Less | .LessEqual | .Greater | .GreaterEqual
+    if is_order && first_is_order {
+        // `not a < b < c` can't just gain an `and`, because the `not` would only reach the first half.
+        let under_not = word_before(p, first.span.start) == .Not
+        let sign = shown(p, token)
+        let middle: Option<str> = if under_not { .None } else { written(p, last_side(p)) }
+        let fix: Option<str> = if middle is .Some(text) { .Some("and $text $sign") } else { .None }
+        return stop(mut p, .ComparisonChain, span_of(token), "Comparisons can't be chained. Compare twice and join them with and.", move fix)
+    }
+    // `a = b is null` and `a < b = c` ask about the first answer. `a = b = c` could mean that too, or
+    // that all three are equal, so only the writer knows.
+    let asks_first = token.word == .Is || (!is_order && (first_is_order || p.request.exprs[first.id.at.to_u64()] is .IsNull { .. }))
+    let whole = written(p, first.span)
+    let fix: Option<str> = if whole is .Some(text) { if asks_first { .Some("($text)") } else { .None } } else { .None }
+    stop(mut p, .ComparisonChain, first.span, "Comparisons can't be chained. Put brackets around one, or join two with and.", move fix)
+}
+
+/// The word before what starts at `start`, or `Name` if there isn't a keyword there.
+@cold
+priv fn word_before(p: Parser, start: u32) -> Word {
+    let i = p.at
+    while i > 0 && p.tokens[i].start > start { i -= 1 }
+    if i == 0 { .Name } else { p.tokens[i - 1].word }
+}
+
+/// The right side of the comparison that ends just before the next token, with any brackets.
+@cold
+priv fn last_side(p: Parser) -> Span {
+    let depth: u64 = 0
+    let i = p.at
+    while i > 1 {
+        let token = p.tokens[i - 1]
+        if token.kind == .Close { depth += 1 }
+        if token.kind == .Open && depth > 0 { depth -= 1 }
+        if depth == 0 && token.kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual { break }
+        i -= 1
+    }
+    joined(span_of(p.tokens[i]), span_of(previous(p)))
+}
+
+@cold
+priv fn compared_with_null(mut p: Parser, op: CompareOp, sign: Token, left: Parsed, right: Parsed) -> Stop {
+    let span = if is_null(p, right) { joined(span_of(sign), right.span) } else { joined(left.span, right.span) }
+    if !(op is .Equal | .NotEqual) {
+        return stop(mut p, .NullComparison, span, "A missing value isn't more or less than anything, so this never matches. To find missing values, use is null.", .None)
+    }
+    let ask = if op == .NotEqual { "is not null" } else { "is null" }
+    let message = "A missing value isn't equal to anything, or different from it, so this never matches. Use $ask."
+    if is_null(p, right) { return stop(mut p, .NullComparison, span, message, .Some(ask)) }
+    let fix: Option<str> = if written(p, right.span) is .Some(text) { .Some("$text $ask") } else { .None }
+    stop(mut p, .NullComparison, span, message, move fix)
+}
+
+/// `is` without `null` after it. `value` is what comes before the `is`.
+@cold
+priv fn bad_is(mut p: Parser, value: Parsed, is: Token, negated: bool) -> Stop {
+    let token = peek(p)
+    if at_end(p) { return stopped_early(mut p, "Write null next.") }
+    let span = joined(span_of(is), span_of(token))
+    let text = lower(p, token)
+    if other_test(mut p, span, text, negated) is .Some(found) { return found }
+    if token.word is .True | .False { return is_truth(mut p, value, joined(value.span, span_of(token)), text, negated) }
+    if token.word == .Distinct {
+        let last = look(p, 1)
+        let whole = if last.word == .From { joined(span, span_of(last)) } else { span }
+        let what = if negated { "is not distinct from" } else { "is distinct from" }
+        let instead = if negated { "a = b or (a is null and b is null)" } else { "a != b, and also ask whether either is null" }
+        return stop(mut p, .NotSupported, whole, "Hemolith has no $what yet. Write $instead.", .None)
+    }
+    if text == "unknown" {
+        let ask = if negated { "is not null" } else { "is null" }
+        return stop(mut p, .NotSupported, span, "Hemolith has no unknown. Use $ask.", .Some(ask))
+    }
+    let sign = if negated { "!=" } else { "=" }
+    if token.kind is .Text | .Integer | .Decimal | .Float | .Parameter {
+        // `a is not 'x'` keeps rows where `a` is missing, and `a != 'x'` doesn't.
+        let same = written(p, span_of(token))
+        let fix: Option<str> = if same is .Some(right) { if !negated && only_finds_true(p) { .Some("= $right") } else { .None } } else { .None }
+        let more = if negated { " That leaves out rows where it's missing, so ask for those too if you want them." } else { "" }
+        return stop(mut p, .Expected, span, "is only works with null. Compare values with $sign.$more", move fix)
+    }
+    stop(mut p, .Expected, span, "is only works with null, as in is null or is not null. Compare values with = or !=.", .None)
+}
+
+/// `a is true` and the others like it. Unlike `a = true`, these always have an answer, even when `a`
+/// is missing.
+@cold
+priv fn is_truth(mut p: Parser, value: Parsed, whole: Span, word: str, negated: bool) -> Stop {
+    let left = written(p, value.span)
+    if negated {
+        let other = if word == "true" { "false" } else { "true" }
+        let fix: Option<str> = if left is .Some(text) { .Some("($text = $other or $text is null)") } else { .None }
+        return stop(mut p, .NotSupported, whole, "is not $word also finds rows where the value is missing. Say both, as in (paid = $other or paid is null).", move fix)
+    }
+    // A filter leaves out a missing answer just as it does a false one. Anywhere else they differ.
+    let fix: Option<str> = if left is .Some(text) { .Some(if only_finds_true(p) { "$text = $word" } else { "($text = $word and $text is not null)" }) } else { .None }
+    stop(mut p, .NotSupported, whole, "is only works with null. Compare with = $word.", move fix)
+}
+
+/// Whether the next token is in a filter with no `not` before it. There, an answer that's missing
+/// does the same as one that's false.
+@cold
+priv fn only_finds_true(p: Parser) -> bool {
+    let i = p.at
+    let new_condition = false
+    while i > 0 {
+        i -= 1
+        let token = p.tokens[i]
+        if token.word is .Where | .Having { return true }
+        if token.word is .And | .Or { new_condition = true }
+        // Inside a comparison or a call, it's a value like any other. A bracket could be a call's.
+        if token.kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual && !new_condition { return false }
+        if token.word is .Not | .Select | .From | .Set | .By | .As | .Check || token.kind is .Semicolon | .Comma | .Open | .Close { return false }
+    }
+    false
+}
+
+/// `not` after an operator that holds more tightly, as in `a = not b`.
+@cold
+priv fn tight_not(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let before = shown(p, previous(p))
+    stop(mut p, .NotNeedsBrackets, span_of(token), "Put brackets around this not, because $before is worked out first.", .Some("(not ...)"))
+}
+
+/// A dot after something that isn't one row. `before` is what's in front of the dot. Without one,
+/// it's a single value.
+@cold
+priv fn bad_dot(mut p: Parser, before: Option<Parsed>) -> Stop {
+    let left = if before is .Some(found) { found.span } else { span_of(previous(p)) }
+    let text = shorten(p.source, left.start.to_u64(), left.end.to_u64())
+    let end = std.num.max(peek(p).end, if look(p, 1).kind == .Word { look(p, 1).end } else { 0 })
+    let span = Span { start: peek(p).start, end }
+    stop(mut p, .DotNotAllowed, span, "A dot follows one row, so it only works after a field or one(...). It can't follow $text.", .None)
+}
+
+@cold
+priv fn no_case(mut p: Parser, at: Token) -> Stop {
+    stop(mut p, .NotSupported, span_of(at), "Hemolith has no case yet. Choose between the values in the app.", .None)
+}
+
+@cold
+priv fn dotted_call(mut p: Parser, first: Token) -> Stop {
+    let span = joined(span_of(first), span_of(previous(p)))
+    stop(mut p, .UnknownFunction, span, "A function's name can't have a dot in it.", .None)
+}
+
+@cold
+priv fn unknown_function(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let text = lower(p, token)
+    let span = span_of(token)
+    if text == "paths" || text == "reachable" || text == "shortest" || text == "cheapest" { return inner_graph(mut p) }
+    if text == "cast" || text == "convert" || text == "try_cast" {
+        return stop(mut p, .NotSupported, span, "Hemolith has no $text. For a date, write date '2026-12-31'.", .None)
+    }
+    if text == "in" || text == "any" || text == "some" || text == "array" {
+        return stop(mut p, .NotSupported, span, "Hemolith has no $text. Compare each value and join them with or.", .None)
+    }
+    if text == "on" && previous(p).word == .Distinct {
+        return stop(mut p, .NotSupported, joined(span_of(previous(p)), span), "Hemolith has no distinct on yet. select distinct leaves out rows that are the same in every column.", .None)
+    }
+    if text == "string_agg" || text == "group_concat" || text == "array_agg" || text == "json_agg" {
+        return stop(mut p, .NotSupported, span, "Hemolith has no $text. Use list, as in list(name from friends).", .None)
+    }
+    // Some of these are one letter away from a function Hemolith has, but they mean something else.
+    let elsewhere: [str; 47] = [
+        "abs", "bin", "case", "ceil", "ceiling", "coalesce", "concat", "cos", "date_part", "date_trunc", "dense_rank", "exp", "extract", "first",
+        "first_value", "floor", "greatest", "hex", "if", "ifnull", "iif", "isnull", "lag", "last", "last_value", "lead", "least", "left", "len",
+        "length", "log", "lower", "mid", "mod", "nullif", "nvl", "pow", "power", "random", "rank", "right", "round", "row", "row_number", "sin",
+        "substring", "upper",
+    ]
+    for word in elsewhere {
+        if text == word { return stop(mut p, .NotSupported, span, "Hemolith has no $text yet.", .None) }
+    }
+    let known: [Word; 9] = [.Count, .Sum, .Min, .Max, .Avg, .List, .Exists, .One, .Now]
+    for word in known {
+        if typing_slips(text, word_text(word)) is .Some(_) {
+            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+        }
+    }
+    if text == "average" || text == "mean" { return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean avg?", .Some("avg")) }
+    stop(mut p, .UnknownFunction, span, "There's no function called $text. The functions are count, sum, min, max, avg, list, exists, one and now.", .None)
+}
+
+@cold
+priv fn bad_now(mut p: Parser) -> Stop {
+    let token = peek(p)
+    if at_end(p) { return unclosed_bracket(mut p) }
+    // Only the whole of what's inside can be taken out.
+    let fix: Option<str> = if look(p, 1).kind == .Close { .Some("") } else { .None }
+    stop(mut p, .BadFunctionUse, span_of(token), "now() takes nothing inside its brackets.", move fix)
+}
+
+@cold
+priv fn sorted_lone_rows(mut p: Parser, call: Token) -> Stop {
+    let clause = clause_name(peek(p).word)
+    let text = lower(p, call)
+    let reason = if call.word == .Exists { "It only asks whether any row matches." } else { "It needs exactly one row to match, so narrow the where instead." }
+    let span = clause_span(p)
+    stop(mut p, .BadFunctionUse, span, "$text(...) can't have $clause. $reason", .None)
+}
+
+@cold
+priv fn sum_distinct(mut p: Parser, mark: Token) -> Stop {
+    stop(mut p, .BadFunctionUse, span_of(mark), "sum(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or write sum(all ...) if you want repeats.", .None)
+}
+
+@cold
+priv fn bad_star(mut p: Parser, call: Token, mark: Token) -> Stop {
+    let star = peek(p)
+    let text = lower(p, call)
+    if call.word == .Count {
+        let extra = lower(p, mark)
+        return stop(mut p, .BadFunctionUse, span_of(mark), "count(*) already counts every row once. Take out $extra.", .Some(""))
+    }
+    stop(mut p, .BadFunctionUse, span_of(star), "$text(...) needs a field. * only works in count(*).", .None)
+}
+
+@cold
+priv fn star_where(mut p: Parser) -> Stop {
+    let star = previous(p)
+    stop(mut p, .BadFunctionUse, span_of(star), "Say which rows to count, as in count(* from inspections where ...).", .Some("* from ..."))
+}
+
+/// `sum(cost where ...)`, and `count(all inspections where ...)`. `mark` is the first thing in the
+/// brackets.
+@cold
+priv fn total_needs_from(mut p: Parser, call: Token, mark: Token, value: Parsed) -> Stop {
+    let text = lower(p, call)
+    let token = peek(p)
+    if call.word == .Count && mark.word == .All && p.request.exprs[value.id.at.to_u64()] is .Field(_) {
+        return stop(mut p, .BadFunctionUse, span_of(mark), "count(... where ...) already counts every row. Take out all.", .Some(""))
+    }
+    stop(mut p, .BadFunctionUse, span_of(token), "Say which rows this is about before where, as in $text(cost from departures where cost > 10).", .Some("from ... where"))
+}
+
+@cold
+priv fn two_values(mut p: Parser, call: Token) -> Stop {
+    let comma = peek(p)
+    let text = lower(p, call)
+    stop(mut p, .BadFunctionUse, span_of(comma), "$text(...) takes one value. Use list(...) for several.", .None)
+}
+
+@cold
+priv fn list_all(mut p: Parser) -> Stop {
+    let token = peek(p)
+    stop(mut p, .BadFunctionUse, span_of(token), "list(...) already keeps repeats. Take out all.", .Some(""))
+}
+
+@cold
+priv fn list_needs_from(mut p: Parser, call: Token) -> Stop {
+    if at_end(p) { return unclosed_bracket(mut p) }
+    if at_kind(p, .Close) || at_word(p, .Where) {
+        let last = if at_kind(p, .Close) { peek(p) } else { previous(p) }
+        let span = joined(span_of(call), span_of(last))
+        return stop(mut p, .BadFunctionUse, span, "Say which rows to list, as in list(name from friends).", .None)
+    }
+    unexpected(mut p, "from, and the rows to list,", [.From, .And, .Or])
+}
+
+@cold
+priv fn inner_graph(mut p: Parser) -> Stop {
+    let word = if at_kind(p, .Open) { previous(p) } else { peek(p) }
+    let text = shown(p, word)
+    let known = word.word is .Paths | .Reachable | .Shortest | .Cheapest
+    if known { return stop(mut p, .NotSupported, span_of(word), "$text(...) only works in the main from of a select.", .None) }
+    stop(mut p, .UnknownSource, span_of(word), "Give a table here, or a field with many rows. $text(...) isn't either.", .None)
+}
+
+/// Something that doesn't fit after `path as name where condition` inside a call.
+@cold
+priv fn after_rows(mut p: Parser, filtered: bool, renamed: bool) -> Stop {
+    let token = peek(p)
+    if at_end(p) { return unclosed_bracket(mut p) }
+    if at_kind(p, .Comma) && !filtered {
+        return stop(mut p, .NotSupported, span_of(token), "A call reads one table or one field's rows. Hemolith has no join.", .None)
+    }
+    if recognised(mut p, [.Where, .And, .Or, .Is, .Order, .Limit, .Offset, .As]) is .Some(found) { return found }
+    if !filtered && !renamed && is_plain_name(token) { return implicit_alias(mut p) }
+    not_closed(mut p, ")")
+}
+
+@cold
+priv fn implicit_alias(mut p: Parser) -> Stop {
+    // In `from A a join B b` and `from A a, B b`, the join is the bigger problem.
+    let next = look(p, 1)
+    if starts_join(p, 1) || (next.kind == .Comma && p.brackets.is_empty() && current_clause(p) == .From) {
+        p.at += 1
+        return after_select(mut p)
+    }
+    let token = peek(p)
+    let text = shown(p, token)
+    // If what comes next doesn't fit after a name, this might not be meant as one.
+    let fits = next.kind is .End | .Semicolon | .Close | .Comma || next.word is .From | .Where | .Having || (next.word is .Group | .Order | .Limit | .Offset && fits_after(p, next.word, look(p, 2)))
+    stop(mut p, .ImplicitAlias, span_of(token), "To give this another name, put as before $text.", if fits { .Some("as $text") } else { .None })
+}
+
+/// A word and then text, as in `interval '1 day'` or `e'...'`. The word can't be a field, because
+/// text never comes straight after one.
+@cold
+priv fn bad_typed_literal(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let quoted = look(p, 1)
+    let text = lower(p, token)
+    let span = joined(span_of(token), span_of(quoted))
+    if text == "interval" {
+        return stop(mut p, .NotSupported, span, "Hemolith has no lengths of time yet. Work out the date or time in the app.", .None)
+    }
+    if token.end == quoted.start {
+        let inside = unquote(p, quoted)
+        if text == "x" {
+            let is_hex = inside.len() % 2 == 0 && is_hex(inside)
+            return stop(mut p, .NotSupported, span, "Write bytes in hex, like bytes '00ff'.", if is_hex { .Some("bytes '$inside'") } else { .None })
+        }
+        if text == "b" { return stop(mut p, .NotSupported, span, "Hemolith has no texts made of bits. Write bytes in hex, like bytes '00ff'.", .None) }
+        if text == "e" || text == "n" || text == "r" {
+            // `E'...'` gives a backslash a meaning, so without one it's the same text.
+            let plain: Option<str> = if text != "e" || !inside.contains("\\") { written(p, span_of(quoted)) } else { .None }
+            return stop(mut p, .NotSupported, span, "Text has no letter in front. A backslash is an ordinary character here.", move plain)
+        }
+    }
+    if text == "timestamptz" || text == "datetime" { return stop(mut p, .UnknownType, span_of(token), "Write a timestamp as timestamp '2026-12-31T09:30:00+11:00'.", .Some("timestamp")) }
+    if text == "jsonb" { return stop(mut p, .UnknownType, span_of(token), "Write JSON as json '...'.", .Some("json")) }
+    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '00ff'.", .Some("bytes")) }
+    // `name like '...'` has the operator where a type would be.
+    if foreign(mut p) is .Some(found) { return found }
+    let word = shown(p, token)
+    p.at += 1
+    if case_before(p) is .Some(at) { return no_case(mut p, at) }
+    stop(mut p, .Expected, span_of(quoted), "Write an operator between $word and this text.", .None)
+}
+
+@cold
+priv fn no_from(mut p: Parser) -> Stop {
+    if at_end(p) {
+        return stopped_early(mut p, "Every select reads from somewhere, so write from and a table next.")
+    }
+    if at_kind(p, .Close) { return extra_bracket(mut p) }
+    let token = peek(p)
+    if clause_rank(token.word) > 2 && fits_after(p, token.word, look(p, 1)) {
+        let clause = clause_name(token.word)
+        let span = clause_span(p)
+        return stop(mut p, .ClauseOrder, span, "from goes before $clause.", .Some("from ... $clause"))
+    }
+    if token.kind == .Integer && lower(p, previous(p)) == "top" {
+        let count = shown(p, token)
+        return stop(mut p, .NotSupported, joined(span_of(previous(p)), span_of(token)), "Hemolith has no top. Take this out, and put limit $count at the end.", .None)
+    }
+    if recognised(mut p, [.From, .As, .And, .Or, .Is]) is .Some(found) { return found }
+    let has_name = p.at >= 2 && p.tokens[p.at - 2].word == .As
+    if is_plain_name(token) && !has_name && look(p, 1).kind != .Open { return implicit_alias(mut p) }
+    unexpected(mut p, "from", [])
+}
+
+/// Something that doesn't fit after a complete `select`.
+@cold
+priv fn after_select(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let last = current_clause(p)
+    if at_kind(p, .Close) { return extra_bracket(mut p) }
+    if at_kind(p, .Comma) {
+        if !starts_value(look(p, 1)) { return unexpected(mut p, "an operator, another clause or ;", []) }
+        return match last {
+            .From => stop(mut p, .NotSupported, span_of(token), "A select reads from one table. Hemolith has no join. Follow a reference with a dot, or ask about related rows with exists(...).", .None),
+            .Limit => limit_pair(mut p),
+            .Where | .Having => stop(mut p, .Expected, span_of(token), "Join conditions with and.", only_and(p)),
+            _ => unexpected(mut p, "; or the end of the request", []),
+        }
+    }
+    let rank = clause_rank(token.word)
+    if rank > 1 && (fits_after(p, token.word, look(p, 1)) || rank <= 3) { return clause_out_of_order(mut p, last) }
+    if recognised(mut p, [.Where, .Group, .Having, .Order, .Limit, .Offset, .And, .Or, .Is, .As, .Asc, .Desc]) is .Some(found) { return found }
+    let named = previous(p).word == .Name || previous(p).kind == .Close || is_plain_name(previous(p))
+    if last == .From && is_plain_name(token) && named && !(p.at >= 2 && p.tokens[p.at - 2].word == .As) { return implicit_alias(mut p) }
+    if last is .Limit | .Offset {
+        let clause = word_text(last)
+        return stop(mut p, .BadLimit, span_of(token), "$clause takes one whole number or one parameter. Work out anything else in the app.", .None)
+    }
+    unexpected(mut p, "an operator, another clause or ;", [])
+}
+
+/// `limit 10, 5`, which means to skip 10 rows and then keep 5.
+@cold
+priv fn limit_pair(mut p: Parser) -> Stop {
+    let skip = previous(p)
+    let keep = look(p, 1)
+    if !(keep.kind is .Integer | .Parameter) || look(p, 2).word == .Offset {
+        return stop(mut p, .BadLimit, span_of(peek(p)), "limit takes one number. To leave out the first rows, add offset.", .None)
+    }
+    let fix = "${token_text(p, keep)} offset ${token_text(p, skip)}"
+    stop(mut p, .BadLimit, joined(span_of(skip), span_of(keep)), "limit takes one number, and the rows to leave out go after it. Write limit $fix.", .Some(fix))
+}
+
+/// `and`, if joining the condition before the next token to the one after it with `and` can't change
+/// what either means. An `or` in one of them would only take in half of the other.
+@cold
+priv fn only_and(p: Parser) -> Option<str> {
+    let depth: u64 = 0
+    let i = p.at
+    while i > 0 {
+        i -= 1
+        let token = p.tokens[i]
+        if token.kind == .Close { depth += 1 }
+        if token.kind == .Open && depth > 0 { depth -= 1 }
+        if depth == 0 && token.word == .Or { return .None }
+        if depth == 0 && token.word is .Where | .Having { break }
+    }
+    depth = 0
+    i = p.at + 1
+    while i < p.tokens.len() {
+        let token = p.tokens[i]
+        if token.kind == .Open { depth += 1 }
+        if token.kind == .Close && depth > 0 { depth -= 1 }
+        if token.kind == .Semicolon { break }
+        if depth == 0 && token.word == .Or { return .None }
+        i += 1
+    }
+    .Some("and")
+}
+
+@cold
+priv fn clause_out_of_order(mut p: Parser, last: Word) -> Stop {
+    let word = peek(p).word
+    let clause = clause_name(word)
+    let span = clause_span(p)
+    let latest = clause_name(last)
+    if word == last {
+        let advice: str = if word is .Where | .Having { "Join the conditions with and." } else { "Keep one of them." }
+        let fix: Option<str> = if word is .Where | .Having { only_and(p) } else { .None }
+        return stop(mut p, .ClauseOrder, span, "There's already a $clause. $advice", move fix)
+    }
+    stop(mut p, .ClauseOrder, span, "$clause goes before $latest. The order is select, from, where, group by, having, order by, limit, offset.", .None)
+}
+
+/// A limit, an offset or a number of steps that isn't a whole number.
+@cold
+priv fn bad_whole(mut p: Parser, word: Word, token: Token) -> Stop {
+    if token.kind is .End | .Semicolon { return stopped_early(mut p, "Write a whole number next.") }
+    if token.kind == .Marked { return other_parameter(mut p, true) }
+    let last = look(p, 1)
+    let span = if token.kind == .Minus { joined(span_of(token), span_of(last)) } else { span_of(token) }
+    if word == .Paths { return stop(mut p, .BadLimit, span, "The number of steps is a whole number of 1 or more, or a parameter such as $$steps.", .None) }
+    let clause = word_text(word)
+    if word == .Limit && token.word == .All { return stop(mut p, .BadLimit, span, "Leave limit out to get every row.", .None) }
+    stop(mut p, .BadLimit, span, "$clause takes a whole number of 0 or more, or a parameter such as $$count.", .None)
+}
+
+@cold
+priv fn unknown_source(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let text = shown(p, token)
+    let known: [Word; 4] = [.Paths, .Reachable, .Shortest, .Cheapest]
+    for word in known {
+        if typing_slips(lower(p, token), word_text(word)) is .Some(_) {
+            return stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+        }
+    }
+    stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Use a table, or paths, reachable, shortest or cheapest.", .None)
+}
+
+@cold
+priv fn paths_needs_steps(mut p: Parser, table: Name) -> Stop {
+    if at_end(p) { return unclosed_bracket(mut p) }
+    if at_word(p, .Where) { return links_filtered(mut p) }
+    stop(mut p, .BadFunctionUse, table.span, "Say how many steps, as in paths(${table.text}, 2).", .Some("${table.text}, ..."))
+}
+
+@cold
+priv fn cheapest_needs_cost(mut p: Parser, table: Name) -> Stop {
+    if at_end(p) { return unclosed_bracket(mut p) }
+    if at_word(p, .Where) { return links_filtered(mut p) }
+    stop(mut p, .BadFunctionUse, table.span, "Say which field holds the cost, as in cheapest(${table.text}, cost).", .Some("${table.text}, ..."))
+}
+
+/// `reachable(T where ...)`, and the same in the others.
+@cold
+priv fn links_filtered(mut p: Parser) -> Stop {
+    let token = peek(p)
+    stop(mut p, .NotSupported, span_of(token), "Hemolith can't choose which links to search yet. A where after the brackets chooses from what the search finds.", .None)
+}
+
+/// Something that doesn't fit after the last thing in `paths(...)`, `reachable(...)` and so on.
+@cold
+priv fn after_graph(mut p: Parser) -> Stop {
+    if at_word(p, .Where) { return links_filtered(mut p) }
+    not_closed(mut p, ")")
+}
+
+/// A dot after a table's name, as in `public.Warehouse`.
+@cold
+priv fn no_schema(mut p: Parser, before: Name) -> Stop {
+    let last = look(p, 1)
+    let text = lower(p, previous(p))
+    // These are what other databases call the usual place for a table. Any other might hold a
+    // different table with the same name.
+    let is_usual = (text == "public" || text == "dbo" || text == "main") && is_plain_name(last) && look(p, 2).kind != .Dot
+    let end = if last.kind == .Word { last.end } else { peek(p).end }
+    let fix: Option<str> = if is_usual { .Some(token_text(p, last).to_owned()) } else { .None }
+    stop(mut p, .NotSupported, Span { start: before.span.start, end }, "Hemolith has no schemas. Write the name by itself.", move fix)
+}
+
+/// A semicolon with nothing before it. Any more of them straight after it go too.
+@cold
+priv fn empty_statement(mut p: Parser) -> Stop {
+    let steps: u64 = 0
+    while look(p, steps + 1).kind == .Semicolon { steps += 1 }
+    let span = joined(span_of(peek(p)), span_of(look(p, steps)))
+    let message = if steps == 0 { "There's no statement before this semicolon. Take it out." } else { "There's no statement before these semicolons. Take them out." }
+    stop(mut p, .EmptyStatement, span, message, .Some(""))
+}
+
+/// Something that doesn't change the structure, where only that can go.
+@cold
+priv fn not_structure(mut p: Parser) -> Stop {
+    let token = peek(p)
+    if token.kind == .Close { return extra_bracket(mut p) }
+    if misspelt(p, [.Create, .Alter, .Drop]) is .Some(word) { return misspelling(mut p, word) }
+    let text = shown(p, token)
+    stop(mut p, .NotStructure, span_of(token), "A structure only has create, alter and drop in it, not $text.", .None)
+}
+
+/// Something that isn't the start of a statement.
+@cold
+priv fn bad_start(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let span = span_of(token)
+    if token.word == .From { return stop(mut p, .ClauseOrder, span, "Start with select and the fields you want. from comes after them.", .Some("select ... from")) }
+    if token.kind == .Close { return extra_bracket(mut p) }
+    if token.kind == .Open && look(p, 1).word is .Select | .Insert | .Update | .Delete {
+        return stop(mut p, .Expected, span, "A statement doesn't need brackets around it. Take them out.", .Some(""))
+    }
+    if clause_rank(token.word) > 2 && is_reserved(token.word) {
+        let clause = clause_name(token.word)
+        return stop(mut p, .ClauseOrder, span, "Start with select, update or delete. $clause comes after that.", .None)
+    }
+    let text = lower(p, token)
+    if text == "truncate" { return no_truncate(mut p) }
+    let known: [Foreign; 21] = [
+        Foreign { word: "with", message: "Hemolith can't name a select and use it later yet.", correction: "" },
+        Foreign { word: "values", message: "Hemolith has no values. Add rows with insert into Table set field = value.", correction: "" },
+        Foreign { word: "begin", message: "A request is already one transaction. Send the statements together, with ; between them.", correction: "" },
+        Foreign { word: "start", message: "A request is already one transaction. Send the statements together, with ; between them.", correction: "" },
+        Foreign { word: "commit", message: "A request is already one transaction, and it's saved when it finishes. Leave commit out.", correction: "" },
+        Foreign { word: "rollback", message: "A request is already one transaction, and it's undone if anything fails. Leave rollback out.", correction: "" },
+        Foreign { word: "savepoint", message: "A request is already one transaction. Hemolith has no savepoints.", correction: "" },
+        Foreign { word: "grant", message: "Users and permissions aren't part of the query language.", correction: "" },
+        Foreign { word: "revoke", message: "Users and permissions aren't part of the query language.", correction: "" },
+        Foreign { word: "merge", message: "Hemolith has no merge yet. Use insert and update.", correction: "" },
+        Foreign { word: "upsert", message: "Hemolith has no upsert yet. Use insert or update.", correction: "" },
+        Foreign { word: "replace", message: "Hemolith has no replace yet. Use insert or update.", correction: "" },
+        Foreign { word: "explain", message: "Hemolith has no explain yet.", correction: "" },
+        Foreign { word: "analyze", message: "Hemolith has no analyze.", correction: "" },
+        Foreign { word: "vacuum", message: "Hemolith has no vacuum. It tidies up by itself.", correction: "" },
+        Foreign { word: "copy", message: "Hemolith has no copy. Loading and exporting aren't part of the query language.", correction: "" },
+        Foreign { word: "show", message: "Hemolith has no show.", correction: "" },
+        Foreign { word: "describe", message: "Hemolith has no describe.", correction: "" },
+        Foreign { word: "use", message: "Hemolith has no use. The connection says which database it is.", correction: "" },
+        Foreign { word: "set", message: "Hemolith has no settings to change in a query.", correction: "" },
+        Foreign { word: "call", message: "Hemolith has no stored procedures.", correction: "" },
+    ]
+    for i in 0..known.len() {
+        let Foreign { word, message, correction } = known[i]
+        if text == word {
+            let fix: Option<str> = if correction.is_empty() { .None } else { .Some(correction.clone()) }
+            return stop(mut p, .NotSupported, span, message.clone(), move fix)
+        }
+    }
+    if misspelt(p, [.Select, .Insert, .Update, .Delete, .Create, .Alter, .Drop]) is .Some(word) { return misspelling(mut p, word) }
+    let start = shown(p, token)
+    stop(mut p, .Expected, span, "A statement starts with select, insert, update, delete, create, alter or drop, not $start.", .None)
+}
+
+/// `truncate T` or `truncate table T`. It says to delete every row, so there's no doubt about that.
+@cold
+priv fn no_truncate(mut p: Parser) -> Stop {
+    let named = if look(p, 1).word == .Table && is_plain_name(look(p, 2)) { 2 } else { 1 }
+    let table = look(p, named)
+    let after = look(p, named + 1)
+    let message = "Hemolith has no truncate. Delete every row with delete from Table where true."
+    if is_plain_name(table) && after.kind is .End | .Semicolon {
+        let span = joined(span_of(peek(p)), span_of(table))
+        return stop(mut p, .NotSupported, span, message, .Some("delete from ${token_text(p, table)} where true"))
+    }
+    stop(mut p, .NotSupported, span_of(peek(p)), message, .None)
+}
+
+@cold
+priv fn insert_needs_into(mut p: Parser) -> Stop {
+    if recognised(mut p, [.Into]) is .Some(found) { return found }
+    let token = peek(p)
+    if is_plain_name(token) {
+        let text = shown(p, token)
+        return stop(mut p, .Expected, span_of(token), "Write into before the table.", .Some("into $text"))
+    }
+    unexpected(mut p, "into", [])
+}
+
+@cold
+priv fn insert_needs_set(mut p: Parser, table: Name) -> Stop {
+    let text = lower(p, peek(p))
+    let example = "insert into ${table.text} set name = 'A'"
+    if at_end(p) { return stopped_early(mut p, "Write set and the fields next, as in $example.") }
+    if at_kind(p, .Open) || text == "values" || text == "select" || text == "default" {
+        let at = span_of(peek(p))
+        return stop(mut p, .NotSupported, at, "An insert puts each value next to its field, as in $example.", .Some("set ... = ..."))
+    }
+    needs_set(mut p)
+}
+
+@cold
+priv fn update_needs_set(mut p: Parser, table: Name) -> Stop {
+    if at_end(p) { return stopped_early(mut p, "Write set and the fields next, as in update ${table.text} set name = 'A' where ...") }
+    needs_set(mut p)
+}
+
+/// Something other than `set` after the table in an `insert` or `update`.
+@cold
+priv fn needs_set(mut p: Parser) -> Stop {
+    if recognised(mut p, [.Set]) is .Some(found) { return found }
+    let token = peek(p)
+    if is_plain_name(token) && look(p, 1).kind == .Equal {
+        let text = shown(p, token)
+        return stop(mut p, .Expected, span_of(token), "Write set before the first field.", .Some("set $text"))
+    }
+    if token.word == .As || is_plain_name(token) { return renamed_write(mut p, .Set) }
+    unexpected(mut p, "set", [])
+}
+
+/// Another name for the table in an `insert`, `update` or `delete`, such as the `t` in
+/// `update T as t set ...`. `next` is what should be here.
+@cold
+priv fn renamed_write(mut p: Parser, next: Word) -> Stop {
+    let steps: u64 = if at_word(p, .As) { 1 } else { 0 }
+    let alias = look(p, steps)
+    let word = word_text(next)
+    let message = "Write $word straight after the table. Only a select can give the table another name."
+    if !is_plain_name(alias) || look(p, steps + 1).word != next { return stop(mut p, .Expected, span_of(peek(p)), message, .None) }
+    // It can go if nothing uses it, as `t.cost` would.
+    let text = lower(p, alias)
+    let used = false
+    let i = p.at + steps + 1
+    while i + 1 < p.tokens.len() && p.tokens[i].kind != .Semicolon {
+        if p.tokens[i + 1].kind == .Dot && lower(p, p.tokens[i]) == text { used = true }
+        i += 1
+    }
+    let span = joined(span_of(peek(p)), span_of(alias))
+    stop(mut p, .Expected, span, message, if used { .None } else { .Some("") })
+}
+
+@cold
+priv fn delete_needs_from(mut p: Parser) -> Stop {
+    if recognised(mut p, [.From]) is .Some(found) { return found }
+    let token = peek(p)
+    if at_kind(p, .Star) {
+        let fix = if look(p, 1).word == .From { "" } else { "from" }
+        return stop(mut p, .Expected, span_of(token), "A delete removes whole rows, so it doesn't need *. Write delete from and the table.", .Some(fix))
+    }
+    if is_plain_name(token) {
+        let text = shown(p, token)
+        return stop(mut p, .Expected, span_of(token), "Write from before the table.", .Some("from $text"))
+    }
+    unexpected(mut p, "from", [])
+}
+
+@cold
+priv fn missing_where(mut p: Parser, action: Word) -> Stop {
+    if !at_end(p) {
+        if recognised(mut p, [.Where, .And, .Or, .Is]) is .Some(found) { return found }
+        let token = peek(p)
+        if is_plain_name(token) && look(p, 1).kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual {
+            let text = shown(p, token)
+            return stop(mut p, .Expected, span_of(token), "Write where before the condition.", .Some("where $text"))
+        }
+        if action == .Delete && (at_word(p, .As) || is_plain_name(token)) { return renamed_write(mut p, .Where) }
+        if at_word(p, .From) {
+            let at = span_of(peek(p))
+            return stop(mut p, .NotSupported, at, "An update can't read from another table here. Follow a reference with a dot, or use one(...).", .None)
+        }
+        return unexpected(mut p, "where", [])
+    }
+    // Point at the whole statement, because what's wrong is what isn't there.
+    let first = p.at - 1
+    while first > 0 && p.tokens[first - 1].kind != .Semicolon { first -= 1 }
+    let last = previous(p)
+    let span = joined(span_of(p.tokens[first]), span_of(last))
+    // It's an accident as often as not, so this never writes `where true` for them.
+    let fix: Option<str> = if written(p, span) is .Some(text) { .Some("$text where ...") } else { .None }
+    let what = if action == .Delete { "A delete" } else { "An update" }
+    stop(mut p, .MissingWhere, span, "$what needs a where, so it can't change every row by accident. Write where true if you mean every row.", move fix)
+}
+
+@cold
+priv fn after_write(mut p: Parser, action: Word) -> Stop {
+    let text = word_text(action)
+    let token = peek(p)
+    if token.word == .Where { return clause_out_of_order(mut p, .Where) }
+    if token.word is .Order | .Limit | .Offset | .Group | .Having && fits_after(p, token.word, look(p, 1)) {
+        let clause = clause_name(token.word)
+        let span = clause_span(p)
+        return stop(mut p, .NotSupported, span, "$clause doesn't work with $text. Choose the rows with where.", .None)
+    }
+    if token.word == .Set { return stop(mut p, .ClauseOrder, span_of(token), "set goes before where.", .None) }
+    unexpected(mut p, "an operator or ;", [.And, .Or, .Is])
+}
+
+@cold
+priv fn after_insert(mut p: Parser) -> Stop {
+    let token = peek(p)
+    if token.word == .Where { return stop(mut p, .NotSupported, span_of(token), "An insert adds one new row, so it has no where. Use update to change rows that are already there.", .None) }
+    unexpected(mut p, "a comma, an operator or ;", [.And, .Or, .Is])
+}
+
+@cold
+priv fn no_equals(mut p: Parser, field: Name) -> Stop {
+    if at_kind(p, .Dot) {
+        let end = std.num.max(peek(p).end, look(p, 1).end)
+        return stop(mut p, .DotNotAllowed, Span { start: field.span.start, end }, "Name one of the table's own fields here, without a dot.", .None)
+    }
+    if at_end(p) { return stopped_early(mut p, "Write = and a value next.") }
+    let expected = "= after ${field.text}"
+    unexpected(mut p, expected, [])
+}
+
+@cold
+priv fn set_twice(mut p: Parser, field: Name) -> Stop {
+    stop(mut p, .DuplicateName, field.span, "${field.text} is set twice. Keep one of them.", .None)
+}

@@ -1,0 +1,1354 @@
+# Ten harder questions from the language trial, on 20 sets of shop and shipment rows.
+# The answers came from a separate calculation over plain Python lists, before this evaluator existed.
+
+=== Shop and shipments 01, usual
+data: shop-usual
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 25, 5]
+["bo", 0, 0]
+["cy", 0, 0]
+
+=== Shop and shipments 02, usual
+data: shop-usual
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+["bo"]
+
+=== Shop and shipments 03, usual
+data: shop-usual
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [102]]
+["bo", [103]]
+["cy", []]
+
+=== Shop and shipments 04, usual
+data: shop-usual
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, usual
+data: shipments-usual
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1, 3]]
+["B", []]
+["C", []]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, usual
+data: shipments-usual
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[2400]
+
+=== Shop and shipments 07, usual
+data: shipments-usual
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 3]
+["B", 2]
+
+=== Shop and shipments 08, usual
+data: shipments-usual
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+
+=== Shop and shipments 09, usual
+data: shop-usual
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ana"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["dee", 2]
+
+=== Shop and shipments 10, usual
+data: shop-usual
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- changed 2
+--- after
+~ x_Mug {"stock": 10}
++ Line {"number": 55, "order": "@p_102", "product": "@x_Mug", "qty": 2, "price": 8}
+
+=== Shop and shipments 01, ties
+data: shop-busy
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 45, 10]
+["bo", 0, 0]
+["cy", 0, 0]
+
+=== Shop and shipments 02, ties
+data: shop-busy
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+["ana"]
+["bo"]
+
+=== Shop and shipments 03, ties
+data: shop-busy
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [106, 104]]
+["bo", [103]]
+["cy", []]
+
+=== Shop and shipments 04, ties
+data: shop-busy
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, ties
+data: shipments-busy
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1, 3]]
+["B", [4]]
+["C", [8]]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, ties
+data: shipments-busy
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[3500]
+
+=== Shop and shipments 07, ties
+data: shipments-busy
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, ties
+data: shipments-busy
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[1, 4]]
+[[2, 4]]
+[[3, 8]]
+
+=== Shop and shipments 09, ties
+data: shop-busy
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ana"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["dee", 2]
+["eli", 2]
+
+=== Shop and shipments 10, ties
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- changed 2
+--- after
+~ x_Mug {"stock": 10}
++ Line {"number": 55, "order": "@p_102", "product": "@x_Mug", "qty": 2, "price": 8}
+
+=== Shop and shipments 05, paid order
+data: shipments-busy
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Mo"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1, 2, 3]]
+["B", [4]]
+["C", []]
+["D", []]
+["E", []]
+
+=== Shop and shipments 09, paid order
+data: shop-busy
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "eli"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["ana", 2]
+
+=== Shop and shipments 10, paid order
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 101, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 02, wrong buyer
+data: shop-busy
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Teapot"}
+--- answer
+{"email": "text"}
+
+=== Shop and shipments 09, wrong buyer
+data: shop-busy
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "dee"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["ana", 2]
+
+=== Shop and shipments 10, wrong buyer
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Teapot", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "bo"}
+--- refuse not_one
+
+=== Shop and shipments 02, zero stock
+data: shop-busy
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Plate"}
+--- answer
+{"email": "text"}
+["ana"]
+
+=== Shop and shipments 06, zero stock
+data: shipments-busy
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "D", "b": "B"}
+--- answer
+{"sum(cost)": "int"}
+[1000]
+
+=== Shop and shipments 07, zero stock
+data: shipments-busy
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "D"}
+--- answer
+{"name": "text", "n": "int"}
+["B", 2]
+
+=== Shop and shipments 08, zero stock
+data: shipments-busy
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "D", "b": "B"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+
+=== Shop and shipments 09, zero stock
+data: shop-busy
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ben"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+
+=== Shop and shipments 10, zero stock
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Plate", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 02, unknown item
+data: shop-busy
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Fork"}
+--- answer
+{"email": "text"}
+
+=== Shop and shipments 05, unknown item
+data: shipments-busy
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "unknown"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", []]
+["B", []]
+["C", []]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, unknown item
+data: shipments-busy
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "E", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[0]
+
+=== Shop and shipments 07, unknown item
+data: shipments-busy
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "E"}
+--- answer
+{"name": "text", "n": "int"}
+
+=== Shop and shipments 08, unknown item
+data: shipments-busy
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "E", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+
+=== Shop and shipments 09, unknown item
+data: shop-busy
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "absent"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+
+=== Shop and shipments 10, unknown item
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Fork", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 06, unknown order
+data: shipments-busy
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "C", "b": "A"}
+--- answer
+{"sum(cost)": "int"}
+[1700]
+
+=== Shop and shipments 07, unknown order
+data: shipments-busy
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "C"}
+--- answer
+{"name": "text", "n": "int"}
+["A", 2]
+
+=== Shop and shipments 08, unknown order
+data: shipments-busy
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "C", "b": "A"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+
+=== Shop and shipments 10, unknown order
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 999, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 06, unknown user
+data: shipments-busy
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "E"}
+--- answer
+{"sum(cost)": "int"}
+[0]
+
+=== Shop and shipments 08, unknown user
+data: shipments-busy
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "E"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+
+=== Shop and shipments 10, unknown user
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "nobody"}
+--- refuse not_one
+
+=== Shop and shipments 10, taken number
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 2, "order": 102, "email": "ana"}
+--- refuse unique_clash
+
+=== Shop and shipments 10, zero quantity
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 0, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 10, negative quantity
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": -2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 10, last items
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 12, "price": 8, "line": 55, "order": 103, "email": "bo"}
+--- changed 2
+--- after
+~ x_Mug {"stock": 0}
++ Line {"number": 55, "order": "@p_103", "product": "@x_Mug", "qty": 12, "price": 8}
+
+=== Shop and shipments 10, too many
+data: shop-busy
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 13, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 01, empty
+data: shop-empty
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+
+=== Shop and shipments 02, empty
+data: shop-empty
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+
+=== Shop and shipments 03, empty
+data: shop-empty
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+
+=== Shop and shipments 04, empty
+data: shop-empty
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+
+=== Shop and shipments 05, empty
+data: shipments-empty
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+
+=== Shop and shipments 06, empty
+data: shipments-empty
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[0]
+
+=== Shop and shipments 07, empty
+data: shipments-empty
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+
+=== Shop and shipments 08, empty
+data: shipments-empty
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+
+=== Shop and shipments 09, empty
+data: shop-empty
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ana"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+
+=== Shop and shipments 10, empty
+data: shop-empty
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 01, variation 0
+data: shop-variation-0
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 8, 9]
+["bo", 12, 1]
+["cy", 0, 0]
+
+=== Shop and shipments 02, variation 0
+data: shop-variation-0
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+["ana"]
+
+=== Shop and shipments 03, variation 0
+data: shop-variation-0
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [106, 104]]
+["bo", []]
+["cy", []]
+
+=== Shop and shipments 04, variation 0
+data: shop-variation-0
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Mug"]
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, variation 0
+data: shipments-variation-0
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1, 2, 3]]
+["B", []]
+["C", [5]]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, variation 0
+data: shipments-variation-0
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[5]
+
+=== Shop and shipments 07, variation 0
+data: shipments-variation-0
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, variation 0
+data: shipments-variation-0
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[3, 5]]
+[[3, 8]]
+
+=== Shop and shipments 09, variation 0
+data: shop-variation-0
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "eli"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["ana", 2]
+
+=== Shop and shipments 10, variation 0
+data: shop-variation-0
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 01, variation 1
+data: shop-variation-1
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 0, 7]
+["bo", 16, 8]
+["cy", 0, 0]
+
+=== Shop and shipments 02, variation 1
+data: shop-variation-1
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+
+=== Shop and shipments 03, variation 1
+data: shop-variation-1
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [105, 102]]
+["bo", []]
+["cy", []]
+
+=== Shop and shipments 04, variation 1
+data: shop-variation-1
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Mug"]
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, variation 1
+data: shipments-variation-1
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1, 3]]
+["B", [7, 9]]
+["C", []]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, variation 1
+data: shipments-variation-1
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[8]
+
+=== Shop and shipments 07, variation 1
+data: shipments-variation-1
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, variation 1
+data: shipments-variation-1
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[3, 5]]
+[[3, 8]]
+[[1, 4]]
+
+=== Shop and shipments 09, variation 1
+data: shop-variation-1
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ana"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["dee", 2]
+["eli", 2]
+
+=== Shop and shipments 10, variation 1
+data: shop-variation-1
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- changed 2
+--- after
+~ x_Mug {"stock": 10}
++ Line {"number": 55, "order": "@p_102", "product": "@x_Mug", "qty": 2, "price": 8}
+
+=== Shop and shipments 01, variation 2
+data: shop-variation-2
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 118, 24]
+["bo", 24, 8]
+["cy", 0, 0]
+
+=== Shop and shipments 02, variation 2
+data: shop-variation-2
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+
+=== Shop and shipments 03, variation 2
+data: shop-variation-2
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", []]
+["bo", []]
+["cy", []]
+
+=== Shop and shipments 04, variation 2
+data: shop-variation-2
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Mug"]
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, variation 2
+data: shipments-variation-2
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1]]
+["B", [4]]
+["C", []]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, variation 2
+data: shipments-variation-2
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[8]
+
+=== Shop and shipments 07, variation 2
+data: shipments-variation-2
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, variation 2
+data: shipments-variation-2
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[1, 4]]
+[[2, 4]]
+
+=== Shop and shipments 09, variation 2
+data: shop-variation-2
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ana"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+
+=== Shop and shipments 10, variation 2
+data: shop-variation-2
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 01, variation 3
+data: shop-variation-3
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 52, 7]
+["bo", 0, 0]
+["cy", 0, 0]
+
+=== Shop and shipments 02, variation 3
+data: shop-variation-3
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+["ana"]
+["bo"]
+
+=== Shop and shipments 03, variation 3
+data: shop-variation-3
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [106, 104]]
+["bo", [103]]
+["cy", []]
+
+=== Shop and shipments 04, variation 3
+data: shop-variation-3
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, variation 3
+data: shipments-variation-3
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1]]
+["B", [7, 9]]
+["C", [5]]
+["D", []]
+["E", []]
+
+=== Shop and shipments 06, variation 3
+data: shipments-variation-3
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[0]
+
+=== Shop and shipments 07, variation 3
+data: shipments-variation-3
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, variation 3
+data: shipments-variation-3
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[1, 4]]
+
+=== Shop and shipments 09, variation 3
+data: shop-variation-3
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "ana"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["dee", 2]
+
+=== Shop and shipments 10, variation 3
+data: shop-variation-3
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 01, variation 4
+data: shop-variation-4
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 19, 16]
+["bo", 0, 0]
+["cy", 0, 0]
+
+=== Shop and shipments 02, variation 4
+data: shop-variation-4
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+["ana"]
+
+=== Shop and shipments 03, variation 4
+data: shop-variation-4
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [104, 107]]
+["bo", []]
+["cy", []]
+
+=== Shop and shipments 04, variation 4
+data: shop-variation-4
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Mug"]
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, variation 4
+data: shipments-variation-4
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [1, 2, 3]]
+["B", []]
+["C", [8]]
+["D", [6]]
+["E", []]
+
+=== Shop and shipments 06, variation 4
+data: shipments-variation-4
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[5]
+
+=== Shop and shipments 07, variation 4
+data: shipments-variation-4
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, variation 4
+data: shipments-variation-4
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[2, 4]]
+[[1, 4]]
+[[3, 5]]
+[[3, 8]]
+
+=== Shop and shipments 09, variation 4
+data: shop-variation-4
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "dee"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+["ana", 2]
+
+=== Shop and shipments 10, variation 4
+data: shop-variation-4
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one
+
+=== Shop and shipments 01, variation 5
+data: shop-variation-5
+why: Per customer, give email, total goods (qty times price) and total shipping for paid orders only. Include customers with none. Order by email. A separate calculation gave the answer.
+--- ask
+select email, sum(sum(qty * price from lines) from orders where status = 'paid') as goods, sum(shipping from orders where status = 'paid') as shipping from Customer order by email
+--- answer
+{"email": "text", "goods": "int", "shipping": "int"}
+["ana", 41, 6]
+["bo", 0, 0]
+["cy", 0, 0]
+
+=== Shop and shipments 02, variation 5
+data: shop-variation-5
+why: Give emails of customers with an open order containing at least one line for two or more of $item. Once per customer, ordered by email. A separate calculation gave the answer.
+--- ask
+select email from Customer where exists(orders where status = 'open' and exists(lines where product.name = $item and qty >= 2)) order by email
+--- params
+{"item": "Mug"}
+--- answer
+{"email": "text"}
+
+=== Shop and shipments 03, variation 5
+data: shop-variation-5
+why: Per customer, give email and a list of their two most expensive open order numbers. Rank by goods plus shipping descending, then number descending. Allow shorter or empty lists. Order customers by email. A separate calculation gave the answer.
+--- ask
+select email, list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2) from Customer order by email
+--- answer
+{"email": "text", "list(number from orders where status = 'open' order by sum(qty * price from lines) + shipping desc, number desc limit 2)": "list(int)"}
+["ana", [105, 108]]
+["bo", []]
+["cy", []]
+
+=== Shop and shipments 04, variation 5
+data: shop-variation-5
+why: Which products are absent from every open order of a customer whose phone is missing? Return names alphabetically, including unsold products. A separate calculation gave the answer.
+--- ask
+select name from Product where not exists(lines where order.status = 'open' and order.customer.phone is null) order by name
+--- answer
+{"name": "text"}
+["Mug"]
+["Plate"]
+["Teapot"]
+
+=== Shop and shipments 05, variation 5
+data: shipments-variation-5
+why: For every warehouse return its name and the list of departing shipment numbers inspected by $who. Sort numbers ascending and warehouses by name. Include empty lists. Each shipment appears once. A separate calculation gave the answer.
+--- ask
+select name, list(number from departures where exists(inspections where inspector.name = $who) order by number) from Warehouse order by name
+--- params
+{"who": "Lin"}
+--- answer
+{"name": "text", "list(number from departures where exists(inspections where inspector.name = $who) order by number)": "list(int)"}
+["A", [2]]
+["B", [4, 9]]
+["C", []]
+["D", [6]]
+["E", []]
+
+=== Shop and shipments 06, variation 5
+data: shipments-variation-5
+why: For routes of exactly two shipments from $a to $b, give one total for the cost of final shipments, counting each final shipment once even if several routes use it. Different shipments may cost the same. A separate calculation gave the answer.
+--- ask
+select sum(cost) from Shipment where destination.name = $b and exists(origin.arrivals where origin.name = $a)
+--- params
+{"a": "A", "b": "D"}
+--- answer
+{"sum(cost)": "int"}
+[5]
+
+=== Shop and shipments 07, variation 5
+data: shipments-variation-5
+why: Which other warehouses have at least two distinct two-step routes from $a? Give name and route count, most routes first then name. A separate calculation gave the answer.
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = $a and end.name != $a group by end having count(*) >= 2 order by n desc, end.name
+--- params
+{"a": "A"}
+--- answer
+{"name": "text", "n": "int"}
+["D", 4]
+["B", 2]
+
+=== Shop and shipments 08, variation 5
+data: shipments-variation-5
+why: Find every two-step route from $a to $b where both shipments have at least one inspection. Give one ordered list of shipment numbers per route. Any order between routes. A separate calculation gave the answer.
+--- ask
+select list(number from edges) from paths(Shipment, 2) where start.name = $a and end.name = $b and not exists(edges where not exists(inspections))
+--- params
+{"a": "A", "b": "D"}
+--- answer any order
+{"list(number from edges)": "list(int)"}
+[[2, 4]]
+
+=== Shop and shipments 09, variation 5
+data: shop-variation-5
+why: Which other people have two or more routes from $me tied for the fewest steps? Give handle and number of tied shortest routes, ordered by handle. A separate calculation gave the answer.
+--- ask
+select end.handle, count(*) from shortest(Knows) where start.handle = $me and end.handle != $me group by end having count(*) > 1 order by end.handle
+--- params
+{"me": "dee"}
+--- answer
+{"handle": "text", "count(*)": "int"}
+
+=== Shop and shipments 10, variation 5
+data: shop-variation-5
+why: Reduce the stock of $item by $qty and add a Line numbered $line to open Purchase $order for $email with that product, $qty and unit price $price. Fail everything if stock is insufficient, qty is not positive, any lookup fails, or the line number is taken. A separate calculation gave the answer.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "price": 8, "line": 55, "order": 102, "email": "ana"}
+--- refuse not_one

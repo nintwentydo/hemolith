@@ -1,0 +1,615 @@
+# Routes and places. The links, from the table: 1 and 2 go A to B, 3 A to C, 4 B to D, 5 C to D, 6 D to A, 7 B to B.
+data: shipments
+
+=== Every place you can reach, with the fewest steps
+why: Followed by hand. A: B 1, C 1, D 2, back to A 3. B: itself by the loop 1, D 1, A 2, C 3. C: D 1, A 2, B 3, itself 3. D: A 1, B 2, C 2, itself 3. E: nothing.
+--- ask
+select start.name as s, end.name as e, hops from reachable(Shipment) order by s, e
+--- answer
+{"s": "text", "e": "text", "hops": "int"}
+["A", "A", 3]
+["A", "B", 1]
+["A", "C", 1]
+["A", "D", 2]
+["B", "A", 2]
+["B", "B", 1]
+["B", "C", 3]
+["B", "D", 1]
+["C", "A", 2]
+["C", "B", 3]
+["C", "C", 3]
+["C", "D", 1]
+["D", "A", 1]
+["D", "B", 2]
+["D", "C", 2]
+["D", "D", 3]
+
+=== One step is one link
+why: Seven links, each once. The two from A to B stay apart, and the loop goes from B to B.
+--- ask
+select first.number, start.name as s, end.name as e, hops, last.number = first.number as same from paths(Shipment, 1) order by first.number
+--- answer
+{"number": "int", "s": "text", "e": "text", "hops": "int", "same": "boolean"}
+[1, "A", "B", 1, true]
+[2, "A", "B", 1, true]
+[3, "A", "C", 1, true]
+[4, "B", "D", 1, true]
+[5, "C", "D", 1, true]
+[6, "D", "A", 1, true]
+[7, "B", "B", 1, true]
+
+=== Two steps, all of them
+why: After 1 or 2 come 4 and 7. After 3 comes 5. After 4 or 5 comes 6. After 6 come 1, 2 and 3. After 7 comes 4, and not 7 again. That's 11.
+--- ask
+select list(number from edges) as route from paths(Shipment, 2) order by first.number, last.number
+--- answer
+{"route": "list(int)"}
+[[1, 4]]
+[[1, 7]]
+[[2, 4]]
+[[2, 7]]
+[[3, 5]]
+[[4, 6]]
+[[5, 6]]
+[[6, 1]]
+[[6, 2]]
+[[6, 3]]
+[[7, 4]]
+
+=== Three steps, counted
+why: Each two-step route goes on: 1-4 to 6, 1-7 to 4, 2-4 to 6, 2-7 to 4, 3-5 to 6, 4-6 to 1, 2 or 3, 5-6 to 1, 2 or 3, 6-1 to 4 or 7, 6-2 to 4 or 7, 6-3 to 5, and 7-4 to 6. That's 5 + 6 + 5 + 1 = 17.
+--- ask
+select count(*) as n from paths(Shipment, 3)
+--- answer
+{"n": "int"}
+[17]
+
+=== More steps than links
+why: A route can't use a link twice, and there are only seven.
+--- ask
+select count(*) as n from paths(Shipment, 8)
+--- answer
+{"n": "int"}
+[0]
+
+=== A route can pass the same place twice
+why: 1, 7 then 4 goes A, B, round the loop to B, then D.
+--- ask
+select list(name from nodes) as places, list(number from edges) as route, count(nodes) as stops, count(distinct nodes) as different
+from paths(Shipment, 3) where start.name = 'A' and end.name = 'D' order by first.number
+--- answer
+{"places": "list(text)", "route": "list(int)", "stops": "int", "different": "int"}
+[["A", "B", "B", "D"], [1, 7, 4], 4, 3]
+[["A", "B", "B", "D"], [2, 7, 4], 4, 3]
+
+=== Routes into a place
+why: The design says to filter on end and read start. D is reached in one step from B (4) and C (5).
+--- ask
+select start.name, first.number from paths(Shipment, 1) where end.name = 'D' order by name
+--- answer
+{"name": "text", "number": "int"}
+["B", 4]
+["C", 5]
+
+=== Links are never followed backwards
+why: Nothing leaves E, and nothing arrives there.
+--- ask
+select hops from reachable(Shipment) where start.name = 'E' or end.name = 'E'
+--- answer
+{"hops": "int"}
+--- ask
+select hops from shortest(Shipment) where start.name = 'E' and end.name = 'D'
+--- answer
+{"hops": "int"}
+--- ask
+select hops from cheapest(Shipment, cost) where end.name = 'E'
+--- answer
+{"hops": "int"}
+
+=== Shortest keeps every tie
+why: A to D is two steps by 1-4, 2-4 or 3-5. A back to A is three steps by adding 6 to each.
+--- ask
+select list(number from edges) as route, hops from shortest(Shipment) where start.name = 'A' and end.name = 'D' order by first.number
+--- answer
+{"route": "list(int)", "hops": "int"}
+[[1, 4], 2]
+[[2, 4], 2]
+[[3, 5], 2]
+--- ask
+select list(number from edges) as route, hops from shortest(Shipment) where start = end and start.name = 'A' order by first.number
+--- answer
+{"route": "list(int)", "hops": "int"}
+[[1, 4, 6], 3]
+[[2, 4, 6], 3]
+[[3, 5, 6], 3]
+
+=== Cheapest back to where it started
+why: 500 + 1,100 + 1,700 = 3,300 by 1 or 2, with or without the free loop. 3-5-6 costs 3,700. B back to B is free by the loop alone.
+--- ask
+select start.name, list(number from edges) as route, sum(cost from edges) as cost from cheapest(Shipment, cost)
+where start = end and (start.name = 'A' or start.name = 'B') order by name, hops, first.number
+--- answer
+{"name": "text", "route": "list(int)", "cost": "int"}
+["A", [1, 4, 6], 3300]
+["A", [2, 4, 6], 3300]
+["A", [1, 7, 4, 6], 3300]
+["A", [2, 7, 4, 6], 3300]
+["B", [7], 0]
+
+=== A filter picks from the winners
+why: The design says a filter on shortest filters the winners. With shipment 8 the only shortest route from A to D is 8 itself, so leaving 8 out leaves nothing. It doesn't fall back to a two-step route.
+--- ask
+insert into Shipment set number = 8, origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'D'), cost = 2500;
+select hops from shortest(Shipment) where start.name = 'A' and end.name = 'D' and first.number != 8
+--- answer
+{"hops": "int"}
+--- changed 1
+--- after
++ Shipment {"number": 8, "origin": "@A", "destination": "@D", "cost": 2500, "weight": null}
+
+=== Two free links there and back
+why: P to R costs 5 by link 3. Going P to Q and back first is free, and uses each link once, so 1-2-3 ties with 3 at 5. It can't go round again.
+--- schema
+create table Place (name text unique);
+create table Road (n int unique, a references Place, b references Place, cost int check (cost >= 0), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+r ["R"]
+table Road n a b cost
+r1 [1, "@p", "@q", 0]
+r2 [2, "@q", "@p", 0]
+r3 [3, "@p", "@r", 5]
+--- ask
+select list(n from edges) as route from cheapest(Road, cost) where start.name = 'P' and end.name = 'R' order by hops
+--- answer
+{"route": "list(int)"}
+[[3]]
+[[1, 2, 3]]
+--- ask
+select list(n from edges) as route from shortest(Road) where start.name = 'P' and end.name = 'R'
+--- answer
+{"route": "list(int)"}
+[[3]]
+
+=== The cheapest route can be longer, and the shortest can be dear
+why: Straight there costs 10 in one step. Round by Q costs 3 + 4 = 7 in two.
+--- schema
+create table Place (name text unique);
+create table Road (n int unique, a references Place, b references Place, cost int check (cost > 0), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+r ["R"]
+table Road n a b cost
+r1 [1, "@p", "@r", 10]
+r2 [2, "@p", "@q", 3]
+r3 [3, "@q", "@r", 4]
+--- ask
+select list(n from edges) as route, sum(cost from edges) as total, hops from cheapest(Road, cost) where start.name = 'P' and end.name = 'R'
+--- answer
+{"route": "list(int)", "total": "int", "hops": "int"}
+[[2, 3], 7, 2]
+--- ask
+select list(n from edges) as route, hops from shortest(Road) where start.name = 'P' and end.name = 'R'
+--- answer
+{"route": "list(int)", "hops": "int"}
+[[1], 1]
+--- ask
+select hops from reachable(Road) where start.name = 'P' and end.name = 'R'
+--- answer
+{"hops": "int"}
+[1]
+
+=== Parallel links make separate routes
+why: Two ways from P to Q and three from Q to R make 2 x 3 = 6 routes. The place is still reached once.
+--- schema
+create table Place (name text unique);
+create table Road (n int unique, a references Place, b references Place, from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+r ["R"]
+table Road n a b
+r1 [1, "@p", "@q"]
+r2 [2, "@p", "@q"]
+r3 [3, "@q", "@r"]
+r4 [4, "@q", "@r"]
+r5 [5, "@q", "@r"]
+--- ask
+select count(*) as routes from shortest(Road) where start.name = 'P' and end.name = 'R'
+--- answer
+{"routes": "int"}
+[6]
+--- ask
+select count(*) as places from reachable(Road) where start.name = 'P' and end.name = 'R'
+--- answer
+{"places": "int"}
+[1]
+--- ask
+select end.name, count(*) as routes from paths(Road, 2) group by end
+--- answer
+{"name": "text", "routes": "int"}
+["R", 6]
+
+=== A graph with no links
+why: No links, no routes. A place doesn't reach itself in no steps.
+--- schema
+create table Place (name text unique);
+create table Road (a references Place, b references Place, cost int check (cost >= 0), from a to b)
+--- rows
+table Place name
+p ["P"]
+table Road a b cost
+--- ask
+select count(*) as n from reachable(Road)
+--- answer
+{"n": "int"}
+[0]
+--- ask
+select start.name from paths(Road, 1)
+--- answer
+{"name": "text"}
+--- ask
+select count(*) as n from cheapest(Road, cost)
+--- answer
+{"n": "int"}
+[0]
+--- ask
+select count(*) as n from shortest(Road)
+--- answer
+{"n": "int"}
+[0]
+
+=== One step between two kinds of table
+why: Lin did 10 and 12, and Mo did 11. Each inspection goes from an inspector to a shipment.
+--- ask
+select start.name as who, end.number as shipment, first.number as inspection from paths(Inspection, 1) order by first.number
+--- answer
+{"who": "text", "shipment": "int", "inspection": "int"}
+["Lin", 1, 10]
+["Mo", 1, 11]
+["Lin", 3, 12]
+
+=== Two kinds of table can't be walked twice
+why: An inspection ends at a shipment, and none starts at one.
+--- ask
+select hops from paths(Inspection, 2)
+--- refuse bad_ends
+--- ask
+select hops from reachable(Inspection)
+--- refuse bad_ends
+--- ask
+select list(name from nodes) from paths(Inspection, 1)
+--- refuse unknown_table
+mentions nodes
+
+=== A table with no ends isn't a graph
+why: Warehouse doesn't name two ends.
+--- ask
+select hops from reachable(Warehouse)
+--- refuse bad_ends
+mentions Warehouse
+--- ask
+select hops from reachable(Nowhere)
+--- refuse unknown_table
+
+=== Steps are whole numbers from one up
+why: The design says one or more steps.
+reading: steps-from-one, limit-forms
+--- ask
+select hops from paths(Shipment, 0)
+--- refuse bad_count
+--- ask
+select hops from paths(Shipment, $n)
+--- params
+{"n": -1}
+--- refuse bad_count
+--- ask
+select count(*) as n from paths(Shipment, $n)
+--- params
+{"n": 1}
+--- answer
+{"n": "int"}
+[7]
+--- ask
+select hops from paths(Shipment)
+--- refuse syntax
+
+=== What a route has, and what a place has
+why: The design's table gives reachable only start, end and hops.
+--- ask
+select first.number from reachable(Shipment)
+--- refuse unknown_field
+--- ask
+select count(edges) from reachable(Shipment)
+--- refuse unknown_field
+--- ask
+select cost from paths(Shipment, 1)
+--- refuse unknown_field
+
+=== Costs that cheapest can't use
+why: The design asks for a required whole number that's never negative. weight is optional, and Leg.cost has no rule against negatives.
+reading: cost-rule
+--- schema
+create table Place (name text unique);
+create table Leg (n int, a references Place, b references Place, cost int, weight int optional check (weight >= 0), name text, some int check (some > -5), from a to b)
+--- rows
+table Place name
+table Leg n a b cost weight name some
+--- ask
+select hops from cheapest(Leg, cost)
+--- refuse bad_cost
+mentions cost
+--- ask
+select hops from cheapest(Leg, weight)
+--- refuse bad_cost
+--- ask
+select hops from cheapest(Leg, name)
+--- refuse bad_cost
+--- ask
+select hops from cheapest(Leg, some)
+--- refuse bad_cost
+--- ask
+select hops from cheapest(Leg, nothing)
+--- refuse unknown_field
+
+=== Other ways to keep a cost at zero or more
+why: For a whole number, more than -1 is the same as zero or more. More than -2 lets -1 in. Q is reached for 3 by all of them.
+reading: cost-rule
+--- schema
+create table Place (name text unique);
+create table Leg (a references Place, b references Place, x int check (x > -1), y int check (0 <= y), z int check (z > -2), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+table Leg a b x y z
+l ["@p", "@q", 3, 3, 3]
+--- ask
+select sum(x from edges) as total from cheapest(Leg, x)
+--- answer
+{"total": "int"}
+[3]
+--- ask
+select sum(y from edges) as total from cheapest(Leg, y)
+--- answer
+{"total": "int"}
+[3]
+--- ask
+select sum(z from edges) as total from cheapest(Leg, z)
+--- refuse bad_cost
+
+=== A dear route that doesn't fit changes nothing
+why: P to Q to R would cost twice the largest int, but P to R costs 1. Every other pair has one link and one route.
+reading: cost-overflow
+--- schema
+create table Place (name text unique);
+create table Road (n int unique, a references Place, b references Place, cost int check (cost >= 0), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+r ["R"]
+table Road n a b cost
+r1 [1, "@p", "@q", "9223372036854775807"]
+r2 [2, "@q", "@r", "9223372036854775807"]
+r3 [3, "@p", "@r", 1]
+--- ask
+select list(n from edges) as route from cheapest(Road, cost) order by first.n
+--- answer
+{"route": "list(int)"}
+[[1]]
+[[2]]
+[[3]]
+
+=== A least total that doesn't fit is refused
+why: The only way from P to R costs 9223372036854775807 + 1.
+reading: cost-overflow
+--- schema
+create table Place (name text unique);
+create table Road (n int unique, a references Place, b references Place, cost int check (cost >= 0), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+r ["R"]
+table Road n a b cost
+r1 [1, "@p", "@q", "9223372036854775807"]
+r2 [2, "@q", "@r", 1]
+--- ask
+select hops from cheapest(Road, cost) where start.name = 'P' and end.name = 'R'
+--- refuse number_overflow
+
+=== Count routes and count places
+why: From A in two steps: 1-4 and 2-4 and 3-5 to D, and 1-7 and 2-7 to B. Five routes, two places, three first links.
+--- ask
+select count(*) as routes, count(distinct end) as places, count(distinct first) as firsts from paths(Shipment, 2) where start.name = 'A'
+--- answer
+{"routes": "int", "places": "int", "firsts": "int"}
+[5, 2, 3]
+--- ask
+select end.name, count(*) as n from paths(Shipment, 2) where start.name = 'A' group by end having count(*) >= 2 order by n desc
+--- answer
+{"name": "text", "n": "int"}
+["D", 3]
+["B", 2]
+
+=== Only routes where every link was inspected
+why: Shipments 1 and 3 were inspected. No two-step route uses only those, because 1 leads to 4 or 7 and 3 leads to 5. After an inspection of 4, route 1-4 qualifies.
+--- ask
+select list(number from edges) as route from paths(Shipment, 2) where not exists(edges where not exists(inspections))
+--- answer
+{"route": "list(int)"}
+--- ask
+insert into Inspection set number = 13, inspector = one(Inspector where name = 'Mo'), shipment = one(Shipment where number = 4);
+select list(number from edges) as route from paths(Shipment, 2) where not exists(edges where not exists(inspections))
+--- answer
+{"route": "list(int)"}
+[[1, 4]]
+--- changed 1
+--- after
++ Inspection {"number": 13, "inspector": "@mo", "shipment": "@s4"}
+
+=== Pick from inside a route
+why: On 1-7-4 and 2-7-4 the free loop drops out of the list, and the dearest first is 4 at 1,100.
+--- ask
+select list(number from edges where cost > 0) as paid, list(number from edges order by cost desc) as dearest, max(cost from edges) as most
+from paths(Shipment, 3) where start.name = 'A' and end.name = 'D' order by first.number
+--- answer
+{"paid": "list(int)", "dearest": "list(int)", "most": "int"}
+[[1, 4], [4, 1, 7], 1100]
+[[2, 4], [4, 2, 7], 1100]
+
+=== An alias on a route
+why: The same answer as without it. A reaches D in two steps.
+--- ask
+select r.hops from reachable(Shipment) as r where r.start.name = 'A' and r.end.name = 'D'
+--- answer
+{"hops": "int"}
+[2]
+
+=== Changing a row changes the route
+why: Everything is a table, and a link is a row. Sending shipment 4 to C makes D reachable from A only through C, so two steps by 3-5, and A to C to D is the only route.
+--- ask
+update one Shipment set destination = one(Warehouse where name = 'C') where number = 4;
+select list(number from edges) as route from shortest(Shipment) where start.name = 'A' and end.name = 'D'
+--- answer
+{"route": "list(int)"}
+[[3, 5]]
+--- changed 1
+--- after
+~ s4 {"destination": "@C"}
+
+=== A long line
+why: 40 places in a row. Place 1 reaches 39 others, place 2 reaches 38, and so on, which is 39 x 40 / 2 = 780 pairs. The longest is 39 steps, and each link costs 1.
+--- schema
+create table Place (n int unique);
+create table Road (n int unique, a references Place, b references Place, cost int check (cost >= 0), from a to b)
+--- rows
+table Place n
+p1 [1]
+p2 [2]
+p3 [3]
+p4 [4]
+p5 [5]
+p6 [6]
+p7 [7]
+p8 [8]
+p9 [9]
+p10 [10]
+p11 [11]
+p12 [12]
+p13 [13]
+p14 [14]
+p15 [15]
+p16 [16]
+p17 [17]
+p18 [18]
+p19 [19]
+p20 [20]
+p21 [21]
+p22 [22]
+p23 [23]
+p24 [24]
+p25 [25]
+p26 [26]
+p27 [27]
+p28 [28]
+p29 [29]
+p30 [30]
+p31 [31]
+p32 [32]
+p33 [33]
+p34 [34]
+p35 [35]
+p36 [36]
+p37 [37]
+p38 [38]
+p39 [39]
+p40 [40]
+table Road n a b cost
+r1 [1, "@p1", "@p2", 1]
+r2 [2, "@p2", "@p3", 1]
+r3 [3, "@p3", "@p4", 1]
+r4 [4, "@p4", "@p5", 1]
+r5 [5, "@p5", "@p6", 1]
+r6 [6, "@p6", "@p7", 1]
+r7 [7, "@p7", "@p8", 1]
+r8 [8, "@p8", "@p9", 1]
+r9 [9, "@p9", "@p10", 1]
+r10 [10, "@p10", "@p11", 1]
+r11 [11, "@p11", "@p12", 1]
+r12 [12, "@p12", "@p13", 1]
+r13 [13, "@p13", "@p14", 1]
+r14 [14, "@p14", "@p15", 1]
+r15 [15, "@p15", "@p16", 1]
+r16 [16, "@p16", "@p17", 1]
+r17 [17, "@p17", "@p18", 1]
+r18 [18, "@p18", "@p19", 1]
+r19 [19, "@p19", "@p20", 1]
+r20 [20, "@p20", "@p21", 1]
+r21 [21, "@p21", "@p22", 1]
+r22 [22, "@p22", "@p23", 1]
+r23 [23, "@p23", "@p24", 1]
+r24 [24, "@p24", "@p25", 1]
+r25 [25, "@p25", "@p26", 1]
+r26 [26, "@p26", "@p27", 1]
+r27 [27, "@p27", "@p28", 1]
+r28 [28, "@p28", "@p29", 1]
+r29 [29, "@p29", "@p30", 1]
+r30 [30, "@p30", "@p31", 1]
+r31 [31, "@p31", "@p32", 1]
+r32 [32, "@p32", "@p33", 1]
+r33 [33, "@p33", "@p34", 1]
+r34 [34, "@p34", "@p35", 1]
+r35 [35, "@p35", "@p36", 1]
+r36 [36, "@p36", "@p37", 1]
+r37 [37, "@p37", "@p38", 1]
+r38 [38, "@p38", "@p39", 1]
+r39 [39, "@p39", "@p40", 1]
+--- ask
+select count(*) as pairs, max(hops) as longest from reachable(Road)
+--- answer
+{"pairs": "int", "longest": "int"}
+[780, 39]
+--- ask
+select sum(cost from edges) as cost, hops from cheapest(Road, cost) where start.n = 1 and end.n = 40
+--- answer
+{"cost": "int", "hops": "int"}
+[39, 39]
+
+=== Too many routes are refused, not cut short
+why: Fourteen loops at one place can be taken in any order. Routes with 14 steps number 14 x 13 x 12 and so on down to 1, which is 87,178,291,200. With two steps it's 14 x 13 = 182. No program can go through them all, and a smaller count would look right.
+--- schema
+create table Place (n int);
+create table Loop (n int, a references Place, b references Place, from a to b)
+--- rows
+table Place n
+only [1]
+table Loop n a b
+k1 [1, "@only", "@only"]
+k2 [2, "@only", "@only"]
+k3 [3, "@only", "@only"]
+k4 [4, "@only", "@only"]
+k5 [5, "@only", "@only"]
+k6 [6, "@only", "@only"]
+k7 [7, "@only", "@only"]
+k8 [8, "@only", "@only"]
+k9 [9, "@only", "@only"]
+k10 [10, "@only", "@only"]
+k11 [11, "@only", "@only"]
+k12 [12, "@only", "@only"]
+k13 [13, "@only", "@only"]
+k14 [14, "@only", "@only"]
+--- ask
+select count(*) as n from paths(Loop, 14)
+--- refuse work_limit
+--- ask
+select count(*) as n from paths(Loop, 2)
+--- answer
+{"n": "int"}
+[182]

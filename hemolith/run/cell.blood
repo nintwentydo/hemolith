@@ -1,0 +1,144 @@
+// Values while a request runs.
+//
+// A `Cell` is small and can be copied. Long things aren't in it. It only says where their bytes are:
+// in a row that's been read, among the request's constants, or in a list of kept values. So comparing,
+// adding up and grouping don't copy any text.
+namespace hemolith.run
+
+@derive(Copy)
+priv enum Cell {
+    Missing,
+    Bool(bool),
+    Int(i64),
+    Decimal(decimal.Decimal),
+    Float(f64),
+    Date(i32),
+    Time(i64),
+    Timestamp(i64),
+    Enum(hemolith.value.EnumChoice),
+    Text(Stretch),
+    Bytes(Stretch),
+    Json(Stretch),
+    /// A row, or its ID.
+    Ref(hemolith.value.RowRef),
+    List(ListPlace),
+}
+
+/// Some bytes in one of a request's buffers. Loops number theirs from 0, and the rest are below.
+@derive(Copy, Eq, Show)
+priv struct Stretch { priv buffer: u32, priv start: u32, priv end: u32 }
+
+/// Cells kept for later, with copies of their bytes. Every cell in it points back into it.
+priv struct Held { priv items: Vec<Cell>, priv bytes: Vec<u8>, priv number: u32 }
+
+priv const CONSTANTS: u32 = 0xffff_fff0
+/// Results that only have to last until the row they were worked out for is done.
+priv const SHORT_LIVED: u32 = 0xffff_fff1
+/// Rows reached by following a reference.
+priv const FOLLOWED: u32 = 0xffff_fff2
+priv const GROUP_KEYS: u32 = 0xffff_fff3
+/// Columns, and what to sort them by.
+priv const OUTPUT: u32 = 0xffff_fff4
+/// A row that's about to be written.
+priv const NEW_ROW: u32 = 0xffff_fff5
+/// The best value so far of each `min` and `max` in a group.
+priv const BEST: u32 = 0xffff_fff6
+
+priv fn new_held(number: u32) -> Held { Held { items: [], bytes: [], number } }
+
+priv fn lend(h: Held, at: Stretch) -> [u8] from { h } { h.bytes[at.start.to_u64()..at.end.to_u64()] }
+
+/// Compares two cells of kinds that go together. Missing comes last, and equals missing. Neither is
+/// ever a list or JSON, because the checker refuses to compare those.
+@inline
+priv fn order_cells(a: Cell, a_bytes: [u8], b: Cell, b_bytes: [u8]) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Text(_), .Text(_)) => std.bytes.cmp(a_bytes, b_bytes),
+        (.Ref(x), .Ref(y)) => {
+            let by_table = x.table.cmp(y.table)
+            if by_table is .Equal { x.id.cmp(y.id) } else { by_table }
+        },
+        (.Decimal(x), .Decimal(y)) => x.cmp(y),
+        (.Int(x), .Decimal(y)) => decimal.Decimal.from_i64(x).cmp(y),
+        (.Decimal(x), .Int(y)) => x.cmp(decimal.Decimal.from_i64(y)),
+        (.Bool(x), .Bool(y)) => x.cmp(y),
+        (.Float(x), .Float(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+        (.Date(x), .Date(y)) => x.cmp(y),
+        (.Time(x), .Time(y)) => x.cmp(y),
+        (.Timestamp(x), .Timestamp(y)) => x.cmp(y),
+        // Two enum types only meet if they have the same choices in the same order.
+        (.Enum(x), .Enum(y)) => x.choice.cmp(y.choice),
+        (.Bytes(_), .Bytes(_)) => std.bytes.cmp(a_bytes, b_bytes),
+        (.Missing, .Missing) => .Equal,
+        (.Missing, _) => .Greater,
+        (_, .Missing) => .Less,
+        _ => .Equal,
+    }
+}
+
+/// Whether two constants are the same, down to their decimal places.
+priv fn same_cell(h: Held, a: Cell, b: Cell) -> bool {
+    match (a, b) {
+        (.Missing, .Missing) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Decimal(x), .Decimal(y)) => x.exact_eq(y),
+        (.Float(x), .Float(y)) => x == y,
+        (.Date(x), .Date(y)) => x == y,
+        (.Time(x), .Time(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.Enum(x), .Enum(y)) => x == y,
+        (.Text(x), .Text(y)) => lend(h, x) == lend(h, y),
+        (.Bytes(x), .Bytes(y)) => lend(h, x) == lend(h, y),
+        (.Json(x), .Json(y)) => lend(h, x) == lend(h, y),
+        (.Ref(x), .Ref(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Adds the bytes that stand for a cell in a set or a group: the same bytes for equal cells, and
+/// different ones for different cells. Every cell in one place has the same type.
+priv fn push_identity(mut out: Vec<u8>, c: Cell, bytes: [u8]) {
+    match c {
+        .Missing => out.push(0u8),
+        .Bool(x) => {
+            out.push(1u8)
+            out.push(if x { 1u8 } else { 0u8 })
+        },
+        .Int(x) | .Time(x) | .Timestamp(x) => {
+            out.push(1u8)
+            out.push_u64_le(x.to_u64())
+        },
+        .Decimal(x) => {
+            // 1.2 and 1.20 are equal, and key form gives them the same bytes.
+            out.push(1u8)
+            hemolith.value.push_key(mut out, .Decimal(x), .Decimal(0), false) catch { e => { let _ = e } }
+        },
+        .Float(x) => {
+            out.push(1u8)
+            out.push_u64_le(std.f64.to_bits(if x == 0.0f64 { 0.0f64 } else { x }))
+        },
+        .Date(x) => {
+            out.push(1u8)
+            out.push_u32_le(x.to_u32())
+        },
+        .Enum(x) => {
+            out.push(1u8)
+            out.push_u16_le(x.choice)
+        },
+        .Text(_) | .Bytes(_) | .Json(_) => {
+            // The length goes first, so two texts side by side can't be mistaken for another two.
+            out.push(1u8)
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        },
+        .Ref(x) => {
+            out.push(1u8)
+            out.push_u32_le(x.table)
+            out.push_u64_le(x.id.hi)
+            out.push_u64_le(x.id.lo)
+        },
+        .List(_) => out.push(2u8),
+    }
+}

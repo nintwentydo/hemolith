@@ -1,0 +1,42 @@
+# Rows from the language trial.
+schema shop
+table Customer email name phone
+c_bo ["bo", "Ana", null]
+c_ana ["ana", "Ana", "1"]
+c_cy ["cy", "Cy", null]
+table Product name stock
+x_Teapot ["Teapot", 3]
+x_Plate ["Plate", 0]
+x_Mug ["Mug", 12]
+table Purchase number customer status shipping
+p_106 [106, "@c_ana", "open", 7]
+p_102 [102, "@c_ana", "cancelled", 7]
+p_108 [108, "@c_ana", "open", 5]
+p_104 [104, "@c_ana", "open", 6]
+p_103 [103, "@c_bo", "open", 0]
+p_101 [101, "@c_ana", "paid", 6]
+p_107 [107, "@c_ana", "paid", 1]
+p_105 [105, "@c_ana", "open", 9]
+table Line number order product qty price
+l_6 [6, "@p_104", "@x_Plate", 3, 10]
+l_9 [9, "@p_106", "@x_Teapot", 4, 9]
+l_4 [4, "@p_103", "@x_Mug", 2, 10]
+l_5 [5, "@p_104", "@x_Mug", 1, 6]
+l_1 [1, "@p_101", "@x_Mug", 2, 5]
+l_3 [3, "@p_102", "@x_Teapot", 3, 12]
+l_2 [2, "@p_101", "@x_Plate", 1, 9]
+l_8 [8, "@p_106", "@x_Mug", 2, 12]
+l_10 [10, "@p_107", "@x_Plate", 3, 11]
+l_7 [7, "@p_105", "@x_Teapot", 1, 5]
+table Person handle
+h_ana ["ana"]
+h_eli ["eli"]
+h_dee ["dee"]
+h_cho ["cho"]
+h_ben ["ben"]
+table Knows a b
+k_1 ["@h_ana", "@h_ben"]
+k_2 ["@h_cho", "@h_ana"]
+k_3 ["@h_cho", "@h_ben"]
+k_4 ["@h_cho", "@h_dee"]
+k_5 ["@h_dee", "@h_ben"]
