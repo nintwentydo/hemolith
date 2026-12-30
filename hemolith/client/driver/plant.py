@@ -170,6 +170,8 @@ MISTAKES = [
      "t.widths[i].saturating_sub(std.text.str_width(texts[i]))", "t.widths[i].saturating_sub(texts[i].len())", tool("tables line up")),
     ("JSON always says that nothing changed", C + "print.blood",
      "p.json.changed(changed)", "p.json.changed(0)", tool("json is what the server sent")),
+    ("a table that's hidden looks like no table", L + "write_again.blood",
+     "w.id_in_hidden(id)?", "w.id(id)?", tool("every type")),
     ("a table is held until its end", C + "table.blood",
      "if t.held.len() >= LOOK_ROWS || t.held_bytes >= LOOK_BYTES {", "if t.held.len() >= LOOK_ROWS * 1_000_000 {", tool("a big answer streams")),
     # --- The tool: passwords

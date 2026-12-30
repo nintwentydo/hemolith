@@ -15,6 +15,7 @@ pub fn write_cell(mut w: hemolith.wire.AnswerWriter, kind: hemolith.wire.ColumnT
         .Value(v) => w.value(v)?,
         .Choice(name) => w.choice(name)?,
         .Row { table, id } => if table is .Some(t) { w.id_in(t, id)? } else { w.id(id)? },
+        .HiddenRow { id } => w.id_in_hidden(id)?,
         .List(items) => {
             w.begin_list()?
             if kind is .List(parts) {

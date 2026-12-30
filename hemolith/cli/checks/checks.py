@@ -39,6 +39,8 @@ UNSAFE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e
 NASTY = ["", " ", "null", 'a"b', "a,b", "a\nb", "a\r\nb", "\x1b[2J\x1b]0;title\x07", "\x9b31m", "\x7f\x00\x08", "\u202eabc\u202c", "\u2066x\u2069\u200f\u061c",
          "\\", "\\n", "'", "é", "日本語", "👩‍👩‍👧", "\u2028", " both ", "=1+1", "a\tb", "\ufeff"]
 MARKS = b',"settled":false,"maybe_done":false}}'
+ROW_ID = "019b7e00-0000-7000-8000-000000000001"
+
 CHECKS = []
 
 
@@ -145,7 +147,7 @@ def nasty_parameters():
 
 @check
 def json_is_what_the_server_sent(b):
-    for query, parameters in [("rows 3", {}), ("rows 5000", {}), ("lists", {}), ("echo", {"a": {"float": 0.1}, "b": {"decimal": "1.10"}, "c": 2**63 - 1, "d": {"json": {"x": [1, 1.10]}}})]:
+    for query, parameters in [("rows 3", {}), ("rows 5000", {}), ("lists", {}), (f"references {ROW_ID}", {}), ("echo", {"a": {"float": 0.1}, "b": {"decimal": "1.10"}, "c": 2**63 - 1, "d": {"json": {"x": [1, 1.10]}}})]:
         status, body = b.server.client().send(json.dumps({"database": "shop", "query": query, "parameters": parameters}))
         assert status == 200
         code, out, said = b.run("run", f"select {query}", "--format", "json", *[a for k, v in parameters.items() for a in ("--param-json", f"{k}={json.dumps(v)}")])
@@ -194,6 +196,10 @@ def csv_writes_every_type(b):
     code, out, _ = b.run("run", "select lists", "--format", "csv")
     names, values = csv.reader(io.StringIO(out, newline=""))
     assert [json.loads(v) for v in values] == b.server.client().ask("lists")["rows"][0]
+    # The second row is in a table that this login can't see, and that isn't the same as no table.
+    code, out, _ = b.run("run", f"select references {ROW_ID}", "--format", "csv")
+    values = [row[0] for row in csv.reader(io.StringIO(out, newline=""))][1:]
+    assert values == [f'{{"table":"Post","id":"{ROW_ID}"}}', f'{{"table":null,"id":"{ROW_ID}"}}'], f"{values}"
 
 
 @check
