@@ -60,6 +60,10 @@ class Case:
     def text(self):
         return ";\n".join(map(write, self.request))
 
+    @property
+    def floats(self):
+        return {(table.table, f.name) for table in self.tables for f in table.fields if f.type == "float"}
+
 
 # From a tree back to text
 
@@ -880,7 +884,7 @@ class Checks:
             wrong = difference(columns(asked.answer), loose(asked.answer), reply(again.answer, 0))
             if wrong:
                 raise Different(f"With its rows stored in another order the answer changes. {wrong}")
-        if saved(asked.dump) != saved(again.dump):
+        if saved(asked.dump, case.floats) != saved(again.dump, case.floats):
             raise Different("With its rows stored in another order it saves something else.")
 
     def split(self, case, s):
@@ -917,11 +921,11 @@ class Checks:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
         if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
-        if saved(dump) != saved(asked.dump):
+        if saved(dump, case.floats) != saved(asked.dump, case.floats):
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
         if asked.code:
             return "refused for another reason" if another else "refused"
-        if asked.answer is None and "columns" in got:
+        if asked.answer is None and {"columns", "rows"} & set(got):
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
         if wrong:
@@ -1025,9 +1029,13 @@ def in_the_way(blockers):
     return sorted(repr(key("", b)) for b in blockers) if isinstance(blockers, list) else "not a list"
 
 
-def saved(dump):
-    """What a dump holds, whatever order its rows come in."""
-    return {name: sorted(repr(key("", row)) for row in rows) if isinstance(rows, list) else rows for name, rows in dump.items()}
+def saved(dump, floats):
+    """What a dump holds, whatever order its rows come in. Only a float field can say 5 or 5.0."""
+    def one(table, row):
+        if not isinstance(row, dict):
+            return repr(key("", row))
+        return repr(sorted((name, key("float" if (table, name) in floats else "", value)) for name, value in row.items()))
+    return {name: sorted(one(name, row) for row in rows) if isinstance(rows, list) else rows for name, rows in dump.items()}
 
 
 # Making a failure smaller

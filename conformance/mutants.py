@@ -323,6 +323,7 @@ MISTAKES = [
      "        node = replace(node, value=node.value.strip())\n        whole = read_int(node.value)\n        if whole is not None:\n            return replace(node, type=INT"),
     ("a decimal in text can start with +", "values.py", 'found = re.fullmatch(r"(-?)([0-9]+)(?:\\.([0-9]+))?", text, re.ASCII)',
      'found = re.fullmatch(r"(-?)([0-9]+)(?:\\.([0-9]+))?", text.removeprefix("+"), re.ASCII)'),
+    ("a number inside a JSON object loses its minus", "check.py", 'kind="json", value=self.params[node.said[1:]], soft="")', 'kind="json", value={k: x + 0.0 if type(x) is float else x for k, x in v.items()} if isinstance(v := self.params[node.said[1:]], dict) else v, soft="")'),
     ("a JSON number loses its minus", "check.py", 'kind="json", value=self.params[node.said[1:]], soft="")', 'kind="json", soft="")'),
 ]
 

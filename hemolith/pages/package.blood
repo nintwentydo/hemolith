@@ -1,4 +1,5 @@
 Package {
     name: "hemolith.pages"
     caps: [.Fs]
+    test_caps: [.Fs, .Scheduler]
 }

@@ -30,7 +30,11 @@ The runner starts your program once and keeps it open. It writes one JSON object
            "blockers": [{"table": "Inspection", "field": "shipment", "count": 2}]}}
 ```
 
-An error is the whole reply. A reply to `ask` has nothing but `columns`, `rows` and `changed`. The runner fails a question if there's anything else, or if the same name is in one JSON object twice.
+An error is the whole reply. Leave `error` out of an answer, instead of sending `null`. A reply to `ask` has nothing but `columns`, `rows` and `changed`. The replies to `open` and `dump` are exactly the ones above. The runner fails a question if a reply has anything else, or can't be read exactly:
+
+- Each line is JSON in UTF-8, with no half of a character pair.
+- A name is in an object once.
+- A number with a point or an exponent has no more digits than a float keeps. `0.1`, `0.10` and `1e-1` are fine. `0.10000000000000001` and `1e-500` would be rounded, so they fail, and so does `-0`.
 
 A program that's still being built can answer with the code `not_built`. The runner counts those apart, and they still fail the run unless you pass `--allow-not-built`.
 
@@ -42,7 +46,7 @@ Both directions use the same forms.
 | --- | --- | --- |
 | `int` | A number. Text if it's beyond 9,007,199,254,740,991 either way. | `5`, `"9223372036854775807"` |
 | `decimal(2)`, `decimal` | Text | `"12.50"` |
-| `float` | A number | `0.1` |
+| `float` | A number, with a point or without | `0.1`, `5` |
 | `text`, `enum` | Text | `"open"` |
 | `boolean` | `true` or `false` | `true` |
 | `bytes` | Hex text | `"00ff"` |
