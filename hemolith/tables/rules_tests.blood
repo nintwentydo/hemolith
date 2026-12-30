@@ -248,6 +248,7 @@ test "rules: a cascade can go round, and each cleared row comes once" {
             let m = s.start()?
             defer m.close()
             let schema = m.schema()
+            let n = number_of_table(schema, "N")
             provide { Tables.Stored(m) } {
                 // Four go and one is cleared, so 5 is enough and 4 isn't.
                 begin_now()?
@@ -260,6 +261,17 @@ test "rules: a cascade can go round, and each cleared row comes once" {
                 assert remove(schema, "N", [1, 1], 5)? == [4u64]
                 assert rows_text(schema, "N")? == ["4 up=- x=- y=-"]
                 save_it()?
+                // The same for one that only takes rows out: two go, so 1 isn't enough.
+                begin_now()?
+                let _ = put_row(schema, "N", 6, [])?
+                let _ = put_row(schema, "N", 7, [("up", ref_to(n, 6))])?
+                save_it()?
+                begin_now()?
+                assert (try remove(schema, "N", [6], 1)) is .Err(.TooManyRows)
+                hemolith.run.Changes.undo()
+                begin_now()?
+                assert remove(schema, "N", [6], 2)?.is_empty()
+                hemolith.run.Changes.undo()
             }
         }
         check_database(db)?
