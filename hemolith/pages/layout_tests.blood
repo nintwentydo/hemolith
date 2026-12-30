@@ -115,21 +115,45 @@ test "items that don't fit on one page are cut into pages that do" (seed: u64) {
             if run.len() > 0 && run.key(run.len() - 1) == k.view_of() { continue }
             run.push(k, some_val(mut t, vshape), false)
         }
-        let cuts: Vec<u64> = []
-        run.cuts(false, mut cuts)
-        cuts.push(run.len())
-        let from: u64 = 0
-        for to in cuts {
-            assert from < to
-            let f = NOTHING
-            for i in from..to { f = f.with(run, i) }
-            assert f.ok()
-            let b: Vec<u8> = []
-            run.lay_out(from, to, f, 0, 9, mut b)
-            page_is(b, [Pair { key: run.key(i).to_vec(), val: run.val(i).to_vec(), long: false } for i in from..to])
-            from = to
+        cuts_fit(mut run)
+    }
+}
+
+/// Cuts up the items, and checks that each part fits on a page and that nothing is lost.
+priv fn cuts_fit(mut run: Run) needs { std.test.Asserts } {
+    let cuts: Vec<u64> = []
+    run.cuts(false, mut cuts)
+    cuts.push(run.len())
+    let from: u64 = 0
+    for to in cuts {
+        assert from < to
+        let f = NOTHING
+        for i in from..to { f = f.with(run, i) }
+        assert f.ok()
+        let b: Vec<u8> = []
+        run.lay_out(from, to, f, 0, 9, mut b)
+        page_is(b, [Pair { key: run.key(i).to_vec(), val: run.val(i).to_vec(), long: false } for i in from..to])
+        from = to
+    }
+    assert from == run.len()
+}
+
+test "one key unlike the rest, at either end, is counted when a page is cut" {
+    // The rest share 100 bytes, so far more of them fit on a page without the odd one.
+    for first in [false, true] {
+        for last in [false, true] {
+            for n in [80u64, 200, 500, 800, 1000] {
+                let run = Run.new()
+                if first { run.push([0u8; 108], [9u8], false) }
+                for i in 0u64..n {
+                    let key = Vec.filled<u8>(100, 1)
+                    key.push_u64_be(i)
+                    run.push(key, [9u8], false)
+                }
+                if last { run.push([2u8; 108], [9u8], false) }
+                cuts_fit(mut run)
+            }
         }
-        assert from == run.len()
     }
 }
 
