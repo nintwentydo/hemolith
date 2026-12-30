@@ -50,7 +50,7 @@ test "whichever call to the storage fails, the request fails with that error and
                 fail_change(watch, op, nth, .Failed(ReadError { code: "torn", at: 4 }))
                 match (try send_watched(store, watch, FAILING_REQUEST, PLENTY, anything)) {
                     .Ok(_) => { dbg("$op $nth did nothing"); assert false },
-                    .Err(e) => assert e.code() == "torn",
+                    .Err(e) => assert e.code() == "torn" && e.maybe_done == (op is .Settle),
                 }
                 assert saved_rows(store, ["Shop", "Person"])? == before
                 assert store.schema().table_named("Late") is .None
@@ -114,7 +114,7 @@ priv fn say_once(store: MemoryStore, watch: TablesWatch, key: WriteKey, text: st
     provide { Tables.InMemory(store), WatchedTables(watch) } {
         match (try change_request_once(q, key, mut known, may) { result => std.bytes.of_str(refused_code(result)) }) {
             .Ok(bytes) => std.text.from_utf8_lossy(bytes),
-            .Err(e) => "nothing: ${e.code()}",
+            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
         }
     }
 }
@@ -160,10 +160,160 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
             let watch = new_watch()
             defer end_watch(move watch)
             fail_change(watch, op, 1, torn)
-            assert say_once(store, watch, key, text, anything) == "nothing: torn"
+            // Before `earlier` has answered, there could have been a copy that worked.
+            assert say_once(store, watch, key, text, anything) == if op is .Finish | .Insert { "nothing changed: torn" } else { "nobody knows: torn" }
             // It isn't on record, so a repeat really does run.
             let again = say_once(store, watch, key, text, anything)
             assert again == if op is .KeepRefusal { "unique_clash" } else { "changed 1" }
         }
+    }
+}
+
+test "a request that may have been saved says so, and nothing is done after it" {
+    let torn = ReadError { code: "torn", at: 4 }
+    let write = "insert into Shop set name = 'East'"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        fail_change(watch, .Finish, 1, .MaybeSaved(torn.clone()))
+        match (try send_watched(store, watch, write, PLENTY, anything)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code() == "torn" && e.maybe_done,
+        }
+        let order = order_of(watch)
+        assert order[order.len() - 1] is .Finish
+    }
+    // The same for a write with an ID, wherever the wait was.
+    let key = WriteKey { id: write_id(0, 1), fingerprint: [1; 32] }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (op, first, text) in [
+            (TablesOp.Finish, "", write.clone()),
+            (.KeepRefusal, "", "insert into Shop set name = 'North'"),
+            (.KeepRefusal, "", "insert into Shop set nothing = 1"),
+            // The first copy isn't safely saved yet when the repeat finds it.
+            (.Settle, write.clone(), write.clone()),
+        ] {
+            let store = store_with(FAILING_SETUP)?
+            defer MemoryStore.release(move store)
+            let watch = new_watch()
+            defer end_watch(move watch)
+            if !first.is_empty() { assert say_once(store, watch, key, first, anything) == "changed 1" }
+            reset_watch(watch)
+            fail_change(watch, op, 1, .MaybeSaved(torn.clone()))
+            assert say_once(store, watch, key, text, anything) == "nobody knows: torn"
+            let order = order_of(watch)
+            assert order[order.len() - 1] == op
+        }
+    }
+}
+
+test "a kept reply says whether nobody knows" {
+    assert told_text(.Expired) == "write_expired, true"
+    assert told_text(.Different) == "write_id_reused, false"
+}
+
+priv fn told_text(before: Earlier) -> str { std.text.from_utf8_lossy(told(before) { result => code_and_mark(result) }) }
+
+priv fn code_and_mark(result: Result<Done, Error>) -> Vec<u8> {
+    match result {
+        .Ok(done) => std.bytes.of_str("changed ${done.changed}"),
+        .Err(e) => std.bytes.of_str("${e.code()}, ${e.maybe_done}"),
+    }
+}
+
+test "the time limit doesn't stop a write that's being saved" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let text = "insert into Shop set name = 'East'"
+        let request = hemolith.query.parse(text)?
+        let limits = PLENTY
+        limits.until = .Some(std.sys.Clock.now() + 1_000_000)
+        let q = Question { request, text, params: Params.new(), now: 0, limits }
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            // The reply is made last of all before saving, and here that takes far too long.
+            let bytes = change_request_once(q, test_key(1, 1), mut known, anything) { result => {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000 })
+                code_and_mark(result)
+            } }?
+            assert std.text.from_utf8_lossy(bytes) == "changed 1"
+            // The time really was up.
+            let late = change_request_once(q, test_key(2, 1), mut known, anything) { result => code_and_mark(result) }?
+            assert std.text.from_utf8_lossy(late) == "time_limit, false"
+        }
+    }
+}
+
+/// Everything the storage can refuse with, whether or not the call it comes from ever should.
+priv fn every_failure() -> Vec<ChangeError> {
+    let (one, two) = (uid(1), uid(2))
+    [
+        .StructureChanged, .BadWriteId, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
+        .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
+        .KeyTooLong { table: 1, index: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
+        .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }),
+    ]
+}
+
+/// What an error says about the changes has to agree with its mark.
+priv fn agrees(e: Error, has_id: bool) -> bool {
+    let doubt = e.message.contains("obody knows")
+    if e.message.contains("othing was changed") && e.maybe_done { return false }
+    if e.maybe_done && has_id && !(e.kind is .WriteExpired) && !e.message.contains("with the same ID") { return false }
+    if e.maybe_done && !has_id && e.message.contains("same ID") { return false }
+    doubt == e.maybe_done
+}
+
+test "no error says that nothing was changed when nobody knows" {
+    let text = "insert into Shop set name = 'East'; delete from Shop where name = 'South'"
+    let doubts: u64 = 0
+    let sure: u64 = 0
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for op in EVERY_OP {
+            for failure in every_failure() {
+                for has_id in [true, false] {
+                    let store = store_with(FAILING_SETUP)?
+                    defer MemoryStore.release(move store)
+                    let watch = new_watch()
+                    defer end_watch(move watch)
+                    // More times than a request is tried.
+                    for nth in 1..=9u64 { fail_change(watch, op, nth, failure) }
+                    let heard: Option<Error> = if has_id { error_once(store, watch, text) } else { (try send_watched(store, watch, text, PLENTY, anything)).err() }
+                    let .Some(e) = move heard else { continue }
+                    if !agrees(e, has_id) { dbg("$op $failure $has_id: ${e.maybe_done} ${e.message}") }
+                    assert agrees(e, has_id)
+                    if e.maybe_done { doubts += 1 } else { sure += 1 }
+                }
+            }
+        }
+    }
+    assert doubts > 40 && sure > 40
+}
+
+/// The error for a write with an ID, whether it's in the reply or instead of one.
+priv fn error_once(store: MemoryStore, watch: TablesWatch, text: str) -> Option<Error> needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return .Some(refusal(.Unsupported, .None, "Not read: ${e.message}")) }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        match (try change_request_once(q, test_key(1, 1), mut known, anything) { result => in_words(result) }) {
+            .Ok(bytes) => {
+                let words = std.text.from_utf8_lossy(bytes)
+                if words == "fine" { return .None }
+                let e = refusal(.Unsupported, .None, words[2..].clone())
+                .Some(Error { maybe_done: words.starts_with("1"), ..e })
+            },
+            .Err(e) => .Some(move e),
+        }
+    }
+}
+
+priv fn in_words(result: Result<Done, Error>) -> Vec<u8> {
+    match result {
+        .Ok(_) => std.bytes.of_str("fine"),
+        .Err(e) => std.bytes.of_str("${if e.maybe_done { 1u8 } else { 0u8 }} ${e.message}"),
     }
 }

@@ -501,14 +501,14 @@ priv fn type_takes_no_size(mut p: Parser, kind: Token) -> Stop {
 @cold
 priv fn decimal_needs_places(mut p: Parser) -> Stop {
     let token = previous(p)
-    stop(mut p, .UnknownType, span_of(token), "Say how many places a decimal has, as in decimal(2).", .Some("decimal(...)"))
+    stop(mut p, .BadDecimalPlaces, span_of(token), "Say how many places a decimal has, as in decimal(2).", .Some("decimal(...)"))
 }
 
 @cold
 priv fn bad_places(mut p: Parser) -> Stop {
     if at_end(p) { return unclosed_bracket(mut p) }
     let token = peek(p)
-    stop(mut p, .UnknownType, span_of(token), "The number of decimal places is a whole number from 0 to $MAX_DECIMAL_PLACES.", .None)
+    stop(mut p, .BadDecimalPlaces, span_of(token), "The number of decimal places is a whole number from 0 to $MAX_DECIMAL_PLACES.", .None)
 }
 
 /// `decimal(10, 2)`. The first number has been read.
@@ -518,7 +518,7 @@ priv fn precision_and_scale(mut p: Parser) -> Stop {
     let last = look(p, 1)
     let fix: Option<str> = if look(p, 2).kind == .Close { places_in(p, last) } else { .None }
     let span = joined(span_of(first), span_of(last))
-    stop(mut p, .UnknownType, span, "A decimal only needs its number of places, from 0 to $MAX_DECIMAL_PLACES, as in decimal(2). It can always hold $MAX_DECIMAL_DIGITS digits.", move fix)
+    stop(mut p, .BadDecimalPlaces, span, "A decimal only needs its number of places, from 0 to $MAX_DECIMAL_PLACES, as in decimal(2). It can always hold $MAX_DECIMAL_DIGITS digits.", move fix)
 }
 
 @cold

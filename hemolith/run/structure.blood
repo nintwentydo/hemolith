@@ -46,6 +46,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     let unsaid: Vec<Unsaid> = []
     for i in 0..steps.len() {
         let step: view hemolith.schema.Step = steps[i]
+        might_name(mut c, step.table)
         match step.work {
             .CheckRows => {
                 let listed = false

@@ -6,6 +6,8 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
     let changed: u64 = 0
     let answer: Option<Answer> = .None
     for i in 0..ready.steps.len() {
+        // The first look is before anything runs, because the wait for its turn could have been long.
+        check_time(mut r, 1)?
         answer = .None
         let schema: view hemolith.schema.Schema = schema_before(ready, i)
         match ready.steps[i] {
@@ -104,11 +106,24 @@ priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std
     if t.checks.is_empty() { return }
     r.spots[0] = Spot { table: t.number, number, id, buffer: NEW_ROW, item: 0 }
     for i in 0..t.checks.len() {
+        let answer = try eval(p, mut r, t.checks[i].condition)
+        if answer is .Err(_) { blame_rule(mut r, t.name, t.checks[i].text) }
         // Only a definite "no" breaks a rule.
-        if eval(p, mut r, t.checks[i].condition)? is .Bool(false) {
+        if answer? is .Bool(false) {
             fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${t.checks[i].text}).")
         }
     }
+}
+
+/// Says which rule couldn't be worked out. The place is in the rule, which isn't in the request, so it goes.
+@cold
+priv fn blame_rule(mut r: Runner, table: str, rule: str) {
+    let .Some(why) = std.mem.replace(mut r.problem, .None) else { return }
+    let message: str = match why.kind {
+        .DivideByZero | .NumberOverflow | .Underflow | .Inexact => "There's no telling whether a row suits a rule of $table, which is check ($rule). ${why.message}",
+        _ => why.message.clone(),
+    }
+    r.problem = .Some(refusal(why.kind, .None, message))
 }
 
 /// What a statement matched, before anything is changed.
@@ -236,6 +251,12 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
     Changes.restructure(s.next, s.steps) catch {
         e => {
             let at = step_place(s, e)
+            if e is .DoesNotFit { step, slot, .. } {
+                if step < s.steps.len() && has_number(r.unseen, s.steps[step].table) {
+                    let what = if slot is .Some(_) { "a value in a row" } else { "a row" }
+                    fail stop(mut r, .DoesNotFit, at, "This doesn't suit what's already saved: $what that this login can't read doesn't fit.")
+                }
+            }
             fail change_refused(mut r, e, if e is .NotEmpty { .. } { schema } else { s.next }, at)
         },
     }
@@ -307,7 +328,7 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
                 out.push(InTheWay { table, field, count: found[i].count, first: found[i].first.clone() })
             }
             if hidden { words.push("some that this login can't see") }
-            Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden }
+            Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden, maybe_done: false }
         },
         .TooManyRows => refusal(.WorkLimit, place, "This delete reaches too many rows for one request. Nothing was changed. Delete them in smaller lots."),
         .KeyTooLong { table, index, .. } => refusal(.KeyTooLong, place, "What's in ${unique_fields(schema, table, index)} of a ${table_name(schema, table)} is too long to index."),
@@ -317,6 +338,8 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
             refusal(.DoesNotFit, place, "This doesn't suit what's already saved: $what with the ID $id doesn't fit.")
         },
         .Failed(why) => storage_error(why),
+        // Whoever ends the request puts it in words. See [[nobody_knows]].
+        .MaybeSaved(why) => Error { maybe_done: true, ..storage_error(why) },
     }
 }
 

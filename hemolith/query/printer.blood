@@ -279,7 +279,8 @@ priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
         },
         .CountAll => out.push("count(*)"),
         .CountRows { distinct, from } => {
-            // The short form needs a `where`, and has no room for another name.
+            // `count(a)` counts values, so the short form needs a `where`. With another name, `* from`
+            // shows more plainly that these are rows.
             let short = distinct || (from.rows.filter.is_some() && from.rows.alias.is_none())
             out.push(if distinct { "count(distinct " } else if short { "count(" } else { "count(* from " })
             put_sorted_rows(mut out, r, from)
