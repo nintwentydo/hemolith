@@ -390,12 +390,16 @@ test "what's put aside for a refusal that nobody sees gives back its memory" {
 
 test "a step gives back the rows it followed" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table T (n int, words text); create table K (t references T)")?
+        let store = store_with("create table T (n int, words text); create table K (t references T); create table S (words text)")?
         defer MemoryStore.release(move store)
         let params = Params.new()
+        // It keeps up to an eighth of the memory for rows it followed. The first step follows 80,000 bytes of them, and
+        // the second needs most of the memory for something else.
+        params.set("words", .Text("a".repeat(2_000)))
+        for i in 0..40u64 { assert say(store, "insert into T set n = $i, words = $$words; insert into K set t = one(T where n = $i)", params, anything).starts_with("changed 2") }
         params.set("words", .Text("a".repeat(50_000)))
-        for i in 0..6u64 { assert say(store, "insert into T set n = $i, words = $$words; insert into K set t = one(T where n = $i)", params, anything).starts_with("changed 2") }
-        let (first, second) = ("select count(t.words) as n from K", "select words from T")
+        for _ in 0..6u64 { assert say(store, "insert into S set words = $$words", params, anything).starts_with("changed 1") }
+        let (first, second) = ("select count(t.words) as n from K", "select words from S")
         let most = std.num.max(least_memory(store, first), least_memory(store, second))
         let both = least_memory(store, "$first; $second")
         if both > most + 2_000 { dbg("$both for both, and $most for one") }
@@ -425,5 +429,106 @@ test "sorting and grouping look at the clock as they go" {
         let many = looks_of(store, "select n from T group by n having count(*) > 9999")
         if many < few + 2 { dbg("$many looks for many groups, and $few for one") }
         assert many >= few + 2
+    }
+}
+
+/// The least work that's enough for a request.
+priv fn least_work(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let (low, high) = (0u64, 10_000_000u64)
+    while high - low > 1 {
+        let work = (low + high) / 2
+        if limited(store, text, Limits { work, ..PLENTY }) == "work_limit" { low = work } else { high = work }
+    }
+    high
+}
+
+test "copying, comparing or hashing something long costs work by its length" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table V (j json optional); create table Long (words text, more text, j json); create table Short (words text, more text, j json)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        // Ten units for each value.
+        params.set("words", .Text("a".repeat(10_240)))
+        params.set("j", .Json("\"${"a".repeat(10_238)}\""))
+        assert say(store, "insert into Long set words = $$words, more = $$words, j = $$j; insert into Short set words = 'a', more = 'a', j = '1'", params, anything) == "changed 2 "
+        let fill: Vec<str> = ["insert into T set n = $i; insert into V set j = null" for i in 0..100u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 200 "
+        for (text, least, most) in [
+            ("select count(distinct one(X).words) as c from T", 1_000u64, 1_000u64),
+            ("select count(*) as c from T where one(X).words = one(X).more", 1_000, 1_000),
+            ("select max(one(X).words) = '' as c from T", 1_000, 1_000),
+            ("select one(X).words as w from T", 1_000, 1_000),
+            ("select n from T order by one(X).words limit 1", 1_000, 1_000),
+            // A copy while it makes the list, one to use again for the next row, and one for the answer.
+            ("select list(one(X).words from T) as c from X", 2_990, 3_000),
+            // It's hashed for every row, and copied for the only group.
+            ("select one(X).words as w, count(*) as c from T group by one(X).words", 1_010, 1_020),
+            // Turned into a value, and put into a row.
+            ("update V set j = one(X).j where true", 2_000, 2_100),
+        ] {
+            let more = least_work(store, text.replace("X", "Long")) - least_work(store, text.replace("X", "Short"))
+            if more < least || more > most { dbg("$text: $more units for its length, not $least to $most") }
+            assert more >= least && more <= most
+        }
+        // A list costs by how many it holds, however short they are.
+        let (long, short) = ("select list(n from T) as x, n from T order by n desc", "select list(n from T where n < 0) as x, n from T order by n desc")
+        let more = least_work(store, long) - least_work(store, short)
+        let size = 100 * std.mem.size_of<Cell>() * 100 / BYTES_PER_UNIT
+        if more < size || more > size * 11 / 10 { dbg("$more units for the lists, not $size") }
+        assert more >= size && more <= size * 11 / 10
+    }
+}
+
+test "long rows bring the next look at the clock closer" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table Owner (n int); create table Long (n int, words text, owner references Owner optional on delete set null, check (n < 500));
+            create table K (long references Long); create table Step (a references Long, b references Long, from a to b); insert into Owner set n = 0")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        for (table, length) in [(0u64, 100_000u64), (100, 10)] {
+            params.set("words", .Text("a".repeat(length)))
+            for i in table..table + 50 {
+                assert say(store, "insert into Owner set n = ${i + 1}; insert into Long set n = $i, words = $$words, owner = one(Owner where n = ${i + 1}); insert into K set long = one(Long where n = $i)", params, anything) == "changed 3 "
+            }
+            for i in table + 1..table + 50 { assert say(store, "insert into Step set a = one(Long where n = ${i - 1}), b = one(Long where n = $i)", Params.new(), anything) == "changed 1 " }
+        }
+        // The first 50 rows of `Long` hold five million bytes, so that's four or five looks. The rest hold next to nothing.
+        for text in [
+            "select count(long.words) as c from K where long.n >= A and long.n < B",
+            "select count(*) as c from K as k where exists(Long as x where x.id = k.long.id and x.n < 0)",
+            "select end.n as c from reachable(Step) where start.n = A",
+            "alter table Long add check (n < 400)",
+            "delete from Owner where n > A and n <= B",
+        ] {
+            let long = looks_of(store, text.replace("A", "0").replace("B", "50"))
+            if long < 4 { dbg("$text: $long looks") }
+            assert long >= 4
+        }
+    }
+}
+
+test "a loop over a route holds its links and rows, and pays for them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Spot (n int); create table Step (a references Spot, b references Spot, from a to b); insert into Spot set n = 0")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into Spot set n = ${i + 1}; insert into Step set a = one(Spot where n = $i), b = one(Spot where n = ${i + 1})" for i in 0..50u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 100 "
+        for part in ["edges", "nodes"] {
+            // 200 loops, and each has a copy of up to 50 numbers at once.
+            let tests: Vec<str> = ["count(r.$part) < -$i" for i in 1..=200u64]
+            let hungry = "select r.hops from paths(Step, 50) as r where start.n = 0 and (${std.text.join(tests, " or ")} or r.hops = 50)"
+            assert limited(store, hungry, PLENTY) == "changed 0 hops | 50"
+            let limits = PLENTY
+            limits.memory = 200_000
+            assert limited(store, hungry, limits) == "memory_limit"
+            // The list inside asks for nothing, once for each of the 50 links or 51 rows. Starting it still copies
+            // all the numbers of its route, which makes 2,500 or 2,601.
+            let copies = "select count(list(list(y.id from r.$part as y limit 0) from r.$part as x)) as c from paths(Step, 50) as r where start.n = 0"
+            let once = "select count(list(list(y.n from Spot as y limit 0) from r.$part as x)) as c from paths(Step, 50) as r where start.n = 0"
+            assert limited(store, copies, PLENTY) == "changed 0 c | 1"
+            let work = least_work(store, copies) - least_work(store, once)
+            if work < 2_500 || work > 2_601 { dbg("$part: $work units") }
+            assert work >= 2_500 && work <= 2_601
+        }
     }
 }

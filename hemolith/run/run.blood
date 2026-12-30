@@ -77,8 +77,12 @@ priv const MOST_TRIES: u64 = 5
 /// `maybe_done` in that error is false only if the storage has said that no copy of this write came
 /// before. Until then an earlier copy could have worked and its reply been lost.
 ///
-/// Every refusal is saved, even one from the check or because of `may`. If it weren't, two copies of a write
-/// could be told "no" and "yes".
+/// Every refusal is saved, even one from the check, because of `may`, or for going past `limits.work`,
+/// `limits.memory` or `limits.rows`. If it weren't, two copies of a write could be told "no" and "yes". Once one
+/// is saved, the app needs a new ID to try again, even if someone has raised the limit since.
+///
+/// So whether a limit is passed can only depend on the request, the data and the limit. Give limits that are
+/// settings, never what the server can spare just then.
 ///
 /// A saved refusal says what the login could see when it was made, and a repeat gets the same words even
 /// if the login can see less by then. It isn't news to that login, and nobody else can get it, because
