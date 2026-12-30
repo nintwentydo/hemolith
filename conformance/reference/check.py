@@ -11,8 +11,8 @@ from fractions import Fraction
 from . import text as t
 from .errors import Refused
 from .schema import NOW, Declarer
-from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, INT, MOST_PLACES, NULL, SORTABLE, TEXT,
-                     Ref, Type, Unkept, check_json, check_text, decimal, fits_decimal, read_decimal, read_int,
+from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, ID, INT, MOST_DIGITS, MOST_PLACES, NULL, SIMPLE, SORTABLE, TEXT,
+                     Ref, Type, Unkept, check_json, check_text, decimal, fits_decimal, read_decimal, read_int, read_number,
                      read_text_as, shorten, to_float)
 
 
@@ -31,6 +31,7 @@ class Value(Node):
     kind: str
     value: object
     soft: str = field(default="", compare=False)      # quoted, param or number
+    param: str = ""     # the parameter's name. Two that hold the same value now aren't the same expression.
 
 
 @dataclass(frozen=True)
@@ -235,6 +236,8 @@ class Checker:
             return self.select(s)
         if isinstance(s, t.Create):
             return Make(self.declarer.declare(s).name)
+        if isinstance(s, t.CreateIndex):
+            return Make(self.declarer.index(s).name)
         return self.change(s)
 
     # Errors that suggest a fix
@@ -273,7 +276,7 @@ class Checker:
 
     def find(self, tree, scope):
         """A name is one of this row's own fields first, then the name given to a row around it."""
-        if scope.row and tree.name in self.names(scope.row, scope.fields):
+        if scope.row and tree.name in self.names(scope.row, scope.fields, tree.at):
             return self.member(Row(scope.row, tree.at, self.said(tree), scope.level), tree.name, tree, scope)
         around = scope
         while around:
@@ -285,7 +288,7 @@ class Checker:
     def lost(self, tree, scope):
         around, tip = scope.outer, ""
         while around and not tip:
-            if around.row and tree.name in self.names(around.row, around.fields):
+            if around.row and tree.name in self.names(around.row, around.fields, tree.at):
                 tip = f" {self.owner(around)} does. Name that row with as, then say which one you mean."
             around = around.outer
         if scope.row is None:
@@ -293,15 +296,15 @@ class Checker:
             return Refused("unknown_field", f"There's no field called {tree.name!r} here.{tip}", tree.at)
         if tip:
             return Refused("unknown_field", f"{self.owner(scope)} has no {tree.name!r}.{tip}", tree.at)
-        return self.no_field(self.owner(scope), tree.name, self.names(scope.row, scope.fields), tree.at)
+        return self.no_field(self.owner(scope), tree.name, self.names(scope.row, scope.fields, tree.at), tree.at)
 
     def owner(self, scope):
         return "A route" if scope.row.name == "route" else scope.row.tables[0]
 
-    def names(self, row, fields):
+    def names(self, row, fields, at):
         if row.name == "route":
             return fields
-        table = self.schema.tables[row.tables[0]]
+        table = self.table(row.tables[0], at)
         return ["id", *table.fields, *table.ways]
 
     def member(self, base, name, tree, scope):
@@ -318,8 +321,12 @@ class Checker:
         if type.name != "row":
             raise Refused("unknown_field", f"{base.said!r} is {self.a(type)}, so it has no {name!r}.", tree.at)
         if len(type.tables) > 1:
+            if name == "id":
+                for table in type.tables:
+                    self.table(table, tree.at)
+                return Get(Type("table_and_id", tables=type.tables), tree.at, said, base, name)
             raise Refused("unsupported", f"{base.said!r} can be a row of {' or '.join(type.tables)}, so a dot can't "
-                          "say which fields it means yet.", tree.at)
+                          f"say which fields it means yet. Only {base.said}.id works.", tree.at)
         table = self.table(type.tables[0], tree.at)
         if name == "id":
             return Get(Type("id", tables=(table.name,)), tree.at, said, base, name)
@@ -335,7 +342,7 @@ class Checker:
                 return Back(Type("rows", tables=(way.table,)), tree.at, said, base, name, way.table, way.field)
             link = self.schema.tables[way.table]
             return Back(replace(link.fields[link.ends.a].type, name="rows"), tree.at, said, base, name, way.table, None)
-        raise self.no_field(table.name, name, self.names(type, None), tree.at)
+        raise self.no_field(table.name, name, self.names(type, None, tree.at), tree.at)
 
     def a(self, type):
         word = str(type)
@@ -354,19 +361,26 @@ class Checker:
         """Refuses anything but a simple value."""
         self.one_value(node)
         if node.type.name in ("row", "route"):
-            raise Refused("whole_row", f"{node.said!r} is a whole row, and {doing} needs one value. Pick a field, "
-                          f"such as {node.said}.{self.example(node.type)}.", node.at)
+            tip = "" if isinstance(node, Value) else f" Pick a field, such as {node.said}.{self.example(node.type)}."
+            raise Refused("whole_row", f"{node.said!r} is a whole row, and {doing} needs one value.{tip}", node.at)
         return node
 
     def example(self, type):
         if type.name == "route":
             return "hops"
-        table = self.schema.tables.get(type.tables[0]) if type.tables else None
+        table = self.schema.tables.get(type.tables[0]) if len(type.tables) == 1 else None
         plain = [f.name for f in table.fields.values() if f.type.name in SORTABLE] if table else []
         return plain[0] if plain else "id"
 
+    def different(self, node, doing):
+        """For what only has to tell values apart. An ID with its table can do that, though nothing puts it in order."""
+        return self.plain(node, doing) if node.type.name == "table_and_id" else self.sortable(node, doing)
+
     def sortable(self, node, doing):
         self.plain(node, doing)
+        if node.type.name == "table_and_id":
+            raise Refused("type_mismatch", f"{node.said!r} can be the ID of a row in several tables, and nothing says "
+                          f"which table comes first, so {doing} can't use it.", node.at)
         if node.type.name not in SORTABLE | {"null"}:
             raise Refused("type_mismatch", f"{node.said!r} is {self.a(node.type)}, and {doing} can't use one.", node.at)
         return node
@@ -430,18 +444,22 @@ class Checker:
             return Value(BOOLEAN, tree.at, said, "boolean", tree.value)
         if tree.kind == "text":
             return Value(TEXT, tree.at, said, "text", tree.value, "quoted")
-        if "." in tree.value:
-            found = read_decimal(tree.value)
-            if found is None:
-                raise Refused("bad_value", f"{shorten(said)} is too big for a decimal, which has 28 digits or so and "
-                              f"up to {MOST_PLACES} places.", tree.at)
-            return Value(decimal(found[1]), tree.at, said, "decimal", found[0], "number")
-        value = read_int(tree.value)
-        if value is None:
-            raise Refused("bad_value", f"{shorten(said)} is too big for an int.", tree.at)
-        return Value(INT, tree.at, said, "int", value, "number")
+        if tree.kind == "uuid":     # The ID of a row in any table, until it meets one.
+            return Value(ID, tree.at, said, "id", read_text_as(tree.value, ID, tree.at), "uuid")
+        if tree.kind in t.TYPED:
+            return Value(SIMPLE[tree.kind], tree.at, said, tree.kind, read_text_as(tree.value, SIMPLE[tree.kind], tree.at))
+        found = read_number(tree.value)
+        if found is None and "e" in tree.value.lower():
+            raise Refused("bad_value", f"{shorten(said)} is too big or too close to zero for a float to hold.", tree.at)
+        if found is None:
+            raise Refused("bad_value", f"{shorten(said)} can't be kept exactly. A decimal has up to {MOST_DIGITS} digits, "
+                          f"and up to {MOST_PLACES} of them after the point.", tree.at)
+        return Value(found[0], tree.at, said, found[0].name, found[1], "number")
 
     def param(self, tree):
+        return replace(self.param_value(tree), param=tree.name)
+
+    def param_value(self, tree):
         if tree.name not in self.params:
             raise Refused("unknown_param", f"There's no value for ${tree.name}. "
                           + self.suggest(tree.name, self.params), tree.at)
@@ -465,6 +483,10 @@ class Checker:
         if not isinstance(node, Value) and not self.only_numbers(node):
             return node
         soft, kind = getattr(node, "soft", "number"), other.type.name
+        if soft == "uuid" and kind in ("id", "row") and len(other.type.tables) == 1:
+            return self.meet(replace(node, type=TEXT, soft="quoted"), other)
+        if soft == "param" and node.type.name == "json" and kind in ("row", "id", "table_and_id"):
+            return self.reference(node, "row" if kind == "row" else "table_and_id")
         if node.type == TEXT:
             if kind in ("date", "time", "timestamp", "enum", "bytes", "id") or kind == "row" and len(other.type.tables) == 1:
                 return replace(node, type=other.type, kind=str(other.type), soft="",
@@ -474,6 +496,14 @@ class Checker:
         if kind == "float" and node.type.name in ("int", "decimal") and soft == "number":
             return Turn(FLOAT, node.at, node.said, node)
         return node
+
+    def reference(self, node, kind):
+        """A parameter such as {"table": "Post", "id": "…"} says which row it means. Anything else stays JSON."""
+        said = node.value
+        if not (isinstance(said, dict) and set(said) == {"table", "id"} and all(isinstance(v, str) for v in said.values())):
+            return node
+        table = self.table(said["table"], node.at).name
+        return replace(node, type=Type(kind, tables=(table,)), kind=kind, value=Ref(table, read_text_as(said["id"], ID, node.at)), soft="")
 
     def only_numbers(self, node):
         """Whether an expression is made of nothing but number literals and parameters."""
@@ -560,17 +590,20 @@ class Checker:
             raise Refused("type_mismatch", f"Can't compare {left.said!r}, which is {self.a(left.type)}, with "
                           f"{right.said!r}, which is {self.a(right.type)}.", tree.at)
         if tree.sign not in ("=", "!="):
-            self.plain(left, f"{tree.sign!r}")
-            self.plain(right, f"{tree.sign!r}")
+            self.sortable(left, f"{tree.sign!r}")
+            self.sortable(right, f"{tree.sign!r}")
+        # An ID from one table meets one that says its table, so it has to say its own.
+        left, right = (Turn(b.type, a.at, a.said, a) if a.type.name == "id" and b.type.name == "table_and_id" else a
+                       for a, b in ((left, right), (right, left)))
         return Same(BOOLEAN, tree.at, self.said(tree), tree.sign, left, right)
 
     def comparable(self, a, b):
         if NULL in (a, b) or a.name in ("int", "decimal") and b.name in ("int", "decimal"):
             return True
-        if a.name != b.name:
+        if a.name != b.name and {a.name, b.name} != {"id", "table_and_id"}:
             return False
-        if a.name in ("row", "id"):
-            return bool(set(a.tables) & set(b.tables))
+        if a.name in ("row", "id", "table_and_id"):
+            return bool(set(a.tables) & set(b.tables)) or a == b == ID
         return a.name != "enum" or a.choices == b.choices
 
     # Functions
@@ -630,7 +663,7 @@ class Checker:
         if rows:
             return rows
         if isinstance(tree, t.Name) and self.find(tree, scope) is None:
-            owner = self.names(scope.row, scope.fields) if scope.row else []
+            owner = self.names(scope.row, scope.fields, tree.at) if scope.row else []
             raise Refused("unknown_table", f"There's no table or way back called {tree.name!r}. "
                           + self.suggest(tree.name, [*owner, *self.schema.tables]), tree.at)
         found = self.expression(tree, replace(scope, headings=None))
@@ -656,7 +689,7 @@ class Checker:
             for arg in args:
                 self.plain(arg, "a list")
                 if tree.how:
-                    self.sortable(arg, "distinct")
+                    self.different(arg, "distinct")
             if tree.how:
                 self.selected_only(order, args)
             type = Type("list", items=tuple(a.type for a in args))
@@ -743,7 +776,7 @@ class Checker:
             if around.alias == alias:
                 raise Refused("duplicate_name", f"A row further out is already called {alias!r}.", at)
             around = around.outer
-        if alias in self.names(scope.row, scope.fields):
+        if alias in self.names(scope.row, scope.fields, at):
             raise Refused("duplicate_name", f"{self.owner(scope)} already has something called {alias!r}. Pick another "
                           "name after as.", at)
         scope.alias = alias
@@ -761,7 +794,7 @@ class Checker:
         for c in s.columns:
             node = self.plain(self.expression(c.value, scope), "a column")
             if s.distinct:
-                self.sortable(node, "distinct")
+                self.different(node, "distinct")
             if c.heading in headings:
                 raise Refused("duplicate_name", f"Two columns are called {c.heading!r}. Rename one with as.", c.at)
             columns.append(node)
@@ -789,7 +822,7 @@ class Checker:
         if node.type.name == "route":
             raise Refused("whole_row", "Every route is different, so a group would hold one. Pick a field.", node.at)
         if node.type.name != "row":
-            self.sortable(node, "group by")
+            self.different(node, "group by")
         if self.constant(node):
             raise Refused("bad_sort", f"{node.said!r} is the same for every row, so it can't make groups. Use a field.",
                           node.at)
@@ -812,6 +845,9 @@ class Checker:
                 if replace(node, rest=node.rest[:n]) in group:
                     inside = tuple(x for _, x, _ in node.rest[n:])
                     break
+        if isinstance(node, Both):      # And `a and b` of `a and b and c`.
+            starts = (n for n in range(len(node.parts) - 1, 1, -1) if replace(node, parts=node.parts[:n]) in group)
+            inside = node.parts[next(starts, 0):]
         for part in inside:
             self.fixed(part, group)
 
@@ -908,9 +944,10 @@ class Checker:
         if type == INT and node.type.name == "decimal" and isinstance(node, Value) and self.said_param(node):
             raise Refused("bad_value", f"{node.said} doesn't fit {where}, which is an int.", node.at)
         if type.name == "row":
-            if node.type.name == "row" and set(node.type.tables) <= set(type.tables):
+            if node.type.name in ("row", "table_and_id") and set(node.type.tables) <= set(type.tables):
                 return node
-            if node.type.name == "id" and set(node.type.tables) <= set(type.tables):
+            # A typed uuid has no table, so it can't say which of several it's from.
+            if node.type.name == "id" and node.type.tables and set(node.type.tables) <= set(type.tables):
                 return Turn(type, node.at, node.said, node)
         elif node.type.name == "row":
             self.plain(node, where)

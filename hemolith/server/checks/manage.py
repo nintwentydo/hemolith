@@ -1596,7 +1596,7 @@ def nothing_stops_it(server):
         ({"action": "create_user", "user": "a", "password": "é" * 513}, (400, "password_too_long")), ({"action": "replace_password", "user": "root", "password": "x" * 1025}, (400, "password_too_long")), ({"action": "create_user"}, (400, "missing_request_field")), ({"user": "a"}, (400, "missing_request_field")),
         ({"action": "Create_User", "user": "a"}, (400, "unknown_action")), ({"action": 1, "user": "a"}, (400, "bad_request_field")), ({"action": "list_users", "user": "a"}, (400, "unknown_request_field")),
         ({"action": "remove_user", "user": "a", "role": "r"}, (400, "unknown_request_field")), ({"action": "create_role", "role": "a", "permissions": many(1)}, (400, "unknown_request_field")),
-        ([], (400, "bad_request_field")), (b"", (400, "bad_json")), (b'{"action":"\xff"}', (400, "bad_utf8")), (b"{" * 100_000, (400, "bad_json")), (b'{"action":' + b"[" * 200 + b"]" * 200 + b"}", (400, "bad_request_field")),
+        ([], (400, "bad_request_field")), (b"", (400, "bad_json")), (b'{"action":"\xff"}', (400, "bad_utf8")), (b"{" * 100_000, (400, "bad_json")), (b'{"action":' + b"[" * 100 + b"]" * 100 + b"}", (400, "bad_request_field")), (b'{"action":' + b"[" * 200 + b"]" * 200 + b"}", (400, "json_too_deep")),
         (b'{"action":"list_users"' + b" " * 1_048_576 + b"}", (413, "body_too_big")), (b'{"action":"list_users","action":"list_users"}', (400, "repeated_request_field")),
     ]:
         got = code(body)

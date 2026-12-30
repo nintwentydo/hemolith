@@ -101,7 +101,7 @@ priv fn finish_reply(fd: std.os.Fd, mut c: Conn, keep: bool, shared: Shared) -> 
 priv fn put_error(mut c: Conn, status: u16, e: hemolith.wire.Error, allow: str, keep: bool) -> u64 needs { std.sys.Clock } {
     let body = std.bytes.Bytes.with_capacity(256)
     hemolith.wire.push_error(mut body, e)
-    push_head(mut c.tx, Head { status, length: .Some(body.len()), keep, allow: allow.clone(), again: e.kind is .Busy }, c.id, std.sys.Clock.wall())
+    push_head(mut c.tx, Head { status, length: .Some(body.len()), keep, allow: allow.clone(), again: may_send_again(e.refusal()) }, c.id, std.sys.Clock.wall())
     c.tx.push_bytes(body.view_of())
     body.len()
 }
@@ -142,6 +142,9 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
     if head.expect_continue && (head.chunked || c.rx.len() < head.content_length) {
+        // The client waits to hear this before it sends the body, so a refusal has to come first. With chunks
+        // there's no telling yet how long the body is.
+        if !head.chunked { hold_body(mut room, head.content_length, shared)? }
         c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
         if send_all(fd, mut c, until, shared) != .All { fail .Left }
     }

@@ -42,7 +42,7 @@ class Table:
 def tables_from(schema):
     """Reads `create table` text into Tables."""
     made = {}
-    statements = t.parse(schema) if schema.strip() else []
+    statements = [s for s in t.parse(schema) if isinstance(s, t.Create)] if schema.strip() else []     # Not indexes.
     for s in statements:
         table = made[s.table] = Table(s.table)
         for f in s.fields:
@@ -317,6 +317,8 @@ def decode(type, raw):
         return raw.hex() if isinstance(raw, bytes) else raw.removeprefix("\\x") if isinstance(raw, str) else raw
     if name == "timestamp" and isinstance(raw, str):
         return re.sub(r"(\+00(:00)?|Z)$", "Z", raw.replace(" ", "T"))
+    if name == "table_and_id" and isinstance(raw, str):
+        return dict(zip(("table", "id"), raw.split("/")))
     if name == "json":
         return json.loads(raw) if isinstance(raw, str) else raw
     return raw

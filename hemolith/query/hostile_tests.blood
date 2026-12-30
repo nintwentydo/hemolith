@@ -4,7 +4,6 @@ namespace hemolith.query
 // the text should take about sixteen times as long. Work that grows with the square takes 256 times.
 // The limit is far from both, because a busy machine or a full cache can easily double a time.
 
-priv const SHORTER: u64 = MAX_TEXT_BYTES / 16
 priv const MOST_TIMES: u64 = 64
 priv const MOST_NANOS: u64 = 1_000_000_000
 
@@ -31,22 +30,49 @@ priv fn numbered(start: str, unit: str, between: str, end: str, bytes: u64) -> s
     out.to_str() ?? ""
 }
 
+/// How long a request like this one can be before it goes over a limit, in bytes.
+priv fn longest(sample: str) -> u64 {
+    let report = Report { problem: .None }
+    match try read_tokens(sample, ANY_REQUEST, mut report) {
+        // A few are left over for the start and the end, which don't repeat.
+        .Ok(tokens) => std.num.min(MAX_TEXT_BYTES, sample.len() * (MAX_TOKENS - 500) / tokens.len()),
+        .Err(_) => MAX_TEXT_BYTES,
+    }
+}
+
+/// How long this thread has waited while other programs had the processor, in nanoseconds. Linux
+/// keeps count in the second number of this file. Anywhere else it's 0.
+priv fn waited() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    let numbers = text.split(" ")
+    let .Some(wait) = numbers.get_view(1) else { return 0 }
+    std.num.parse_u64(wait) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
+}
+
+/// How long this thread has worked since `from`, when it had waited for `wait`. A wait while a clock
+/// is read counts as work, so the answer can be a little high and never too low.
+priv fn worked(from: u64, wait: u64) -> u64 needs { std.sys.Fs } {
+    let waits = waited() - wait
+    std.perf.now_ns() - from - waits
+}
+
 /// The least time of a few that parsing takes, and printing too if it's accepted.
-priv fn nanos(text: str) -> (u64, str) {
+priv fn nanos(text: str) -> (u64, str) needs { std.sys.Fs } {
     let least: u64 = 0xffff_ffff_ffff
     let said: str = ""
     for _ in 0..3 {
         let from = std.perf.now_ns()
+        let wait = waited()
         match try hemolith.query.parse(text) {
             .Ok(request) => {
                 let printed = print(request)
-                least = std.num.min(least, std.perf.now_ns() - from)
+                least = std.num.min(least, worked(from, wait))
                 said = "ok"
                 assert printed.len() > 0
                 assert holds_up(request)
             },
             .Err(e) => {
-                least = std.num.min(least, std.perf.now_ns() - from)
+                least = std.num.min(least, worked(from, wait))
                 said = e.code.name()
             },
         }
@@ -55,7 +81,7 @@ priv fn nanos(text: str) -> (u64, str) {
 }
 
 /// Checks one kind of request at both lengths. `want` is `ok` or the error's code.
-priv fn grows_evenly(what: str, small: str, large: str, want: str) {
+priv fn grows_evenly(what: str, small: str, large: str, want: str) needs { std.sys.Fs } {
     let short: u64 = 0xffff_ffff_ffff
     let whole: u64 = 0xffff_ffff_ffff
     let shown = if what.len() > 40 { "${what[..40]}..." } else { what.clone() }
@@ -80,11 +106,16 @@ test "hostile: one thing over and over" {
     // Each of these has as many levels as it's allowed.
     let right = "${times("a + (", MAX_DEPTH - 1)}a${times(")", MAX_DEPTH - 1)}, "
     let runs = "${times("(a and b or ", MAX_DEPTH / 2 - 1)}a${times(")", MAX_DEPTH / 2 - 1)}, "
+    // Each bracket joins the run around it, so what's inside moves every time.
+    let inner = "a and (${times("a and (", MAX_DEPTH - 2)}"
+    let ends = "a${times(")", MAX_DEPTH - 1)}"
     let calls = "${times("list(a, b, ", MAX_DEPTH - 1)}a${times(" from T)", MAX_DEPTH - 1)}, "
-    let cases: [(str, str, str, str); 49] = [
+    let cases: [(str, str, str, str); 51] = [
         ("select a from T order by ", right, "a", "ok"),
         ("select a from T order by ", runs, "a", "ok"),
         ("select a from T order by ", calls, "a", "ok"),
+        ("select a from T where $inner", "a and ", ends, "ok"),
+        ("select a from T where ${times("(", MAX_DEPTH - 1)}", "a and ", "a${times(") and a", MAX_DEPTH - 1)}", "ok"),
         ("select ", "(", "", "too_deep"),
         ("select ", "not ", "", "too_deep"),
         ("select ", "- ", "", "too_deep"),
@@ -119,7 +150,7 @@ test "hostile: one thing over and over" {
         ("select ", "a", " from T", "bad_name"),
         ("select a from T where a ", "b ", "", "expected"),
         ("select json '[", "[],", "[]]' from T", "ok"),
-        ("select bytes '\\x", "00", "' from T", "ok"),
+        ("select bytes '", "00", "' from T", "ok"),
         ("select a from ", "[", "", "unexpected_character"),
         ("", "drop index on T (a);", "", "ok"),
         ("alter table T ", "drop check (a), ", "drop check (a)", "ok"),
@@ -128,13 +159,14 @@ test "hostile: one thing over and over" {
         ("create table T (a S", "(", "", "unknown_type"),
         ("create table T (a S", "()", ")", "unknown_type"),
         ("create table T (a ", "S ", ")", "expected"),
-        ("create index on T (", "a desc, ", "a)", "duplicate_name"),
+        ("create index on T (", "a desc, ", "a)", "field_twice"),
         ("create type S as enum (", "'a', ", "'a')", "duplicate_name"),
         ("drop ", "type ", "", "expected"),
     ]
     for i in 0..cases.len() {
         let (start, unit, end, want) = cases[i]
-        grows_evenly("$start$unit", filled(start, unit, end, SHORTER), filled(start, unit, end, MAX_TEXT_BYTES), want)
+        let most = longest(filled(start, unit, end, MAX_TEXT_BYTES / 16))
+        provide { std.sys.SystemFs } { grows_evenly("$start$unit", filled(start, unit, end, most / 16), filled(start, unit, end, most), want) }
     }
 }
 
@@ -157,13 +189,14 @@ test "hostile: thousands of different things" {
         ("create table T (", "c# S#", ", ", ", named by c0)", "ok"),
         ("create table T (a S, ", "check (a = #), unique (a)", ", ", ")", "ok"),
         ("create index on T (", "c# desc", ", ", ")", "ok"),
-        ("create index on T (a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a desc)", "duplicate_name"),
+        ("create index on T (a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a desc)", "field_twice"),
         ("create type S as enum (", "'v#'", ", ", ")", "ok"),
         ("alter table T drop unique (a, ", "c#", ", ", ")", "ok"),
         ("", "alter type S# rename value 'a' to '#'", ";", "", "ok"),
     ]
     for i in 0..cases.len() {
         let (start, unit, between, end, want) = cases[i]
-        grows_evenly("$start$unit", numbered(start, unit, between, end, SHORTER), numbered(start, unit, between, end, MAX_TEXT_BYTES), want)
+        let most = longest(numbered(start, unit, between, end, MAX_TEXT_BYTES / 16))
+        provide { std.sys.SystemFs } { grows_evenly("$start$unit", numbered(start, unit, between, end, most / 16), numbered(start, unit, between, end, most), want) }
     }
 }

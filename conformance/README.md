@@ -18,6 +18,12 @@ Run them from the top of the repo.
 
 The first four have `--help`. `generate.py` makes the same cases every time, so give it another `--seed` for new ones. To run several seeds at once against Postgres, use `--keep` so they share the container, then remove it with `docker rm -f -v hemolith-conformance`.
 
+The unit tests can also run a file at a time, side by side. This runs four at once, and fails if any of them does:
+
+```sh
+printf '%s\n' conformance/tests/test_*.py | xargs -P 4 -n 1 python3 -m unittest
+```
+
 ## Checking a Blood program
 
 Give either of these a command that starts your program:
@@ -27,7 +33,7 @@ python3 conformance/run.py --target "path/to/program" --allow-not-built
 python3 conformance/generate.py --against "path/to/program" --count 2000
 ```
 
-The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that translates them.
+The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that [translates them](format.md#error-codes).
 
 If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so `generate.py` only counts those. The questions check that each code is right.
 

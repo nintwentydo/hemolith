@@ -32,6 +32,20 @@ select max(i) - 1 as most, min(i) + 1 as least, sum(i) as total from Num where n
 {"most": "int", "least": "int", "total": "int"}
 ["9223372036854775806", "-9223372036854775807", -1]
 
+=== A minus with a space after it is still part of the number
+why: 9223372036854775808 by itself is one more than an int can be, so `-` can't be a sum of its own here. The minus in `5 - 3` is one, and gives 2.
+reading: smallest-int
+--- schema
+create table Place (n int)
+--- rows
+table Place n
+a [5]
+--- ask
+select - 9223372036854775808 as x, n - 3 as y, n - - 3 as z from Place
+--- answer
+{"x": "int", "y": "int", "z": "int"}
+["-9223372036854775808", 2, 8]
+
 === One past either end is refused
 why: 9223372036854775807 + 1 and its relatives need a 65th bit. None may wrap round to a negative number.
 --- schema
@@ -524,6 +538,47 @@ select count(distinct f) as n from Reading where n > 2
 {"n": "int"}
 [2]
 
+=== A float, and the numbers written beside it
+why: In a sum with a float, the numbers beside it are floats too. The nearest float to 9007199254740993 is 9007199254740992, so x is 0 + 1. A sum works from the left, so the brackets in y and z change nothing. 1 / 3 + rate is a division inside a sum. The division has no float of its own, so it has to be exact, and 1 / 3 isn't.
+reading: float-apart, extra-brackets
+--- schema
+create table Dial (n int, rate float)
+--- rows
+table Dial n rate
+a [1, 1.0]
+--- ask
+select 9007199254740993 - 9007199254740992 + rate as x, (9007199254740993 - 9007199254740992) + rate as y, (1 / 3) * rate as z from Dial
+--- answer
+{"x": "float", "y": "float", "z": "float"}
+[1.0, 1.0, 0.3333333333333333]
+--- ask
+select 1 / 3 * rate as x, 1 / 4 + rate as y from Dial
+--- answer
+{"x": "float", "y": "float"}
+[0.3333333333333333, 1.25]
+--- ask
+select 1 / 3 + rate as x from Dial
+--- refuse inexact
+--- ask
+select (1 / 3) + rate as x from Dial
+--- refuse inexact
+--- ask
+create table Knob (rate float, check (1 + 2 + rate > 0), check ((1 + 2) + rate > 0))
+--- refuse bad_rule
+
+=== Brackets that matter in a division
+why: 120 / 2 / 5 is 60 / 5, which is 12, with or without brackets around the start. In 120 / (2 / 5) it's 120 / 0.4, which is 300. (120 + 1) * 2 is 242, and 120 + 1 * 2 is 122.
+--- schema
+create table Place (n int)
+--- rows
+table Place n
+a [120]
+--- ask
+select n / 2 / 5 as a, (n / 2) / 5 as b, n / (2 / 5) as c, (n + 1) * 2 as d, n + 1 * 2 as e, n - (1 - 2) as f, (n * 2) / 5 * 1.5 as g from Place
+--- answer
+{"a": "decimal", "b": "decimal", "c": "decimal", "d": "int", "e": "int", "f": "int", "g": "decimal"}
+["12", "12", "300", 242, 122, 121, "72"]
+
 === A float that gets too big
 why: 1e308 x 10 is past the largest float, and Hemolith has no infinity.
 reading: float-finite
@@ -615,7 +670,9 @@ create table Fine (d decimal(28))
 table Fine d
 a ["7.9228162514264337593543950335"]
 --- ask
-select d, -d as low, d = 7.9228162514264337593543950335 as same from Fine
+select d, -d as low, d = $d as same from Fine
+--- params
+{"d": "7.9228162514264337593543950335"}
 --- answer
 {"d": "decimal(28)", "low": "decimal(28)", "same": "boolean"}
 ["7.9228162514264337593543950335", "-7.9228162514264337593543950335", true]
@@ -754,3 +811,145 @@ select n from Thing where d = $x
 --- params
 {"x": "1."}
 --- refuse bad_value
+
+=== How many digits a written decimal can have
+why: 28 digits is the most, and so is 28 after the point. Zeros in front don't count, and zeros at the end do. The two with 29 digits are small enough to keep, so a parameter can carry them. 12345678901234567890123456785 is less than 2^96, which is 79228162514264337593543950336.
+reading: literal-digits
+--- schema
+create table Fine (d decimal(28) optional, tenths decimal(1) optional)
+--- rows
+table Fine d tenths
+a ["0.0000000000000000000000000001", null]
+--- ask
+select d = 0.0000000000000000000000000001 as tiny, 1.000000000000000000000000000 as one, -123456789012345678901234567.8 as low from Fine
+--- answer
+{"tiny": "boolean", "one": "decimal(27)", "low": "decimal(1)"}
+[true, "1.000000000000000000000000000", "-123456789012345678901234567.8"]
+--- ask
+select 1.0000000000000000000000000000 as x from Fine
+--- refuse bad_value
+--- ask
+select 0.00000000000000000000000000001 as x from Fine
+--- refuse bad_value
+--- ask
+select 1234567890123456789012345678.5 as x from Fine
+--- refuse bad_value
+--- ask
+update Fine set tenths = 1234567890123456789012345678.5 where true
+--- refuse bad_value
+--- ask
+update Fine set tenths = $t where true
+--- params
+{"t": "1234567890123456789012345678.5"}
+--- changed 1
+--- after
+~ a {"tenths": "1234567890123456789012345678.5"}
+--- ask
+select 9223372036854775808 as x from Fine
+--- refuse bad_value
+--- ask
+select 9223372036854775808.0 as x from Fine
+--- answer
+{"x": "decimal(1)"}
+["9223372036854775808.0"]
+
+=== A float too small to hold
+why: 5e-324 is the smallest float there is. Half of it, and its square, aren't zero, and the nearest float to each is 0. That would be a wrong answer that looks right. Three quarters of it is nearer to 5e-324 than to 0. Row 2 holds an exact zero, and anything times zero is exactly zero too.
+reading: float-finite
+--- schema
+create table Dial (n int, rate float)
+--- rows
+table Dial n rate
+a [1, 5e-324]
+b [2, 0.0]
+c [3, 8.0]
+--- ask
+select rate / 2 as x from Dial where n = 1
+--- refuse underflow
+--- ask
+select -rate / 2 as x from Dial where n = 1
+--- refuse underflow
+--- ask
+select rate * rate as x from Dial where n = 1
+--- refuse underflow
+--- ask
+select n from Dial where rate * 0.25 = 0
+--- refuse underflow
+--- ask
+update Dial set rate = rate / 2 where true
+--- refuse underflow
+--- ask
+select n, rate / 2 as half, rate * rate as square from Dial where n > 1 order by n
+--- answer
+{"n": "int", "half": "float", "square": "float"}
+[2, 0.0, 0.0]
+[3, 4.0, 64.0]
+--- ask
+select rate * 0.75 as x, rate * 0 as nothing, rate - rate as same, rate + rate as twice from Dial where n = 1
+--- answer
+{"x": "float", "nothing": "float", "same": "float", "twice": "float"}
+[5e-324, 0.0, 0.0, 1e-323]
+
+=== An average too small to hold
+why: 5e-324 is the smallest float there is. In "third" it's shared by three rows, and in "half" by two. Neither share is zero, and the nearest float to each is 0. In "most", 2/3 of it is nearer to 5e-324. In "none", 5e-324 and -5e-324 cancel out, so the average is exactly zero. In "below", half of -5e-324 isn't zero either.
+reading: float-finite, float-total
+--- schema
+create table Dial (part text, rate float)
+--- rows
+table Dial part rate
+a ["third", 5e-324]
+b ["third", 0.0]
+c ["third", 0.0]
+d ["half", 5e-324]
+e ["half", 0.0]
+f ["most", 5e-324]
+g ["most", 5e-324]
+h ["most", 0.0]
+i ["none", 5e-324]
+j ["none", -5e-324]
+k ["below", -5e-324]
+l ["below", 0.0]
+--- ask
+select avg(rate) as average from Dial where part = 'below'
+--- refuse underflow
+--- ask
+select avg(rate) as average from Dial where part = 'third'
+--- refuse underflow
+--- ask
+select avg(rate) as average from Dial where part = 'half'
+--- refuse underflow
+--- ask
+select part, avg(rate) as average from Dial group by part order by part
+--- refuse underflow
+--- ask
+select avg(rate from Dial where part = 'third') as average from Dial where part = 'half'
+--- refuse underflow
+--- ask
+select part, avg(rate) as average, sum(rate) as total from Dial where part = 'most' or part = 'none' group by part order by part
+--- answer
+{"part": "text", "average": "float", "total": "float"}
+["most", 5e-324, 1e-323]
+["none", 0.0, 0.0]
+--- ask
+select sum(rate) as total from Dial where part = 'third'
+--- answer
+{"total": "float"}
+[5e-324]
+
+=== A starting value can have 28 digits too
+why: The first has 28 digits. The second has 29, which is one more than a decimal in a request can have.
+reading: literal-digits
+--- schema
+create table Fine (n int)
+--- rows
+table Fine n
+--- ask
+create table T (n int, a decimal(1) default 123456789012345678901234567.5);
+insert into T set n = 1
+--- changed 1
+--- after
++ table T
++ T {"n": 1, "a": "123456789012345678901234567.5"}
+--- ask
+create table U (n int, a decimal(1) default 1234567890123456789012345678.5)
+--- refuse bad_rule

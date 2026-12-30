@@ -248,8 +248,11 @@ class Server:
         # Upkeep always runs on one thread, one at a time, and once more after the last request has ended.
         saw = self.folder / "users.upkeep"
         saw = saw.read_text() if saw.exists() else "nothing"
-        if code == 0 and not re.fullmatch(r"calls=[1-9]\d* wrong=0 missed=0\n", saw):
+        found = re.fullmatch(r"calls=[1-9]\d* wrong=0 missed=0 runs=(\d+)\n", saw)
+        if code == 0 and not found:
             raise AssertionError(f"upkeep went wrong: {saw}")
+        # How many queries it ran in all, for checks that some never did.
+        self.ran = int(found[1]) if found else None
         return code, took
 
     def __exit__(self, *_):

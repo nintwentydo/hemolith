@@ -32,6 +32,8 @@ impl std.Show for Error {
 pub enum Code {
     BadDate,
     BadBytes,
+    BadDecimalPlaces,
+    BadEnds,
     BadFieldOption,
     BadFunctionUse,
     BadJson,
@@ -40,12 +42,14 @@ pub enum Code {
     BadNumber,
     BadOperator,
     BadParameter,
+    BadRule,
     BadTime,
     BadTimestamp,
     BadUtf8,
     BadUuid,
     ClauseOrder,
     ComparisonChain,
+    DistinctTotal,
     DotNotAllowed,
     DuplicateHeading,
     DuplicateName,
@@ -53,6 +57,7 @@ pub enum Code {
     EmptyStatement,
     Expected,
     ExtraBracket,
+    FieldTwice,
     ImplicitAlias,
     MisspeltKeyword,
     MissingWhere,
@@ -63,6 +68,7 @@ pub enum Code {
     NullComparison,
     NumberOutOfRange,
     ReservedWord,
+    SameEnds,
     SelectStar,
     TooDeep,
     TooLong,
@@ -82,6 +88,8 @@ pub fn Code.name(code: Code) -> str {
     match code {
         .BadDate => "bad_date",
         .BadBytes => "bad_bytes",
+        .BadDecimalPlaces => "bad_decimal_places",
+        .BadEnds => "bad_ends",
         .BadFieldOption => "bad_field_option",
         .BadFunctionUse => "bad_function_use",
         .BadJson => "bad_json",
@@ -90,12 +98,14 @@ pub fn Code.name(code: Code) -> str {
         .BadNumber => "bad_number",
         .BadOperator => "bad_operator",
         .BadParameter => "bad_parameter",
+        .BadRule => "bad_rule",
         .BadTime => "bad_time",
         .BadTimestamp => "bad_timestamp",
         .BadUtf8 => "bad_utf8",
         .BadUuid => "bad_uuid",
         .ClauseOrder => "clause_order",
         .ComparisonChain => "comparison_chain",
+        .DistinctTotal => "distinct_total",
         .DotNotAllowed => "dot_not_allowed",
         .DuplicateHeading => "duplicate_heading",
         .DuplicateName => "duplicate_name",
@@ -103,6 +113,7 @@ pub fn Code.name(code: Code) -> str {
         .EmptyStatement => "empty_statement",
         .Expected => "expected",
         .ExtraBracket => "extra_bracket",
+        .FieldTwice => "field_twice",
         .ImplicitAlias => "implicit_alias",
         .MisspeltKeyword => "misspelt_keyword",
         .MissingWhere => "missing_where",
@@ -113,6 +124,7 @@ pub fn Code.name(code: Code) -> str {
         .NullComparison => "null_comparison",
         .NumberOutOfRange => "number_out_of_range",
         .ReservedWord => "reserved_word",
+        .SameEnds => "same_ends",
         .SelectStar => "select_star",
         .TooDeep => "too_deep",
         .TooLong => "too_long",
@@ -231,13 +243,23 @@ priv fn shorten(source: str, from: u64, to: u64) -> str {
 }
 
 @cold
-priv fn too_long(source: [u8], most: u64) -> Error {
-    let advice = if most == MAX_TEXT_BYTES { "Pass values as $$parameters, or send several requests." } else { "Load it in several parts." }
+priv fn too_long(source: [u8], most: Limits) -> Error {
     Error {
         code: .TooLong, start: 0, end: 0, line: 1, column: 1, text: "",
-        message: "This request is ${source.len()} bytes, and the most is $most. $advice",
+        message: "This request is ${source.len()} bytes, and the most is ${most.bytes}. ${shorter(most)}",
         correction: .None,
     }
+}
+
+@cold
+priv fn too_many_tokens(start: u64, end: u64, most: Limits, mut report: Report) -> Stop {
+    refuse(mut report, .TooLong, start, end, "This request has more than ${most.tokens} words, values and symbols. ${shorter(most)}", .None)
+}
+
+/// What to do about a request that's too long.
+@cold
+priv fn shorter(most: Limits) -> str {
+    if most.structure_only { "Load it in several parts." } else { "Pass values as $$parameters, or send several requests." }
 }
 
 /// Where a character that's cut short at `at` starts, or `at` if none is.
