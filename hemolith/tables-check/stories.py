@@ -180,6 +180,17 @@ def rules_that_meet():
     return events + request(delete("t2"), delete(*[f"w{i}" for i in range(7)]))
 
 
+@story("a delete that cleared something")
+def several_references_to_clear():
+    """One row has two or three to clear at once, to one row that goes or to several."""
+    events = restructure(table("Top", field("n", "int")),
+                         table("Low", *[ref(name, "Top", delete="set null") for name in "abc"], ref("low", "Low", delete="set null"), field("n", "int")))
+    events += request(*[put(f"t{i}", "Top", n=str(i)) for i in range(6)])
+    events += request(put("one", "Low", a=to("t0", "Top"), b=to("t0", "Top"), c=to("t1", "Top"), n="1"), put("two", "Low", a=to("t1", "Top"), b=to("t2", "Top"), c=to("t3", "Top"), n="2"),
+                      put("three", "Low", a=to("t4", "Top"), low=to("two", "Low"), n="3"), put("four", "Low", c=to("t5", "Top"), low=to("four", "Low"), n="4"))
+    return events + request(delete("t0")) + request(delete("t1", "t2", "t3")) + [["reopen"]] + request(delete("two"), delete("t4")) + request(delete("four"), delete("t5"))
+
+
 @story("a reference that can go to several tables")
 def several_tables():
     events = restructure(table("A", field("n", "int")), table("B", field("n", "int")),
@@ -217,7 +228,9 @@ def used_ids():
     events += request(again("x5", "mine")) + request(again("x6", "theirs"))
     events += request(put("brief", "A", n="9"), delete("brief")) + request(again("x7", "brief")) + [["reopen"]] + request(again("x8", "brief"))
     # The same ID is fine in another table, and after a request that was undone.
-    events += request(["insert", {"row": "other", "table": "B", "values": {"n": "1"}, "id_of": "mine"}])
+    events += request(put("made", "A", own=False, n="5"))
+    for name in ("mine", "theirs", "made"):
+        events += request(["insert", {"row": f"{name} too", "table": "B", "values": {"n": "1"}, "id_of": name}])
     events += request(put("never", "A", n="4"), end="undo")
     return events + request(put("never", "A", n="4")) + restructure({"DropTable": {"table": "B"}}) + restructure(table("B", field("n", "int")))
 

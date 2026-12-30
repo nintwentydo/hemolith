@@ -3,10 +3,11 @@
 
     python3 hemolith/tables-check/plant_mistakes.py [--only WORDS] [--jobs N] [--folder PATH]
 
-Each mistake goes into a copy of the code, so nothing here changes your files. First `check.py` runs over the broken layer. If it sees
-nothing wrong, the tests in hemolith.tables run, which is where the power cuts are. It fails if:
+The mistakes are in `mistakes.py`. Each one goes into a copy of the code, so nothing here changes your files. Three things look for it,
+until one notices: `check.py`, then `power_tests.blood`, then the rest of the tests in hemolith.tables. A mistake about saving starts
+with `power_tests.blood`. Tests that fail before anything is planted are named, and don't count. It fails if:
 
-  - something is wrong before anything is planted
+  - `check.py` sees something wrong before anything is planted
   - a mistake's code isn't there any more, or is there more than once
   - the broken code doesn't compile
   - nothing notices
@@ -55,36 +56,69 @@ class Workshop:
             return ""
         return next((line for line in done.stdout.splitlines() if ": " in line and not line[0].isspace()), done.stderr[-600:])
 
-    def test(self, package):
-        """The tests that failed, or nothing. One that ran out of time doesn't count, because a busy machine could do that."""
-        done = self.blood("test", package, "--release")
+    def test(self, target):
+        """Which tests failed and how, then what went wrong if they didn't run."""
+        done = self.blood("test", target, "--release", "--skip-tag", "slow")
         try:
             report = json.loads(done.stdout)
         except ValueError:
-            return "", f"the tests didn't run: {(done.stdout + done.stderr)[:600]}"
+            return {}, f"the tests didn't run: {(done.stdout + done.stderr)[:600]}"
         if report["refused"]:
-            return "", "the tests don't compile: " + json.dumps(report["refusals"])[:600]
-        return ", ".join(c["name"] for c in report["choices"] if c["observation"]["stop"] == "Failed"), ""
+            return {}, "the tests don't compile: " + json.dumps(report["refusals"])[:600]
+        ends = {c["name"].removeprefix("hemolith.tables."): c["observation"]["stop"] for c in report["choices"]}
+        return {name: end for name, end in ends.items() if end not in ("Complete", "Skipped")}, ""
 
 
-def plant(base, clean, job, options):
-    """Gives what went wrong, or "", and what noticed the mistake."""
-    number, (_, file, old, new) = job
+POWER, ALL = "hemolith/tables/power_tests.blood", "hemolith.tables"
+
+
+def look(shop, kind, known, options):
+    """What noticed the mistake, then what went wrong if nothing could tell."""
+    problem = ""
+    for step in {"rows": ("check", POWER, ALL), "saving": (POWER, "check", ALL)}[kind]:
+        if step == "check":
+            if problem := shop.build():
+                return "", f"the broken code doesn't compile: {problem}"
+            if noticed := shop.check(options.seeds):
+                return f"check.py: {noticed}", ""
+        elif options.layer == "stored":
+            failed, problem = shop.test(step)
+            if problem:
+                return "", problem
+            if failed := [f"{name} ({end})" for name, end in failed.items() if name not in known.result()]:
+                return ", ".join(failed), ""
+    return "", "nothing noticed"
+
+
+def already_failing(shop):
+    if shop.layer != "stored":
+        return {}
+    failed, wrong = shop.test(ALL)
+    if wrong:
+        raise SystemExit(wrong)
+    for name in failed:
+        print(f"This fails before anything is planted, so it doesn't count: {name}", flush=True)
+    return failed
+
+
+def plant(base, clean, job, known, options):
+    """What noticed the mistake, then what went wrong if nothing did."""
+    number, (_, kind, *changes) = job
     shop = Workshop(base, f"mistake-{number}", options.layer, like=clean)
     try:
-        path = shop.folder / "hemolith" / file
-        code = path.read_text()
-        if code.count(old) != 1:
-            return f"this code is there {code.count(old)} times", ""
-        path.write_text(code.replace(old, new))
-        if said := shop.build():
-            return f"the broken code doesn't compile: {said}", ""
-        noticed, problem = shop.check(options.seeds), ""
-        if not noticed and options.layer == "stored":
-            noticed, problem = shop.test("hemolith.tables")
-        return ("" if noticed else problem or "nothing noticed"), noticed
+        for file, old, new in changes:
+            path = shop.folder / "hemolith" / module_folder(options.layer) / file
+            code = path.read_text()
+            if code.count(old) != 1:
+                return "", f"this code is there {code.count(old)} times: {old}"
+            path.write_text(code.replace(old, new))
+        return look(shop, kind, known, options)
     finally:
         shutil.rmtree(shop.folder)
+
+
+def module_folder(layer):
+    return "tables" if layer == "stored" else "run"
 
 
 def main():
@@ -103,13 +137,15 @@ def main():
     started, problems = time.monotonic(), 0
     with tempfile.TemporaryDirectory(prefix="mistakes-", dir=options.folder) as base:
         clean = Workshop(base, "untouched", options.layer)
-        wrong = clean.build() or clean.check(options.seeds)
-        if wrong:
+        if wrong := clean.build() or clean.check(options.seeds):
             sys.exit(f"this has to be right before anything is planted: {wrong}")
-        with ThreadPoolExecutor(options.jobs) as pool:
-            for mistake, (problem, noticed) in zip(chosen, pool.map(lambda job: plant(base, clean, job, options), enumerate(chosen))):
+        # Copied before the tests start, because the copies need a cache that nothing is changing.
+        for_tests = Workshop(base, "tests", options.layer, like=clean)
+        with ThreadPoolExecutor(options.jobs) as pool, ThreadPoolExecutor(1) as aside:
+            known = aside.submit(already_failing, for_tests)
+            for mistake, (noticed, problem) in zip(chosen, pool.map(lambda job: plant(base, clean, job, known, options), enumerate(chosen))):
                 problems += bool(problem)
-                print(f"{'PROBLEM' if problem else 'noticed'} {mistake[0]}\n        {(problem or noticed)[:300]}", flush=True)
+                print(f"{'PROBLEM' if problem else 'noticed'} {mistake[0]}\n        {(problem or noticed)[:400]}", flush=True)
     print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
     return bool(problems or not chosen)
 
