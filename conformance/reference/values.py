@@ -18,6 +18,7 @@ INT_LEAST, INT_MOST = -(2**63), 2**63 - 1
 SAFE_INT = 2**53 - 1            # Past this, JavaScript changes a JSON number without saying so.
 DECIMAL_SIZE = 2**96
 MOST_PLACES = 28
+MOST_DIGITS = 28        # in a decimal that's written in a request. A parameter can have 29, if it fits.
 MOST_NESTING = 100
 
 
@@ -43,6 +44,7 @@ class Type:
 
 NULL, INT, FLOAT, TEXT, BOOLEAN = (Type(n) for n in ("null", "int", "float", "text", "boolean"))
 SIMPLE = {n: Type(n) for n in ("text", "boolean", "bytes", "json", "int", "float", "date", "time", "timestamp")}
+ID = Type("id")
 ANY_DECIMAL = Type("decimal")
 SORTABLE = {"int", "decimal", "float", "text", "boolean", "bytes", "enum", "date", "time", "timestamp", "id"}
 
@@ -113,11 +115,14 @@ def clean_float(value, at=None):
 
 
 def to_float(value, at=None):
-    """The nearest float to an exact number."""
+    """The nearest float to an exact number. Zero is only ever exact."""
     try:
-        return clean_float(value.numerator / value.denominator, at)
+        nearest = value.numerator / value.denominator
     except OverflowError:
         raise Refused("number_overflow", "The result is too big for a float.", at) from None
+    if value and not nearest:
+        raise Refused("underflow", "The result is too small for a float, and would have become 0.", at)
+    return clean_float(nearest, at)
 
 
 def decimal_text(value, places):
@@ -153,6 +158,21 @@ def read_decimal(text):
     return (-value if sign else value, len(part)) if fits_decimal(value, len(part)) else None
 
 
+def read_number(text):
+    """Reads a number the way a request writes one, as (type, value). Gives None if it can't be kept."""
+    if "e" in text.lower():
+        value = float(text)
+        lost = not value and re.search("[1-9]", re.split("[eE]", text)[0])      # 1e-400 isn't nothing.
+        return None if math.isinf(value) or lost else (FLOAT, value + 0.0)
+    if "." not in text:
+        value = read_int(text)
+        return None if value is None else (INT, value)
+    found = read_decimal(text)
+    if found is None or len(re.sub("[-.]", "", text).lstrip("0")) > MOST_DIGITS:
+        return None
+    return decimal(found[1]), found[0]
+
+
 def read_date(text):
     if not re.fullmatch(r"\d{4}-\d\d-\d\d", text, re.ASCII):
         return None
@@ -173,7 +193,7 @@ def read_time(text):
 
 
 def read_timestamp(text):
-    """An exact moment, kept in UTC. Text with no time zone doesn't fit."""
+    """An exact moment, kept in UTC. Text with no time zone doesn't fit, and neither does a zone 16 hours or more from UTC."""
     found = re.fullmatch(r"(\d{4}-\d\d-\d\d)T([\d:.]+)(?:Z|([+-])(\d\d):(\d\d))", text, re.ASCII)
     if not found:
         return None
@@ -183,7 +203,7 @@ def read_timestamp(text):
     moment = datetime.datetime.combine(day, clock)
     if found[3]:
         hours, minutes = int(found[4]), int(found[5])
-        if hours > 23 or minutes > 59:
+        if hours > 15 or minutes > 59:
             return None
         ahead = datetime.timedelta(hours=hours, minutes=minutes)
         try:
@@ -212,8 +232,8 @@ def parse_json(text):
         value = float(digits)
         try:
             same = math.isfinite(value) and Decimal(digits) == Decimal(repr(value))
-        except InvalidOperation:
-            same = False
+        except InvalidOperation:        # The power has more digits than Decimal takes. Only 0 can come through that.
+            same = not re.search("[1-9]", re.split("[eE]", digits)[0])
         return value if same else Unkept("holds a number with more digits than a float can keep")
 
     def once(pairs):
@@ -307,8 +327,8 @@ def to_json(value, type):
         return clock_text(value)
     if kind == "timestamp":
         return f"{value.date().isoformat()}T{clock_text(value.time())}Z"
-    if kind == "row":
-        return value.id if len(type.tables) == 1 else {"table": value.table, "id": value.id}
+    if kind in ("row", "table_and_id"):
+        return value.id if kind == "row" and len(type.tables) == 1 else {"table": value.table, "id": value.id}
     return value
 
 

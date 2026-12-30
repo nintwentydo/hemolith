@@ -96,6 +96,118 @@ delete from Post where true
 --- after
 - p
 
+=== Rules look at the table and the ID
+why: The post and the photo share an ID, so pins 1 and 2 are on two rows, and so are the two tags with n = 1. A third pin on the photo is one too many, and so is another tag with n = 1 on the post. Deleting the post clears only its own pin. The photo's pin and tag stay, and the tag on the photo isn't in the way.
+reading: several-tables, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Pin (n int, what references Post | Photo optional unique on delete set null);
+create table Tag (n int, what references Post | Photo, unique (n, what))
+--- rows
+table Post title
+--- ask
+insert into Post set id = $id, title = 'post';
+insert into Photo set id = $id, title = 'photo';
+insert into Pin set n = 1, what = one(Post);
+insert into Pin set n = 2, what = one(Photo);
+insert into Tag set n = 1, what = one(Post);
+insert into Tag set n = 1, what = one(Photo)
+--- params
+{"id": "019b0000-0000-7abc-8def-0123456789ab"}
+--- changed 6
+--- after
++ Post p {"title": "post"}
++ Photo h {"title": "photo"}
++ Pin i1 {"n": 1, "what": "@p"}
++ Pin i2 {"n": 2, "what": "@h"}
++ Tag t1 {"n": 1, "what": "@p"}
++ Tag t2 {"n": 1, "what": "@h"}
+--- ask
+insert into Pin set n = 3, what = one(Photo)
+--- refuse unique_clash
+--- ask
+insert into Tag set n = 1, what = one(Post)
+--- refuse unique_clash
+--- ask
+delete from Post where true
+--- refuse delete_blocked
+blocked by Tag.what 1
+--- ask
+delete from Tag where what = one(Post);
+delete from Post where true
+--- changed 2
+--- after
+- t1
+- p
+~ i1 {"what": null}
+
+=== A row that's gone from one table isn't gone from another
+why: Post p1 was deleted, and there was never a photo with its ID. So a tag on that photo points at nothing, and a tag on the post points at what the request removed.
+reading: several-tables, blocked-at-end, set-by-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Tag (what references Post | Photo)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Tag what
+--- ask
+delete from Post where true;
+insert into Tag set what = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@p1"}}
+--- refuse missing_row
+--- ask
+delete from Post where true;
+insert into Tag set what = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse delete_blocked
+blocked by Tag.what 1
+
+=== A shared ID doesn't tie a post to what's on a photo
+why: The post and the photo share an ID. Everything here is on the photo, so deleting the post takes nothing else with it, clears nothing and isn't blocked. Deleting the photo clears the pin, takes the note, and is blocked by the tag.
+reading: own-id, cascade-now
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Pin (photo references Photo optional on delete set null);
+create table Note (photo references Photo on delete cascade);
+create table Tag (photo references Photo)
+--- rows
+table Post title
+--- ask
+insert into Post set id = $id, title = 'post';
+insert into Photo set id = $id, title = 'photo';
+insert into Pin set photo = one(Photo);
+insert into Note set photo = one(Photo);
+insert into Tag set photo = one(Photo);
+delete from Post where true
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 6
+--- after
++ Photo h {"id": "019b0000-0000-7000-8000-00000000000a", "title": "photo"}
++ Pin i1 {"photo": "@h"}
++ Note o1 {"photo": "@h"}
++ Tag t1 {"photo": "@h"}
+--- ask
+delete from Photo where true
+--- refuse delete_blocked
+blocked by Tag.photo 1
+--- ask
+delete from Tag where true;
+delete from Photo where true
+--- changed 2
+--- after
+- t1
+- h
+- o1
+~ i1 {"photo": null}
+
 === An ID in capitals is the same ID
 why: Capitals mean nothing in hex. IDs always come back in lower case, so apps can compare them as text.
 reading: own-id
@@ -296,9 +408,988 @@ delete one from Photo where title = 'first'
 --- refuse delete_blocked
 blocked by Comment.on_what 2
 
-=== The wrong table for a reference to several
-why: A comment can be on a post or a photo, and not on another comment.
+=== The ID of a reference to several tables comes with its table
+why: Comment 1 is on post p1, comment 2 on photo h1 and comment 3 on nothing, so its whole value is missing. Reply 1 answers comment 2, reply 2 answers comment 3, and reply 3 answers nothing. The last two find no reference to read.
+reading: several-tables, heading-text
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional inverse comments);
+create table Reply (n int, answers references Comment optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["first"]
+table Comment n on_what
+c1 [1, "@p1"]
+c2 [2, "@h1"]
+c3 [3, null]
+table Reply n answers
+r1 [1, "@c2"]
+r2 [2, "@c3"]
+r3 [3, null]
+--- ask
+select n, on_what.id from Comment order by n
+--- answer
+{"n": "int", "id": "table_and_id"}
+[1, {"table": "Post", "id": "@p1"}]
+[2, {"table": "Photo", "id": "@h1"}]
+[3, null]
+--- ask
+select n, answers.on_what.id as what from Reply order by n
+--- answer
+{"n": "int", "what": "table_and_id"}
+[1, {"table": "Photo", "id": "@h1"}]
+[2, null]
+[3, null]
+--- ask
+select one(Comment where n = 1).on_what.id as what, list(on_what.id from Comment order by n desc) as l from Photo
+--- answer
+{"what": "table_and_id", "l": "list(table_and_id)"}
+[{"table": "Post", "id": "@p1"}, [null, {"table": "Photo", "id": "@h1"}, {"table": "Post", "id": "@p1"}]]
+--- ask
+select title, list(n, on_what.id from comments) as l from Post
+--- answer
+{"title": "text", "l": "list(int, table_and_id)"}
+["first", [[1, {"table": "Post", "id": "@p1"}]]]
+
+=== Only the ID can be read through a reference to several tables
+why: A dot can't say which table's field it means, even where every table has one called title. A name no table has is refused the same way. What comes back from .id is one value, so it has no fields of its own.
 reading: several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional inverse comments)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Comment n on_what
+c1 [1, "@p1"]
+--- ask
+select on_what.title from Comment
+--- refuse unsupported
+--- ask
+select n from Comment where on_what.nothing is null
+--- refuse unsupported
+--- ask
+select count(on_what.comments) as n from Comment
+--- refuse unsupported
+--- ask
+select on_what.id.table from Comment
+--- refuse unknown_field
+--- ask
+select on_what.id.id from Comment
+--- refuse unknown_field
+--- ask
+select on_what as what from Comment
+--- refuse whole_row
+--- ask
+create table Pin (what references Post | Photo optional, check (what.id is null))
+--- refuse bad_rule
+--- ask
+create table Pin (what references Post | Photo, also references Post | Photo, check (what.id != also.id))
+--- refuse bad_rule
+
+=== An ID with its table is equal only if both are
+why: The first post and the first photo have the same ID, ending in a. By row, what and also are: post a and post a; post a and photo a; photo a and photo a; nothing and nothing; post b and post a. So 1 and 3 match, 2 and 5 don't, and 4 is neither. The post field is post a, b, a, nothing and b, so only 1 and 5 match what. Row 3 has the same ID in the wrong table.
+reading: several-tables, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, also references Photo | Post optional, post references Post optional)
+--- rows
+table Post title
+table Photo title
+table Comment n what also post
+--- ask
+insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'post a';
+insert into Post set id = '019b0000-0000-7000-8000-00000000000b', title = 'post b';
+insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'photo a';
+insert into Comment set n = 1, what = one(Post where title = 'post a'), also = one(Post where title = 'post a'), post = one(Post where title = 'post a');
+insert into Comment set n = 2, what = one(Post where title = 'post a'), also = one(Photo), post = one(Post where title = 'post b');
+insert into Comment set n = 3, what = one(Photo), also = one(Photo), post = one(Post where title = 'post a');
+insert into Comment set n = 4;
+insert into Comment set n = 5, what = one(Post where title = 'post b'), also = one(Post where title = 'post a'), post = one(Post where title = 'post b')
+--- changed 8
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "post a"}
++ Post {"id": "019b0000-0000-7000-8000-00000000000b", "title": "post b"}
++ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "photo a"}
++ Comment {"n": 1, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "also": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000a"}
++ Comment {"n": 2, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "also": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000b"}
++ Comment {"n": 3, "what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, "also": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000a"}
++ Comment {"n": 4, "what": null, "also": null, "post": null}
++ Comment {"n": 5, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}, "also": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000b"}
+--- ask
+select n from Comment where what.id = also.id order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Comment where what.id != also.id order by n
+--- answer
+{"n": "int"}
+[2]
+[5]
+--- ask
+select n from Comment where not (what.id = also.id) order by n
+--- answer
+{"n": "int"}
+[2]
+[5]
+--- ask
+select n from Comment where what.id = post.id order by n
+--- answer
+{"n": "int"}
+[1]
+[5]
+--- ask
+select n from Comment where post.id != what.id order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+--- ask
+select n from Comment where what.id = one(Photo).id order by n
+--- answer
+{"n": "int"}
+[3]
+--- ask
+select n from Comment where one(Post where title = 'post a').id = what.id order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Comment where what.id is null
+--- answer
+{"n": "int"}
+[4]
+--- ask
+select n, exists(Comment as other where other.what.id = c.also.id and other.n != c.n) as elsewhere from Comment as c where what.id is not null order by n
+--- answer
+{"n": "int", "elsewhere": "boolean"}
+[1, true]
+[2, true]
+[3, false]
+[5, true]
+
+=== IDs with their tables can meet if they share one
+why: What can be a post or a photo, seen can be a photo or a video, and heard can be a video or a note. By row, what and seen are: photo h1 and photo h1; post p1 and video v1; photo h2 and photo h1. Only the first pair is the same. What and heard have no table in common, so they can never be equal, and comparing them is a mistake.
+reading: several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Note (title text);
+create table Comment (n int, what references Post | Photo, seen references Photo | Video, heard references Video | Note optional)
+--- rows
+table Post title
+p1 ["post"]
+table Photo title
+h1 ["photo"]
+h2 ["photo"]
+table Video title
+v1 ["video"]
+table Note title
+table Comment n what seen heard
+c1 [1, "@h1", "@h1", "@v1"]
+c2 [2, "@p1", "@v1", "@v1"]
+c3 [3, "@h2", "@h1", null]
+--- ask
+select n from Comment where what.id = seen.id
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Comment where what = seen
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Comment where what.id != seen.id order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+--- ask
+select n from Comment where seen.id = heard.id
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where what.id = heard.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where heard.id != what.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = heard
+--- refuse type_mismatch
+
+=== Count and group by an ID with its table
+why: The post and the photo have the same ID, ending in a. What points at post a twice, photo a once, post b once and nothing once. That's four values, three of them different. Grouping by the reference or by its ID gives the same four groups.
+reading: several-tables, missing-group, count-reference, list-distinct
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional)
+--- rows
+table Post title
+table Photo title
+table Comment n what
+--- ask
+insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'post a';
+insert into Post set id = '019b0000-0000-7000-8000-00000000000b', title = 'post b';
+insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'photo a';
+insert into Comment set n = 1, what = one(Post where title = 'post a');
+insert into Comment set n = 2, what = one(Post where title = 'post a');
+insert into Comment set n = 3, what = one(Photo);
+insert into Comment set n = 4;
+insert into Comment set n = 5, what = one(Post where title = 'post b')
+--- changed 8
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "post a"}
++ Post {"id": "019b0000-0000-7000-8000-00000000000b", "title": "post b"}
++ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "photo a"}
++ Comment {"n": 1, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}}
++ Comment {"n": 2, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}}
++ Comment {"n": 3, "what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}}
++ Comment {"n": 4, "what": null}
++ Comment {"n": 5, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}}
+--- ask
+select count(what.id) as n, count(distinct what.id) as things from Comment
+--- answer
+{"n": "int", "things": "int"}
+[4, 3]
+--- ask
+select distinct what.id from Comment
+--- answer any order
+{"id": "table_and_id"}
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}]
+[{"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}]
+[null]
+--- ask
+select what.id, sum(n) as total from Comment group by what
+--- answer any order
+{"id": "table_and_id", "total": "int"}
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, 3]
+[{"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, 3]
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}, 5]
+[null, 4]
+--- ask
+select sum(n) as total, what.id from Comment group by what.id having count(*) = 1 order by max(n)
+--- answer
+{"total": "int", "id": "table_and_id"}
+[3, {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]
+[4, null]
+[5, {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}]
+--- ask
+select list(distinct what.id from Comment where n < 4) as l from Photo
+--- answer
+{"l": "list(table_and_id)"}
+[{"any order": [{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]}]
+--- ask
+select count(what.id from Comment) as n, count(distinct what.id from Comment) as things from Photo
+--- answer
+{"n": "int", "things": "int"}
+[4, 3]
+--- ask
+select n from Comment group by what.id
+--- refuse not_fixed
+
+=== Two parameters with one table and ID are still two
+why: A parameter in a group's key is only the same as itself. All three comments are on post p1 or photo h1, and two of them are on p1. The second parameter holds the same table and ID, but it could hold another next time.
+reading: group-expression, reference-parameter, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+c2 [2, "@p1", null]
+c3 [3, "@h1", "@p1"]
+--- ask
+select what.id = $a as same, count(*) as c from Comment where post is not null or n = 2 group by what.id = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[false, 1]
+[true, 2]
+--- ask
+select what.id = $b as same, count(*) as c from Comment group by what.id = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+--- ask
+select what = $a as same, count(*) as c from Comment where post is not null or n = 2 group by what = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[false, 1]
+[true, 2]
+--- ask
+select what = $b as same, count(*) as c from Comment group by what = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+--- ask
+select post.id = $a as same, count(*) as c from Comment where post is not null or n = 2 group by post.id = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[null, 1]
+[true, 2]
+--- ask
+select post.id = $b as same, count(*) as c from Comment group by post.id = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+--- ask
+select post = $a as same, count(*) as c from Comment where post is not null or n = 2 group by post = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[null, 1]
+[true, 2]
+--- ask
+select post = $b as same, count(*) as c from Comment group by post = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+
+=== An ID with its table can't be sorted
+why: Nothing says whether a post comes before a photo. There's one comment, so there'd be nothing to put in order anyway.
+reading: several-tables, sortable
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, also references Post | Photo optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Comment n what also
+c1 [1, "@p1", null]
+--- ask
+select n from Comment order by what.id
+--- refuse type_mismatch
+--- ask
+select what.id as shown from Comment order by shown desc
+--- refuse type_mismatch
+--- ask
+select list(n from Comment order by what.id) as l from Post
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id < also.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id >= one(Post).id
+--- refuse type_mismatch
+--- ask
+select min(what.id) as least from Comment
+--- refuse type_mismatch
+--- ask
+select max(what.id) as most from Comment
+--- refuse type_mismatch
+--- ask
+select min(what.id from Comment) as least from Post
+--- refuse type_mismatch
+--- ask
+select title, max(what.id from Comment where n = 1) as most from Post
+--- refuse type_mismatch
+
+=== What an ID with its table can't be compared with
+why: It has to meet a value that also says which table it's from, and that table has to be one of its own. A row isn't an ID, with one table or several.
+reading: several-tables, row-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+--- ask
+select n from Comment where what.id = uuid '019b0000-0000-7000-8000-000000000001'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = '019b0000-0000-7000-8000-000000000001'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = $id
+--- params
+{"id": "@p1"}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = one(Comment).id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = what
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = what.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = post.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = post
+--- refuse type_mismatch
+--- ask
+select n from Comment where post = what.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = 'Post'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = null
+--- refuse use_is_null
+--- ask
+select n from Comment where what.id = what.id
+--- refuse same_both_sides
+
+=== Set a reference from an ID with its table
+why: What allows both tables, so it can take what another field like it has, whichever table that is. Copying a missing one clears it. The post field allows only posts, and what could be a photo, so that's refused even in a row where it's a post.
+reading: several-tables, set-by-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, also references Photo | Post | Video optional, post references Post optional);
+create table Pin (what references Post | Photo)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Video title
+table Comment n what also post
+c1 [1, "@p1", null, null]
+c2 [2, "@h1", null, null]
+c3 [3, null, "@p1", null]
+table Pin what
+--- ask
+update Comment set also = what.id where true
+--- changed 3
+--- after
+~ c1 {"also": {"table": "Post", "id": "@p1"}}
+~ c2 {"also": {"table": "Photo", "id": "@h1"}}
+~ c3 {"also": null}
+--- ask
+insert into Pin set what = one(Comment where n = 2).what.id
+--- changed 1
+--- after
++ Pin {"what": "@h1"}
+--- ask
+insert into Pin set what = one(Comment where n = 3).what.id
+--- refuse needs_value
+--- ask
+update Comment set post = what.id where n = 1
+--- refuse type_mismatch
+--- ask
+update Comment set what = also.id where n = 1
+--- refuse type_mismatch
+
+=== A parameter can say a table and an ID
+why: By row, what is p1, h1, nothing and p2, and post is p1, p2, nothing and p1. The ID of p1 ends in 1, and capitals in it don't matter. No photo has that ID, so as a photo it's equal to nothing, and every row that has a value is different from it.
+reading: reference-parameter, several-tables, null-parameter
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+p2 ["second"]
+table Photo title
+h1 ["photo"]
+table Video title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+c2 [2, "@h1", "@p2"]
+c3 [3, null, null]
+c4 [4, "@p2", "@p1"]
+--- ask
+select n from Comment where what = $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where $ref = post
+--- params
+{"ref": {"table": "Post", "id": "@p2"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where $ref = what.id order by n
+--- params
+{"ref": {"id": "@h1", "table": "Photo"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where what != $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Comment where what.id != $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Comment where post = $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[1]
+[4]
+--- ask
+select n from Comment where post.id = $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "019B0000-0000-7000-8000-000000000001"}}
+--- answer
+{"n": "int"}
+[1]
+[4]
+--- ask
+select n from Comment where $ref != post.id order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select title, id = $ref as same from Post as p where p = $ref or title = 'second' order by title
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"title": "text", "same": "boolean"}
+["first", true]
+["second", false]
+--- ask
+select n, what = $ref as a, what.id != $ref as b from Comment order by n
+--- params
+{"ref": {"table": "Photo", "id": "@p1"}}
+--- answer
+{"n": "int", "a": "boolean", "b": "boolean"}
+[1, false, true]
+[2, false, true]
+[3, null, null]
+[4, false, true]
+--- ask
+select n from Comment where what.id = $ref
+--- params
+{"ref": null}
+--- answer
+{"n": "int"}
+
+=== A parameter with a table the reference can't name
+why: Post only names posts, and what names posts and photos. The table is there, so that's the wrong type. The row being there or not makes no difference, and neither does having no comments at all.
+reading: reference-parameter, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+table Photo title
+h1 ["photo"]
+table Video title
+v1 ["video"]
+table Comment n what post
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post.id = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Video", "id": "@v1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref != what.id
+--- params
+{"ref": {"table": "Video", "id": "019b0000-0000-7abc-8def-0123456789ab"}}
+--- refuse type_mismatch
+--- ask
+select title from Photo where id = $ref
+--- params
+{"ref": {"table": "Video", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select title from Photo where $ref = id
+--- params
+{"ref": {"table": "Video", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select title from Post where $ref != id
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref = post
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref = post.id
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Video", "id": "@v1"}}
+--- refuse type_mismatch
+--- ask
+insert into Comment set n = 1, post = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+insert into Comment set n = 1, what = $ref
+--- params
+{"ref": {"table": "Video", "id": "@v1"}}
+--- refuse type_mismatch
+
+=== A parameter with a table that isn't there
+why: Capitals count in a name, so post isn't a table. It's the same mistake wherever the parameter goes.
+reading: reference-parameter, plain-names
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Video title
+table Comment n what post
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where what.id = $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"table": "post", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where post.id != $ref
+--- params
+{"ref": {"table": "", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+insert into Comment set n = 1, what = $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select title from Post where $ref = id
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where $ref != what.id
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+
+=== A parameter that only looks like a table and an ID
+why: Something else in the object, or something missing from it, makes it plain JSON. So does JSON written in the request, and text that holds JSON is text. None of those can meet a reference. An ID has to be a UUIDv7. The one with a 4 isn't, and the fourth part of one starts with 8, 9, a or b.
+reading: reference-parameter, json-opaque, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Video title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1", "title": "first"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = $ref
+--- params
+{"ref": {"table": null, "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post.id = $ref
+--- params
+{"ref": {"table": "Post", "id": 1}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post", "id": null}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": ["Post", "@p1"]}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": "{\"table\": \"Post\", \"id\": \"019b0000-0000-7000-8000-000000000001\"}"}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = json '{"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post", "id": "first"}}
+--- refuse bad_value
+--- ask
+select n from Comment where post.id = $ref
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-4000-8000-000000000001"}}
+--- refuse bad_value
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-0000-000000000001"}}
+--- refuse bad_value
+--- ask
+insert into Comment set n = 2, post = $ref
+--- params
+{"ref": {"table": "Post", "id": ""}}
+--- refuse bad_value
+--- ask
+select title from Post where $ref = id
+--- params
+{"ref": {"table": "Post", "id": "first"}}
+--- refuse bad_value
+--- ask
+select n from Comment where $ref = what.id
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-4000-8000-000000000001"}}
+--- refuse bad_value
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Post"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref != post.id
+--- params
+{"ref": {"table": "Post", "id": "@p1", "title": "first"}}
+--- refuse type_mismatch
+
+=== Where a parameter with a table and an ID can't go
+why: It's an ID with its table, so it can't be sorted, and it can't meet an ID with no table, a number, another parameter or a new row's own ID. A whole row can't be sorted by anything.
+reading: reference-parameter, several-tables, sortable
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Video title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+--- ask
+select n from Comment where what.id < $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post.id >= $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref < post.id
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref < what.id
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref >= what.id
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref <= what
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse whole_row
+--- ask
+select n from Comment where post > $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse whole_row
+--- ask
+select n from Comment where uuid '019b0000-0000-7000-8000-000000000001' = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where n = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $a = $b
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+insert into Post set id = $ref, title = 'second'
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}}
+--- refuse type_mismatch
+
+=== Set a reference from a parameter with a table and an ID
+why: Photo h1 and post p1 are there. The ID of p1 isn't a photo's, so that points at nothing. A post can be added in the same request that points at it. Note takes the same parameter as JSON, whatever is in it. The ID of p1 ends in 1, and it's saved in lower case. A missing parameter clears the reference.
+reading: reference-parameter, set-by-id, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional);
+create table Note (n int, j json)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Video title
+table Comment n what post
+c1 [1, null, null]
+table Note n j
+--- ask
+update Comment set what = $what, post = $post where n = 1
+--- params
+{"what": {"table": "Photo", "id": "@h1"}, "post": {"table": "Post", "id": "@p1"}}
+--- changed 1
+--- after
+~ c1 {"what": "@h1", "post": "@p1"}
+--- ask
+insert into Comment set n = 2, what = $ref;
+insert into Post set id = $id, title = 'new'
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "id": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 2
+--- after
++ Comment {"n": 2, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": null}
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "new"}
+--- ask
+update Comment set what = $ref where n = 1
+--- params
+{"ref": {"table": "Photo", "id": "@p1"}}
+--- refuse missing_row
+--- ask
+insert into Comment set n = 3, post = $ref
+--- params
+{"ref": {"table": "Post", "id": "@h1"}}
+--- refuse missing_row
+--- ask
+insert into Note set n = 1, j = $ref;
+insert into Note set n = 2, j = $odd
+--- params
+{"ref": {"table": "Post", "id": "@p1"}, "odd": {"table": "Nothing", "id": "x"}}
+--- changed 2
+--- after
++ Note {"n": 1, "j": {"table": "Post", "id": "@p1"}}
++ Note {"n": 2, "j": {"table": "Nothing", "id": "x"}}
+--- ask
+update Comment set what = $ref where n = 1
+--- params
+{"ref": {"table": "Post", "id": "019B0000-0000-7000-8000-000000000001"}}
+--- changed 1
+--- after
+~ c1 {"what": {"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}}
+--- ask
+update Comment set what = $ref where n = 1
+--- params
+{"ref": null}
+--- changed 1
+--- after
+~ c1 {"what": null}
+
+=== The wrong table for a reference to several
+why: A comment can be on a post or a photo, and not on another comment. An ID on its own doesn't say which of the two tables it's from, with uuid in front or without. The ID of a post does say.
+reading: several-tables, typed-literals
 --- schema
 create table Post (title text);
 create table Photo (title text);
@@ -314,6 +1405,30 @@ update Comment set on_what = one(Comment where n = 1) where true
 --- ask
 select n from Comment as c where on_what = c
 --- refuse type_mismatch
+--- ask
+insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'first';
+insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'same ID'
+--- changed 2
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "first"}
++ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "same ID"}
+--- ask
+update Comment set on_what = uuid '019b0000-0000-7000-8000-00000000000a' where true
+--- refuse type_mismatch
+--- ask
+insert into Comment set n = 2, on_what = uuid '019b0000-0000-7000-8000-00000000000a'
+--- refuse type_mismatch
+--- ask
+update Comment set on_what = '019b0000-0000-7000-8000-00000000000a' where true
+--- refuse type_mismatch
+--- ask
+select n from Comment where on_what = uuid '019b0000-0000-7000-8000-00000000000a'
+--- refuse type_mismatch
+--- ask
+update Comment set on_what = one(Photo where title = 'same ID').id where true
+--- changed 1
+--- after
+~ c1 {"on_what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}}
 
 === Delete rules on a reference to several tables
 why: Deleting post p1 takes comment 1, and clears the pin on row 1. Deleting photo h1 takes comment 2, and clears the pin on row 2. Post p2 has the third of each, which stays.
@@ -472,3 +1587,79 @@ insert into Place set id = '019b0000-0000-7000-b000-00000000000a', name = 'x'
 --- changed 1
 --- after
 + Place {"id": "019b0000-0000-7000-b000-00000000000a", "name": "x"}
+
+=== An ID with its type in front
+why: IDs are written out here, because a label can't go inside a request. A typed ID can be the ID of a row in any table. It isn't text, so the name can't meet it.
+reading: typed-literals
+--- schema
+create table Place (name text);
+create table Trip (n int, place references Place)
+--- rows
+table Place name
+table Trip n place
+--- ask
+insert into Place set id = uuid '019b0000-0000-7000-8000-00000000000a', name = 'Perth';
+insert into Trip set n = 1, place = uuid '019B0000-0000-7000-8000-00000000000A';
+insert into Trip set n = 2, place = '019b0000-0000-7000-8000-00000000000a';
+select n from Trip where place = uuid '019b0000-0000-7000-8000-00000000000a' and place.id = uuid '019b0000-0000-7000-8000-00000000000a' order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- changed 3
+--- after
++ Place {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Perth"}
++ Trip {"n": 1, "place": "019b0000-0000-7000-8000-00000000000a"}
++ Trip {"n": 2, "place": "019b0000-0000-7000-8000-00000000000a"}
+--- ask
+select uuid '019b0000-0000-7000-8000-00000000000a' = uuid '019b0000-0000-7000-8000-00000000000b' as same from Place
+--- answer
+{"same": "boolean"}
+[false]
+--- ask
+select name from Place where name = uuid '019b0000-0000-7000-8000-00000000000a'
+--- refuse type_mismatch
+--- ask
+select name from Place where id = uuid 'Perth'
+--- refuse bad_value
+
+=== An ID with its type in front, in capitals
+why: The capitals in an ID mean nothing. Only the first place has this one, and only the first trip goes there.
+reading: typed-literals
+--- schema
+create table Place (name text);
+create table Trip (n int, place references Place)
+--- rows
+table Place name
+--- ask
+insert into Place set id = $a, name = 'Perth';
+insert into Place set id = $b, name = 'Hobart';
+insert into Trip set n = 1, place = $a;
+insert into Trip set n = 2, place = $b;
+select name from Place where id = uuid '019B0000-0000-7000-8000-00000000000A'
+--- params
+{"a": "019b0000-0000-7000-8000-00000000000a", "b": "019b0000-0000-7000-8000-00000000000b"}
+--- answer
+{"name": "text"}
+["Perth"]
+--- changed 4
+--- after
++ Place {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Perth"}
++ Place {"id": "019b0000-0000-7000-8000-00000000000b", "name": "Hobart"}
++ Trip {"n": 1, "place": "019b0000-0000-7000-8000-00000000000a"}
++ Trip {"n": 2, "place": "019b0000-0000-7000-8000-00000000000b"}
+--- ask
+select n from Trip where place = uuid '019B0000-0000-7000-8000-00000000000A' and place.id = uuid '019B0000-0000-7000-8000-00000000000A'
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select uuid '019B0000-0000-7000-8000-00000000000A' as id, uuid '019B0000-0000-7000-8000-00000000000A' = uuid '019b0000-0000-7000-8000-00000000000a' as same from Place where name = 'Perth'
+--- answer
+{"id": "id", "same": "boolean"}
+["019b0000-0000-7000-8000-00000000000a", true]
+--- ask
+select n from Trip where place != uuid '019B0000-0000-7000-8000-00000000000A'
+--- answer
+{"n": "int"}
+[2]

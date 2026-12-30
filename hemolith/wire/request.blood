@@ -1,0 +1,426 @@
+// One request: read by the server, written by the client.
+namespace hemolith.wire
+
+/// The most parameters one request can have.
+pub const MAX_PARAMETERS: u64 = 10_000
+
+pub struct Request {
+    pub database: str,
+    /// The query text, which can hold several statements.
+    pub query: str,
+    /// In the order they were sent. No name comes twice.
+    pub parameters: Vec<Parameter> = [],
+    /// Lets a write be sent again without happening twice. Always a UUIDv7, because the time inside it
+    /// says how old it is. The same ID gets the first reply again.
+    pub write_id: Option<std.Uuid> = .None,
+    /// Above 0.
+    pub time_limit_ms: Option<u64> = .None,
+    /// Above 0.
+    pub row_limit: Option<u64> = .None,
+    /// Whether to refuse the request if any statement in it would change something.
+    pub read_only: bool = false,
+    /// Room for later. The server refuses a request that has one.
+    pub transaction: Option<str> = .None,
+}
+
+/// `name` has no `$`.
+@derive(Show)
+pub struct Parameter { pub name: str, pub value: Given }
+
+/// A parameter's value, with as much of its type as the sender gave.
+@derive(Show)
+pub enum Given {
+    /// Text on its own. **It takes the type of what it meets in the query**, so it can stand for a
+    /// date, an exact number, an enum's choice or a row's ID. Text that's only ever text is a
+    /// `Value(.Text(…))`.
+    Plain(str),
+    /// The type is settled. It's never an enum's choice or a reference, which need names from the schema.
+    Value(hemolith.value.Value),
+    /// An enum's choice, by name.
+    Choice(str),
+    /// A row, with the name of its table if the sender gave it.
+    Row { table: Option<str>, id: std.Uuid },
+}
+
+/// Reads a request. A field it doesn't know, or one that comes twice, is refused by name: a misspelt
+/// `write_id` that nobody noticed would mean a write could happen twice.
+pub fn read_request(body: [u8]) -> Request fails { Error } {
+    let s = open_json(body) catch { Trouble { at, kind } => fail bad_body(at, kind) }
+    read_fields(mut s) catch {
+        Trouble { at, kind } => fail bad_body(at, kind),
+        Error { kind, code, message, position, details } => fail Error { kind, code, message, position, details },
+    }
+}
+
+priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
+    let database: Option<str> = .None
+    let query: Option<str> = .None
+    let parameters: Option<Vec<Parameter>> = .None
+    let write_id: Option<std.Uuid> = .None
+    let time_limit_ms: Option<u64> = .None
+    let row_limit: Option<u64> = .None
+    let read_only: Option<bool> = .None
+    let transaction: Option<str> = .None
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        if key == "database" { fill(mut database, key, field_text(mut s, key)?)? }
+        else if key == "query" { fill(mut query, key, field_text(mut s, key)?)? }
+        else if key == "parameters" { fill(mut parameters, key, read_parameters(mut s)?)? }
+        else if key == "write_id" { fill(mut write_id, key, read_write_id(mut s)?)? }
+        else if key == "time_limit_ms" { fill(mut time_limit_ms, key, field_limit(mut s, key)?)? }
+        else if key == "row_limit" { fill(mut row_limit, key, field_limit(mut s, key)?)? }
+        else if key == "read_only" { fill(mut read_only, key, field_bool(mut s, key)?)? }
+        else if key == "transaction" { fill(mut transaction, key, field_text(mut s, key)?)? }
+        else {
+            let shown = shorten(key)
+            fail refuse("unknown_request_field", "A request has no '$shown'. It can have database, query, parameters, write_id, time_limit_ms, row_limit, read_only and transaction.").with_detail("field", shown)
+        }
+    }
+    check_end(mut s)?
+    let .Some(database) = database else { fail missing_field("database") }
+    let .Some(query) = query else { fail missing_field("query") }
+    Request { database, query, parameters: parameters ?? [], write_id, time_limit_ms, row_limit, read_only: read_only ?? false, transaction }
+}
+
+priv fn fill<T>(mut place: Option<T>, name: str, move x: T) fails { Error } {
+    if place.is_some() {
+        fail refuse("repeated_request_field", "The request has '$name' twice.").with_detail("field", name)
+    }
+    place = .Some(x)
+}
+
+priv fn field_text(mut s: Scan, name: str) -> str fails { Trouble, Error } {
+    if peek(mut s)? != '"' { skip_other(mut s)?; fail bad_field(name, "'$name' has to be text.") }
+    take_text(mut s)?
+}
+
+priv fn read_write_id(mut s: Scan) -> std.Uuid fails { Trouble, Error } {
+    if peek(mut s)? != '"' { skip_other(mut s)?; fail bad_write_id() }
+    let text = take_text(mut s)?
+    let id = hemolith.value.read_uuid(text) catch { hemolith.value.Error { .. } => fail bad_write_id() }
+    if !hemolith.value.is_v7(id) { fail bad_write_id() }
+    id
+}
+
+priv fn bad_write_id() -> Error {
+    refuse("bad_write_id", "'write_id' has to be a UUIDv7 as text, such as \"019b7e00-0000-7000-8000-000000000000\". Other kinds of UUID don't say when they were made. Nothing happened.")
+}
+
+priv fn field_limit(mut s: Scan, name: str) -> u64 fails { Trouble, Error } {
+    let _ = peek(mut s)?
+    let n = hemolith.value.read_int(take_raw(mut s)?) ?? 0i64
+    if n <= 0 { fail bad_field(name, "'$name' has to be a whole number above 0.") }
+    n.to_u64()
+}
+
+priv fn field_bool(mut s: Scan, name: str) -> bool fails { Trouble, Error } {
+    let _ = peek(mut s)?
+    let raw = take_raw(mut s)?
+    if raw == b"true" { return true }
+    if raw != b"false" { fail bad_field(name, "'$name' has to be true or false.") }
+    false
+}
+
+// --- Parameters -----------------------------------------------------------------------------------
+
+priv fn read_parameters(mut s: Scan) -> Vec<Parameter> fails { Trouble, Error } {
+    if peek(mut s)? != '{' { skip_other(mut s)?; fail bad_field("parameters", "'parameters' has to be an object, such as {\"cost\": 500}.") }
+    take_byte(mut s, '{')?
+    let found: Vec<Parameter> = []
+    let first = true
+    while next_key(mut s, mut first)? is .Some(name) {
+        if found.len() == MAX_PARAMETERS {
+            fail Error.new(.Limit, "too_many_parameters", "A request can have at most $MAX_PARAMETERS parameters.")
+        }
+        if name.is_empty() { fail refuse("bad_parameter_name", "A parameter needs a name.") }
+        let shown = shorten(name)
+        if name.starts_with("$$") {
+            fail refuse("bad_parameter_name", "Leave the $$ off '$shown'. It only goes in the query.").with_detail("parameter", shown)
+        }
+        let value = read_given(mut s, shown)?
+        found.push(Parameter { name, value })
+    }
+    check_repeats(found)?
+    found
+}
+
+/// Where each parameter is, in order of name. It copies no names, because one can be as long as the request.
+priv fn name_order(ps: [Parameter]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..ps.len()]
+    order.sort_by { a, b => ps[a].name.cmp(ps[b].name) }
+    order
+}
+
+/// Sorts first, so that a request full of names can't make this slow.
+priv fn check_repeats(found: [Parameter]) fails { Error } {
+    let order = name_order(found)
+    for i in 1..order.len() {
+        if found[order[i]].name == found[order[i - 1]].name {
+            let shown = shorten(found[order[i]].name)
+            fail refuse("repeated_parameter", "The parameter '$shown' is there twice.").with_detail("parameter", shown)
+        }
+    }
+}
+
+priv fn read_given(mut s: Scan, name: str) -> Given fails { Trouble, Error } {
+    let first = peek(mut s)?
+    if first == '"' { return .Plain(take_text(mut s)?) }
+    if first == '{' { return read_typed(mut s, name)? }
+    let raw = take_raw(mut s)?
+    if first == '[' {
+        fail refuse("bad_parameter", "'$name' is a list. To send JSON, write {\"json\": [...]}.").with_detail("parameter", name)
+    }
+    if raw == b"null" { return .Value(.Missing) }
+    if raw == b"true" { return .Value(.Bool(true)) }
+    if raw == b"false" { return .Value(.Bool(false)) }
+    if is_whole(raw) { .Value(.Int(hemolith.value.read_int(raw) catch { hemolith.value.Error { kind, at } => fail bad_value(name, "int", kind, at) })) }
+    else { .Value(.Decimal(hemolith.value.read_decimal(raw) catch { hemolith.value.Error { kind, at } => fail bad_value(name, "decimal", kind, at) })) }
+}
+
+/// Whether a JSON number is written with no point and no exponent.
+priv fn is_whole(raw: [u8]) -> bool {
+    for b in raw { if b == '.' || b == 'e' || b == 'E' { return false } }
+    true
+}
+
+/// An object that says its type, such as `{"date": "2026-12-31"}` or `{"table": "Post", "id": "…"}`.
+priv fn read_typed(mut s: Scan, name: str) -> Given fails { Trouble, Error } {
+    take_byte(mut s, '{')?
+    let table: Option<str> = .None
+    let id: Option<std.Uuid> = .None
+    let given: Option<Given> = .None
+    let keys: u64 = 0
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        keys += 1
+        if key == "table" && table.is_none() && peek(mut s)? == '"' { table = .Some(take_text(mut s)?) }
+        else if key == "id" && id.is_none() {
+            let .Some(text) = scalar_text(mut s)? else { fail not_typed(name) }
+            id = .Some(hemolith.value.read_uuid(text) catch { hemolith.value.Error { kind, at } => fail bad_value(name, "id", kind, at) })
+        }
+        else if keys == 1 { given = .Some(read_as(mut s, name, key)?) }
+        else { fail not_typed(name) }
+    }
+    match (move given, id) {
+        (.Some(given), .None) if keys == 1 => given,
+        (.None, .Some(id)) => .Row { table, id },
+        _ => fail not_typed(name),
+    }
+}
+
+/// The value after the key that says its type.
+priv fn read_as(mut s: Scan, name: str, key: str) -> Given fails { Trouble, Error } {
+    if key == "json" {
+        let raw = take_raw(mut s)?
+        return .Value(to_json(raw) catch { hemolith.value.Error { kind, at } => fail bad_value(name, "json", kind, at) })
+    }
+    if key == "boolean" {
+        let raw = take_raw(mut s)?
+        if raw == b"true" { return .Value(.Bool(true)) }
+        if raw == b"false" { return .Value(.Bool(false)) }
+        fail bad_value(name, "boolean", .BadText, 0)
+    }
+    let is_number = key == "int" || key == "decimal" || key == "float"
+    let known = is_number || key == "text" || key == "bytes" || key == "enum" || key == "date" || key == "time" || key == "timestamp"
+    if !known { fail not_typed(name) }
+    let first = peek(mut s)?
+    let number_there = first == '-' || (first >= '0' && first <= '9')
+    if first != '"' && !(is_number && number_there) { skip_other(mut s)?; fail bad_value(name, key, .WrongType, 0) }
+    let .Some(text) = scalar_text(mut s)? else { fail not_typed(name) }
+    if key == "text" { return .Value(.Text(text)) }
+    if key == "enum" { return .Choice(text) }
+    try {
+        let value: hemolith.value.Value = if key == "int" { .Int(hemolith.value.read_int(text)?) }
+            else if key == "decimal" { .Decimal(hemolith.value.read_decimal(text)?) }
+            else if key == "float" { .Float(hemolith.value.read_float(text)?) }
+            else if key == "bytes" { .Bytes(hemolith.value.read_bytes(text)?) }
+            else if key == "date" { .Date(hemolith.value.read_date(text)?) }
+            else if key == "time" { .Time(hemolith.value.read_time(text)?) }
+            else { .Timestamp(hemolith.value.read_timestamp(text)?) }
+        Given.Value(value)
+    } catch {
+        hemolith.value.Error { kind, at } => fail bad_value(name, key, kind, at),
+    }
+}
+
+/// A string with its escapes undone, or a number exactly as it's written. `.None` for anything else.
+priv fn scalar_text(mut s: Scan) -> Option<str> fails { Trouble } {
+    if peek(mut s)? == '"' { return .Some(take_text(mut s)?) }
+    let first = s.src[s.at]
+    let raw = take_raw(mut s)?
+    if first != '-' && (first < '0' || first > '9') { return .None }
+    .Some(std.text.from_utf8_slice(raw) catch { std.Malformed { at } => fail Trouble { at, kind: .NotUtf8 } })
+}
+
+// --- Refusals -------------------------------------------------------------------------------------
+
+priv fn refuse(code: str, message: str) -> Error { Error.new(.BadRequest, code, message) }
+
+priv fn missing_field(name: str) -> Error {
+    refuse("missing_request_field", "The request needs a '$name'.").with_detail("field", name)
+}
+
+priv fn bad_field(name: str, message: str) -> Error { refuse("bad_request_field", message).with_detail("field", name) }
+
+priv fn not_typed(name: str) -> Error {
+    refuse("bad_parameter", "'$name' is an object, but not one that says a type, such as {\"date\": \"2026-12-31\"} or {\"id\": \"...\"}. To send JSON, write {\"json\": {...}}.").with_detail("parameter", name)
+}
+
+/// The code is the one the value package gives.
+priv fn bad_value(name: str, wanted: str, kind: hemolith.value.Error.Kind, at: u64) -> Error {
+    let e = hemolith.value.Error { kind, at }
+    let why = match kind {
+        .WrongType => "It has to be written as text, or as a number if it's an int, decimal or float.",
+        .Inexact => "It has more digits than a $wanted can hold exactly.",
+        _ => e.message(),
+    }
+    refuse(e.code(), "The parameter '$name' isn't a valid $wanted. $why").with_detail("parameter", name)
+}
+
+priv fn bad_body(at: u64, kind: TroubleKind) -> Error {
+    let (code, why) = match kind {
+        .CutShort => ("bad_json", "The request stops in the middle of its JSON"),
+        .NotJson => ("bad_json", "The request isn't valid JSON"),
+        .NotUtf8 => ("bad_utf8", "The request isn't valid UTF-8 text"),
+        .TooDeep => ("json_too_deep", "The request has JSON nested more than 128 levels deep"),
+        .HalfCharacter => ("bad_json", "The request has half of a character, such as \\ud800 on its own"),
+        .Wrong => ("bad_request_field", "The request has to be a JSON object, with a database and a query"),
+    }
+    refuse(code, "$why, at byte $at.")
+}
+
+/// Enough of a name to recognise it by. A name can be as long as the request.
+priv fn shorten(name: str) -> str {
+    if name.len() <= 100 { return name.clone() }
+    let end = name.floor_char_boundary(100)
+    "${name[0..end]}..."
+}
+
+// --- Writing --------------------------------------------------------------------------------------
+
+/// Writes a request that [[read_request]] reads back the same. Refuses one that it wouldn't.
+pub fn push_request(mut out: std.bytes.Bytes, r: Request) fails { Error } {
+    let written = std.bytes.Bytes.with_capacity(r.query.len() + 128)
+    let order: Vec<u64> = [i for i in 0..r.parameters.len()]
+    push_fields(mut written, r, order) { _ => }?
+    if r.write_id is .Some(id) {
+        if !hemolith.value.is_v7(id) { fail bad_write_id() }
+        written.push_str(",\"write_id\":\"")
+        push_uuid(mut written, id)
+        written.push_byte('"')
+    }
+    push_limit(mut written, "time_limit_ms", r.time_limit_ms)?
+    written.push_byte('}')
+    out.push_bytes(written.view_of())
+}
+
+/// A fingerprint of what a write asks for. Two that differ in anything that matters never have the same
+/// one, so it tells a write that's sent again from another with the same ID.
+///
+/// It's SHA-256 over `before`, and then the request as [[push_request]] writes it with its parameters in
+/// name order. That form reads back the same, so two different requests can't look alike. It leaves out
+/// `write_id`, and `time_limit_ms`, because it's still the same write with more time.
+///
+/// `before` is for whatever else has to match, such as whose write it is. Give it one fixed length.
+pub fn Request.fingerprint(r: Request, before: [u8]) -> [u8; 32] fails { Error } {
+    let order = name_order(r.parameters)
+    let hash = std.crypto.Sha256.new()
+    hash.update(before)
+    let written = std.bytes.Bytes.with_capacity(1024)
+    push_fields(mut written, r, order) { mut part =>
+        hash.update(part.view_of())
+        part.clear()
+    }?
+    written.push_byte('}')
+    hash.update(written.view_of())
+    hash.finish()
+}
+
+/// Everything that makes a request what it is, with its parameters in this order. It leaves the object
+/// open. `after_each` can take away what's written so far, so a long request needn't be written whole.
+priv fn push_fields(mut out: std.bytes.Bytes, r: Request, order: [u64], after_each: |mut std.bytes.Bytes| -> ()) fails { Error } {
+    out.push_str("{\"database\":")
+    std.json.push_str(mut out, r.database)
+    out.push_str(",\"query\":")
+    std.json.push_str(mut out, r.query)
+    after_each(mut out)
+    if r.parameters.len() > MAX_PARAMETERS {
+        fail Error.new(.Limit, "too_many_parameters", "A request can have at most $MAX_PARAMETERS parameters.")
+    }
+    if r.parameters.len() > 0 {
+        check_repeats(r.parameters)?
+        out.push_str(",\"parameters\":{")
+        for i in 0..order.len() {
+            let p = r.parameters[order[i]]
+            if i > 0 { out.push_byte(',') }
+            if p.name.is_empty() || p.name.starts_with("$$") {
+                fail refuse("bad_parameter_name", "A parameter needs a name, with no $$ in front.")
+            }
+            std.json.push_str(mut out, p.name)
+            out.push_byte(':')
+            push_given(mut out, p.name, p.value)?
+            after_each(mut out)
+        }
+        out.push_byte('}')
+    }
+    push_limit(mut out, "row_limit", r.row_limit)?
+    if r.read_only { out.push_str(",\"read_only\":true") }
+    if r.transaction is .Some(name) {
+        out.push_str(",\"transaction\":")
+        std.json.push_str(mut out, name)
+    }
+}
+
+priv fn push_limit(mut out: std.bytes.Bytes, name: str, given: Option<u64>) fails { Error } {
+    let .Some(n) = given else { return }
+    if n == 0 || n > std.i64.MAX.to_u64() { fail bad_field(name, "'$name' has to be a whole number above 0.") }
+    out.push_str(",\"$name\":")
+    out.push_u64(n)
+}
+
+priv fn push_given(mut out: std.bytes.Bytes, name: str, given: Given) fails { Error } {
+    match given {
+        .Plain(text) => std.json.push_str(mut out, text),
+        .Choice(choice) => push_typed(mut out, "enum", choice),
+        .Row { table, id } => {
+            out.push_byte('{')
+            if table is .Some(t) {
+                out.push_str("\"table\":")
+                std.json.push_str(mut out, t)
+                out.push_byte(',')
+            }
+            out.push_str("\"id\":")
+            std.json.push_str(mut out, id.text())
+            out.push_byte('}')
+        },
+        .Value(v) => match v {
+            .Missing => out.push_str("null"),
+            .Bool(x) => out.push_str(if x { "true" } else { "false" }),
+            .Int(x) => out.push_i64(x),
+            .Json(x) => {
+                out.push_str("{\"json\":")
+                out.push_str(x.text())
+                out.push_byte('}')
+            },
+            .Text(x) => push_typed(mut out, "text", x),
+            .Bytes(_) => push_typed(mut out, "bytes", value_text(name, v)?),
+            .Decimal(_) => push_typed(mut out, "decimal", value_text(name, v)?),
+            .Float(_) => push_typed(mut out, "float", value_text(name, v)?),
+            .Date(_) => push_typed(mut out, "date", value_text(name, v)?),
+            .Time(_) => push_typed(mut out, "time", value_text(name, v)?),
+            .Timestamp(_) => push_typed(mut out, "timestamp", value_text(name, v)?),
+            .Enum(_) | .Reference(_) => fail bad_value(name, "value", .NeedsNames, 0),
+        },
+    }
+}
+
+priv fn push_typed(mut out: std.bytes.Bytes, kind: str, text: str) {
+    out.push_str("{\"$kind\":")
+    std.json.push_str(mut out, text)
+    out.push_byte('}')
+}
+
+priv fn value_text(name: str, v: hemolith.value.Value) -> str fails { Error } {
+    hemolith.value.to_text(v) catch { hemolith.value.Error { kind, at } => fail bad_value(name, "value", kind, at) }
+}

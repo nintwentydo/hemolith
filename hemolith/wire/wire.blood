@@ -1,0 +1,23 @@
+/// Requests and answers as JSON, in both directions. The server and the Blood client share it.
+///
+/// Nothing here touches the machine, and no bytes that come in can cause a trap.
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `request.blood` | one request, read and written |
+/// | `types.blood` | columns and their types |
+/// | `writer.blood` | an answer, written a value at a time |
+/// | `answer.blood` | an answer, read back with its types |
+/// | `error.blood` | a refusal, read and written |
+/// | `scan.blood` | walking over JSON |
+///
+/// **A whole answer always ends with `"complete":true`.** The writer only adds it in
+/// [[AnswerWriter.finish]], and [[read_answer]] refuses an answer without it. So a part of an answer
+/// never passes for all of it.
+///
+/// **Numbers don't change on the way.** Decimals travel as text, and so do whole numbers that a
+/// JavaScript program would round. Floats are the shortest digits that read back as the same float.
+namespace hemolith.wire
+
+/// Whole numbers further from zero than this travel as text, because JavaScript rounds them.
+pub const LARGEST_PLAIN_INT: i64 = 9_007_199_254_740_991

@@ -130,7 +130,11 @@ priv fn neutral_table(mut out: str, r: Request, table: CreateTable) {
 priv fn neutral_ends(mut out: str, ends: Ends) {
     match ends {
         .From { start, end } => out.push("(from ${start.text} ${end.text})"),
-        .Between { a, b } => out.push("(between ${a.text} ${b.text})"),
+        .Between { a, b, inverse } => {
+            out.push("(between ${a.text} ${b.text}")
+            if inverse is .Some(own) { out.push(" ${own.text}") }
+            out.push(")")
+        },
     }
 }
 
@@ -268,6 +272,8 @@ priv fn neutral_change(mut out: str, r: Request, change: Change) {
             out.push("(ends ")
             neutral_ends(mut out, ends)
         },
+        .SetPairInverse(name) => out.push("(pair_inverse ${name.text}"),
+        .DropPairInverse => out.push("(pair_inverse"),
         .DropEnds(ends) => {
             out.push("(unends ")
             neutral_ends(mut out, ends)
@@ -463,7 +469,7 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
         .CountAll => out.push("(count *)"),
         .CountRows { distinct, from } => {
             out.push(if distinct { "(count distinct * " } else { "(count * " })
-            neutral_sorted(mut out, r, from)
+            neutral_sorted(mut out, r, from.view())
             out.push(")")
         },
         .Total { of, repeats, value, from } => {
@@ -482,7 +488,7 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
             neutral_expr(mut out, r, value)
             if from is .Some(rows) {
                 out.push(" ")
-                neutral_sorted(mut out, r, rows)
+                neutral_sorted(mut out, r, rows.view())
             }
             out.push(")")
         },
@@ -490,7 +496,7 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
             out.push(if distinct { "(list distinct (" } else { "(list (" })
             neutral_list(mut out, r, values)
             out.push(") ")
-            neutral_sorted(mut out, r, from)
+            neutral_sorted(mut out, r, from.view())
             out.push(")")
         },
     }

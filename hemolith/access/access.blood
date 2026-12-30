@@ -140,6 +140,10 @@ pub enum Kind {
 @derive(Copy, Eq)
 pub struct Login { priv user: u64 }
 
+/// The user's own number. It's never used for anyone else, even after this user is removed and someone new
+/// gets the name.
+pub fn Login.number(l: Login) -> u64 { l.user }
+
 /// A password Hemolith made. It can't be copied or printed, and the only way to be rid of it is to
 /// read it once.
 pub linear struct Password { priv text: str }
@@ -396,6 +400,110 @@ priv fn Grant.permissions(g: Grant, among: u8) -> Vec<Permission> {
         }
     }
     found
+}
+
+// --- One look for one request -------------------------------------------------------------------
+
+/// What one login may do in one database, copied at one moment. It never changes.
+///
+/// A [[State]] changes in place. Everything a request does has to follow the permissions of one moment,
+/// so ask [[State.allowed]] once at its start and answer everything else from this.
+@derive(Eq, Show)
+pub struct Allowed {
+    priv database: u32,
+    priv admin: bool,
+    /// Everything allowed in the whole database, from all of the login's roles.
+    priv everywhere: u8,
+    /// The same for single tables that are still there, in order of table and never with nothing allowed.
+    priv tables: Vec<TableAllowed>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct TableAllowed { priv table: u32, priv allowed: u8 }
+
+/// Everything this login may do in this database now. A removed user may do nothing.
+///
+/// `is_table` says whether a table is still there. Dropping one leaves its permissions in the roles, and
+/// those mustn't count.
+pub fn State.allowed(s: State, by: Login, database: u32, is_table: u32 -> bool) -> Allowed {
+    let a = Allowed { database, admin: false, everywhere: 0, tables: [] }
+    let .Some(user) = find_user(s, by.user) else { return a }
+    if user.standing is .Admin {
+        a.admin = true
+        return a
+    }
+    for id in user.roles {
+        if find_role(s, id) is .Some(role) {
+            a.everywhere = a.everywhere | role.allowed_at(.Everywhere) | role.allowed_at(.Database { database })
+            add_tables(mut a.tables, role, database, is_table)
+        }
+    }
+    a
+}
+
+/// Adds what this role allows on single tables. Both lists are in order, so this goes through each once.
+priv fn add_tables(mut tables: Vec<TableAllowed>, role: Role, database: u32, is_table: u32 -> bool) {
+    let next = role.grant_index(.Table { database, table: 0 })
+    let merged: Vec<TableAllowed> = []
+    let old: u64 = 0
+    while role.grants.get_view(next) is .Some(g) {
+        let .Table { database: at, table } = g.place else { break }
+        if at != database { break }
+        next += 1
+        if !is_table(table) { continue }
+        while tables.get_view(old) is .Some(t) && t.table < table {
+            merged.push(t.to_owned())
+            old += 1
+        }
+        let allowed = g.allowed
+        if tables.get_view(old) is .Some(t) && t.table == table {
+            allowed = allowed | t.allowed
+            old += 1
+        }
+        merged.push(TableAllowed { table, allowed })
+    }
+    if merged.is_empty() { return }
+    while tables.get_view(old) is .Some(t) {
+        merged.push(t.to_owned())
+        old += 1
+    }
+    tables = merged
+}
+
+/// What [[State.check]] would have said about this one need, at that moment. It's false for any other
+/// database, and for a permission on a table that isn't there any more.
+pub fn Allowed.may(a: Allowed, need: Need) -> bool {
+    let (place, bit) = need.place_and_bit()
+    let allowed = match place {
+        .Table { database, table } if database == a.database => a.everywhere | a.allowed_on(table),
+        .Database { database } if database == a.database => a.everywhere,
+        _ => return false,
+    }
+    a.admin || (allowed & enough_for(bit)) != 0
+}
+
+priv fn Allowed.allowed_on(a: Allowed, table: u32) -> u8 {
+    let i = std.slice.partition_point(a.tables, { t: TableAllowed => t.table < table })
+    match a.tables.get_view(i) { .Some(t) if t.table == table => t.allowed, _ => 0 }
+}
+
+/// Whether it may do anything at all here, exporting included. A database where it can't should look as if
+/// it isn't there.
+///
+/// A permission on all of a database's tables counts even before there are any, here and in
+/// [[Allowed.can_change_any]], because it covers those made later.
+pub fn Allowed.has_any(a: Allowed) -> bool { a.admin || a.everywhere != 0 || !a.tables.is_empty() }
+
+/// Whether it may change the structure. It's the need that has no table, so it can be asked without
+/// knowing the database's number.
+pub fn Allowed.can_change_structure(a: Allowed) -> bool { a.admin || (a.everywhere & STRUCTURE) != 0 }
+
+/// Whether it may change anything here: rows in any table, or the structure.
+pub fn Allowed.can_change_any(a: Allowed) -> bool {
+    let changes = ADD | CHANGE | DELETE | STRUCTURE
+    if a.admin || (a.everywhere & changes) != 0 { return true }
+    for t in a.tables { if (t.allowed & changes) != 0 { return true } }
+    false
 }
 
 // --- Users --------------------------------------------------------------------------------------

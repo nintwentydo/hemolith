@@ -12,7 +12,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     if !at_kind(p, .Open) { fail table_needs_fields(mut p, own_name) }
     open_bracket(mut p, "")?
     let start = begin_structure(mut p)
-    let fields: Vec<Field> = Vec.with_capacity(8)
+    let fields: Vec<Field> = Vec.with_capacity(2)
     let rules: Vec<Rule> = []
     let checks: Vec<Rule> = []
     let ends: Option<Ends> = .None
@@ -26,7 +26,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
             },
             .From | .Between => {
                 if ends.is_some() { fail second_ends(mut p) }
-                ends = .Some(table_ends(mut p)?)
+                ends = .Some(named_ends(mut p)?)
             },
             // A field can still be called `named`, because no type can be called `by`.
             .Named if look(p, 1).word == .By => {
@@ -45,7 +45,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     if fields.is_empty() { fail no_fields(mut p, own_name) }
     for check in move checks { rules.push(move check) }
     settle(mut p, start, mut fields, mut rules)?
-    let table = CreateTable { name: own_name, fields, rules, ends, named_by }
+    let table = CreateTable { name: own_name, fields: snug(move fields), rules: snug(move rules), ends, named_by }
     check_declared(mut p, table)?
     .CreateTable(table)
 }
@@ -60,7 +60,8 @@ priv fn check_declared(mut p: Parser, table: CreateTable) -> () fails { Stop } {
     for i in 0..table.rules.len() {
         if table.rules[i] is .Unique { fields, .. } {
             for j in 0..fields.len() {
-                if !has_label(labels, order, fields[j].text) { fail undeclared(mut p, table.name, fields[j]) }
+                if has_label(labels, order, fields[j].text) { continue }
+                fail if fields[j].text == "id" { unique_id(mut p, fields[j]) } else { undeclared(mut p, table.name, fields[j]) }
             }
         }
     }
@@ -77,7 +78,7 @@ priv fn check_declared(mut p: Parser, table: CreateTable) -> () fails { Stop } {
 priv fn end_names(ends: Ends) -> (Name, Name) {
     match ends {
         .From { start, end } => (start.clone(), end.clone()),
-        .Between { a, b } => (a.clone(), b.clone()),
+        .Between { a, b, .. } => (a.clone(), b.clone()),
     }
 }
 
@@ -153,8 +154,8 @@ priv fn referenced_tables(mut p: Parser) -> Vec<Name> fails { Stop } {
     tables.push(table_name(mut p, "the name of the table it points to")?)
     if at_kind(p, .Open) { fail no_key_column(mut p) }
     while eat(mut p, .Bar) { tables.push(table_name(mut p, "the name of the table it points to")?) }
-    if repeated_name(tables) is .Some(at) { fail name_twice(mut p, tables[at], "The reference already names") }
-    tables
+    if repeated_name(tables) is .Some(at) { fail table_twice(mut p, tables[at]) }
+    snug(move tables)
 }
 
 /// `on delete restrict`, `on delete cascade` or `on delete set null`, from the `on`.
@@ -212,7 +213,8 @@ priv fn value_type(mut p: Parser) -> ValueType fails { Stop } {
     found
 }
 
-/// Whether this can be the name of a type somebody makes. See [[is_type_word]].
+/// Whether this can be the name of a type somebody makes. See [[is_type_word]]. The schema package
+/// refuses the same names.
 priv fn can_name_type(p: Parser, token: Token) -> bool {
     !is_type_word(token.word) && !is_other_type(token_text(p, token))
 }
@@ -252,7 +254,7 @@ priv fn enum_values(mut p: Parser) -> Vec<EnumValue> fails { Stop } {
     }
     close_bracket(mut p, "a comma or )")?
     if first_repeat(labels) is .Some(at) { fail value_twice(mut p, values[at].span) }
-    values
+    snug(move values)
 }
 
 priv fn enum_value(mut p: Parser) -> EnumValue fails { Stop } {
@@ -284,8 +286,8 @@ priv fn name_list(mut p: Parser) -> Vec<Name> fails { Stop } {
         if !eat(mut p, .Comma) { break }
     }
     close_bracket(mut p, "a comma or )")?
-    if repeated_name(names) is .Some(at) { fail name_twice(mut p, names[at], "This list already has") }
-    names
+    if repeated_name(names) is .Some(at) { fail field_twice_in(mut p, names[at], "This list") }
+    snug(move names)
 }
 
 priv fn repeated_name(names: Vec<Name>) -> Option<u64> {
@@ -295,14 +297,29 @@ priv fn repeated_name(names: Vec<Name>) -> Option<u64> {
     first_repeat(labels)
 }
 
-/// `from a to b` or `between a and b`.
+/// `from a to b` or `between a and b`. What the pair is called comes after, in [[pair_inverse]].
 priv fn table_ends(mut p: Parser) -> Ends fails { Stop } {
     let one_way = advance(mut p).word == .From
     let first = name(mut p, "the name of the field at one end")?
     if one_way { need_word(mut p, .To)? } else { need_word(mut p, .And)? }
     let second = name(mut p, "the name of the field at the other end")?
     if first == second { fail same_ends(mut p, second) }
-    if one_way { .From { start: first, end: second } } else { .Between { a: first, b: second } }
+    if one_way { .From { start: first, end: second } } else { .Between { a: first, b: second, inverse: .None } }
+}
+
+/// `from a to b`, or `between a and b` and perhaps `inverse friends`.
+priv fn named_ends(mut p: Parser) -> Ends fails { Stop } {
+    let ends = table_ends(mut p)?
+    if ends is .Between { a, b, .. } {
+        if at_word(p, .Inverse) { return .Between { a: a.clone(), b: b.clone(), inverse: .Some(pair_inverse(mut p)?) } }
+    }
+    ends
+}
+
+/// `inverse friends`, from the `inverse`.
+priv fn pair_inverse(mut p: Parser) -> Name fails { Stop } {
+    p.at += 1
+    name(mut p, "a name for the other end")?
 }
 
 /// `named by f`, from the `named`.
@@ -329,8 +346,8 @@ priv fn indexed(mut p: Parser) -> (Name, Vec<IndexField>) fails { Stop } {
     close_bracket(mut p, "a comma or )")?
     let labels = labels_for(fields.len())
     for i in 0..fields.len() { add_label(mut labels, fields[i].name.text) }
-    if first_repeat(labels) is .Some(at) { fail name_twice(mut p, fields[at].name, "This index already has") }
-    (table, fields)
+    if first_repeat(labels) is .Some(at) { fail field_twice_in(mut p, fields[at].name, "This index") }
+    (table, snug(move fields))
 }
 
 /// `[name] on Table (a, b desc)`, after `create index`. The index can't be called `concurrently`.
@@ -434,7 +451,7 @@ priv fn alter(mut p: Parser) -> Statement fails { Stop } {
         if !eat(mut p, .Comma) { break }
     }
     if !at_end(p) { fail after_change(mut p) }
-    .AlterTable { table, changes }
+    .AlterTable { table, changes: snug(move changes) }
 }
 
 priv fn change(mut p: Parser) -> Change fails { Stop } {
@@ -462,6 +479,11 @@ priv fn change(mut p: Parser) -> Change fails { Stop } {
             let column = name(mut p, "the name of a field")?
             column_change(mut p, move column)?
         },
+        .Set => {
+            p.at += 1
+            if !at_word(p, .Inverse) { fail unexpected(mut p, "inverse", [.Inverse]) }
+            .SetPairInverse(pair_inverse(mut p)?)
+        },
         _ => fail bad_change(mut p),
     }
 }
@@ -479,7 +501,7 @@ priv fn add_change(mut p: Parser) -> Change fails { Stop } {
             .AddColumn(fields.remove(0) catch { std.NotFound => fail Stop.Refused })
         },
         .Unique | .Check | .Constraint => .AddRule(table_rule(mut p)?),
-        .From | .Between => .AddEnds(table_ends(mut p)?),
+        .From | .Between => .AddEnds(named_ends(mut p)?),
         .Named => .AddNamedBy(named_by_field(mut p)?),
         _ => {
             if starts_key(p) { fail no_key(mut p) }
@@ -509,7 +531,11 @@ priv fn drop_change(mut p: Parser) -> Change fails { Stop } {
         .Check => .DropCheck(check_after(mut p, .None)?.condition),
         .From | .Between => .DropEnds(table_ends(mut p)?),
         .Named => .DropNamedBy(named_by_field(mut p)?),
-        _ => fail unexpected(mut p, "column, constraint, unique, check, from, between or named by", [.Column, .Constraint, .Unique, .Check, .From, .Between, .Named]),
+        .Inverse => {
+            p.at += 1
+            .DropPairInverse
+        },
+        _ => fail unexpected(mut p, "column, constraint, unique, check, from, between, inverse or named by", [.Column, .Constraint, .Unique, .Check, .From, .Between, .Inverse, .Named]),
     }
 }
 
