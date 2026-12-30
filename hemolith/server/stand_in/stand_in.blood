@@ -30,6 +30,7 @@
 /// | `change N` | no rows, and N changed |
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
+/// | `outlast MS` | the same. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
 /// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
@@ -279,7 +280,16 @@ priv fn ask_upkeep(kept: std.sync.Shared<Kept>, words: Vec<str>) -> str fails { 
         let message = std.text.join([w.clone() for w in words.view_of()[2..]], " ")
         kept.with() { k => k.upkeep.how.with() { mut how => how = (ms, message.clone()) } }
     }
-    kept.with() { k => "${k.upkeep.calls.load(.Acquire)}" }
+    "${upkeep_calls(kept)}"
+}
+
+priv fn upkeep_calls(kept: std.sync.Shared<Kept>) -> u64 { kept.with() { k => k.upkeep.calls.load(.Acquire) } }
+
+/// Waits until upkeep has been called this many times more, but no more than 5 seconds.
+priv fn wait_for_upkeep(kept: std.sync.Shared<Kept>, more: u64) needs { std.sys.Clock } {
+    let enough = upkeep_calls(kept) + more
+    let until = std.sys.Clock.now() + 5_000 * MS
+    while upkeep_calls(kept) < enough && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
 }
 
 priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
@@ -350,6 +360,10 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     else if first == "flush" { return flush(kept, work, words, mut answer, send)? }
     else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
     else if first == "unsure" { fail hemolith.wire.Error.new(.Busy, "unsure", "The stand-in is too busy to know whether this happened.").with_maybe_done() }
+    else if first == "outlast" {
+        pause(number(words, 1)?, mut answer, send) catch { e => { wait_for_upkeep(kept, 10); fail e } }
+        one_text(mut answer, "done", "yes")?
+    }
     else if first == "undo" {
         let stopped = try pause(number(words, 1)?, mut answer, send)
         fail hemolith.wire.Error.new(.Broken, "not_undone", "The stand-in can't undo this. Nobody knows whether it happened, and send ${if stopped.is_ok() { "didn't stop" } else { "stopped" }} it.").with_maybe_done()

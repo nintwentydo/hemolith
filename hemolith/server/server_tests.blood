@@ -68,3 +68,34 @@ test "the answer's head" {
     let busy = std.text.from_utf8_lossy(tx.view_of())
     assert busy.contains("Transfer-Encoding: chunked\r\n") && busy.contains("Retry-After: 1\r\n") && busy.contains("Hemolith-Request: a-1\r\n") && !busy.contains("Connection:")
 }
+
+test "a connection doesn't keep the buffers of a big request or answer" {
+    provide { std.sys.Poll.Live } {
+        let c = Conn { poll: std.sys.Poll.open()?, rx: std.bytes.Bytes.with_capacity(10_000_000), tx: std.bytes.Bytes.with_capacity(10_000_000) }
+        // The start of the next request stays, and so does an answer that hasn't gone out yet.
+        c.rx.push_str("GET")
+        c.tx.push_str("HTTP")
+        shrink(mut c)
+        assert c.rx.view_of() == b"GET" && c.rx.cap() <= 2 * READ_BYTES
+        assert c.tx.view_of() == b"HTTP"
+        c.tx.clear()
+        shrink(mut c)
+        assert c.tx.is_empty() && c.tx.cap() <= 2 * READ_BYTES
+        let Conn { poll, .. } = c
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "the server isn't ready until every thread has started, and gives up if one doesn't" {
+    // This clock only moves when something sleeps.
+    provide { std.sys.Clock.Test } {
+        let shared = shared_for(Settings {}, SERVING)
+        shared.started.store(9, .Release)
+        assert wait_for_threads(shared, 9)
+        assert std.sys.Clock.TestControl.reading() == 0
+        assert !wait_for_threads(shared, 10)
+        let waited = std.sys.Clock.TestControl.reading()
+        end_shared(move shared)
+        assert waited == START_MS * MS
+    }
+}

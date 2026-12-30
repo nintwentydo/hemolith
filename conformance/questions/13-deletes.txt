@@ -61,11 +61,13 @@ select count(*) as n from Assignment
 - t21
 
 === A blocked delete undoes the statements before it
-why: Warehouse F was added first. The delete is refused, so F goes too.
+why: Warehouse F was added first. The delete is refused, so F goes too. Shipments 4 and 7 leave B, and 1, 2 and 7 arrive there.
 --- ask
 insert into Warehouse set name = 'F';
 delete one from Warehouse where name = 'B'
 --- refuse delete_blocked
+blocked by Shipment.origin 2
+blocked by Shipment.destination 3
 
 === Delete everything, then nothing's in the way
 why: In one request, in the worst order. By the end nothing points at anything.

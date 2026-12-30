@@ -252,7 +252,7 @@ def one_shot_attacks(ann):
         ("100,000 lists inside each other", given(b"[" * 100_000), "json_too_deep"),
         ("100,000 closed lists inside each other", given(b"[" * 100_000 + b"]" * 100_000), "json_too_deep"),
         ("100,000 objects inside each other", given(b'{"json":' * 100_000 + b"1" + b"}" * 100_000), "json_too_deep"),
-        ("8 MB of open brackets", post(ann, b"[" * (8 * MB)), "bad_request_field"),
+        ("8 MB of open brackets", post(ann, b"[" * (8 * MB)), "json_too_deep"),
         ("a number of 1,000,000 digits", given(b"9" * MB), ("overflow", "inexact", "bad_parameter")),
         ("a fraction of 1,000,000 digits", given(b"0." + b"3" * MB), "too_long"),
         ("a huge exponent", given(b"1e999999999"), ("overflow", "inexact", "bad_parameter")),
@@ -543,14 +543,19 @@ def half_then_reset(server, ann):
 
 def slow_reader(server, ann):
     """A reader that takes almost nothing holds up its own query, and only until its time is up."""
+    before = server.log().count("code=out_of_time")
     s = connect(server.port, small_window=True)
-    s.sendall(post(ann, b'{"database":"shop","query":"rows 1000000","time_limit_ms":1000}'))
-    time.sleep(2)
-    got, end = read_all(s)
+    s.sendall(post(ann, b'{"database":"shop","query":"rows 1000000","time_limit_ms":3000}'))
+    # Nothing is read until it's over. The answer is far more than the connection can hold, so the server is stuck
+    # sending it, and only its look at the time there can end this.
+    started = time.monotonic()
+    while server.log().count("code=out_of_time") == before:
+        expect(took_since(started) < 10, "a query went on after its time was up, because nobody read its answer")
+        time.sleep(0.02)
+    got, _ = read_all(s)
     expect(b'"complete"' not in got, "a cut answer said it was complete")
     expect(not got.endswith(b"0\r\n\r\n"), "a cut answer had HTTP's ending")
     s.close()
-    wait_for_log(server, "code=out_of_time")
 
 
 def saved_too_late(server, ann):
@@ -1289,21 +1294,23 @@ def stop_lets_a_request_finish(server, ann):
 
 
 def stop_ends_a_long_request(server, ann, how=signal.SIGTERM):
+    """It's told to stop after 2 seconds. Then it takes a while to end, and upkeep goes on until it has, which `stop`
+    checks."""
     got = []
 
     def ask():
         try:
-            got.append(server.client(timeout=30).value("wait 20000"))
+            got.append(server.client(timeout=30).value("outlast 20000"))
         except Refused as e:
             got.append((e.status, e.code))
 
     t = threading.Thread(target=ask)
     t.start()
-    time.sleep(0.4)
+    wait_until_held(server, "running")
     code, took = server.stop(how)
     t.join()
     # It gets 2 seconds to finish, and would have taken 20.
-    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 8, f"got {got}, exit {code} after {took:.1f} s")
+    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 15, f"got {got}, exit {code} after {took:.1f} s")
 
 
 def stop_twice(server, ann):
@@ -1345,7 +1352,7 @@ SLOW_ATTACKS = [
     ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
     ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
-    ("a log with every request", log_has_everything, {}, 1),
+    ("a log with every request", log_has_everything, {"idle_time_ms": 60_000}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),

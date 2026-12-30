@@ -38,7 +38,7 @@ test "repeats: an error marks the earliest one" {
     // Two names come up twice in a long list. `d` is the first to come up again.
     let list = "k, d, a, b, c, d, e, f, g, h, i, j, k"
     let at = problem("alter table T add unique ($list)")
-    assert at.code == .DuplicateName && at.start == 41 && at.text == "d"
+    assert at.code == .FieldTwice && at.start == 41 && at.text == "d"
     let headings = problem("select $list from T")
     assert headings.code == .DuplicateHeading && headings.start == 22 && headings.text == "d"
 }

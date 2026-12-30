@@ -1,0 +1,147 @@
+/// Puts routes together by following links back, in the promised order.
+namespace hemolith.graph
+
+/// What the links back describe.
+@derive(Copy, Eq)
+priv enum Shape {
+    /// Cheapest routes to the anchor, which is node 0. Reaching it is an answer, and a route may
+    /// then go on through the anchor's own free links and reach it again.
+    Best,
+    /// Cheapest routes from the anchor back to itself in a two-way table, when they cost
+    /// something. They end the first time they reach node 0, and can't end on the link they
+    /// began with.
+    Round,
+    /// Routes of an exact length. Nodes below `goals` are the far end, and every link has to be
+    /// checked for being used already.
+    Exact,
+}
+
+/// A depth-first walk along links back.
+priv struct Unwind {
+    /// The next link to try at each depth, with `FLAG` added if the step that led there is in the
+    /// used links.
+    priv frames: Vec<u32>,
+    priv shape: Shape,
+    priv goals: u32,
+    /// The first link followed, for `Round`.
+    priv began: u64,
+    priv scratch: Vec<Back>,
+    priv queue: Vec<u32>,
+    /// `marks[node]` is `mark` if this dead-end check has seen the node.
+    priv marks: Vec<u32>,
+    priv mark: u32,
+}
+
+priv fn new_unwind() -> Unwind {
+    Unwind { frames: [], shape: .Best, goals: 0, began: 0, scratch: [], queue: [], marks: [], mark: 0 }
+}
+
+/// Gets ready to list the routes from `node`. A route has at least one step, even if `node` is
+/// the anchor.
+priv fn start_unwind(mut u: Unwind, mut nodes: Nodes, node: u32, shape: Shape, goals: u32, backwards: bool, mut kit: Kit) fails { Stop } {
+    u.shape = shape
+    u.goals = goals
+    clear_used(mut kit.used)
+    start_route(mut kit.route, nodes.rows[node.to_u64()], backwards, mut kit.meter)?
+    u.frames.clear()
+    make_room(mut kit.meter, mut u.frames, 1)?
+    let first = first_back(mut nodes, node, mut u.scratch, mut kit.meter)?
+    u.frames.push(first)
+}
+
+/// Moves `kit.route` to the next route. Returns false when there are no more.
+priv fn next_route(mut u: Unwind, mut nodes: Nodes, mut kit: Kit) -> bool fails { Stop } {
+    while u.frames.len() > 0 {
+        let depth = u.frames.len()
+        let frame = u.frames[depth - 1]
+        if (frame & NONE) == NONE {
+            u.frames.truncate(depth - 1)
+            pop_step(mut kit.route)
+            if (frame & FLAG) != 0 { pop_used(mut kit.used, mut kit.meter)? }
+            continue
+        }
+        spend(mut kit.meter, 1)?
+        let back = nodes.backs[(frame & NONE).to_u64()]
+        u.frames[depth - 1] = back.next | (frame & FLAG)
+        let toward = back.toward & NONE
+        let checked = back.toward & FLAG
+        if checked != 0 && is_used(kit.used, back.link, mut kit.meter)? { continue }
+        if u.shape == .Round {
+            if depth == 1 { u.began = back.link }
+            // A loop at the anchor is a whole route, so it may end on the link it began with.
+            let whole = depth == 1 && toward == 0
+            if !whole && !can_end(nodes, back, u.began) { continue }
+        }
+        let done = if u.shape == .Exact { toward < u.goals } else { toward == 0 }
+        if checked != 0 {
+            push_used(mut kit.used, back.link, mut kit.meter)?
+            if !done && u.shape != .Exact && !has_way_out(mut u, nodes, toward, mut kit)? {
+                pop_used(mut kit.used, mut kit.meter)?
+                continue
+            }
+        }
+        push_step(mut kit.route, back.link, nodes.rows[toward.to_u64()], mut kit.meter)?
+        make_room(mut kit.meter, mut u.frames, 1)?
+        if done && u.shape == .Round {
+            u.frames.push(NONE | checked)
+        } else {
+            let first = first_back(mut nodes, toward, mut u.scratch, mut kit.meter)?
+            u.frames.push(first | checked)
+        }
+        if done { return true }
+    }
+    false
+}
+
+/// Whether a round trip that began with `began` can still end after following `back`.
+@inline
+priv fn can_end(nodes: Nodes, back: Back, began: u64) -> bool {
+    let toward = back.toward & NONE
+    if toward == 0 { back.link != began } else { has_other(nodes.firsts[toward.to_u64()], began) }
+}
+
+/// Whether a route that has just reached `node` by a free link can still get to the anchor.
+///
+/// Rows joined by free links can form rings, so links already used can cut off the only way out.
+/// Without this check, a walk could try every way round a tangle that leads nowhere.
+priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> bool fails { Stop } {
+    start_marks(mut u, nodes.rows.len(), mut kit.meter)?
+    u.queue.clear()
+    make_room(mut kit.meter, mut u.queue, 1)?
+    u.queue.push(node)
+    u.marks[node.to_u64()] = u.mark
+    let next: u64 = 0
+    while next < u.queue.len() {
+        let at = nodes.heads[u.queue[next].to_u64()] & NONE
+        next = next + 1
+        while at != NONE {
+            spend(mut kit.meter, 1)?
+            let back = nodes.backs[at.to_u64()]
+            at = back.next
+            if u.shape == .Round && !can_end(nodes, back, u.began) { continue }
+            // A link with a cost leads to rows that no route has been through yet.
+            if (back.toward & FLAG) == 0 { return true }
+            if is_used(kit.used, back.link, mut kit.meter)? { continue }
+            let toward = back.toward & NONE
+            if toward == 0 { return true }
+            if u.marks[toward.to_u64()] == u.mark { continue }
+            u.marks[toward.to_u64()] = u.mark
+            make_room(mut kit.meter, mut u.queue, 1)?
+            u.queue.push(toward)
+        }
+    }
+    false
+}
+
+/// Makes every node unmarked.
+priv fn start_marks(mut u: Unwind, count: u64, mut meter: Meter) fails { Stop } {
+    if u.mark == std.u32.MAX {
+        for mark in mut u.marks { mark = 0 }
+        u.mark = 0
+    }
+    u.mark = u.mark + 1
+    if u.marks.len() < count {
+        make_room(mut meter, mut u.marks, count - u.marks.len())?
+        for _ in u.marks.len()..count { u.marks.push(0) }
+    }
+}

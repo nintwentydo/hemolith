@@ -1,6 +1,7 @@
 """The generator and the SQL translator: that they notice mistakes, and don't make up any."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +23,7 @@ from conformance import generate, mutants
 from conformance.compare import Loose
 from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
-from conformance.reader import Reader
+from conformance.reader import Reader, known_codes
 from conformance.reference import text as t
 from conformance.reference.evaluate import Ranked
 from conformance.tests.liar import LIES, TRUE
@@ -91,6 +93,52 @@ class Translating(unittest.TestCase):
             with self.subTest(text), self.assertRaises(Disagree):
                 sql(text)
 
+    def test_a_group_key_can_start_a_longer_condition(self):
+        """Only shop 2 has no cost and a parent. The brackets change nothing."""
+        key = "cost is null and parent is not null"
+        for longer in (f"{key} and count(*) > 0", f"({key}) and count(*) > 0", f"cost is null and (parent is not null and count(*) > 0)"):
+            self.assertEqual(self.ask(f"select {longer} as x, count(*) as n from Shop group by {key} order by n"), [(1, 1), (0, 2)])
+        with self.assertRaises(Disagree):
+            sql(f"select parent is not null and cost is null and count(*) > 0 as x from Shop group by {key}")
+
+    def test_a_key_is_the_same_whatever_its_inner_rows_are_called(self):
+        """Shop 1 costs 5, shop 2 has no cost, and shop 3 costs -2. So there is a shop that costs 5, and none that costs 6."""
+        here = "exists(Shop as {0} where {0}.cost = 5)"
+        for word, row_2 in [("and", 1), ("or", 1)]:
+            key = f"cost is null {word} " + here.format("q")
+            for x in (here.format("p"), here.format("q"), "exists(Shop where cost = 5)"):
+                for longer in (f"cost is null {word} {x} {word} count(*) > {'0' if word == 'and' else '9'}", f"cost is null {word} {x}"):
+                    with self.subTest(longer):
+                        found = self.ask(f"select {longer} as x, count(*) as n from Shop group by {key} order by n")
+                        self.assertEqual(found, [(1, 1), (0, 2)] if word == "and" else [(1, 3)])
+        sums = self.ask("select cost + count(Shop as p where p.cost = 5) + 1 as x from Shop where cost > -9 group by cost + count(Shop as q where q.cost = 5) order by x")
+        self.assertEqual(sums, [(0,), (7,)])
+
+    def test_another_row_inside_a_key_makes_another_key(self):
+        """A trip has a field called src, so there `src` is that field, whatever the row around it is called."""
+        for x, y in [("exists(Shop as p where p.cost = 5)", "exists(Shop as p where p.cost = 6)"),
+                     ("exists(Shop as p where p.cost = 5)", "exists(Trip as p where p.toll = 5)"),
+                     ("exists(Shop as src where exists(Trip where src.cost = 5))", "exists(Shop as q where exists(Trip where q.cost = 5))"),
+                     ("exists(Shop as p where exists(Shop as q where p.cost = 5))", "exists(Shop as p where exists(Shop as q where q.cost = 5))"),
+                     ("exists(Shop as p where exists(Shop as q where p.cost = 5))", "exists(Shop as q where exists(Shop as p where p.cost = 5))")]:
+            for a, b in ((x, y), (y, x)):
+                for more in ("", " and count(*) > 0"):
+                    with self.subTest(a + more, key=b), self.assertRaises(Disagree):
+                        sql(f"select cost is null and {a}{more} as x from Shop group by cost is null and {b}")
+        found = self.ask("select cost is null and exists(Shop as p where exists(Trip where src.cost = 5)) and count(*) > 0 as x, count(*) as n "
+                         "from Shop group by cost is null and exists(Shop as src where exists(Trip where src.cost = 5)) order by n")
+        self.assertEqual(found, [(1, 1), (0, 2)])
+
+    def test_an_index_and_a_typed_id_change_nothing(self):
+        plain, more = tables_from(SCHEMA), tables_from(SCHEMA + "; create index on Shop (cost); create index by_toll on Trip (toll, src)")
+        self.assertEqual(plain, more)
+        for of in ("id", "parent", "parent.id"):        # Shop 1 is only the parent of 2.
+            found = self.ask(f"select name from Shop where {of} = uuid '{generate.row_id(1).upper()}'")
+            self.assertEqual(found, [("B",)] if of == "id" else [("a",)])
+        lower, upper = generate.row_id(10), generate.row_id(10).upper()
+        self.assertEqual(self.ask(f"select uuid '{upper}' as x, uuid '{upper}' = uuid '{lower}' as same from Shop limit 1"), [(lower, 1)])
+        self.assertEqual(sql(f"select uuid '{upper}' as x from Shop").types, ("id",))
+
     def test_routes(self):
         self.assertEqual(self.ask("select start.name as a, end.name as b, hops from reachable(Trip) order by a, b"),
                          [("B", "B", 2), ("B", "a", 1), ("a", "B", 1), ("a", "a", 2)])
@@ -122,13 +170,15 @@ class Translating(unittest.TestCase):
 class Making(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.cases = []
-        for seed in (1, 2, 3, 4, 5):
-            maker = Maker(seed)
-            for n in range(120):
-                if n % 8 == 0:
-                    tables, rows = maker.data()
-                cls.cases.append(Case(tables, rows, maker.request(), maker.params))
+        cls.cases = [c for seed in (1, 2, 3, 4, 5) for c in cls.make(seed)]
+
+    @staticmethod
+    def make(seed):
+        maker = Maker(seed)
+        for n in range(120):
+            if n % 8 == 0:
+                tables, rows = maker.data()
+            yield Case(tables, rows, maker.request(), maker.params)
 
     def test_a_seed_gives_the_same_cases(self):
         again = Maker(1)
@@ -184,17 +234,80 @@ class Making(unittest.TestCase):
                           "count(distinct …)", "list(distinct …)", "order by in a list", "limit in a list",
                           "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
                           "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
-                          "enum default", "json default", "bytes default"} - used, set())
+                          "enum default", "json default", "bytes default", "date '…'", "time '…'", "timestamp '…'", "bytes '…'",
+                          "uuid '…'", "an exponent", "create index"} - used, set())
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
-        for seed in range(80):
-            for table in Maker(seed).data()[0]:
+        for seed in range(200):
+            for table in (x for x in Maker(seed).data()[0] if isinstance(x, t.Create)):
                 alone |= {write(rule) for rule, _ in table.checks}
                 beside |= {write(rule) for f in table.fields for rule, _ in f.checks if f.name == "toll"}
         ways = {"toll >= 0", "toll > -1", "0 <= toll", "-1 < toll", "toll != 4 and 0 <= toll"}
         self.assertEqual(beside, ways)
         self.assertTrue(alone & ways)       # The same rules, written on their own.
+
+    def test_a_sort_never_reads_a_heading_in_place_of_a_field(self):
+        """Here `size` is `cost + 1`, so `size + 1` isn't the field any more. `cost` still is, and so is `size` before a dot."""
+        size, cost = map(generate.name, ["size", "cost"])
+
+        def add(a, n):
+            return t.Arithmetic(0, 0, a, (("+", generate.lit("number", n)),))
+        columns = [t.Column(add(cost, "1"), "size", 0), t.Column(cost, "cost", 0)]
+        keys = [size, cost, add(size, "1"), add(cost, "2"), generate.dot(size, "cost")]
+        self.assertEqual(list(map(write, generate.steady_keys(keys, columns, []))), ["size", "cost", "cost + 2", "size.cost"])
+        self.assertEqual(list(map(write, generate.steady_keys(keys, columns, [add(cost, "2")]))), ["size", "cost", "size.cost"])
+
+    def test_brackets_that_change_nothing_turn_up(self):
+        """Then two programs, or a program and SQL, have to agree about them."""
+        plain = [replace(c, request=generate.joined(c.request)) for c in self.cases]
+        self.assertGreater(sum(c.text != p.text for c, p in zip(self.cases, plain)), 5)
+        self.assertEqual([p.text for p in plain], [p.text for p in (replace(c, request=tuple(t.parse(c.text))) for c in self.cases)])
+
+    def test_a_mistake_in_how_the_parser_drops_brackets_is_noticed(self):
+        """Every tree here is made by hand, so the parser can't have changed it first."""
+        a, b, c = map(generate.name, "abc")
+
+        def logic(word, *parts):
+            return t.Logic(0, 0, word, parts)
+
+        def add(first, *rest):
+            return t.Arithmetic(0, 0, first, rest)
+        keep, flat = lambda word, parts: tuple(parts), lambda word, parts: tuple(q for p in parts for q in getattr(p, "parts", (p,)))
+        keep_sum = lambda first, rest: (first, rest)
+        for helper, wrong, tree in [
+            ("one_run", keep, logic("and", logic("and", a, b), c)), ("one_run", keep, logic("or", a, logic("or", b, c))),
+            ("one_run", flat, logic("and", logic("or", a, b), c)), ("one_run", lambda word, parts: tuple(parts)[:2], logic("and", a, b, c)),
+            ("one_sum", keep_sum, add(add(a, ("-", b)), ("-", c))), ("one_sum", keep_sum, add(add(a, ("*", b)), ("/", c))),
+            ("one_sum", lambda first, rest: (first, rest[:1]), add(a, ("-", b), ("-", c))),
+        ]:
+            made = Case((), {}, (t.Select(0, 0, False, (t.Column(tree, "x", 0),), t.Source(0, 0, "table", "T", 0), None, 0, None, (), None, (), None, None),), {})
+            with self.subTest(made.text):
+                read_back(made)
+                with mock.patch.object(t, helper, wrong), self.assertRaisesRegex(Different, "read as something else"):
+                    read_back(made)
+
+    def test_a_longer_condition_that_starts_with_a_key_turns_up(self):
+        def longer(s):
+            keys = [write(k) for k in getattr(s, "group", ()) if not isinstance(k, (t.Name, t.Dot))]
+            return any(isinstance(c.value, t.Logic) and write(c.value.parts[0]) in keys for c in s.columns) if keys else False
+        self.assertTrue(any(longer(s) for c in self.cases for s in c.request))
+
+    def test_a_longer_run_with_the_same_word_as_its_key_turns_up(self):
+        """As in `a and b and count(*) > 1`, grouped by `a and b`. It's written with brackets and without. Each of the four
+        comes about twice in 600 requests, so this makes up to 3,600 and stops once it has seen them all."""
+        found, wanted = set(), {("and", True), ("and", False), ("or", True), ("or", False)}
+        for c in itertools.chain(self.cases, *map(self.make, range(6, 31))):
+            for written, read in zip(c.request, t.parse(c.text)):
+                for key in getattr(read, "group", ()):
+                    for before, after in zip(written.columns, read.columns):
+                        run = after.value
+                        if isinstance(key, t.Logic) and isinstance(run, t.Logic) and key.word == run.word and len(key.parts) < len(run.parts):
+                            if write(replace(run, parts=run.parts[:len(key.parts)])) == write(key):
+                                found.add((key.word, write(generate.joined(before.value.parts[0])) == write(key)))
+            if found == wanted:
+                break
+        self.assertEqual(found, wanted)
 
     def test_a_longer_sum_that_starts_with_a_key_turns_up(self):
         def longer(s):
@@ -318,6 +431,16 @@ class Noticing(unittest.TestCase):
                       lambda b: 5, lambda b: "x", lambda b: {"table": "Trip"}, lambda b: True, lambda b: [5, None], lambda b: [[b]]):
             self.assertIn("rows in the way", reply(wrong) or "nothing")
 
+    def test_a_blocked_delete_has_its_blockers_even_as_another_reason(self):
+        """The reference divides by 0 here. A program may have seen something else first, but it still has to say it whole."""
+        for blockers, wrong in [([{"table": "Trip", "field": "src", "count": 2}], False), (None, True), ([], True), ([1], True), ("Trip", True),
+                                ([{"table": "Trip", "field": "src"}], True), ([{"table": "Trip", "field": "src", "count": True}], True)]:
+            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing")
+            self.addCleanup(checks.close)
+            error = {"code": "delete_blocked"} | ({} if blockers is None else {"blockers": blockers})
+            checks.program.ask = lambda *_: {"error": error}
+            self.assertEqual("rows in the way" in (self.differs(checks, case("select 1 / 0 as x from Shop")) or ""), wrong, blockers)
+
     def test_an_answer_has_nothing_beside_it(self):
         for lie, word in [("says-more", "partial"), ("warns", "warnings"), ("null-error", "with a code")]:
             checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}")
@@ -364,11 +487,43 @@ class Noticing(unittest.TestCase):
             ("select 1 / 0 as x from Shop", {"divide_by_zero": "unknown_field"}, True),
             ("select nothing from Shop", {"unknown_field": "unknown_table"}, True),
             ("select nothing from Shop", {"unknown_field": "inexact"}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": "long_name"}, True),
+            ("select nothing from Shop", {"unknown_field": ["syntax", "unknown_field"]}, False),
+            ("select nothing from Shop", {"unknown_field": ["syntax", "unknown_table"]}, True),
+            ("select nothing from Shop", {"unknown_field": ["syntax", "inexact"]}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "divide_by_zero"]}, False),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "inexact"]}, False),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "unknown_field"]}, True),
+            # If it can only mean delete_blocked, it has to say what's in the way.
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": "delete_blocked"}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["delete_blocked", "delete_blocked"]}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "delete_blocked"]}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["inexact", "delete_blocked"]}, False),
         ]:
             with self.subTest(text, codes=codes):
                 checks = Checks(program, codes=codes)
                 self.addCleanup(checks.close)
                 self.assertEqual(bool(self.differs(checks, case(text))), wrong)
+
+    def test_it_counts_refusals_that_needed_a_list(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "codes.json"
+            path.write_text(json.dumps({"syntax": sorted(known_codes())}))
+            code, out = self.run_against("wrong-code", "--count", "60", "--codes", str(path))
+            self.assertEqual(code, 0, out)
+            self.assertRegex(out, r"\n  \d+ refused with syntax, which --codes also lets mean (?!syntax)\w+\n")
+            path.write_text('{"syntax": ["nope"]}')
+            code, out = self.run_against("wrong-code", "--count", "1", "--codes", str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("Can't use the codes", out)
+
+    def test_it_says_when_another_reason_needed_a_list(self):
+        for codes, said in [({"divide_by_zero": "inexact"}, "refused for another reason"),
+                            ({"divide_by_zero": ["syntax", "inexact"]},
+                             "refused for another reason, with divide_by_zero, which --codes gives several meanings")]:
+            checks, broken = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing", codes=codes), case("select 1 / 0 as x from Shop")
+            self.addCleanup(checks.close)
+            self.assertEqual(checks.compare_program(broken, checks.ask(broken)), said)
 
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()

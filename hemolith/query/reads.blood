@@ -27,12 +27,14 @@ priv fn select(mut p: Parser) -> Select fails { Stop } {
 priv fn select_columns(mut p: Parser) -> Vec<Column> fails { Stop } {
     let columns: Vec<Column> = Vec.with_capacity(4)
     while true {
+        let first = p.at
         let value = any_expression(mut p)?
+        let text: Option<str> = if at_word(p, .As) { .None } else { heading_text(p, value, first) }
         let alias: Option<Name> = if eat_word(mut p, .As) { .Some(name(mut p, "a heading")?) } else { .None }
-        columns.push(Column { value, alias })
+        columns.push(Column { value, alias, text })
         if !eat(mut p, .Comma) { break }
     }
-    columns
+    snug(move columns)
 }
 
 priv fn group_by(mut p: Parser) -> ExprList fails { Stop } {

@@ -31,9 +31,9 @@ def text(value):
 
 
 def run_of(op, x):
-    """Operands of a run of and or or. Only a run on the left joins, as (a and b) and c does."""
+    """Operands of a run of and or or. Brackets inside one change nothing, so a and (b and c) is a run of three."""
     if x[0] == 'binary' and x[1] == op:
-        return run_of(op, x[2]) + [x[3]]
+        return run_of(op, x[2]) + run_of(op, x[3])
     return [x]
 
 
