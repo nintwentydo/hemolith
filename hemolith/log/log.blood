@@ -1,2 +1,447 @@
-/// The log a save reaches before anything else, and reading it back after a crash.
+/// The log a save reaches before anything else, and reading it back after a crash. README.md has the order to use it in.
+///
+/// Only one caller at a time works on the files, and `State` says whose turn it is. A turn writes a batch of records and flushes
+/// it, writes a note, makes the file bigger, or switches files. Nobody holds the lock while a turn's file work runs.
 namespace hemolith.log
+
+/// The caller keeps this in its root. The root has to hold everything up to and including record `number`.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub generation: u64, pub number: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The files don't add up, starting at this block of `log0` or `log1`.
+    Damaged { file: u64, block: u64 },
+    /// The caller's own mark can't be right.
+    BadMark,
+    /// Another version of Hemolith wrote this log.
+    OtherVersion { version: u64 },
+    /// `start` was called before `next` had handed over every record.
+    NotAllRead,
+    /// A write or flush failed, or a new root couldn't be made safe. The log has to be opened again.
+    Stopped,
+    /// There's no room on the disk for this record. The log carries on, and the caller should free some space and switch files.
+    DiskFull,
+    EmptyRecord,
+    RecordTooLarge,
+    /// No record has this number yet.
+    NoSuchRecord,
+    /// The last switch hasn't finished.
+    StillSwitching,
+}
+
+/// A short name for each error that won't change, for passing on to an app.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Damaged { .. } => "log_damaged",
+        .BadMark => "log_bad_mark",
+        .OtherVersion { .. } => "log_other_version",
+        .NotAllRead => "log_not_all_read",
+        .Stopped => "log_stopped",
+        .DiskFull => "disk_full",
+        .EmptyRecord => "record_empty",
+        .RecordTooLarge => "record_too_large",
+        .NoSuchRecord => "log_no_such_record",
+        .StillSwitching => "log_still_switching",
+    }
+}
+
+/// All in bytes. The defaults are 16 MB, 16 MB, 2 MB and 64 MB.
+@derive(Copy)
+pub struct Options {
+    /// How big each file starts.
+    pub first_size: u64 = 16_777_216,
+    /// How much a file grows by when it runs out.
+    pub step: u64 = 16_777_216,
+    /// How much of each file only `append_freeing` can use.
+    pub kept_back: u64 = 2_097_152,
+    /// How much can wait in memory for a flush. `append` waits when there's more. One record can always go in alone.
+    pub pending_limit: u64 = 67_108_864,
+}
+
+priv struct Files { priv log0: std.os.Fd, priv log1: std.os.Fd }
+
+priv struct State {
+    /// Set once and for good.
+    priv stopped: bool,
+    priv why: Option<std.sys.IoError>,
+
+    /// The generation that new records go into.
+    priv generation: u64,
+    priv base: u64,
+    priv previous_blocks: u64,
+    /// The place for the next block, and how many before it are flushed.
+    priv next_block: u64,
+    priv safe_blocks: u64,
+    priv root: u64,
+    /// The newest record and root that a note has said are safe.
+    priv said: u64,
+    priv said_root: u64,
+    priv switching: bool,
+    /// How many blocks of each file are filled with zeros and flushed.
+    priv size0: u64,
+    priv size1: u64,
+    /// The disk had no room for the current file to be this many blocks. Trying takes the last free space from everyone else, so
+    /// nothing tries that size again until a switch.
+    priv no_room_for: u64,
+
+    /// Records that no turn has taken yet.
+    priv pending: std.bytes.Bytes,
+    /// The newest number given out, the newest the running turn will make safe, and the newest that's safe.
+    priv last: u64,
+    priv taken: u64,
+    priv safe: u64,
+
+    /// Somebody has the turn.
+    priv busy: bool,
+    /// Somebody is waiting on `now` and will look again as soon as it opens. Everyone after them can wait on `next`, because that
+    /// one either takes the next turn or wakes them.
+    priv led: bool,
+    /// Opens when the running turn ends.
+    priv now: std.sync.Shared<std.sync.Latch>,
+    /// Opens when the turn after that ends.
+    priv next: std.sync.Shared<std.sync.Latch>,
+}
+
+pub struct Log {
+    /// Different for every open log in the program.
+    priv id: u64,
+    priv files: Files,
+    priv options: Options,
+    priv state: std.sync.Mutex<State>,
+}
+
+/// New records already go to the other file. `Log.finish` has to be next, on the same log.
+pub linear struct Switch { priv log: u64, priv mark: Mark }
+
+/// Everything up to this record is flushed, and has to be in the new root.
+pub fn Switch.covers(s: Switch) -> u64 { s.mark.number }
+
+/// One turn's blocks: a batch of records, or a note.
+priv struct Turn { priv header: Header, priv records: std.bytes.Bytes, priv last: u64, priv switched: bool }
+
+priv enum Step {
+    Done { number: u64 },
+    Refuse { error: Error },
+    /// Wait for this, then look again. Whoever `leads` has others behind them.
+    Wait { gate: std.sync.Shared<std.sync.Latch>, leads: bool },
+    Write { turn: Turn },
+    /// Make the file with this generation go from `size` blocks to `want`.
+    Grow { generation: u64, size: u64, want: u64 },
+}
+
+priv fn new_gate() -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(1)) }
+
+priv fn open_gate(move g: std.sync.Shared<std.sync.Latch>) {
+    g.with { l => l.count_down() }
+    std.sync.Shared.release(move g)
+}
+
+/// Cancelling the caller's task doesn't cut this short, so whoever is next to lead always does.
+priv fn wait_at(move g: std.sync.Shared<std.sync.Latch>) {
+    g.with { l => l.wait() }
+    std.sync.Shared.release(move g)
+}
+
+priv fn file_of(f: Files, generation: u64) -> view std.os.Fd from { f } { if generation % 2 == 0 { f.log0 } else { f.log1 } }
+
+/// Writes all of `bytes`, or fails.
+priv fn put(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wrote = std.sys.Fs.write_at(fd, at, bytes)?
+    if wrote != bytes.len { fail std.sys.io(.UnexpectedEof, "a log write stopped short") }
+}
+
+/// Fills blocks `from..to` with zeros, ready to be flushed. Saves into space that's already filled take about half as long.
+priv fn write_zeros(fd: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let zeros = Vec.filled<u8>(std.num.min(to - from, 256) * BLOCK, 0)
+    let at = from
+    while at < to {
+        let count = std.num.min(to - at, 256)
+        put(fd, at * BLOCK, zeros[0..count * BLOCK])?
+        at += count
+    }
+}
+
+/// `.Ordered` is `fdatasync` on Linux. Elsewhere it may only keep writes in order, which isn't enough.
+priv fn save_mode(linux: bool) -> std.os.SyncMode { if linux { .Ordered } else { .Stable } }
+
+/// Makes a turn's blocks safe. A file's size only changes in `create` and `run_grow`, and they always flush with `.Stable`.
+priv fn flush(fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }
+
+/// Linux's code for a disk quota that has run out, or macOS's. Blood has no name for it.
+priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
+
+/// Whether a write ran out of room. Never ask this about a flush. A flush that fails may have lost any block that was waiting for
+/// it, so whatever it says, the log has to stop.
+priv fn is_full(e: std.sys.IoError) -> bool { e.kind is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
+
+/// Anything over a terabyte is a mistake, and keeping under it means sums of sizes can't overflow.
+priv fn to_blocks(bytes: u64) -> u64 { (std.num.min(bytes, 1 << 40) + BLOCK - 1) / BLOCK }
+
+/// Enough for the note that opening writes, and one more block.
+priv const SMALLEST: u64 = 2
+
+priv fn first_blocks(o: Options) -> u64 { std.num.max(to_blocks(o.first_size), SMALLEST) }
+
+priv fn size_of(s: State) -> u64 { if s.generation % 2 == 0 { s.size0 } else { s.size1 } }
+
+/// Takes the turn. The caller must have seen that nobody has it.
+priv fn begin(mut s: State) {
+    s.busy = true
+    s.led = false
+    let next = std.mem.replace(mut s.next, new_gate())
+    std.sync.Shared.release(std.mem.replace(mut s.now, move next))
+}
+
+/// Somebody has the turn. The gate opens when it's worth looking again.
+priv fn line_up(mut s: State) -> Step {
+    if s.led { return .Wait { gate: s.next.share(), leads: false } }
+    s.led = true
+    .Wait { gate: s.now.share(), leads: true }
+}
+
+/// For a caller who was first in line and turned out not to need a turn. If nobody else has taken one, whoever is behind them has
+/// to look for themselves.
+priv fn pass_on(log: Log) {
+    let gate = log.state.with { mut s =>
+        if s.busy { Option<std.sync.Shared<std.sync.Latch>>.None }
+        else { Option<std.sync.Shared<std.sync.Latch>>.Some(std.mem.replace(mut s.next, new_gate())) }
+    }
+    if move gate is .Some(g) { open_gate(move g) }
+}
+
+/// The header for the next block, which also says what's safe so far.
+priv fn next_header(s: State, kind: Kind) -> Header {
+    Header { kind, used: 0, generation: s.generation, index: s.next_block, safe_blocks: s.safe_blocks, previous_blocks: s.previous_blocks, base: s.base, root: s.root }
+}
+
+/// Takes the turn, with everything that's pending as its batch.
+priv fn begin_flush(mut s: State) -> Turn {
+    begin(mut s)
+    let header = next_header(s, .Records)
+    s.next_block += blocks_for(s.pending.len())
+    s.taken = s.last
+    Turn { header, records: std.mem.take(mut s.pending), last: s.last, switched: false }
+}
+
+/// Lets the next caller have a turn, and wakes everyone this one served.
+priv fn end_turn(log: Log) {
+    open_gate(log.state.with { mut s => s.busy = false; s.now.share() })
+}
+
+/// Refuses everything from here on. Everyone who's waiting wakes up and hears it.
+priv fn stop(log: Log, why: Option<std.sys.IoError>) {
+    let (now, next) = log.state.with { mut s =>
+        if !s.stopped { s.why = why.clone() }
+        s.stopped = true
+        (s.now.share(), s.next.share())
+    }
+    open_gate(move now)
+    open_gate(move next)
+}
+
+/// Writes a turn's blocks, and flushes them unless they're a note. What came of it is in the state, where the caller looks next.
+priv fn run_turn(log: Log, move t: Turn) needs { std.sys.Fs } {
+    let note = t.header.kind == .Note
+    let failed = try {
+        let fd = file_of(log.files, t.header.generation)
+        if note || !t.records.is_empty() { put(fd, t.header.index * BLOCK, build_blocks(t.header, t.records.view_of()).view_of())? }
+        if !t.records.is_empty() { flush(fd)? }
+        Option<std.sys.IoError>.None
+    } catch { e => .Some(e) }
+    // Never flush again after a failure. Linux forgets the blocks it couldn't write, so a second try looks fine and isn't.
+    if failed.is_some() { stop(log, failed) }
+    log.state.with { mut s =>
+        // If this failed, or something else stopped the log meanwhile, nobody looks at these again.
+        if !note {
+            s.safe = t.last
+            if !t.switched { s.safe_blocks = t.header.index + blocks_for(t.records.len()) }
+        }
+    }
+    end_turn(log)
+}
+
+/// Makes a file bigger. False means the disk is full, and nothing changed.
+priv fn run_grow(log: Log, generation: u64, size: u64, want: u64) -> bool needs { std.sys.Fs } {
+    let fd = file_of(log.files, generation)
+    let full = false
+    let failed = try {
+        let wrote = try write_zeros(fd, size, want)
+        full = wrote is .Err(e) && is_full(e)
+        // A full disk gets back what this took, so the rest of the database can have it.
+        if full { std.sys.Fs.truncate(fd, size * BLOCK)? } else { wrote? }
+        std.sys.Fs.sync(fd, .Stable)?
+        Option<std.sys.IoError>.None
+    } catch { e => .Some(e) }
+    if failed.is_some() { stop(log, failed) }
+    log.state.with { mut s =>
+        if full { s.no_room_for = want } else if generation % 2 == 0 { s.size0 = want } else { s.size1 = want }
+    }
+    end_turn(log)
+    // If it stopped, the caller hears that when it looks again.
+    !full || failed.is_some()
+}
+
+/// Adds a record to the next batch and returns its number. It isn't safe until `wait` says so.
+///
+/// `time` is kept as it is and means nothing to the log. This usually only copies the bytes. It flushes or waits when too much is
+/// already pending, and makes the file bigger when it's full. After `DiskFull`, free some space and switch files.
+pub fn Log.append(log: Log, time: i64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { Error } { add(log, time, bytes, log.options.kept_back)? }
+
+/// `append`, for a record that lets the caller free space. It can use the part of the file that's kept back.
+pub fn Log.append_freeing(log: Log, time: i64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { Error } { add(log, time, bytes, 0)? }
+
+priv fn add(log: Log, time: i64, bytes: [u8], kept_back: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if bytes.len == 0 { fail Error.EmptyRecord }
+    if bytes.len > MAX_RECORD { fail Error.RecordTooLarge }
+    let kept = to_blocks(kept_back)
+    take_turns(log) { mut s =>
+        let length = s.pending.len() + PREFIX + bytes.len
+        // The record, the rest of its last block, and a note after it. So a flush never needs space we don't have.
+        let want = s.next_block + blocks_for(length) + 1 + kept
+        let size = size_of(s)
+        if length > log.options.pending_limit && !s.pending.is_empty() {
+            if s.busy { line_up(mut s) } else { .Write { turn: begin_flush(mut s) } }
+        } else if want > size {
+            let by = std.num.max(to_blocks(log.options.step), 1)
+            let bigger = size + (want - size + by - 1) / by * by
+            if bigger >= s.no_room_for { .Refuse { error: .DiskFull } }
+            else if s.busy { line_up(mut s) }
+            else { begin(mut s); .Grow { generation: s.generation, size, want: bigger } }
+        } else {
+            s.last += 1
+            push_record(mut s.pending, s.last, time, bytes)
+            .Done { number: s.last }
+        }
+    }?
+}
+
+/// Looks at the state under the lock, does what that says, and looks again until it's done.
+priv fn take_turns(log: Log, look: (mut State) -> Step) -> u64 needs { std.sys.Fs } fails { Error } {
+    // Whether the last wait was at the front of the line, with no turn taken since.
+    let first = false
+    defer { if first { pass_on(log) } }
+    while true {
+        let step = log.state.with { mut s => if s.stopped { Step.Refuse { error: .Stopped } } else { look(mut s) } }
+        match move step {
+            .Done { number } => return number,
+            .Refuse { error } => fail error,
+            .Wait { gate, leads } => { first = leads; wait_at(move gate) },
+            // Taking the turn is what the others are waiting for.
+            .Write { turn } => { first = false; run_turn(log, move turn) },
+            .Grow { generation, size, want } => { first = false; if !run_grow(log, generation, size, want) { fail Error.DiskFull } },
+        }
+    }
+    0
+}
+
+/// Returns once this record and every one before it is safe.
+///
+/// If nobody is flushing, the caller flushes everything that's pending. Otherwise it waits, and one of the waiting callers does
+/// the next flush for all of them.
+pub fn Log.wait(log: Log, number: u64) needs { std.sys.Fs } fails { Error } {
+    let _ = take_turns(log) { mut s => wait_for(mut s, number) }?
+}
+
+priv fn wait_for(mut s: State, number: u64) -> Step {
+    if number == 0 || number > s.last { Step.Refuse { error: .NoSuchRecord } }
+    else if number <= s.safe { .Done { number } }
+    else if !s.busy { .Write { turn: begin_flush(mut s) } }
+    // The running turn only covers this record if it was there when the turn took its batch.
+    else if number <= s.taken { .Wait { gate: s.now.share(), leads: false } }
+    else { line_up(mut s) }
+}
+
+/// For when things go quiet. Says in the log that everything so far is safe, so that damage to the last flush can't pass for a
+/// power cut. It isn't flushed, because it's true even if it never reaches the disk. It does nothing if there's nothing new to
+/// say, or if the log is busy.
+pub fn Log.note(log: Log) needs { std.sys.Fs } fails { Error } {
+    let _ = take_turns(log) { mut s => say_it(mut s) }?
+}
+
+priv fn say_it(mut s: State) -> Step {
+    // Once this has written a note, there's nothing new to say until another flush or another root.
+    let nothing_new = s.said == s.safe && s.said_root == s.root
+    if s.busy || !s.pending.is_empty() || nothing_new || s.next_block >= size_of(s) { return .Done { number: 0 } }
+    begin(mut s)
+    let header = next_header(s, .Note)
+    s.said = s.safe
+    s.said_root = s.root
+    // `safe_blocks` doesn't count it until a flush covers it.
+    s.next_block += 1
+    .Write { turn: Turn { header, records: std.bytes.Bytes.new(), last: s.safe, switched: false } }
+}
+
+/// Flushes what's pending in this file, then sends new records to the other one, so that the caller can make a new root and let
+/// go of this file. Only one switch can run at a time.
+pub fn Log.switch(log: Log) -> Switch needs { std.sys.Fs } fails { Error } {
+    let mark: Option<Mark> = .None
+    let _ = take_turns(log) { mut s =>
+        if mark.is_some() { Step.Done { number: 0 } }
+        else if s.switching { .Refuse { error: .StillSwitching } }
+        else if s.busy { line_up(mut s) }
+        else {
+            let turn = Turn { switched: true, ..begin_flush(mut s) }
+            // Appends go to the other file from now on. Nothing is written there before this turn's flush is done.
+            s.previous_blocks = if turn.records.is_empty() { s.safe_blocks } else { s.next_block }
+            s.generation += 1
+            s.base = s.last
+            s.next_block = 0
+            s.safe_blocks = 0
+            s.switching = true
+            s.no_room_for = std.u64.MAX
+            mark = .Some(Mark { generation: s.generation, number: s.last })
+            .Write { turn }
+        }
+    }?
+    // `take_turns` only returns once the mark is set.
+    let .Some(m) = mark else { fail Error.Stopped }
+    Switch { log: log.id, mark: m }
+}
+
+/// Ends a switch. `make_safe` has to write a root that holds `mark` and everything `mark` covers, and flush it. Only if that works
+/// can the old file be used again. If it fails, the log stops. Appends and flushes carry on while it runs.
+///
+/// If the switch came from a different log, this log stops and `make_safe` isn't called. The other one still saves records, but it
+/// can't switch again until it has been opened again.
+pub fn Log.finish(log: Log, move switched: Switch, make_safe: Mark -> () from { make_safe } fails E) fails { Error, E } {
+    let Switch { log: from, mark } = move switched
+    // It would let go of the wrong file.
+    if from != log.id { stop(log, .None) }
+    if is_stopped(log) { fail Error.Stopped }
+    make_or_stop(log, mark, make_safe)?
+    let stopped = log.state.with { mut s =>
+        s.root = mark.generation
+        s.switching = false
+        s.stopped
+    }
+    if stopped { fail Error.Stopped }
+}
+
+priv fn is_stopped(log: Log) -> bool { log.state.with { mut s => s.stopped } }
+
+priv fn make_or_stop(log: Log, mark: Mark, make_safe: Mark -> () from { make_safe } fails E) fails { E } {
+    errdefer stop(log, .None)
+    make_safe(mark)?
+}
+
+/// How much of the current file is taken, in bytes, counting what's still pending.
+pub fn Log.used(log: Log) -> u64 { log.state.with { mut s => (s.next_block + blocks_for(s.pending.len())) * BLOCK } }
+
+/// What a write or flush said when it stopped the log. Nothing if the log is fine, or if a root couldn't be made safe.
+pub fn Log.why_stopped(log: Log) -> Option<std.sys.IoError> { log.state.with { mut s => s.why.clone() } }
+
+/// Closes the files. It doesn't flush, so a record nobody waited for may be gone.
+pub fn Log.close(move log: Log) needs { std.sys.Fs } {
+    let Log { files, state, .. } = move log
+    let State { now, next, .. } = std.sync.Mutex.into_inner(move state)
+    std.sync.Shared.release(move now)
+    std.sync.Shared.release(move next)
+    close_files(move files)
+}
+
+priv fn close_files(move files: Files) needs { std.sys.Fs } {
+    let Files { log0, log1 } = move files
+    std.sys.Fs.close_quiet(move log0)
+    std.sys.Fs.close_quiet(move log1)
+}

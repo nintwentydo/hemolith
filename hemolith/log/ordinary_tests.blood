@@ -1,0 +1,484 @@
+/// One example of each thing the log should do.
+namespace hemolith.log
+
+/// A log that has just been made and opened.
+priv fn fresh(mut a: App, options: Options) -> Log needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    new_folder(options)?
+    reopen(mut a, options)?
+}
+
+priv fn answer(r: Result<u64, Error>) -> str { match r { .Ok(n) => "$n", .Err(e) => e.code() } }
+
+priv fn waited(log: Log, number: u64) -> str needs { std.sys.Fs } { answer(try { log.wait(number)?; number }) }
+
+test "ordinary: records come back in order after closing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            for i in 0u64..12 { app_adds(mut a, log, SIZES[i], false)? }
+            app_waits(mut a, log, 12)?
+        }
+        come_back(mut a, small())?.close()
+        assert a.tried.len() == 12
+    }
+}
+
+test "ordinary: a log that takes more than one read comes back whole" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        // Opening reads 256 blocks at once, and this isn't a round number of those.
+        let options = Options { first_size: 300 * BLOCK, step: BLOCK, kept_back: 0, pending_limit: 5 * BLOCK }
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, options)?
+            defer log.close()
+            for _ in 0u64..280 { app_adds(mut a, log, ROOM - PREFIX, false)? }
+            app_waits(mut a, log, 280)?
+            assert Drive.size(1) == 300 * BLOCK
+        }
+        come_back(mut a, options)?.close()
+        assert a.tried.len() == 280
+    }
+}
+
+test "ordinary: the time is kept and never used" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let times = [5i64, std.i64.MIN, std.i64.MAX, -1, 0, 5]
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            for t in times { let _ = log.append(t, "x")? }
+            log.wait(6)?
+        }
+        let o = open("/db", newest_root()?.mark, small())?
+        defer o.close()
+        let back: Vec<i64> = Vec.new<i64>()
+        while o.next()? is .Some(r) { back.push(r.time) }
+        assert back == times.to_vec()
+    }
+}
+
+test "ordinary: one save is one write and one flush" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        app_adds(mut a, log, 300, false)?
+        app_adds(mut a, log, 300, false)?
+        let before = Drive.counts()
+        app_waits(mut a, log, 2)?
+        app_waits(mut a, log, 1)?
+        let after = Drive.counts()
+        assert before.edges == 0
+        assert after.writes == 1 && after.flushes == 1
+        // The faster flush is enough on Linux, because the file's size hasn't changed.
+        assert after.stable == (if std.os.linux() { 0 } else { 1 })
+    }
+}
+
+test "ordinary: a note is one write, no flush, and only when there's something to say" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        log.note()?
+        let quiet = Drive.counts().edges
+        app_adds(mut a, log, 300, false)?
+        log.note()?
+        let pending = Drive.counts().edges
+        app_waits(mut a, log, 1)?
+        // There's something to say now, but the next flush will say it.
+        app_adds(mut a, log, 300, false)?
+        log.note()?
+        let still_pending = Drive.counts().edges
+        app_waits(mut a, log, 2)?
+        log.note()?
+        log.note()?
+        let c = Drive.counts()
+        // It's in a block of its own, straight after the record's.
+        let block = read_block(Drive.bytes(1, false).view_of()[3 * BLOCK..4 * BLOCK])
+        app_switches(mut a, log, 0)?
+        log.note()?
+        assert quiet == 0 && pending == 0 && still_pending == 2
+        assert c.writes == 3 && c.flushes == 2
+        assert block is .Whole { header } && header.kind == .Note && header.safe_blocks == 3 && header.root == 3
+        // After a switch it also says the old file and the new root are safe.
+        let next = read_block(Drive.bytes(0, false).view_of()[0..BLOCK])
+        assert next is .Whole { header: h } && h.kind == .Note && h.previous_blocks == 3 && h.root == 4 && h.base == 2
+    }
+}
+
+test "ordinary: bad calls are refused and change nothing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        let huge = Vec.filled<u8>(MAX_RECORD + 1, 1)
+        assert answer(try log.append(0, "")) == "record_empty"
+        assert answer(try log.append(0, huge.view_of())) == "record_too_large"
+        assert waited(log, 1) == "log_no_such_record"
+        assert waited(log, 0) == "log_no_such_record"
+        assert waited(log, std.u64.MAX) == "log_no_such_record"
+        assert Drive.counts().edges == 0
+        app_adds(mut a, log, 1, false)?
+        assert waited(log, 2) == "log_no_such_record"
+        assert waited(log, 1) == "1"
+    }
+}
+
+test "ordinary: the longest record there can be" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let big = Vec.filled<u8>(MAX_RECORD, 7)
+        {
+            let log = fresh(mut a, Options {})?
+            defer log.close()
+            log.wait(log.append(1, big.view_of())?)?
+            log.wait(log.append(2, "after")?)?
+        }
+        let o = open("/db", newest_root()?.mark, Options {})?
+        defer o.close()
+        let first = o.next()?
+        let second = o.next()?
+        assert first is .Some(r) && r.bytes == big
+        assert second is .Some(s) && s.bytes == std.bytes.of_str("after")
+        assert o.next()? is .None
+    }
+}
+
+test "ordinary: starting needs every record read and a safe root" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 9000, false)?
+            app_waits(mut a, log, 1)?
+        }
+        let mark = newest_root()?.mark
+        let logs = (Drive.bytes(0, false), Drive.bytes(1, false))
+        let early = try { open("/db", mark, small())?.start() { m => app_root(a, m)? }?.close(); "started" } catch { std.sys.IoError { .. } => "disk", e => e.code() }
+        let unsafe_root = try {
+            come_back(mut a, small())?.start() { _ => fail broken("no root") }?.close()
+            "started"
+        } catch { std.sys.IoError { .. } => "disk", e => fail e }
+        assert early == "log_not_all_read"
+        assert unsafe_root == "disk"
+        assert logs == (Drive.bytes(0, false), Drive.bytes(1, false))
+        come_back(mut a, small())?.close()
+        assert a.tried.len() == 1
+    }
+}
+
+/// Everything there is to call, after the log has stopped.
+priv fn all_refused(log: Log) -> bool needs { std.sys.Fs } {
+    let switched = try { log.finish(log.switch()?) { _ => {} }?; "switched" } catch { e => e.code() }
+    let noted = try { log.note()?; "noted" } catch { e => e.code() }
+    [answer(try log.append(0, "x")), waited(log, 1), switched, noted] == ["log_stopped", "log_stopped", "log_stopped", "log_stopped"]
+}
+
+test "ordinary: a switch whose root isn't safe stops the log" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, 1)?
+            let old = Drive.bytes(1, false)
+            let failed = try { log.finish(log.switch()?) { _ => fail broken("no root") }?; "finished" } catch { std.sys.IoError { .. } => "disk", e => e.code() }
+            assert failed == "disk"
+            assert all_refused(log)
+            assert old == Drive.bytes(1, false)
+        }
+        come_back(mut a, small())?.close()
+        assert a.tried.len() == 1
+    }
+}
+
+test "ordinary: one switch at a time" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        app_adds(mut a, log, 300, false)?
+        let second = ""
+        log.finish(log.switch()?) { m =>
+            second = try { log.finish(log.switch()?) { _ => {} }?; "switched" } catch { e => e.code() }
+            app_root(a, m)?
+        }?
+        assert second == "log_still_switching"
+        app_switches(mut a, log, 0)?
+        app_switches(mut a, log, 0)?
+    }
+}
+
+test "ordinary: another version is refused by name" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        fresh(mut a, small())?.close()
+        let bytes = std.bytes.Bytes.from_vec(Drive.bytes(1, false))
+        bytes.put_u16_le(8, 2)
+        let sum = std.hash.crc32(bytes.view_range(4, BLOCK))
+        bytes.put_u32_le(0, sum)
+        Drive.replace(1, std.bytes.Bytes.into_vec(move bytes))
+        let got = try { come_back(mut a, small())?.close(); Option<Error>.None } catch { Wrong.WontOpen { error } => .Some(error), e => fail e }
+        assert got == .Some(Error.OtherVersion { version: 2 })
+    }
+}
+
+test "ordinary: making a log never goes over one that's there" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        fresh(mut a, small())?.close()
+        let made = try { create("/db", small()) { _ => {} }?; true } catch { std.sys.IoError { .. } => false }
+        assert !made
+    }
+}
+
+test "ordinary: how much is used" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        // Opening's note, then one block with a record that's still pending, then with exactly what fits, then one more byte.
+        let seen: Vec<u64> = [log.used()]
+        app_adds(mut a, log, 300, false)?
+        seen.push(log.used())
+        app_adds(mut a, log, ROOM - 2 * PREFIX - 300, false)?
+        seen.push(log.used())
+        app_adds(mut a, log, 1, false)?
+        seen.push(log.used())
+        app_waits(mut a, log, 3)?
+        log.note()?
+        seen.push(log.used())
+        app_switches(mut a, log, 0)?
+        seen.push(log.used())
+        assert seen == [BLOCK, 2 * BLOCK, 2 * BLOCK, 3 * BLOCK, 4 * BLOCK, 0]
+    }
+}
+
+test "ordinary: an append flushes what's waiting when there's too much of it" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        // Exactly the limit, then one more.
+        for _ in 0u64..2 { app_adds(mut a, log, 5 * BLOCK / 2 - PREFIX, false)? }
+        let before = (Drive.counts().flushes, log.state.with { mut s => s.safe })
+        app_adds(mut a, log, 1, false)?
+        let after = (Drive.counts().flushes, log.state.with { mut s => s.safe })
+        // One that's over the limit by itself still goes in, once nothing else is waiting.
+        app_adds(mut a, log, 9 * BLOCK, false)?
+        let alone = (Drive.counts().flushes, log.state.with { mut s => s.safe })
+        assert before == (0, 0) && after == (1, 2) && alone == (2, 3)
+        app_waits(mut a, log, 4)?
+        assert Drive.counts().flushes == 3
+    }
+}
+
+test "ordinary: the smallest sizes there can be still work" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let tiny = Options { first_size: 0, step: 0, kept_back: 0, pending_limit: 0 }
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, tiny)?
+            defer log.close()
+            assert Drive.size(0) == 2 * BLOCK && Drive.size(1) == 2 * BLOCK
+            for i in 0u64..12 { app_adds(mut a, log, SIZES[i], false)? }
+            app_waits(mut a, log, 12)?
+            app_switches(mut a, log, 3)?
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, a.tried.len())?
+        }
+        let all = a.tried.len()
+        come_back(mut a, tiny)?.close()
+        assert a.tried.len() == all
+    }
+}
+
+/// What opening says about the newest root, without starting.
+priv fn proven(mut a: App) -> bool needs { std.sys.Fs } fails { Wrong } {
+    let o = come_back(mut a, small())?
+    defer o.close()
+    o.root_proven()
+}
+
+test "ordinary: opening knows whether the log shows that the newest root is safe" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        new_folder(small())?
+        // The first root was written after the files, so nothing in them shows it.
+        assert !proven(mut a)?
+        let log = reopen(mut a, small())?
+        defer log.close()
+        app_adds(mut a, log, 300, false)?
+        app_waits(mut a, log, 1)?
+        assert proven(mut a)?
+        app_switches(mut a, log, 0)?
+        assert !proven(mut a)?
+        // Any block shows it, and a note will do.
+        log.note()?
+        assert proven(mut a)?
+    }
+}
+
+test "ordinary: starting writes one note that says where everything begins" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, 1)?
+        }
+        let log = reopen(mut a, small())?
+        defer log.close()
+        let first = read_block(Drive.bytes(1, true).view_of()[0..BLOCK])
+        assert first is .Whole { header } && header == Header { kind: .Note, used: 0, generation: 5, index: 0, safe_blocks: 0, previous_blocks: 0, base: 1, root: 5 }
+        // So there's nothing more to say yet.
+        Drive.set_faults(Faults {})
+        log.note()?
+        assert Drive.counts().writes == 0
+        // The first records say that note is safe, or damage to it would look like a power cut and lose them.
+        app_adds(mut a, log, 300, false)?
+        app_waits(mut a, log, 2)?
+        let second = read_block(Drive.bytes(1, true).view_of()[BLOCK..2 * BLOCK])
+        assert second is .Whole { header: h } && h == Header { kind: .Records, used: 300 + PREFIX, generation: 5, index: 1, safe_blocks: 1, previous_blocks: 0, base: 1, root: 5 }
+    }
+}
+
+test "ordinary: a note says each new root once, even after a switch with nothing to write" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        app_switches(mut a, log, 0)?
+        // The switch's own root is two writes and flushes away from the log's. Only count the log's.
+        let before = Drive.counts().writes
+        let roots: Vec<u64> = Vec.new<u64>()
+        log.finish(log.switch()?) { m =>
+            // Generation 4's root is safe, and no block says so yet, because the switch had nothing to write.
+            for _ in 0u64..2 { if (try log.note()).is_err() { fail broken("no note") } }
+            roots.push(Drive.counts().writes - before)
+            if read_block(Drive.bytes(1, false).view_of()[0..BLOCK]) is .Whole { header } { roots.push(header.root) }
+            app_root(a, m)?
+        }?
+        let after = Drive.counts().writes
+        for _ in 0u64..2 { log.note()? }
+        roots.push(Drive.counts().writes - after)
+        assert roots == [1, 4, 1]
+    }
+}
+
+/// A log with one record in it, partway through a switch.
+priv linear struct Halfway { priv log: Log, priv switched: Switch }
+
+priv fn halfway(mut a: App) -> Halfway needs { std.sys.Fs } fails { std.sys.IoError, Wrong, Error } {
+    let log = fresh(mut a, small())?
+    errdefer log.close()
+    app_adds(mut a, log, 300, false)?
+    let switched = log.switch()?
+    Halfway { log: move log, switched: move switched }
+}
+
+/// What finishing says, and whether it asked for a new root.
+priv fn finished(log: Log, move s: Switch) -> str {
+    let asked = false
+    let went = try { log.finish(move s) { _ => asked = true }?; "finished" } catch { e => e.code() }
+    "$went, ${if asked { "asked" } else { "didn't ask" }}"
+}
+
+/// Gives a second log the first one's switch, then its own. Says how each went, then how many records it still has.
+priv fn mixed_up(move other: Switch) -> str needs { std.sys.Fs } {
+    let b = new_app(1)
+    let made: Option<Halfway> = try halfway(mut b)
+    match move made {
+        .None => { let Switch { .. } = move other; "couldn't make the second log" },
+        .Some(h) => {
+            let Halfway { log: two, switched } = move h
+            // Only the log itself tells them apart.
+            let same = other.mark == switched.mark
+            let first = finished(two, move other)
+            let refused = all_refused(two)
+            let own = finished(two, move switched)
+            two.close()
+            let back: Option<()> = try comes_back(mut b)
+            "$same, $first, $refused, $own, ${if back.is_some() { b.tried.len() } else { 0 }}"
+        },
+    }
+}
+
+test "ordinary: a switch from another log stops this one, and the other can still save" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let Halfway { log: one, switched } = halfway(mut a)?
+        defer one.close()
+        let two = provide { std.sys.MemFs, DriveState, DiskFs } { mixed_up(move switched) }
+        assert two == "true, log_stopped, didn't ask, true, log_stopped, didn't ask, 1"
+        app_adds(mut a, one, 300, false)?
+        app_waits(mut a, one, 2)?
+        let again = try { one.finish(one.switch()?) { _ => {} }?; "switched" } catch { e => e.code() }
+        assert again == "log_still_switching"
+        comes_back(mut a)?
+        assert a.tried.len() == 2
+    }
+}
+
+/// A switch from a log that was made later, and is closed now.
+priv fn from_elsewhere() -> Option<Switch> needs { std.sys.Fs } {
+    let c = new_app(1)
+    let made: Option<Halfway> = try halfway(mut c)
+    match move made { .None => .None, .Some(h) => { let Halfway { log, switched } = move h; log.close(); .Some(move switched) } }
+}
+
+test "ordinary: a switch from a newer log stops this one too" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let Halfway { log: one, switched } = halfway(mut a)?
+        defer one.close()
+        let theirs = provide { std.sys.MemFs, DriveState, DiskFs } { from_elsewhere() }
+        let heard = match move theirs { .Some(s) => finished(one, move s), .None => "no other log" }
+        assert heard == "log_stopped, didn't ask"
+        assert finished(one, move switched) == "log_stopped, didn't ask"
+    }
+}
+
+test "ordinary: a note does nothing when the file is exactly full" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        app_adds(mut a, log, 300, false)?
+        log.finish(log.switch()?) { m =>
+            // Seven blocks of records, and a note in the last one.
+            for _ in 0u64..7 { if (try app_adds(mut a, log, ROOM - PREFIX, true)).is_err() { fail broken("no room") } }
+            if waited(log, 8) != "8" || (try log.note()).is_err() { fail broken("no note") }
+            app_root(a, m)?
+        }?
+        // The switch flushed the block with the record in it, after the first note.
+        assert read_block(Drive.bytes(0, false).view_of()[0..BLOCK]) is .Whole { header } && header.previous_blocks == 2 && header.base == 1
+        // The new root is safe, so there's something to say, and nowhere to say it.
+        assert log.used() == 8 * BLOCK
+        Drive.set_faults(Faults {})
+        log.note()?
+        assert Drive.counts().writes == 0 && log.used() == 8 * BLOCK
+        // The next append grows the file, and its flush says it.
+        app_adds(mut a, log, 1, false)?
+        app_waits(mut a, log, 9)?
+        assert Drive.size(0) == 14 * BLOCK
+        assert proven(mut a)?
+    }
+}
+
+test "ordinary: only Linux can flush without the file's size" {
+    // On macOS, `.Ordered` keeps writes in order and can still lose them.
+    assert save_mode(true) is .Ordered && save_mode(false) is .Stable
+}
