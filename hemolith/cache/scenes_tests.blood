@@ -1,0 +1,276 @@
+/// Small scenes with a reader or two and a writer, to be run in every order.
+///
+/// `World` is the store as the cache sees it: a file, and the newest version of each page. Pages go by short names, 0 to
+/// 4. Names 0 to 2 share a chain with each other and with the page number that empty frames hold. The rest don't.
+namespace hemolith.cache
+
+priv const NAMES: u64 = 5
+/// Version 0 is none.
+priv const VERSIONS: u64 = 3
+
+@derive(Copy, Eq, Show, std.Hash)
+enum Fault {
+    /// Part of one page and part of another.
+    Mixed,
+    /// An older page than the newest one there was when the read began.
+    Old,
+    /// The page couldn't be found anywhere.
+    Lost,
+    /// A page was found that isn't the one that was asked for.
+    Other,
+    /// The cache's own lists don't agree.
+    Lists,
+    /// Nobody could go on.
+    Stuck,
+}
+
+priv const FAULTS: u64 = 6
+fn Fault.number(f: Fault) -> u64 { match f { .Mixed => 0, .Old => 1, .Lost => 2, .Other => 3, .Lists => 4, .Stuck => 5 } }
+
+struct World {
+    numbers: Vec<u32>,
+    pages: Vec<hemolith.pages.PageWords>,
+    /// Every page gets the same checksum. Otherwise it's the version.
+    twins: bool,
+    /// The version of each page in the file, and the newest that `put` has finished with. 0 is none.
+    file: Vec<std.sync.Atomic<u64>>,
+    newest: Vec<std.sync.Atomic<u64>>,
+    faults: Vec<std.sync.Atomic<u64>>,
+}
+
+/// Page numbers that all belong in this chain.
+priv fn numbers_in(frames: Frames, chain: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n: u32 = 1
+    while out.len() < count { if frames.chain_of(n) == chain { out.push(n) }; n += 1 }
+    out
+}
+
+fn World.new(frames: u64, twins: bool) -> World fails { std.NotFound } {
+    let f = Frames.new(frames)
+    let chain = f.chain_of(NO_PAGE)
+    let numbers = numbers_in(f, chain, 3)
+    for n in numbers_in(f, (chain + 1) % f.chains.len(), 2) { numbers.push(n) }
+    let pages = Vec.with_capacity<hemolith.pages.PageWords>(NAMES * VERSIONS)
+    for n in numbers { for v in 0u64..VERSIONS { pages.push(page_words(n, v)?) } }
+    World {
+        numbers, pages, twins, file: [std.sync.Atomic.new<u64>(0) for _ in 0u64..NAMES],
+        newest: [std.sync.Atomic.new<u64>(0) for _ in 0u64..NAMES], faults: [std.sync.Atomic.new<u64>(0) for _ in 0u64..FAULTS],
+    }
+}
+
+fn World.reset(w: World) {
+    for i in 0u64..NAMES { w.file[i].store(0, .Relaxed); w.newest[i].store(0, .Relaxed) }
+    for i in 0u64..FAULTS { w.faults[i].store(0, .Relaxed) }
+}
+
+fn World.fault(w: World, f: Fault) { w.faults[f.number()].store(1, .Relaxed) }
+
+fn World.ref_of(w: World, name: u64, version: u64) -> hemolith.pages.PageRef {
+    hemolith.pages.PageRef { page: w.numbers[name], sum: if w.twins { 5 } else { version.to_u32() } }
+}
+
+fn World.page(w: World, name: u64, version: u64) -> hemolith.pages.PageView { w.pages[name * VERSIONS + version].as_view() }
+
+/// Reads five words, with a chance to be interrupted after the first.
+priv fn glance<S: Steps>(p: hemolith.pages.PageView, page: u32, steps: S, inside: () -> () from {}) -> Seen {
+    let version = p.word(0) ?? 0
+    inside()
+    steps.at(.Walking)
+    for i in [1u64, 511, 512, 1023] { if (p.word(i) ?? 0) != word_of(page, version, i) { return .Mixed } }
+    if p.word(0) != .Some(version) { return .Mixed }
+    .Whole { version }
+}
+
+/// Does what `hemolith.pages.read` does, with `World`'s file.
+fn World.read<S: Steps + std.Shareable>(w: World, r: Reader<S>, name: u64, inside: () -> () from {}) {
+    let floor = w.newest[name].load(.SeqCst)
+    // Nothing points to it yet, so nobody could ask.
+    if floor == 0 { return }
+    let at = w.ref_of(name, floor)
+    let seen = Seen.Nothing
+    let found = r.look(at) { p => seen = glance(p, at.page, r.cache.steps, inside) }
+    if !found {
+        r.cache.steps.at(.Walking)
+        let version = w.file[name].load(.SeqCst)
+        if version == 0 || w.ref_of(name, version) != at {
+            // Another `put` can have finished since we began. Then the store broke its promise, and an error is right.
+            if w.newest[name].load(.SeqCst) == floor { w.fault(.Lost) }
+            return
+        }
+        let page = w.page(name, version)
+        seen = glance(page, at.page, r.cache.steps) {}
+        r.cache.steps.at(.Walking)
+        r.keep(at, page)
+    }
+    match seen {
+        .Whole { version } => {
+            if version < floor { w.fault(.Old) }
+            if !w.twins && version != floor { w.fault(.Other) }
+        },
+        .Mixed | .Nothing => w.fault(.Mixed),
+    }
+}
+
+/// Puts a new version, without saving it. `.None` if there was no room.
+fn World.put<S: Steps + std.Shareable>(w: World, c: Cache<S>, name: u64, version: u64) -> Option<Ticket> {
+    let ticket = match try c.put(w.ref_of(name, version), w.page(name, version)) {
+        .Ok(ticket) => ticket,
+        .Err(.Full) => return .None,
+        .Err(_) => { w.fault(.Other); return .None },
+    }
+    w.newest[name].store(version, .SeqCst)
+    .Some(ticket)
+}
+
+/// Puts a new version, saves it to the file and says so.
+fn World.save<S: Steps + std.Shareable>(w: World, c: Cache<S>, name: u64, version: u64) {
+    if w.put(c, name, version) is .Some(ticket) {
+        w.file[name].store(version, .SeqCst)
+        let _ = c.written(ticket)
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Scene {
+    /// Two readers look at pages whose frames the writer needs.
+    Reuse,
+    /// The same, with one reader looking at a second page while it's looking at the first.
+    Nested,
+    /// The same, with both readers on one handle.
+    Shared,
+    /// The writer replaces the page that a reader is looking at, then needs more frames.
+    Replace,
+    /// A reader has missed a page and is reading the file while that page is put, saved and dropped.
+    LateKeep,
+    /// The same, but the new page isn't saved yet.
+    KeepOver,
+    /// Two readers miss the same page.
+    TwoKeeps,
+    /// A page that isn't in the file yet is looked for while its neighbours in the chain are dropped.
+    Unsaved,
+    /// The writer hears that an old version was saved after putting a newer one.
+    OldTicket,
+    /// A page is forgotten while a reader is looking at it.
+    Forget,
+    /// Somebody asks for exactly what an empty frame holds.
+    Empty,
+}
+
+fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared => 3, .Unsaved => 4, _ => 2 } }
+fn Scene.threads(s: Scene) -> u64 { match s { .Reuse | .Shared => 3, _ => 2 } }
+
+fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
+    match s {
+        .Reuse | .Nested | .Shared | .Empty => { w.save(c, 0, 1); w.save(c, 1, 1) },
+        .Replace | .Forget => w.save(c, 0, 1),
+        .LateKeep | .KeepOver | .TwoKeeps => { w.file[0].store(1, .Relaxed); w.newest[0].store(1, .Relaxed) },
+        .Unsaved => { let _ = w.put(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
+        .OldTicket => {},
+    }
+}
+
+/// What one thread does. The writer is always thread 0.
+fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
+    if me > 0 {
+        match s {
+            .Reuse | .Shared => w.read(r, me - 1) {},
+            .Nested => w.read(r, 0) { w.read(r, 1) {} },
+            .Empty => {
+                let any = false
+                let _ = r.look(hemolith.pages.PageRef { page: NO_PAGE, sum: std.u32.MAX }) { _ => any = true }
+                if any { w.fault(.Other) }
+            },
+            .Forget => {
+                let at = w.ref_of(0, 1)
+                let seen = Seen.Nothing
+                let found = r.look(at) { p => seen = glance(p, at.page, c.steps) {} }
+                if found && seen != (Seen.Whole { version: 1 }) { w.fault(.Mixed) }
+            },
+            _ => w.read(r, 0) {},
+        }
+        return
+    }
+    match s {
+        .Reuse | .Nested | .Shared | .Empty | .Unsaved => { w.save(c, 3, 1); w.save(c, 4, 1) },
+        .Replace | .LateKeep => { w.save(c, 0, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
+        .KeepOver => { let _ = w.put(c, 0, 2) },
+        .TwoKeeps => w.read(r, 0) {},
+        .OldTicket => {
+            let one = w.put(c, 0, 1)
+            w.file[0].store(1, .SeqCst)
+            let _ = w.put(c, 0, 2)
+            if one is .Some(ticket) { let _ = c.written(ticket) }
+            w.save(c, 3, 1)
+            w.save(c, 4, 1)
+        },
+        .Forget => {
+            c.forget(w.numbers[0])
+            w.newest[0].store(0, .SeqCst)
+            let found = r.look(w.ref_of(0, 1)) { _ => {} }
+            if found { w.fault(.Old) }
+            w.save(c, 3, 1)
+            w.save(c, 4, 1)
+        },
+    }
+}
+
+fn Scene.run(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
+    c.steps.wait_for_turn(me)
+    s.act(me, w, c, r)
+    c.steps.finish(me)
+}
+
+/// What happened over every order of one scene.
+priv struct Tally { orders: u64, bad: u64, faults: Vec<u64>, events: Vec<u64>, wrong: str }
+
+/// Runs a scene once, following the choices in the cache's `Turns`.
+priv fn one_order(s: Scene, w: World, c: Cache<Turns>, file: view std.os.Fd, mut tally: Tally) needs { std.tasks.Tasks } fails { Error } {
+    let first = c.open_seat()?
+    defer Seat.close(move first)
+    let second = c.open_seat()?
+    defer Seat.close(move second)
+    let third = c.open_seat()?
+    defer Seat.close(move third)
+    let readers = [first.reader(file), second.reader(file), if s == .Shared { second.reader(file) } else { third.reader(file) }]
+    let threads = s.threads()
+    s.set_up(w, c)
+    c.steps.reset(threads)
+    scope {
+        let writer = fork { s.run(0, w, c, readers[0]) }
+        let one = fork { s.run(1, w, c, readers[1]) }
+        let two = fork { if threads > 2 { s.run(2, w, c, readers[2]) } }
+        writer.join_ok()
+        one.join_ok()
+        two.join_ok()
+    }
+    c.steps.end()
+    if c.steps.is_stuck() { w.fault(.Stuck) }
+    let wrong = audit(c)
+    if wrong != "" { w.fault(.Lists); tally.wrong = wrong }
+    // Now that it's quiet, every page that was ever put has to be there in its newest version.
+    for name in 0u64..NAMES { if w.newest[name].load(.Relaxed) > 0 { w.read(readers[0], name) {} } }
+}
+
+/// Runs a scene in every order with up to `most` forced switches, and checks each one.
+priv fn every_order(s: Scene, most: u64, broken: Rule, announces: bool, twins: bool) -> Tally needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.NotFound, Error } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let w = World.new(s.frames(), twins)?
+    let t = Turns.new(most, broken, announces)
+    let tally = Tally { orders: 0, bad: 0, faults: Vec.filled<u64>(FAULTS, 0), events: Vec.filled<u64>(EVENTS, 0), wrong: "" }
+    while true {
+        w.reset()
+        let c = Cache.with_steps(move t, small(s.frames(), 3))?
+        try { one_order(s, w, c, file, mut tally)? } catch { e => { tally.wrong = "$e"; w.fault(.Lists) } }
+        t = c.into_steps()
+        tally.orders += 1
+        let bad = false
+        for i in 0u64..FAULTS { if w.faults[i].load(.Relaxed) > 0 { tally.faults[i] += 1; bad = true } }
+        for i in 0u64..EVENTS { if t.seen[i].load(.Relaxed) > 0 { tally.events[i] += 1; t.seen[i].store(0, .Relaxed) } }
+        if bad { tally.bad += 1 }
+        if t.is_stuck() || !t.advance() { break }
+    }
+    tally
+}

@@ -123,9 +123,13 @@ pub fn Cache.with_steps<S: Steps + std.Shareable>(move steps: S, config: Config)
 }
 
 /// Every seat has to be closed first, which Blood checks.
-pub fn Cache.close<S>(move c: Cache<S>) {
-    let Cache { books, .. } = move c
+pub fn Cache.close<S>(move c: Cache<S>) { let _ = c.into_steps() }
+
+/// Closes the cache and gives back what `with_steps` was given.
+fn Cache.into_steps<S>(move c: Cache<S>) -> S {
+    let Cache { steps, books, .. } = move c
     let _ = std.sync.Mutex.into_inner(move books)
+    steps
 }
 
 pub fn Cache.stats<S: Steps + std.Shareable>(c: Cache<S>) -> Stats {

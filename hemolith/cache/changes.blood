@@ -40,8 +40,9 @@ pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageR
             c.retire(mut b, at.page)
             b.spoil_notes(at.page)
             c.publish(f, pack(at))
-            b.place(f, if c.steps.skips(.HoldUnwritten) { .New } else { .Unwritten })
+            b.place(f, .Unwritten)
             b.frames[f.to_u64()].ticket = b.tickets
+            if c.steps.skips(.HoldUnwritten) { b.place(f, .New); b.unwritten -= 1 }
         }
         Ticket { page: at.page, n: b.tickets }
     }
@@ -102,11 +103,13 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
 
 /// Whether a page read from the file may go in memory. `current` is whether its number has been used again since.
 fn Cache.may_keep<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, current: bool, page: u32) -> bool {
-    if page == NO_PAGE || !current && !c.steps.skips(.RefuseLateKeep) { return false }
+    if page == NO_PAGE { return false }
     let f = c.frames.find(page)
+    if f != NONE && b.frames[f.to_u64()].place == .Unwritten { return c.steps.skips(.KeepUnwritten) }
+    if !current && !c.steps.skips(.RefuseLateKeep) { return false }
     if f == NONE { return true }
-    if b.frames[f.to_u64()].place != .Unwritten { b.twice += 1; return c.steps.skips(.OneCopy) }
-    c.steps.skips(.KeepUnwritten)
+    b.twice += 1
+    c.steps.skips(.OneCopy)
 }
 
 /// Finds a frame to refill and takes it off every list. `NONE` if everything is in use or unwritten.

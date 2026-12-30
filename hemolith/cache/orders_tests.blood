@@ -1,0 +1,134 @@
+/// Every order of every scene: nothing goes wrong, and each planted mistake does.
+///
+/// Run with `--show-output` to see how many orders there were, and how many of them caught each mistake.
+namespace hemolith.cache
+
+priv fn way(announces: bool) -> str { if announces { "announce" } else { "look then check" } }
+
+/// Runs a scene both ways, and checks that nothing goes wrong and that the events it's about really happened.
+priv fn all_right(s: Scene, most: u64, twins: bool, at_least: u64, announcing: [u64], checking: [u64])
+    needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
+    for announces in [true, false] {
+        let t = every_order(s, most, .None, announces, twins)?
+        let _ = dbg("$s, ${way(announces)}, up to $most switches: ${t.orders} orders, ${t.bad} wrong ${t.wrong}")
+        assert t.bad == 0
+        assert t.orders >= at_least
+        for e in if announces { announcing } else { checking } { assert t.events[e] > 0 }
+    }
+}
+
+/// Plants a mistake, and checks that this scene notices.
+priv fn caught(broken: Rule, s: Scene, most: u64, twins: bool, announces: bool, fault: Fault)
+    needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
+    let t = every_order(s, most, broken, announces, twins)?
+    let _ = dbg("$broken, $s, ${way(announces)}: ${t.bad} of ${t.orders} orders, ${t.faults[fault.number()]} of them $fault ${t.wrong}")
+    assert t.faults[fault.number()] > 0
+}
+
+// The numbers are from `event_of`: 1 went again, 2 pinned, 3 put back, 4 refused, 5 dropped, 6 filled.
+
+test "nothing goes wrong in any order: Reuse" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Reuse, 2, false, 500, [3, 5], [1, 5])? } }
+
+test "nothing goes wrong in any order: Nested" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Nested, 3, false, 500, [3, 5], [1, 5])? } }
+
+test "nothing goes wrong in any order: Shared" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Shared, 2, false, 500, [3, 5], [1, 5])? } }
+
+test "nothing goes wrong in any order: Replace" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Replace, 3, true, 500, [5, 6], [1, 6])? } }
+
+test "nothing goes wrong in any order: LateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.LateKeep, 3, true, 500, [4, 5], [4, 5])? } }
+
+test "nothing goes wrong in any order: KeepOver" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.KeepOver, 3, true, 200, [4, 6], [4, 6])? } }
+
+test "nothing goes wrong in any order: TwoKeeps" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.TwoKeeps, 3, false, 500, [4, 6], [4, 6])? } }
+
+test "nothing goes wrong in any order: Unsaved" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Unsaved, 3, false, 500, [2, 5], [2, 5])? } }
+
+test "nothing goes wrong in any order: OldTicket" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.OldTicket, 3, true, 20, [6], [6])? } }
+
+test "nothing goes wrong in any order: Forget" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Forget, 3, true, 200, [5], [1])? } }
+
+test "nothing goes wrong in any order: Empty" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Empty, 3, false, 20, [5], [5])? } }
+
+test "a planted mistake is noticed: CheckAfterLook" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.CheckAfterLook, .Reuse, 2, false, false, .Mixed)?
+} }
+
+test "a planted mistake is noticed: CheckAfterAnnounce" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.CheckAfterAnnounce, .Reuse, 2, false, true, .Mixed)?
+} }
+
+test "a planted mistake is noticed: AnnounceApart" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.AnnounceApart, .Nested, 3, false, true, .Mixed)?
+    caught(.AnnounceApart, .Shared, 2, false, true, .Mixed)?
+} }
+
+test "a planted mistake is noticed: ReadSeats" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.ReadSeats, .Reuse, 2, false, true, .Mixed)?
+} }
+
+test "a planted mistake is noticed: TakeOutFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.TakeOutFirst, .Reuse, 2, false, true, .Mixed)?
+} }
+
+test "a planted mistake is noticed: CompareChecksum" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.CompareChecksum, .Replace, 2, false, true, .Other)?
+    caught(.CompareChecksum, .Replace, 2, false, false, .Other)?
+} }
+
+test "a planted mistake is noticed: PutHidesTwin" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.PutHidesTwin, .Replace, 1, true, true, .Old)?
+    caught(.PutHidesTwin, .Replace, 1, true, false, .Old)?
+} }
+
+test "a planted mistake is noticed: ForgetHides" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.ForgetHides, .Forget, 1, true, true, .Old)?
+    caught(.ForgetHides, .Forget, 1, true, false, .Old)?
+} }
+
+test "a planted mistake is noticed: RefuseLateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.RefuseLateKeep, .LateKeep, 2, true, true, .Old)?
+    caught(.RefuseLateKeep, .LateKeep, 2, true, false, .Old)?
+} }
+
+test "a planted mistake is noticed: KeepUnwritten" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.KeepUnwritten, .KeepOver, 2, true, true, .Old)?
+    caught(.KeepUnwritten, .KeepOver, 2, true, false, .Old)?
+} }
+
+test "a planted mistake is noticed: OneCopy" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.OneCopy, .TwoKeeps, 2, false, true, .Lists)?
+    caught(.OneCopy, .TwoKeeps, 2, false, false, .Lists)?
+} }
+
+test "a planted mistake is noticed: HoldUnwritten" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.HoldUnwritten, .Unsaved, 2, false, true, .Lost)?
+    caught(.HoldUnwritten, .Unsaved, 2, false, false, .Lost)?
+} }
+
+test "a planted mistake is noticed: MatchTicket" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.MatchTicket, .OldTicket, 1, true, true, .Old)?
+    caught(.MatchTicket, .OldTicket, 1, true, false, .Old)?
+} }
+
+test "a planted mistake is noticed: ConfirmNo" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.ConfirmNo, .Unsaved, 2, false, true, .Lost)?
+    caught(.ConfirmNo, .Unsaved, 2, false, false, .Lost)?
+} }
+
+test "a planted mistake is noticed: FillFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.FillFirst, .TwoKeeps, 2, false, true, .Mixed)?
+    caught(.FillFirst, .TwoKeeps, 2, false, false, .Mixed)?
+} }
+
+test "a planted mistake is noticed: ClearAnnounce" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.ClearAnnounce, .Reuse, 1, false, true, .Lists)?
+} }
+
+test "a planted mistake is noticed: ReuseRetired" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.ReuseRetired, .Replace, 2, true, true, .Lists)?
+} }
+
+test "a planted mistake is noticed: EmptyIsNothing" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.EmptyIsNothing, .Empty, 2, false, true, .Other)?
+    caught(.EmptyIsNothing, .Empty, 2, false, false, .Other)?
+} }
