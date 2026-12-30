@@ -32,7 +32,6 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     if !at_kind(p, .Close) { fail after_line(mut p) }
     close_bracket(mut p, "a comma or )")?
     if fields.is_empty() { fail no_fields(mut p, own_name) }
-    if !at_end(p) { fail unexpected(mut p, "; or the end of the request", []) }
     settle(mut p, start, mut fields, mut rules)?
     let table = CreateTable { name: own_name, fields, rules, ends }
     check_declared(mut p, table)?

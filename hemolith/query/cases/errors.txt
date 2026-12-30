@@ -4,6 +4,7 @@
 -- The correction is what to put in place of the marked text. It's `(take it out)` if that's an empty
 -- text, and nothing at all if there isn't one. A correction without `...` says exactly what the writer
 -- must have meant. Anything less certain has `...` or nothing, and the message explains.
+-- There can be one more tab and some of the message, where only that tells two mistakes apart.
 
 -- Precedence and comparisons
 comparison_chain	select a from T where a < b ‹<› c	and b <
@@ -28,6 +29,8 @@ null_comparison	select a from T where a ‹< null›
 null_comparison	select a from T where a ‹>= null›	
 null_comparison	select a from T where ‹null > a›	
 bad_operator	select a from T where a ‹==› b	=
+bad_operator	select a from T where a ‹=>› b	>=
+bad_operator	select a from T where a ‹=<› b	<=
 bad_operator	select a from T where a ‹<>› b	!=
 not_supported	select a from T where ‹a is true›	a = true
 not_supported	select a from T where ‹a is not false›	(a = true or a is null)
@@ -70,6 +73,13 @@ not_supported	select a from T as t ‹left join› U as u on t.a = u.a
 implicit_alias	select a ‹b› from T	as b
 implicit_alias	select a from T ‹t›	as t
 implicit_alias	select a from T ‹t› where t.a = 1	as t
+implicit_alias	select a from T where exists(U ‹u› where a)	as u
+implicit_alias	select sum(a from U ‹u›) from T	as u
+not_supported	select a from T where exists(U‹,› V where a)	
+not_supported	select sum(a from ‹select› b from U) from T	
+expected	select a from ‹(›T)	
+expected	select a from ‹5›(a)	
+expected	select a from T ‹select› b from U	
 not_supported	‹values› (1)	
 not_supported	insert into T ‹(›a) values (1)	set ... = ...
 not_supported	insert into T ‹values› (1)	set ... = ...
@@ -144,6 +154,7 @@ not_supported	select ‹X'a''b'› from T
 expected	select a‹'b'› from T	
 not_supported	select ‹X'00ff'› from T	bytes '\x00ff'
 not_supported	select ‹$$›a$$ from T	
+not_supported	select ‹$a$› from T	
 
 -- Clauses
 clause_order	select a from T order by a ‹where› b	
@@ -243,8 +254,10 @@ unknown_function	select ‹cuont›(a) from T	count
 unknown_function	select ‹average›(a) from T	avg
 not_supported	select ‹lower›(a) from T	
 unknown_function	select ‹frobnicate›(a) from T	
+unknown_function	select ‹a.b›(c) from T	
 bad_function_use	select sum(‹distinct› a) from T	
 bad_function_use	select sum(‹*›) from T	
+bad_function_use	select list(‹*› from b) from T	
 bad_function_use	select count(‹distinct› *) from T	(take it out)
 bad_function_use	select list(‹all› a from T) from T	(take it out)
 bad_function_use	select a from T where exists(U ‹limit› 1)	
@@ -275,6 +288,7 @@ reserved_word	select a from T where ‹constraint›
 reserved_word	update T set ‹from› = 1 where true	
 bad_parameter	select a from T where a = ‹$1›	$...
 bad_parameter	select a from T where a = ‹$›	
+bad_name	select a from T where a = ‹$aé›	
 bad_parameter	select a from T where a = ‹:a›	$a
 bad_parameter	select a from T where a = ‹@a›	$a
 bad_parameter	select a from T limit ‹:a›	$a
@@ -344,6 +358,8 @@ bad_name	select ‹007a› from T
 bad_number	select ‹0_1› from T	1
 bad_number	select ‹1_000.5› from T	1000.5
 bad_number	select ‹1.2.3› from T	
+bad_number	select ‹1e› from T	
+bad_number	select ‹1e›+ from T	
 bad_number	select ‹5.›.6 from T	
 bad_number	select ‹1,000,000› from T	1000000
 bad_number	select ‹12,000.50› from T	12000.50
@@ -362,7 +378,7 @@ number_out_of_range	select ‹-9223372036854775809› from T
 number_out_of_range	select ‹1e309› from T	
 number_out_of_range	select ‹1e-400› from T	
 number_out_of_range	select ‹0.12345678901234567890123456789› from T	
-bad_date	select date ‹'2026-02-29'› from T	
+bad_date	select date ‹'2026-02-29'› from T		no such day
 bad_date	select date ‹'2026-2-9'› from T	'2026-02-09'
 bad_date	select date ‹'2026/02/09'› from T	'2026-02-09'
 bad_date	select date ‹'9/2/2026'› from T	
@@ -377,11 +393,22 @@ bad_time	select time ‹'9:30:15.5'› from T	'09:30:15.5'
 bad_time	select time ‹'99:99'› from T	
 bad_time	select time ‹'9:30 pm'› from T	
 bad_time	select time ‹'09:30:00.1234567'› from T	
-bad_timestamp	select timestamp ‹'2026-12-31T09:30:00'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00'› from T		Say which time zone
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+11'› from T	'2026-12-31T09:30:00+11:00'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30Z'› from T	'2026-12-31T09:30:00Z'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30'› from T	
-bad_timestamp	select timestamp ‹'2026-12-31T09:30:00 '› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00 '› from T		Say which time zone
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00.1234567Z'› from T		at most 6 digits
+bad_timestamp	select timestamp ‹'2026-12-31T24:00:00Z'› from T		no such time
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+1'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+11:0'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+11.00'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31X09:30:00Z'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+11:000'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+16:00'› from T		this far from UTC
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+10:60'› from T		up to 59
+bad_timestamp	select timestamp ‹'9999-12-31T23:59:00-00:01'› from T		In UTC
 bad_timestamp	select timestamp ‹'2026-2-9 9:30 +1100'› from T	'2026-02-09T09:30:00+11:00'
 bad_timestamp	select timestamp ‹'2026-12-31t09:30:00z'› from T	'2026-12-31T09:30:00Z'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T	
@@ -389,11 +416,13 @@ bad_timestamp	select timestamp ‹'2026-12-31T99:99Z'› from T
 bad_timestamp	select timestamp ‹'0001-01-01T00:00:00+11'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31'› from T	
 bad_bytes	select bytes ‹'00ff'› from T	'\x00ff'
-bad_bytes	select bytes ‹'\x0'› from T	
+bad_bytes	select bytes ‹'\x0'› from T		odd number
+bad_bytes	select bytes ‹'0'› from T		odd number
 bad_bytes	select bytes ‹'\xzz'› from T	
 bad_bytes	select bytes ‹'hello'› from T	
 bad_json	select json ‹'{a: 1}'› from T	
-bad_json	select json ‹''› from T	
+bad_json	select json ‹''› from T		This is empty
+bad_json	select json ‹' '› from T		This is empty
 bad_uuid	select uuid ‹'123'› from T	
 
 -- Structure commands
@@ -414,6 +443,12 @@ bad_field_option	create table T (a int unique ‹unique›)
 bad_field_option	create table T (a int ‹inverse› b)	
 bad_field_option	create table T (a int ‹on delete› cascade)	
 bad_field_option	create table T (a references A ‹on delete set null›)	optional on delete set null
+bad_field_option	create table T (a int optional ‹optional›)	
+bad_field_option	create table T (a int unique ‹unique›)	
+bad_field_option	create table T (a int default 1 ‹default› 2)	
+bad_field_option	create table T (a int check (a) ‹check› (a))	
+bad_field_option	create table T (a references T inverse b ‹inverse› c)	
+bad_field_option	create table T (a references T on delete cascade ‹on› delete restrict)	
 unknown_type	create table T (a ‹varchar(50)›)	text
 unknown_type	create table T (a ‹character varying(50)› unique)	text
 unknown_type	create table T (a ‹nvarchar(max)›)	text
@@ -451,6 +486,8 @@ unknown_type	create table T (a ‹FROBNITZ›)
 unknown_type	create table T (‹a›, b int)	a ...
 unknown_type	create table T (a ‹decimal›)	decimal(...)
 unknown_type	create table T (a decimal(‹29›))	
+unknown_type	create table T (a decimal(‹b›))	
+unknown_type	create table T (a decimal(‹1.5›))	
 unknown_type	create table T (a decimal(‹10,2›))	2
 unknown_type	create table T (a decimal(‹10,99›))	
 unknown_type	create table T (a decimal(‹10, a›))	
@@ -459,6 +496,9 @@ unknown_type	create table T (a int‹(3, 4)›)	(take it out)
 unknown_type	create table T (a int‹(3)(4)›)	(take it out)
 not_supported	create table T (a int ‹primary key›)	unique
 not_supported	create table T (a int, ‹primary key› (a))	unique
+not_supported	create table T (a int, constraint pk ‹primary key› (a))	unique
+not_supported	alter table T add ‹primary key› (a)	unique
+not_supported	alter table T add constraint k ‹foreign key› (a) references U (b)	
 not_supported	create table T (a int, ‹foreign key› (a) references U (b))	
 not_supported	create table T (a int ‹not null›)	(take it out)
 not_supported	create table T (a int ‹null›)	optional
@@ -469,6 +509,21 @@ not_supported	create table T (a references U on delete ‹set default›)
 not_supported	create table T (a references U‹(›b))	
 not_supported	create table ‹if not exists› T (a int)	
 not_supported	drop table ‹if exists› T	
+not_supported	alter table ‹if exists› T drop column a	
+not_supported	create index ‹if not exists› x on T (a)	
+not_supported	alter table T add column ‹if not exists› a int	
+not_supported	alter table T add ‹if not exists› a int	
+not_supported	alter table T drop column ‹if exists› a	
+expected	alter ‹view› T add column a int	
+expected	create table T (a int) ‹engine› = 1	
+expected	create table T (a int) ‹drop› table U	
+expected	create table T (a int, constraint b ‹(›a))	
+expected	create table T (a int, check (a > 0) ‹from› a to b)	
+expected	create table T (a int, constraint b ‹c› (a))	
+expected	create table T (a int, unique (a ‹desc›))	
+expected	create table T (a int check ‹a› > 0)	
+expected	alter table T rename ‹a› to b	
+expected	alter table T alter ‹a› type int	
 not_supported	create ‹unique index› x on T (a)	alter table ... add unique (...)
 not_supported	create index ‹concurrently› x on T (a)	
 not_supported	create index ‹concurrently› on T (a)	

@@ -197,7 +197,6 @@ priv fn number(mut p: Parser, token: Token, start: u32, negative: bool) -> Parse
 
 priv fn bracketed(mut p: Parser) -> Parsed fails { Stop } {
     let open = peek(p)
-    if look(p, 1).word == .Select { fail nested_select(mut p) }
     enter(mut p)?
     open_bracket(mut p, "")?
     let inner = expression(mut p, OR)?

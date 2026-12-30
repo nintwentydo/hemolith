@@ -122,7 +122,7 @@ priv fn same_ends(mut p: Parser, second: Name) -> Stop {
 @cold
 priv fn option_twice(mut p: Parser) -> Stop {
     let token = peek(p)
-    let text = lower(p, token)
+    let text = if token.word == .On { "on delete" } else { lower(p, token) }
     stop(mut p, .BadFieldOption, span_of(token), "This field already has $text. Keep one of them.", .None)
 }
 

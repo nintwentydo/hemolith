@@ -25,7 +25,6 @@ priv fn select(mut p: Parser) -> Select fails { Stop } {
 }
 
 priv fn select_columns(mut p: Parser) -> Vec<Column> fails { Stop } {
-    if at_kind(p, .Star) { fail select_star(mut p) }
     let columns: Vec<Column> = Vec.with_capacity(4)
     while true {
         let value = any_expression(mut p)?

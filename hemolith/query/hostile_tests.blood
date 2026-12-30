@@ -54,13 +54,24 @@ priv fn nanos(text: str) -> (u64, str) {
 
 /// Checks one kind of request at both lengths. `want` is `ok` or the error's code.
 priv fn grows_evenly(what: str, small: str, large: str, want: str) {
-    let (quarter, _) = nanos(small)
-    let (whole, said) = nanos(large)
-    let _ = dbg("$what: ${quarter / 1000} us, then ${whole / 1000} us, $said")
-    assert said == want
-    assert whole < MOST_NANOS
-    // Very short times are mostly noise.
-    assert whole < 500_000 || whole < std.num.max(quarter, 1) * MOST_TIMES
+    let quarter: u64 = 0xffff_ffff_ffff
+    let whole: u64 = 0xffff_ffff_ffff
+    let shown = if what.len() > 40 { "${what[..40]}..." } else { what.clone() }
+    // A busy machine can make any one time too long, so a bad result has to come up every time.
+    for _ in 0..10 {
+        let (quarter_again, _) = nanos(small)
+        let (whole_again, said) = nanos(large)
+        assert said == want
+        quarter = std.num.min(quarter, quarter_again)
+        whole = std.num.min(whole, whole_again)
+        // Very short times are mostly noise.
+        if whole < 500_000 || (whole < MOST_NANOS && whole < quarter * MOST_TIMES) {
+            let _ = dbg("$shown: ${quarter / 1000} us, then ${whole / 1000} us, $want")
+            return
+        }
+    }
+    let _ = dbg("$shown: ${quarter / 1000} us, then ${whole / 1000} us, which is too slow")
+    assert false
 }
 
 test "hostile: one thing over and over" {

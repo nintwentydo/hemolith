@@ -88,6 +88,10 @@ test "tree: headings" {
 test "tree: printing" {
     let long = "SELECT distinct (A.b), ((c or d) and e) as f, not (a and b), (a = b) = c, a * (b + c) - (d - (e)) from paths(T, 2) as t where (a or b) and (not c) group by (a), b having (a) > 1 order by a asc, b DESC limit 10 offset $$n; delete one from T where ((true))"
     assert print(read(long)) == "select distinct A.b, (c or d) and e as f, not (a and b), (a = b) = c, a * (b + c) - (d - e) from paths(T, 2) as t where (a or b) and not c group by a, b having a > 1 order by a, b desc limit 10 offset $$n;\ndelete one from T where true"
+    assert print(read("select count(* from a where b), count(* from a as x where b), count(* from a), COUNT(distinct a where b) from T"))
+        == "select count(a where b), count(* from a as x where b), count(* from a), count(distinct a where b) from T"
+    // A reference has this rule unless it says otherwise.
+    assert print(read("create table T (a references U on delete restrict)")) == "create table T (\n  a references U\n)"
     let table = "create table T (check (a > 0), a int check (a < 9) optional default 1 constraint u unique, from a to b, b references X | Y on delete cascade inverse ts)"
     assert print(read(table)) == "create table T (\n  a int optional constraint u unique default 1 check (a < 9),\n  b references X | Y inverse ts on delete cascade,\n  check (a > 0),\n  from a to b\n)"
 }

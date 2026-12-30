@@ -18,6 +18,18 @@ priv fn verdict(text: str) -> str {
 
 priv fn column(expr: str) -> str { verdict("select $expr from T") }
 
+test "limits: their sizes" {
+    // Changing one of these is a decision, because people will have written requests that rely on it.
+    assert MAX_TEXT_BYTES == 262_144
+    assert MAX_DEPTH == 128
+    assert MAX_NAME_BYTES == 63
+    assert MAX_DECIMAL_DIGITS == 28
+    assert MAX_DECIMAL_PLACES == 28
+    assert MAX_FLOAT_BYTES == 100
+    assert MAX_JSON_DEPTH == 128
+    assert MAX_ERROR_TEXT_BYTES == 80
+}
+
 test "limits: text" {
     let query = "select a from T"
     let room = MAX_TEXT_BYTES - query.len()
@@ -55,6 +67,10 @@ test "limits: depth" {
     assert column("a${times("+a", most - 1)} = b") == "too_deep"
     assert column("(a${times("+a", most - 2)}) is null") == "ok"
     assert column("(a${times("+a", most - 1)}) is null") == "too_deep"
+    // Side by side isn't nested, however many there are.
+    for one in ["(a)", "-a", "not a", "min(a)", "now()", "one(T where a)", "list(a from T)"] {
+        assert verdict("select a from T order by $one${times(", $one", most * 2)}") == "ok"
+    }
     // A long run of and or or is one level, and so is a long path.
     assert column("a${times(" and a", 20_000)}") == "ok"
     assert column("a${times(" or a", 20_000)}") == "ok"
@@ -94,6 +110,14 @@ test "limits: numbers" {
     assert column("${times("1", MAX_FLOAT_BYTES - 1)}e1") == "bad_number"
     assert verdict("create table T (a decimal($MAX_DECIMAL_PLACES))") == "ok"
     assert verdict("create table T (a decimal(${MAX_DECIMAL_PLACES + 1}))") == "unknown_type"
+}
+
+test "limits: moments" {
+    // The first and the last microsecond in UTC, and one more either way.
+    assert column("timestamp '0001-01-01T00:01:00+00:01'") == "ok"
+    assert column("timestamp '0001-01-01T00:00:59.999999+00:01'") == "bad_timestamp"
+    assert column("timestamp '9999-12-31T23:58:59.999999-00:01'") == "ok"
+    assert column("timestamp '9999-12-31T23:59:00-00:01'") == "bad_timestamp"
 }
 
 test "limits: JSON" {
