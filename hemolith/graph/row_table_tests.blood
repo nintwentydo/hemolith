@@ -97,14 +97,15 @@ priv fn check_key(mut table: RowTable, mut p: Plain, key: u64, mut meter: Meter)
 
 test "a row past the highest one keeps the table off the array for good" {
     // The table would switch to the array at 32 keys. The high row comes before that, or after.
-    for high_at in [0u64, 10, 31, 32, 33, 60] {
+    // The last two stop soon after it, before the table grows and finds the high row again.
+    for (high_at, count) in [(0u64, 200u64), (10, 200), (31, 200), (32, 200), (33, 200), (60, 200), (33, 34), (60, 61)] {
         let table = new_row_table()
         set_highest(mut table, 300)
         let meter = plenty()
         clear_table(mut table)
         let p = Plain { keys: [] }
         let used_array = false
-        for i in 0..200u64 {
+        for i in 0..count {
             if i == high_at { check_key(mut table, mut p, 5_000_000_000, mut meter)? }
             check_key(mut table, mut p, i, mut meter)?
             if i < high_at { used_array = used_array || table.is_direct } else { assert !table.is_direct }

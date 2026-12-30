@@ -130,7 +130,12 @@ costs one, and one more if it's on the far side.
 buffer grows, and counts the old and new copies together. Once the buffers are
 big enough, a walk allocates nothing.
 
-Three cases can use a lot of work for few answers:
+With one row pinned on each side, a walk starts from the end with fewer links. It
+finds that end by counting some links at each, which costs about as much as
+reading the quieter row. So a pair with one very busy row is cheap if the other row
+is quiet.
+
+Five cases can use a lot of work for few answers:
 
 - `Paths` with both sides pinned can try many routes that fail because they'd
   use a link twice. Only the work limit stops this.
@@ -140,6 +145,11 @@ Three cases can use a lot of work for few answers:
 - `Cheapest` checks for a way out each time it follows a link that costs
   nothing. In a large group of rows joined by free links, each check can read
   the whole group.
+- `Cheapest` for a pair reads every link of both rows once if there's a route,
+  even if one row is very busy. It has to look for free links that lead back to
+  the row, because those make more routes that tie.
+- `Paths` with several rows pinned on one side doesn't check each of them for a
+  very busy row.
 
 ## Speed
 

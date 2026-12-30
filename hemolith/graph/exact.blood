@@ -11,8 +11,8 @@ priv struct Layers {
     priv from: u64,
 }
 
-/// Works out which rows lie on a route before listing any. It grows layers from both ends, always
-/// the smaller side, until together they cover every step.
+/// Works out which rows lie on a route before listing any. It grows layers from both ends until
+/// together they cover every step.
 priv struct Exact {
     priv steps: u64,
     priv near: Layers,
@@ -76,13 +76,16 @@ priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Li
     if e.steps > FEW_STEPS && !has_enough_links(mut e.near, mut kit, plan, e.steps)? { return }
     restart_layers(mut e.near, .Some(plan.anchor), mut kit.meter)?
     restart_layers(mut e.far, .None, mut kit.meter)?
+    let ends = new_ends(plan)
+    // Several far rows count as rows that are waiting. Only a single one gets its links counted.
+    ends.far = new_first_row(far.rows[0], reversed(plan.way), far.rows.len() == 1)
     let covered: u64 = 0
     let has_far = false
     while covered < e.steps {
         let near_size = e.near.nodes.rows.len() - e.near.from
         let far_size = if has_far { e.far.nodes.rows.len() - e.far.from } else { far.rows.len() }
         if near_size == 0 || far_size == 0 { return }
-        if near_size <= far_size {
+        if is_near_next(mut ends, mut kit, near_size, far_size)? {
             grow_layer(mut e.near, mut kit, plan.way)?
         } else {
             if !has_far {

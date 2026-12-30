@@ -122,19 +122,20 @@ priv fn next_reached(mut r: Reach, mut kit: Kit, plan: Plan, far: Far) -> bool n
 
 /// The fewest steps from the anchor to `plan.other`.
 ///
-/// Each turn follows every waiting row on the side with fewer of them, and adds one step. The
-/// first row that both sides have met is on a shortest route. Had there been a shorter one, an
-/// earlier turn would have met it.
+/// Each turn follows every waiting row on one side, and adds one step. The first row that both
+/// sides have met is on a shortest route. Had there been a shorter one, an earlier turn would have
+/// met it.
 priv fn find_hops(mut r: Reach, mut kit: Kit, plan: Plan) -> Option<u64> needs { Links } fails { Stop } {
     start_side(mut r.near, plan.anchor, mut kit.meter)?
     start_side(mut r.far, plan.other, mut kit.meter)?
+    let ends = new_ends(plan)
     let hops: u64 = 0
     while true {
         let near_size = r.near.rows.len() - r.near.next
         let far_size = r.far.rows.len() - r.far.next
         if near_size == 0 || far_size == 0 { return .None }
         hops = hops + 1
-        let met = if near_size <= far_size {
+        let met = if is_near_next(mut ends, mut kit, near_size, far_size)? {
             spread_side(mut r.near, r.far, mut kit, plan.way)?
         } else {
             spread_side(mut r.far, r.near, mut kit, reversed(plan.way))?
