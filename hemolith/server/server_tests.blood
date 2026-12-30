@@ -15,6 +15,7 @@ test "settings that make no sense are refused by name" {
         (Settings { reading_bytes_per_byte: 0 }, "reading_bytes_per_byte"),
         (Settings { time_limit_ms: 700_000 }, "time_limit_ms"),
         (Settings { idle_time_ms: 0 }, "idle_time_ms"),
+        (Settings { idle_time_before_login_ms: 0 }, "idle_time_before_login_ms"),
         (Settings { stop_time_ms: 100_000_000_000 }, "stop_time_ms"),
         (Settings { first_piece_bytes: 0 }, "first_piece_bytes"),
         (Settings { host_names: ["db.example.com:80"] }, "The setting host_name is"),
@@ -28,6 +29,12 @@ test "settings that make no sense are refused by name" {
 test "only this machine can reach a server with no settings" {
     assert check_settings(Settings {})?.text() == "127.0.0.1:7654"
     assert check_settings(Settings { unprotected_address: .Some("0.0.0.0"), port: 80 })?.text() == "0.0.0.0:80"
+}
+
+test "a connection that never logged in can't sit for as long as one that has" {
+    assert idle_time(true, Settings {}) == 60_000 && idle_time(false, Settings {}) == 10_000
+    let short = Settings { idle_time_ms: 5_000 }
+    assert idle_time(true, short) == 5_000 && idle_time(false, short) == 5_000
 }
 
 test "only a refusal that surely changed nothing says to send it again" {

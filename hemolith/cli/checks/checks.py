@@ -515,7 +515,7 @@ def a_full_server_is_worth_waiting_for(b):
     """Every connection of a real server is taken, for a while and then for good."""
 
     def one(seconds):
-        with client.Server(b.server.program, connections=2, idle_time_ms=600_000) as server:
+        with client.Server(b.server.program, connections=2, idle_time_ms=600_000, idle_time_before_login_ms=600_000) as server:
             held = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(2)]
             # Until it says that it's full, one of these may not have been taken yet.
             wait_until(lambda: full(server.port))

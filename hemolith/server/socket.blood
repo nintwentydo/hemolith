@@ -17,6 +17,8 @@ priv struct Conn {
     priv id: str = "",
     /// Which thread this is, and so which of [[Shared.progress]] is its own.
     priv thread: u64 = 0,
+    /// Whether any of its requests had a right name and password.
+    priv logged_in: bool = false,
 }
 
 /// How waiting for bytes ended.

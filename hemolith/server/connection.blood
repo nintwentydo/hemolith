@@ -59,7 +59,7 @@ priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared) != .More { return false }
+    if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + idle_time(c.logged_in, shared.settings) * MS, FINISHING, shared) != .More { return false }
     c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
@@ -75,6 +75,9 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) }
     keep && phase(shared) == SERVING
 }
+
+/// How long a connection may sit before its next request.
+priv fn idle_time(logged_in: bool, s: Settings) -> u64 { if logged_in { s.idle_time_ms } else { std.num.min(s.idle_time_ms, s.idle_time_before_login_ms) } }
 
 /// Why a request stopped before it could run.
 priv enum Stopped { Refused(Refusal), Left }
@@ -165,6 +168,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     let tried = inside(shared.progress[c.thread], IN_LOG_IN) { try Database.log_in(name, password) }
     let .Ok(login) = tried else { fail .Refused(bad_login()) }
     outcome.user = .Some(name.clone())
+    c.logged_in = true
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
     if head.expect_continue && (head.chunked || c.rx.len() < head.content_length) {

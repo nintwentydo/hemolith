@@ -1159,6 +1159,33 @@ def idle_ends(server, ann):
     expect(got == b"" and end == "closed" and 2 < took < 4.5, f"got {got!r}, {end} after {took:.1f} s")
 
 
+def strangers_wait_less(server, ann):
+    """Until a request has a right name and password, a connection can only sit for 2 seconds here. After that it's 6."""
+    health = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    wrong = basic("ann", "wrong").encode()
+    shapes = {
+        "nothing": ([], False), "health": ([health], False), "health twice": ([health, health], False), "a wrong password": ([post(wrong)], False),
+        "a wrong password on a request with no body": ([post(wrong, b"")], False),
+        "a good request": ([post(ann)], True), "a good request after health": ([health, post(ann)], True), "health after a good request": ([post(ann), health], True),
+        "a right password and a bad request": ([post(ann, b"{}")], True),
+    }
+
+    def one(what):
+        requests, known = shapes[what]
+        s = connect(server.port, 12)
+        for r in requests:
+            s.sendall(r)
+            expect(s.recv(65536).startswith(b"HTTP/1.1 "), f"no answer to {what}")
+        quiet = time.monotonic()
+        got, end = read_all(s)
+        took = time.monotonic() - quiet
+        s.close()
+        expect(end == "closed" and (5 < took < 9 if known else took < 4), f"after {what}, the connection was {end} after {took:.1f} s, with {got[:100]!r}")
+        expect(what not in ("nothing", "health") or took > 1.5, f"after {what}, it closed after only {took:.1f} s")
+
+    side_by_side([lambda w=w: one(w) for w in shapes], len(shapes))
+
+
 def healthy(server):
     started = time.monotonic()
     s = connect(server.port, 5)
@@ -2277,6 +2304,7 @@ SLOW_ATTACKS = [
     ("an idle connection", idle_ends, {}, 0),
     ("HEAD never has a body", head_has_no_body, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
+    ("an idle connection that never logged in", strangers_wait_less, {"idle_time_ms": 6000, "idle_time_before_login_ms": 2000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
     ("more memory than there is", more_memory_than_there_is, {**MEMORY, "query_reading_bytes": 32 * MB, "max_reading_bytes": 128 * MB, "structure_reading_bytes": 16 * MB}, 0),
