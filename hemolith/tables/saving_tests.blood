@@ -111,7 +111,7 @@ priv fn run_them(schema: hemolith.schema.Schema) -> Vec<Told> needs { hemolith.r
         }
         let _ = put_row(schema, "T", n, [("body", .Text("x".repeat(400_000)))])?
         Shaker.fill(true)
-        let big = try hemolith.run.Changes.finish(.Some(reply.clone()))
+        let big = try hemolith.run.Changes.finish(.Some(reply.clone()), hemolith.run.Cutoff {})
         Shaker.fill(false)
         // Nobody calls `undo` after `MaybeSaved`.
         if big is .Err(.MaybeSaved(_)) { all.push(.Maybe); continue }
@@ -121,7 +121,7 @@ priv fn run_them(schema: hemolith.schema.Schema) -> Vec<Told> needs { hemolith.r
         if (try begin_now()).is_err() { all.push(.NotSaved); continue }
         // Some are more than the log's limit by themselves, so that a tidy-up is due as soon as they're saved.
         let _ = put_row(schema, "T", n, [("body", .Text("y".repeat(if n % 3 == 0 { 300_000 } else { 40_000 })))])?
-        let answer = told(try hemolith.run.Changes.finish(.Some(reply)))
+        let answer = told(try hemolith.run.Changes.finish(.Some(reply), hemolith.run.Cutoff {}))
         if answer == .NotSaved { hemolith.run.Changes.undo() }
         all.push(answer)
     }
@@ -304,7 +304,7 @@ test "saving: a structure change that didn't fit on the disk leaves the old stru
                 let next = applied.schema
                 provide { Tables.Stored(m) } {
                     begin_now()?
-                    hemolith.run.Changes.restructure(next, applied.steps)?
+                    hemolith.run.Changes.restructure(next, applied.steps, hemolith.run.Cutoff {})?
                     if is_full {
                         for i in 1u64..400 { let _ = put_row(next, "T", i, [("body", .Text("x".repeat(1000)))])? }
                         Shaker.fill(true)

@@ -6,7 +6,7 @@ priv fn restructure_here(changes: [hemolith.schema.Change]) -> hemolith.run.Stru
     let known = hemolith.run.Structure.unknown()
     hemolith.run.Rows.structure(mut known)?
     let applied = hemolith.schema.apply(known.schema, changes, 777)?
-    hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+    hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
     hemolith.run.Rows.structure(mut known)?
     known
 }
@@ -39,7 +39,7 @@ test "layer: a structure number is never used twice, and a database with a gap i
             assert m.structure().number == undone.id.number + 1
             assert m.schema().table_named("Kept$round").is_some() && m.schema().table_named("Undone$round").is_none()
             provide { Tables.Stored(m) } {
-                assert (try hemolith.run.Changes.begin(undone.id)) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
+                assert (try hemolith.run.Changes.begin(undone.id, hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
                 begin_now()?
                 let _ = put_row(m.schema(), "Kept$round", 1, [])?
                 save_it()?
@@ -72,14 +72,14 @@ test "layer: a request has to be checked against the newest structure of the sam
             provide { Tables.Stored(m) } {
                 hemolith.run.Rows.structure(mut known)?
                 assert known.schema.table_named("U").is_none()
-                assert (try hemolith.run.Changes.begin(known.id)) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
+                assert (try hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
                 // Nothing was begun, so nothing else works.
                 assert (try put_row(known.schema, "T", 1, [])) == Result<u64, hemolith.run.ChangeError>.Err(refused("not_begun", 0))
                 // The same number from another database, or from another time that this one was open.
                 let id = newer.structure()
-                assert (try hemolith.run.Changes.begin(hemolith.run.StructureId { opened: uid(1), number: id.number })) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
+                assert (try hemolith.run.Changes.begin(hemolith.run.StructureId { opened: uid(1), number: id.number }, hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
                 // A request that was checked against the newest one works, even though this moment is older.
-                hemolith.run.Changes.begin(id)?
+                hemolith.run.Changes.begin(id, hemolith.run.Cutoff {})?
                 hemolith.run.Rows.structure(mut known)?
                 assert known.id == id && known.schema.table_named("U").is_some()
                 let _ = put_row(known.schema, "U", 1, [("n", .Int(3))])?
@@ -201,12 +201,12 @@ test "layer: nothing a caller passes in makes it trap" {
                 save_it()?
                 // The number of a row there never was, or of one that's gone, is skipped.
                 begin_now()?
-                hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, mut cleared)?
+                hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, hemolith.run.Cutoff {}, mut cleared)?
                 hemolith.run.Changes.undo()
                 for t in [0u32, 99, index] {
                     for way in 0..3u64 {
                         begin_now()?
-                        let worked = match way { 0 => (try hemolith.run.Changes.insert(t, .None, row)).is_ok(), 1 => (try hemolith.run.Changes.update(t, 1, row)).is_ok(), _ => (try hemolith.run.Changes.delete(t, [1], 9, mut cleared)).is_ok() }
+                        let worked = match way { 0 => (try hemolith.run.Changes.insert(t, .None, row)).is_ok(), 1 => (try hemolith.run.Changes.update(t, 1, row)).is_ok(), _ => (try hemolith.run.Changes.delete(t, [1], 9, hemolith.run.Cutoff {}, mut cleared)).is_ok() }
                         assert !worked
                         hemolith.run.Changes.undo()
                     }
@@ -262,7 +262,7 @@ test "layer: once a change is saved, nothing reads from before it, however the n
                     0 => {},
                     1 => { begin_now()?; hemolith.run.Changes.undo() },
                     2 => { begin_now()?; hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? },
-                    3 => { assert (try hemolith.run.Changes.begin(hemolith.run.StructureId { opened: uid(1), number: 1 })) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged) },
+                    3 => { assert (try hemolith.run.Changes.begin(hemolith.run.StructureId { opened: uid(1), number: 1 }, hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged) },
                     4 => {
                         begin_now()?
                         let _ = put_row(schema, "T", 200, [("n", .Int(way.to_i64()))])?

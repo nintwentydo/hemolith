@@ -21,7 +21,7 @@ priv fn fill_the_log(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
             // One with an ID of ours.
             let ours = hemolith.run.Changes.insert(p, .None, row_of(schema, "P", []) catch { _ => fail refused("bad_test_row", 0) })?
             let _ = put_row(schema, "Link", 9, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
-            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 7), reply: [1, 2, 3] }))?
+            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 7), reply: [1, 2, 3] }), hemolith.run.Cutoff {})?
             begin_now()?
             let _ = remove(schema, "P", [1, ours.number], 9)?
             save_it()?
@@ -39,7 +39,7 @@ priv fn fill_the_log(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
     let applied = hemolith.schema.apply(m.schema(), changes, 777)?
     provide { Tables.Stored(m) } {
         begin_now()?
-        hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+        hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
         let _ = put_row(applied.schema, "P", 6, [("best", ref_to(number_of_table(applied.schema, "P"), 6))])?
         save_it()?
     }

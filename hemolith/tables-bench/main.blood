@@ -62,7 +62,7 @@ priv fn parcel(i: u64, places: [std.Uuid], place: u32) -> [hemolith.value.Value;
     ]
 }
 
-priv fn begin_now(id: hemolith.run.StructureId) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.begin(id)? }
+priv fn begin_now(id: hemolith.run.StructureId) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.begin(id, hemolith.run.Cutoff {})? }
 
 @derive(Copy)
 priv struct Spent { making: u64, starting: u64, adding: u64, saving: u64 }
@@ -83,7 +83,7 @@ priv fn add_parcels(mut s: hemolith.tables.Session, from: u64, n: u64, places: [
         begin_now(m.structure())?
         for i in 0..n { ids.push(hemolith.run.Changes.insert(t.number, .None, bytes[ends[i]..ends[i + 1]])?.id) }
         let t3 = std.perf.now_ns()
-        hemolith.run.Changes.finish(.None)?
+        hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
         spent.saving += std.perf.now_ns() - t3
         spent.adding += t3 - t2
     }
@@ -106,14 +106,14 @@ priv fn time_tables(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.s
         let .Some(p) = applied.schema.table_named("Place") else { return }
         provide { hemolith.tables.Tables.Stored(m) } {
             begin_now(m.structure())?
-            hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+            hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
             let row: Vec<u8> = []
             for i in 0..PLACES {
                 row.clear()
                 hemolith.value.push_row(mut row, p.version, p.slots(), [.Text("Place $i")])?
                 places.push(hemolith.run.Changes.insert(p.number, .None, row)?.id)
             }
-            hemolith.run.Changes.finish(.None)?
+            hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
         }
     }
     let ids: Vec<std.Uuid> = []

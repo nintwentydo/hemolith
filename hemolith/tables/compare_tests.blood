@@ -23,7 +23,7 @@ priv fn play(script: Script) -> Played needs { hemolith.run.Rows, hemolith.run.C
     let out = ""
     let known = hemolith.run.Structure.unknown()
     hemolith.run.Rows.structure(mut known)?
-    hemolith.run.Changes.begin(known.id)?
+    hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})?
     if script.write is .Some(write) {
         let earlier = hemolith.run.Changes.earlier(write)?
         out.push("earlier $earlier\n")
@@ -34,7 +34,7 @@ priv fn play(script: Script) -> Played needs { hemolith.run.Rows, hemolith.run.C
         for op in script.ops { play_one(op, mut known, mut out)?; at += 1 }
         if script.is_kept {
             let reply: Option<hemolith.run.SavedReply> = if script.write is .Some(write) { .Some(hemolith.run.SavedReply { write, reply: std.bytes.of_str(out) }) } else { .None }
-            hemolith.run.Changes.finish(reply)?
+            hemolith.run.Changes.finish(reply, hemolith.run.Cutoff {})?
         }
     }
     match done {
@@ -72,7 +72,7 @@ priv fn play_one(op: Op, mut known: hemolith.run.Structure, mut out: str) needs 
             let numbers: Vec<u64> = []
             for id in ids { if (hemolith.run.Rows.number_of(number_of_table(known.schema, table), uid(id)) catch { e => fail read_refusal(e) }) is .Some(n) { numbers.push(n) } }
             let cleared: Vec<hemolith.run.RowAt> = []
-            hemolith.run.Changes.delete(number_of_table(known.schema, table), numbers, most, mut cleared)?
+            hemolith.run.Changes.delete(number_of_table(known.schema, table), numbers, most, hemolith.run.Cutoff {}, mut cleared)?
             let all = names(known.schema) catch { e => fail read_refusal(e) }
             for x in cleared { out.push("cleared ${name_of(all, x.table, x.number)}\n") }
         },
@@ -80,7 +80,7 @@ priv fn play_one(op: Op, mut known: hemolith.run.Structure, mut out: str) needs 
             // The schema package refuses some of these by itself, and then there's nothing to compare.
             let applied: Option<hemolith.schema.Applied> = try hemolith.schema.apply(known.schema, changes, 777)
             let .Some(a) = applied else { out.push("no such change\n"); return }
-            hemolith.run.Changes.restructure(a.schema, a.steps)?
+            hemolith.run.Changes.restructure(a.schema, a.steps, hemolith.run.Cutoff {})?
             hemolith.run.Rows.structure(mut known) catch { e => fail read_refusal(e) }
             out.push("restructured\n")
         },
@@ -323,7 +323,7 @@ priv fn any_near(t: hemolith.schema.Table, schema: hemolith.schema.Schema, mut d
     if near.is_empty() { .None } else { .Some(near[d.pick(near.len())]) }
 }
 
-priv fn play_in_memory(store: hemolith.run.MemoryStore, script: Script) -> Played fails { hemolith.run.ReadError, hemolith.run.ChangeError } { provide { hemolith.run.Tables.InMemory(store) } { play(script)? } }
+priv fn play_in_memory(store: hemolith.run.MemoryStore, script: Script) -> Played needs { std.sys.Clock } fails { hemolith.run.ReadError, hemolith.run.ChangeError } { provide { hemolith.run.Tables.InMemory(store) } { play(script)? } }
 
 priv fn play_here(mut s: Session, script: Script) -> Played needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
     let m = s.start()?
@@ -331,7 +331,7 @@ priv fn play_here(mut s: Session, script: Script) -> Played needs { std.sys.Fs, 
     provide { Tables.Stored(m) } { play(script)? }
 }
 
-priv fn live_rows(store: hemolith.run.MemoryStore) -> Vec<Named> fails { hemolith.run.ReadError } {
+priv fn live_rows(store: hemolith.run.MemoryStore) -> Vec<Named> needs { std.sys.Clock } fails { hemolith.run.ReadError } {
     let all = provide { hemolith.run.Tables.InMemory(store) } { names(store.schema())? }
     [Named { table: t, id } for (t, _, id) in all]
 }
