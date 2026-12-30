@@ -163,3 +163,30 @@ test "odd: a cache bigger than the memory there is gets refused" {
 }
 
 priv fn refused(move r: Result<Store, Error>) -> Option<Error> needs { std.sys.Fs } { match move r { .Ok(db) => { db.close(); .None }, .Err(e) => .Some(e) } }
+
+test "odd: the smallest and biggest limits still open" {
+    for options in [Options { write_bytes: 0, ..small() }, Options { write_bytes: 8192, ..small() }, Options { burst: 0, ..small() }, Options { step: 0, ..small() }, Options { log_limit: 0, ..small() },
+        Options { write_bytes: std.u64.MAX, burst: std.u64.MAX, log_limit: std.u64.MAX, ..small() }] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", options)?
+            for i in 0u64..3 {
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                if options.write_bytes > 100_000 { save(s, 1, "k$i", "v$i")?; assert value_of(s, 1, "k$i")? == .Some("v$i") }
+            }
+        }
+    }
+    // Nobody can have this many sessions or this much disk, so these are refused and don't stop the program.
+    for options in [Options { sessions: std.u64.MAX, ..small() }, Options { step: std.u64.MAX, ..small() }, Options { kept_back: std.u64.MAX, ..small() }] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            Drive.set_faults(Faults { room: 4_000_000 })
+            match (try open<Error>("/db", options, again)) {
+                .Ok(db) => { let _ = try { let s = db.open_session()?; let r = try save(s, 1, "k", "v".repeat(100_000)); s.close(); r? }; db.close() },
+                .Err(_) => {},
+            }
+        }
+    }
+}

@@ -13,7 +13,6 @@ priv struct LoopState {
     priv numbers: NumberBatch,
     /// How many of `numbers` have had their rows read, and how many had before the batch in hand.
     priv fetched: u64,
-    priv fetched_before: u64,
     /// The next item to look at.
     priv at: u64,
     priv after: Option<u64>,
@@ -30,6 +29,8 @@ priv struct LoopState {
     priv target_id: hemolith.value.RowRef,
     /// How many followed rows there were when it started. Those might still be in use.
     priv kept: u64,
+    /// How much of its buffers the memory limit has been told about.
+    priv counted: u64,
 }
 
 @derive(Copy, Eq)
@@ -41,7 +42,7 @@ priv enum Coming {
     ScanFor(u32),
     Links,
     /// The other ends of the links that `target` has.
-    PairLinks { link: u32, a: u32, b: u32 },
+    PairLinks,
     PairScan { rows: u32, a: u32, b: u32 },
     Range,
     Routes,
@@ -58,7 +59,6 @@ priv fn new_state() -> LoopState {
         batch: RowBatch.new(),
         numbers: NumberBatch.new(),
         fetched: 0,
-        fetched_before: 0,
         at: 0,
         after: .None,
         more: false,
@@ -70,8 +70,23 @@ priv fn new_state() -> LoopState {
         target: RowAt { table: 0, number: 0 },
         target_id: hemolith.value.RowRef { table: 0, id: std.Uuid { hi: 0, lo: 0 } },
         kept: 0,
+        counted: 0,
     }
 }
+
+/// Counts what a loop's buffers have grown by. They're kept for the next time it runs, so they never shrink.
+priv fn count_buffers(mut r: Runner, n: u32) fails { Stop } {
+    let s: view LoopState = r.states[n.to_u64()]
+    let size = s.batch.bytes.len() + s.batch.len() * ROW_EXTRA + s.numbers.len() * ROW_EXTRA
+    let counted = s.counted
+    if size <= counted { return }
+    if counted == 0 { r.counted.push(n) }
+    r.states[n.to_u64()].counted = size
+    hold_other(mut r, size - counted)?
+}
+
+/// What a batch holds for each row besides its bytes: its number, its ID and where it ends.
+priv const ROW_EXTRA: u64 = 32
 
 /// Makes a loop ready for its first row.
 priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fails { Stop } {
@@ -82,6 +97,7 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
             let found = eval(p, mut r, target)?
             reset(mut r, n, table, .InHand)
             let .Ref(to) = found else { return }
+            still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
             if l.way is .ByIndex(w) { if start_index(p, mut r, n, l, w, table)? { return } }
             start_links(mut r, n, to, index, table, .ScanFor(field))?
@@ -90,10 +106,11 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
             let found = eval(p, mut r, target)?
             reset(mut r, n, rows, .InHand)
             let .Ref(to) = found else { return }
+            still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
             let number: Option<u64> = if r.shortcuts { row_number(mut r, to)? } else { .None }
             if number is .Some(row) {
-                aim(mut r.states[n.to_u64()], .PairLinks { link: table, a, b }, index, RowAt { table: to.table, number: row })
+                aim(mut r.states[n.to_u64()], .PairLinks, index, RowAt { table: to.table, number: row })
             } else if !r.shortcuts || r.changed {
                 reset(mut r, n, table, .PairScan { rows, a, b })
             }
@@ -131,7 +148,6 @@ priv fn reset_state(mut s: LoopState, kept: u64, table: u32, coming: Coming) {
     s.batch.reset(0, 0)
     s.numbers.reset(0)
     s.fetched = 0
-    s.fetched_before = 0
     s.at = 0
     s.after = .None
     s.more = !(coming is .InHand)
@@ -146,6 +162,12 @@ priv fn aim(mut s: LoopState, coming: Coming, index: u32, target: RowAt) {
     s.more = true
     s.index = index
     s.target = target
+}
+
+/// Refuses to look back from a row that has gone, the same as reading any other field of it. Only one that a
+/// reference leads to can be, because a loop never stops at a row that isn't there.
+priv fn still_there(p: Plan, mut r: Runner, target: u32, to: hemolith.value.RowRef) needs { Rows, std.sys.Clock } fails { Stop } {
+    if r.changed && !(p.nodes[target.to_u64()].op is .Row(_)) { let _ = follow_row(mut r, to, p.nodes[target.to_u64()].at)? }
 }
 
 priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> needs { Rows } fails { Stop } {
@@ -179,9 +201,11 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32) needs {
                 .Ref(to) => {
                     if to.table != table { return }
                     spend(mut r, 1)?
+                    check_time(mut r, 1)?
                     r.states[n.to_u64()].batch.reset(1, BATCH_BYTES)
                     Rows.find(table, [to.id], mut r.states[n.to_u64()].batch) catch { e => fail read_failed(mut r, e) }
                     if r.states[n.to_u64()].batch.len() != 1 { fail broken_storage(mut r) }
+                    count_buffers(mut r, n)?
                     if !r.states[n.to_u64()].batch.is_here(0) { cut(mut r.states[n.to_u64()].batch, 0) }
                 },
                 // It equals nothing, but every row still has to be asked the other questions.
@@ -213,16 +237,16 @@ priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table:
         if cell is .Missing { return l.all_safe }
         let kind: view hemolith.value.FieldType = p.fields[w.equal[i].field.to_u64()].kind
         // A value that doesn't fit the field equals nothing in it.
-        // Nothing too long for a key is ever saved in a field that has an index.
-        let .Some(v) = field_value(p, r, cell, kind) else { return true }
-        hemolith.value.push_key(mut from, v, kind, w.equal[i].descending) catch { hemolith.value.Error { .. } => return true }
+        let .Some(v) = field_value(p, mut r, cell, kind)? else { return true }
+        // Without a key the index is no use, but looking at every row still is.
+        hemolith.value.push_key(mut from, v, kind, w.equal[i].descending) catch { hemolith.value.Error { .. } => return false }
     }
     let to: Option<Vec<u8>> = if from.is_empty() { .None } else { hemolith.value.after_prefix(from) }
     let prefix = from.len()
     if w.above is .Some(edge) {
         let cell = eval(p, mut r, edge.value)?
         if cell is .Missing { return l.all_safe }
-        let key = edge_key(p, r, cell, w, from[0..prefix])
+        let key = edge_key(p, mut r, cell, w, from[0..prefix])?
         if key is .Some(k) {
             // Going up, it's where the stretch starts. In a field that goes down, it's where it ends.
             if !w.next_descending {
@@ -235,7 +259,7 @@ priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table:
     if w.below is .Some(edge) {
         let cell = eval(p, mut r, edge.value)?
         if cell is .Missing { return l.all_safe }
-        let key = edge_key(p, r, cell, w, from[0..prefix])
+        let key = edge_key(p, mut r, cell, w, from[0..prefix])?
         if key is .Some(k) {
             if !w.next_descending {
                 to = if edge.included { hemolith.value.after_prefix(k) } else { .Some(k.clone()) }
@@ -259,23 +283,27 @@ priv fn set_range(mut s: LoopState, table: u32, w: IndexWay, move keys: KeyRange
 
 /// The key of an end of a range. `.None` if the value doesn't fit the field, and then the filter does
 /// all the work by itself.
-priv fn edge_key(p: Plan, r: Runner, cell: Cell, w: IndexWay, prefix: [u8]) -> Option<Vec<u8>> {
+priv fn edge_key(p: Plan, mut r: Runner, cell: Cell, w: IndexWay, prefix: [u8]) -> Option<Vec<u8>> fails { Stop } {
     let kind: view hemolith.value.FieldType = p.fields[w.next.to_u64()].kind
-    let v = field_value(p, r, cell, kind)?
+    let .Some(v) = field_value(p, mut r, cell, kind)? else { return .None }
     let key = prefix.to_vec()
     hemolith.value.push_key(mut key, v, kind, w.next_descending) catch { hemolith.value.Error { .. } => return .None }
     .Some(key)
 }
 
 /// A cell as a value of a field's type. `.None` if it doesn't fit exactly.
-priv fn field_value(p: Plan, r: Runner, cell: Cell, kind: hemolith.value.FieldType) -> Option<hemolith.value.Value> {
-    (try hemolith.value.fit(cell_value(p, r, cell, kind), kind)).ok()
+priv fn field_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.FieldType) -> Option<hemolith.value.Value> fails { Stop } {
+    let v = cell_value(p, mut r, cell, kind, NOWHERE)?
+    (try hemolith.value.fit(v, kind)).ok()
 }
 
 /// A cell as a value of its own. Two enum types can have the same choices, so an enum takes the field's.
-priv fn cell_value(p: Plan, r: Runner, cell: Cell, kind: hemolith.value.FieldType) -> hemolith.value.Value {
+///
+/// It's refused if it can't be one. Only something that really is missing comes out as missing.
+priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.FieldType, at: hemolith.query.Span) -> hemolith.value.Value fails { Stop } {
     match cell {
-        .Missing | .List(_) => .Missing,
+        .Missing => .Missing,
+        .List(_) => fail wrong_kind(mut r),
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
@@ -285,9 +313,12 @@ priv fn cell_value(p: Plan, r: Runner, cell: Cell, kind: hemolith.value.FieldTyp
         .Timestamp(x) => .Timestamp(x),
         .Enum(x) => .Enum(hemolith.value.EnumChoice { enum_type: if kind is .Enum(number) { number } else { x.enum_type }, choice: x.choice }),
         .Ref(x) => .Reference(x),
-        .Text(at) => .Text(std.text.from_utf8_lossy(stretch(p, r, at))),
-        .Bytes(at) => .Bytes(stretch(p, r, at).to_vec()),
-        .Json(at) => (try hemolith.value.read_json(std.text.from_utf8_lossy(stretch(p, r, at)))).ok() ?? .Missing,
+        .Text(place) => .Text(std.text.from_utf8_lossy(stretch(p, r, place))),
+        .Bytes(place) => .Bytes(stretch(p, r, place).to_vec()),
+        .Json(place) => {
+            let text = std.text.from_utf8_lossy(stretch(p, r, place))
+            hemolith.value.read_json(text) catch { e => fail stop(mut r, .BadValue, at, "This has some JSON that can't be saved. ${e.message()}") }
+        },
     }
 }
 
@@ -324,6 +355,7 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
                 let wanted = r.states[n.to_u64()].target_id
                 let other = if x is .Ref(one) && one == wanted { y } else if y is .Ref(two) && two == wanted { x } else { continue }
                 let .Ref(id) = other else { continue }
+                if r.changed && row_number(mut r, id)? is .None { continue }
                 r.spots[l.level.to_u64()] = Spot { table: rows, number: 0, id: id.id, buffer: NOTHING, item: 0 }
                 return true
             },
@@ -331,18 +363,20 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
         }
         let table = r.states[n.to_u64()].table
         if !l.reads_rows && !(coming is .ScanFor(_)) {
+            if coming is .PairLinks && r.states[n.to_u64()].numbers.others()[i] == 0 {
+                if !r.changed { fail damaged(mut r) }
+                continue
+            }
             // Only how many there are matters, so there's nothing to know about the row but its number.
             let number = r.states[n.to_u64()].number_at(i)
             r.spots[l.level.to_u64()] = Spot { table, number, ..EMPTY_SPOT }
             return true
         }
         if !r.states[n.to_u64()].batch.is_here(i) {
-            let .PairLinks { link, a, b } = coming else { fail damaged(mut r) }
-            // The row at the other end has gone, so ask the link what its ID was.
-            let at = r.states[n.to_u64()].fetched_before + i
-            let number = r.states[n.to_u64()].numbers.numbers()[at]
-            r.spots[l.level.to_u64()] = other_end(p, mut r, n, link, a, b, number)?
-            return true
+            // A link that has lost an end leads nowhere, the same as in a walk. If it's still there at the end,
+            // the request is refused.
+            if coming is .PairLinks && r.changed { continue }
+            fail damaged(mut r)
         }
         let b: view RowBatch = r.states[n.to_u64()].batch
         r.spots[l.level.to_u64()] = Spot { table, number: b.number(i), id: b.id(i), buffer: n, item: i.to_u32() }
@@ -366,16 +400,6 @@ priv fn LoopState.number_at(s: LoopState, i: u64) -> u64 {
     if i < s.numbers.len() { s.numbers.numbers()[i] } else { s.batch.number(i) }
 }
 
-/// The row at the far end of a link, when only its ID is left.
-priv fn other_end(p: Plan, mut r: Runner, n: u32, link: u32, a: u32, b: u32, number: u64) -> Spot needs { Rows } fails { Stop } {
-    let .Some(item) = numbered_row(mut r, link, number)? else { fail damaged(mut r) }
-    let x = read_field(p, mut r, FOLLOWED, item, a)?
-    let y = read_field(p, mut r, FOLLOWED, item, b)?
-    let other = if x is .Ref(one) && one == r.states[n.to_u64()].target_id { y } else { x }
-    let .Ref(id) = other else { fail damaged(mut r) }
-    Spot { table: id.table, number: 0, id: id.id, buffer: NOTHING, item: 0 }
-}
-
 /// Gets more rows. Gives false if there are none.
 priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
     let coming = r.states[n.to_u64()].coming
@@ -387,6 +411,7 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
         fetch_rows(mut r.states[n.to_u64()]) catch { e => fail read_failed(mut r, e) }
         let got = r.states[n.to_u64()].batch.len()
         if got == 0 { fail broken_storage(mut r) }
+        count_buffers(mut r, n)?
         check_time(mut r, got)?
         spend(mut r, got)?
         return true
@@ -394,6 +419,7 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
     if !r.states[n.to_u64()].more { return false }
     let got = read_more(mut r.states[n.to_u64()]) catch { e => fail read_failed(mut r, e) }
     if got == 0 && r.states[n.to_u64()].more { fail broken_storage(mut r) }
+    count_buffers(mut r, n)?
     check_time(mut r, got)?
     spend(mut r, got)?
     got > 0
@@ -410,7 +436,7 @@ priv fn read_more(mut s: LoopState) -> u64 needs { Rows } fails { ReadError } {
             let got = s.batch.len()
             if got > 0 { s.after = .Some(s.batch.number(got - 1)) }
         },
-        .Links | .PairLinks { .. } => {
+        .Links | .PairLinks => {
             s.numbers.reset(s.room)
             s.batch.reset(0, 0)
             s.more = Rows.links(s.index, s.target, s.after, mut s.numbers)?
@@ -424,7 +450,6 @@ priv fn read_more(mut s: LoopState) -> u64 needs { Rows } fails { ReadError } {
         },
     }
     s.fetched = 0
-    s.fetched_before = 0
     s.room = std.num.min(s.room * 4, MOST_ROWS)
     std.num.max(s.batch.len(), s.numbers.len())
 }
@@ -434,11 +459,10 @@ priv fn fetch_rows(mut s: LoopState) needs { Rows } fails { ReadError } {
     s.at = 0
     s.batch.reset(MOST_ROWS, BATCH_BYTES)
     let from = s.fetched
-    if s.coming is .PairLinks { .. } {
+    if s.coming is .PairLinks {
         Rows.get(s.table, s.numbers.others()[from..], mut s.batch)?
     } else {
         Rows.get(s.table, s.numbers.numbers()[from..], mut s.batch)?
     }
-    s.fetched_before = from
     s.fetched = from + s.batch.len()
 }

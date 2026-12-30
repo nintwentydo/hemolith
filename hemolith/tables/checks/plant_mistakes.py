@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Plants one mistake at a time in hemolith.tables and checks that a test notices.
+
+Each mistake goes into a copy of the workspace, so nothing here changes your files. It fails if:
+
+  - the tests don't pass before anything is planted
+  - a mistake's code isn't there any more, or is there more than once
+  - the broken code doesn't compile
+  - no test notices, or one only ran out of time
+
+The tests written by hand go first. The random ones only run for a mistake that those miss, unless you ask for --everything, which
+lists every test that notices each mistake.
+
+Usage: plant_mistakes.py [--only WORDS]... [--at-once N] [--everything]
+"""
+
+import argparse
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parents[3]
+PACKAGE = Path("hemolith/tables")
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:", "whole:")
+THE_REST = ("random:", "compare:", "saving:", "power:")
+
+# What goes wrong, the file, the code as it is, and the broken version.
+MISTAKES = [
+    # What belongs in a tree
+    ("a link that goes both ways is only found from one end", "entries.blood",
+     "    if far != 0 { push_link(mut p, at, far, number, Across { other: near, side: BOTH_SIDES - points.side }) }\n", ""),
+    ("a link from a row to itself only counts at one end", "entries.blood",
+     "Across { other: near, side: BOTH_SIDES }", "Across { other: near, side: points.side }"),
+    ("a pair is unique one way round only", "entries.blood",
+     "    if !(std.bytes.cmp(bytes[a..a_end], bytes[b..b_end]) is .Greater) { return }", "    if true { return }"),
+    ("a reference to several tables forgets which one", "entries.blood",
+     "            p.bytes.push_u32_be(to.table)", "            p.bytes.push_u32_be(0)"),
+    ("an update leaves the old entry", "entries.blood",
+     "if !has_key(kit.now, j, j_end, kit.was.key(x)) { let _", "if !has_key(kit.now, j, j_end, kit.was.key(x)) && j == j_end { let _"),
+    ("an update doesn't change the other end of a link", "entries.blood",
+     "if has_entry(kit.was, i, i_end, kit.now.key(y), kit.now.value(y)) { continue }", "if has_key(kit.was, i, i_end, kit.now.key(y)) { continue }"),
+    ("a key that's too long gets as far as the store", "entries.blood",
+     "    if key > hemolith.pages.MAX_KEY {", "    if key > hemolith.pages.MAX_KEY * 2 {"),
+    ("a deleted row's ID stays in the tree of IDs", "entries.blood",
+     "        let _ = w.delete(s, ids_tree(table), old[old.len() - 16..])?\n", ""),
+    # Unique rules
+    ("a clash isn't looked for", "entries.blood",
+     "            if kit.is_noting && plan.indexes[index].job is .Unique", "            if false && plan.indexes[index].job is .Unique"),
+    ("rows with a missing field clash", "entries.blood",
+     "        if v.is_missing() { is_whole = false }\n", ""),
+    ("a clash names the wrong two rows", "finish.blood",
+     "        if first == 0 { first = number; return true }\n        second = number\n", "        if first == 0 { first = number; return true }\n        second = first\n"),
+    ("a clash is only looked for among rows changed since the structure did", "finish.blood",
+     "    let rows = d.work.earlier.clone()\n", "    let rows: Vec<RowKey> = []\n"),
+    # Row IDs
+    ("an app can use the ID of a deleted row", "writes.blood",
+     "    if was_here { fail .IdTaken { table, id } }\n", "    let _ = was_here\n"),
+    ("an app can use an ID that Hemolith made and that's gone", "writes.blood",
+     "    if is_ours(m.s.db.keys, table, id) { fail .IdTaken { table, id } }\n", ""),
+    ("an app can use the ID of another row", "writes.blood",
+     "    if is_here { fail .IdTaken { table, id } }\n", "    let _ = is_here\n"),
+    ("a deleted row's ID isn't remembered", "writes.blood",
+     "    let is_used = !is_ours(m.s.db.keys, row.table, id)\n", "    let is_used = false\n"),
+    ("the limit on IDs never moves", "ids.blood",
+     "    if time < limit { .None } else {", "    if time < limit || limit > 0 { .None } else {"),
+    ("a kept refusal leaves the limit alone", "replies.blood",
+     "if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? }", "let _ = d.common[0].maker.newest()"),
+    ("IDs start from the clock when the database is opened", "tables.blood",
+     "Maker.starting_after(known.ids)", "Maker.starting_after(known.ids * 0)"),
+    ("two IDs can differ only under the tag", "ids.blood",
+     "    while !is_after(id, m.last) {", "    while id.hi < m.last.hi {"),
+    ("an old key counts for ever", "ids.blood",
+     "(k.stopped == 0 || time_of(id) <= k.stopped) && ", ""),
+    ("the tag is the same in every table", "ids.blood",
+     "[(table >> 24).to_u8(), (table >> 16 & 255).to_u8(), (table >> 8 & 255).to_u8(), (table & 255).to_u8(),", "[(table >> 24).to_u8(), 0, 0, 0,"),
+    # Row numbers
+    ("the next row gets the same number", "writes.blood",
+     "    d.common[0].next.insert(table, number + 1)\n", "    d.common[0].next.insert(table, number)\n"),
+    ("numbers aren't set aside in the data file", "writes.blood",
+     "        put_number(mut d.trees.write[0], m.s.inner, next_key(table), first_free) catch { e => fail store_refusal(e) }\n", ""),
+    # Deletes
+    ("a cascade only goes one step", "writes.blood",
+     "    let next: u64 = 0\n    while next < doomed.len() {", "    let next: u64 = 0\n    let reach = doomed.len()\n    while next < reach {"),
+    ("a cascade can take one row more than it may", "writes.blood",
+     "                    if doomed.len() >= most { return false }", "                    if doomed.len() > most { return false }"),
+    ("cleared rows don't count towards the most", "writes.blood",
+     "doomed.len() + slots.len() >= most", "slots.len() >= most"),
+    ("cleared rows aren't given back", "writes.blood",
+     "        cleared.push(hemolith.run.RowAt { table: row.table, number: row.number })\n", ""),
+    ("only one reference in a row is cleared", "writes.blood",
+     "                own.push(slot)\n                slots.insert(x, own)", "                if own.is_empty() { own.push(slot) }\n                slots.insert(x, own)"),
+    ("a delete follows the rule of a link's other end", "writes.blood",
+     "                if across.side & points.side == 0 { continue }", "                if across.side == 0 { continue }"),
+    ("a row that's in the way isn't noticed", "finish.blood",
+     "        if points.on_delete != .Restrict && !d.work.is_restructured { continue }", "        if true { continue }"),
+    ("a changed delete rule hides a row that's in the way", "finish.blood",
+     "        if points.on_delete != .Restrict && !d.work.is_restructured { continue }", "        if points.on_delete != .Restrict { continue }"),
+    ("a refused delete names the wrong rows", "finish.blood",
+     "    w.lowest.truncate(hemolith.run.MOST_BLOCKERS_SHOWN)", "    w.lowest.truncate(hemolith.run.MOST_BLOCKERS_SHOWN - 1)"),
+    ("a deleted row's links still show", "reads.blood",
+     "    if d.work.is_gone(target.table, target.number) { return false }\n", ""),
+    ("a deleted row still shows at the other end of a link", "reads.blood",
+     "if work.is_gone(far_table, across.other) { 0 } else { across.other }", "across.other"),
+    ("a deleted row is still a target", "reads.blood",
+     "            if work.is_gone(table, number) { last = number; repeats = 0; return true }\n", ""),
+    # References
+    ("a reference to nothing is saved", "finish.blood",
+     "            if is_first { missing = .Some((each, to)) }", "            let _ = is_first"),
+    ("a reference to a deleted row is called missing", "finish.blood",
+     "        let was_deleted = d.work.gone_ids.contains(target)", "        let was_deleted = false && d.work.gone_ids.contains(target)"),
+    ("the first missing reference isn't the one that's named", "finish.blood",
+     "is_before(each, other) } else { true }", "is_before(other, each) } else { true }"),
+    ("a reference that waited isn't settled", "writes.blood",
+     "    if !d.work.pending.is_empty() { settle_pending(m, plan, mut d, table, own, number)? }\n", ""),
+    ("a row that has moved on is still waiting", "writes.blood",
+     "    if !is_here || !is_same_target(d.old, plan.indexes[i].parts[0], target) { return .None }", "    if !is_here { return .None }"),
+    # Writes that carry an ID
+    ("another write with the same ID gets the first one's reply", "replies.blood",
+     "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.view_of()[..FINGERPRINT] == write.fingerprint || true {"),
+    ("an old write ID with no record can run", "replies.blood",
+     "    if time_of(write.id) + m.s.db.keep_ms < now { return .Expired }\n", ""),
+    ("a write ID below the floor can run", "replies.blood",
+     "    if has_floor && !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "    let _ = has_floor\n"),
+    ("a write ID can be from next week", "replies.blood",
+     " || time_of(write.id) > now + MOST_AHEAD", ""),
+    ("a reply is cleared too soon", "replies.blood",
+     "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {"),
+    ("saving a reply doesn't look for one that's there", "replies.blood",
+     "    match look_earlier(m, mut w, r.write)? {\n", "    if true { return }\n    match look_earlier(m, mut w, r.write)? {\n"),
+    ("a refusal replaces a reply that's there", "replies.blood",
+     "        if earlier is .New { save_one_reply(m, mut d, r)? }", "        save_one_reply(m, mut d, r)?"),
+    ("a reply isn't in the log", "finish.blood",
+     "        push_reply(mut r, saved, floor)\n", "        let _ = floor\n"),
+    # How requests end
+    ("an undo forgets that something was saved", "layer.blood",
+     "    d.phase = .Idle\n}\n", "    d.phase = .Idle\n    d.is_over = false\n}\n"),
+    ("an undone structure change goes in the next record", "writes.blood",
+     "    w.record.clear()\n", ""),
+    ("an undone request's rows go in the next record", "writes.blood",
+     "    if !w.changed.is_empty() { w.changed.clear() }\n", ""),
+    ("reads go on after a save", "layer.blood",
+     "    if d.is_over { fail fault(\"request_over\", 0) }\n", ""),
+    ("a failed change can be carried on with", "layer.blood",
+     "    check_open(d)?\n    d.phase = .Failed\n", "    check_open(d)?\n"),
+    ("a request can start from another opening's structure", "layer.blood",
+     "    if structure.opened != m.s.db.opened || structure.number != number {", "    if structure.number != number {"),
+    ("a request can start from an old structure", "layer.blood",
+     "    if structure.opened != m.s.db.opened || structure.number != number {", "    if structure.opened != m.s.db.opened {"),
+    ("a second layer takes over the first one's request", "layer.blood",
+     "    let is_ours = !d[0].is_used\n", "    let is_ours = true\n"),
+    ("a failed flush says that nothing was saved", "finish.blood",
+     "        if e == hemolith.store.Error.Stopped { fail maybe_saved(e) }\n", ""),
+    ("a full disk says that nobody knows", "finish.blood",
+     "        if e == hemolith.store.Error.Stopped { fail maybe_saved(e) }\n", "        fail maybe_saved(e)\n"),
+    ("a saved write is reported as an error", "finish.blood",
+     "    forget_waits(m, mut d)\n}", "    settle_all(m, mut d)?\n}"),
+    ("nobody waits for what an undone request read", "layer.blood",
+     "            .Ok(u) => if (try u.wait(m.s.inner)) is .Err(e) { why = .Some(e) },", "            .Ok(u) => wait_quietly(m.s.inner, move u),"),
+    ("a request that changed nothing doesn't wait for what it read", "finish.blood",
+     "        end_early(m, mut d)\n        settle_all(m, mut d)?\n        return", "        end_early(m, mut d)\n        return"),
+    # The log
+    ("rows from before a structure change are logged after it", "structure.blood",
+     "    close_rows(mut d.work, cutoff)?\n", ""),
+    ("the limit on IDs isn't in the log", "finish.blood",
+     "    if d.work.is_limit_new { push_limit(mut r, d.work.limit ?? 0) }\n", ""),
+    ("the numbers that are set aside aren't in the log", "record.blood",
+     "push_varint(mut r, if reserve.is_new { reserve.first_free } else { 0 })", "push_varint(mut r, 0)"),
+    ("a damaged record can say that it's longer than it is", "record.blood",
+     "    if at > b.len() || len > b.len() - at { fail bad_record(at) }\n", ""),
+    ("a damaged record can have a row number that's too big", "record.blood",
+     "        let number = next_number(b, mut at, MOST_ROWS)?\n", "        let number = next_number(b, mut at, std.u64.MAX)?\n"),
+    ("a replay forgets the IDs that were used", "record.blood",
+     "        if end == 2 { w.put(s, used_tree(table), bytes, []) catch { e => fail store_error(e) } }\n", ""),
+    ("the floor isn't in the log", "record.blood",
+     "    if floor is .Some(id) {\n        r.push(FLOOR)", "    if floor is .Some(id) && id == std.Uuid.nil() {\n        r.push(FLOOR)"),
+    ("a replay only takes the next structure number", "record.blood",
+     "    if number <= a.plan.number || number > MOST_STRUCTURES {", "    if number != a.plan.number + 1 {"),
+    ("a replay carries on with the old structure", "record.blood",
+     "    save_schema(mut w, s, number, bytes) catch { e => fail store_error(e) }\n    a.plan = next\n", "    save_schema(mut w, s, number, bytes) catch { e => fail store_error(e) }\n"),
+    # Structure
+    ("a structure number is used again after an undo", "structure.blood",
+     "    d.common[0].structures = std.num.max(d.common[0].structures, plan.number) + 1\n", "    d.common[0].structures = plan.number + 1\n"),
+    ("a slow change goes ahead without its entries", "structure.blood",
+     "        if rows > 0 { fail refused(\"change_needs_every_row\", number.to_u64()) }\n", "        let _ = rows\n"),
+    ("a table with rows gets a field that every row needs", "structure.blood",
+     "        if rows > 0 { fail .NotEmpty { step: i } }\n", "        let _ = rows\n"),
+    ("a dropped table leaves its trees", "structure.blood",
+     "for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)]", "for tree in [ids_tree(t.number), used_tree(t.number)]"),
+    ("a dropped index leaves its tree", "structure.blood",
+     "    let trees = [old.indexes[i].tree for i in unmatched(old, new)]\n", "    let trees: Vec<u64> = []\n"),
+    ("setting the ends of a link builds nothing", "structure.blood",
+     "        (.Points(x), .Points(y)) => Points { on_delete: y.on_delete, ..x } == y,", "        (.Points(_), .Points(_)) => true,"),
+    ("a new index counts as empty when it isn't", "structure.blood",
+     "    let .Points(points) = index.job else { return false }", "    let .Points(points) = index.job else { return true }"),
+    ("a session keeps its old structure", "tables.blood",
+     "    if number == known { return .None }", "    if number == known || known != 0 { return .None }"),
+    # Reads
+    ("a range gives its last row again", "reads.blood",
+     "            d.from.push_bytes(place.bytes)\n            d.from.push(0)\n", "            d.from.push_bytes(place.bytes)\n"),
+    ("a scan stops at a long row", "reads.blood",
+     "            next = first_above(.Some(number))\n        }\n    }\n    false\n}\n\nfn read_get", "        }\n    }\n    false\n}\n\nfn read_get"),
+    ("a full batch says there's no more", "reads.blood",
+     "            if !is_first && !batch.has_room() { more = true; return false }\n            let .Some(number) = number_in(key) else { bad", "            if !is_first && !batch.has_room() { return false }\n            let .Some(number) = number_in(key) else { bad"),
+    ("a walk backwards gives the last entry of each part again", "sources.blood",
+     "from, .Some(mark), way, most) }", "from, to, way, most) }"),
+    ("targets are lost when it jumps to the next one", "reads.blood",
+     "                next = first_above(.Some(number))\n                return false", "                return false"),
+    ("a walk gives the last entry of each part again", "sources.blood",
+     "        mark.push(0)\n", ""),
+    ("a walk skips entries between two parts", "sources.blood",
+     "        mark.push(0)\n", "        mark[mark.len() - 1] = 255\n"),
+    # Requests that are told to give up, or run out of time
+    ("a write that's stopped goes on record", "finish.blood",
+     "    cutoff.check()?\n    hand_over(m, mut d, now, r, room)?\n", "    let cut = try cutoff.check()\n    hand_over(m, mut d, now, r, room)?\n    cut?\n"),
+    ("it looks again after the save has been handed over", "finish.blood",
+     "    hand_over(m, mut d, now, r, room)?\n", "    hand_over(m, mut d, now, r, room)?\n    cutoff.check()?\n"),
+    ("`finish` never looks while it counts one row's links", "finish.blood",
+     "find_users(m, plan, mut d, i, row, cutoff) { x => in_the_way", "find_users(m, plan, mut d, i, row, hemolith.run.Cutoff {}) { x => in_the_way"),
+    ("`finish` never looks between deleted rows", "finish.blood",
+     "            cutoff.check()?\n            let _ = find_users", "            let _ = find_users"),
+    ("`finish` never looks between keys", "finish.blood",
+     "        cutoff.check()?\n        let end = d.kit.ends[n]\n", "        let end = d.kit.ends[n]\n"),
+    ("`finish` never looks while it works out which clash to name", "finish.blood",
+     "        cutoff.check()?\n        let .Some(t) = plan.table_at(row.table)", "        let .Some(t) = plan.table_at(row.table)"),
+    ("`finish` never looks between references that wait", "finish.blood",
+     "            cutoff.check()?\n            if still_waiting", "            if still_waiting"),
+    ("building the record never looks", "record.blood",
+     "            if i % 1024 == 1023 { cutoff.check()? }\n", ""),
+    ("`delete` never looks", "layer.blood",
+     "table, numbers, most, cutoff, mut cleared)", "table, numbers, most, hemolith.run.Cutoff {}, mut cleared)"),
+    ("following links never looks", "writes.blood",
+     "        if !more { return false }\n        cutoff.check()?\n", "        if !more { return false }\n"),
+    ("taking rows out never looks", "writes.blood",
+     "        cutoff.check()?\n        remove_row(", "        remove_row("),
+    ("clearing references never looks", "writes.blood",
+     "    for row in rows {\n        cutoff.check()?\n", "    for row in rows {\n"),
+    ("dropping trees never looks", "structure.blood",
+     "        cutoff.check()?\n        d.trees.write[0].drop_tree", "        d.trees.write[0].drop_tree"),
+    ("`begin` queues for a turn after it was told to stop", "layer.blood",
+     "    let w = take_turn(m, cutoff)?\n", "    let w = m.s.inner.begin() catch { e => fail store_refusal(e) }\n"),
+    ("`begin` never looks while it waits for its turn", "layer.blood",
+     "    loop {\n        cutoff.check()?\n        match move (try m.s.inner.begin_within", "    cutoff.check()?\n    loop {\n        match move (try m.s.inner.begin_within"),
+    ("`begin` waits too long between looks", "layer.blood", "TURN_WAIT_MS: i64 = 50", "TURN_WAIT_MS: i64 = 400"),
+    ("a store that stops looks like a turn that hasn't come", "layer.blood",
+     "            .Err(e) => fail store_refusal(e),\n        }\n    }\n}", "            .Err(_) => fail .Stopped,\n        }\n    }\n}"),
+    ("`begin` doesn't look once it has its turn", "layer.blood",
+     "    if (try cutoff.check()) is .Err(why) {", "    if (try hemolith.run.Cutoff {}.check()) is .Err(why) {"),
+    ("`begin` gives up and keeps its turn", "layer.blood",
+     "        d.unsure.push_linear(w.give_up(m.s.inner, ()))\n        fail why\n    }\n    match", "        d.trees.write.push_linear(w)\n        fail why\n    }\n    match"),
+    ("a write that's cut short forgets the replies it was going to clear", "layer.blood",
+     "    if !d.common.is_empty() { d.common[0].oldest = .None }\n", ""),
+    ("a big sort loses its place between two stretches", "finish.blood",
+     "        width *= 2\n", "        width *= 4\n"),
+    ("a big sort never looks", "finish.blood",
+     "                if sorted.len() % SORTED_AT_ONCE == 0 { cutoff.check()? }\n", ""),
+]
+
+
+def test(folder, names):
+    """Runs the tests with these words in their names, and answers with Blood's own report."""
+    env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"), BLOOD_TEST_TIMEOUT_MS="90000")
+    command = ["blood", "--db", str(folder / "cache"), "--json", "test", str(PACKAGE)]
+    for name in names:
+        command += ["-k", f"hemolith.tables.{name}"]
+    run = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
+    try:
+        return json.loads(run.stdout)
+    except ValueError:
+        return {"passed": 0, "failed": 0, "refused": 1, "choices": [], "refusals": [{"why": run.stdout + run.stderr}]}
+
+
+def copy_workspace(base, name):
+    folder = Path(base) / name
+    folder.mkdir()
+    for f in ("workspace.blood", "package.lock"):
+        shutil.copy(WORKSPACE / f, folder)
+    shutil.copytree(WORKSPACE / "hemolith", folder / "hemolith", ignore=shutil.ignore_patterns("*.py", "__pycache__"))
+    return folder
+
+
+def plant(folders, mistake, everything):
+    """Answers with what went wrong, or "", and the tests that noticed."""
+    what, file, old, new = mistake
+    folder = folders.get()
+    path = folder / PACKAGE / file
+    code = path.read_text()
+    try:
+        if code.count(old) != 1:
+            return f"this code is there {code.count(old)} times", []
+        path.write_text(code.replace(old, new))
+        for names in [BY_HAND + THE_REST] if everything else [BY_HAND, THE_REST]:
+            report = test(folder, names)
+            if report["refused"]:
+                whys = [r["why"] for r in report["refusals"]] + [c["refusal"] for c in report["choices"] if c["refusal"]]
+                return "the broken code doesn't compile: " + whys[0][:600], []
+            stops = [(c["name"].removeprefix("hemolith.tables."), c["observation"]["stop"]) for c in report["choices"]]
+            noticed = [name for name, stop in stops if stop == "Failed"]
+            if noticed:
+                return "", noticed
+            # Running out of time isn't noticing: a busy machine could do that to any test.
+            unsure = [f"{name} ({stop})" for name, stop in stops if stop != "Complete"]
+            if unsure:
+                return "a test stopped without passing or failing: " + ", ".join(unsure), []
+        return "no test noticed", []
+    finally:
+        path.write_text(code)
+        folders.put(folder)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--only", action="append", help="plant only the mistakes with these words in their description")
+    args.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
+    args.add_argument("--everything", action="store_true", help="run every test for every mistake")
+    args = args.parse_args()
+    chosen = [m for m in MISTAKES if not args.only or any(words in m[0] for words in args.only)]
+    for what, file, old, _ in chosen:
+        count = (WORKSPACE / PACKAGE / file).read_text().count(old)
+        if count != 1:
+            print(f"The code for this one is there {count} times: {what}")
+    started = time.monotonic()
+    problems = 0
+    with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-") as base:
+        first = copy_workspace(base, "copy-0")
+        report = test(first, BY_HAND + THE_REST)
+        if report["failed"] or report["refused"] or not report["passed"]:
+            sys.exit("the tests have to pass before planting anything: " + json.dumps(report["refusals"])[:2000])
+        print(f"{report['passed']} tests pass with nothing planted.\n", flush=True)
+        # Each copy is used for one mistake after another, so that only what changed is compiled again.
+        folders = queue.Queue()
+        folders.put(first)
+        for n in range(1, args.at_once):
+            folders.put(Path(shutil.copytree(first, Path(base) / f"copy-{n}")))
+        with ThreadPoolExecutor(args.at_once) as pool:
+            results = pool.map(lambda mistake: plant(folders, mistake, args.everything), chosen)
+            for mistake, (problem, noticed) in zip(chosen, results):
+                print(("PROBLEM " if problem else "noticed ") + mistake[0])
+                if problem:
+                    problems += 1
+                    print("        " + problem)
+                for name in noticed:
+                    print("        by: " + name)
+                sys.stdout.flush()
+    print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
+    sys.exit(1 if problems or not chosen else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -4,11 +4,40 @@
 /// point leaves the old root and everything it needs as they were.
 namespace hemolith.store
 
-/// How many pages to write in one go.
+/// The most pages to write in one go.
 priv const JOINED: u64 = 128
 
+/// How many pages to gather and write in one go.
+fn Core.batch(s: Core) -> u64 { std.num.clamp(s.options.burst / hemolith.pages.PAGE, 1, JOINED) }
+
+/// Trying to use a disk that was full takes the last free space from everyone else for a moment. So it only happens once in this many
+/// calls to `upkeep`, which is about once a second, and once in this many refusals.
+priv const LOOK_EVERY: u64 = 10
+priv const TRY_EVERY: u64 = 100
+
 /// Flushes the data file, and its length. A lighter flush needn't save the length, and the file may have grown since the last one.
-priv fn flush(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync(data, .Stable)? }
+/// The caller has `flush_turn`. If this fails, the store has stopped.
+priv fn Core.flush(s: Core) needs { std.sys.Fs } fails { Error } {
+    // Whoever flushed last may have lost some of this caller's pages.
+    if s.is_stopped() { fail Error.Stopped }
+    std.sys.Fs.sync(s.data, .Stable) catch { e => { s.stop(); fail Error.Disk { kind: e.kind } } }
+}
+
+/// Flushes the data file now and then, so that the disk never has much to do at once. The caller has the file's turn, and has just
+/// written this many pages.
+fn Core.keep_pace(s: Core, pages: u64) needs { std.sys.Fs } fails { Error } {
+    let due = s.with_desk { mut d =>
+        d.unflushed += pages
+        let due = d.unflushed * hemolith.pages.PAGE >= s.options.burst
+        if due { d.unflushed = 0 }
+        due
+    }
+    if due {
+        s.flush_turn.acquire(1)
+        defer s.flush_turn.release(1)
+        if (try s.flush()).is_err() { fail Error.Stopped }
+    }
+}
 
 /// How many pages a tidy-up needs for its own list of what's in use, with some to spare.
 priv fn map_pages(pages: u64) -> u64 { 2 * (pages / 65_024 + 1) + 8 }
@@ -23,6 +52,18 @@ fn Session.room_for(s: Session, count: u64, room: Room) needs { std.sys.Fs } fai
         if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }
         s.store.make_room(0, count + s.store.spare_after(room))?
     }
+}
+
+/// Lets the next write that needs more of the disk try again, after it was full. Nothing in here can tell that somebody else has made
+/// room. A new root does this too, but if there's nothing new to save there won't be one.
+fn Session.look_for_room(s: Session) {
+    s.store.with_desk { mut d => d.no_room_for = std.u64.MAX; d.refusals = 0 }
+    if s.log is .Some(log) { log.try_again() }
+}
+
+/// For a write that failed. If nobody calls `upkeep`, this is how the store finds out that the disk isn't full any more.
+fn Session.count_refusal(s: Session, why: Error) {
+    if why == Error.DiskFull && s.store.with_desk({ mut d => d.refusals += 1; d.refusals >= TRY_EVERY }) { s.look_for_room() }
 }
 
 /// How many pages have to stay free after a write. A tidy-up can't work without some, and only a tidy-up gives any back.
@@ -82,13 +123,14 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
     }
     waiting.sort_by { a, b => a.at.page.cmp(b.at.page) }
     let reader = s.reader()
-    let bytes = Vec.with_capacity<u8>(JOINED * hemolith.pages.PAGE)
+    let most = s.store.batch()
+    let bytes = Vec.with_capacity<u8>(most * hemolith.pages.PAGE)
     let from: u64 = 0
     while from < waiting.len() {
         bytes.clear()
         let first = waiting[from].at.page.to_u64()
         let to = from
-        while to < waiting.len() && to - from < JOINED && waiting[to].at.page.to_u64() == first + to - from {
+        while to < waiting.len() && to - from < most && waiting[to].at.page.to_u64() == first + to - from {
             // It can only be missing if it was freed a moment ago. Then it doesn't matter what's in its place.
             if !hemolith.pages.PageReader.look(reader, waiting[to].at, { p => bytes.truncate((to - from) * hemolith.pages.PAGE); let _ = p.copy_out(0, hemolith.pages.PAGE, mut bytes) }) {
                 bytes.resize_u8((to - from + 1) * hemolith.pages.PAGE, 0)
@@ -103,6 +145,7 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
                 if s.store.cache.written(w.ticket) { let _ = d.unwritten.remove(w.at.page) }
             }
         }
+        s.store.keep_pace(to - from)?
         from = to
     }
     waiting.len()
@@ -112,13 +155,15 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
 /// apart from one flush at the start.
 ///
 /// The store does this by itself when it's due, so nobody has to call it. If it fails, the database stops.
+///
+/// If the disk was full and isn't any more, writes can use it again after this.
 pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { fail Error.Stopped }
     s.store.turn.acquire(1)
     let started = try start_tidy(s, log)
     s.store.turn.release(1)
     let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
-    let .Some(t) = move begun else { return }
+    let .Some(t) = move begun else { s.look_for_room(); return }
     finish_tidy(s, log, move t)?
 }
 
@@ -134,6 +179,13 @@ fn Session.tidy_in_turn(s: Session) -> bool needs { std.sys.Fs } fails { Error }
 /// A tidy-up that's under way. New log records already go to the other file.
 priv linear struct Tidy { switched: hemolith.log.Switch, state: State, changes: hemolith.pages.MapChanges, log_sizes: (u64, u64) }
 
+/// New records go to the log's other file from here on. The caller has the turn, so no write can look at the wrong file's size.
+priv fn switch_log(store: Core, log: hemolith.log.Log) -> hemolith.log.Switch needs { std.sys.Fs } fails { Error } {
+    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    store.with_desk { mut d => d.log_file = 1 - d.log_file }
+    switched
+}
+
 /// Picks the state to save, while no write can start. If there's something to do, the caller then has the file's turn.
 priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { std.sys.Fs } fails { Error } {
     let store = s.store
@@ -143,7 +195,7 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     if store.is_stopped() { fail Error.Stopped }
     if state.number == saved { store.file_turn.release(1); return .None }
     let sizes = log_sizes(store.folder)?
-    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    let switched = switch_log(store, log)?
     // The switch flushed everything, and nobody could add to it since.
     store.publish(state.logged)
     let changes = store.with_desk { mut d =>
@@ -169,17 +221,21 @@ priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std
 fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChanges, mark: hemolith.log.Mark, log_sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let store = s.store
     if mark.number != state.logged { fail Error.BadRoot }
+    // After a flush has failed, some pages may be gone, and the next flush wouldn't say so.
+    if store.is_stopped() { fail Error.Stopped }
     store.with_desk { mut d => d.log_file = mark.generation % 2 }
     let _ = s.write_waiting()?
-    let (saved, unsure) = store.with_desk { mut d => (d.saved, d.unsure) }
-    let map = write_map(store, saved.map, changes)?
-    flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }
+    let map = write_map(store, store.with_desk({ mut d => d.saved.map }), changes)?
+    store.flush_turn.acquire(1)
+    defer store.flush_turn.release(1)
+    store.flush()?
     let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
-    let pages = store.with_desk { mut d => d.space.pages() }
+    // A write may have saved a root with new sizes since this tidy-up began, so look at these now.
+    let (saved, unsure, log_sizes, pages) = store.with_desk { mut d => (d.saved, d.unsure, larger(d.log_sizes, log_sizes), d.space.pages()) }
     let generation = saved.generation + 1
     let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(mark, unsure, log_sizes) }
     hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
-    flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }
+    store.flush()?
     // Only now can the old root's pages be used again.
     store.with_desk { mut d =>
         let _ = d.space.release(saved.number)
@@ -189,6 +245,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
         d.log_sizes = log_sizes
         d.tidied += 1
         d.no_room_for = std.u64.MAX
+        d.refusals = 0
     }
 }
 
@@ -215,10 +272,14 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
 /// If not, it leaves a note in the log that everything so far is safe. **Without that note, damage to the last few saves looks just
 /// like a power cut, and they'd vanish without an error.** `close` leaves one too, and so does each tidy-up.
 ///
+/// Once a second it also lets writes try a disk that was full again.
+///
 /// If it's never called, writes do the tidy-ups themselves, but nothing leaves notes in between.
 pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
-    if s.store.shown.with({ mut v => v.looked_after = true; v.stopped }) { fail Error.Stopped }
+    let (stopped, looks) = s.store.shown.with { mut v => v.looks = v.looks.wrapping_add(1); (v.stopped, v.looks) }
+    if stopped { fail Error.Stopped }
+    if looks % LOOK_EVERY == 0 { s.look_for_room() }
     if log.used() >= s.store.options.log_limit { s.tidy()?; return }
     log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }
 }
@@ -228,7 +289,7 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
 fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
     let limit = s.store.options.log_limit
-    if log.used() >= (if s.store.shown.with({ mut v => v.looked_after }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
+    if log.used() >= (if s.store.shown.with({ mut v => v.looks > 0 }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
 }
 
 /// Puts a second copy of the newest root in another slot.
@@ -237,28 +298,32 @@ fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
 /// change that isn't in the log, that would leave the change out and nobody could tell. With two copies, damage to one does no harm.
 priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
     let data = s.store.data
+    s.store.flush_turn.acquire(1)
+    defer s.store.flush_turn.release(1)
     let slots = hemolith.pages.read_slots(data) catch { e => fail page_error(e) }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     hemolith.pages.write_slot(data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
-    flush(data) catch { e => fail Error.Disk { kind: e.kind } }
+    s.store.flush()?
 }
 
 /// The log's file has grown since the newest root was saved, so this saves the same root again with the new size. Otherwise nobody
 /// could tell if the new part went missing. It's rare, because a file never gets shorter.
-fn Session.save_sizes(s: Session) needs { std.sys.Fs } fails { Error } {
+///
+/// A tidy-up can take seconds, so this goes in between its flushes. It uses no page that the root on the disk doesn't.
+fn Session.save_sizes(s: Session, sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let store = s.store
-    store.turn.acquire(1)
-    defer store.turn.release(1)
-    store.file_turn.acquire(1)
-    defer store.file_turn.release(1)
+    store.flush_turn.acquire(1)
+    defer store.flush_turn.release(1)
     if store.is_stopped() { fail Error.Stopped }
-    let sizes = log_sizes(store.folder) catch { _ => { store.stop(); fail Error.Stopped } }
-    if store.with_desk({ mut d => d.log_sizes }) == sizes { return }
-    write_sizes(store, sizes) catch { _ => { store.stop(); fail Error.Stopped } }
+    let known = store.with_desk { mut d => d.log_sizes }
+    if larger(known, sizes) == known { return }
+    write_sizes(store, larger(known, sizes)) catch { _ => { store.stop(); fail Error.Stopped } }
 }
 
-/// The same root again, with these sizes. They have to be certain.
+priv fn larger(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (std.num.max(a.0, b.0), std.num.max(a.1, b.1)) }
+
+/// The same root again, with these sizes. They have to be certain. The caller has `flush_turn`, or nobody else is here yet.
 fn write_sizes(store: Core, sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
@@ -266,12 +331,16 @@ fn write_sizes(store: Core, sizes: (u64, u64)) needs { std.sys.Fs } fails { Erro
     let .Some((mark, unsure, _)) = read_extra(root.extra) else { fail Error.BadRoot }
     let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(mark, unsure, sizes), ..root }
     hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), next) catch { e => fail page_error(e) }
-    flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }
+    store.flush()?
     store.with_desk { mut d => d.log_sizes = sizes; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
 }
 
-/// Whether the log uses more of its file than the newest root knows about.
-fn Core.has_grown(s: Core, used: u64) -> bool { s.with_desk { mut d => used > (if d.log_file == 0 { d.log_sizes.0 } else { d.log_sizes.1 }) } }
+/// If the log uses more of its file than the newest root knows about, how long both files are now. The caller has the turn. Only a
+/// write makes a file longer, and that's flushed before it goes on, so these are certain.
+fn Core.new_sizes(s: Core, used: u64) -> Option<(u64, u64)> needs { std.sys.Fs } fails { Error } {
+    let known = s.with_desk { mut d => if d.log_file == 0 { d.log_sizes.0 } else { d.log_sizes.1 } }
+    if used > known { .Some(log_sizes(s.folder)?) } else { .None }
+}
 
 /// Makes a sealed write the newest state by saving a root for it, with nothing in the log. The caller has the turn.
 fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } {
@@ -279,7 +348,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
     let .Some(log) = s.log else { undo(store, sealed); fail Error.Stopped }
     store.file_turn.acquire(1)
     defer store.file_turn.release(1)
-    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    let switched = switch_log(store, log)?
     store.publish(base.logged)
     let state = State { number: base.number + 1, logged: base.logged, names: sealed.names }
     // Readers keep the old state until the root is safe. It can't be in `coming`, or another thread could show it too early.

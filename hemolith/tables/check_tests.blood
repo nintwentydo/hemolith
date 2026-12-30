@@ -57,7 +57,7 @@ test "check: it names every kind of damage" {
                 let _ = put_row(schema, "M", 21, [("to", ref_to(p, 1))])?
                 let _ = put_row(schema, "P", 5, [])?
                 let _ = remove(schema, "P", [5], 1)?
-                hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 0), reply: [] }))?
+                hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 0), reply: [] }), hemolith.run.Cutoff {})?
             }
             (p, number_of_table(schema, "L"), number_of_table(schema, "M"))
         }

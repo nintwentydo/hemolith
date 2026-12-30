@@ -71,7 +71,7 @@ priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_i
                         // The schema package refuses some of these by itself.
                         let applied: Option<hemolith.schema.Applied> = try hemolith.schema.apply(schema, changes, 777)
                         if applied is .Some(a) {
-                            hemolith.run.Changes.restructure(a.schema, a.steps)?
+                            hemolith.run.Changes.restructure(a.schema, a.steps, hemolith.run.Cutoff {})?
                             schema = a.schema.clone()
                             is_reshaped = true
                         }
@@ -97,12 +97,12 @@ priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_i
                     _ => if !rows.is_empty() {
                         let cleared: Vec<hemolith.run.RowAt> = []
                         let numbers = [rows[d.pick(rows.len())].number for _ in 0..1 + d.pick(2)]
-                        hemolith.run.Changes.delete(t.number, numbers, if d.chance(8) { 1 } else { 30 }, mut cleared)?
+                        hemolith.run.Changes.delete(t.number, numbers, if d.chance(8) { 1 } else { 30 }, hemolith.run.Cutoff {}, mut cleared)?
                         if !cleared.is_empty() { tally.cleared += 1 }
                     },
                 }
             }
-            hemolith.run.Changes.finish(.None)?
+            hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
         }
         match done {
             .Ok(_) => { tally.finished += 1; if is_reshaped { tally.reshaped += 1 } },

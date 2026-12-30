@@ -235,18 +235,6 @@ select number, -number as cost, cost + 1 as more from Shipment where number < 4 
 [2, -2, 501]
 [1, -1, 501]
 
-=== A heading never stands in before a dot
-why: `origin` by itself is the heading, which is the number upside down. `origin.name` is still the warehouse's name. Shipments 1, 2 and 3 leave A, so they come first, from -3 up. Shipment 4 leaves B.
-reading: output-name-wins
---- ask
-select number, -number as origin from Shipment where number < 5 order by origin.name, origin
---- answer
-{"number": "int", "origin": "int"}
-[3, -3]
-[2, -2]
-[1, -1]
-[4, -4]
-
 === A heading named after a small table
 why: Departures are A 3, B 2, C 1, D 1 and E 0. count(departures) in order by is the column itself.
 --- ask

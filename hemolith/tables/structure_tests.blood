@@ -169,7 +169,7 @@ test "structure: a change that has to read every row is refused with one code, a
             let applied = hemolith.schema.apply(m.schema(), [quick.clone(), slow.clone()], 777)?
             provide { Tables.Stored(m) } {
                 begin_now()?
-                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) is .Err(.Failed(e)) && e.code == "change_needs_every_row"
+                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) is .Err(.Failed(e)) && e.code == "change_needs_every_row"
                 assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
                 hemolith.run.Changes.undo()
                 hemolith.run.Changes.settle()?
@@ -182,7 +182,7 @@ test "structure: a change that has to read every row is refused with one code, a
             let applied = hemolith.schema.apply(m.schema(), [quick.clone(), .AddField { table: "A", field: end_field("must", "A", .Restrict) }], 777)?
             provide { Tables.Stored(m) } {
                 begin_now()?
-                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) is .Err(.NotEmpty { .. })
+                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) is .Err(.NotEmpty { .. })
                 hemolith.run.Changes.undo()
             }
         }

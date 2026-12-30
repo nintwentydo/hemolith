@@ -135,14 +135,15 @@ costs one, and one more if it's on the far side.
 buffer grows, and counts the old and new copies together. Once the buffers are
 big enough, a walk allocates nothing.
 
-With one row pinned on each side, a walk starts from the end with fewer links. It
-finds that end by counting some links at each, which can read a few times as many
-links as the quieter row has. So a pair with one very busy row is cheap if the
-other row is quiet. If both are busy, the counting can double the cost. `Reachable`
-stops counting if it finds a link straight from one row to the other.
+With a different row pinned on each side, a walk starts from the end with fewer
+links. It finds that end by counting some links at each, which can read a few times
+as many links as the quieter row has. So a pair with one very busy row is cheap if
+the other row is quiet. If both are busy, the counting can double the cost.
+`Reachable` stops counting if it finds a link straight from one row to the other.
 
-`Paths` of more than 16 steps also checks that both ends can reach enough links. A
-route can't use a link twice, so if one end can't, there's no route.
+A route can't use a link twice, so a long one needs enough links within reach. For
+more than 16 steps, `Paths` checks that first. With one row pinned on each side, it
+checks both ends. Otherwise it only checks the near side.
 
 Five cases can use a lot of work for few answers:
 
@@ -168,19 +169,20 @@ A few rows have most of the links. The busiest has about one link in 50.
 
 | Question | Median | Slowest 1% start at | Answers | Work | Per unit of work |
 | --- | --- | --- | --- | --- | --- |
-| Friends of friends, all | 8.5 µs | 1.0 ms | 2,887 | 2,902 | 30 ns |
-| Friends of friends, first 10 | 1.4 µs | 2.3 µs | 9 | 24 | 62 ns |
-| Reachable, all | 91 ms | 129 ms | 150,000 | 1,314,251 | 69 ns |
-| Reachable, all, rows numbered close together | 65 ms | 97 ms | 150,000 | 1,302,839 | 50 ns |
-| Reachable, first 10 | 1.5 µs | 2.6 µs | 10 | 17 | 91 ns |
-| Reachable, one pair | 18 µs | 0.98 ms | 1 | 793 | 56 ns |
-| Shortest for one pair, from both ends | 74 µs | 1.7 ms | 63 | 5,092 | 47 ns |
-| Shortest for one pair, from one end | 36 ms | 263 ms | 72 | 583,980 | 76 ns |
-| Cheapest for one pair, from both ends | 2.1 ms | 12 ms | 1 | 35,514 | 101 ns |
-| Cheapest for one pair, from one end | 142 ms | 1,080 ms | 1 | 841,264 | 183 ns |
+| Friends of friends, all | 9.0 µs | 1.3 ms | 2,887 | 2,903 | 37 ns |
+| Friends of friends, first 10 | 1.4 µs | 2.1 µs | 9 | 25 | 60 ns |
+| Reachable, all | 80 ms | 210 ms | 150,000 | 1,314,252 | 65 ns |
+| Reachable, all, rows numbered close together | 61 ms | 103 ms | 150,000 | 1,302,840 | 48 ns |
+| Reachable, first 10 | 1.3 µs | 2.2 µs | 10 | 18 | 72 ns |
+| Reachable, one pair | 14 µs | 0.74 ms | 1 | 823 | 43 ns |
+| Shortest for one pair, from both ends | 67 µs | 1.4 ms | 63 | 5,149 | 41 ns |
+| Shortest for one pair, from one end | 32 ms | 101 ms | 72 | 583,983 | 62 ns |
+| Cheapest for one pair, from both ends | 2.4 ms | 4.7 ms | 1 | 35,533 | 67 ns |
+| Cheapest for one pair, from one end | 130 ms | 276 ms | 1 | 841,268 | 146 ns |
 
-The machine was overloaded at the time, so expect better on a quiet one. The
-slowest 1% are especially rough.
+The machine was very busy at the time, so expect better on a quiet one. When it was
+busier still, the medians were up to 2.4 times as long. The slowest 1% are
+especially rough.
 
 Answers and work are averages for one question. One or two busy rows can push
 them well above what the median question needs. "From one end" shows what searching
@@ -191,10 +193,9 @@ The in-memory source finds a row almost at once. Real tables will be slower. In 
 whole-table walk here, most of the time goes on waiting for memory: the lists of
 links, and the table of visited rows.
 
-The pair lines are from before walks chose the quieter end to start from. A
-comparison since then found random pairs within 3% of the old times. When one row
-was the busiest in the graph, `Reachable`, `Shortest` and `Paths` were 6 to 190
-times faster in total. `Cheapest` was up to 6% slower.
+Starting a pair from its quieter end made no real difference to random pairs. When
+one row was the busiest in the graph, `Reachable`, `Shortest` and `Paths` were 6 to
+190 times faster in total. `Cheapest` was up to 6% slower.
 
 To run it again:
 

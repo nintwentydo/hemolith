@@ -183,6 +183,8 @@ priv fn draft_head<S>(w: Write<S>, d: u32) -> Head fails { Error } {
 priv fn copy_page<S: PageReader + std.Copy>(mut w: Write<S>, at: PageRef, level: u8) -> u32 needs { std.sys.Fs } fails { Error } {
     let d = new_draft(mut w, level.to_u64() + 2, at.page)
     let bytes = std.mem.take(mut w.drafts[d.to_u64()].bytes)
+    // The draft never gets its memory back then, and `Parked.pages` has to know.
+    errdefer w.emptied += 1
     let ok = false
     read(w.s, at) { p => bytes.clear(); ok = p.copy_out(0, PAGE, mut bytes) }?
     let p = Plain { bytes }
@@ -234,13 +236,45 @@ priv fn go_down<S: PageReader + std.Copy>(mut w: Write<S>, t: u64, key: [u8]) ->
     exact
 }
 
+/// Finds which keys can be under entry `j` of the branch at step `k` of the path: from `low` on, and before `high` if there's
+/// an end to them. False if the pages above make no sense.
+priv fn bounds<S>(w: Write<S>, k: u64, j: u64, mut low: Vec<u8>, mut high: Vec<u8>, mut ends: bool) -> bool {
+    low.clear()
+    high.clear()
+    ends = false
+    let i = k
+    let at = j
+    while true {
+        let p = Plain { bytes: w.drafts[w.path[i].at.sum.to_u64()].bytes }
+        let .Some(h) = head_of(p) else { return false }
+        if i == k && !key_out(p, h, j, mut low) { return false }
+        // They end where the next entry starts. After the last one, that's in a branch further up.
+        if at + 1 < h.count { ends = true; return key_out(p, h, at + 1, mut high) }
+        if i == 0 { return true }
+        i -= 1
+        at = w.path[i].index
+    }
+    true
+}
+
 /// Makes every page on the path one of this write's own.
+///
+/// Each has to hold only keys that belong where it is. A page's keys can't belong in two places of one tree, so if a damaged tree
+/// leads to a page twice, this never lets go of it on the way to the wrong one.
 priv fn own_path<S: PageReader + std.Copy>(mut w: Write<S>, t: u64) needs { std.sys.Fs } fails { Error } {
+    let low: Vec<u8> = []
+    let high: Vec<u8> = []
+    let ends = false
     let level = w.trees[t].now.level
     for k in 0u64..w.path.len() {
         let at = w.path[k].at
         if at.page != 0 {
             let d = private(copy_page(mut w, at, level)?)
+            if k > 0 {
+                let p = Plain { bytes: w.drafts[d.sum.to_u64()].bytes }
+                let right = bounds(w, k - 1, w.path[k - 1].index, mut low, mut high, mut ends)
+                if !right || !keys_are_in(p, low, if ends { .Some(high.view_of()) } else { .None }) { fail damaged(at.page) }
+            }
             w.path[k].at = d
             if k == 0 { w.trees[t].now.at = d } else {
                 let up = w.path[k - 1]
@@ -249,6 +283,16 @@ priv fn own_path<S: PageReader + std.Copy>(mut w: Write<S>, t: u64) needs { std.
         }
         if level > 0 { level -= 1 }
     }
+}
+
+/// Whether every key of a page is from `low` on, and before `high` if there is one.
+priv fn keys_are_in<P: Raw>(p: P, low: [u8], high: Option<[u8]>) -> bool {
+    let .Some(h) = head_of(p) else { return false }
+    let .Some(first) = seek(p, h, low) else { return false }
+    if first.at != 0 { return false }
+    let .Some(end) = high else { return true }
+    let .Some(last) = seek(p, h, end) else { return false }
+    last.at == h.count
 }
 
 // Putting.
@@ -530,9 +574,14 @@ priv fn join<S: PageReader + std.Copy>(mut w: Write<S>, k: u64, level: u8) -> Op
                 if right { run.append(w.other) }
                 w.run = run
                 if !ok { fail damaged(w.drafts[d.to_u64()].was) }
-                // If a damaged branch led to two pages that don't follow each other, one page of both could never be read.
-                let edge = if right { mine.count } else { w.other.len() }
-                if std.bytes.cmp(w.run.key(edge - 1), w.run.key(edge)) != .Less { fail damaged(source_of(w).name(at)) }
+                // If a damaged branch led to a page that belongs somewhere else, one page of both could never be read.
+                if at.page != 0 {
+                    let low: Vec<u8> = []
+                    let high: Vec<u8> = []
+                    let ends = false
+                    let fine = bounds(w, k - 1, j, mut low, mut high, mut ends) && std.bytes.cmp(w.other.key(0), low) != .Less
+                    if !fine || (ends && std.bytes.cmp(w.other.key(w.other.len() - 1), high) != .Less) { fail damaged(at.page) }
+                }
                 let f = NOTHING
                 for n in 0u64..w.run.len() { f = f.with(w.run, n) }
                 if !f.ok() { continue }
@@ -597,6 +646,9 @@ priv fn only_child<P: Raw>(p: P, level: u8) -> Option<Only> {
 /// It checks that every page makes sense first. So a page that was already wrong, but still matched its checksum, isn't copied
 /// and given a new one. That's `Error.Damaged`, with the number of the old page.
 ///
+/// `space` has to be the one that knows the state this started from. A page that the write replaced has to be in use there, and
+/// can't be let go of twice, or that's `Error.Damaged` too.
+///
 /// If it fails, `space` is as it was, the write is gone, and so are any trees that were loaded for it. Afterwards, call
 /// `space.publish` when readers may see it, or `space.forget` if they never will.
 pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
@@ -605,7 +657,9 @@ pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) 
     let pages: Vec<NewPage> = []
     let names = try {
         finish_drafts(mut w, mut space, mut done, mut pages)?
-        name_trees(mut w, mut space, mut done, mut pages)?
+        let names = name_trees(mut w, mut space, mut done, mut pages)?
+        check_replaced(space, w.number, w.replaced, w.loaded)?
+        names
     } catch {
         e => {
             for p in pages { free_page(mut space, p.at.page) }

@@ -8,6 +8,8 @@ priv struct Runner {
     priv unseen: Vec<u32>,
     /// One for each of `Plan.loops`.
     priv states: Vec<LoopState>,
+    /// The loops whose buffers the memory limit has been told about.
+    priv counted: Vec<u32>,
     priv followed: Followed,
     /// Values that only have to last until the row they were worked out for is done.
     priv short: Held,
@@ -41,7 +43,7 @@ priv struct Runner {
     priv memory: u64,
     /// Bytes held by things that don't count their own.
     priv other_bytes: u64,
-    priv until: Option<u64>,
+    priv cutoff: Cutoff,
     /// Rows until the clock is looked at again.
     priv next_look: u64,
     /// Off for tests.
@@ -65,7 +67,7 @@ priv struct Spot {
 
 priv const EMPTY_SPOT: Spot = Spot { table: 0, number: 0, id: std.Uuid { hi: 0, lo: 0 }, buffer: NOTHING, item: 0 }
 
-priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } fails { Error } {
+priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>) -> Runner from { stop } needs { std.sys.Random } fails { Error } {
     let zero: [u8; 16] = [0u8; 16]
     let hash_key = std.crypto.SipKey.from_bytes(zero)
     if r.has_sets {
@@ -77,7 +79,8 @@ priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } 
         spots: Vec.filled(r.levels, EMPTY_SPOT),
         unseen: r.unseen.clone(),
         states,
-        followed: new_followed(),
+        counted: [],
+        followed: new_followed(limits.memory),
         short: new_held(SHORT_LIVED),
         known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
         known_values: new_held(KNOWN),
@@ -97,7 +100,7 @@ priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } 
         work_left: limits.work,
         memory: limits.memory,
         other_bytes: 0,
-        until: limits.until,
+        cutoff: Cutoff { until: limits.until, stop },
         next_look: 0,
         shortcuts: r.shortcuts,
         changed: false,
@@ -131,6 +134,13 @@ priv fn damaged(mut r: Runner) -> Stop {
     stop(mut r, .Damaged, NOWHERE, "A saved row makes no sense, so there's no safe answer. The data is damaged.")
 }
 
+/// For a value of a type that the checker should never have let through. Treating it as missing would give
+/// a wrong answer that looks right.
+@cold
+priv fn wrong_kind(mut r: Runner) -> Stop {
+    stop(mut r, .Damaged, NOWHERE, "A value turned up that isn't of the type it should be, so there's no safe answer.")
+}
+
 /// Turns down a sum. `fixed` says whether the answer's places come from its type.
 @cold
 priv fn sum_refused(mut r: Runner, e: hemolith.value.Error, fixed: bool, at: hemolith.query.Span) -> Stop {
@@ -145,7 +155,7 @@ priv fn sum_refused(mut r: Runner, e: hemolith.value.Error, fixed: bool, at: hem
 
 /// Whether carrying on can't make sense of anything, so this beats every other reason.
 priv fn is_final(kind: Error.Kind) -> bool {
-    kind is .WorkLimit | .MemoryLimit | .TimeLimit | .RowLimit | .Damaged | .Storage(_)
+    kind is .WorkLimit | .MemoryLimit | .TimeLimit | .Stopped | .RowLimit | .Damaged | .Storage(_)
 }
 
 /// Takes the reason something was refused, to keep it until the steps before it are done for every row.
@@ -185,17 +195,34 @@ priv fn out_of_work(mut r: Runner) -> Stop {
 /// How many rows go by before the clock is looked at.
 priv const ROWS_PER_LOOK: u64 = 1_024
 
-/// Looks at the clock now and then. `rows` is how many have gone by since the last call.
+/// Sees whether the request has to give up. It looks at the clock only now and then. `rows` is how many have
+/// gone by since the last call.
 priv fn check_time(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Stop } {
-    let .Some(until) = r.until else { return }
+    if is_stopped(r.cutoff) { fail give_way(mut r) }
     if rows < r.next_look {
         r.next_look -= rows
         return
     }
     r.next_look = ROWS_PER_LOOK
-    if std.sys.Clock.now() >= until {
-        fail stop(mut r, .TimeLimit, NOWHERE, "This request took too long. Nothing was changed or returned.")
-    }
+    if is_late(r.cutoff) { fail out_of_time(mut r) }
+}
+
+@cold
+priv fn took_too_long() -> Error { refusal(.TimeLimit, .None, "This request took too long. Nothing was changed or returned.") }
+
+@cold
+priv fn was_stopped() -> Error { refusal(.Stopped, .None, "This request was stopped. Nothing was changed or returned.") }
+
+@cold
+priv fn out_of_time(mut r: Runner) -> Stop {
+    r.problem = .Some(took_too_long())
+    .Refused
+}
+
+@cold
+priv fn give_way(mut r: Runner) -> Stop {
+    r.problem = .Some(was_stopped())
+    .Refused
 }
 
 @inline
@@ -204,7 +231,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes
 }
 
 @inline
@@ -403,6 +430,8 @@ priv struct Followed {
     /// it's always checked. Empty until there are enough rows to need it.
     priv by_id: Vec<u32>,
     priv by_number: Vec<u32>,
+    /// How many bytes to keep for later rows.
+    priv most_bytes: u64,
 }
 
 priv const PLACES: u64 = 1_024
@@ -411,7 +440,8 @@ priv const FEW_FOLLOWED: u64 = 8
 priv const MOST_FOLLOWED: u64 = 4_096
 priv const MOST_FOLLOWED_BYTES: u64 = 1_048_576
 
-priv fn new_followed() -> Followed { Followed { batch: RowBatch.new(), rows: [], by_id: [], by_number: [] } }
+/// Rows are only kept to save reading them again, so they can't take up most of what a request may use.
+priv fn new_followed(memory: u64) -> Followed { Followed { batch: RowBatch.new(), rows: [], by_id: [], by_number: [], most_bytes: std.num.min(memory / 8, MOST_FOLLOWED_BYTES) } }
 
 @inline
 priv fn id_place(to: hemolith.value.RowRef) -> u64 { (to.id.lo ^ (to.id.lo >> 32)) & (PLACES - 1) }
@@ -459,7 +489,7 @@ priv fn Followed.place(mut f: Followed, i: u64) {
 /// Drops the rows after the first `len`, if there are too many to keep.
 @inline
 priv fn trim_followed(mut f: Followed, len: u64) {
-    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > MOST_FOLLOWED_BYTES {
+    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > f.most_bytes {
         f.rows.truncate(len)
         cut(mut f.batch, len)
     }
@@ -471,9 +501,10 @@ priv fn empty_followed(mut f: Followed) {
 }
 
 /// The row a reference points at, as an item of `followed`.
-priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.Span) -> u32 needs { Rows } fails { Stop } {
+priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.Span) -> u32 needs { Rows, std.sys.Clock } fails { Stop } {
     if find_followed(r.followed, to) is .Some(i) { return i }
     spend(mut r, 1)?
+    check_time(mut r, 1)?
     let before = r.followed.batch.len()
     make_room(mut r.followed.batch, 1)
     Rows.find(to.table, [to.id], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
@@ -482,13 +513,16 @@ priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.
         cut(mut r.followed.batch, before)
         fail stop(mut r, .MissingRow, at, "This reads a row that isn't there. An earlier step may have deleted it, or a later one may still have to add it.")
     }
-    note_followed(mut r.followed, to.table)
+    let item = note_followed(mut r.followed, to.table)
+    check_memory(mut r)?
+    item
 }
 
 /// The row with a number, as an item of `followed`. `.None` if there isn't one.
-priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> needs { Rows } fails { Stop } {
+priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> needs { Rows, std.sys.Clock } fails { Stop } {
     if find_numbered(r.followed, table, number) is .Some(i) { return .Some(i) }
     spend(mut r, 1)?
+    check_time(mut r, 1)?
     let before = r.followed.batch.len()
     make_room(mut r.followed.batch, 1)
     Rows.get(table, [number], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
@@ -497,12 +531,34 @@ priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> need
         cut(mut r.followed.batch, before)
         return .None
     }
-    .Some(note_followed(mut r.followed, table))
+    let item = note_followed(mut r.followed, table)
+    check_memory(mut r)?
+    .Some(item)
 }
 
 @cold
 priv fn broken_storage(mut r: Runner) -> Stop {
     stop(mut r, .Storage("broken_storage"), NOWHERE, "The storage gave back something other than what it was asked for.")
+}
+
+/// Lets go of what a statement needed, once it's done. No other statement has the same loops.
+priv fn end_step(mut r: Runner) {
+    while r.counted.try_pop() is .Some(n) {
+        let_go(mut r, r.states[n.to_u64()].counted)
+        r.states[n.to_u64()] = new_state()
+    }
+    end_walk(mut r.routes)
+    drop_adders(mut r)
+    for i in 0..r.known.len() { r.known[i] = .None }
+    empty_held(mut r.known_values)
+    empty_held(mut r.keys)
+    empty_held(mut r.out)
+    empty_followed(mut r.followed)
+}
+
+priv fn empty_held(mut h: Held) {
+    h.items.clear()
+    h.bytes.clear()
 }
 
 /// Forgets everything that was read, because a statement has changed the rows.

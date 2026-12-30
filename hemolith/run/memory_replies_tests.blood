@@ -11,7 +11,7 @@ test "a write ID gets its first reply back, refusals included" {
         provide { Tables.InMemory(store) } {
             begin_now()?
             assert Changes.earlier(write)? == .New
-            Changes.finish(.Some(SavedReply { write, reply: [7] }))?
+            Changes.finish(.Some(SavedReply { write, reply: [7] }), Cutoff {})?
             begin_now()?
             assert Changes.earlier(write)? == .Same([7])
             assert Changes.earlier(other)? == .Different
@@ -26,12 +26,12 @@ test "a write ID gets its first reply back, refusals included" {
             begin_now()?
             assert Changes.earlier(refused)? == .Same([8])
             assert Changes.earlier(write)? == .Same([7])
-            assert (try Changes.finish(.Some(SavedReply { write, reply: [1] }))) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_used", at: 0 }))
+            assert (try Changes.finish(.Some(SavedReply { write, reply: [1] }), Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_used", at: 0 }))
             Changes.undo()
             Changes.settle()?
             begin_now()?
             let long = SavedReply { write: WriteKey { id: write_id(0, 3), fingerprint: [0u8; 32] }, reply: Vec.filled<u8>(MAX_REPLY_BYTES + 1, 0) }
-            assert (try Changes.finish(.Some(long))) is .Err(.Failed(_))
+            assert (try Changes.finish(.Some(long), Cutoff {})) is .Err(.Failed(_))
         }
     }
 }
@@ -44,7 +44,7 @@ test "a reply is kept for a day, and a repeat after that is refused and not run 
         let second = WriteKey { id: write_id(20, 1), fingerprint: [1u8; 32] }
         provide { Tables.InMemory(store) } {
             begin_now()?
-            Changes.finish(.Some(SavedReply { write: first, reply: [1] }))?
+            Changes.finish(.Some(SavedReply { write: first, reply: [1] }), Cutoff {})?
         }
         std.sys.Clock.Test.advance(std.time.Duration { ns: 20 * 3_600_000_000_000 })
         store.read_clock()
@@ -64,14 +64,14 @@ test "a reply is kept for a day, and a repeat after that is refused and not run 
         provide { Tables.InMemory(store) } {
             assert Changes.keep_refusal(SavedReply { write: first, reply: [3] })? == .Expired
             begin_now()?
-            assert (try Changes.finish(.Some(SavedReply { write: first, reply: [3] }))) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_expired", at: 0 }))
+            assert (try Changes.finish(.Some(SavedReply { write: first, reply: [3] }), Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_expired", at: 0 }))
         }
         // Neither of those kept anything.
         assert standing(store, first)? == .Expired
     }
 }
 
-priv fn standing(store: MemoryStore, write: WriteKey) -> Earlier fails { ChangeError } {
+priv fn standing(store: MemoryStore, write: WriteKey) -> Earlier needs { std.sys.Clock } fails { ChangeError } {
     provide { Tables.InMemory(store) } {
         begin_now()?
         Changes.earlier(write)?
@@ -96,7 +96,7 @@ test "a write ID has to be a UUIDv7 from no more than a day ahead" {
             provide { Tables.InMemory(store) } {
                 assert (try Changes.keep_refusal(SavedReply { write, reply: [] })) == Result<Earlier, ChangeError>.Err(.BadWriteId)
                 begin_now()?
-                assert (try Changes.finish(.Some(SavedReply { write, reply: [] }))) == Result<(), ChangeError>.Err(.BadWriteId)
+                assert (try Changes.finish(.Some(SavedReply { write, reply: [] }), Cutoff {})) == Result<(), ChangeError>.Err(.BadWriteId)
             }
         }
     }
@@ -128,7 +128,7 @@ priv fn take_step(mut c: WriteCopy, table: u32, write: WriteKey, row: [u8]) need
             let _ = Changes.insert(table, .None, row)?
             c.next = .Finish
         },
-        .Finish => match (try Changes.finish(.Some(SavedReply { write, reply: b"yes".to_vec() }))) {
+        .Finish => match (try Changes.finish(.Some(SavedReply { write, reply: b"yes".to_vec() }), Cutoff {})) {
             .Ok(_) => {
                 c.reply = b"yes".to_vec()
                 c.next = .Done
@@ -185,7 +185,7 @@ test "two copies of one write get the same reply, whatever order their steps com
             provide { Tables.InMemory(store) } {
                 begin_now()?
                 let in_the_way = Changes.insert(t, .None, row)?
-                Changes.finish(.None)?
+                Changes.finish(.None, Cutoff {})?
                 let copies = [WriteCopy { next: .Begin, reply: [] }, WriteCopy { next: .Begin, reply: [] }]
                 let is_there = true
                 let at: u64 = 0
@@ -200,8 +200,8 @@ test "two copies of one write get the same reply, whatever order their steps com
                     if who == 2 {
                         begin_now()?
                         let cleared: Vec<RowAt> = []
-                        Changes.delete(t, [in_the_way.number], 1, mut cleared)?
-                        Changes.finish(.None)?
+                        Changes.delete(t, [in_the_way.number], 1, Cutoff {}, mut cleared)?
+                        Changes.finish(.None, Cutoff {})?
                         is_there = false
                     } else {
                         take_step(mut copies[who], t, write, row)?
@@ -222,8 +222,8 @@ test "two copies of one write get the same reply, whatever order their steps com
                 }
                 begin_now()?
                 let cleared: Vec<RowAt> = []
-                Changes.delete(t, [rows.number(i) for i in 0..rows.len()], 10, mut cleared)?
-                Changes.finish(.None)?
+                Changes.delete(t, [rows.number(i) for i in 0..rows.len()], 10, Cutoff {}, mut cleared)?
+                Changes.finish(.None, Cutoff {})?
             }
             // On to the next order: the last choice that has another option.
             while !path.is_empty() && path[path.len() - 1].0 + 1 == path[path.len() - 1].1 { path.truncate(path.len() - 1) }

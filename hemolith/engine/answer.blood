@@ -138,22 +138,32 @@ priv fn may(asked: Asked, need: hemolith.run.Need) -> bool {
     })
 }
 
-/// A request that changes something and has no ID. By the time `run` gives this back it's all saved, so nothing after that can
-/// turn it into an error that says otherwise.
+/// A request that changes something and has no ID. Its whole answer is made before anything is saved, so if there can't be one, nothing
+/// is changed. None of it leaves before `run` says that it's saved.
 priv fn write(asked: Asked, q: hemolith.run.Question, mut known: hemolith.run.Structure, mut answer: hemolith.wire.AnswerWriter,
               send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) -> Try
     needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
-    // The last chance to hear that the client has gone.
+    // Work that nobody waits for any more needn't begin.
     tell(send(mut answer))?
-    let done = match move (try hemolith.run.change_request(q, mut known, { need => may(asked, need) })) {
-        .Ok(done) => done,
-        .Err(e) => {
-            if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
-            fail refuse(asked, e)
-        },
+    let why_not: Option<hemolith.wire.Error> = .None
+    let done = try hemolith.run.change_request(q, mut known, { need => may(asked, need) }) { move done =>
+        // `run` starts again if the structure changes, and then this isn't the first time.
+        answer = hemolith.wire.AnswerWriter.new()
+        why_not = .None
+        // The last chance to hear that the time is up or that the client has gone. A finished answer isn't sent by this.
+        let made = try { write_done(done, mut answer)?; tell(send(mut answer))? }
+        if move made is .Err(e) {
+            why_not = .Some(e)
+            .None
+        } else { .Some(()) }
     }
-    let written = try write_done(done, mut answer)
-    if written is .Err(_) { fail hemolith.wire.saved_without_answer() }
+    if done is .Err(e) {
+        // An answer to something that wasn't saved.
+        answer = hemolith.wire.AnswerWriter.new()
+        if e.kind is .Stopped { if why_not is .Some(why) { fail why.clone() } }
+        if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
+        fail refuse(asked, e)
+    }
     .Answered
 }
 

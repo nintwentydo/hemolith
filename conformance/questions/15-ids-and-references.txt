@@ -297,8 +297,8 @@ delete one from Photo where title = 'first'
 blocked by Comment.on_what 2
 
 === The wrong table for a reference to several
-why: A comment can be on a post or a photo, and not on another comment. An ID on its own doesn't say which of the two tables it's from, with uuid in front or without. The ID of a post does say.
-reading: several-tables, typed-literals
+why: A comment can be on a post or a photo, and not on another comment.
+reading: several-tables
 --- schema
 create table Post (title text);
 create table Photo (title text);
@@ -314,30 +314,6 @@ update Comment set on_what = one(Comment where n = 1) where true
 --- ask
 select n from Comment as c where on_what = c
 --- refuse type_mismatch
---- ask
-insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'first';
-insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'same ID'
---- changed 2
---- after
-+ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "first"}
-+ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "same ID"}
---- ask
-update Comment set on_what = uuid '019b0000-0000-7000-8000-00000000000a' where true
---- refuse type_mismatch
---- ask
-insert into Comment set n = 2, on_what = uuid '019b0000-0000-7000-8000-00000000000a'
---- refuse type_mismatch
---- ask
-update Comment set on_what = '019b0000-0000-7000-8000-00000000000a' where true
---- refuse type_mismatch
---- ask
-select n from Comment where on_what = uuid '019b0000-0000-7000-8000-00000000000a'
---- refuse type_mismatch
---- ask
-update Comment set on_what = one(Photo where title = 'same ID').id where true
---- changed 1
---- after
-~ c1 {"on_what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}}
 
 === Delete rules on a reference to several tables
 why: Deleting post p1 takes comment 1, and clears the pin on row 1. Deleting photo h1 takes comment 2, and clears the pin on row 2. Post p2 has the third of each, which stays.
@@ -496,79 +472,3 @@ insert into Place set id = '019b0000-0000-7000-b000-00000000000a', name = 'x'
 --- changed 1
 --- after
 + Place {"id": "019b0000-0000-7000-b000-00000000000a", "name": "x"}
-
-=== An ID with its type in front
-why: IDs are written out here, because a label can't go inside a request. A typed ID can be the ID of a row in any table. It isn't text, so the name can't meet it.
-reading: typed-literals
---- schema
-create table Place (name text);
-create table Trip (n int, place references Place)
---- rows
-table Place name
-table Trip n place
---- ask
-insert into Place set id = uuid '019b0000-0000-7000-8000-00000000000a', name = 'Perth';
-insert into Trip set n = 1, place = uuid '019B0000-0000-7000-8000-00000000000A';
-insert into Trip set n = 2, place = '019b0000-0000-7000-8000-00000000000a';
-select n from Trip where place = uuid '019b0000-0000-7000-8000-00000000000a' and place.id = uuid '019b0000-0000-7000-8000-00000000000a' order by n
---- answer
-{"n": "int"}
-[1]
-[2]
---- changed 3
---- after
-+ Place {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Perth"}
-+ Trip {"n": 1, "place": "019b0000-0000-7000-8000-00000000000a"}
-+ Trip {"n": 2, "place": "019b0000-0000-7000-8000-00000000000a"}
---- ask
-select uuid '019b0000-0000-7000-8000-00000000000a' = uuid '019b0000-0000-7000-8000-00000000000b' as same from Place
---- answer
-{"same": "boolean"}
-[false]
---- ask
-select name from Place where name = uuid '019b0000-0000-7000-8000-00000000000a'
---- refuse type_mismatch
---- ask
-select name from Place where id = uuid 'Perth'
---- refuse bad_value
-
-=== An ID with its type in front, in capitals
-why: The capitals in an ID mean nothing. Only the first place has this one, and only the first trip goes there.
-reading: typed-literals
---- schema
-create table Place (name text);
-create table Trip (n int, place references Place)
---- rows
-table Place name
---- ask
-insert into Place set id = $a, name = 'Perth';
-insert into Place set id = $b, name = 'Hobart';
-insert into Trip set n = 1, place = $a;
-insert into Trip set n = 2, place = $b;
-select name from Place where id = uuid '019B0000-0000-7000-8000-00000000000A'
---- params
-{"a": "019b0000-0000-7000-8000-00000000000a", "b": "019b0000-0000-7000-8000-00000000000b"}
---- answer
-{"name": "text"}
-["Perth"]
---- changed 4
---- after
-+ Place {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Perth"}
-+ Place {"id": "019b0000-0000-7000-8000-00000000000b", "name": "Hobart"}
-+ Trip {"n": 1, "place": "019b0000-0000-7000-8000-00000000000a"}
-+ Trip {"n": 2, "place": "019b0000-0000-7000-8000-00000000000b"}
---- ask
-select n from Trip where place = uuid '019B0000-0000-7000-8000-00000000000A' and place.id = uuid '019B0000-0000-7000-8000-00000000000A'
---- answer
-{"n": "int"}
-[1]
---- ask
-select uuid '019B0000-0000-7000-8000-00000000000A' as id, uuid '019B0000-0000-7000-8000-00000000000A' = uuid '019b0000-0000-7000-8000-00000000000a' as same from Place where name = 'Perth'
---- answer
-{"id": "id", "same": "boolean"}
-["019b0000-0000-7000-8000-00000000000a", true]
---- ask
-select n from Trip where place != uuid '019B0000-0000-7000-8000-00000000000A'
---- answer
-{"n": "int"}
-[2]

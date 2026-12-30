@@ -128,8 +128,9 @@ pub fn Total.combine(mut t: Total, other: Total) fails { Error } {
     t.rows = rows
 }
 
-/// The answer so far. Refuses a sum that doesn't fit, and an average that never ends, such as a
-/// third. [[Total.finish_rounded]] rounds an average instead.
+/// The answer so far. Refuses a sum that doesn't fit, and an average of ints or decimals that never
+/// ends, such as a third. [[Total.finish_rounded]] rounds that one instead. A float is always rounded,
+/// and only once: the sum or average is worked out exactly first.
 pub fn Total.finish(t: Total) -> Value fails { Error } {
     match t.what {
         .CountRows => .Int(count_to_int(t.rows)?),
@@ -145,7 +146,7 @@ pub fn Total.finish(t: Total) -> Value fails { Error } {
         },
         .Average => {
             if t.known == 0 { return .Missing }
-            if t.kind is .Float { return .Float(t.float_average()?) }
+            if t.kind is .Float { return .Float(t.floats.average(t.known)?) }
             let (negative, top, bottom) = t.average_ratio()
             .Decimal(exact_fraction(negative, top, bottom)?)
         },
@@ -171,15 +172,6 @@ priv fn Total.average_ratio(t: Total) -> (bool, uint.U256, uint.U256) {
     let (negative, size) = t.decimals.parts()
     // 64 bits of rows times 10^28 is 158 bits.
     (negative, size, known.wrapping_mul(power_of_ten(t.decimals.places.to_u32())))
-}
-
-/// The exactly rounded sum divided by the count, so it's rounded twice, like the average of floats
-/// everywhere else.
-priv fn Total.float_average(t: Total) -> f64 fails { Error } {
-    let sum = t.floats.finish()?
-    let average = finite(sum / t.known.to_f64())?
-    if average == 0.0f64 && sum != 0.0f64 { fail bad(.Underflow) }
-    average
 }
 
 /// Whether `v` should replace the best so far. Two equal decimals can print differently, such as
@@ -281,8 +273,8 @@ priv fn DecimalSum.finish(s: DecimalSum) -> decimal.Decimal fails { Error } {
     settle(negative, size, s.places.to_u32())?
 }
 
-/// An exact sum of floats, rounded once at the end. It gives the same answer in any order, and the
-/// same one as Python's `math.fsum`.
+/// An exact sum of floats. The sum or the average is rounded once, at the end, so it's the same in any
+/// order. The sum is the same as Python's `math.fsum`.
 ///
 /// Every float is a whole number of 2^-1074, the smallest float there is, and the biggest is below
 /// 2^2098 of them. So the sum is one very long whole number. It's kept as digits of 32 bits, each
@@ -362,52 +354,96 @@ priv fn FloatSum.combine(mut s: FloatSum, other: FloatSum) {
 
 /// The float nearest to the exact sum, with a tie going to the even one.
 priv fn FloatSum.finish(s: FloatSum) -> f64 fails { Error } {
-    if s.digits.is_empty() { return 0.0f64 }
-    let sum = s.clone()
-    sum.carry()
-    let negative = sum.digits[FLOAT_DIGITS - 1] < 0
-    if negative {
-        for i in 0..FLOAT_DIGITS { sum.digits[i] = -sum.digits[i] }
-        sum.carry()
-    }
-    let top = FLOAT_DIGITS
-    while top > 0 && sum.digits[top - 1] == 0 { top -= 1 }
-    if top == 0 { return 0.0f64 }
-    // The place of the highest bit, counted from 0 at 2^-1074.
-    let highest = (top - 1) * 32 + 63 - sum.digits[top - 1].to_u64().leading_zeros()
+    let (negative, sum) = s.parts()
+    let .Some(highest) = sum.highest_bit() else { return 0.0f64 }
     // The place of the last bit a float can keep. A float has 53 bits, or fewer near zero.
     let lowest = if highest > 52 { highest - 52 } else { 0 }
-    let kept = sum.bits_from(lowest)
-    if lowest > 0 && sum.has_bit(lowest - 1) && (kept & 1 == 1 || sum.any_below(lowest - 1)) { kept += 1 }
-    // Rounding up can carry into a new bit, and then the exponent goes up by one by itself, because
-    // it sits right above the fraction.
-    let bits = if highest < 52 { kept } else { ((lowest + 1) << 52) + (kept - 0x10_0000_0000_0000) }
+    let half = lowest > 0 && sum.has_bit(lowest - 1)
+    let more = half && sum.any_below(lowest.to_i64() - 1)
+    nearest(negative, lowest, sum.bits_from(lowest.to_i64()), half, more)?
+}
+
+/// The float nearest to the exact sum divided by `count`, with a tie going to the even one. Dividing the
+/// rounded sum would round twice, and would refuse floats whose sum is too big but whose average isn't.
+/// Refuses an average that isn't 0 and would become 0. `count` isn't 0.
+priv fn FloatSum.average(s: FloatSum, count: u64) -> f64 fails { Error } {
+    let (negative, sum) = s.parts()
+    let .Some(highest) = sum.highest_bit() else { return 0.0f64 }
+    // Takes the top of the sum, with 62 more bits than the count has. Dividing that by the count gives 62
+    // or 63 bits, which is 9 more than a float keeps. When the sum is short this starts below its last
+    // bit, where there's nothing but zeros.
+    let from = highest.to_i64() - 62 - (63 - count.leading_zeros()).to_i64()
+    let top = std.u64.Wide { hi: sum.bits_from(from + 64), lo: sum.bits_from(from) }
+    // Neither refusal can happen: the count isn't 0, and 63 bits always fit.
+    let (bits, left) = std.u64.div_rem_wide(top, count) catch { std.DivByZero { .. } | std.Overflow { .. } => fail bad(.Overflow) }
+    // From here on it's like the sum. These are places counted from 0 at 2^-1074, so they can be negative.
+    let top_bit = from + 63 - bits.leading_zeros().to_i64()
+    let lowest: u64 = if top_bit > 52 { (top_bit - 52).to_u64() } else { 0 }
+    // At least 9, because the average has at least 62 bits. More than 63 when it's far too close to 0.
+    let extra = (lowest.to_i64() - from).to_u64()
+    if extra > 63 { fail bad(.Underflow) }
+    let half = (bits >> (extra - 1)) & 1 == 1
+    let more = half && (bits & ((1u64 << (extra - 1)) - 1) != 0 || left != 0 || sum.any_below(from))
+    let average = nearest(negative, lowest, bits >> extra, half, more)?
+    if average == 0.0f64 { fail bad(.Underflow) }
+    average
+}
+
+/// Puts a float together, rounding it to the nearest one, with a tie going to the even one. `kept` is the
+/// bits it keeps, and `lowest` is the place of the last of them. `half` is the first bit it can't keep,
+/// and `more` is whether anything comes after that.
+priv fn nearest(negative: bool, lowest: u64, kept: u64, half: bool, more: bool) -> f64 fails { Error } {
+    let rounded = if half && (more || kept & 1 == 1) { kept + 1 } else { kept }
+    // The exponent sits right above the fraction. The first of the 53 bits isn't stored, so adding it
+    // makes the exponent one more, which is what a float needs it to be. Near zero there's no such bit,
+    // and the exponent is 0. When rounding up carries into a new bit, that also fixes the exponent.
+    let bits = (lowest << 52) + rounded
     if bits >> 52 >= 0x7ff { fail bad(.Overflow) }
     let size = std.f64.from_bits(bits)
     if negative { -size } else { size }
 }
 
-/// 53 bits of the sum, starting at `from`.
-priv fn FloatSum.bits_from(s: FloatSum, from: u64) -> u64 {
-    let at = from / 32
-    let inside = from % 32
+/// The sign and the size, with every carry passed along.
+priv fn FloatSum.parts(s: FloatSum) -> (bool, FloatSum) {
+    let sum = s.clone()
+    sum.carry()
+    if sum.digits.is_empty() || sum.digits[FLOAT_DIGITS - 1] >= 0 { return (false, sum) }
+    for i in 0..FLOAT_DIGITS { sum.digits[i] = -sum.digits[i] }
+    sum.carry()
+    (true, sum)
+}
+
+/// The place of the highest bit, counted from 0 at 2^-1074, or nothing if the sum is 0.
+priv fn FloatSum.highest_bit(s: FloatSum) -> Option<u64> {
+    let top = s.digits.len()
+    while top > 0 && s.digits[top - 1] == 0 { top -= 1 }
+    if top == 0 { return .None }
+    .Some((top - 1) * 32 + 63 - s.digits[top - 1].to_u64().leading_zeros())
+}
+
+/// 64 bits of the sum, starting at `from`. There are only zeros below the first bit and above the last.
+priv fn FloatSum.bits_from(s: FloatSum, from: i64) -> u64 {
+    // Shifting right rounds down, and `&` gives what's left over, for negatives too.
+    let at = from >> 5
+    let inside = (from & 31).to_u64()
     let low = s.digit(at) >> inside
     let middle = s.digit(at + 1) << (32 - inside)
     let high = if inside == 0 { 0 } else { s.digit(at + 2) << (64 - inside) }
-    (low | middle | high) & 0x1f_ffff_ffff_ffff
+    low | middle | high
 }
 
-priv fn FloatSum.digit(s: FloatSum, at: u64) -> u64 {
-    if at < FLOAT_DIGITS { s.digits[at].to_u64() } else { 0 }
+priv fn FloatSum.digit(s: FloatSum, at: i64) -> u64 {
+    if at >= 0 && at < FLOAT_DIGITS.to_i64() { s.digits[at.to_u64()].to_u64() } else { 0 }
 }
 
-priv fn FloatSum.has_bit(s: FloatSum, at: u64) -> bool { (s.digit(at / 32) >> (at % 32)) & 1 == 1 }
+priv fn FloatSum.has_bit(s: FloatSum, at: u64) -> bool { s.bits_from(at.to_i64()) & 1 == 1 }
 
 /// Whether any bit below `at` is set.
-priv fn FloatSum.any_below(s: FloatSum, at: u64) -> bool {
-    for i in 0..at / 32 {
+priv fn FloatSum.any_below(s: FloatSum, at: i64) -> bool {
+    if at <= 0 { return false }
+    for i in 0..at.to_u64() / 32 {
         if s.digits[i] != 0 { return true }
     }
-    let inside = at % 32
-    inside > 0 && s.digit(at / 32) & ((1u64 << inside) - 1) != 0
+    let inside = (at & 31).to_u64()
+    inside > 0 && s.digit(at >> 5) & ((1u64 << inside) - 1) != 0
 }

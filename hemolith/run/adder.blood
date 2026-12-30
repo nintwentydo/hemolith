@@ -16,13 +16,19 @@ priv struct Adder {
     priv seen: Seen,
     /// Why it couldn't work out one of its values. It only counts if something reads the total.
     priv failed: Option<Error>,
+    /// What an exact sum of floats holds outside of this.
+    priv exact_bytes: u64,
 }
+
+priv const FLOAT_SUM_BYTES: u64 = 552
 
 priv fn new_adder(mut r: Runner, what: hemolith.value.Aggregate, distinct: bool, kind: hemolith.value.Kind, places: Places) -> Adder fails { Stop } {
     let least: u8 = if places is .Fixed(n) { n } else { 0u8 }
     let adds: hemolith.value.Aggregate = if what is .Sum | .Average { what } else { .CountRows }
     let sum = hemolith.value.Total.of_kind(adds, kind, least) catch { _ => fail stop(mut r, .Unsupported, NOWHERE, "That can't be added up.") }
-    Adder { what, distinct, rows: 0, known: 0, sum, best: .Missing, best_bytes: [], seen: new_seen(), failed: .None }
+    let exact_bytes: u64 = if kind is .Float && !(adds is .CountRows) { FLOAT_SUM_BYTES } else { 0 }
+    hold_other(mut r, exact_bytes)?
+    Adder { what, distinct, rows: 0, known: 0, sum, best: .Missing, best_bytes: [], seen: new_seen(), failed: .None, exact_bytes }
 }
 
 priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop } {
@@ -38,7 +44,10 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop 
     a.known += 1
     match a.what {
         .Count | .CountRows => {},
-        .Sum | .Average => a.sum.add(number_value(cell)) catch { e => fail sum_refused(mut r, e, true, NOWHERE) },
+        .Sum | .Average => {
+            let x = number_value(mut r, cell)?
+            a.sum.add(x) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
+        },
         .Min | .Max => {
             if a.known > 1 {
                 let o = order_cells(cell, bytes_of(p, r, cell), a.best, a.best_bytes)
@@ -46,8 +55,10 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop 
                 if !better { return }
             }
             a.best = cell
+            let_go(mut r, a.best_bytes.len())
             a.best_bytes.clear()
             a.best_bytes.push_bytes(bytes_of(p, r, cell))
+            hold_other(mut r, a.best_bytes.len())?
         },
     }
 }
@@ -112,5 +123,13 @@ priv fn small_total(mut r: Runner, a: Adder, places: Places, at: hemolith.query.
     }
 }
 
-/// What a total's set takes, to be given back once the total is done with.
-priv fn adder_weight(a: Adder) -> u64 { seen_weight(a.seen) }
+/// What a total's set and its best value take, to be given back once the total is done with.
+priv fn adder_weight(a: Adder) -> u64 { seen_weight(a.seen) + a.best_bytes.len() + a.exact_bytes }
+
+/// Lets go of the totals of the statement before this one.
+priv fn drop_adders(mut r: Runner) {
+    let held: u64 = 0
+    for i in 0..r.adders.len() { held += adder_weight(r.adders[i]) }
+    let_go(mut r, held)
+    r.adders.clear()
+}

@@ -1,7 +1,10 @@
 /// Moving to a new schema.
 ///
-/// Saving and replaying both go through [[move_trees]], with the old plan and the new one. Only quick changes work so far. One that has
+/// Saving and replaying both go through [[start_move]], with the old plan and the new one. Only quick changes work so far. One that has
 /// to read every row of a table that has some is refused with `change_needs_every_row`, before anything changes.
+///
+/// A request can be stopped between two trees, and not while one is dropped, because the store does that in one call. So dropping a very
+/// big table can hold everyone up for a while.
 ///
 /// For whoever builds the slow ones:
 ///
@@ -17,7 +20,8 @@
 ///   The older one comes first, and a key with a missing field never clashes.
 namespace hemolith.tables
 
-fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) -> Plan needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: hemolith.run.Cutoff) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    cutoff.check()?
     // The schema's own message can name tables, and this goes to whoever sent the request.
     let bytes = hemolith.schema.save(next) catch { hemolith.schema.Error { .. } => fail refused("bad_schema", 0) }
     if d.common.is_empty() { fail refused("not_begun", 1) }
@@ -25,17 +29,20 @@ fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Sche
     let new = Plan.of(d.common[0].structures, next.clone())
     d.work.is_restructured = true
     // Rows changed until now were for the old structure, so they get a part of the record to themselves.
-    close_rows(mut d.work)
-    move_trees(mut d.trees.write[0], m.s.inner, plan, new, steps)?
+    close_rows(mut d.work, cutoff)?
+    for tree in start_move(mut d.trees.write[0], m.s.inner, plan, new, steps)? {
+        cutoff.check()?
+        d.trees.write[0].drop_tree(m.s.inner, tree) catch { e => fail store_refusal(e) }
+    }
     save_schema(mut d.trees.write[0], m.s.inner, new.number, bytes) catch { e => fail store_refusal(e) }
     push_structure(mut d.work.record, new.number, bytes, steps)
     new
 }
 
 /// Moves the changed rows into the record, and starts a new list.
-priv fn close_rows(mut w: Work) {
+priv fn close_rows(mut w: Work, cutoff: hemolith.run.Cutoff) needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
     let record = std.mem.take(mut w.record)
-    push_rows(mut record, w)
+    push_rows(mut record, w, cutoff)?
     w.record = record
     w.earlier.append_copy(w.changed.keys())
     w.changed.clear()
@@ -94,13 +101,19 @@ priv fn is_new_reference(was: TablePlan, index: IndexPlan) -> bool {
     points.far.is_none() && index.parts[0].slot.to_u64() >= was.slots.len()
 }
 
-/// Changes every tree from what the old plan needs to what the new one does.
+/// Changes every tree from what the old plan needs to what the new one does. This is for a replay, which nothing cuts short.
 fn move_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    for tree in start_move(mut w, s, old, new, steps)? { w.drop_tree(s, tree) catch { e => fail store_refusal(e) } }
+}
+
+/// Does all of a move but dropping trees, and gives the ones to drop.
+priv fn start_move(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) -> Vec<u64> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     check_quick(mut w, s, old, new, steps)?
-    for i in unmatched(old, new) { w.drop_tree(s, old.indexes[i].tree) catch { e => fail store_refusal(e) } }
+    let trees = [old.indexes[i].tree for i in unmatched(old, new)]
     for t in old.tables {
         if new.table_at(t.number).is_some() { continue }
-        for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)] { w.drop_tree(s, tree) catch { e => fail store_refusal(e) } }
+        for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)] { trees.push(tree) }
         let _ = w.delete(s, META, next_key(t.number)) catch { e => fail store_refusal(e) }
     }
+    trees
 }

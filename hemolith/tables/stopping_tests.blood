@@ -1,0 +1,829 @@
+/// Requests that are told to give up, or run out of time, at every place that looks.
+namespace hemolith.tables
+
+/// Counts every look at a [[hemolith.run.Cutoff]], and can cut a request short at any of them.
+priv struct Watch {
+    stop: std.sync.Atomic<bool>,
+    is_late: std.sync.Atomic<bool>,
+    /// How often [[Watching]] has been asked for the time. Only looks do that.
+    looks: std.sync.Atomic<u64>,
+    /// The look to cut it short at, counting from 1. 0 is never.
+    cut_at: std.sync.Atomic<u64>,
+    by_time: std.sync.Atomic<bool>,
+    /// The time of day, in milliseconds.
+    wall: std.sync.Atomic<u64>,
+}
+
+priv fn new_watch() -> Watch {
+    Watch { stop: std.sync.Atomic.new(false), is_late: std.sync.Atomic.new(false), looks: std.sync.Atomic.new<u64>(0), cut_at: std.sync.Atomic.new<u64>(0), by_time: std.sync.Atomic.new(false), wall: std.sync.Atomic.new<u64>(1000) }
+}
+
+// Blood only uses an atomic that it gets as itself.
+priv fn set_flag(flag: std.sync.Atomic<bool>, to: bool) { flag.store(to, .SeqCst) }
+priv fn is_set(flag: std.sync.Atomic<bool>) -> bool { flag.load(.SeqCst) }
+priv fn set_count(n: std.sync.Atomic<u64>, to: u64) { n.store(to, .SeqCst) }
+priv fn count_in(n: std.sync.Atomic<u64>) -> u64 { n.load(.SeqCst) }
+priv fn add_one(n: std.sync.Atomic<u64>) -> u64 { n.fetch_add(1, .SeqCst) + 1 }
+
+priv const TOO_LATE: u64 = 1_000_000
+
+/// What a request under test gets. It's never late until the watch says so.
+priv fn cutoff_of(w: Watch) -> hemolith.run.Cutoff from { w } { hemolith.run.Cutoff { until: .Some(TOO_LATE), stop: .Some(w.stop) } }
+
+/// Counts looks from 0 again, and cuts the request short at the `nth`. The flag goes up during the look before that one.
+priv fn cut_at_look(w: Watch, nth: u64, by_time: bool) {
+    set_count(w.looks, 0)
+    set_count(w.cut_at, nth)
+    set_flag(w.by_time, by_time)
+    set_flag(w.is_late, false)
+    set_flag(w.stop, nth == 1 && !by_time)
+}
+
+priv fn cut_now(w: Watch, by_time: bool) { if by_time { set_flag(w.is_late, true) } else { set_flag(w.stop, true) } }
+
+priv layer Watching(w: Watch): std.sys.Clock {
+    fn now() -> u64 {
+        let n = add_one(w.looks)
+        let at = count_in(w.cut_at)
+        if at != 0 && is_set(w.by_time) && n >= at { set_flag(w.is_late, true) }
+        if at != 0 && !is_set(w.by_time) && n + 1 >= at { set_flag(w.stop, true) }
+        if is_set(w.is_late) { TOO_LATE } else { 0 }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (count_in(w.wall) * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// How a request goes if it's left alone.
+@derive(Copy, Eq, Show)
+priv enum Way {
+    /// It does a bit of everything, and works.
+    Works,
+    Clashes,
+    /// Rows are in the way of what it deleted. Some were there before, and some point at it since.
+    Blocked,
+    /// It read something and changed nothing.
+    Looks,
+}
+
+priv fn some_tables() -> Vec<hemolith.schema.Change> {
+    [
+        new_table("P", [text_field("name"), int_field("n")], [["name"]], .None),
+        new_table("Child", [int_field("n"), ref_field("up", ["P"], .Cascade), ref_field("near", ["P"], .SetNull)], [], .None),
+        new_table("Hard", [ref_field("p", ["P"], .Restrict)], [], .None),
+        new_table("Old", [int_field("n"), ref_field("p", ["P"], .Restrict)], [["n"]], .None),
+        new_index("Child", ["n"]),
+        new_index("Old", ["-n"]),
+    ]
+}
+
+priv fn some_rows(schema: hemolith.schema.Schema) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let p = number_of_table(schema, "P")
+    for i in 1u64..=6 { let _ = put_row(schema, "P", i, [("name", .Text("n$i")), ("n", .Int(1))])? }
+    for i in 1u64..=6 { let _ = put_row(schema, "Child", i, [("n", .Int(2)), ("up", ref_to(p, 1 + i % 2)), ("near", ref_to(p, 2 + i % 3))])? }
+    for i in 1u64..=3 { let _ = put_row(schema, "Hard", i, [("p", ref_to(p, 5))])? }
+    for i in 1u64..=3 { let _ = put_row(schema, "Old", i, [("n", .Int(i.to_i64())), ("p", ref_to(p, 6))])? }
+}
+
+priv fn delete_some(schema: hemolith.schema.Schema, table: str, ids: [u64], cutoff: hemolith.run.Cutoff) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let t = number_of_table(schema, table)
+    let numbers: Vec<u64> = []
+    for id in ids { if (hemolith.run.Rows.number_of(t, uid(id)) catch { e => fail read_refusal(e) }) is .Some(n) { numbers.push(n) } }
+    let cleared: Vec<hemolith.run.RowAt> = []
+    hemolith.run.Changes.delete(t, numbers, 1000, cutoff, mut cleared)?
+}
+
+/// One whole request, as a server would do it, up to where it's told that it worked.
+priv fn do_it(way: Way, write: Option<hemolith.run.WriteKey>, cutoff: hemolith.run.Cutoff) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let known = hemolith.run.Structure.unknown()
+    hemolith.run.Rows.structure(mut known) catch { e => fail read_refusal(e) }
+    let schema = known.schema
+    let p = number_of_table(schema, "P")
+    hemolith.run.Changes.begin(known.id, cutoff)?
+    let reply: Option<hemolith.run.SavedReply> = .None
+    if write is .Some(key) {
+        // Being told that it's been here before would be a mistake in this test's eyes.
+        if hemolith.run.Changes.earlier(key)? != hemolith.run.Earlier.New { fail refused("seen_before", 0) }
+        reply = .Some(hemolith.run.SavedReply { write: key, reply: [9] })
+    }
+    match way {
+        .Looks => {},
+        .Clashes => {
+            for i in 11u64..=14 { let _ = put_row(schema, "P", i, [("name", .Text("new$i"))])? }
+            let _ = put_row(schema, "P", 15, [("name", .Text("n3"))])?
+        },
+        .Blocked => {
+            let _ = put_row(schema, "Hard", 10, [("p", ref_to(p, 5))])?
+            delete_some(schema, "P", [5], cutoff)?
+            for i in 11u64..=13 { let _ = put_row(schema, "Hard", i, [("p", ref_to(p, 5))])? }
+        },
+        .Works => {
+            // It waits for a row that comes next.
+            let _ = put_row(schema, "Hard", 10, [("p", ref_to(p, 20))])?
+            let _ = put_row(schema, "Hard", 11, [("p", ref_to(p, 20))])?
+            let _ = put_row(schema, "P", 20, [("name", .Text("n20"))])?
+            delete_some(schema, "P", [1, 3], cutoff)?
+            let applied = hemolith.schema.apply(schema, [.DropTable("Old"), .DropIndex(.On { table: "Child", fields: [hemolith.schema.NewIndexField { name: "n" }] })], 777) catch { _ => fail refused("bad_test_change", 0) }
+            hemolith.run.Changes.restructure(applied.schema, applied.steps, cutoff)?
+            for i in 21u64..=23 { let _ = put_row(applied.schema, "P", i, [("name", .Text("n$i"))])? }
+            delete_some(applied.schema, "P", [4, 21], cutoff)?
+        },
+    }
+    hemolith.run.Changes.finish(reply, cutoff)?
+}
+
+/// What came of it, as text. Codes only, because two databases have different row numbers.
+priv fn outcome(done: Result<(), hemolith.run.ChangeError>) -> str {
+    match done {
+        .Ok(_) => "worked",
+        .Err(.Stopped) => "stopped",
+        .Err(.OutOfTime) => "out of time",
+        .Err(.UniqueClash { ids, .. }) => "clash ${ids.0.lo & 0xffff} ${ids.1.lo & 0xffff}",
+        .Err(.DeleteBlocked(all)) => "blocked ${[b.count for b in all]}",
+        .Err(e) => "$e",
+    }
+}
+
+/// Runs a request in a session of its own, and undoes it if it didn't work.
+priv fn run_it(db: Database, way: Way, write: Option<hemolith.run.WriteKey>, cutoff: hemolith.run.Cutoff) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        let done = try do_it(way, write, cutoff)
+        if done.is_err() {
+            hemolith.run.Changes.undo()
+            hemolith.run.Changes.settle()?
+        }
+        outcome(done)
+    }
+}
+
+priv fn state_of(db: Database) -> Vec<(u64, u64, u64)> needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    check_database(db)?
+    let s = db.open_session()?
+    defer s.close()
+    fingerprint(mut s)?
+}
+
+/// A new database, closed again, with everything a [[Way]] needs.
+priv fn make_ready() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of(some_tables())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { begin_now()?; some_rows(m.schema())?; save_it()? }
+}
+
+/// What a request does when nobody cuts it short.
+priv struct Whole { said: str, looks: u64, before: Vec<(u64, u64, u64)>, after: Vec<(u64, u64, u64)> }
+
+priv fn whole_of(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>) -> Whole needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+    make_ready()?
+    let db = open("/db", small())?
+    defer db.close()
+    let before = state_of(db)?
+    cut_at_look(w, 0, false)
+    let said = run_it(db, way, write, cutoff_of(w))?
+    let looks = count_in(w.looks)
+    Whole { said, looks, before, after: state_of(db)? }
+}
+
+/// Cuts it short at one look. Nothing may have happened, here or after opening again, and the same write has to work after that.
+priv fn cut_once(w: Watch, way: Way, write: Option<hemolith.run.WriteKey>, nth: u64, by_time: bool, whole: Whole) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+    make_ready()?
+    {
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                cut_at_look(w, nth, by_time)
+                let said = outcome(try do_it(way, write, cutoff_of(w)))
+                let looks = count_in(w.looks)
+                cut_at_look(w, 0, false)
+                let wanted = if by_time { "out of time" } else { "stopped" }
+                if said != wanted { let _ = dbg("$way at look $nth of ${whole.looks} said $said, and not $wanted") }
+                assert said == wanted
+                // It gave up right there. A look that finds the flag up doesn't get as far as the clock.
+                assert looks == (if by_time { nth } else { nth - 1 })
+                // The first two are in `begin`, and then there's nothing to undo. After that everything but `undo` is refused.
+                let code = if nth <= 2 { "not_begun" } else { "must_undo" }
+                assert (try hemolith.run.Changes.insert(1, .None, [])) == Result<hemolith.run.NewRow, hemolith.run.ChangeError>.Err(refused(code, 0))
+                assert (try hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused(code, 0))
+                hemolith.run.Changes.undo()
+                hemolith.run.Changes.settle()?
+            }
+        }
+        assert state_of(db)? == whole.before
+        // Half of them are sent again without opening it first. Those get other row numbers.
+        if nth % 2 == 0 {
+            assert run_it(db, way, write, hemolith.run.Cutoff {})? == whole.said
+            check_database(db)?
+            return
+        }
+    }
+    let db = open("/db", small())?
+    defer db.close()
+    assert state_of(db)? == whole.before
+    assert run_it(db, way, write, hemolith.run.Cutoff {})? == whole.said
+    assert state_of(db)? == whole.after
+}
+
+/// Every look in each of these ways a request can go, with a write ID or without, by the flag and by the clock.
+priv fn cut_everywhere(w: Watch, ways: [Way], least: u64) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+    for way in ways {
+        for write in [Option<hemolith.run.WriteKey>.None, .Some(write_key(0, 1, 3))] {
+            let whole = provide { std.sys.MemFs, Watching(w) } { whole_of(w, way, write)? }
+            if whole.looks < least { let _ = dbg("$way only looked ${whole.looks} times") }
+            assert whole.looks >= least && (whole.said == "worked") == (way is .Works | .Looks)
+            for by_time in [false, true] {
+                for nth in 1..=whole.looks { provide { std.sys.MemFs, Watching(w) } { cut_once(w, way, write, nth, by_time, whole)? } }
+            }
+        }
+    }
+}
+
+test "stopping: a request that works can be cut short wherever it looks, and nothing of it is left" {
+    provide { std.sys.Random.Fixed } { cut_everywhere(new_watch(), [.Works], 20)? }
+}
+
+test "stopping: a request that's refused or changes nothing can be cut short wherever it looks" {
+    provide { std.sys.Random.Fixed } { cut_everywhere(new_watch(), [.Clashes, .Blocked, .Looks], 3)? }
+}
+
+/// Rows of `Child` whose references all point at row 1 of `P`, or that leave some of them out.
+priv fn make_hub(db: Database, count: u64, fields: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let at: u64 = 0
+    while at < count {
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let to = ref_to(number_of_table(schema, "P"), 1)
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            if at == 0 { let _ = put_row(schema, "P", 1, [])? }
+            for i in at..std.num.min(at + 1000, count) { let _ = put_row(schema, "Child", 100 + i, [(f.clone(), to.clone()) for f in fields])? }
+            save_it()?
+        }
+        at += 1000
+    }
+}
+
+/// Looks made while deleting row 1 of `P`, then while finishing, and what `finish` said.
+priv fn looks_at_hub(db: Database, w: Watch, cut_at: u64, by_time: bool) -> (u64, u64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        cut_at_look(w, 0, false)
+        let cleared: Vec<hemolith.run.RowAt> = []
+        hemolith.run.Changes.delete(number_of_table(m.schema(), "P"), [1], 1_000_000, cutoff_of(w), mut cleared)?
+        let deleting = count_in(w.looks)
+        cut_at_look(w, cut_at, by_time)
+        let done = try hemolith.run.Changes.finish(.None, cutoff_of(w))
+        hemolith.run.Changes.undo()
+        (deleting, count_in(w.looks), outcome(done))
+    }
+}
+
+priv fn count_the_rows(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Child", [ref_field("p", ["P"], .Restrict)], [], .None)])?
+    defer db.close()
+    let count: u64 = 12_000
+    make_hub(db, count, ["p"])?
+    let (_, looks, said) = looks_at_hub(db, w, 0, false)?
+    // It counts every one of them, and looks at least once for each thousand or so.
+    assert said == "blocked [$count]" && looks >= count / 1024
+    for by_time in [false, true] {
+        for nth in [2u64, looks / 2, looks - 1] {
+            let (_, made, cut) = looks_at_hub(db, w, nth, by_time)?
+            assert cut == (if by_time { "out of time" } else { "stopped" })
+            // The rest of the count never happened.
+            assert made == (if by_time { nth } else { nth - 1 })
+        }
+    }
+    check_database(db)?
+}
+
+test "stopping: counting the rows in the way of a delete gives up partway" {
+    provide { std.sys.Random.Fixed } { with_count_the_rows(new_watch())? }
+}
+
+priv fn with_count_the_rows(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { count_the_rows(w)? } }
+
+priv fn looks_to_delete(w: Watch, fields: [str]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Child", [ref_field("one", ["P"], .Cascade), ref_field("two", ["P"], .Cascade)], [], .None)])?
+    defer db.close()
+    make_hub(db, 4000, fields)?
+    looks_at_hub(db, w, 0, false)?.0
+}
+
+test "stopping: a delete looks while it reads links that lead to nothing new" {
+    // The second reference finds only rows that the first one found already.
+    let (few, more) = provide { std.sys.Random.Fixed } { with_looks_to_delete(new_watch())? }
+    assert few > 4000 && more >= few + 3
+}
+
+priv fn with_looks_to_delete(w: Watch) -> (u64, u64) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let few = provide { std.sys.MemFs, Watching(w) } { looks_to_delete(w, ["one"])? }
+    let more = provide { std.sys.MemFs, Watching(w) } { looks_to_delete(w, ["one", "two"])? }
+    (few, more)
+}
+
+/// Raises the flag, or lets the time run out, as soon as anything is written.
+priv layer CutBySaving(w: Watch, by_time: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        cut_now(w, by_time)
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn cut_while_saving(w: Watch, by_time: bool, fails: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+    make_ready()?
+    let key = write_key(0, 1, 3)
+    {
+        let db = open("/db", small())?
+        defer db.close()
+        Shaker.plan(if fails { 1 } else { 0 }, false)
+        cut_at_look(w, 0, false)
+        let said = with_cut(w, by_time, db, key)?
+        assert if by_time { is_set(w.is_late) } else { is_set(w.stop) }
+        assert said == (if fails { Told.Maybe } else { .Saved })
+        Shaker.plan(0, false)
+    }
+    let db = open("/db", small())?
+    defer db.close()
+    check_database(db)?
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let is_there = hemolith.run.Rows.number_of(number_of_table(m.schema(), "P"), uid(20))?.is_some()
+        assert is_there == !fails && (hemolith.run.Changes.earlier(key)? == .Same([9])) == !fails
+    }
+}
+
+priv fn with_cut(w: Watch, by_time: bool, db: Database, key: hemolith.run.WriteKey) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } { provide { CutBySaving(w, by_time) } { told_by(db, w, key)? } }
+
+test "stopping: once a request has been handed over to be saved, nothing cuts it short" {
+    for (by_time, fails) in [(false, false), (true, false), (false, true), (true, true)] {
+        provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Random.Fixed } { with_cut_while_saving(new_watch(), by_time, fails)? }
+    }
+}
+
+priv fn with_cut_while_saving(w: Watch, by_time: bool, fails: bool) needs { std.sys.Fs, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { Watching(w) } { cut_while_saving(w, by_time, fails)? } }
+
+priv fn told_by(db: Database, w: Watch, key: hemolith.run.WriteKey) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { told(try do_it(.Works, .Some(key), cutoff_of(w))) }
+}
+
+priv fn ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+    make_ready()?
+    let db = open("/db", small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    // This store stops here. Asking it for a turn says so, which is how we can tell whether anybody asked.
+    Shaker.plan(1, false)
+    assert told_by(db, w, write_key(0, 1, 3))? == .Maybe
+    provide { Tables.Stored(m) } {
+        let known = hemolith.run.Structure.unknown()
+        hemolith.run.Rows.structure(mut known)?
+        assert (try hemolith.run.Changes.begin(known.id, cutoff_of(w))) is .Err(.Failed(_))
+        for by_time in [false, true] {
+            cut_at_look(w, 1, by_time)
+            assert outcome(try hemolith.run.Changes.begin(known.id, cutoff_of(w))) == (if by_time { "out of time" } else { "stopped" })
+        }
+    }
+}
+
+test "stopping: a request that's been told to stop doesn't join the queue for a turn" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Random.Fixed } { with_ask_for_no_turn(new_watch())? }
+}
+
+priv fn with_ask_for_no_turn(w: Watch) needs { std.sys.Fs, std.sys.Random, Shaker } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { Watching(w) } { ask_for_no_turn(w)? } }
+
+priv fn leave_old_replies(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+    make_ready()?
+    let db = open("/db", small())?
+    defer db.close()
+    cut_at_look(w, 0, false)
+    assert run_it(db, .Looks, .Some(write_key(0, 1, 3)), cutoff_of(w))? == "worked"
+    let looks = count_in(w.looks)
+    // More than a day later, a write clears that one away. The last look of all comes after it has.
+    set_count(w.wall, 30 * HOUR)
+    cut_at_look(w, looks, true)
+    assert run_it(db, .Looks, .Some(write_key(30, 1, 3)), cutoff_of(w))? == "out of time"
+    cut_at_look(w, 0, false)
+    assert run_it(db, .Looks, .Some(write_key(30, 1, 3)), cutoff_of(w))? == "worked"
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    assert m.snapshot.tree(REPLIES)?.entries() == 1
+}
+
+test "stopping: a write that's cut short leaves the old replies for the next one to clear" {
+    provide { std.sys.Random.Fixed } { with_leave_old_replies(new_watch())? }
+}
+
+priv fn with_leave_old_replies(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } { provide { std.sys.MemFs, Watching(w) } { leave_old_replies(w)? } }
+
+/// Sorts rows the way a big request does. They're cut short at the `nth` look, or never.
+priv fn sort_them(w: Watch, rows: Vec<RowKey>, nth: u64, by_time: bool) -> (Vec<RowKey>, str) needs { std.sys.Clock } {
+    let own = rows.clone()
+    cut_at_look(w, nth, by_time)
+    let done = try sort_rows(mut own, cutoff_of(w))
+    (own, outcome(done))
+}
+
+test "stopping: a big sort can be cut short, and gives the same order as a plain one" {
+    let w = new_watch()
+    sort_all_sizes(w)
+}
+
+priv fn sort_all_sizes(w: Watch) {
+    provide { Watching(w) } {
+        let d = Dice { state: 11 }
+        for count in [0u64, 1, 16_384, 16_385, 32_768, 50_001, 81_920] {
+            let rows: Vec<RowKey> = [RowKey { table: 1 + d.pick(3).to_u32(), number: 1 + d.pick(100_000) } for _ in 0..count]
+            let right = rows.clone()
+            right.sort_by { a, b => if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }
+            let (sorted, said) = sort_them(w, rows, 0, false)
+            assert said == "worked" && sorted == right
+            let looks = count_in(w.looks)
+            assert looks >= count / 16_385
+            for by_time in [false, true] {
+                for nth in 1..=looks { assert sort_them(w, rows, nth, by_time).1 == (if by_time { "out of time" } else { "stopped" }) }
+            }
+        }
+    }
+}
+
+priv fn save_many(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([new_table("P", [int_field("n")], [], .None)])?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let looks: u64 = 0
+    // The first one isn't cut short, and only counts. The rest are cut short at each look in turn.
+    for nth in 0u64..=8 {
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1u64..=5000 { let _ = put_row(m.schema(), "P", nth * 10_000 + i, [])? }
+            cut_at_look(w, nth, false)
+            let said = outcome(try hemolith.run.Changes.finish(.None, cutoff_of(w)))
+            if nth == 0 { looks = count_in(w.looks) }
+            assert said == (if nth == 0 || nth > looks { "worked" } else { "stopped" })
+            hemolith.run.Changes.undo()
+        }
+    }
+    // One before anything, one for each 1024 rows, and one just before it's handed over.
+    assert looks == 6
+}
+
+test "stopping: building a long record can be cut short" {
+    provide { std.sys.Random.Fixed } { with_save_many(new_watch())? }
+}
+
+priv fn with_save_many(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { save_many(w)? } }
+
+/// The parts of a request that can go on for long.
+@derive(Copy, Eq, Show)
+priv enum Long {
+    /// Many rows with a new key in a unique rule.
+    Keys,
+    /// Finding which clash to name, when it's the last one.
+    Clash,
+    /// Many references to rows that aren't there.
+    Waiting,
+    /// Many rows deleted, one by one.
+    Gone,
+    /// One row deleted, and many references to it cleared.
+    Cleared,
+    /// Many trees dropped.
+    Trees,
+}
+
+priv const LONG: u64 = 300
+
+/// Looks that the long part made, the fewest that would do, and what `finish` said.
+priv fn looks_in(m: view Moment, w: Watch, part: Long) -> (u64, u64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError, hemolith.schema.Error } {
+    let schema = m.schema()
+    let p = number_of_table(schema, "P")
+    let ids: Vec<u64> = [1000 + i for i in 1..=LONG]
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let least: u64 = 0
+        let made: u64 = 0
+        match part {
+            .Keys => {
+                for i in ids { let _ = put_row(schema, "P", i, [("name", .Text("n$i"))])? }
+                least = LONG
+            },
+            .Clash => {
+                for i in ids { let _ = put_row(schema, "P", 5000 + i, [("name", .Text("m$i"))])? }
+                for i in 1u64..=2 { let _ = put_row(schema, "P", 9000 + i, [("name", .Text("same"))])? }
+                // Once for each key, and once for each row on the way to the one that clashes.
+                least = LONG * 2
+            },
+            .Waiting => {
+                for i in ids { let _ = put_row(schema, "Hard", i, [("p", ref_to(p, 9999))])? }
+                least = LONG
+            },
+            .Gone => {
+                // `finish` doesn't look for rows in the way in an index that's empty.
+                let _ = put_row(schema, "P", 1, [])?
+                let _ = put_row(schema, "Hard", 1, [("p", ref_to(p, 1))])?
+                cut_at_look(w, 0, false)
+                delete_some(schema, "P", ids, cutoff_of(w))?
+                made = count_in(w.looks)
+                // It reads each row, follows its links, takes it out, and looks for references to clear. Then `finish` looks for rows in the way.
+                least = LONG * 5
+            },
+            .Cleared => {
+                let _ = put_row(schema, "P", 2, [])?
+                for i in ids { let _ = put_row(schema, "Near", i, [("p", ref_to(p, 2))])? }
+                cut_at_look(w, 0, false)
+                delete_some(schema, "P", [2], cutoff_of(w))?
+                made = count_in(w.looks)
+                least = LONG
+            },
+            .Trees => {
+                let applied = hemolith.schema.apply(schema, [.DropTable("Hard"), .DropTable("Near")], 777)?
+                cut_at_look(w, 0, false)
+                hemolith.run.Changes.restructure(applied.schema, applied.steps, cutoff_of(w))?
+                made = count_in(w.looks)
+                // Each table has three trees, and one for its reference.
+                least = 8
+            },
+        }
+        cut_at_look(w, 0, false)
+        let done = try hemolith.run.Changes.finish(.None, cutoff_of(w))
+        if part is .Trees { set_count(w.looks, 0) }
+        hemolith.run.Changes.undo()
+        (made + count_in(w.looks), least, outcome(done))
+    }
+}
+
+priv fn look_at_each(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([
+        new_table("P", [text_field("name")], [["name"]], .None),
+        new_table("Hard", [ref_field("p", ["P"], .Restrict)], [], .None),
+        new_table("Near", [ref_field("p", ["P"], .SetNull)], [], .None),
+    ])?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    for part in [Long.Keys, .Clash, .Waiting, .Gone, .Cleared, .Trees] {
+        let m = s.start()?
+        defer m.close()
+        let (looks, least, said) = looks_in(m, w, part)?
+        if looks < least { let _ = dbg("$part looked $looks times, and not $least") }
+        assert looks >= least
+        assert match part {
+            .Clash => said == "clash 9001 9002",
+            .Waiting => !(said == "worked"),
+            _ => said == "worked",
+        }
+    }
+}
+
+test "stopping: every long part of a request looks at each row, or each tree it drops" {
+    provide { std.sys.Random.Fixed } { with_look_at_each(new_watch())? }
+}
+
+priv fn with_look_at_each(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { look_at_each(w)? } }
+
+/// It gives up just after it gets its turn, and nobody undoes anything.
+priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+    make_ready()?
+    let db = open("/db", small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    for by_time in [false, true] {
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            let known = hemolith.run.Structure.unknown()
+            hemolith.run.Rows.structure(mut known)?
+            cut_at_look(w, 2, by_time)
+            assert outcome(try hemolith.run.Changes.begin(known.id, cutoff_of(w))) == (if by_time { "out of time" } else { "stopped" })
+            cut_at_look(w, 0, false)
+            // This would wait for ever if the turn were still taken.
+            assert run_it(db, .Looks, .None, hemolith.run.Cutoff {})? == "worked"
+            hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})?
+            hemolith.run.Changes.undo()
+        }
+    }
+}
+
+test "stopping: a request that gives up once it has its turn hands it back, with nothing to undo" {
+    provide { std.sys.Random.Fixed } { with_give_the_turn_back(new_watch())? }
+}
+
+priv fn with_give_the_turn_back(w: Watch) needs { std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { give_the_turn_back(w)? } }
+
+/// One request in a session of its own, up to where it's told to give up. It says so in `answered`.
+priv fn wait_and_give_up(db: Database, w: Watch, key: hemolith.run.WriteKey, answered: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        let said = outcome(try do_it(.Works, .Some(key), cutoff_of(w)))
+        answered.store(1, .Release)
+        hemolith.run.Changes.settle()?
+        said
+    }
+}
+
+/// A second request waits while this one has the turn, and is cut short at one look after another. Then the first can finish, and the
+/// second can start again with the same write ID.
+priv fn give_up_waiting(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    make_ready()?
+    let db = open("/db", small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let key = write_key(0, 1, 3)
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let _ = put_row(m.schema(), "P", 90, [("name", .Text("first"))])?
+        for by_time in [false, true] {
+            for nth in 1u64..=4 {
+                cut_at_look(w, nth, by_time)
+                let answered = std.sync.Atomic.new<u64>(0)
+                let said = "nothing"
+                scope {
+                    let waiter = fork { wait_and_give_up(db, w, key, answered) ?? "it didn't get as far as asking" }
+                    // If it never gave up, this gives it a turn, so that the test fails and doesn't wait for ever.
+                    if !wait_for(answered) { hemolith.run.Changes.undo() }
+                    said = std.tasks.Task.join_ok(move waiter)
+                }
+                if said != (if by_time { "out of time" } else { "stopped" }) { let _ = dbg("cut at look $nth, by time: $by_time, it heard $said") }
+                assert said == (if by_time { "out of time" } else { "stopped" })
+                assert count_in(w.looks) == (if by_time { nth } else { nth - 1 })
+            }
+        }
+        cut_at_look(w, 0, false)
+        save_it()?
+    }
+    check_database(db)?
+    assert run_it(db, .Works, .Some(key), hemolith.run.Cutoff {})? == "worked"
+    check_database(db)?
+}
+
+test "stopping: a request that's waiting for its turn can be cut short, and start again" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks } { with_give_up_waiting(new_watch())? }
+}
+
+priv fn with_give_up_waiting(w: Watch) needs { std.sys.Random, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, Watching(w) } { give_up_waiting(w)? } }
+
+/// Asks for a turn on a real clock, and runs out of time after `wait_ms`, or never if that's 0. Gives what it heard, and how many milliseconds after `until` or after the flag went up it heard it.
+priv fn wait_on_a_real_clock(db: Database, stop: std.sync.Atomic<bool>, raised: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>, wait_ms: u64) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let until: Option<u64> = .None
+    if wait_ms != 0 { until = .Some(std.sys.Clock.now() + wait_ms * 1_000_000) }
+    provide { Tables.Stored(m) } {
+        let known = hemolith.run.Structure.unknown()
+        hemolith.run.Rows.structure(mut known)?
+        let said = outcome(try hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff { until, stop: .Some(stop) }))
+        answered.store(1, .Release)
+        let from = until ?? raised.load(.SeqCst)
+        // It can't be early. If it were, this subtraction would trap.
+        (said, (std.sys.Clock.now() - from) / 1_000_000)
+    }
+}
+
+/// How long it takes somebody who waits for a turn to give up, once the flag goes up or the time runs out.
+priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hemolith.run.Changes } {
+    let answered = std.sync.Atomic.new<u64>(0)
+    let stop = std.sync.Atomic.new(false)
+    let raised = std.sync.Atomic.new<u64>(0)
+    let heard = ("nothing", 0u64)
+    scope {
+        let waiter = fork { wait_on_a_real_clock(db, stop, raised, answered, if by_time { 120 } else { 0 }) ?? ("it didn't get as far as asking", 0u64) }
+        if !by_time {
+            std.tasks.sleep(std.time.millis(120)) ?? {}
+            raised.store(std.sys.Clock.now(), .SeqCst)
+            stop.store(true, .SeqCst)
+        }
+        if !wait_for(answered) { hemolith.run.Changes.undo() }
+        heard = std.tasks.Task.join_ok(move waiter)
+    }
+    heard
+}
+
+test "stopping: whoever waits for a turn hears about it within 100 ms or so" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.tasks.PoolTasks } { wait_and_see()? } }
+}
+
+priv fn wait_and_see() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    make_ready()?
+    let db = open("/db", small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for by_time in [false, true] {
+            // A busy machine can hold any one of these up, so the quickest of a few is what counts.
+            let quickest: u64 = 1_000_000
+            for _ in 0..5u64 {
+                let (said, ms) = time_to_give_up(db, by_time)
+                assert said == (if by_time { "out of time" } else { "stopped" })
+                quickest = std.num.min(quickest, ms)
+            }
+            if quickest > 100 { let _ = dbg("by time: $by_time, it took $quickest ms") }
+            assert quickest <= 100
+        }
+        save_it()?
+    }
+}
+
+priv fn ask_for_a_turn(db: Database, w: Watch) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { outcome(try begin_until(cutoff_of(w))) }
+}
+
+priv fn begin_until(cutoff: hemolith.run.Cutoff) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let known = hemolith.run.Structure.unknown()
+    hemolith.run.Rows.structure(mut known) catch { e => fail read_refusal(e) }
+    hemolith.run.Changes.begin(known.id, cutoff)?
+}
+
+/// One request is stuck in its flush, this one has the turn, and somebody waits for it. Then the flush fails, so the store stops. They
+/// hear about that while this one still has the turn, and not that anybody cut them short.
+priv fn stop_the_store(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Disk } fails { Error, hemolith.run.ChangeError } {
+    set_count(w.wall, MORNING)
+    make_it()?
+    let db = open("/db", small())?
+    defer db.close()
+    some_people(db)?
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    Disk.set_trouble(Trouble { hold: 1, flush: 1 })
+    let (heard, first) = ("nothing", Heard.TooOld)
+    let has_turn = false
+    provide { Tables.Stored(m) } {
+        scope {
+            let stuck = fork { go_first(db, false) }
+            Disk.wait_for_hold()
+            has_turn = (try begin_now()).is_ok()
+            cut_at_look(w, 0, false)
+            let waiter = fork { ask_for_a_turn(db, w) ?? "it didn't get as far as asking" }
+            // The second look comes after a wait that got it nothing.
+            while count_in(w.looks) < 2 { std.tasks.sleep(std.time.millis(1)) ?? {} }
+            Disk.let_go()
+            heard = std.tasks.Task.join_ok(move waiter)
+            hemolith.run.Changes.undo()
+            first = std.tasks.Task.join_ok(move stuck)
+        }
+    }
+    assert has_turn && first is .MaybeSaved(_)
+    let wanted = outcome(.Err(store_refusal(hemolith.store.Error.Stopped)))
+    if heard != wanted { let _ = dbg("it heard $heard") }
+    assert heard == wanted
+}
+
+priv fn with_stop_the_store(w: Watch) needs { std.sys.Fs, std.tasks.Tasks, Disk } fails { Error, hemolith.run.ChangeError } { provide { Watching(w), Drawn(1) } { stop_the_store(w)? } }
+
+test "stopping: whoever waits for a turn while the store stops hears about the store" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, DiskState, DiskFs } { with_stop_the_store(new_watch())? }
+}

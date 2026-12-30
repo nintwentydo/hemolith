@@ -53,10 +53,10 @@ fn push_limit(mut r: Vec<u8>, limit: u64) {
 }
 
 /// Adds how each changed row was left, a part for each table.
-fn push_rows(mut r: Vec<u8>, w: Work) {
+fn push_rows(mut r: Vec<u8>, w: Work, cutoff: hemolith.run.Cutoff) needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
     if w.changed.is_empty() { return }
     let rows = w.changed.keys()
-    rows.sort_by { a, b => by_row(a, b) }
+    sort_rows(mut rows, cutoff)?
     let from: u64 = 0
     while from < rows.len() {
         let table = rows[from].table
@@ -67,7 +67,9 @@ fn push_rows(mut r: Vec<u8>, w: Work) {
         let reserve = w.reserves.get_cloned(table) ?? Reserve { first_free: 0, is_new: false }
         push_varint(mut r, if reserve.is_new { reserve.first_free } else { 0 })
         push_varint(mut r, to - from)
-        for row in rows.view_of()[from..to] {
+        for i in from..to {
+            if i % 1024 == 1023 { cutoff.check()? }
+            let row = rows[i]
             let .Some(c) = w.changed.get_cloned(row) else { continue }
             push_varint(mut r, row.number)
             r.push(match c.end { .Here => 0, .Gone => 1, .GoneUsed => 2 })

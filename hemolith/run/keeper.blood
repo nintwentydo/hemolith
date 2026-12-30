@@ -46,7 +46,7 @@ priv fn order_way(o: Ordering, a: Cell, b: Cell, descending: bool) -> Ordering {
 }
 
 /// Adds a row, and copies whatever it needs. Every so often it drops the rows that are out of the running.
-priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell], place: Keep, from: Mark) fails { Stop } {
+priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     for i in 0..k.stride {
         let cell = row[i]
         // Sorting by a column needs no second copy of it.
@@ -64,11 +64,13 @@ priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [
 }
 
 /// The numbers of the rows in order, best first. Rows that tie stay in the order they came.
-priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<u32> fails { Stop } {
+priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<u32> needs { std.sys.Clock } fails { Stop } {
     let rows: Vec<u32> = Vec.with_capacity(k.count)
     for i in 0..k.count { rows.push(i.to_u32()) }
     if order.is_empty() { return rows }
     spend(mut r, k.count)?
+    // Once it's going, a sort can't be stopped.
+    check_time(mut r, k.count)?
     rows.sort_unstable_by { a, b => compare_rows(k, p, r, order, a, b) }
     rows
 }
@@ -86,7 +88,7 @@ priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b:
 }
 
 /// Keeps the best `most` rows, and packs together what they hold.
-priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) fails { Stop } {
+priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     let rows = sorted_rows(k, p, mut r, order)?
     rows.truncate(k.most)
     let h = take_held(mut r, place)

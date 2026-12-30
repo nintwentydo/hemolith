@@ -16,6 +16,9 @@ pub struct Options {
     pub kept_back: u64 = 4_194_304,
     /// A tidy-up is due once this much is in the log. See `Session.upkeep` for who does it.
     pub log_limit: u64 = 67_108_864,
+    /// How much goes to the data file between flushes. Without those, a big tidy-up leaves the disk so much to do that every save has
+    /// to wait behind it.
+    pub burst: u64 = 8_388_608,
     pub log: hemolith.log.Options = hemolith.log.Options {},
     /// Only for someone who has looked into `Error.DiskKeepsFailing`, and has restarted the machine since. It says that what we
     /// read now is what's really on the disk.
@@ -131,8 +134,10 @@ struct Desk {
     /// How many pages of the data file have room on the disk.
     room: u64,
     /// The disk had no room for the file to be this many pages. Trying takes the last free space from everyone else, so nothing
-    /// tries that again until the next tidy-up.
+    /// tries that again until `look_for_room`.
     no_room_for: u64,
+    /// How many writes have heard that the disk is full since then.
+    refusals: u64,
     unwritten: Map<u32, Unwritten>,
     /// Where the next write starts from.
     newest: State,
@@ -144,6 +149,8 @@ struct Desk {
     /// How long the newest root says the log's files are, and which of them is in use.
     log_sizes: (u64, u64),
     log_file: u64,
+    /// How many pages went to the data file since `keep_pace` last flushed it.
+    unflushed: u64,
     /// For `Stats`.
     tidied: u64,
     written: u64,
@@ -157,8 +164,8 @@ struct Readers { number: u64, count: u64 }
 struct Shown {
     state: State,
     stopped: bool,
-    /// Whether anyone has called `Session.upkeep`.
-    looked_after: bool,
+    /// How many times anyone has called `Session.upkeep`.
+    looks: u64,
     readers: Vec<Readers>,
     /// States that nobody reads any more. Writers let go of them when they next publish.
     gone: Vec<u64>,
@@ -169,7 +176,7 @@ pub struct Store { priv core: Core, priv log: hemolith.log.Log }
 
 /// Everything but the log, which isn't there yet while a database is being opened.
 ///
-/// Locks are always taken in this order: `turn`, `file_turn`, `growing`, `desk`, `shown`.
+/// Locks are always taken in this order: `turn`, `file_turn`, `flush_turn`, `growing`, `desk`, `shown`.
 struct Core {
     /// No two open databases in one program share this. It's in every write.
     priv id: u64,
@@ -180,8 +187,11 @@ struct Core {
     priv cache: hemolith.cache.Cache<hemolith.cache.NoSteps>,
     /// Whoever has this is the one write that's running.
     priv turn: std.sync.Semaphore,
-    /// Whoever has this is the only one who can write to the data file.
+    /// Whoever has this is the only one who can write pages to the data file.
     priv file_turn: std.sync.Semaphore,
+    /// Whoever has this is the only one who can flush the data file, or write a root to it. If a flush fails, they stop the store
+    /// before they let go: Linux only says so once, so the next flush would look fine.
+    priv flush_turn: std.sync.Semaphore,
     /// Whoever has this is the only one who can make the data file longer.
     priv growing: std.sync.Semaphore,
     /// Whoever has this is the only one who can use `desk`. Go through `with_desk`.
@@ -198,12 +208,13 @@ priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
 /// Whether a write ran out of room. Never ask this about a flush.
 fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
 
-/// Runs `body` with the desk, while nobody else can use it. It must not reach the disk.
+/// Runs `body` with the desk, while nobody else can use it. It must not reach the disk, and it can't fail: in Blood 0.0.27 that would
+/// skip giving the turn back.
 @inline
-fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body } fails E) -> R fails E {
+fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body }) -> R {
     s.desk_turn.acquire(1)
     defer s.desk_turn.release(1)
-    s.desk.with(body)?
+    s.desk.with(body)
 }
 
 /// Refuses everything new from here on.

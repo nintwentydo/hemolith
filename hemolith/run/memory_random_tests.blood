@@ -339,7 +339,7 @@ priv fn change_rows(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bo
             let there: u64 = 0
             for r in m.rows { if r.here { there += 1 } }
             let cleared: Vec<RowAt> = []
-            let got = try Changes.delete(t.number, numbers, most, mut cleared)
+            let got = try Changes.delete(t.number, numbers, most, Cutoff {}, mut cleared)
             match plain_delete(mut m, t.number, numbers, most) {
                 .None => {
                     assert got == Result<(), ChangeError>.Err(.TooManyRows)
@@ -364,7 +364,7 @@ priv fn change_rows(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bo
 priv fn change_structure(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bool needs { Changes } fails { hemolith.value.Error } {
     let change = any_change(mut d, m)
     let .Ok(applied) = try hemolith.schema.apply(m.schema, [change.clone()], 777) else { return true }
-    let got = try Changes.restructure(applied.schema, applied.steps)
+    let got = try Changes.restructure(applied.schema, applied.steps, Cutoff {})
     tally.structures += 1
     match plain_change(mut m, change, applied.schema)? {
         .None => {
@@ -403,7 +403,7 @@ priv fn finish_request(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) ->
     assert (try Changes.earlier(write)) == seen
     count_standing(mut tally, seen)
     let reply: Option<SavedReply> = if seen is .Ok(.New) && chance(mut d, 50) { .Some(SavedReply { write, reply: [pick(mut d, 256).to_u8()] }) } else { .None }
-    let got = try Changes.finish(reply)
+    let got = try Changes.finish(reply, Cutoff {})
     match plain_end(m)? {
         .Fine => {
             assert got == Result<(), ChangeError>.Ok(())
@@ -456,9 +456,9 @@ priv fn one_request(mut m: Plain, mut known: Structure, mut d: PlainDice, mut ta
     see_structure(m, mut known)?
     if old != known.id {
         tally.stale += 1
-        assert (try Changes.begin(old)) == Result<(), ChangeError>.Err(.StructureChanged)
+        assert (try Changes.begin(old, Cutoff {})) == Result<(), ChangeError>.Err(.StructureChanged)
     }
-    assert (try Changes.begin(known.id)) == Result<(), ChangeError>.Ok(())
+    assert (try Changes.begin(known.id, Cutoff {})) == Result<(), ChangeError>.Ok(())
     let going = true
     for _ in 0..1 + pick(mut d, 6) {
         if chance(mut d, 12) {
@@ -503,7 +503,7 @@ priv fn one_request(mut m: Plain, mut known: Structure, mut d: PlainDice, mut ta
 }
 
 /// Sets up a layer for one request, and another to look at what it left.
-priv fn request_and_look(store: MemoryStore, mut m: Plain, mut known: Structure, mut d: PlainDice, mut tally: PlainTally) fails { ReadError, hemolith.schema.Error, hemolith.value.Error } {
+priv fn request_and_look(store: MemoryStore, mut m: Plain, mut known: Structure, mut d: PlainDice, mut tally: PlainTally) needs { std.sys.Clock } fails { ReadError, hemolith.schema.Error, hemolith.value.Error } {
     if chance(mut d, 40) {
         plain_wait(mut m, pick(mut d, 9))
         provide { MemClock(m.hour.to_i64() * 3_600_000_000_000) } { store.read_clock() }
@@ -524,11 +524,11 @@ priv fn random_run(seed: u64, requests: u64, mut tally: PlainTally) needs { std.
     for _ in 0..requests { request_and_look(store, mut m, mut known, mut d, mut tally)? }
 }
 
-priv fn set_up(store: MemoryStore, applied: hemolith.schema.Applied) fails { ChangeError } {
+priv fn set_up(store: MemoryStore, applied: hemolith.schema.Applied) needs { std.sys.Clock } fails { ChangeError } {
     provide { Tables.InMemory(store) } {
         begin_now()?
-        Changes.restructure(applied.schema, applied.steps)?
-        Changes.finish(.None)?
+        Changes.restructure(applied.schema, applied.steps, Cutoff {})?
+        Changes.finish(.None, Cutoff {})?
     }
 }
 

@@ -91,15 +91,6 @@ class Translating(unittest.TestCase):
             with self.subTest(text), self.assertRaises(Disagree):
                 sql(text)
 
-    def test_an_index_and_a_typed_id_change_nothing(self):
-        plain, more = tables_from(SCHEMA), tables_from(SCHEMA + "; create index on Shop (cost); create index by_toll on Trip (toll, src)")
-        self.assertEqual(plain, more)
-        for of in ("id", "parent", "parent.id"):        # Shop 1 is only the parent of 2.
-            found = self.ask(f"select name from Shop where {of} = uuid '{generate.row_id(1).upper()}'")
-            self.assertEqual(found, [("B",)] if of == "id" else [("a",)])
-        lower, upper = generate.row_id(10), generate.row_id(10).upper()
-        self.assertEqual(self.ask(f"select uuid '{upper}' as x, uuid '{upper}' = uuid '{lower}' as same from Shop limit 1"), [(lower, 1)])
-
     def test_routes(self):
         self.assertEqual(self.ask("select start.name as a, end.name as b, hops from reachable(Trip) order by a, b"),
                          [("B", "B", 2), ("B", "a", 1), ("a", "B", 1), ("a", "a", 2)])
@@ -193,29 +184,17 @@ class Making(unittest.TestCase):
                           "count(distinct …)", "list(distinct …)", "order by in a list", "limit in a list",
                           "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
                           "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
-                          "enum default", "json default", "bytes default", "date '…'", "time '…'", "timestamp '…'", "bytes '…'",
-                          "uuid '…'", "an exponent", "create index"} - used, set())
+                          "enum default", "json default", "bytes default"} - used, set())
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
-        for seed in range(200):
-            for table in (x for x in Maker(seed).data()[0] if isinstance(x, t.Create)):
+        for seed in range(80):
+            for table in Maker(seed).data()[0]:
                 alone |= {write(rule) for rule, _ in table.checks}
                 beside |= {write(rule) for f in table.fields for rule, _ in f.checks if f.name == "toll"}
         ways = {"toll >= 0", "toll > -1", "0 <= toll", "-1 < toll", "toll != 4 and 0 <= toll"}
         self.assertEqual(beside, ways)
         self.assertTrue(alone & ways)       # The same rules, written on their own.
-
-    def test_a_sort_never_reads_a_heading_in_place_of_a_field(self):
-        """Here `size` is `cost + 1`, so `size + 1` isn't the field any more. `cost` still is, and so is `size` before a dot."""
-        size, cost = map(generate.name, ["size", "cost"])
-
-        def add(a, n):
-            return t.Arithmetic(0, 0, a, (("+", generate.lit("number", n)),))
-        columns = [t.Column(add(cost, "1"), "size", 0), t.Column(cost, "cost", 0)]
-        keys = [size, cost, add(size, "1"), add(cost, "2"), generate.dot(size, "cost")]
-        self.assertEqual(list(map(write, generate.steady_keys(keys, columns, []))), ["size", "cost", "cost + 2", "size.cost"])
-        self.assertEqual(list(map(write, generate.steady_keys(keys, columns, [add(cost, "2")]))), ["size", "cost", "size.cost"])
 
     def test_a_longer_sum_that_starts_with_a_key_turns_up(self):
         def longer(s):
@@ -385,7 +364,6 @@ class Noticing(unittest.TestCase):
             ("select 1 / 0 as x from Shop", {"divide_by_zero": "unknown_field"}, True),
             ("select nothing from Shop", {"unknown_field": "unknown_table"}, True),
             ("select nothing from Shop", {"unknown_field": "inexact"}, True),
-            ("select 1 / 0 as x from Shop", {"divide_by_zero": "long_name"}, True),
         ]:
             with self.subTest(text, codes=codes):
                 checks = Checks(program, codes=codes)

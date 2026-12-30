@@ -31,12 +31,12 @@ priv fn expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found
             truth(node, at)
         },
         .And(list) => {
-            let (first, count) = conditions(mut c, q, list)?
+            let (first, count) = conditions(mut c, q, list, true)?
             let node = add_list(mut c, .Every { first, count }, at, first, count)
             truth(node, at)
         },
         .Or(list) => {
-            let (first, count) = conditions(mut c, q, list)?
+            let (first, count) = conditions(mut c, q, list, false)?
             let node = add_list(mut c, .Either { first, count }, at, first, count)
             truth(node, at)
         },
@@ -55,10 +55,19 @@ priv fn not_in_rule(mut c: Checker, name: str, at: hemolith.query.Span) -> Stop 
     refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't use $name(…).")
 }
 
-priv fn conditions(mut c: Checker, q: Asked, list: hemolith.query.ExprList) -> (u32, u32) fails { Stop } {
+/// The conditions of a run of `and`, or of `or`. Brackets inside a run change nothing, so a run in brackets
+/// joins the one around it.
+priv fn conditions(mut c: Checker, q: Asked, list: hemolith.query.ExprList, all: bool) -> (u32, u32) fails { Stop } {
     let ids = q.request.list(list)
     let found: Vec<u32> = Vec.with_capacity(ids.len())
-    for i in 0..ids.len() { found.push(condition(mut c, q, ids[i])?) }
+    for i in 0..ids.len() {
+        let node = condition(mut c, q, ids[i])?
+        match c.plan.nodes[node.to_u64()].op {
+            .Every { first, count } if all => for j in first..first + count { found.push(c.plan.lists[j.to_u64()]) },
+            .Either { first, count } if !all => for j in first..first + count { found.push(c.plan.lists[j.to_u64()]) },
+            _ => found.push(node),
+        }
+    }
     let first = c.plan.lists.len().to_u32()
     for node in found { c.plan.lists.push(node) }
     (first, found.len().to_u32())
@@ -120,7 +129,11 @@ priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolit
             constant(mut c, v, .Json, .No, at)
         },
         // It doesn't know its table until it meets one.
-        .Uuid { high, low } => constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id: std.Uuid { hi: high, lo: low } }), .Id([]), .Quoted, at),
+        .Uuid { high, low } => {
+            let id = std.Uuid { hi: high, lo: low }
+            if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
+            constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)
+        },
     }
 }
 
@@ -150,16 +163,13 @@ priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.
     }
 }
 
+priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
+
 /// A missing field and a JSON null would look the same in an answer, so JSON can't be only a null.
-fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) fails { Stop } {
-    if text.trim() == "null" {
+priv fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) fails { Stop } {
+    if is_bare_null(text) {
         fail refuse(mut c, .BadValue, at, "JSON can't be a bare null here. Leave the field out if it's missing, or write null without quotes.")
     }
-}
-
-priv fn find_param(p: Params, name: str) -> Option<view Param> from { p } {
-    for i in 0..p.names.len() { if p.names[i] == name { return p.values.get_view(i) } }
-    .None
 }
 
 /// The text a constant holds, if it's still text.
@@ -322,9 +332,8 @@ priv fn arithmetic(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found
     let first = id
     while true {
         let .Math { op, left, right } = q.request.expr(first) else { break }
-        // Brackets start a run of their own, and the only sign of them is that the span starts earlier.
-        let inside = !links.is_empty() && (is_product(op) != is_product(links[0].op) || q.request.span(first).start != q.request.span(id).start)
-        if inside { break }
+        // Brackets around the start of a run change nothing, because it goes from the left anyway.
+        if !links.is_empty() && is_product(op) != is_product(links[0].op) { break }
         links.push(Link { op, right, at: q.request.span(first) })
         first = left
     }

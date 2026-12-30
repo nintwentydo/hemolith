@@ -38,8 +38,8 @@ priv fn unescape(text: str) -> str {
 }
 
 /// Whether an accepted request is what the docs promise: no deeper than the limit, and the same after
-/// printing it and reading that back. Printing can take a very long one over the limit on length, so
-/// this doesn't check that.
+/// printing it and reading that back. Printing can take a very long one over the other limits, so this
+/// doesn't check those.
 priv fn holds_up(request: Request) -> bool {
     if real_depth(request) > MAX_DEPTH { return false }
     let .Some(back) = reread(request) else { return false }
@@ -51,7 +51,7 @@ priv fn holds_up(request: Request) -> bool {
 
 priv fn reread(request: Request) -> Option<Request> {
     let report = Report { problem: .None }
-    match try parse_text(print(request), false, mut report) {
+    match try parse_text(print(request), Limits { bytes: 0, tokens: MAX_STRUCTURE_TOKENS, structure_only: false }, mut report) {
         .Ok(back) => .Some(back),
         .Err(_) => .None,
     }
@@ -90,9 +90,9 @@ priv fn real_depth(r: Request) -> u64 {
             .And(parts) | .Or(parts) => deepest_of(depths, r.list(parts)),
             .Exists(rows) => rows_depth(depths, rows),
             .One { rows, .. } => rows_depth(depths, rows),
-            .CountRows { from, .. } => sorted_depth(r, depths, from),
-            .Total { value, from, .. } => std.num.max(depths[value.at.to_u64()], if from is .Some(rows) { sorted_depth(r, depths, rows) } else { 0 }),
-            .List { values, from, .. } => std.num.max(deepest_of(depths, r.list(values)), sorted_depth(r, depths, from)),
+            .CountRows { from, .. } => sorted_depth(r, depths, from.view()),
+            .Total { value, from, .. } => std.num.max(depths[value.at.to_u64()], if from is .Some(rows) { sorted_depth(r, depths, rows.view()) } else { 0 }),
+            .List { values, from, .. } => std.num.max(deepest_of(depths, r.list(values)), sorted_depth(r, depths, from.view())),
         }
         depths.push(depth)
         most = std.num.max(most, depth)
@@ -153,10 +153,10 @@ priv fn only_hemolith(tree: str) -> Option<str> {
 /// The trial could only do that with `count(* from a as b where c)`.
 priv fn counts_renamed(request: Request, query: str) -> bool {
     for i in 0..request.exprs.len() {
-        if !(request.exprs[i] is .CountRows { from, .. } && from.rows.alias.is_some()) { continue }
+        if !(request.exprs[i] is .CountRows { from, .. } && from.view().rows.alias.is_some()) { continue }
         let span = request.spans[i]
         let report = Report { problem: .None }
-        let tokens = try read_tokens(query[span.start.to_u64()..span.end.to_u64()], mut report)
+        let tokens = try read_tokens(query[span.start.to_u64()..span.end.to_u64()], ANY_REQUEST, mut report)
         if tokens is .Ok(found) && found[2].kind != .Star { return true }
     }
     false
@@ -387,6 +387,219 @@ priv const ROWS: [[Option<i64>; 4]; 5] = [
     [.None, .None, .None, .None],
 ]
 
+/// What an expression is worth for each row in `ROWS`.
+priv fn answers(r: Request, id: ExprId) -> str {
+    let out: str = ""
+    for i in 0..ROWS.len() {
+        if i > 0 { out.push(",") }
+        if worth(r, id, ROWS[i]) is .Some(n) { out.push("$n") } else { out.push("null") }
+    }
+    out
+}
+
+/// Whether a `where` finds each row in `ROWS`.
+priv fn finds(r: Request, id: ExprId) -> str {
+    let out: str = ""
+    for i in 0..ROWS.len() {
+        if i > 0 { out.push(",") }
+        out.push(if worth(r, id, ROWS[i]) is .Some(n) && n != 0 { "1" } else { "0" })
+    }
+    out
+}
+
+/// The request with a correction put in, if there's one that a tool could put in by itself.
+priv fn mended_text(text: str, e: Error) -> Option<str> {
+    let .Some(fix) = e.correction else { return .None }
+    if fix.contains("...") { .None } else { .Some("${text[..e.start]}$fix${text[e.end..]}") }
+}
+
+// The next three show that a correction means what the writer meant. A kind of correction that can't
+// be shown this way isn't given, and the message explains the mistake by itself.
+
+test "compare: a correction gives SQLite's answer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let mended: u64 = 0
+        let left: u64 = 0
+        let wrong: str = ""
+        for line in case_lines("mended.txt")? {
+            let is_select = line[0] == "select"
+            let expression = unescape(line[1])
+            let query = if is_select { "select $expression\n as x from T" } else { "select a from T where $expression" }
+            let .Err(e) = try hemolith.query.parse(query) else {
+                wrong.push("\nThere's nothing wrong with: $query")
+                continue
+            }
+            let .Some(text) = mended_text(query, e) else {
+                left += 1
+                continue
+            }
+            mended += 1
+            let .Ok(request) = try hemolith.query.parse(text) else {
+                wrong.push("\nStill can't be read: $text")
+                continue
+            }
+            let .Select(select) = request.statements[0] else { return }
+            let got = if is_select { answers(request, select.columns[0].value) } else if select.filter is .Some(id) { finds(request, id) } else { "no filter" }
+            if got != line[2] { wrong.push("\n$query\n  mended to $text\n  want ${line[2]}\n  got  $got") }
+        }
+        let _ = dbg("mended: $mended, only explained: $left")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        assert mended > 500
+    }
+}
+
+test "compare: a bracket is only taken out if nothing else could be meant" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let taken_out: u64 = 0
+        let tried: u64 = 0
+        let wrong: str = ""
+        for text in good_requests()? {
+            let tokens = tokens_of(text)
+            if tokens.len() > 24 { continue }
+            for i in 0..tokens.len() - 1 {
+                let end = tokens[i].end.to_u64()
+                let broken = "${text[..end]})${text[end..]}"
+                let .Err(e) = try hemolith.query.parse(broken) else { continue }
+                if e.code != .ExtraBracket { continue }
+                let .Some(fixed) = mended_text(broken, e) else { continue }
+                let mended = no_headings(hemolith.query.parse(fixed)?)
+                taken_out += 1
+                // The other way to mend it is to put a bracket in front, wherever one fits.
+                for j in 0..i + 1 {
+                    let start = tokens[j].start.to_u64()
+                    let .Ok(other) = try hemolith.query.parse("${broken[..start]}(${broken[start..]}") else { continue }
+                    tried += 1
+                    if no_headings(other.clone()) != mended { wrong.push("\n$broken\n  mended to $fixed\n  could be ${print(other)}") }
+                }
+                // Or to take a different one out.
+                for j in 0..i + 1 {
+                    if tokens[j].kind != .Close { continue }
+                    let .Ok(other) = try hemolith.query.parse("${broken[..tokens[j].start.to_u64()]} ${broken[tokens[j].end.to_u64()..]}") else { continue }
+                    tried += 1
+                    if no_headings(other.clone()) != mended { wrong.push("\n$broken\n  mended to $fixed\n  could be ${print(other)}") }
+                }
+            }
+        }
+        let _ = dbg("taken out: $taken_out, other places tried: $tried")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        assert taken_out > 500 && tried > 500
+    }
+}
+
+test "compare: a mistyped request is only corrected to what it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let mended: u64 = 0
+        let left: u64 = 0
+        let wrong: str = ""
+        let turn: u64 = 0
+        for text in good_requests()? {
+            let original = no_headings(hemolith.query.parse(text)?)
+            let tokens = tokens_of(text)
+            for i in 0..tokens.len() - 1 {
+                turn += 1
+                let start = tokens[i].start.to_u64()
+                let end = tokens[i].end.to_u64()
+                let .Some(typed) = mistyped(tokens[i], text[start..end].clone(), turn) else { continue }
+                let broken = "${text[..start]}$typed${text[end..]}"
+                let .Err(e) = try hemolith.query.parse(broken) else { continue }
+                // Nothing shows that a name was left out either, as in `select a, from T`.
+                if typed.is_empty() && (e.code == .TrailingComma || runs_together(tokens, i)) { continue }
+                let .Some(fixed) = mended_text(broken, e) else {
+                    left += 1
+                    continue
+                }
+                mended += 1
+                let .Ok(request) = try hemolith.query.parse(fixed) else {
+                    wrong.push("\nStill can't be read: $fixed")
+                    continue
+                }
+                if no_headings(request) != original { wrong.push("\n${broken.replace("\n", " ").replace("\r", " ")}\n  has $typed for ${text[start..end]}\n  ${e.code.name()} at ${e.start} to ${e.end} mended with ${e.correction ?? ""}") }
+            }
+        }
+        let _ = dbg("mended: $mended, only explained: $left")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        assert mended > 2000
+    }
+}
+
+/// Whether the tokens on each side of this one mean something else without it. `exists and (a)` turns
+/// into a call, and `a or - b` into a subtraction.
+priv fn runs_together(tokens: Vec<Token>, i: u64) -> bool {
+    let next = tokens[i + 1].kind
+    next == .Minus || (next == .Open && i > 0 && tokens[i - 1].kind == .Word)
+}
+
+/// The requests in the case files that Hemolith reads. Mending these takes a while, so from a bigger set
+/// it's only some of them.
+priv fn good_requests() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in case_lines("reads.txt")? { out.push(unescape(line[1])) }
+    for line in case_lines("structure.txt")? { out.push(unescape(line[0])) }
+    for line in case_lines("values.txt")? { out.push("select a from T where ${unescape(line[0])}") }
+    let step = out.len() / 8000 + 1
+    let some: Vec<str> = []
+    for i in 0..out.len() / step {
+        if (try hemolith.query.parse(out[i * step])) is .Ok(_) { some.push(out[i * step].clone()) }
+    }
+    some
+}
+
+priv fn tokens_of(text: str) -> Vec<Token> {
+    let report = Report { problem: .None }
+    match try read_tokens(text, ANY_REQUEST, mut report) {
+        .Ok(tokens) => tokens,
+        .Err(_) => [],
+    }
+}
+
+/// The request without what it calls the columns that have no name. A bracket that's put in or taken
+/// out changes those, and nothing else about them.
+priv fn no_headings(move request: Request) -> Request {
+    for i in 0..request.statements.len() {
+        let .Select(select) = request.statements[i] else { continue }
+        let plain = select.clone()
+        for j in 0..plain.columns.len() { plain.columns[j].text = .None }
+        request.statements[i] = .Select(plain)
+    }
+    request
+}
+
+/// One token with a slip in it. `turn` picks which, so that every kind of slip meets every kind of token.
+priv fn mistyped(token: Token, text: str, turn: u64) -> Option<str> {
+    let at = turn / 5 % text.len()
+    match token.kind {
+        .Word if token.word != .Name => {
+            // A keyword that's left out, or typed with a letter missing, twice or in the wrong order. Nothing
+            // shows that a value or a not was left out.
+            let is_unseen = token.word is .Null | .True | .False | .Not
+            if turn % 5 == 0 && !is_unseen && (is_reserved(token.word) || token.word is .Into | .Set | .Column) { return .Some("") }
+            if turn % 5 == 1 { return .Some("${text[..at]}${text[at + 1..]}") }
+            if turn % 5 == 2 { return .Some("${text[..at + 1]}${text[at..]}") }
+            if turn % 5 == 4 && token.word == .And { return .Some("&&") }
+            if turn % 5 == 3 && at > 0 { return .Some("${text[..at - 1]}${text[at..at + 1]}${text[at - 1..at]}${text[at + 1..]}") }
+            .Some(if turn % 2 == 0 { "`$text`" } else { "\"$text\"" })
+        },
+        .Word => .Some(if turn % 2 == 0 { "`$text`" } else { "\"$text\"" }),
+        .Text => {
+            let inside = text[1..text.len() - 1].clone()
+            .Some("\"${inside.replace("''", "'")}\"")
+        },
+        .Parameter => .Some("${if turn % 2 == 0 { ":" } else { "@" }}${text[1..]}"),
+        .Comma => .Some(if turn % 2 == 0 { ",," } else { ", ," }),
+        .Semicolon => .Some(";;"),
+        .Equal => .Some("=="),
+        .NotEqual => .Some("<>"),
+        .LessEqual => .Some("=<"),
+        .GreaterEqual => .Some("=>"),
+        .Star => .Some("×"),
+        .Minus => .Some("–"),
+        _ => .None,
+    }
+}
+
 test "compare: SQLite's values" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let count: u64 = 0
@@ -398,11 +611,7 @@ test "compare: SQLite's values" {
                 return
             } }
             let .Select(select) = request.statements[0] else { return }
-            let got: str = ""
-            for i in 0..5 {
-                if i > 0 { got.push(",") }
-                if worth(request, select.columns[0].value, ROWS[i]) is .Some(n) { got.push("$n") } else { got.push("null") }
-            }
+            let got = answers(request, select.columns[0].value)
             if got != line[1] { let _ = dbg("$query\nwant ${line[1]}\ngot  $got") }
             assert got == line[1]
             assert holds_up(request)

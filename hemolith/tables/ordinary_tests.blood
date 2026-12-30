@@ -27,7 +27,7 @@ test "ordinary: rows are there after opening again" {
                 }
                 // A request sees its own changes.
                 assert rows_text(schema, "Person")?.len() == 3
-                hemolith.run.Changes.finish(.None)?
+                hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
             }
         }
         let db = open("/db", small())?

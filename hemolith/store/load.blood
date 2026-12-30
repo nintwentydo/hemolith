@@ -1,12 +1,12 @@
 /// Loading a whole tree at once, for slow structure changes.
 namespace hemolith.store
 
-/// How many finished pages to gather before they go to the file.
-priv const GATHERED: u64 = 128
-
 /// A tree that's being built from entries that are already in order. It can be bigger than memory, because pages go to the file as
 /// they're finished. It ends with `Write.take_load`, or with `give_up`.
-pub linear struct Load { priv store: u64, priv loader: hemolith.pages.Loader, priv out: Vec<hemolith.pages.NewPage> }
+///
+/// It takes page numbers as it goes, long before anything is saved. A tidy-up can be running, and it must never find that this load has
+/// taken the last few pages. So this makes sure of the room first, and `ready` is how many pages it can still take before it looks again.
+pub linear struct Load { priv store: u64, priv loader: hemolith.pages.Loader, priv out: Vec<hemolith.pages.NewPage>, priv ready: u64 }
 
 /// Starts loading a tree for this write. `fill` is how full to make each page, from 50 to 100 percent.
 pub fn Write.start_load(mut w: Write, s: Session, fill: u64) -> Load {
@@ -16,7 +16,7 @@ pub fn Write.start_load(mut w: Write, s: Session, fill: u64) -> Load {
     let loader = i.loader(fill)
     let parked = i.put_down()
     w = Write { store, inner: move parked, base, most }
-    Load { store, loader, out: [] }
+    Load { store, loader, out: [], ready: 0 }
 }
 
 /// Adds an entry. Its key has to come after the last one's.
@@ -24,17 +24,21 @@ pub fn Write.start_load(mut w: Write, s: Session, fill: u64) -> Load {
 /// A key or value that's refused changes nothing, and the load can carry on. After any other error, all that's left is `give_up`.
 pub fn Load.add(mut l: Load, s: Session, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
     if l.store != s.store.id { fail Error.OtherDatabase }
+    l.look_ahead(s, value.len)?
+    let before = l.out.len()
     let added = s.store.with_desk { mut d => try l.loader.add(mut d.space, key, value, mut l.out) }
+    l.ready = l.ready.saturating_sub(l.out.len() - before)
     if added is .Err(e) { fail page_error(e) }
-    if l.out.len() >= GATHERED { write_loaded(s, mut l.out)? }
+    if l.out.len() >= s.store.batch() { write_loaded(s, mut l.out)? }
 }
 
 /// Finishes a load, and makes it the tree called `tree` in place of whatever was there.
 ///
 /// If this fails, the load is gone. All that's left for the write is to give up.
 pub fn Write.take_load(mut w: Write, s: Session, move l: Load, tree: u64) needs { std.sys.Fs } fails { Error } {
-    let Load { store: id, loader, out } = move l
-    if id != s.store.id || w.store != id { fail Error.OtherDatabase }
+    if l.store != s.store.id || w.store != l.store { let Load { .. } = move l; fail Error.OtherDatabase }
+    if (try l.look_ahead(s, 0)) is .Err(e) { l.give_up(s); fail e }
+    let Load { loader, out, .. } = move l
     let loaded = finish_load(s.store, move loader, mut out)?
     let written = try write_loaded(s, mut out)
     let reader = s.reader()
@@ -46,6 +50,15 @@ pub fn Write.take_load(mut w: Write, s: Session, move l: Load, tree: u64) needs 
     w = Write { store, inner: move parked, base, most }
     written?
     if done is .Err(e) { fail page_error(e) }
+}
+
+/// Makes sure there's room for whatever one more value could take: its own pages, a leaf, and a branch at each level.
+priv fn Load.look_ahead(mut l: Load, s: Session, bytes: u64) needs { std.sys.Fs } fails { Error } {
+    let need = bytes / (hemolith.pages.PAGE - 256) + FEW
+    if need <= l.ready { return }
+    let count = need + s.store.batch()
+    if (try s.store.make_room(0, count + s.store.spare_after(.Ordinary))) is .Err(e) { s.count_refusal(e); fail e }
+    l.ready = count
 }
 
 /// Stops a load, and gives back its space.
@@ -66,15 +79,13 @@ priv fn finish_load(store: Core, move loader: hemolith.pages.Loader, mut out: Ve
 priv fn write_loaded(s: Session, mut out: Vec<hemolith.pages.NewPage>) needs { std.sys.Fs } fails { Error } {
     if out.len() == 0 { return }
     let store = s.store
-    let top: u64 = 0
-    for p in out { top = std.num.max(top, p.at.page.to_u64() + 1) }
-    store.make_room(top, store.spare_after(.Ordinary))?
     store.file_turn.acquire(1)
     defer store.file_turn.release(1)
     store.with_desk { mut d => for p in out { hide_page(store, mut d, p.at.page) } }
     let placed = [hemolith.pages.Placed { page: out[i].at.page, bytes: out[i].words.as_view() } for i in 0u64..out.len()]
     hemolith.pages.write_pages(store.data, mut placed) catch { _ => { store.stop(); fail Error.Stopped } }
     store.with_desk { mut d => d.written += out.len() }
+    store.keep_pace(out.len())?
     out.clear()
 }
 

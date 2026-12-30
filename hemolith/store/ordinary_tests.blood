@@ -4,7 +4,7 @@ namespace hemolith.store
 /// Small files, so that tests switch, grow and fill them often.
 priv fn small() -> Options {
     Options {
-        cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 65_536, log_limit: 65_536,
+        cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 65_536, log_limit: 65_536, burst: 49_152,
         log: hemolith.log.Options { first_size: 32_768, step: 12_288, kept_back: 8192, pending_limit: 20_480 },
     }
 }
@@ -166,6 +166,98 @@ test "ordinary: parts, lists of trees and values added to the end agree in a sna
     }
 }
 
+/// Builds a tree of rows with long keys, for a write to take.
+priv fn load_rows(mut w: Write, s: Session, tree: u64, rows: u64, value: str) needs { std.sys.Fs } fails { Error } {
+    let l = w.start_load(s, 100)
+    let added = try { for i in 1000u64..1000 + rows { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(value).view_of())? } }
+    if added is .Err(e) { l.give_up(s); fail e }
+    w.take_load(s, move l, tree)?
+}
+
+/// How a write ends without being saved.
+@derive(Copy, Eq, Show)
+priv enum Miss { GaveUp, BadTime, NoRoom, NoRoomInLog, NoRoomForRoot, LoadGaveUp }
+
+/// A write that changes or deletes most of what's there, maybe loads a tree as well, and then doesn't get saved.
+priv fn goes_wrong(s: Session, how: Miss, loads: bool) -> Result<(), Error> needs { std.sys.Fs, Drive } {
+    let w = (try s.begin())?
+    let big = "big".repeat(25_000)
+    let made = try {
+        for i in 0u64..60 { make(mut w, s, change(1, "k$i", if i % 3 == 0 { "" } else { "wrong$i" }).view_of())? }
+        if loads { load_rows(mut w, s, 5, 300, "loaded ".repeat(30))? }
+        if how == .NoRoom || how == .NoRoomForRoot { make(mut w, s, change(1, "big", "big".repeat(60_000)).view_of())? }
+        if how == .LoadGaveUp {
+            let l = w.start_load(s, 100)
+            let added = try { for i in 1000u64..1300 { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(big).view_of()[0..900])? } }
+            l.give_up(s)
+            if added is .Err(e) { fail e }
+        }
+    }
+    if made is .Err(e) { w.give_up(s, ()).wait(s) ?? {}; return .Err(e) }
+    if how == .GaveUp || how == .LoadGaveUp { return try w.give_up(s, ()).wait(s) }
+    Drive.set_faults(Faults { room: Drive.size(1) + Drive.size(2) + Drive.size(3) })
+    let done = match how {
+        .BadTime => try w.finish(s, NO_TIME, "r", .Ordinary),
+        .NoRoom => try w.finish(s, 0, "r", .Ordinary),
+        // The data file has room, and only the log has none. It finds that out after the pages have their numbers.
+        .NoRoomInLog => try w.finish(s, 0, std.bytes.of_str(big).view_of(), .Ordinary),
+        _ => try w.finish_without_log(s),
+    }
+    Drive.set_faults(Faults {})
+    done
+}
+
+test "ordinary: after a write that was dropped or refused, the next one can change the same pages" {
+    for loads in [false, true] {
+        for how in [Miss.GaveUp, .BadTime, .NoRoom, .NoRoomInLog, .NoRoomForRoot, .LoadGaveUp] {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..60 { save(s, 1, "k$i", "first $i".repeat(20))? }
+                for round in 0u64..3 {
+                    let went = goes_wrong(s, how, loads)
+                    if went != (match how { .GaveUp | .LoadGaveUp => .Ok(()), .BadTime => .Err(Error.NotATime), _ => .Err(Error.DiskFull) }) { let _ = dbg("$how, loads $loads: $went"); assert false }
+                    // Every page that it took is free again.
+                    is_healthy(s)?
+                    for i in 0u64..60 { assert value_of(s, 1, "k$i")? == .Some(if round == 0 { "first $i".repeat(20) } else { "${round - 1} for $i" }) }
+                    for i in 0u64..60 { save(s, 1, "k$i", if i % 2 == 0 { "" } else { "x" })? }
+                    for i in 0u64..60 { save(s, 1, "k$i", "$round for $i")? }
+                    if round == 1 { s.tidy()? }
+                    is_healthy(s)?
+                }
+            }
+        }
+    }
+}
+
+test "ordinary: a big tidy-up or load flushes as it goes" {
+    for loads in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if !loads { for i in 0u64..60 { save(s, 1, "k$i", "v".repeat(8000))? } }
+            let before = db.stats().written
+            Drive.set_faults(Faults {})
+            if loads {
+                let w = s.begin()?
+                let l = w.start_load(s, 100)
+                let made = try { for i in 1000u64..1400 { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("v".repeat(2000)).view_of())? } }
+                if made is .Err(e) { l.give_up(s); w.give_up(s, ()).wait(s)?; fail e }
+                if (try w.take_load(s, move l, 1)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+                w.finish_without_log(s)?
+            } else { s.tidy()? }
+            let bursts = (db.stats().written - before) * hemolith.pages.PAGE / small().burst
+            assert bursts > 5 && Drive.counts().flushes >= bursts
+        }
+    }
+}
+
 test "ordinary: looking after a quiet database writes one note, and then nothing" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?
@@ -182,5 +274,43 @@ test "ordinary: looking after a quiet database writes one note, and then nothing
             let c = Drive.counts()
             assert c.writes == 1 && c.flushes == 0 && c.reads == 0
         }
+    }
+}
+
+test "ordinary: a write that can't have its turn in time isn't started, and leaves nothing behind" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        let w = s.begin()?
+        let late: u64 = 0
+        for wait in [std.time.millis(0), std.time.millis(1), std.time.millis(20)] {
+            match (try other.begin_within(wait)) {
+                .Ok(.None) => late += 1,
+                .Ok(.Some(second)) => second.give_up(other, ()).wait(other) ?? {},
+                .Err(_) => {},
+            }
+        }
+        let put = try w.put(s, 1, [1], [1])
+        w.finish(s, 0, change(1, "k", "v").view_of(), .Ordinary)?
+        assert put.is_ok() && late == 3
+        // One turn was given back, so there's one to have. It starts from what was just saved.
+        for _ in 0u64..3 {
+            let .Some(w) = other.begin_within(std.time.millis(0))? else { assert false; return }
+            let v: Vec<u8> = []
+            let got = try w.get(other, 1, [1], mut v)
+            let alone = match (try s.begin_within(std.time.millis(0))) {
+                .Ok(.None) => true,
+                .Ok(.Some(m)) => { m.give_up(s, ()).wait(s) ?? {}; false },
+                .Err(_) => false,
+            }
+            w.give_up(other, ()).wait(other)?
+            assert got == .Ok(true) && v == [1] && alone
+        }
+        save(s, 1, "k", "v")?
     }
 }

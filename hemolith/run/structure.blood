@@ -14,8 +14,13 @@ priv struct Asking {
     priv checks: Vec<NewCheck>,
 }
 
-/// A check written in this request, so that a mistake in it can be pointed at.
-priv struct NewCheck { priv table: str, priv condition: hemolith.query.ExprId }
+/// What copying one table's structure counts as, in comparisons. It allows a hundred thousand of them in
+/// one request.
+priv const EFFORT_PER_TABLE: u64 = 200
+
+/// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table was
+/// called then.
+priv struct NewCheck { priv table: str, priv text: str, priv condition: hemolith.query.ExprId }
 
 priv fn is_structure(s: hemolith.query.Statement) -> bool { !(s is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) }
 
@@ -23,6 +28,8 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     // Someone who can't do this isn't told what's wrong with it, because that could say what's there.
     if !q.may_restructure { fail refuse(mut c, .MissingPermission, NOWHERE, "This request would change the structure of this database, and this login isn't allowed to. Nothing was changed.") }
     need(mut c, .Structure, 0)
+    // It makes a copy of the whole structure.
+    take_effort(mut c, q.everything.tables().len().saturating_add(statements.len()).saturating_mul(EFFORT_PER_TABLE), NOWHERE)?
     let a = Asking { changes: [], places: [], agreed: [], checks: [] }
     for i in 0..statements.len() { ask(mut c, q, mut a, statements[i])? }
     let made = try hemolith.schema.apply(q.everything, a.changes, q.now)
@@ -36,10 +43,12 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     let hemolith.schema.Applied { schema: next, steps } = move applied
 
     let after = Asked { request: q.request, text: q.text, everything: next, hidden: q.hidden, may_restructure: true, params: q.params, now: q.now }
-    for i in 0..a.checks.len() {
-        if next.table_named(a.checks[i].table) is .Some(t) { let _ = rule(mut c, after, t, a.checks[i].condition)? }
-    }
+    // Only the ones that are still there at the end count. A later command can drop one, or rename its table.
     for t in next.tables() {
+        for i in 0..t.checks.len() {
+            take_effort(mut c, a.checks.len(), NOWHERE)?
+            if written_here(a, t.name, t.checks[i].text) is .Some(condition) { let _ = rule(mut c, after, t, condition)? }
+        }
         if !t.checks.is_empty() { let _ = table_plan(mut c, after, t)? }
     }
     let again: Vec<TablePlan> = []
@@ -63,6 +72,18 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     }
     let Asking { places, .. } = move a
     StructureStep { next, steps, again, unsaid, places }
+}
+
+/// Where this request has a check, if it does. Two tables can have the same one, and then the name says
+/// which. If neither name fits, both were renamed, and a mistake in one is a mistake in the other's words.
+priv fn written_here(a: Asking, table: str, text: str) -> Option<hemolith.query.ExprId> {
+    let found: Option<hemolith.query.ExprId> = .None
+    for k in a.checks {
+        if k.text != text { continue }
+        if k.table == table { return .Some(k.condition) }
+        found = .Some(k.condition)
+    }
+    found
 }
 
 priv fn lost_thing(change: hemolith.schema.Change) -> str {
@@ -147,16 +168,14 @@ priv fn create_table(mut c: Checker, q: Asked, mut a: Asking, t: hemolith.query.
         fields.push(new_field(mut c, q, f)?)
         if f.unique is .Some(u) { uniques.push(hemolith.schema.NewUnique { name: optional_text(u.name), fields: [f.name.text.clone()] }) }
         if f.check is .Some(k) {
-            checks.push(new_check(q, k))
-            a.checks.push(NewCheck { table: t.name.text.clone(), condition: k.condition })
+            checks.push(new_check(q, mut a, t.name.text, k))
         }
     }
     for i in 0..t.rules.len() {
         match t.rules[i] {
             .Unique { name, fields: names } => uniques.push(hemolith.schema.NewUnique { name: optional_text(name), fields: [n.text.clone() for n in names] }),
             .Check(k) => {
-                checks.push(new_check(q, k))
-                a.checks.push(NewCheck { table: t.name.text.clone(), condition: k.condition })
+                checks.push(new_check(q, mut a, t.name.text, k))
             },
         }
     }
@@ -164,8 +183,10 @@ priv fn create_table(mut c: Checker, q: Asked, mut a: Asking, t: hemolith.query.
     add(mut a, .CreateTable(hemolith.schema.NewTable { name: t.name.text.clone(), fields, uniques, checks, ends, named_by: optional_text(t.named_by) }), t.name.span)
 }
 
-priv fn new_check(q: Asked, k: hemolith.query.Check) -> hemolith.schema.Check {
-    hemolith.schema.Check { name: optional_text(k.name), text: hemolith.query.print_expr(q.request, k.condition) }
+priv fn new_check(q: Asked, mut a: Asking, table: str, k: hemolith.query.Check) -> hemolith.schema.Check {
+    let text = hemolith.query.print_expr(q.request, k.condition)
+    a.checks.push(NewCheck { table: table.clone(), text: text.clone(), condition: k.condition })
+    hemolith.schema.Check { name: optional_text(k.name), text }
 }
 
 priv fn new_ends(e: hemolith.query.Ends) -> hemolith.schema.NewEnds {
@@ -243,6 +264,7 @@ priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.Exp
         .Literal(.Null) => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value. Leave default out, and mark the field optional if it can be missing."),
         .Literal(.Text(text)) => {
             if kind is .Some(k) {
+                if k is .Json && is_bare_null(text) { fail refuse(mut c, .BadRule, at, "JSON can't be a bare null, so '$field' can't start as one. Leave default out, and mark the field optional if it can be missing.") }
                 if k is .Date | .Time | .Timestamp | .Bytes | .Json {
                     let owned = text.clone()
                     let read = try hemolith.value.read_text(owned, k)
@@ -258,16 +280,23 @@ priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.Exp
             // It only goes in the plan for a moment, to be turned into a value the usual way.
             let found = literal(mut c, q, l, at)?
             let .Some(cell) = constant_cell(c, found.node) else { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value.") }
-            return .Value(value_of(c.plan.constants, cell))
+            let .Some(v) = value_of(c.plan.constants, cell) else { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value.") }
+            // The same as setting the field to it.
+            if kind is .Some(.Int) && v is .Decimal(_) { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a whole number without a decimal point.") }
+            if kind is .Some(.Float) && v is .Int(_) {
+                if (try hemolith.value.nearest_float(v)) is .Ok(near) { return .Value(near) }
+            }
+            return .Value(move v)
         },
         _ => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value, or now() for a timestamp."),
     }
 }
 
-/// A cell as a value of its own. Only for one whose bytes are in `h`.
-priv fn value_of(h: Held, cell: Cell) -> hemolith.value.Value {
-    match cell {
-        .Missing | .List(_) => .Missing,
+/// A cell as a value of its own. Only for one whose bytes are in `h`. `.None` if it's missing, or can't be
+/// a value.
+priv fn value_of(h: Held, cell: Cell) -> Option<hemolith.value.Value> {
+    .Some(match cell {
+        .Missing | .List(_) => return .None,
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
@@ -279,8 +308,8 @@ priv fn value_of(h: Held, cell: Cell) -> hemolith.value.Value {
         .Ref(x) => .Reference(x),
         .Text(at) => .Text(std.text.from_utf8_lossy(lend(h, at))),
         .Bytes(at) => .Bytes(lend(h, at).to_vec()),
-        .Json(at) => (try hemolith.value.read_json(std.text.from_utf8_lossy(lend(h, at)))).ok() ?? .Missing,
-    }
+        .Json(at) => return (try hemolith.value.read_json(std.text.from_utf8_lossy(lend(h, at)))).ok(),
+    })
 }
 
 priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.query.Span, change: hemolith.query.Change) fails { Stop } {
@@ -304,6 +333,7 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
             add(mut a, .SetType { table: t, field: column.text.clone(), kind: new }, column.span)
         },
         .SetDefault { column, value } => {
+            look_back(mut c, a, column.span)?
             let default = new_default(mut c, q, column.text, value, kind_so_far(q, a, t, column.text))?
             add(mut a, .SetDefault { table: t, field: column.text.clone(), default: .Some(move default) }, column.span)
         },
@@ -328,41 +358,50 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         .DropCheck(condition) => add(mut a, .DropRule { table: t, rule: .Check(hemolith.query.print_expr(q.request, condition)) }, q.request.span(condition)),
         .AddEnds(ends) => add(mut a, .SetEnds { table: t, ends: .Some(new_ends(ends)) }, at),
         .DropEnds(ends) => {
+            look_back(mut c, a, at)?
             check_ends(mut c, q, a, t, ends, at)?
             add(mut a, .SetEnds { table: t, ends: .None }, at)
         },
-        .SetPairInverse(name) => set_pair(mut c, q, mut a, t, .Some(name.text.clone()), name.span)?,
-        .DropPairInverse => set_pair(mut c, q, mut a, t, .None, at)?,
+        .SetPairInverse(name) => add(mut a, .SetPairInverse { table: t, inverse: .Some(name.text.clone()) }, name.span),
+        .DropPairInverse => add(mut a, .SetPairInverse { table: t, inverse: .None }, at),
         .AddNamedBy(field) => add(mut a, .SetNamedBy { table: t, field: .Some(field.text.clone()) }, field.span),
         .DropNamedBy(field) => {
-            if q.everything.table_named(t) is .Some(old) {
-                let same_field = if old.named_by is .Some(slot) { if old.field(slot) is .Some(f) { f.name == field.text } else { false } } else { false }
-                if !same_field && a.changes.is_empty() { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
-            }
+            look_back(mut c, a, field.span)?
+            let named_by = table_so_far(q, a, t).named_by
+            if named_by is .None || named_by is .Some(name) && name != field.text { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
             add(mut a, .SetNamedBy { table: t, field: .None }, field.span)
         },
     }
 }
 
 priv fn add_check(q: Asked, mut a: Asking, table: str, k: hemolith.query.Check) {
-    a.checks.push(NewCheck { table: table.clone(), condition: k.condition })
-    add(mut a, .AddCheck { table: table.clone(), check: new_check(q, k) }, q.request.span(k.condition))
+    let check = new_check(q, mut a, table, k)
+    add(mut a, .AddCheck { table: table.clone(), check }, q.request.span(k.condition))
 }
+
+/// Counts going back through the changes so far, because a request can have thousands that each do it.
+priv fn look_back(mut c: Checker, a: Asking, at: hemolith.query.Span) fails { Stop } { take_effort(mut c, a.changes.len(), at)? }
 
 /// The type a field has by now: from the last change in this list that gives it one, or as it was saved.
 priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemolith.value.FieldType> {
+    // Going back through the changes, these are what the two were called at that point.
+    let owner = table.clone()
+    let name = field.clone()
     for i in 0..a.changes.len() {
         match a.changes[a.changes.len() - 1 - i] {
-            .SetType { table: t, field: f, kind } if t == table && f == field => return plain_kind(kind),
-            .AddField { table: t, field: f } if t == table && f.name == field => return plain_kind(f.kind),
-            .CreateTable(t) if t.name == table => {
-                for j in 0..t.fields.len() { if t.fields[j].name == field { return plain_kind(t.fields[j].kind) } }
+            .RenameTable { table: was, to } if to == owner => owner = was.clone(),
+            .RenameField { table: t, field: was, to } if t == owner && to == name => name = was.clone(),
+            .SetType { table: t, field: f, kind } if t == owner && f == name => return plain_kind(kind),
+            .AddField { table: t, field: f } if t == owner && f.name == name => return plain_kind(f.kind),
+            .CreateTable(t) if t.name == owner => {
+                for j in 0..t.fields.len() { if t.fields[j].name == name { return plain_kind(t.fields[j].kind) } }
+                return .None
             },
             _ => {},
         }
     }
-    let .Some(t) = q.everything.table_named(table) else { return .None }
-    let .Some(f) = t.field_named(field) else { return .None }
+    let .Some(t) = q.everything.table_named(owner) else { return .None }
+    let .Some(f) = t.field_named(name) else { return .None }
     match f.kind {
         .Enum(_) | .Reference(_) => .None,
         _ => .Some(f.kind.clone()),
@@ -371,36 +410,70 @@ priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemol
 
 priv fn field_name(t: hemolith.schema.Table, slot: u16) -> str { if t.field(slot) is .Some(f) { f.name.clone() } else { "" } }
 
-/// The ends a table has by now, by name.
-priv fn ends_so_far(q: Asked, a: Asking, table: str) -> Option<hemolith.schema.NewEnds> {
-    for i in 0..a.changes.len() {
-        match a.changes[a.changes.len() - 1 - i] {
-            .SetEnds { table: t, ends } if t == table => return ends.clone(),
-            .CreateTable(t) if t.name == table => return t.ends.clone(),
+/// The names in a table that a command has to give to drop something: its ends, and what it's named by.
+priv struct SoFar { priv ends: Option<hemolith.schema.NewEnds>, priv named_by: Option<str> }
+
+/// What a table has by now, after every change in this list.
+priv fn table_so_far(q: Asked, a: Asking, table: str) -> SoFar {
+    // First back to where the table comes from, and what it was called then.
+    let name = table.clone()
+    let next = a.changes.len()
+    let now = SoFar { ends: .None, named_by: .None }
+    let is_new = false
+    while next > 0 && !is_new {
+        next -= 1
+        match a.changes[next] {
+            .RenameTable { table: was, to } if to == name => name = was.clone(),
+            .CreateTable(t) if t.name == name => {
+                now = SoFar { ends: t.ends.clone(), named_by: t.named_by.clone() }
+                is_new = true
+                next += 1
+            },
             _ => {},
         }
     }
-    let .Some(t) = q.everything.table_named(table) else { return .None }
-    match t.ends {
+    if !is_new { if q.everything.table_named(name) is .Some(t) { now = as_saved(t) } }
+    // Then forward again, change by change.
+    for i in next..a.changes.len() {
+        match a.changes[i] {
+            .RenameTable { table: t, to } if t == name => name = to.clone(),
+            .RenameField { table: t, field, to } if t == name => now = renamed(now, field, to),
+            .SetEnds { table: t, ends } if t == name => now.ends = ends.clone(),
+            .SetNamedBy { table: t, field } if t == name => now.named_by = field.clone(),
+            _ => {},
+        }
+    }
+    now
+}
+
+priv fn as_saved(t: hemolith.schema.Table) -> SoFar {
+    let ends: Option<hemolith.schema.NewEnds> = match t.ends {
         .Some(.From { start, end }) => .Some(.From { start: field_name(t, start), end: field_name(t, end) }),
-        .Some(.Between { a: x, b: y, inverse }) => .Some(.Between { a: field_name(t, x), b: field_name(t, y), inverse: inverse.clone() }),
+        .Some(.Between { a, b, inverse }) => .Some(.Between { a: field_name(t, a), b: field_name(t, b), inverse: inverse.clone() }),
         .None => .None,
     }
+    let named_by: Option<str> = if t.named_by is .Some(slot) { .Some(field_name(t, slot)) } else { .None }
+    SoFar { ends, named_by }
 }
+
+priv fn renamed(s: SoFar, from: str, to: str) -> SoFar {
+    let ends: Option<hemolith.schema.NewEnds> = match s.ends {
+        .Some(.From { start, end }) => .Some(.From { start: new_name(start, from, to), end: new_name(end, from, to) }),
+        .Some(.Between { a, b, inverse }) => .Some(.Between { a: new_name(a, from, to), b: new_name(b, from, to), inverse: inverse.clone() }),
+        .None => .None,
+    }
+    let named_by: Option<str> = if s.named_by is .Some(field) { .Some(new_name(field, from, to)) } else { .None }
+    SoFar { ends, named_by }
+}
+
+priv fn new_name(name: str, from: str, to: str) -> str { if name == from { to.clone() } else { name.clone() } }
 
 /// Dropping ends says which ones, and they have to be the ones the table has.
 priv fn check_ends(mut c: Checker, q: Asked, a: Asking, table: str, ends: hemolith.query.Ends, at: hemolith.query.Span) fails { Stop } {
-    let right = match (ends_so_far(q, a, table), new_ends(ends)) {
+    let right = match (table_so_far(q, a, table).ends, new_ends(ends)) {
         (.Some(.From { start, end }), .From { start: s, end: e }) => start == s && end == e,
         (.Some(.Between { a: x, b: y, .. }), .Between { a: s, b: e, .. }) => x == s && y == e || x == e && y == s,
         _ => false,
     }
     if !right { fail refuse(mut c, .BadEnds, at, "$table doesn't have those ends, so there's nothing to drop.") }
-}
-
-priv fn set_pair(mut c: Checker, q: Asked, mut a: Asking, table: str, move inverse: Option<str>, at: hemolith.query.Span) fails { Stop } {
-    let .Some(.Between { a: x, b: y, .. }) = ends_so_far(q, a, table) else {
-        fail refuse(mut c, .BadEnds, at, "$table doesn't go both ways, so it has no pair to name. An inverse goes on a reference field.")
-    }
-    add(mut a, .SetEnds { table: table.clone(), ends: .Some(.Between { a: x, b: y, inverse }) }, at)
 }

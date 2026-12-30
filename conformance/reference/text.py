@@ -5,21 +5,18 @@ from difflib import get_close_matches
 
 from .errors import Refused
 
-MOST_LEVELS = 128
-MOST_NAME = 63      # bytes, and every letter in a name is one
-RESERVED = set("""select from where having and or not is null true false as distinct all between unique check constraint
-    references""".split())
+MOST_LEVELS = 100
+RESERVED = set("""select from where group having limit offset as and or not is null true false distinct all
+    asc desc by one set unique check index between""".split())
 TOTALS = ("count", "sum", "min", "max", "avg")
 SMALL = ("exists", "one", "list", *TOTALS)
 ROUTES = ("paths", "reachable", "shortest", "cheapest")
 TYPES = ("text", "boolean", "bytes", "json", "int", "float", "date", "time", "timestamp", "decimal", "enum")
 
-TYPED = ("date", "time", "timestamp", "bytes", "json", "uuid")      # These can go straight before a quoted literal.
-
 TOKEN = re.compile(r"""
     (?P<space>[ \t\r\n]+ | --[^\n]*)
   | (?P<text>'(?:[^']|'')*')
-  | (?P<number>[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)
+  | (?P<number>[0-9]+(?:\.[0-9]+)?)
   | (?P<name>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<param>\$[A-Za-z_][A-Za-z0-9_]*)
   | (?P<mark>!=|<=|>=|[-+*/=<>.,();|])
@@ -201,7 +198,7 @@ class NewField:
     optional: bool
     unique: bool
     default: Tree | None
-    checks: tuple   # none, or one
+    checks: tuple
     inverse: str | None
     inverse_at: int
     on_delete: str | None
@@ -224,46 +221,9 @@ class Create(Tree):
     table_at: int
     fields: tuple
     uniques: tuple  # (names, where)
+    indexes: tuple
     checks: tuple
     ends: tuple
-
-
-@dataclass(frozen=True)
-class CreateIndex(Tree):
-    name: str | None
-    name_at: int
-    table: str
-    table_at: int
-    fields: tuple
-
-
-def depth(tree):
-    """How many levels an expression has. A field, a parameter or a literal is one. Brackets and dots add none."""
-    match tree:
-        case Dot():
-            while isinstance(tree, Dot):
-                tree = tree.base
-            return depth(tree)
-        case Arithmetic():      # `1 + 1 + 1` is a sum inside a sum.
-            found = depth(tree.first)
-            for _, value in tree.rest:
-                found = max(found, depth(value)) + 1
-            return found
-        case Star():
-            return 0
-        case Negative() | Not() | IsNull():
-            inside = [tree.value]
-        case Compare():
-            inside = [tree.left, tree.right]
-        case Logic():           # A run of `and` is one level, however long.
-            inside = tree.parts
-        case Call():
-            inside = [*tree.args, *([tree.small] if tree.small else [])]
-        case Small():           # Part of the call around it.
-            return max(map(depth, [tree.source, *([tree.where] if tree.where else []), *(value for value, _ in tree.order)]))
-        case _:
-            return 1
-    return 1 + max(map(depth, inside), default=0)
 
 
 def tokens(text):
@@ -275,11 +235,7 @@ def tokens(text):
             raise Refused("syntax", f"Can't read {text[at:at + 10]!r}. {hint}", at)
         if match.lastgroup != "space":
             if found and found[-1].kind == "number" and found[-1].end == at and match.lastgroup in ("name", "number"):
-                raise Refused("syntax", "A number can't run into a name. Write numbers like 12, 12.50 or 1e3.", at)
-            if match.lastgroup == "number" and re.match("0[0-9]", match[0]):
-                raise Refused("syntax", "A number can't start with extra zeros. Write 7, not 007.", at)
-            if match.lastgroup in ("name", "param") and len(match[0].lstrip("$")) > MOST_NAME:
-                raise Refused("long_name", f"A name can have {MOST_NAME} letters, and this one has more.", at)
+                raise Refused("syntax", "A number can't run into a name. Write numbers like 12 or 12.50.", at)
             found.append(Token(match.lastgroup, match[0], at))
         at = match.end()
     return [*found, Token("end", "", len(text))]
@@ -359,11 +315,7 @@ class Parser:
     # Expressions, loosest first
 
     def expression(self):
-        value = self.logic("or", lambda: self.logic("and", self.negation))
-        if not self.levels and depth(value) > MOST_LEVELS:
-            raise Refused("too_deep", f"This is more than {MOST_LEVELS} levels deep. Each sum counts as one, so add up "
-                          "a long list with sum.", value.at)
-        return value
+        return self.logic("or", lambda: self.logic("and", self.negation))
 
     def logic(self, word, part):
         at, parts = self.now.at, [part()]
@@ -414,7 +366,7 @@ class Parser:
         at = self.now.at
         if not self.eat("-"):
             return self.dots()
-        if self.now.kind == "number":
+        if self.now.kind == "number" and self.now.at == at + 1:
             number = self.take()
             return Literal(at, self.last_end, "number", "-" + number.text)
         self.deeper(at)
@@ -424,7 +376,11 @@ class Parser:
 
     def dots(self):
         at, value = self.now.at, self.simple()
+        links = 0
         while self.now.word == ".":
+            links += 1
+            if links > MOST_LEVELS:
+                raise Refused("too_deep", f"This follows more than {MOST_LEVELS} dots in a row.", self.now.at)
             self.take()
             value = Dot(at, self.now.end, value, self.name("a field name").text)
         return value
@@ -437,9 +393,6 @@ class Parser:
         if token.kind == "text":
             self.take()
             return Literal(token.at, token.end, "text", token.text[1:-1].replace("''", "'"))
-        if token.word in TYPED and self.ahead().kind == "text":
-            self.take()
-            return Literal(token.at, self.now.end, token.word, self.simple().value)
         if token.kind == "param":
             self.take()
             return Param(token.at, token.end, token.text[1:])
@@ -453,7 +406,7 @@ class Parser:
             self.need(")")
             self.levels -= 1
             return value
-        if token.kind == "name" and self.ahead().word == "(" and token.word not in RESERVED:
+        if token.kind == "name" and self.ahead().word == "(" and (token.word == "one" or token.word not in RESERVED):
             return self.call()
         if token.word == "select":
             self.fail("A select can't go inside another one. Use exists, count, sum, list or one with a small table.")
@@ -544,7 +497,7 @@ class Parser:
         choices = {"select": self.select, "insert": self.insert, "update": self.update, "delete": self.delete,
                    "create": self.create}
         if self.now.word not in choices:
-            self.fail("Start with select, insert, update, delete, create table or create index.")
+            self.fail("Start with select, insert, update, delete or create table.")
         return choices[self.now.word]()
 
     def select(self):
@@ -608,11 +561,7 @@ class Parser:
         return Insert(at, self.last_end, table.text, table.at, self.sets())
 
     def update(self):
-        at, one = self.take().at, self.now.word == "one"
-        if self.ahead().word == "set":      # `update one set …` is a table called `one`, unless the table is `set`.
-            one = one and self.ahead(2).word == "set" and self.ahead(3).kind == "name"
-        if one:
-            self.take()
+        at, one = self.take().at, self.eat("one")
         table = self.name("a table")
         sets = self.sets()
         return Update(at, self.last_end, table.text, table.at, one, sets, self.needed_where("update"))
@@ -634,25 +583,19 @@ class Parser:
 
     def create(self):
         at = self.take().at
-        if self.eat("index"):
-            return self.index(at)
         self.need("table")
         table = self.new_name("a table")
         self.need("(")
-        fields, uniques, checks, ends = [], [], [], []
+        fields, uniques, indexes, checks, ends = [], [], [], [], []
         while True:
             start, word, after = self.now.at, self.now.word, self.ahead().word
-            if word == "unique":
+            if word in ("unique", "index") and after == "(":
                 self.take()
-                uniques.append((self.names(), start))
-            elif word == "index" and after == "(":
-                self.fail("An index goes on its own, as in create index on Order (customer).")
-            elif word == "check":
+                (uniques if word == "unique" else indexes).append((self.names(), start))
+            elif word == "check" and after == "(":
                 checks.append(self.check())
-            elif word in ("from", "between"):
+            elif word in ("from", "between") and self.ends_follow():
                 ends.append(self.ends())
-            elif word == "constraint":
-                self.fail("A rule can't have a name yet.")
             else:
                 fields.append(self.field())
             if not self.eat(","):
@@ -660,16 +603,12 @@ class Parser:
         self.need(")")
         if not fields:
             self.fail("A table needs at least one field.", table.at)
-        return Create(at, self.last_end, table.text, table.at, tuple(fields), tuple(uniques), tuple(checks),
-                      tuple(ends))
+        return Create(at, self.last_end, table.text, table.at, tuple(fields), tuple(uniques), tuple(indexes),
+                      tuple(checks), tuple(ends))
 
-    def index(self, at):
-        name, name_at = None, self.now.at
-        if self.now.word != "on" or self.ahead(2).word != "(":     # so an index or a table can be called `on`
-            name = self.new_name("an index").text
-        self.need("on")
-        table = self.name("a table")
-        return CreateIndex(at, self.last_end, name, name_at, table.text, table.at, self.names())
+    def ends_follow(self):
+        """Tells `from origin to destination` from a field someone tried to call `from`."""
+        return self.ahead(2).word not in (",", ")", "(", "optional", "unique", "default", "check", None)
 
     def names(self):
         self.need("(")
@@ -698,30 +637,25 @@ class Parser:
         name = self.new_name("a field")
         type_at = self.now.at
         type, details = self.type()
-        seen = {}
+        seen, checks = {}, []
         while self.now.kind == "name":
             token = self.now
-            delete = token.word == "on" and self.ahead().word == "delete"
+            if token.word == "check" and self.ahead().word == "(":
+                checks.append(self.check())
+                continue
             if token.word in seen:
-                tip = " Put any others after a comma, as rules of the table." if token.word == "check" else ""
-                raise Refused("bad_field_option", f"{name.text!r} already has {'on delete' if delete else token.word}."
-                              + tip, token.at)
-            if type != "references" and (delete or token.word == "inverse"):
-                raise Refused("bad_field_option", f"Only a reference can have {'on delete' if delete else 'inverse'}.",
-                              token.at)
-            if token.word == "check":
-                seen["check"] = self.check()
-            elif token.word in ("optional", "unique"):
+                self.fail(f"{token.word!r} is here twice.")
+            if token.word in ("optional", "unique"):
                 self.take()
                 seen[token.word] = True
             elif token.word == "default":
                 self.take()
                 seen["default"] = self.starting_value()
-            elif token.word == "inverse":
+            elif token.word == "inverse" and type == "references":
                 self.take()
                 seen["inverse_at"] = self.now.at
                 seen["inverse"] = self.new_name("the way back").text
-            elif token.word == "on":
+            elif token.word == "on" and type == "references":
                 self.take()
                 self.need("delete")
                 seen["on"], seen["on_at"] = self.delete_rule(), token.at
@@ -729,8 +663,8 @@ class Parser:
                 self.fail("After a type, use optional, unique, default or check. A reference also takes inverse and "
                           "on delete.")
         return NewField(name.text, name.at, type, details, type_at, "optional" in seen, "unique" in seen,
-                        seen.get("default"), (seen["check"],) if "check" in seen else (), seen.get("inverse"),
-                        seen.get("inverse_at", 0), seen.get("on"), seen.get("on_at", 0))
+                        seen.get("default"), tuple(checks), seen.get("inverse"), seen.get("inverse_at", 0),
+                        seen.get("on"), seen.get("on_at", 0))
 
     def delete_rule(self):
         for words in (("restrict",), ("cascade",), ("set", "null")):
@@ -785,8 +719,7 @@ class Parser:
             self.take()
             number = self.take()
             return Literal(at, number.end, "number", "-" + number.text)
-        if (self.now.kind in ("number", "text") or self.now.word in ("true", "false", "null")
-                or self.now.word in TYPED and self.ahead().kind == "text"):
+        if self.now.kind in ("number", "text") or self.now.word in ("true", "false", "null"):
             return self.simple()
         self.fail("A starting value is a literal, or now() for a timestamp.")
 

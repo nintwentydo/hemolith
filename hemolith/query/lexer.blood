@@ -29,7 +29,7 @@ priv struct Token { kind: TokenKind, word: Word, start: u32, end: u32 }
 
 /// Splits a request into tokens, ending with one `End`. Each byte is looked at a fixed number of
 /// times, so this takes time in proportion to the text whatever it holds.
-priv fn read_tokens(source: str, mut report: Report) -> Vec<Token> fails { Stop } {
+priv fn read_tokens(source: str, most: Limits, mut report: Report) -> Vec<Token> fails { Stop } {
     let bytes: [u8] = source
     let len = bytes.len()
     let tokens: Vec<Token> = Vec.with_capacity(len / 5 + 4)
@@ -120,6 +120,7 @@ priv fn read_tokens(source: str, mut report: Report) -> Vec<Token> fails { Stop 
                 }
             },
         }
+        if tokens.len() == most.tokens { fail too_many_tokens(start, at, most, mut report) }
         tokens.push(Token { kind, word, start: start.to_u32(), end: at.to_u32() })
     }
     tokens.push(Token { kind: .End, word: .Name, start: len.to_u32(), end: len.to_u32() })

@@ -139,6 +139,68 @@ test "errors: a failed flush, then trouble while opening, loses nothing" (seed: 
     }
 }
 
+/// A tidy-up whose root never reaches the disk, though reads still show it. Writes that came in meanwhile are safe in the log, so
+/// opening has something to make again, and needs pages for that.
+priv fn loses_a_root(mut a: App, seed: u64) needs { std.sys.Fs, Drive } fails { Wrong } {
+    let .Some(db) = come_back(mut a, Options { burst: 8_388_608, ..small() })? else { fail Wrong.Unhealthy }
+    defer db.close()
+    let s = db.open_session() catch { _ => fail Wrong.Unhealthy }
+    defer s.close()
+    let .Some(log) = s.log else { fail Wrong.Unhealthy }
+    for i in 0u64..3 { app_saves(mut a, s, seed + i, false)? }
+    s.store.turn.acquire(1)
+    let started = try start_tidy(s, log)
+    s.store.turn.release(1)
+    let .Some(t) = ok(move started)? else { fail Wrong.Unhealthy }
+    let company = try { for i in 3u64..9 { app_hands_in(mut a, s, seed + i)? }; app_waits(mut a, s, a.steps.len())? }
+    // With bursts this big, the first flush is for the pages and the second is for the root.
+    Drive.set_faults(Faults { flush: 2, shows_lost: true })
+    let done = try finish_tidy(s, log, move t)
+    company?
+    if done.is_ok() { fail Wrong.Unhealthy }
+}
+
+/// Opens after that, and the power goes at write or flush number `at`. Says how many there were.
+priv fn opens_on_a_lost_root(seed: u64, at: u64, mix: u64) -> (u64, Option<Wrong>) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let edges: u64 = 0
+        let wrong = try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), seed, 20)? { fail Wrong.Unhealthy }
+            loses_a_root(mut a, seed + 1)?
+            Drive.all_let_go()
+            Drive.set_faults(Faults { power: at })
+            let opened = live(mut a, small(), seed + 2, 0)?
+            edges = Drive.counts().edges
+            if opened != (at == 0) { fail Wrong.Unhealthy }
+            Drive.cut(mix)
+            if !live(mut a, small(), seed + 3, 6)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), seed + 4, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+        (edges, wrong)
+    }
+}
+
+/// The pages of the root before it are all that's left after a power cut. So nothing can go over them until there's a new one.
+test "errors: a root that only Linux remembers doesn't cost the one before it its pages" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for i in 0u64..3 {
+            let day = seed * 300 + i * 100
+            let (edges, wrong) = opens_on_a_lost_root(day, 0, 0)
+            assert wrong is .None && edges > 4
+            for at in 1u64..edges + 1 {
+                for mix in 0u64..4 {
+                    let (_, wrong) = opens_on_a_lost_root(day, at, at * 4 + mix)
+                    if wrong is .Some(w) { let _ = dbg("day $day, power $at of $edges, mix $mix: $w") }
+                    assert wrong is .None
+                }
+            }
+        }
+    }
+}
+
 /// The same flush fails each time it opens, and then the power goes at `at`. New roots go in one place after another, so if it kept
 /// trying, the next would go over the last one that's really on the disk.
 priv fn keeps_failing(n: u64, times: u64, at: u64, mix: u64) -> (bool, Option<Wrong>) needs { std.sys.Fs } {
@@ -182,5 +244,67 @@ test "errors: it gives up before it writes over the last root that it's sure of"
             }
         }
         assert gave_up > 0
+    }
+}
+
+/// How a write that was already running can end.
+@derive(Copy, Eq, Show)
+priv enum End { Save, SaveWithoutLog, GiveUp }
+
+/// The data file goes wrong under a load, so the database stops. Whoever has the write may not notice, and tries to save it anyway.
+/// Whether `begin_within` says that the database has stopped.
+priv fn is_refused(s: Session) -> bool needs { std.sys.Fs } {
+    match (try s.begin_within(std.time.millis(1))) {
+        .Ok(.Some(w)) => { w.give_up(s, ()).wait(s) ?? {}; false },
+        .Ok(.None) => false,
+        .Err(e) => e == Error.Stopped,
+    }
+}
+
+test "errors: nothing can be saved, read or started once the database has stopped" {
+    for f in [Faults { write: 1 }, Faults { flush: 1, shows_lost: true }, Faults { flush: 1 }] {
+        for end in [End.Save, .SaveWithoutLog, .GiveUp] {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                {
+                    let db = open<Error>("/db", small(), again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    for i in 0u64..20 { save(s, 1, "k$i", "v$i")? }
+                    let w = s.begin()?
+                    assert (try make(mut w, s, change(1, "k3", "changed").view_of())).is_ok()
+                    Drive.set_faults(f)
+                    let loaded = try load_rows(mut w, s, 5, 300, "loaded ".repeat(30))
+                    Drive.set_faults(Faults {})
+                    assert loaded == .Err(Error.Stopped)
+                    // This write still has the turn, so anyone else would wait for nothing.
+                    assert is_refused(s)
+                    let _ = try make(mut w, s, change(1, "k4", "changed").view_of())
+                    let writes = Drive.counts().writes
+                    let done = match end {
+                        .Save => try w.finish(s, 0, change(1, "k3", "changed").view_of(), .Ordinary),
+                        .SaveWithoutLog => try w.finish_without_log(s),
+                        .GiveUp => { w.give_up(s, ()).wait(s) ?? {}; Result<(), Error>.Err(Error.Stopped) },
+                    }
+                    if done != .Err(Error.Stopped) { let _ = dbg("$end: $done") }
+                    assert done == .Err(Error.Stopped)
+                    assert is_refused(s)
+                    match (try s.begin()) { .Ok(w) => { w.give_up(s, ()).wait(s) ?? {}; assert false }, .Err(e) => assert e == Error.Stopped }
+                    match (try s.read()) { .Ok(n) => { n.close(); assert false }, .Err(e) => assert e == Error.Stopped }
+                    assert (try s.tidy()) == .Err(Error.Stopped)
+                    assert (try s.upkeep()) == .Err(Error.Stopped)
+                    assert (try s.check()).is_err()
+                    assert Drive.counts().writes == writes
+                }
+                Drive.cut(1)
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..20 { assert value_of(s, 1, "k$i")? == .Some("v$i") }
+                is_healthy(s)?
+            }
+        }
     }
 }
