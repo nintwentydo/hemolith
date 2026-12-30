@@ -137,6 +137,14 @@ test "a load that failed can only be given up, even if there's room again" {
             if left % 2 == 0 { l.abandon(mut toy.space) } else { assert (try l.finish(mut toy.space, mut pages)) is .Err(.WriteStopped) }
             assert toy.space.free() == free
         }
+        // Once it's given up, it can't be used again.
+        let toy = Toy.new()
+        let l = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1).loader(100)
+        let pages: Vec<NewPage> = []
+        l.add(mut toy.space, [5u8], [1u8], mut pages)?
+        l.abandon(mut toy.space)
+        assert (try l.add(mut toy.space, [6u8], [1u8], mut pages)) == .Err(Error.WriteStopped)
+        assert (try l.finish(mut toy.space, mut pages)) is .Err(.WriteStopped)
         // Being given a key it can't take isn't a failure like that.
         let toy = Toy.new()
         let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
@@ -181,6 +189,24 @@ test "a load given to the wrong write doesn't lose its pages" {
                 two.abandon(mut toy.space)
                 assert toy.space.free() == toy.space.pages() - FIRST_FREE
             }
+        }
+    }
+}
+
+test "a load isn't lost if the tree it replaces can't be read" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for sealing in [false, true] {
+            let toy = one_tree(leaf(5, [1u8]), 0, 1)
+            toy.shelf[12] = .None
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            let pages: Vec<NewPage> = []
+            let loaded = small_load(w, mut toy.space, mut pages)?
+            let free = toy.space.free()
+            assert (try w.adopt(1, move loaded)) == .Err(Error.Damaged { page: 12, what: .Missing })
+            if sealing { assert (try w.seal(mut toy.space)) is .Err(.WriteStopped) } else { w.abandon(mut toy.space) }
+            assert pages.len() > 2 && toy.space.free() == free + pages.len()
         }
     }
 }

@@ -245,17 +245,18 @@ test "the full check finds entries that share bytes of their page" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        // Two entries of 24 bytes, ten bytes apart. The count of unused bytes is wrong as well, so that it all adds up.
-        let b = Vec.filled<u8>(PAGE, 0)
-        put_head(mut b, 0, false, 2, 5, (0, 8100, 44, 0))
-        put_entry(mut b, START + 8, 8110, [2u8, 2u8], Vec.filled<u8>(20, 7), false)
-        let first = Vec.filled<u8>(20, 7)
-        first.put_u16_le(6, 20)
-        first.put_u16_le(8, 0x0202)
-        put_entry(mut b, START, 8100, [1u8, 1u8], first, false)
-        assert is_whole_tree_page(Plain { bytes: b })
-        let toy = one_tree(b, 0, 2)
-        finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), [in_one(12, .Unreadable { error: damaged(12) }), in_one(12, .Count { found: 0, want: 2 })], "shared bytes")
+        // Two entries of 24 bytes that share 14 of them, and two that only share one. The first one's value is whatever the
+        // second has there. The count of unused bytes is wrong as well, so that it all adds up.
+        for next in [8110u64, 8123] {
+            let b = Vec.filled<u8>(PAGE, 0)
+            put_head(mut b, 0, false, 2, 5, (0, 8100, 44, 0))
+            put_entry(mut b, START + 8, next, [2u8, 2u8], Vec.filled<u8>(20, 7), false)
+            let first = b.view_of()[8104..8124].to_vec()
+            put_entry(mut b, START, 8100, [1u8, 1u8], first, false)
+            assert is_whole_tree_page(Plain { bytes: b })
+            let toy = one_tree(b, 0, 2)
+            finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), [in_one(12, .Unreadable { error: damaged(12) }), in_one(12, .Count { found: 0, want: 2 })], "shared bytes")
+        }
         // Entries in any order in the page are fine, as long as they're apart.
         let b = Vec.filled<u8>(PAGE, 0)
         put_head(mut b, 0, false, 3, 5, (0, 8100, PAGE - 8100 - 22 * 3, 0))

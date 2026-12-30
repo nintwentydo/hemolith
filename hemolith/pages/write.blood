@@ -569,8 +569,8 @@ priv fn only_child<P: Raw>(p: P, level: u8) -> Option<Only> {
 
 /// Finishes the write: its pages get numbers from `space` and their checksums, and nothing about them changes after this.
 ///
-/// If it fails, `space` is as it was, the write is gone, and so are any trees that were loaded for it. Afterwards, call `space.publish` when readers may see it, or
-/// `space.forget` if they never will.
+/// If it fails, `space` is as it was, the write is gone, and so are any trees that were loaded for it. Afterwards, call
+/// `space.publish` when readers may see it, or `space.forget` if they never will.
 pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
     if w.stopped { w.abandon(mut space); fail Error.WriteStopped }
     let done = Vec.filled<PageRef>(w.drafts.len(), private(0))

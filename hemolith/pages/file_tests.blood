@@ -487,6 +487,8 @@ priv fn saved_twice(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Ass
     for _ in 0u64..6 {
         let older = [SavedRoot { extra: [], ..one }, SavedRoot { extra: [], ..two_again }, SavedRoot { extra: [], ..later }, SavedRoot { extra: [], ..one_again }]
         let sp = Space.open(s, two, older)?
+        // The file has to be long enough for every root, not only for the chosen one.
+        assert two_again.pages > two.pages && sp.pages() == two_again.pages
         assert sp.held.len() == 2
         let left = [2u64, 2u64]
         let order = [0u64, 0, 1, 1]
@@ -501,7 +503,12 @@ priv fn saved_twice(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Ass
             pages_of(s, two, mut needed)?
             if left[0] > 0 { pages_of(s, one, mut needed)?; pages_of(s, one_again, mut needed)? }
             if left[1] > 0 { pages_of(s, two_again, mut needed)? }
-            for n in FIRST_FREE..sp.pages() { assert sp.is_free(n.to_u32()) == !needed.has(n) }
+            let free: u64 = 0
+            for n in FIRST_FREE..sp.pages() {
+                assert sp.is_free(n.to_u32()) == !needed.has(n)
+                if sp.is_free(n.to_u32()) { free += 1 }
+            }
+            assert sp.free() == free
         }
         assert !sp.release(one.number) && !sp.release(two.number)
     }
