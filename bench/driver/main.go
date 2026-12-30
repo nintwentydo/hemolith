@@ -172,12 +172,16 @@ func run(command string, args []string) error {
 		if err := json.Unmarshal(raw, &l); err != nil {
 			return err
 		}
-		c, err := d.Client(ctx)
-		if err != nil {
-			return err
+		var connections []Client
+		for range 8 {
+			c, err := d.Client(ctx)
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			connections = append(connections, c)
 		}
-		defer c.Close()
-		checked, problems, err := readBack(ctx, c, &l)
+		checked, problems, err := readBack(ctx, connections, &l)
 		if err != nil {
 			return err
 		}

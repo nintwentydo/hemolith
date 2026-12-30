@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -312,5 +313,50 @@ func TestHemolithIsOnlyAPlaceholder(t *testing.T) {
 	}
 	if _, found, err := (hemolithClient{}).OrderByID(ctx, 1); found || err != errNotBuilt {
 		t.Error(found, err)
+	}
+}
+
+// saved answers like a database that holds these orders.
+type saved struct {
+	Client
+	orders map[int64]Order
+}
+
+func (s saved) OrderByID(_ context.Context, id int64) (Order, bool, error) {
+	if id < 0 {
+		return Order{}, false, errors.New("gone away")
+	}
+	o, ok := s.orders[id]
+	return o, ok, nil
+}
+
+func TestReadingBackNoticesEachKindOfLoss(t *testing.T) {
+	l := Ledger{Updated: map[int64]string{1: "sent", 2: "paid"}, Deleted: []int64{3, 4}}
+	db := saved{orders: map[int64]Order{1: {ID: 1, Status: "sent"}, 2: {ID: 2, Status: "paid"}}}
+	for id := newOrderBase; id < newOrderBase+500; id++ {
+		o := Order{ID: id, Customer: 7, Total: id % 9, Status: "new"}
+		db.orders[id] = o
+		l.Sample = append(l.Sample, savedOrder{Order: o})
+	}
+	clients := []Client{db, db, db}
+	check := func(what string, wrong int) {
+		t.Helper()
+		checked, problems, err := readBack(context.Background(), clients, &l)
+		if err != nil || checked != 504 || len(problems) != wrong {
+			t.Errorf("%s: checked %d, %d problems, error %v", what, checked, len(problems), err)
+		}
+	}
+	check("all there", 0)
+	delete(db.orders, newOrderBase+3)
+	check("one order lost", 1)
+	db.orders[newOrderBase+4] = Order{ID: newOrderBase + 4, Customer: 7, Status: "new", Total: 99}
+	check("one total wrong", 2)
+	db.orders[2] = Order{ID: 2, Status: "new"}
+	check("one change lost", 3)
+	db.orders[3] = Order{ID: 3}
+	check("one deleted order back", 4)
+	l.Sample = append(l.Sample, savedOrder{Order: Order{ID: -1}})
+	if _, _, err := readBack(context.Background(), clients, &l); err == nil {
+		t.Error("a failed read went unnoticed")
 	}
 }

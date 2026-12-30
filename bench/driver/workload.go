@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 )
 
@@ -455,42 +456,65 @@ func checkRules(ctx context.Context, d DB, w *Work) (tried int, problems []strin
 	return tried, problems, nil
 }
 
-// readBack looks for the ledger's writes in the database, through the same questions an app would ask.
-func readBack(ctx context.Context, c Client, l *Ledger) (checked int, problems []string, err error) {
-	bad := func(f string, a ...any) { problems = append(problems, fmt.Sprintf(f, a...)) }
+// readBack looks for the ledger's writes in the database, through the same questions an app would ask. The connections share the work.
+func readBack(ctx context.Context, clients []Client, l *Ledger) (checked int, problems []string, err error) {
+	var ids []int64
+	var right []func(got Order, found bool) string
+	expect := func(id int64, check func(got Order, found bool) string) {
+		ids, right = append(ids, id), append(right, check)
+	}
 	for _, s := range l.Sample {
-		got, ok, err := c.OrderByID(ctx, s.Order.ID)
-		if err != nil {
-			return checked, problems, err
-		}
-		if checked++; !ok || got != s.Order {
-			bad("order %d was reported saved: found is %v, got %+v, expected %+v", s.Order.ID, ok, got, s.Order)
-		}
+		expect(s.Order.ID, func(got Order, found bool) string {
+			if found && got == s.Order {
+				return ""
+			}
+			return fmt.Sprintf("order %d was reported saved: found is %v, got %+v, expected %+v", s.Order.ID, found, got, s.Order)
+		})
 	}
 	n := 0
 	for id, status := range l.Updated {
 		if n++; n > 2000 {
 			break
 		}
-		got, ok, err := c.OrderByID(ctx, id)
-		if err != nil {
-			return checked, problems, err
-		}
-		if checked++; !ok || got.Status != status {
-			bad("order %d was reported changed to %q: found is %v, status is %q", id, status, ok, got.Status)
-		}
+		expect(id, func(got Order, found bool) string {
+			if found && got.Status == status {
+				return ""
+			}
+			return fmt.Sprintf("order %d was reported changed to %q: found is %v, status is %q", id, status, found, got.Status)
+		})
 	}
-	for i, id := range l.Deleted {
-		if i >= 2000 {
-			break
-		}
-		_, ok, err := c.OrderByID(ctx, id)
-		if err != nil {
-			return checked, problems, err
-		}
-		if checked++; ok {
-			bad("order %d was reported deleted, and it's still there", id)
-		}
+	for _, id := range l.Deleted[:min(2000, len(l.Deleted))] {
+		expect(id, func(_ Order, found bool) string {
+			if !found {
+				return ""
+			}
+			return fmt.Sprintf("order %d was reported deleted, and it's still there", id)
+		})
 	}
-	return checked, problems, nil
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, c := range clients {
+		wg.Go(func() {
+			for i := next.Add(1) - 1; i < int64(len(ids)); i = next.Add(1) - 1 {
+				got, found, failed := c.OrderByID(ctx, ids[i])
+				mu.Lock()
+				if failed != nil {
+					err = errors.Join(err, failed)
+				} else {
+					checked++
+					if p := right[i](got, found); p != "" {
+						problems = append(problems, p)
+					}
+				}
+				stop := err != nil
+				mu.Unlock()
+				if stop {
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return checked, problems, err
 }
