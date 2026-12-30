@@ -3,8 +3,8 @@
 Hemolith is a relational and graph database server being designed in
 [Blood](https://blood-lang.org/). There is no runnable server yet.
 
-It's an experiment. Blood is new and changes a lot, and part of the point is to
-see how far it gets. Expect things to break.
+Blood is a new language, and Hemolith is a go at building the best database we
+can with it.
 
 Imagine a shipment from one warehouse to another. The shipment is both a row
 with a cost and an edge between the warehouses. You can total shipping costs
