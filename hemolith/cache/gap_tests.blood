@@ -24,16 +24,24 @@ priv struct Meeting {
 priv struct Count { met: u64, ahead: u64, seen: u64, missed: u64 }
 
 /// Waits for this meeting or a later one, and says which.
-priv fn wait_for(a: std.sync.Atomic<u64>, n: u64) -> u64 {
+///
+/// On a busy computer both sides can be on one core. Then waiting only keeps the other side from running, so after a while
+/// this sleeps.
+priv fn wait_for(a: std.sync.Atomic<u64>, n: u64) -> u64 needs { std.sys.Clock } {
     let now = a.load(.Acquire)
-    while now < n { let _ = 0u8.black_box(); now = a.load(.Acquire) }
+    let turns: u64 = 0
+    while now < n {
+        turns += 1
+        if turns % 50_000 == 0 { std.time.sleep(std.time.nanos(1000)) }
+        now = a.load(.Acquire)
+    }
     now
 }
 
 /// Turns of an empty loop.
 priv fn hold_back(turns: u64) { for _ in 0u64..turns { let _ = 0u8.black_box() } }
 
-priv fn keep_looking(c: Cache<Broken>, m: Meeting, f: u32, want: u64) {
+priv fn keep_looking(c: Cache<Broken>, m: Meeting, f: u32, want: u64) needs { std.sys.Clock } {
     let n: u64 = 1
     while wait_for(m.started, n) != STOP {
         // A real look has just walked the chain, so it has the page number close by.
@@ -48,13 +56,23 @@ priv fn keep_looking(c: Cache<Broken>, m: Meeting, f: u32, want: u64) {
     }
 }
 
-/// Stops after `ms` milliseconds, or as soon as the writer has missed `most` looks.
-priv fn keep_taking(c: Cache<Broken>, m: Meeting, f: u32, want: u64, ms: u64, most: u64) -> Count {
+/// Whether each side was first often enough to say that they really met.
+priv fn Count.is_fair(c: Count) -> bool { c.ahead > 100 && c.met - c.ahead > 100 }
+
+/// Stops as soon as the writer has missed `most` looks, or after `ms` milliseconds. If one side was nearly always first, it
+/// goes on for up to 20 seconds more.
+priv fn keep_taking(c: Cache<Broken>, m: Meeting, f: u32, want: u64, ms: u64, most: u64) -> Count needs { std.sys.Clock } {
     let count = Count { met: 0, ahead: 0, seen: 0, missed: 0 }
     let until = std.perf.now_ns() + ms * 1_000_000
-    // Whoever was first last time starts a little later, so that they keep arriving together.
+    let at_most = until + 20_000_000_000
+    // Whoever was first last time starts a little later, so that they keep arriving together. The longer it has been the
+    // same side, the bigger the change.
     let wait: u64 = 100
-    while count.missed < most && std.perf.now_ns() < until {
+    let was_ahead = false
+    let same: u64 = 0
+    while count.missed < most {
+        let now = std.perf.now_ns()
+        if now >= at_most || now >= until && count.is_fair() { break }
         count.met += 1
         let n = count.met
         // Claiming the frame before this one would have read the seats too.
@@ -71,7 +89,10 @@ priv fn keep_taking(c: Cache<Broken>, m: Meeting, f: u32, want: u64, ms: u64, mo
         m.taken.store(n, .Release)
         let ahead = wait_for(m.looked, n * 2) % 2 == 1
         let _ = wait_for(m.over, n)
-        if ahead { count.ahead += 1; wait = wait.saturating_sub(1) } else { wait = std.num.min(wait + 1, 10_000) }
+        same = if ahead == was_ahead { same + 1 } else { 0 }
+        was_ahead = ahead
+        let change = 1 + same / 32
+        if ahead { count.ahead += 1; wait = wait.saturating_sub(change) } else { wait = std.num.min(wait + change, 100_000) }
         if seen { count.seen += 1 }
         if ahead && !seen { count.missed += 1 }
         if took { c.books.with { mut b => c.publish(f, want); b.place(f, .New) } }
@@ -80,7 +101,7 @@ priv fn keep_taking(c: Cache<Broken>, m: Meeting, f: u32, want: u64, ms: u64, mo
     count
 }
 
-priv fn meet(broken: Rule, ms: u64, most: u64) -> Count needs { std.tasks.Tasks, std.sys.Stdio } fails { Error, std.NotFound, std.sys.IoError } {
+priv fn meet(broken: Rule, ms: u64, most: u64) -> Count needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { Error, std.NotFound, std.sys.IoError } {
     // Both have to run at once.
     if std.tasks.Tasks.width() < 2 { fail .NoSeats }
     let c = Cache.with_steps(Broken { rule: broken }, small(2, 1))?
@@ -106,14 +127,13 @@ priv fn meet(broken: Rule, ms: u64, most: u64) -> Count needs { std.tasks.Tasks,
     count
 }
 
-test "a look and the writer never miss each other" { provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+test "a look and the writer never miss each other" { provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
     let count = meet(.None, 1000, 1)?
     assert count.missed == 0
-    // The writer was first sometimes, and the look was first sometimes.
-    assert count.ahead > 100 && count.ahead < count.met
+    assert count.is_fair()
 } }
 
-test "real threads notice a planted mistake: AnnounceInOrder" { provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+test "real threads notice a planted mistake: AnnounceInOrder" { provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
     // On Arm, this weaker store still holds the next load back, so only `model_tests.blood` can show the mistake.
     // Only Intel and AMD chips have this line.
     let chip: Option<str> = provide { std.sys.SystemFs } { try std.sys.Fs.read_text("/proc/cpuinfo") }
@@ -121,10 +141,10 @@ test "real threads notice a planted mistake: AnnounceInOrder" { provide { std.ta
     assert meet(.AnnounceInOrder, 60_000, 1)?.missed > 0
 } }
 
-test "real threads notice a planted mistake: CheckAfterAnnounce" { provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+test "real threads notice a planted mistake: CheckAfterAnnounce" { provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
     assert meet(.CheckAfterAnnounce, 20_000, 100)?.missed == 100
 } }
 
-test "real threads notice a planted mistake: TakeOutFirst" { provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+test "real threads notice a planted mistake: TakeOutFirst" { provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
     assert meet(.TakeOutFirst, 20_000, 100)?.missed == 100
 } }

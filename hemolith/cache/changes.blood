@@ -15,7 +15,8 @@ pub struct Ticket { priv cache: u64, priv page: u32, priv n: u64 }
 /// Adds a new page, or replaces one, before anyone asks for it. It stays in memory until `written` or `forget`.
 ///
 /// Once this returns, nobody who looks for this page number can find an older page, even one with the same checksum. If
-/// it fails, the older page is still there.
+/// it fails, nothing has replaced the older page. It's still in memory if it isn't in the file yet. Otherwise it may have
+/// been dropped to make room, as any page can be.
 pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) -> Ticket fails { Error } {
     if at.page == NO_PAGE { fail .NoSuchPage { page: at.page } }
     let full = false
