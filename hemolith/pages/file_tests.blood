@@ -340,3 +340,23 @@ test "a root slot with the right checksum never causes a trap, whatever is in it
         assert valid > 100
     }
 }
+
+test "numbers too big to count on from are refused" {
+    for entries in [1u64, MAX_PAGES * PAGE, MAX_PAGES * PAGE + 1, std.u64.MAX] {
+        let b: Vec<u8> = []
+        Root { at: PageRef { page: 9, sum: 1 }, level: 0, entries }.push_to(mut b)
+        assert Root.from_bytes(b).is_some() == (entries <= MAX_PAGES * PAGE)
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let root = SavedRoot { generation: MOST, number: MOST, names: EMPTY, map: EMPTY, pages: 9, extra: [] }
+        write_slot(file, 0, root)?
+        write_slot(file, 1, SavedRoot { generation: MOST + 1, extra: [], ..root })?
+        write_slot(file, 2, SavedRoot { number: std.u64.MAX, extra: [], ..root })?
+        let slots = read_slots(file)?
+        assert (slots[0] is .Valid { .. }) && (slots[1] is .Damaged) && (slots[2] is .Damaged)
+    }
+}

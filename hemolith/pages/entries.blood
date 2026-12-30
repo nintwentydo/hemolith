@@ -19,7 +19,7 @@ pub struct Entries {
 }
 
 @derive(Copy)
-priv struct Mark { at: u32, klen: u16, vlen: u16, long: bool }
+priv struct Mark { at: u64, klen: u16, vlen: u16, long: bool }
 
 /// A value, or where to find it if it's too long to have been copied out with its key.
 @derive(Copy)
@@ -38,21 +38,21 @@ pub fn Entries.clear(mut e: Entries) {
 
 @inline
 priv fn mark_of(e: Entries, i: u64) -> Mark {
-    if e.even { Mark { at: (i * (e.klen + e.vlen)).to_u32(), klen: e.klen.to_u16(), vlen: e.vlen.to_u16(), long: false } } else { e.marks[i] }
+    if e.even { Mark { at: i * (e.klen + e.vlen), klen: e.klen.to_u16(), vlen: e.vlen.to_u16(), long: false } } else { e.marks[i] }
 }
 
 /// The whole key of entry `i`, which has to be less than `len`.
 @inline
 pub fn Entries.key(e: Entries, i: u64) -> [u8] {
     let m = mark_of(e, i)
-    e.bytes.view_of()[m.at.to_u64()..m.at.to_u64() + m.klen.to_u64()]
+    e.bytes.view_of()[m.at..m.at + m.klen.to_u64()]
 }
 
 /// The value of entry `i`, which has to be less than `len`.
 @inline
 pub fn Entries.value(e: Entries, i: u64) -> Value {
     let m = mark_of(e, i)
-    let from = m.at.to_u64() + m.klen.to_u64()
+    let from = m.at + m.klen.to_u64()
     if m.long {
         if long_at(Plain { bytes: e.bytes }, from) is .Some(v) { return .Long { value: v } }
     }
@@ -96,7 +96,7 @@ priv fn add_entries<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -
         let .Some(x) = entry_of(p, h, i) else { return false }
         let at = e.bytes.len()
         if !p.copy_out(START, h.prefix, mut e.bytes) || !p.copy_out(x.key, x.klen + x.vlen, mut e.bytes) { return false }
-        e.marks.push(Mark { at: at.to_u32(), klen: (h.prefix + x.klen).to_u16(), vlen: x.vlen.to_u16(), long: x.long })
+        e.marks.push(Mark { at, klen: (h.prefix + x.klen).to_u16(), vlen: x.vlen.to_u16(), long: x.long })
         e.n += 1
     }
     true
@@ -108,7 +108,7 @@ priv fn add_fixed<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> 
     let start = e.bytes.len()
     if !e.even {
         for i in 0u64..to - from {
-            e.marks.push(Mark { at: (start + i * row).to_u32(), klen: (h.prefix + h.kw).to_u16(), vlen: h.vw.to_u16(), long: false })
+            e.marks.push(Mark { at: start + i * row, klen: (h.prefix + h.kw).to_u16(), vlen: h.vw.to_u16(), long: false })
         }
     }
     if h.vw % 8 != 0 {

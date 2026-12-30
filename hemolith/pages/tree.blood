@@ -29,7 +29,8 @@ pub fn Root.from_bytes(b: [u8]) -> Option<Root> {
     if b.len() != ROOT_BYTES { return .None }
     let r = Root { at: ref_of(std.bytes.load_u64_le(b, 0)), entries: std.bytes.load_u64_le(b, 8), level: b[16] }
     if r.entries == 0 { return if r == EMPTY { .Some(r) } else { .None } }
-    if r.at.page == 0 || r.level.to_u64() > MAX_LEVEL { return .None }
+    // No file has room for that many entries, and counting on from a number near the top would overflow.
+    if r.at.page == 0 || r.level.to_u64() > MAX_LEVEL || r.entries > MAX_PAGES * PAGE { return .None }
     .Some(r)
 }
 

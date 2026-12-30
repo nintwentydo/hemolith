@@ -75,6 +75,7 @@ pub const SLOT_EXTRA: u64 = PAGE / 2
 /// "HmR1"
 priv const SLOT: u32 = 0x3152_6D48
 priv const SLOT_START: u64 = 68
+priv const MOST: u64 = 1u64 << 62
 
 /// Saves a root in slot `slot`, 0 to 7. Only use one that `next_slot` gave, and only once every page it needs is safe.
 pub fn write_slot(file: std.os.Fd, slot: u64, root: SavedRoot) needs { std.sys.Fs } fails { Error } {
@@ -120,9 +121,13 @@ priv fn slot_from(b: Vec<u8>, slot: u64) -> Slot {
     let .Some(names) = Root.from_bytes(b.view_of()[32..32 + ROOT_BYTES]) else { return .Damaged }
     let .Some(map) = Root.from_bytes(b.view_of()[32 + ROOT_BYTES..32 + 2 * ROOT_BYTES]) else { return .Damaged }
     let len = std.bytes.load_u16_le(b, SLOT_START - 2).to_u64()
+    let generation = std.bytes.load_u64_le(b, 8)
+    let number = std.bytes.load_u64_le(b, 16)
+    // Both only ever go up by one, so they can't have got this far. Counting on from the top would overflow.
+    if generation > MOST || number > MOST { return .Damaged }
     if len > SLOT_EXTRA || pages < FIRST_FREE || pages > MAX_PAGES { return .Damaged }
     .Valid { root: SavedRoot {
-        generation: std.bytes.load_u64_le(b, 8), number: std.bytes.load_u64_le(b, 16), names, map, pages,
+        generation, number, names, map, pages,
         extra: b.view_of()[SLOT_START..SLOT_START + len].to_vec(),
     } }
 }
