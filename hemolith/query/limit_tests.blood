@@ -21,7 +21,7 @@ priv fn column(expr: str) -> str { verdict("select $expr from T") }
 test "limits: their sizes" {
     // Changing one of these is a decision, because people will have written requests that rely on it.
     assert MAX_TEXT_BYTES == 262_144
-    assert MAX_STRUCTURE_BYTES == 16_777_216
+    assert MAX_STRUCTURE_BYTES == 8_388_608
     assert MAX_DEPTH == 128
     assert MAX_NAME_BYTES == 63
     assert MAX_DECIMAL_DIGITS == 28
@@ -102,6 +102,19 @@ test "limits: a structure only has create, alter and drop" {
 }
 
 priv fn table_of_each() -> str { "create type S as enum ('a'); create table T (a S); create index on T (a desc); drop index on T (a desc)" }
+
+test "limits: a correction has to fit them too" {
+    let query = "select a from T limt 5"
+    assert problem("${times(" ", MAX_TEXT_BYTES - query.len() - 1)}$query").correction == .Some("limit")
+    // `limit` is one letter longer, so the request would be too long with it.
+    assert problem("${times(" ", MAX_TEXT_BYTES - query.len())}$query").correction.is_none()
+    let table = "create table T (a integer)"
+    let .Err(alone) = try parse_structure(table) else { return assert false }
+    assert alone.correction == .Some("int")
+    let .Err(followed) = try parse_structure("$table; select a from T") else { return assert false }
+    assert followed.code == .UnknownType
+    assert followed.correction.is_none()
+}
 
 test "limits: depth" {
     let most = MAX_DEPTH
