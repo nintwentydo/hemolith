@@ -55,7 +55,7 @@ priv fn assignments(mut p: Parser) -> Vec<Assignment> fails { Stop } {
     if repeated_field(sets) is .Some(at) {
         fail set_twice(mut p, sets[at].field)
     }
-    sets
+    snug(move sets)
 }
 
 /// Which field is set twice, if any is.
