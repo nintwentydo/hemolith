@@ -127,6 +127,25 @@ priv fn sure(f: DiskFile) -> Vec<u8> {
     f.safe.slice(0, least)
 }
 
+/// A flush fails, and only some of the pieces reach the disk. None of them make the file longer, because that's a change of its own.
+priv fn land_some(mut f: DiskFile, seed: u64) {
+    let pieces: u64 = 0
+    for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
+    let n: u64 = 0
+    let landed = std.mem.take(mut f.safe)
+    let size = landed.len()
+    for g in f.going {
+        let at: u64 = 0
+        while at < g.bytes.len() {
+            let to = std.num.min(at + PIECE, g.bytes.len())
+            if g.at + to <= size && lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            at = to
+            n += 1
+        }
+    }
+    f.safe = landed
+}
+
 /// The size a file has after a power cut.
 priv fn size_after(sizes: [u64], seed: u64) -> u64 {
     match seed % 8 { 0 => sizes[0], 1 => sizes[sizes.len - 1], _ => sizes[stir(seed * 17) % sizes.len] }
@@ -298,7 +317,8 @@ priv layer DriveState(): Drive {
             let f = d.faults
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush || dying(d, file) {
-                // None of it is ever saved, whatever reads show.
+                // Some of it may have landed all the same, and the rest is never saved, whatever reads show.
+                land_some(mut d.files[file], d.counts.edges * 7 + file)
                 if !f.shows_lost { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))

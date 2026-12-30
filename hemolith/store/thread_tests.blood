@@ -2,10 +2,11 @@
 ///
 /// Everything in the database follows from how many writes there have been, so it's easy to work out what a snapshot should hold.
 /// Tree 1 has a row for each of the last `keeps` writes, tree 2 has 16 rows that writes take turns to replace, and tree 3 has the
-/// count.
+/// count. Tree 4 is a copy of tree 1, made by loading it, and tree 3 also says how many writes there were by then.
 namespace hemolith.store
 
 priv const COUNT: [u8; 1] = [110]
+priv const COPIED: [u8; 1] = [99]
 priv const TURNS: u64 = 16
 
 priv fn number_key(n: u64) -> Vec<u8> { let k: Vec<u8> = []; k.push_u64_be(n); k }
@@ -49,10 +50,37 @@ priv fn next_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std
 /// Saves the next change, and gives its number.
 priv fn save_next(s: Session, keeps: u64) -> u64 needs { std.sys.Fs } fails { Error } { save_either(s, keeps, true)? }
 
+priv fn count_in(n: Snapshot, mut v: Vec<u8>) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } { let _ = n.tree(3)?.get(COUNT, mut v)?; count_from(v) }
+
+/// Row `i` of tree 1. If it isn't there, `v` is empty, and a copy that has it won't look right.
+priv fn get_row(n: Snapshot, i: u64, mut v: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } { v.clear(); let _ = n.tree(1)?.get(number_key(i).view_of(), mut v)? }
+
+/// Copies tree 1 as it was before this write to tree 4, the way that an index would be built, and notes how many writes that was.
+priv fn copy_rows(mut w: Write, s: Session, keeps: u64) needs { std.sys.Fs } fails { Error } {
+    let n = w.settle(s)?
+    let l = w.start_load(s, 80)
+    let v: Vec<u8> = []
+    let count: u64 = 0
+    let copied: Result<(), Error> = try {
+        count = count_in(n, mut v) catch { e => fail page_error(e) }
+        for i in count.saturating_sub(keeps) + 1..count + 1 {
+            get_row(n, i, mut v) catch { e => fail page_error(e) }
+            l.add(s, number_key(i).view_of(), v.view_of())?
+        }
+    }
+    n.close()
+    if copied is .Err(e) { l.give_up(s); fail e }
+    w.take_load(s, move l, 4)?
+    v.clear()
+    v.push_u64_le(count)
+    w.put(s, 3, COPIED, v.view_of())?
+}
+
 /// The same, and maybe without the log, as a slow structure change does.
 priv fn save_either(s: Session, keeps: u64, logged: bool) -> u64 needs { std.sys.Fs } fails { Error } {
     let w = s.begin()?
-    match (try add_next(mut w, s, keeps)) {
+    let made: Result<u64, Error> = try { if !logged { copy_rows(mut w, s, keeps)? }; add_next(mut w, s, keeps)? }
+    match move made {
         .Ok(n) => { if logged { w.finish(s, 0, next_record(n, keeps).view_of(), .Ordinary)? } else { w.finish_without_log(s)? }; n },
         .Err(e) => { w.give_up(s, ()).wait(s)?; fail e },
     }
@@ -79,6 +107,16 @@ priv fn is_right(n: Snapshot, keeps: u64, every: u64) -> Option<u64> needs { std
     while i > 0 && i + keeps > count {
         if !rows.get(number_key(i).view_of(), mut v)? || v != row_of(i) { return .None }
         if count - i < TURNS && (!n.tree(2)?.get(number_key(i % TURNS).view_of(), mut v)? || v != row_of(i)) { return .None }
+        i = i.saturating_sub(every)
+    }
+    v.clear()
+    let _ = n.tree(3)?.get(COPIED, mut v)?
+    let copied = count_from(v)
+    let copy = n.tree(4)?
+    if copy.entries() != std.num.min(copied, keeps) { return .None }
+    let i = copied
+    while i > 0 && i + keeps > copied {
+        if !copy.get(number_key(i).view_of(), mut v)? || v != row_of(i) { return .None }
         i = i.saturating_sub(every)
     }
     .Some(count)

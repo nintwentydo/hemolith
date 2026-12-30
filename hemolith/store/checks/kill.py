@@ -52,12 +52,18 @@ def key(n):
     return struct.pack('>Q', n)
 
 
-def expected(count):
-    """Everything that should be there after this many writes."""
+def expected(count, there):
+    """Everything that should be there after this many writes. Tree 4 is a copy of tree 1 from when the last load was, and tree 3 says when
+    that was."""
     if count == 0:
         return {}
     recent = range(max(1, count - KEEPS + 1), count + 1)
     trees = {1: {key(n): some_row(n) for n in recent}, 2: {key(n % TURNS): some_row(n) for n in recent if n > count - TURNS}, 3: {b'n': struct.pack('<Q', count)}}
+    if (3, b'c') in there:
+        copied = struct.unpack('<Q', there[3, b'c'])[0]
+        assert copied < count, 'the last load is newer than everything else'
+        trees[3][b'c'] = struct.pack('<Q', copied)
+        trees[4] = {key(n): some_row(n) for n in range(max(1, copied - KEEPS + 1), copied + 1)}
     return {(tree, k): v for tree, entries in trees.items() for k, v in entries.items()}
 
 
@@ -206,7 +212,7 @@ def kill_again_and_again(program, parent, seed, kills):
     rnd = random.Random(seed)
     subprocess.run([program, 'cramped', db], check=True)
     counts = dict(kills=0, writes=0, roots=0, replayed=0, unheard=0, before_open=0)
-    last, generation = 0, 1
+    last, generation, loads = 0, 1, set()
     for run in range(1, kills + 1):
         with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
             p = subprocess.Popen([program, 'run', db, f'callers={CALLERS}'], stdout=out, stderr=errors)
@@ -224,7 +230,7 @@ def kill_again_and_again(program, parent, seed, kills):
 
         there, root, records = read_database(db)
         count = count_of(there)
-        assert there == expected(count), 'the data file holds the wrong things'
+        assert there == expected(count, there), 'the data file holds the wrong things'
         for record in records:
             count += 1
             assert record == struct.pack('<Q', count) + some_row(count), f'the record of write {count} is wrong'
@@ -233,7 +239,9 @@ def kill_again_and_again(program, parent, seed, kills):
             # Opening it moves everything into the data file, so this reader goes first.
             again = subprocess.run([program, 'show', db], capture_output=True)
             assert again.returncode == 0, f"it wouldn't open: {again.stderr.decode()}"
-            assert shown(again.stdout) == expected(count), 'the store shows the wrong things'
+            now = shown(again.stdout)
+            assert now == expected(count, now), 'the store shows the wrong things'
+            loads.add(now.get((3, b'c')))
 
         counts['kills'] += 1
         counts['writes'] += count - last
@@ -243,6 +251,8 @@ def kill_again_and_again(program, parent, seed, kills):
         counts['before_open'] += not opened
         last, generation = count, root['generation']
     shutil.rmtree(folder)
+    # Otherwise it never looked at one.
+    assert kills < 100 or len(loads) > 2, 'there were hardly any loads'
     return counts
 
 

@@ -2,12 +2,13 @@
 ///
 /// Everything in the database follows from how many writes there have been, so a reader that isn't written in Blood can work out what
 /// should be there. Tree 1 has a row for each of the last `KEEPS` writes, tree 2 has 16 rows that writes take turns to replace, and
-/// tree 3 has the count.
+/// tree 3 has the count. Tree 4 is a copy of tree 1, made by loading it, and tree 3 also says how many writes there were by then.
 namespace hemolith.store_check
 
 priv const KEEPS: u64 = 300
 priv const TURNS: u64 = 16
 priv const COUNT: [u8; 1] = [110]
+priv const COPIED: [u8; 1] = [99]
 
 /// Small enough that memory fills up and tidy-ups come often.
 priv fn cramped(callers: u64) -> hemolith.store.Options {
@@ -65,10 +66,43 @@ priv fn count_in(s: hemolith.store.Session) -> u64 needs { std.sys.Fs } fails { 
     count_from(v)
 }
 
+/// One entry of a snapshot, or nothing in `v` if it isn't there.
+priv fn look_up(n: hemolith.store.Snapshot, tree: u64, key: [u8], mut v: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } { v.clear(); let _ = n.tree(tree)?.get(key, mut v)? }
+
+/// Adds every row of tree 1 to a load, and says how many writes the snapshot has.
+priv fn add_rows(n: hemolith.store.Snapshot, mut l: hemolith.store.Load, s: hemolith.store.Session) -> u64 needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let v: Vec<u8> = []
+    look_up(n, 3, COUNT, mut v) catch { e => fail page_error(e) }
+    let count = count_from(v)
+    for i in count.saturating_sub(KEEPS) + 1..count + 1 {
+        look_up(n, 1, row_key(i).view_of(), mut v) catch { e => fail page_error(e) }
+        l.add(s, row_key(i).view_of(), v.view_of())?
+    }
+    count
+}
+
+/// Copies tree 1 as it was before this write to tree 4, the way that an index would be built. It's more than fits in memory.
+priv fn copy_rows(mut w: hemolith.store.Write, s: hemolith.store.Session) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let n = w.settle(s)?
+    let l = w.start_load(s, 80)
+    let copied = try add_rows(n, mut l, s)
+    n.close()
+    match copied {
+        .Ok(count) => {
+            w.take_load(s, move l, 4)?
+            let v: Vec<u8> = []
+            v.push_u64_le(count)
+            w.put(s, 3, COPIED, v.view_of())?
+        },
+        .Err(e) => { l.give_up(s); fail e },
+    }
+}
+
 /// Saves the next change and says so. One in 30 is a slow structure change.
 priv fn save_next(s: hemolith.store.Session, logged: bool) needs { std.sys.Fs, std.sys.Stdio } fails { hemolith.store.Error } {
     let w = s.begin()?
-    match (try add_next(mut w, s)) {
+    let made: Result<u64, hemolith.store.Error> = try { if !logged { copy_rows(mut w, s)? }; add_next(mut w, s)? }
+    match move made {
         .Ok(n) => {
             let record: Vec<u8> = []
             record.push_u64_le(n)

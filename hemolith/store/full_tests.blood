@@ -356,3 +356,44 @@ priv fn touch(s: Session, trees: u64, every: u64, logged: bool, value: str) need
     if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
     if logged { w.finish(s, 0, change(1, "k", value).view_of(), .Ordinary)? } else { w.finish_without_log(s)? }
 }
+
+/// Everything has to be there, and there has to be room to open it, even though nobody has freed any.
+test "full: the power goes while the disk is full" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for i in 0u64..12 {
+            let mix = seed * 12 + i
+            provide { DriveState, DiskFs } {
+                create("/db", small())?
+                let room = 500_000 + stir(mix) % 400_000
+                let count: u64 = 0
+                Drive.set_faults(Faults { room })
+                for part in 0u64..3 {
+                    {
+                        let db = open<Error>("/db", small(), again)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        for i in 0u64..count { assert has(s, i)? }
+                        // Free a little the first times, so that there's something to do.
+                        if part > 0 { for i in 0u64..4 { count -= 1; save(s, 1, "k$count", "")? } }
+                        while count < 5000 {
+                            let r = try save(s, 1, "k$count", long_value(count))
+                            if r is .Err(e) { if e != Error.DiskFull { fail e }; break }
+                            count += 1
+                        }
+                        assert count > 20 && count < 5000
+                    }
+                    Drive.cut(mix + part)
+                    Drive.set_faults(Faults { room })
+                }
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..count { assert has(s, i)? }
+                for i in 0u64..count { save(s, 1, "k$i", "")? }
+                is_healthy(s)?
+            }
+        }
+    }
+}
