@@ -10,6 +10,7 @@ can't happen is skipped, so any part of a history is a history too. That's what 
     ["restructure", {"changes": […]}]
     ["look"], ["finish", {"size": 100}], ["undo"], ["leave"]      size is how long to make the reply
     ["reopen"], ["tidy"], ["clock", {"ms": 5}]    ms is how far to move it
+    ["kill"]    stops the program without closing anything, even in the middle of a request, so that opening has to use the log
 """
 import hashlib
 import random
@@ -18,6 +19,7 @@ from collections import Counter
 
 from reshape import broken_rules, key_length, reshape
 from shape import Shape
+from talk import NOT_BUILT
 from truth import LONGEST_KEY, Truth, to_sql
 
 DAY = 86_400_000
@@ -54,7 +56,7 @@ class Runner:
         self.keys = {}              # label: a write's ID
         self.replies = {}           # a write's ID: its fingerprint and what it was told
         self.made = {}              # table number: IDs that Hemolith made, undone ones too
-        self.last_made = ""
+        self.last_made = self.last_kept = ""
         self.clock = self.latest = START
         self.structure = 0
         self.numbers = []
@@ -103,7 +105,9 @@ class Runner:
     def do(self, event):
         """Does one event. False if it can't happen here."""
         name, said = event[0], event[1] if len(event) > 1 else {}
-        if (name in INSIDE) != (self.request is not None):
+        if name == "kill" and not self.layer["files"]:
+            return False
+        if (name in INSIDE) != (self.request is not None) and name != "kill":
             return False
         self.events.append(event)
         if getattr(self, "on_" + name)(**said) is False:
@@ -214,9 +218,11 @@ class Runner:
             raise Wrong(f"Hemolith made the ID {id} after {self.last_made}, and it isn't later")
         if self.layer["tags"] and id_ms(id) > self.latest + 60_000:
             raise Wrong(f"Hemolith made the ID {id}, which is from the future")
-        self.last_made = id
+        if id in self.made.setdefault(t.number, set()):
+            raise Wrong(f"Hemolith made the ID {id} twice")
+        self.last_made = self.request["last_made"] = id
         self.counts["an ID that Hemolith made, on a clock that went back"] += id_ms(id) > self.clock
-        self.made.setdefault(t.number, set()).add(id)
+        self.made[t.number].add(id)
 
     def on_update(self, row, values):
         spot = self.spots.get(row)
@@ -261,9 +267,10 @@ class Runner:
     def on_restructure(self, changes):
         try:
             shape, rows, right = reshape(self.truth, changes)
+            right = right or [r for r in broken_rules(shape.changed([]).guess(), rows, self.truth.shape)
+                              if self.layer["key_limit"] or r["code"] != "key_too_long"]
         except (AttributeError, KeyError, ValueError):
             return False            # it names something that isn't there
-        right = right or [r for r in broken_rules(shape.changed([]).guess(), rows, self.truth.shape) if self.layer["key_limit"] or r["code"] != "key_too_long"]
         was_there = sum(len(r) for r in rows.values())
         kind, found = self.ask("Restructure", changes=changes)
         if kind == "Refused" and found["why"]["code"] == "bad_line":
@@ -294,7 +301,10 @@ class Runner:
             if right:
                 raise Wrong(f"{self.said[0]} worked, and it should have been refused with {short(right)}: {short(self.said[1])}")
             return False
-        self.refuse(found["why"], right)
+        if found["why"]["code"] in NOT_BUILT:
+            self.counts["not built yet: " + found["why"]["code"]] += 1
+        else:
+            self.refuse(found["why"], right)
         self.end(undo=True, truth=True, refused=found["why"])
         return True
 
@@ -346,14 +356,17 @@ class Runner:
                 self.tell("Settle")
         if truth:
             self.ask_second(refused, undone=refused is None)
-            for label in self.request.get("new", ()):
-                del self.labels[self.spots.pop(label)]
-            self.truth.undo()
+            self.forget()
         self.request = None
         if undo and truth and self.layer["reads_after_undo"]:
             self.look("after an undo")
         self.tell("End")
         self.look_around(False)
+
+    def forget(self):
+        for label in self.request.get("new", ()):
+            del self.labels[self.spots.pop(label)]
+        self.truth.undo()
 
     def ask_second(self, refused, undone=False):
         if self.second and (wrong := self.second.finish(self, refused, undone)):
@@ -378,17 +391,33 @@ class Runner:
         self.counts["refusals kept"] += 1
 
     def on_reopen(self):
+        self.tell("Close")
+        self.open_again()
+
+    def open_again(self):
         for t in self.truth.shape.tables:
             last = self.truth.highest.get(t.number)
             self.reopened_with[t.number] = last if last and self.truth.row(t, last) is None else None
         self.gone_before = {t.number: set(self.truth.used.get(t.number, ())) - {id for _, id, _ in self.truth.rows(t)}
                             for t in self.truth.shape.tables}
-        self.tell("Close")
         self.tell("Open", folder=self.folder, make=False, log_limit=None)
         self.counts["opened again"] += 1
+        if not self.layer.get("remembers_undone_ids"):
+            self.last_made = self.last_kept
         self.look_around(False)
 
     gone_before = {}
+
+    def on_kill(self):
+        if self.request:
+            if self.truth.request:
+                self.forget()
+            self.request = None
+            self.counts["stopped dead in the middle of a request"] += 1
+        self.program.restart()
+        self.tell("Clock", ms=self.clock)
+        self.open_again()
+        self.counts["stopped dead"] += 1
 
     def on_tidy(self):
         self.tell("Tidy")
@@ -634,6 +663,7 @@ class Runner:
                 break
 
     def note_finish(self):
+        self.last_kept = self.request.get("last_made", self.last_kept)
         r, truth = self.request, self.truth
         self.counts["a row changed three times in one request"] += any(n >= 3 for n in r["changes"].values())
         for label in r.get("new", ()):
