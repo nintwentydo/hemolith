@@ -1,0 +1,64 @@
+namespace hemolith.pages
+
+priv fn noise(mut t: std.Tape, len: u64) -> Vec<u8> { [t.pick(256).to_u8() for _ in 0u64..len] }
+
+/// A place that's usually in the page, and sometimes just past it or absurd.
+priv fn place(mut t: std.Tape) -> u64 {
+    match t.pick(8) { 0 => PAGE - 10 + t.pick(20), 1 => std.u64.MAX - t.pick(20), _ => t.pick(PAGE) }
+}
+
+/// Whether `len` bytes at `at` fit, worked out without any sum that could overflow.
+priv fn fits(at: u64, len: u64) -> bool { at < PAGE && len <= PAGE - at }
+
+test "numbers read through a view are the page's bytes, and there are none outside it" (seed: u64, mut t: std.Tape) {
+    let bytes = noise(mut t, PAGE)
+    let .Some(words) = PageWords.from_bytes(bytes) else { std.test.fail_msg("a whole page wasn't accepted"); return }
+    let p = words.as_view()
+    for _ in 0u64..500 {
+        let at = place(mut t)
+        assert p.u8(at) == (if fits(at, 1) { .Some(bytes[at]) } else { .None })
+        assert p.u16(at) == (if fits(at, 2) { .Some(std.bytes.load_u16_le(bytes, at)) } else { .None })
+        assert p.u32(at) == (if fits(at, 4) { .Some(std.bytes.load_u32_le(bytes, at)) } else { .None })
+        assert p.u64(at) == (if fits(at, 8) { .Some(std.bytes.load_u64_le(bytes, at)) } else { .None })
+        assert p.u64_be(at) == (if fits(at, 8) { .Some(std.bytes.load_u64_be(bytes, at)) } else { .None })
+        assert p.word(at) == (if at < WORDS { .Some(std.bytes.load_u64_le(bytes, at * 8)) } else { .None })
+    }
+}
+
+test "comparing and copying through a view match the page's bytes" (seed: u64, mut t: std.Tape) {
+    // Few different bytes, so that long runs of them are the same.
+    let bytes = [t.pick(2).to_u8() for _ in 0u64..PAGE]
+    let .Some(words) = PageWords.from_bytes(bytes) else { std.test.fail_msg("a whole page wasn't accepted"); return }
+    let p = words.as_view()
+    for _ in 0u64..500 {
+        let at = place(mut t)
+        let len = if t.pick(10) == 0 { place(mut t) } else { t.pick(40) }
+        // A key that starts out the same as the page, and then may be longer, shorter or different.
+        let from = t.pick(PAGE - 40)
+        let key = bytes.view_of()[from..from + t.pick(40)].to_vec()
+        if fits(at, len) && t.pick(2) == 0 {
+            key = bytes.view_of()[at..at + len].to_vec()
+            if key.len() > 0 && t.pick(3) == 0 { let i = t.pick(key.len()); key[i] = key[i] ^ 1 }
+            if t.pick(4) == 0 { key.push(t.pick(2).to_u8()) }
+        }
+        let out: Vec<u8> = [7u8]
+        if fits(at, len) || (at == PAGE && len == 0) {
+            let mine = bytes.view_of()[at..at + len]
+            assert p.cmp(at, len, key) == .Some(std.bytes.cmp(mine, key))
+            assert p.copy_out(at, len, mut out)
+            assert out.len() == len + 1 && out.view_of()[1..] == mine
+        } else {
+            assert p.cmp(at, len, key).is_none()
+            assert !p.copy_out(at, len, mut out)
+            assert out == [7u8]
+        }
+    }
+}
+
+test "only a whole page makes a view" {
+    let short = Vec.filled<u8>(PAGE - 1, 0)
+    assert PageWords.from_bytes(short).is_none()
+    let words = [std.sync.Atomic.new<u64>(0) for _ in 0u64..WORDS + 1]
+    assert PageView.over(words).is_none()
+    assert PageView.over(words.view_of()[1..]).is_some()
+}

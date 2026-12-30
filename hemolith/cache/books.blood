@@ -1,0 +1,148 @@
+/// Everything the mutex protects: which list each frame is on, what to drop next, and which reads are under way.
+namespace hemolith.cache
+
+/// Where a frame is. Each one is in exactly one place.
+@derive(Copy, Eq, Show)
+enum Place {
+    /// Holds nothing, and nobody is looking.
+    Free,
+    /// Its page was replaced or forgotten, or was dropped while somebody was looking. They may still be.
+    Retired,
+    /// Arrived not long ago. First in, first out, however often it's looked at.
+    New,
+    /// Came back soon after it was dropped, so it's worth keeping.
+    Main,
+    /// Not in the file yet, so it can't be dropped.
+    Unwritten,
+    /// Somebody has claimed it, to copy a page into. It's on no list.
+    Filling,
+}
+
+priv const LISTS: u64 = 5
+
+@inline
+fn Place.list(p: Place) -> u64 {
+    match p { .Free => 0, .Retired => 1, .New => 2, .Main => 3, .Unwritten => 4, .Filling => LISTS }
+}
+
+@derive(Copy)
+struct Entry {
+    priv place: Place,
+    priv before: u32,
+    priv after: u32,
+    /// How many looks are using this frame without a word in a seat.
+    priv pins: u64,
+    /// Which `put` filled it.
+    priv ticket: u64,
+}
+
+@derive(Copy)
+struct List { priv first: u32, priv last: u32, priv len: u64 }
+
+/// The reads from the file that a seat has under way.
+///
+/// `keep` can't tell which read it's being offered, because the trait has nowhere to say. So a seat only remembers how
+/// many there are, and when the oldest one could have begun. If a page number was used again after that, what's offered
+/// may be the old page, and it isn't kept.
+///
+/// A read that fails never tells us it's over. From then on this seat won't keep a page that has changed since, until the
+/// seat is closed and another is opened. That's slower and never wrong.
+@derive(Copy)
+struct Reads { priv open: bool, priv under_way: u64, priv since: u64 }
+
+struct Books {
+    priv frames: Vec<Entry>,
+    priv lists: [List; 5],
+    priv ghosts: Ghosts,
+    /// One for each seat.
+    priv reads: Vec<Reads>,
+    /// Counts every `put` and `forget`.
+    priv changes: u64,
+    /// When a page number was last used again, as a count of changes. Several page numbers share each one, which can only
+    /// make us refuse a page that we could have kept.
+    priv changed: Vec<u64>,
+    /// Seats from here on have never been opened, so nobody needs to read them.
+    priv ever_open: u64,
+    /// Frames holding unwritten pages, or about to.
+    priv unwritten: u64,
+    priv most_unwritten: u64,
+    /// Whether a miss claims a frame before its page has been read. Each seat can hold on to one, so this needs plenty of
+    /// frames for each seat. Otherwise there might be none left for `put`.
+    sets_aside: bool,
+    /// `New` gives up a page before `Main` does once it's longer than this. A tenth of the frames did best in
+    /// `check/policies.py`.
+    priv most_new: u64,
+    priv tickets: u64,
+    priv misses: u64,
+    priv kept: u64,
+    priv twice: u64,
+    priv dropped: u64,
+}
+
+fn Books.new(frames: u64, seats: u64) -> Books {
+    let entries = Vec.with_capacity<Entry>(frames)
+    let reads = Vec.with_capacity<Reads>(seats)
+    let changed = Vec.with_capacity<u64>(chains_for(frames))
+    for _ in 0u64..frames { entries.push(Entry { place: .Filling, before: NONE, after: NONE, pins: 0, ticket: 0 }) }
+    for _ in 0u64..seats { reads.push(Reads { open: false, under_way: 0, since: 0 }) }
+    for _ in 0u64..chains_for(frames) { changed.push(0) }
+    let none = List { first: NONE, last: NONE, len: 0 }
+    let b = Books {
+        frames: entries, lists: [none, none, none, none, none], ghosts: Ghosts.new(ghosts_for(frames)), reads,
+        changes: 0, changed, ever_open: 0, unwritten: 0, most_unwritten: frames - std.num.max(frames / 4, 1),
+        sets_aside: frames / 16 >= seats, most_new: std.num.max(frames / 10, 1), tickets: 0, misses: 0, kept: 0, twice: 0, dropped: 0,
+    }
+    for f in 0u64..frames { b.place(f.to_u32(), .Free) }
+    b
+}
+
+@inline
+fn Books.first(b: Books, p: Place) -> u32 { b.lists[p.list()].first }
+@inline
+fn Books.len(b: Books, p: Place) -> u64 { b.lists[p.list()].len }
+
+/// Moves a frame to the end of another list, or to none.
+fn Books.place(mut b: Books, f: u32, to: Place) {
+    let i = f.to_u64()
+    let was = b.frames[i]
+    let from = was.place.list()
+    if from < LISTS {
+        if was.before == NONE { b.lists[from].first = was.after } else { b.frames[was.before.to_u64()].after = was.after }
+        if was.after == NONE { b.lists[from].last = was.before } else { b.frames[was.after.to_u64()].before = was.before }
+        b.lists[from].len -= 1
+    }
+    let onto = to.list()
+    let last = if onto < LISTS { b.lists[onto].last } else { NONE }
+    b.frames[i].place = to
+    b.frames[i].before = last
+    b.frames[i].after = NONE
+    if onto < LISTS {
+        if last == NONE { b.lists[onto].first = f } else { b.frames[last.to_u64()].after = f }
+        b.lists[onto].last = f
+        b.lists[onto].len += 1
+    }
+}
+
+/// A page that can be dropped again has arrived. One that left not long ago has shown it's worth keeping.
+fn Books.arrive(mut b: Books, f: u32, page: u32) {
+    if b.ghosts.remove(page) { b.place(f, .Main) } else { b.place(f, .New) }
+}
+
+/// This seat is off to read a page from the file.
+fn Books.start_read(mut b: Books, seat: u64) {
+    if b.reads[seat].under_way == 0 { b.reads[seat].since = b.changes }
+    b.reads[seat].under_way += 1
+}
+
+/// Whether a page this seat has read is sure to be current. `chain` is the page's.
+fn Books.is_current(b: Books, seat: u64, chain: u64) -> bool {
+    b.reads[seat].under_way > 0 && b.changed[chain] <= b.reads[seat].since
+}
+
+fn Books.finish_read(mut b: Books, seat: u64) { if b.reads[seat].under_way > 0 { b.reads[seat].under_way -= 1 } }
+
+/// This page number is being used again, so any read of it under way is now out of date.
+fn Books.change(mut b: Books, chain: u64) {
+    b.changes += 1
+    b.changed[chain] = b.changes
+}

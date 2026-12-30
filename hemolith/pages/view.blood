@@ -1,0 +1,134 @@
+/// Reading a page that another thread may be refilling.
+namespace hemolith.pages
+
+/// One page, held as 64-bit words so that another thread can replace them without a lock.
+///
+/// The words may change between two reads, or be complete nonsense. So every read checks its place and gives `.None`
+/// outside the page. Numbers are little-endian unless the name says otherwise, and can start at any byte. One that
+/// crosses two words costs two loads.
+@derive(Copy)
+pub struct PageView { priv words: [std.sync.Atomic<u64>] }
+
+/// `.None` unless there are exactly `WORDS` of them.
+@inline
+pub fn PageView.over(words: [std.sync.Atomic<u64>]) -> Option<PageView> {
+    if words.len() != WORDS { return .None }
+    .Some(PageView { words })
+}
+
+/// Word number `i`, which holds bytes `i * 8` to `i * 8 + 7`.
+@inline(always)
+pub fn PageView.word(p: PageView, i: u64) -> Option<u64> {
+    if i >= p.words.len() { return .None }
+    .Some(p.words[i].load(.Relaxed))
+}
+
+@inline(always)
+pub fn PageView.u64(p: PageView, at: u64) -> Option<u64> {
+    let i = at >> 3
+    let shift = (at & 7) << 3
+    if shift == 0 { return p.word(i) }
+    // Checked apart, so that no sum can overflow.
+    if i >= p.words.len() || i >= p.words.len() - 1 { return .None }
+    .Some((p.words[i].load(.Relaxed) >> shift) | (p.words[i + 1].load(.Relaxed) << (64 - shift)))
+}
+
+/// The same eight bytes with the first one worth the most, so comparing two numbers compares the bytes.
+@inline(always)
+pub fn PageView.u64_be(p: PageView, at: u64) -> Option<u64> {
+    let .Some(n) = p.u64(at) else { return .None }
+    .Some(n.swap_bytes())
+}
+
+@inline(always)
+pub fn PageView.u32(p: PageView, at: u64) -> Option<u32> {
+    if at > PAGE - 4 { return .None }
+    let .Some(n) = p.few(at, 4) else { return .None }
+    .Some(n.to_u32())
+}
+
+@inline(always)
+pub fn PageView.u16(p: PageView, at: u64) -> Option<u16> {
+    if at > PAGE - 2 { return .None }
+    let .Some(n) = p.few(at, 2) else { return .None }
+    .Some(n.to_u16())
+}
+
+@inline(always)
+pub fn PageView.u8(p: PageView, at: u64) -> Option<u8> {
+    let .Some(n) = p.word(at >> 3) else { return .None }
+    .Some((n >> ((at & 7) << 3)).to_u8())
+}
+
+/// `len` bytes, 1 to 8 of them, as a number. The caller has checked that they're all in the page.
+@inline(always)
+priv fn PageView.few(p: PageView, at: u64, len: u64) -> Option<u64> {
+    let i = at >> 3
+    let from = at & 7
+    let .Some(first) = p.word(i) else { return .None }
+    let n = first >> (from << 3)
+    if from + len > 8 {
+        let .Some(second) = p.word(i + 1) else { return .None }
+        n = n | (second << ((8 - from) << 3))
+    }
+    .Some(if len == 8 { n } else { n & ((1u64 << (len << 3)) - 1) })
+}
+
+/// Whether bytes `at` to `at + len` are all in the page.
+@inline(always)
+pub fn PageView.holds(_p: PageView, at: u64, len: u64) -> bool { len <= PAGE && at <= PAGE - len }
+
+/// How the page's `len` bytes at `at` sort against `key`. `.None` if they aren't all in the page.
+@inline
+pub fn PageView.cmp(p: PageView, at: u64, len: u64, key: [u8]) -> Option<Ordering> {
+    if !p.holds(at, len) { return .None }
+    let both = std.num.min(len, key.len())
+    let i: u64 = 0
+    while i + 8 <= both {
+        let .Some(mine) = p.u64_be(at + i) else { return .None }
+        let theirs = std.bytes.load_u64_be(key, i)
+        if mine != theirs { return .Some(if mine < theirs { .Less } else { .Greater }) }
+        i += 8
+    }
+    while i < both {
+        let .Some(mine) = p.u8(at + i) else { return .None }
+        if mine != key[i] { return .Some(if mine < key[i] { .Less } else { .Greater }) }
+        i += 1
+    }
+    .Some(len.cmp(key.len()))
+}
+
+/// Adds the page's `len` bytes at `at` to the end of `out`. False, with `out` as it was, if they aren't all in the page.
+@inline
+pub fn PageView.copy_out(p: PageView, at: u64, len: u64, mut out: Vec<u8>) -> bool {
+    if !p.holds(at, len) { return false }
+    let had = out.len()
+    let i: u64 = 0
+    while i + 8 <= len {
+        let .Some(n) = p.u64(at + i) else { out.truncate(had); return false }
+        out.push_u64_le(n)
+        i += 8
+    }
+    while i < len {
+        let .Some(n) = p.u8(at + i) else { out.truncate(had); return false }
+        out.push(n)
+        i += 1
+    }
+    true
+}
+
+/// A page's own words, for a page that isn't in a cache.
+pub struct PageWords { priv words: Vec<std.sync.Atomic<u64>> }
+
+/// `.None` unless there are exactly `PAGE` bytes.
+pub fn PageWords.from_bytes(bytes: [u8]) -> Option<PageWords> {
+    if bytes.len() != PAGE { return .None }
+    // Every page read from the file comes through here. Making the list at its full size first is several times faster than
+    // letting it grow, and more so with several threads.
+    let words = Vec.with_capacity<std.sync.Atomic<u64>>(WORDS)
+    for i in 0u64..WORDS { words.push(std.sync.Atomic.new<u64>(std.bytes.load_u64_le(bytes, i * 8))) }
+    .Some(PageWords { words })
+}
+
+@inline
+pub fn PageWords.as_view(w: PageWords) -> PageView { PageView { words: w.words.view_of() } }
