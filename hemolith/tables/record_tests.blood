@@ -1,0 +1,131 @@
+/// Damaged records. The log has its own sums, so one of these should never get this far, but one that does can't stop the server.
+namespace hemolith.tables
+
+/// Leaves a bit of everything in the log.
+priv fn fill_the_log(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let s = db.open_session()?
+    defer s.close()
+    restructure_now(mut s, [
+        new_table("P", [text_field("name"), int_field("n")], [["name"]], .None),
+        new_table("Link", [end_field("a", "P", .Cascade), end_field("b", "P", .Restrict), int_field("w")], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+        new_table("Old", [int_field("n"), ref_field("r", ["P"], .SetNull)], [], .None),
+    ])?
+    {
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let p = number_of_table(schema, "P")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1u64..5 { let _ = put_row(schema, "P", i, [("name", .Text("n$i")), ("n", .Int(5))])? }
+            // One with an ID of ours.
+            let ours = hemolith.run.Changes.insert(p, .None, row_of(schema, "P", []) catch { _ => fail refused("bad_test_row", 0) })?
+            let _ = put_row(schema, "Link", 9, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
+            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 7), reply: [1, 2, 3] }))?
+            begin_now()?
+            let _ = remove(schema, "P", [1, ours.number], 9)?
+            save_it()?
+        }
+    }
+    // Each kind of step that can be done straight away, and one more row in the same request.
+    let m = s.start()?
+    defer m.close()
+    let changes: Vec<hemolith.schema.Change> = [
+        new_index("Old", ["-n"]),
+        .AddField { table: "P", field: ref_field("best", ["P", "Old"], .SetNull) },
+        .DropTable("Link"),
+        .SetType { table: "Old", field: "n", kind: .Float },
+    ]
+    let applied = hemolith.schema.apply(m.schema(), changes, 777)?
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+        let _ = put_row(applied.schema, "P", 6, [("best", ref_to(number_of_table(applied.schema, "P"), 6))])?
+        save_it()?
+    }
+}
+
+/// Opens the store as usual, and keeps each record that it does again.
+priv fn read_the_log(folder: str, mut records: Vec<Vec<u8>>) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let again = Replay.new()
+    let store = hemolith.store.open<hemolith.store.Error>(folder, small().store) { mut w, s, r => records.push(r.bytes.clone()); again.apply(mut w, s, r)? }?
+    store.close()
+}
+
+/// Tries a record that's been damaged, and forgets whatever it did. True if it was refused.
+priv fn is_refused(s: hemolith.store.Session, bytes: [u8]) -> bool needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let w = s.begin()?
+    let again = Replay.new()
+    let done = try again.apply(mut w, s, hemolith.log.Record { number: 1, time: 0, bytes: bytes.to_vec() })
+    w.give_up(s, ()).wait(s)?
+    done.is_err()
+}
+
+test "log: a damaged record never makes it trap, wherever the damage is" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let records: Vec<Vec<u8>> = []
+        // Opening it clears the log once it's done, so what `create` left has to be read first.
+        read_the_log("/db", mut records)?
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            fill_the_log(db)?
+        }
+        read_the_log("/db", mut records)?
+        assert records.len() == 5
+
+        // The same records again in a store with nothing in it, each after every way of damaging it.
+        hemolith.store.create("/copy", small().store)?
+        let (tried, refused) = (0u64, 0u64)
+        {
+            let store = hemolith.store.open<hemolith.store.Error>("/copy", small().store) { mut _w, _s, _r => () }?
+            defer store.close()
+            let s = store.open_session()?
+            defer s.close()
+            for whole in records {
+                let r = whole.clone()
+                for i in 0..r.len() {
+                    let was = r[i]
+                    for wrong in [0u8, 255, 128, was ^ 1, was ^ 4] {
+                        if wrong == was { continue }
+                        r[i] = wrong
+                        tried += 1
+                        if is_refused(s, r)? { refused += 1 }
+                    }
+                    r[i] = was
+                    let _ = is_refused(s, r.view_of()[..i])?
+                }
+                assert !is_refused(s, whole)?
+                let w = s.begin()?
+                let again = Replay.new()
+                let done = try again.apply(mut w, s, hemolith.log.Record { number: 1, time: 0, bytes: whole.clone() })
+                w.finish_without_log(s)?
+                assert done.is_ok()
+            }
+            // Changing one byte can't make a number this big, so these are made by hand: one row of the first table is gone.
+            for (number, is_fine) in [(3u64, true), (MOST_ROWS, true), (0, false), (MOST_ROWS + 1, false), (std.u64.MAX, false)] {
+                let r = start_record()
+                for b in [5u8, 0, 0, 0, 1, 0, 1] { r.push(b) }
+                push_varint(mut r, number)
+                r.push(1)
+                r.push(16)
+                push_id(mut r, uid(3))
+                assert is_refused(s, r)? != is_fine
+            }
+        }
+        assert tried > 2000 && refused * 3 > tried
+
+        // Those five records are everything there was.
+        let states: Vec<Vec<(u64, u64, u64)>> = []
+        for folder in ["/db", "/copy"] {
+            let db = open(folder, small())?
+            defer db.close()
+            check_database(db)?
+            let s = db.open_session()?
+            defer s.close()
+            states.push(fingerprint(mut s)?)
+        }
+        assert states[0] == states[1]
+    }
+}

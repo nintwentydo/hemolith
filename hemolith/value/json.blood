@@ -14,14 +14,31 @@ pub struct Json { priv text: str }
 
 pub fn Json.text(j: Json) -> view str from { j } { j.text }
 
-/// Checks JSON strictly and keeps it exactly as it was written, spaces and all. Big numbers keep
-/// every digit and repeated keys stay repeated, because nothing is read and written back.
+/// Checks JSON strictly and keeps it exactly as it was written, spaces and all.
+///
+/// It also refuses JSON that would lose something in an app that reads it the usual way, with ints and
+/// floats of 64 bits and one value for each name:
+///
+/// - a name that's there twice in one object, however each one is written
+/// - a whole number that doesn't fit an int
+/// - any other number that a float wouldn't give back, such as one with 20 digits
 pub fn read_json(s: str) -> Value fails { Error } {
-    check_json(s)?
+    check_json_keeps(s)?
     .Json(Json { text: s.clone() })
 }
 
-/// Refuses anything that isn't one JSON value in valid UTF-8.
+/// Everything [[read_json]] refuses, for bytes that are already in a row.
+///
+/// It reads the JSON once, checking the grammar, the names and the numbers together. When that finds
+/// anything wrong, [[check_json]] runs too, because text that isn't JSON is refused for that first, and with
+/// the same error either way. So the second reading only costs something when the answer is no.
+priv fn check_json_keeps(s: [u8]) fails { Error } {
+    if s.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
+    walk_json(s) catch { e => { check_json(s)?; fail e } }
+}
+
+/// Refuses anything that isn't one JSON value in valid UTF-8. That doesn't mean it can be saved: only
+/// [[read_json]] says that. This is the cheaper check, for JSON that's only passing through.
 pub fn check_json(s: [u8]) fails { Error } {
     if s.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
     std.bytes.validate_utf8(s) catch { std.Malformed { at } => fail bad_at(.BadUtf8, at) }
@@ -70,4 +87,322 @@ priv fn hex_unit(s: [u8], at: u64) -> u32 {
     let unit: u32 = 0
     for i in at..at + 4 { unit = unit * 16 + (std.enc.hex_nibble(s[i]) ?? 0u8).to_u32() }
     unit
+}
+
+/// A name in an object that's still open.
+@derive(Copy)
+priv struct JsonName {
+    /// Made from some of the text, so two names with different ones are different. See [[name_mark]].
+    priv mark: u64,
+    /// Where it is in the JSON, from its first quote.
+    priv at: u32,
+    /// Where its text is: in the JSON itself, or in `unescaped` if it was written with a backslash.
+    priv from: u32,
+    priv to: u32,
+    priv has_escape: bool,
+}
+
+/// The names of every object that's open, one object after another.
+priv struct JsonNames {
+    priv names: Vec<JsonName>,
+    priv unescaped: Vec<u8>,
+}
+
+/// With this many names or fewer, looking for repeats one at a time is quicker than sorting.
+priv const FEW_NAMES: u64 = 32
+
+/// What an open list has in place of where its names start.
+priv const IS_LIST: u64 = 0xffff_ffff_ffff_ffff
+
+/// Refuses anything that isn't JSON, a name that's there twice and a number that would change. A number is
+/// refused where it is, and a name when its object ends.
+///
+/// This is a loop with a list of what's open, and not a function that calls itself, so deep JSON can't use
+/// up the stack. The small functions it uses for each name and number are marked `@inline(always)`, because
+/// that takes a fifth off the time for ordinary JSON.
+priv fn walk_json(s: [u8]) fails { Error } {
+    let n = s.len()
+    let open = JsonNames { names: Vec.with_capacity(std.num.min(n / 16, 32)), unescaped: [] }
+    // Where the names of each open object start. There's room for `MAX_JSON_DEPTH` of them.
+    let starts: [u64; 128] = [0u64; 128]
+    let depth: u64 = 0
+    let at = std.json.skip_ws(s, 0)
+    while true {
+        // A value starts here.
+        if at >= n { fail bad_at(.BadJson, at) }
+        let c = s[at]
+        if c == '"' {
+            let .Some(text) = std.json.scan_string_span(s, at, .Reject) else { fail bad_at(.BadJson, at) }
+            at = text.end
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            at = json_number_end(s, at)?
+        } else if c == '{' || c == '[' {
+            if depth >= starts.len() { fail bad_at(.JsonTooDeep, at) }
+            let next = std.json.skip_ws(s, at + 1)
+            // The closing bracket is two after the opening one in ASCII, for both kinds.
+            if next < n && s[next] == c + 2 {
+                at = next + 1
+            } else {
+                starts[depth] = if c == '{' { open.names.len() } else { IS_LIST }
+                depth += 1
+                at = if c == '{' { read_name(mut open, s, next)? } else { next }
+                continue
+            }
+        } else {
+            let word = if c == 't' { "true" } else if c == 'f' { "false" } else { "null" }
+            if n - at < word.len() || !std.bytes.eq(s[at..at + word.len()], word) { fail bad_at(.BadJson, at) }
+            at += word.len()
+        }
+        // It has ended, and so have all the objects and lists that close right after it.
+        while true {
+            at = std.json.skip_ws(s, at)
+            if depth == 0 {
+                if at < n { fail bad_at(.BadJson, at) }
+                return
+            }
+            if at >= n { fail bad_at(.BadJson, at) }
+            let start = starts[depth - 1]
+            if s[at] == ',' {
+                at = std.json.skip_ws(s, at + 1)
+                if start != IS_LIST { at = read_name(mut open, s, at)? }
+                break
+            }
+            if s[at] != (if start == IS_LIST { ']' } else { '}' }) { fail bad_at(.BadJson, at) }
+            if start != IS_LIST {
+                if open.names.len() - start > 1 && first_repeat(mut open, s, start) is .Some(twin) { fail bad_at(.JsonNameTwice, twin) }
+                open.names.truncate(start)
+            }
+            depth -= 1
+            at += 1
+        }
+    }
+}
+
+/// Reads a name and the colon after it. Gives back where its value starts.
+@inline(always)
+priv fn read_name(mut open: JsonNames, s: [u8], at: u64) -> u64 fails { Error } {
+    let .Some(text) = std.json.scan_string_span(s, at, .Reject) else { fail bad_at(.BadJson, at) }
+    let colon = std.json.skip_ws(s, text.end)
+    if colon >= s.len() || s[colon] != ':' { fail bad_at(.BadJson, colon) }
+    keep_name(mut open, s, at, text.end - 1, text.has_escape)
+    std.json.skip_ws(s, colon + 1)
+}
+
+/// Refuses a number that would change, or that JSON can't have. Gives back where it ends.
+@inline(always)
+priv fn json_number_end(s: [u8], from: u64) -> u64 fails { Error } {
+    let n = s.len()
+    let first = if s[from] == '-' { from + 1 } else { from }
+    let at = digits_end(s, first)
+    // At least one digit, and no zero in front of others.
+    if at == first || (at - first > 1 && s[first] == '0') { fail bad_at(.BadJson, from) }
+    if at == n || !(s[at] == '.' || (s[at] | 32) == 'e') {
+        // An int has room for any 18 digits.
+        if at - from > 18 && !fits_int(s[from..at]) { fail bad_at(.JsonIntTooBig, from) }
+        return at
+    }
+    if s[at] == '.' {
+        let end = digits_end(s, at + 1)
+        if end == at + 1 { fail bad_at(.BadJson, from) }
+        at = end
+    }
+    let has_exponent = at < n && (s[at] | 32) == 'e'
+    if has_exponent {
+        let digits = if at + 1 < n && (s[at + 1] == '+' || s[at + 1] == '-') { at + 2 } else { at + 1 }
+        at = digits_end(s, digits)
+        if at == digits { fail bad_at(.BadJson, from) }
+    }
+    // A float gives back any 15 digits, and most numbers are far shorter.
+    if (has_exponent || at - from > 16) && !fits_float(s[from..at]) { fail bad_at(.JsonTooManyDigits, from) }
+    at
+}
+
+@inline
+priv fn digits_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && s[at] >= '0' && s[at] <= '9' { at += 1 }
+    at
+}
+
+/// Keeps a name until its object ends. `end` is where its closing quote is.
+@inline(always)
+priv fn keep_name(mut open: JsonNames, s: [u8], at: u64, end: u64, has_escape: bool) {
+    let name = JsonName { mark: 0, at: at.to_u32(), from: (at + 1).to_u32(), to: end.to_u32(), has_escape }
+    if has_escape {
+        name.from = open.unescaped.len().to_u32()
+        push_unescaped(mut open.unescaped, s[at + 1..end])
+        name.to = open.unescaped.len().to_u32()
+        name.mark = name_mark(open.unescaped, name.from.to_u64(), name.to.to_u64())
+    } else {
+        name.mark = name_mark(s, at + 1, end)
+    }
+    open.names.push(name)
+}
+
+/// A number made from the first 8 bytes of a name, the last 8 and how long it is. Names with different
+/// ones are different. It never reads more than that, so a long name doesn't take longer.
+@inline(always)
+priv fn name_mark(s: [u8], from: u64, to: u64) -> u64 {
+    let size = to - from
+    if size == 0 { return 0 }
+    // How many bits to drop from 8 bytes, when the name is shorter than that.
+    let spare = 64 - std.num.min(size, 8) * 8
+    let (first, last) = if from >= 8 && from + 8 <= s.len() {
+        // This can read the bytes on either side of a short name, but it drops them.
+        (std.bytes.load_u64_le(s, from) << spare, std.bytes.load_u64_le(s, to - 8) >> spare)
+    } else {
+        ends_of_name(s, from, to, spare)
+    }
+    std.hash.wymix(first ^ 0xa076_1d64_78bd_642f, last ^ size ^ 0xe703_7ed1_a0b4_28db)
+}
+
+/// The same first and last 8 bytes, for a name that's too close to the start or end of the text to read
+/// 8 bytes at once.
+@cold
+priv fn ends_of_name(s: [u8], from: u64, to: u64, spare: u64) -> (u64, u64) {
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 0..std.num.min(to - from, 8) {
+        first |= s[from + i].to_u64() << (spare + i * 8)
+        last |= (s[to - 1 - i].to_u64() << (56 - i * 8)) >> spare
+    }
+    (first, last)
+}
+
+/// Reads the escapes in some JSON text that has already been checked.
+priv fn push_unescaped(mut out: Vec<u8>, s: [u8]) {
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let next = std.bytes.find_byte(s, at, n, '\\')
+        out.push_bytes(s[at..next])
+        let .Some(escape) = std.json.decode_escape_at(s, next, .Reject) else { return }
+        let _ = out.push_scalar(escape.cp)
+        at = escape.next
+    }
+}
+
+/// The text of a name, with its escapes read.
+@inline
+priv fn JsonName.text(name: JsonName, s: [u8], unescaped: [u8]) -> [u8] from { s, unescaped } {
+    if name.has_escape { unescaped[name.from.to_u64()..name.to.to_u64()] } else { s[name.from.to_u64()..name.to.to_u64()] }
+}
+
+/// Finds the first name that repeats an earlier one in the same object, and gives its place in the JSON.
+/// The object's names start at `start`. This can leave them in another order.
+///
+/// Two names are the same if their text is. The number made from each only saves comparing most of them,
+/// so it can't make this wrong. Someone could pick names that all have the same number. If there are many,
+/// those are sorted by their text, so it still takes about `n log n` steps and not `n * n`.
+priv fn first_repeat(mut open: JsonNames, s: [u8], start: u64) -> Option<u64> {
+    let unescaped = open.unescaped.view_of()
+    let names = open.names.slice_mut(start, open.names.len())
+    let n = names.len()
+    if n <= FEW_NAMES {
+        // One bit for each name so far. If the bit for this one is still clear, no name before it is the same.
+        let seen: u64 = 0
+        for i in 0..n {
+            let bit = 1u64 << (names[i].mark & 63)
+            if seen & bit != 0 {
+                for j in 0..i {
+                    if names[j].mark == names[i].mark && std.bytes.eq(names[j].text(s, unescaped), names[i].text(s, unescaped)) {
+                        return .Some(names[i].at.to_u64())
+                    }
+                }
+            }
+            seen |= bit
+        }
+        return .None
+    }
+    names.sort_by_key(|name| name.mark)
+    let first: Option<u64> = .None
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && names[to].mark == names[from].mark { to += 1 }
+        if to - from > 1 {
+            // Both sorts keep equal names in the order they were written, so the second of two is the repeat.
+            std.slice.sort_by(mut names[from..to], |a, b| std.bytes.cmp(a.text(s, unescaped), b.text(s, unescaped)))
+            for i in from + 1..to {
+                let at = names[i].at.to_u64()
+                if at < (first ?? s.len()) && std.bytes.eq(names[i].text(s, unescaped), names[i - 1].text(s, unescaped)) { first = .Some(at) }
+            }
+        }
+        from = to
+    }
+    first
+}
+
+/// Whether a whole number fits an int.
+priv fn fits_int(s: [u8]) -> bool {
+    let negative = s[0] == '-'
+    let size = if negative { s[1..] } else { s }
+    let most = if negative { b"9223372036854775808" } else { b"9223372036854775807" }
+    // JSON has no zeros at the front, so with the same number of digits the bigger one is later in order.
+    size.len() < most.len() || (size.len() == most.len() && !(std.bytes.cmp(size, most) is .Greater))
+}
+
+/// Whether a number is still the same after it's read as the nearest float and printed the shortest way.
+/// The shortest text is what an app gets when it writes the float out again.
+priv fn fits_float(s: [u8]) -> bool {
+    let .Some(written) = Digits.read(s) else { return false }
+    // Any number with 15 digits comes back, unless it's close to the biggest or smallest float.
+    if written.count <= 15 && written.exponent > -290 && written.exponent < 290 { return true }
+    let x = std.num.parse_f64_bytes(s) ?? 0.0f64
+    if x == 0.0f64 || !x.is_finite() { return false }
+    let shortest: str = ""
+    std.text.push_f64_shortest(mut shortest, x)
+    Digits.read(shortest) is .Some(back) && back == written
+}
+
+/// The digits of a number without the zeros at either end, times ten to the exponent. So `1.50` and
+/// `15e-1` are both 15 and -1. Zero has no digits, and its exponent is 0.
+@derive(Copy, Eq)
+priv struct Digits {
+    priv digits: u64,
+    priv count: u64,
+    priv exponent: i64,
+}
+
+/// The shortest text of a float never needs more digits than this, so a longer number always changes.
+priv const MOST_FLOAT_DIGITS: u64 = 17
+/// Far past any exponent that can matter, even with a mebibyte of zeros to balance it.
+priv const MOST_EXPONENT: i64 = 1_000_000_000_000
+
+/// Reads the size of a number, or gives nothing if it has more than 17 digits. It leaves out the sign.
+priv fn Digits.read(s: [u8]) -> Option<Digits> {
+    let n = s.len()
+    let digits: u64 = 0
+    let count: u64 = 0
+    // Zeros that only count if there's another digit after them.
+    let zeros: u64 = 0
+    let places: i64 = 0
+    let after_point = false
+    let at: u64 = if n > 0 && s[0] == '-' { 1 } else { 0 }
+    while at < n && (s[at] | 32) != 'e' {
+        let c = s[at]
+        if c == '.' {
+            after_point = true
+        } else {
+            if after_point { places += 1 }
+            if c == '0' {
+                if count > 0 { zeros += 1 }
+            } else {
+                count += zeros + 1
+                if count > MOST_FLOAT_DIGITS { return .None }
+                for _ in 0..zeros { digits *= 10 }
+                digits = digits * 10 + (c - '0').to_u64()
+                zeros = 0
+            }
+        }
+        at += 1
+    }
+    if count == 0 { return .Some(Digits { digits: 0, count: 0, exponent: 0 }) }
+    let exponent: i64 = 0
+    let below = at + 1 < n && s[at + 1] == '-'
+    for i in at + 1..n {
+        if s[i] >= '0' && s[i] <= '9' && exponent < MOST_EXPONENT { exponent = exponent * 10 + (s[i] - '0').to_i64() }
+    }
+    if below { exponent = -exponent }
+    .Some(Digits { digits, count, exponent: exponent + zeros.to_i64() - places })
 }

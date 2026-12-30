@@ -58,7 +58,7 @@ pub service Rows {
     /// with the first one above `after`.
     ///
     /// If the field is one of its table's two ends, each comes with the number of the row at the other
-    /// end, through `add_link`. If the table's link goes both ways, the index of either end gives the
+    /// end, through `add_link`. That number is 0 if an earlier step of the request deleted the row. If the table's link goes both ways, the index of either end gives the
     /// links on both sides, and a link from a row to itself comes once.
     fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError }
 

@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import compare
 from .compare import Loose, problem, row_problem, split_type
 from .reference import text as t
 from .reference.check import Checker
@@ -13,7 +14,7 @@ from .reference.schema import Schema
 from .reference.values import from_json, to_json
 
 HERE = Path(__file__).resolve().parent
-sys.setrecursionlimit(20_000)       # A request can nest 128 levels, and reading one takes several calls for each.
+sys.setrecursionlimit(20_000)       # A request can nest 100 levels, and reading one takes several calls for each.
 PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
          "sql", "sqlite", "postgres")
 
@@ -70,13 +71,11 @@ def known_readings():
     return words_in("readings.md", "# Where the design is silent")
 
 
-def read_json(text, what):
-    def refuse(word):
-        raise ValueError(f"{word} isn't JSON")
+def read_json(text, what, halves=False):
     try:
-        return json.loads(text, parse_constant=refuse)
+        return compare.read_json(text, halves)
     except ValueError as error:
-        raise BadQuestion(f"{what} isn't JSON: {text[:80]} ({error})") from None
+        raise BadQuestion(f"{what} isn't JSON the runner can use: {text[:80]} ({error})") from None
 
 
 class Data:
@@ -157,7 +156,7 @@ class Data:
 def add_tables(schema, text, only_tables=False):
     """Adds the tables a request makes, so the runner knows the type of each field."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex)) or only_tables]
+        made = [s for s in t.parse(text) if isinstance(s, t.Create) or only_tables]
         Checker(schema, {}, text).request(made)
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None
@@ -295,7 +294,7 @@ class Reader:
         if name == "params":
             if done or step.params:
                 raise BadQuestion("--- params goes straight after --- ask, once.")
-            step.params = question.data.unlabel(read_json(text, "--- params"), labels)
+            step.params = question.data.unlabel(read_json(text, "--- params", halves=True), labels)
             if not isinstance(step.params, dict):
                 raise BadQuestion("--- params needs a JSON object.")
         elif word == "answer" and rest in ("", "any order", "tied"):

@@ -66,8 +66,11 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
             let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
             might_name(mut c, link.table)
-            if hides(q, link.table) && !(f.on_delete is .Restrict) {
-                fail refuse(mut c, .MissingPermission, name.span, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
+            if hides(q, link.table) {
+                // This need can't be met, so it stops here. Any other refusal comes first, because this one
+                // says that there's a table.
+                if !(f.on_delete is .Restrict) { need(mut c, .Delete, link.table) }
+                continue
             }
             match f.on_delete {
                 .Cascade => if !reached.contains(link.table) { reached.push(link.table) },

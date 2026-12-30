@@ -154,7 +154,7 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
         let torn = ChangeError.Failed(ReadError { code: "torn", at: 4 })
         let key = WriteKey { id: write_id(0, 1), fingerprint: [1; 32] }
         // A refusal first, then a write that works, then a repeat.
-        for (op, text) in [(TablesOp.KeepRefusal, "insert into Shop set name = 'North'"), (.Finish, "insert into Shop set name = 'East'"), (.Earlier, "insert into Shop set name = 'East'"), (.Insert, "insert into Shop set name = 'East'")] {
+        for (op, text) in [(TablesOp.KeepRefusal, "insert into Shop set name = 'North'"), (.Finish, "insert into Shop set name = 'East'"), (.Structure, "insert into Shop set name = 'East'"), (.Begin, "insert into Shop set name = 'East'"), (.Earlier, "insert into Shop set name = 'East'"), (.Insert, "insert into Shop set name = 'East'")] {
             let store = store_with(FAILING_SETUP)?
             defer MemoryStore.release(move store)
             let watch = new_watch()
@@ -162,9 +162,46 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
             fail_change(watch, op, 1, torn)
             // Before `earlier` has answered, there could have been a copy that worked.
             assert say_once(store, watch, key, text, anything) == if op is .Finish | .Insert { "nothing changed: torn" } else { "nobody knows: torn" }
+            // Whatever it read has to be saved before anyone hears a thing.
+            if op is .Earlier | .Insert { assert order_of(watch)[order_of(watch).len() - 1] is .Settle }
             // It isn't on record, so a repeat really does run.
             let again = say_once(store, watch, key, text, anything)
             assert again == if op is .KeepRefusal { "unique_clash" } else { "changed 1" }
+        }
+    }
+}
+
+/// Frees the name that the write needs, then sends the write again with the same ID.
+priv fn other_copy(text: str) -> str needs { Rows, Changes, std.sys.Clock, std.sys.Random } {
+    let known = Structure.unknown()
+    let free = "update Shop set name = 'Old' where name = 'North'"
+    for (each, key) in [(free, test_key(2, 2)), (text.clone(), test_key(1, 1))] {
+        let request = hemolith.query.parse(each) catch { e => return "not read: ${e.message}" }
+        let q = Question { request, text: each, params: Params.new(), now: 0, limits: PLENTY }
+        let said = change_request_once(q, key, mut known, anything) { result => std.bytes.of_str(refused_code(result)) } catch { e => return "nothing: ${e.code()}" }
+        if std.text.from_utf8_lossy(said) != "changed 1" { return std.text.from_utf8_lossy(said) }
+    }
+    "changed 1"
+}
+
+test "a refusal gives way to another copy of the write that got there first" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let text = "insert into Shop set name = 'North'"
+        let request = hemolith.query.parse(text)?
+        let known = Structure.unknown()
+        let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+        provide { Tables.InMemory(store) } {
+            // The first reply is for a write that works, and saving it finds the clash. Then, between the
+            // refusal and its record, the name is freed and another copy of the write works.
+            let bytes = change_request_once(q, test_key(1, 1), mut known, anything) { result => {
+                if refused_code(result) == "changed 1" { return std.bytes.of_str("worked") }
+                assert refused_code(result) == "unique_clash"
+                assert other_copy(text) == "changed 1"
+                std.bytes.of_str("refused")
+            } }?
+            assert std.text.from_utf8_lossy(bytes) == "changed 1"
         }
     }
 }

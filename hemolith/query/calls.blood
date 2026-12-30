@@ -76,7 +76,7 @@ priv fn total_call(mut p: Parser, call: Token, of: TotalKind) -> (Expr, u64) fai
             return (.CountAll, 0)
         }
         let (from, depth) = sorted_rows(mut p)?
-        return (.CountRows { distinct: false, from }, depth)
+        return (.CountRows { distinct: false, from: Box.new(from) }, depth)
     }
     let value = expression(mut p, OR)?
     if peek(p).word is .Where | .As {
@@ -90,13 +90,13 @@ priv fn total_call(mut p: Parser, call: Token, of: TotalKind) -> (Expr, u64) fai
         let _ = p.request.exprs.try_pop()
         let _ = p.request.spans.try_pop()
         let (from, depth) = rows_after(mut p, path)?
-        return (.CountRows { distinct: repeats == .Distinct, from }, depth)
+        return (.CountRows { distinct: repeats == .Distinct, from: Box.new(from) }, depth)
     }
     if at_kind(p, .Comma) { fail two_values(mut p, call) }
     if of == .Count && look(p, 1).word == .Where && p.request.exprs[value.id.at.to_u64()] is .Field(_) && is_plain_name(peek(p)) { fail implicit_alias(mut p) }
     if !eat_word(mut p, .From) { return (.Total { of, repeats, value: value.id, from: .None }, value.depth) }
     let (from, depth) = sorted_rows(mut p)?
-    (.Total { of, repeats, value: value.id, from: .Some(from) }, std.num.max(value.depth, depth))
+    (.Total { of, repeats, value: value.id, from: .Some(Box.new(from)) }, std.num.max(value.depth, depth))
 }
 
 /// The inside of `list(...)`.
@@ -115,7 +115,7 @@ priv fn list_call(mut p: Parser, call: Token) -> (Expr, u64) fails { Stop } {
     let values = finish_list(mut p, base)
     if !eat_word(mut p, .From) { fail list_needs_from(mut p, call) }
     let (from, from_depth) = sorted_rows(mut p)?
-    (.List { distinct, values, from }, std.num.max(depth, from_depth))
+    (.List { distinct, values, from: Box.new(from) }, std.num.max(depth, from_depth))
 }
 
 /// `path [as name] [where condition]`.

@@ -128,12 +128,15 @@ priv fn whole_range(index: u32, keys: hemolith.run.KeyRange, backwards: bool) ->
 priv fn everything() -> hemolith.run.KeyRange { hemolith.run.KeyRange { from: [], to: .None } }
 
 /// Every link of a row through one reference: the row it's in, and the row at its other end.
-priv fn whole_links(index: u32, table: u32, number: u64) -> Vec<(u64, u64)> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+priv fn whole_links(index: u32, table: u32, number: u64) -> Vec<(u64, u64)> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } { links_by(2, index, table, number)? }
+
+/// The same, `most` at a time.
+priv fn links_by(most: u64, index: u32, table: u32, number: u64) -> Vec<(u64, u64)> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
     let batch = hemolith.run.NumberBatch.new()
     let after: Option<u64> = .None
     let all: Vec<(u64, u64)> = []
     while true {
-        batch.reset(2)
+        batch.reset(most)
         let more = hemolith.run.Rows.links(index, hemolith.run.RowAt { table, number }, after, mut batch)?
         for i in 0..batch.len() {
             all.push((batch.numbers()[i], if batch.others().len > i { batch.others()[i] } else { 0 }))

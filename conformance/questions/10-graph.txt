@@ -626,7 +626,7 @@ create table D (a references Place, b references Place, cost int check (cost != 
 create table E (a references Place, b references Place, cost int, other int check (other >= 0), from a to b);
 create table F (a references Place, b references Place, cost int, other int, check (cost >= other), from a to b);
 create table G (a references Place, b references Place, cost int check (cost < 9 and cost >= 0), from a to b);
-create table H (a references Place, b references Place, cost int check (cost < 9), check (cost >= 0), from a to b)
+create table H (a references Place, b references Place, cost int check (cost < 9) check (cost >= 0), from a to b)
 --- rows
 table Place name
 p ["Perth"]

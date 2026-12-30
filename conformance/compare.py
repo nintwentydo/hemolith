@@ -20,21 +20,31 @@ class Loose:
         return Loose(tuple(((m,), 1) for m in members))
 
 
-def read_json(text):
-    """Reads JSON, or raises ValueError if a value would change on the way in or can't be printed."""
+MOST_LEVELS = 500       # JSON in a field nests 100 at most. Much more than that would stop Python.
+
+
+def shortest(digits):
+    """The float a number gives, or None if another number is the shortest one that gives it."""
+    try:
+        value = float(digits)
+        return value if Decimal(digits) == Decimal(repr(value)) else None
+    except (InvalidOperation, OverflowError):
+        return None
+
+
+def read_json(text, halves=False):
+    """Reads JSON, or raises ValueError if a value would change on the way in, or can't be compared and printed.
+    `halves` allows half of a character pair."""
     def whole(digits):
         if digits == "-0":
             raise ValueError("-0 isn't how 0 is written")
         return int(digits)
 
     def fraction(digits):
-        try:
-            value = float(digits)
-            if Decimal(digits) == Decimal(repr(value)):
-                return value
-        except InvalidOperation:
-            pass
-        raise ValueError(f"{digits[:60]} isn't a number that a float keeps, so it would be rounded")
+        value = shortest(digits)
+        if value is None:
+            raise ValueError(f"{digits[:60]} isn't the shortest form of a float")
+        return value
 
     def once(pairs):
         found = dict(pairs)
@@ -46,10 +56,16 @@ def read_json(text):
     def refuse(word):
         raise ValueError(f"{word} isn't JSON")
     value = json.loads(text, parse_int=whole, parse_float=fraction, parse_constant=refuse, object_pairs_hook=once)
+    level = [value]
+    for _ in range(MOST_LEVELS):
+        level = [y for x in level if isinstance(x, (list, dict)) for y in (x.values() if isinstance(x, dict) else x)]
+    if level:
+        raise ValueError(f"it's nested more than {MOST_LEVELS} levels deep")
     try:
         json.dumps(value, ensure_ascii=False).encode()
     except UnicodeEncodeError:
-        raise ValueError("it holds half of a character pair") from None
+        if not halves:
+            raise ValueError("it holds half of a character pair") from None
     return value
 
 
@@ -71,10 +87,8 @@ def key(type, value):
     except that a float column can say 5 or 5.0."""
     name, items = split_type(type) if type else ("", [])
     if name == "float" and isinstance(value, (int, float)) and not isinstance(value, bool):
-        try:
-            return "number", repr(float(value))
-        except OverflowError:       # A whole number too big for any float, so it matches nothing.
-            return "too big", value
+        found = shortest(repr(value))
+        return ("number", repr(found)) if found is not None else ("rounded", value)
     if name == "list" and isinstance(value, list):
         if len(items) == 1:
             return "list", tuple(key(items[0], v) for v in value)

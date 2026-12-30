@@ -127,7 +127,9 @@ priv fn tell_way(p: Plan, t: Telling, table: u32, way: Way) -> str {
 priv fn tell_smalls(p: Plan, t: Telling, mut out: Vec<u8>, inside: [u32], depth: u64) {
     let found: Vec<u32> = []
     for id in inside { find_smalls(p, id, mut found) }
+    let repeats = repeated(p, t, found)
     for i in 0..found.len() {
+        if repeats[i] { continue }
         // These were looked up before anything else.
         let node = p.nodes[found[i].to_u64()]
         if node.reads == NOTHING { if node.op is .Small(s) { if p.smalls[s.to_u64()].work is .One { continue } } }
@@ -135,16 +137,28 @@ priv fn tell_smalls(p: Plan, t: Telling, mut out: Vec<u8>, inside: [u32], depth:
     }
 }
 
-/// The small tables that aren't inside another one. Each is only there once.
+/// The small tables that aren't inside another one.
 priv fn find_smalls(p: Plan, id: u32, mut found: Vec<u32>) {
     if p.nodes[id.to_u64()].op is .Small(_) {
-        for i in 0..found.len() { if same(p, found[i], id) { return } }
         found.push(id)
         return
     }
     let inside: Vec<u32> = []
     parts(p, id, mut inside)
     for i in 0..inside.len() { find_smalls(p, inside[i], mut found) }
+}
+
+/// Which of some small tables are in the same words as an earlier one, and so mean the same thing. It
+/// sorts them, because a request can have thousands and comparing each with every other takes minutes.
+priv fn repeated(p: Plan, t: Telling, found: Vec<u32>) -> Vec<bool> {
+    let order: Vec<u64> = [i for i in 0..found.len()]
+    order.sort_by { a, b =>
+        let by_words = std.bytes.cmp(all_words(t, p, found[a]), all_words(t, p, found[b]))
+        if by_words is .Equal { a.cmp(b) } else { by_words }
+    }
+    let out = Vec.filled(found.len(), false)
+    for i in 1..order.len() { out[order[i]] = all_words(t, p, found[order[i]]) == all_words(t, p, found[order[i - 1]]) }
+    out
 }
 
 priv fn tell_small(p: Plan, t: Telling, mut out: Vec<u8>, id: u32, depth: u64, verb: str) {
@@ -185,11 +199,13 @@ priv fn line(mut out: Vec<u8>, depth: u64, words: str) {
 }
 
 /// The request's own words for something, on one line.
-priv fn words(t: Telling, p: Plan, id: u32) -> str {
+priv fn words(t: Telling, p: Plan, id: u32) -> str { shorten(std.text.from_utf8_lossy(all_words(t, p, id))) }
+
+priv fn all_words(t: Telling, p: Plan, id: u32) -> [u8] from { t } {
     let at = p.nodes[id.to_u64()].at
     let start = std.num.min(at.start.to_u64(), t.text.len())
     let end = std.num.clamp(at.end.to_u64(), start, t.text.len())
-    shorten(std.text.from_utf8_lossy(t.text[start..end]))
+    t.text[start..end]
 }
 
 priv fn table_of(t: Telling, number: u32) -> Option<view hemolith.schema.Table> from { t } {

@@ -28,7 +28,7 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:")
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:")
 THE_REST = ("random:", "compare:", "saving:")
 
 # What goes wrong, the file, the code as it is, and the broken version.
@@ -168,6 +168,10 @@ MISTAKES = [
      "    if d.work.is_limit_new { push_limit(mut r, d.work.limit ?? 0) }\n", ""),
     ("the numbers that are set aside aren't in the log", "record.blood",
      "push_varint(mut r, if reserve.is_new { reserve.first_free } else { 0 })", "push_varint(mut r, 0)"),
+    ("a damaged record can say that it's longer than it is", "record.blood",
+     "    if at > b.len() || len > b.len() - at { fail bad_record(at) }\n", ""),
+    ("a damaged record can have a row number that's too big", "record.blood",
+     "        let number = next_number(b, mut at, MOST_ROWS)?\n", "        let number = next_number(b, mut at, std.u64.MAX)?\n"),
     ("a replay forgets the IDs that were used", "record.blood",
      "        if end == 2 { w.put(s, used_tree(table), bytes, []) catch { e => fail store_error(e) } }\n", ""),
     ("the floor isn't in the log", "record.blood",

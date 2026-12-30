@@ -19,10 +19,13 @@ priv struct RouteBatch {
     priv link_ends: Vec<u64>,
     priv row_ends: Vec<u64>,
     priv room: u64,
+    /// The most bytes the walk may use, and how many it had used when it last gave some routes.
+    priv walk_most: u64,
+    priv walk_bytes: u64,
 }
 
 priv fn new_route_batch() -> RouteBatch {
-    RouteBatch { walk: [], more: false, count: 0, current: 0, starts: [], ends: [], hops: [], links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
+    RouteBatch { walk_most: 0, walk_bytes: 0, walk: [], more: false, count: 0, current: 0, starts: [], ends: [], hops: [], links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
 }
 
 priv fn clear_routes(mut b: RouteBatch) {
@@ -37,19 +40,30 @@ priv fn clear_routes(mut b: RouteBatch) {
     b.row_ends.clear()
 }
 
+/// Lets go of the walk and its routes.
+priv fn end_walk(mut b: RouteBatch) {
+    clear_routes(mut b)
+    b.walk.clear()
+    b.walk_bytes = 0
+}
+
+/// What the walk and the routes in hand take. Each route has its links and rows, and five numbers.
+@inline
+priv fn routes_weight(b: RouteBatch) -> u64 { b.walk_bytes + (b.links.len() + b.rows.len() + b.count * 5) * 8 }
+
 /// Works out where routes can start and end, and sets out from there.
 priv fn start_routes(p: Plan, mut r: Runner, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
     let starts = pinned(p, mut r, found.starts)?
     let ends = pinned(p, mut r, found.ends)?
-    clear_routes(mut r.routes)
+    end_walk(mut r.routes)
     r.routes.more = true
     r.routes.room = FIRST_ROWS
     let limits = hemolith.graph.Limits { work: r.work_left, memory: r.memory.saturating_sub(bytes_held(r)) }
     let made = try hemolith.graph.Walk.new(found.ask, starts, ends, limits)
     match move made {
         .Ok(walk) => {
-            r.routes.walk.clear()
             r.routes.walk.push(move walk)
+            r.routes.walk_most = limits.memory
         },
         .Err(e) => fail walk_failed(mut r, e, found.at),
     }
@@ -59,22 +73,29 @@ priv fn pinned(p: Plan, mut r: Runner, loop_number: u32) -> hemolith.graph.Pin n
     if loop_number == NOTHING { return .Any }
     let rows: Vec<u64> = []
     start(p, mut r, loop_number)?
-    while next(p, mut r, loop_number)? { rows.push(r.spots[0].number) }
+    while next(p, mut r, loop_number)? {
+        rows.push(r.spots[0].number)
+        hold_other(mut r, 8)?
+    }
+    // The walk counts them itself from here.
+    let_go(mut r, rows.len() * 8)
     .Rows(rows)
 }
 
 /// Copies the next routes out of the walk. Gives false if there are none.
 priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
-    let .Routes(found) = l.source else { return false }
+    let .Routes(found) = l.source else { fail wrong_kind(mut r) }
     if !r.routes.more { return false }
     clear_routes(mut r.routes)
     let before = work_of(r.routes)
-    let cost: Option<view PlanField> = if found.cost == NOTHING { .None } else { p.fields.get_view(found.cost.to_u64()) }
-    let result = try pull(mut r.routes, found, cost)
+    let cost: Option<LinkCost> = if found.cost == NOTHING { .None } else { .Some(link_cost(p, p.fields[found.cost.to_u64()])) }
+    let result = try pull(mut r.routes, found, cost, r.until, r.changed)
     match move result {
         .Ok(fine) => if !fine { fail stop(mut r, .NumberOverflow, found.at, "The lowest total is too big for an int.") },
         .Err(e) => fail walk_failed(mut r, e, found.at),
     }
+    r.routes.walk_bytes = r.routes.walk_most - std.num.min(r.routes.walk_most, r.routes.walk[0].left().memory)
+    check_memory(mut r)?
     let used = before - std.num.min(before, work_of(r.routes))
     spend(mut r, used)?
     check_time(mut r, used + r.routes.count)?
@@ -84,10 +105,10 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
 priv fn work_of(b: RouteBatch) -> u64 { if b.walk.is_empty() { 0 } else { b.walk[0].left().work } }
 
 /// Gives false if a total doesn't fit an int.
-priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<view PlanField>) -> bool needs { Rows } fails { hemolith.graph.Error } {
+priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, until: Option<u64>, changed: bool) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.Error } {
     let room = b.room
     b.room = std.num.min(room * 4, MOST_ROWS)
-    provide { hemolith.graph.Links.FromRows(found, cost) } {
+    provide { hemolith.graph.Links.FromRows(found, cost, until, changed) } {
         while b.count < room {
             if !b.walk[0].next()? {
                 b.more = false
@@ -119,6 +140,8 @@ priv fn walk_failed(mut r: Runner, e: hemolith.graph.Error, at: hemolith.query.S
         .WorkLimit => out_of_work(mut r),
         .MemoryLimit => out_of_memory(mut r),
         .CostOverflow => stop(mut r, .NumberOverflow, at, "The lowest total is too big for an int."),
+        .SourceFailed(why) if why.code == TOO_LATE => out_of_time(mut r),
+        .SourceFailed(why) if why.code == NO_OTHER_END => damaged(mut r),
         .SourceFailed(why) => read_failed(mut r, ReadError { code: why.code.clone(), at: why.at, detail: why.detail.clone() }),
         // The table's own check keeps costs from being missing or below zero.
         .NegativeCost { .. } | .MissingCost { .. } => damaged(mut r),
@@ -126,58 +149,107 @@ priv fn walk_failed(mut r: Runner, e: hemolith.graph.Error, at: hemolith.query.S
     }
 }
 
-/// The links of a walk, read through [[Rows]].
-priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<view PlanField>): hemolith.graph.Links needs { Rows } {
+/// The code of a read that didn't start, because the request has run out of time.
+priv const TOO_LATE: str = "too_late"
+
+/// The code of a link that points at nothing, when no step of the request could have deleted the row.
+priv const NO_OTHER_END: str = "no_other_end"
+
+/// How many reads a walk makes before it looks at the clock.
+priv const READS_PER_LOOK: u64 = 64
+
+/// The links of a walk, read through [[Rows]]. A walk can read a lot before it finds its next route, so
+/// this looks at the clock as well.
+priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, until: Option<u64>, changed: bool): hemolith.graph.Links needs { Rows, std.sys.Clock } {
+    let reads: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+
     fn both_ways() -> bool { found.both_ways }
 
     fn highest_row() -> Option<u64> { if found.start.table == found.end.table { Rows.highest(found.start.table) } else { .None } }
 
     fn links(row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool fails { hemolith.graph.SourceError } {
-        read_links(found, cost, row, way, after, mut batch) catch { e => fail source_error(e) }
+        if is_late(reads, until) { fail hemolith.graph.SourceError { code: TOO_LATE, at: row, detail: "" } }
+        read_links(found, cost, changed, row, way, after, mut batch) catch { e => fail source_error(e) }
     }
 
     fn rows(way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.RowBatch) -> bool fails { hemolith.graph.SourceError } {
+        if is_late(reads, until) { fail hemolith.graph.SourceError { code: TOO_LATE, at: 0, detail: "" } }
         read_ends(found, way, after, mut batch) catch { e => fail source_error(e) }
     }
+}
+
+@inline
+priv fn is_late(reads: std.cell.Cell<u64>, until: Option<u64>) -> bool needs { std.sys.Clock } {
+    let .Some(end) = until else { return false }
+    let n = reads.get() + 1
+    reads.set(if n == READS_PER_LOOK { 0 } else { n })
+    n == READS_PER_LOOK && std.sys.Clock.now() >= end
 }
 
 priv fn source_error(e: ReadError) -> hemolith.graph.SourceError { hemolith.graph.SourceError { code: e.code.clone(), at: e.at, detail: e.detail.clone() } }
 
 priv fn near_end(found: Routes, way: hemolith.graph.Way) -> LinkEnd { if way is .Out { found.start } else { found.end } }
 
-priv fn read_links(found: Routes, cost: Option<view PlanField>, row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool needs { Rows } fails { ReadError } {
+/// Reads the next links of a row.
+///
+/// A step before this one can have deleted the row at the other end. A route never goes through such a
+/// link, whichever way the walk goes. That can't make an answer wrong: if the link is still there when the
+/// request ends, the request is refused.
+priv fn read_links(found: Routes, cost: Option<LinkCost>, changed: bool, row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool needs { Rows } fails { ReadError } {
     let near = near_end(found, way)
     let numbers = NumberBatch.new()
-    numbers.reset(batch.room())
-    let more = Rows.links(near.index, RowAt { table: near.table, number: row }, after, mut numbers)?
-    let links = numbers.numbers()
-    let others = numbers.others()
-    if others.len() != links.len() { fail ReadError { code: "broken_storage", at: row, detail: "A link came without its other end." } }
-    if cost is .None || !batch.wants_cost() {
-        for i in 0..links.len() { batch.add(links[i], others[i]) }
-        return more
+    let from = after
+    while true {
+        numbers.reset(batch.room())
+        let more = Rows.links(near.index, RowAt { table: near.table, number: row }, from, mut numbers)?
+        let links = numbers.numbers()
+        let others = numbers.others()
+        if others.len() != links.len() || more && links.is_empty() { fail ReadError { code: "broken_storage", at: row, detail: "A link came without its other end." } }
+        let gone: u64 = 0
+        for i in 0..others.len() { if others[i] == 0 { gone += 1 } }
+        if gone > 0 && !changed { fail ReadError { code: NO_OTHER_END, at: row, detail: "" } }
+        if cost is .Some(place) && batch.wants_cost() {
+            add_costs(found.table, place, row, links, others, mut batch)?
+        } else {
+            for i in 0..links.len() { if others[i] != 0 { batch.add(links[i], others[i]) } }
+        }
+        if !more || gone < links.len() { return more }
+        from = .Some(links[links.len() - 1])
     }
-    let .Some(field) = cost else { return more }
+    false
+}
+
+/// Adds some links with what each costs, which takes reading them.
+priv fn add_costs(table: u32, cost: LinkCost, row: u64, links: [u64], others: [u64], mut batch: hemolith.graph.LinkBatch) needs { Rows } fails { ReadError } {
     let rows = RowBatch.new()
     let done: u64 = 0
     while done < links.len() {
         rows.reset(MOST_ROWS, BATCH_BYTES)
-        Rows.get(found.table, links[done..], mut rows)?
+        Rows.get(table, links[done..], mut rows)?
         if rows.len() == 0 { fail ReadError { code: "broken_storage", at: row, detail: "A link has no row." } }
         for i in 0..rows.len() {
-            batch.add_cost(links[done + i], others[done + i], cost_in(rows.row(i), field))
+            if others[done + i] != 0 { batch.add_cost(links[done + i], others[done + i], cost_in(rows.row(i), cost)) }
         }
         done += rows.len()
     }
-    more
+}
+
+/// Where a link's cost is, and what it is in a row that's older than the field.
+@derive(Copy)
+priv struct LinkCost { priv slot: u64, priv before: Option<i64> }
+
+priv fn link_cost(p: Plan, f: PlanField) -> LinkCost {
+    let before: Option<i64> = if p.constants.items[f.before.to_u64()] is .Int(x) { .Some(x) } else { .None }
+    LinkCost { slot: f.slot.to_u64(), before }
 }
 
 /// What a link costs. `.None` if it's missing or makes no sense, and then the walk is refused.
-priv fn cost_in(row: [u8], f: PlanField) -> Option<i64> {
+priv fn cost_in(row: [u8], cost: LinkCost) -> Option<i64> {
     let .Some(opened) = hemolith.value.Row.open(row) else { return .None }
-    match opened.int(f.slot.to_u64()) {
+    match opened.int(cost.slot) {
         .Here(x) => .Some(x),
-        _ => .None,
+        .NotYet => cost.before,
+        .Missing | .Damaged => .None,
     }
 }
 
@@ -195,7 +267,7 @@ priv fn read_ends(found: Routes, way: hemolith.graph.Way, after: Option<u64>, mu
 
 priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell needs { Rows } fails { Stop } {
     let i = r.routes.current
-    let .Routes(found) = p.loops[r.route_loop.to_u64()].source else { return .Missing }
+    let .Routes(found) = p.loops[r.route_loop.to_u64()].source else { fail wrong_kind(mut r) }
     let (table, number): (u32, u64) = match part {
         .Hops => return .Int(r.routes.hops[i].to_i64()),
         .Start => (found.start.table, r.routes.starts[i]),

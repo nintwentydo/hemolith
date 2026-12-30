@@ -22,7 +22,8 @@ That takes a few seconds and leaves nothing behind. To remake the committed file
 | `deep.txt` | A request with an expression that's as deep as Hemolith allows, or just over. It has the tree or `!`, and how many levels the expression has. The deep part goes through every place that can hold an expression. |
 | `values.txt` | An expression, and what SQLite makes of it for five rows. Some values are missing. |
 | `literals.txt` | A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it. |
-| `cases.py` | Makes the six files above. |
+| `mended.txt` | An expression with one thing that SQLite reads and Hemolith refuses, such as `a == b` or `(a < b) is true`, and what SQLite makes of it for five rows. |
+| `cases.py` | Makes the seven files above. |
 | `neutral.py` | Writes `grammar.py`'s tree in the same plain form as `neutral_tests.blood`. |
 
 `reads.txt` has three kinds of line:
@@ -30,6 +31,16 @@ That takes a few seconds and leaves nothing behind. To remake the committed file
 - `corpus` queries come from `corpus.txt`.
 - `made` queries come from the language's rules. `cases.py` builds the tree first and the text from it, then checks that `grammar.py` agrees. Hemolith has to read every one.
 - `damaged` queries are made queries with a few words lost, repeated, swapped or replaced. Most should be refused.
+
+## Whether corrections are safe
+
+When a request is wrong, Hemolith may offer a correction that can be put in as it is. People will paste those in, so each one has to mean what they meant. Three tests check that:
+
+- **SQLite gives the same answers.** A corrected line of `mended.txt` has to give what SQLite gives for the original.
+- **A mistyped request goes back to what it was.** The test takes good requests and leaves out a keyword, swaps two letters, puts a name in double quotes, and so on. If Hemolith offers a correction, it has to give the original request.
+- **A bracket is only taken out if nothing else could be meant.** The test puts an extra `)` everywhere it can. Then it tries every other bracket that could be the wrong one, and every place where a `(` could be missing.
+
+If a kind of correction can't pass, Hemolith doesn't offer it. The message still says what's wrong.
 
 ## Where Hemolith and the trial differ
 

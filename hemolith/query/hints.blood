@@ -58,7 +58,8 @@ priv fn is_plain_name(token: Token) -> bool { token.kind == .Word && !is_reserve
 
 /// Which of `wanted` the next word is a misspelling of. What comes after the word has to fit too, so
 /// an ordinary name isn't called a mistake: in `from Orders orders order by date`, the second
-/// `orders` is close to `order` but `by` doesn't follow it.
+/// `orders` is close to `order` but `by` doesn't follow it. If two are as close as each other, it's
+/// neither: `dsc` could be `asc` or `desc`.
 @cold
 priv fn misspelt(p: Parser, wanted: [Word]) -> Option<Word> {
     let token = peek(p)
@@ -70,6 +71,7 @@ priv fn misspelt(p: Parser, wanted: [Word]) -> Option<Word> {
     for word in wanted {
         if !fits_after(p, word, next) { continue }
         if typing_slips(text, word_text(word)) is .Some(slips) {
+            if slips == least { best = .None }
             if slips < least {
                 least = slips
                 best = .Some(word)
@@ -79,9 +81,11 @@ priv fn misspelt(p: Parser, wanted: [Word]) -> Option<Word> {
     best
 }
 
-/// How many slips turn `word` into `text`, if there are few enough to be a misspelling.
+/// How many slips turn `word` into `text`, if there are few enough to be a misspelling. With one letter
+/// changed, a short word is too often a different one, such as `end` or `add` for `and`.
 @cold
 priv fn typing_slips(text: str, word: str) -> Option<u64> {
+    if word.len() == 3 && text.len() == 3 && !(uses_letters_of(text, word) && uses_letters_of(word, text)) { return .None }
     if word.len() <= 2 {
         let swapped = text.len() == 2 && text.byte(0) == word.byte(1) && text.byte(1) == word.byte(0)
         return if swapped { .Some(1) } else { .None }
@@ -178,7 +182,8 @@ priv enum QuotedAs {
 }
 
 /// Something in double, curly or back quotes. Backticks are always for names. In SQL double quotes are
-/// too, but many people write text in them, so where both would fit it doesn't guess.
+/// too, but many people write text in them, so where both would fit it doesn't guess. In
+/// `where a = "first name"`, that's a field in Postgres and text in MySQL.
 @cold
 priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
     let token = peek(p)
@@ -200,12 +205,15 @@ priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
         .Text => {
             let fix: str = ""
             put_text(mut fix, inside)
-            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", if mark == '`' { .None } else { .Some(fix) })
+            // Where a value goes, double quotes could also be round a field's name.
+            let only_text = fits is .Text && mark != '`' && previous(p).word != .Default
+            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", if is_text || only_text { .Some(fix) } else { .None })
         },
         .Either | .Compared => {
             // `select cost "total" from ...` gives the column another name.
             if is_legal_name(inside) && ends_value(previous(p)) && current_clause(p) is .Select | .From {
-                return stop(mut p, .WrongQuotes, span, "Names don't need quotes. To give this another name, put as before it.", .Some("as $inside"))
+                // In `select a "b" from T`, the comma could be what's missing. In `from T "b"`, it could be the where.
+                return stop(mut p, .WrongQuotes, span, "Names don't need quotes. To give this another name, put as before it.", .None)
             }
             stop(mut p, .WrongQuotes, span, "If this is a name, write it without quotes. If it's text, put it in single quotes.", .None)
         },

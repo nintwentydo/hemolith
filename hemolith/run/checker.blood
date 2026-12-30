@@ -40,9 +40,17 @@ priv struct Checker {
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
     priv shortcuts: bool,
+    /// How much of [[MOST_EFFORT]] is left.
+    priv effort_left: u64,
 }
 
-priv struct Level { priv row: LevelRow, priv alias: Option<str> }
+priv struct Level {
+    priv row: LevelRow,
+    priv alias: Option<str>,
+    /// Whether a step before this one could have deleted its row. Only a row at the other end of a two-way
+    /// link can be missing like that, because the loop finds it by its ID.
+    priv may_be_gone: bool = false,
+}
 
 priv enum LevelRow {
     /// An insert, which has no row to read from.
@@ -103,6 +111,7 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         named: [],
         problem: .None,
         shortcuts,
+        effort_left: MOST_EFFORT,
     }
 }
 
@@ -111,6 +120,17 @@ priv fn new_checker(shortcuts: bool) -> Checker {
 priv fn refuse(mut c: Checker, kind: Error.Kind, at: hemolith.query.Span, move message: str) -> Stop {
     if c.problem is .None { c.problem = .Some(refusal(kind, .Some(at), message)) }
     .Refused
+}
+
+/// How many comparisons checking a request can take. Most requests take none of the kind that counts:
+/// looking at everything on one list for each thing on another. This is a fraction of a second.
+priv const MOST_EFFORT: u64 = 20_000_000
+
+/// Counts work that grows faster than the request does. Checking has no time limit, so a request made to
+/// be slow has to stop here.
+priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) fails { Stop } {
+    if units > c.effort_left { fail refuse(mut c, .WorkLimit, at, "There's too much in this request to check at once. Nothing was changed or returned. Split it into smaller ones.") }
+    c.effort_left -= units
 }
 
 /// The words of the request between two places.

@@ -3,13 +3,14 @@
     python3 cases.py write                     rewrite the committed files
     python3 cases.py run --count 20000 --seed 7   check a bigger, fresh set and leave no files behind
 
-There are six files, and nothing in them comes from Hemolith:
+There are seven files, and nothing in them comes from Hemolith:
 
 reads.txt     A query and the tree grammar.py reads from it, or ! if it refuses. See README.md.
 structure.txt A create, alter or drop and the tree it was made from. grammar.py has none of these.
 headings.txt  A query, its tree and what each of its columns is called, or ! if two are called the same.
 deep.txt      A request with an expression at a depth limit or just over, its tree or !, and its depth.
 values.txt    An expression and what SQLite makes of it for five rows, nulls included.
+mended.txt    An expression that Hemolith refuses and SQLite reads, and what SQLite makes of it.
 literals.txt  A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it.
 """
 import argparse
@@ -760,6 +761,75 @@ def values(seed, count):
     return lines
 
 
+IS_NULL, IS_NOT_NULL = '{is null}', '{is not null}'
+
+
+class Foreign(Maker):
+    """Makes expressions that have one thing in them that SQLite reads and Hemolith doesn't."""
+    used = True
+
+    def leaf(self):
+        x = self.r.choice(['a', 'b', 'c', 'd', '0', '1', '2', 'null', 'true', 'false'])
+        return (k(x) if len(x) > 1 else [x]), self.tree(x), WHOLE
+
+    def call(self, depth):
+        return self.leaf()
+
+    def expr(self, depth):
+        r = self.r
+        if self.used or depth == 0 or r.random() < .4:
+            return super().expr(depth)
+        self.used = True
+        (x, _), (y, _), (z, _) = (self.slot(ADD, depth - 1) for _ in range(3))
+        sign = r.choice(['=', '!=', '<', '<=', '>', '>='])
+        maybe_not = k(r.choice(['is', 'is not']))
+        kind = r.choice(['sign', 'truth', 'null', 'equals null', 'answer'])
+        if kind == 'sign':
+            out = [*x, r.choice(['==', '<>']), *y]
+        elif kind == 'truth':
+            # SQLite takes any number but 0 as true, so only ask about something that's true or false.
+            whole = [*x, sign, *y]
+            out = [*(['(', *whole, ')'] if r.random() < .8 else whole), *maybe_not, *k(r.choice(['true', 'false']))]
+        elif kind == 'equals null':
+            out = [*x, r.choice([IS_NULL, IS_NOT_NULL])]
+        elif kind == 'null':
+            out = [*x, sign, *y, *maybe_not, *k('null')]
+        else:
+            out = [*x, r.choice(['<', '<=', '>', '>=']), *y, r.choice(['=', '!=']), *z]
+        return out, self.tree('?'), COMPARE
+
+
+def mended(seed, count):
+    """Lines of where it goes, an expression, and SQLite's answer for each of ROWS. That's its value in a
+    select, and whether it finds the row in a where."""
+    maker = Foreign(seed)
+    r = maker.r
+    db = sqlite3.connect(':memory:')
+    db.execute('create table t (id integer primary key, a, b, c, d)')
+    db.executemany('insert into t (a, b, c, d) values (?, ?, ?, ?)', ROWS)
+    # Hemolith corrects `limit 1, 2` to `limit 2 offset 1`.
+    if [*db.execute('select id from t order by id limit 1, 2')] != [*db.execute('select id from t order by id limit 2 offset 1')]:
+        raise SystemExit('limit 1, 2 means something else')
+    lines = []
+    while len(lines) < count:
+        maker.used = False
+        tokens, tree = maker.slot(OR, r.choice([1, 2, 2, 3]))
+        # A comparison throws away a side that's only null, and the foreign part can go with it.
+        if '?' not in tree[1]:
+            continue
+        text = maker.spell(tokens)
+        # In SQLite `= null` is never true, so ask it what the writer must have meant.
+        found = [x for x, in db.execute(f'select {text.replace(IS_NULL, " is null ").replace(IS_NOT_NULL, " is not null ")} from t order by id')]
+        text = text.replace(IS_NULL, '= null ').replace(IS_NOT_NULL, '!= null ')
+        if any(isinstance(x, float) for x in found):
+            continue
+        place = r.choice(['select', 'where'])
+        if place == 'where':
+            found = [int(bool(x)) for x in found]
+        lines.append(f'{place}\t{escape(text)}\t{",".join("null" if x is None else str(x) for x in found)}')
+    return lines
+
+
 def literals(seed, count):
     r = Random(seed)
     lines = []
@@ -911,7 +981,7 @@ def save(folder, seed, count, room=None):
     if room:
         parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5),
                  'headings.txt': headings(seed, count // 5), 'deep.txt': deeps(seed, 2 * len(CLAUSES)),
-                 'values.txt': values(seed, count // 2), 'literals.txt': literals(seed, count)}
+                 'values.txt': values(seed, count // 2), 'mended.txt': mended(seed, count // 2), 'literals.txt': literals(seed, count)}
     else:
         pieces = 8
         each = count // pieces
@@ -922,6 +992,7 @@ def save(folder, seed, count, room=None):
                 'headings.txt': [pool.submit(headings, f'{seed}/{i}', each) for i in range(pieces)],
                 'deep.txt': [pool.submit(deeps, f'{seed}/{i}', each // 20) for i in range(pieces)],
                 'values.txt': [pool.submit(values, f'{seed}/{i}', each // 2) for i in range(pieces)],
+                'mended.txt': [pool.submit(mended, f'{seed}/{i}', each) for i in range(pieces)],
                 'literals.txt': [pool.submit(literals, f'{seed}/{i}', each) for i in range(pieces)],
             }
             parts = {name: [line for job in jobs for line in job.result()] for name, jobs in many.items()}
