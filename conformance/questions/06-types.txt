@@ -657,3 +657,107 @@ select j, f from Note order by n
 [-0.0, 0.0]
 [[-0.0], null]
 [-0.0, null]
+
+=== A type before a quoted literal
+why: Every value here is written with its type, and gives the same thing back. 09:30 in a zone ten hours ahead is 23:30 the day before in UTC. `Date` works too, because type words ignore case.
+reading: typed-literals
+--- schema
+create table Note (day date)
+--- rows
+table Note day
+a ["2026-01-02"]
+--- ask
+select date '2026-12-31' as d, time '09:30:00' as t, timestamp '2027-01-01T09:30:00+10:00' as ts, bytes '00FF' as b, json '{"a": [1, null]}' as j, uuid '019b0000-0000-7000-8000-000000000001' as u from Note
+--- answer
+{"d": "date", "t": "time", "ts": "timestamp", "b": "bytes", "j": "json", "u": "id"}
+["2026-12-31", "09:30:00", "2026-12-31T23:30:00Z", "00ff", {"a": [1, null]}, "019b0000-0000-7000-8000-000000000001"]
+--- ask
+select Date '2026-01-10' > DATE '2026-01-09' as later, time '09:30:00' = '09:30:00' as same, day < date '2026-01-10' as before from Note
+--- answer
+{"later": "boolean", "same": "boolean", "before": "boolean"}
+[true, true, true]
+--- ask
+select count(*) as n from Note where day = date '2026-01-02' and bytes '00ff' > '00'
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select max(date '2026-12-31') as latest, list(date '2026-12-30' from Note) as all_of_them from Note
+--- answer
+{"latest": "date", "all_of_them": "list(date)"}
+["2026-12-31", ["2026-12-30"]]
+
+=== A type before a literal that doesn't fit
+why: The first five aren't real values. JSON can't hold a bare null. The rest mix two types, or put a type that isn't one of the six words, so the word is read as a field.
+reading: typed-literals
+--- schema
+create table Note (day date, note text)
+--- rows
+table Note day note
+a ["2026-01-02", "2026-01-02"]
+--- ask
+select date '2026-02-30' as d from Note
+--- refuse bad_value
+--- ask
+select time '9:30' as t from Note
+--- refuse bad_value
+--- ask
+select timestamp '2026-01-01T09:30:00' as t from Note
+--- refuse bad_value
+--- ask
+select bytes '0f0' as b from Note
+--- refuse bad_value
+--- ask
+select uuid '1' as u from Note
+--- refuse bad_value
+--- ask
+select json 'null' as j from Note
+--- refuse bad_value
+--- ask
+select day = time '09:30:00' as x from Note
+--- refuse type_mismatch
+--- ask
+select note = date '2026-01-02' as x from Note
+--- refuse type_mismatch
+--- ask
+select json '1' = json '1' as x from Note
+--- refuse type_mismatch
+--- ask
+select text 'x' as t from Note
+--- refuse syntax
+--- ask
+select int '5' as t from Note
+--- refuse syntax
+--- ask
+select date $d as t from Note
+--- params
+{"d": "2026-01-02"}
+--- refuse syntax
+--- ask
+select date as t from Note
+--- refuse unknown_field
+
+=== A starting value with its type in front
+why: Each field starts with what's written. The words are also names of fields here, and only a quoted literal after one makes it a type.
+reading: typed-literals
+--- schema
+create table Log (n int, date date default date '2026-12-31', time time default time '09:30:00.5', timestamp timestamp default timestamp '2026-12-31T00:00:00Z', bytes bytes default bytes '00ff', json json default json '[1]')
+--- rows
+table Log n date time timestamp bytes json
+a [1, "2026-01-01", "00:00:00", "2026-01-01T00:00:00Z", "01", {}]
+--- ask
+insert into Log set n = 2
+--- changed 1
+--- after
++ Log {"n": 2, "date": "2026-12-31", "time": "09:30:00.5", "timestamp": "2026-12-31T00:00:00Z", "bytes": "00ff", "json": [1]}
+--- ask
+select n from Log where date = date '2026-12-31' and time > time '00:00:00' and bytes = bytes '00ff' and timestamp = timestamp '2026-12-31T00:00:00Z'
+--- answer
+{"n": "int"}
+[2]
+--- ask
+create table T (d date default time '09:30:00')
+--- refuse bad_rule
+--- ask
+create table T (d date default date 'soon')
+--- refuse bad_rule

@@ -65,6 +65,8 @@ class Case:
 
 def write(tree):
     match tree:
+        case t.Literal(kind=kind) if kind in t.TYPED:
+            return f"{kind} {quote(tree.value)}"
         case t.Literal():
             return {"number": str, "text": quote, "boolean": lambda v: str(v).lower(), "null": lambda v: "null"}[tree.kind](tree.value)
         case t.Param():
@@ -75,6 +77,8 @@ def write(tree):
             return f"{inside(tree.base, 8)}.{tree.name}"
         case t.Star():
             return "*"
+        case t.Negative(value=t.Literal(kind="number", value=digits)) if not digits.startswith("-"):
+            return f"- ({digits})"      # `- 1` is only a number.
         case t.Negative():
             return f"- {inside(tree.value, 8)}"
         case t.Not():
@@ -118,7 +122,7 @@ def write(tree):
             return f"delete {'one ' if tree.one else ''}from {tree.table} where {write(tree.where)}"
         case t.Create():
             parts = [*map(write, tree.fields), *(f"unique ({', '.join(n)})" for n, _ in tree.uniques),
-                     *(f"index ({', '.join(n)})" for n, _ in tree.indexes), *(f"check ({write(c)})" for c, _ in tree.checks),
+                     *(f"check ({write(c)})" for c, _ in tree.checks),
                      *map(write, tree.ends)]
             return f"create table {tree.table} ({', '.join(parts)})"
         case t.NewField():
@@ -205,6 +209,11 @@ NUMBERS, ORDERED = ("int", "decimal"), ("int", "decimal", "float", "text", "bool
                                         "bytes", "id")
 
 
+def too_long(value):
+    """Whether a number has more digits than a request can hold. A parameter still can."""
+    return len(str(value).strip("-").replace(".", "").lstrip("0")) > 28
+
+
 def lit(kind, value):
     return t.Literal(0, 0, kind, value)
 
@@ -264,7 +273,7 @@ class Maker:
         names = self.rng.sample(["Shop", "Trip", "Person", "Note", "Item"], self.rng.randint(1, 4))
         made, ways = [], iter(self.rng.sample(["ways", "notes", "trips", "friends", "kids", "marks", "uses", "seen"], 8))
         for i, table in enumerate(names):
-            words = self.rng.sample(["name", "kind", "cost", "size", "order", "note", "day", "flag", "rate", "price", "end"], self.rng.randint(1, 5))
+            words = self.rng.sample(["name", "kind", "cost", "size", "order", "note", "day", "flag", "rate", "price", "end", "limit", "group", "one"], self.rng.randint(1, 5))
             fields = [self.scalar_field(w) for w in words]
             for w in self.rng.sample(["shop", "parent", "owner", "about"], self.pick([0, 1, 1, 2])):
                 targets = self.rng.sample(names[:i + 1], 2 if i and self.chance(0.12) else 1)
@@ -289,7 +298,7 @@ class Maker:
                         rules = () if beside else checks
                     if self.chance(0.15):
                         uniques = ((("src", "dst"), 0),)
-            made.append(t.Create(0, 0, table, 0, tuple(fields), uniques, (), rules, ends))
+            made.append(t.Create(0, 0, table, 0, tuple(fields), uniques, rules, ends))
         return tuple(made)
 
     def cost_check(self):
@@ -320,13 +329,13 @@ class Maker:
 
     def scalar_field(self, word):
         usual = {"name": ["text"], "kind": ["enum"], "cost": ["int"], "size": ["int"], "order": ["int"], "day": ["date"],
-                 "flag": ["boolean"], "rate": ["float"], "price": ["decimal"]}
-        kind = self.pick(usual.get(word, []) * 3 + ["int", "text", "decimal", "float", "timestamp", "time", "bytes", "json", "date"])
+                 "flag": ["boolean"], "rate": ["float"], "price": ["decimal"], "limit": ["int"], "one": ["boolean"], "group": ["enum"]}
+        kind = self.pick(usual.get(word, []) * 3 + ["int", "text", "decimal", "float", "timestamp", "time", "bytes", "json", "date", "enum", "boolean"])
         details = {"decimal": (self.pick("0122234"), 0), "enum": self.pick([(("open", 0), ("paid", 0), ("done", 0)), (("b", 0), ("a", 0))])}.get(kind, ())
         checks = ()
         if kind == "int" and self.chance(0.2):
             checks = ((t.Compare(0, 0, self.pick([">=", ">", "!="]), name(word), lit("number", "-4")), 0),)
-        default = self.starting_value(kind, details) if self.chance(0.2) else None
+        default = self.starting_value(kind, details) if self.chance(0.3) else None
         return self.new_field(word, kind, details, self.chance(0.4), kind in ("int", "text") and self.chance(0.08), default, checks)
 
     def starting_value(self, kind, details):
@@ -338,8 +347,9 @@ class Maker:
         value = self.value((kind, int(details[0]) if details else ()))
         if kind in ("int", "decimal"):
             huge = "." not in str(value) and abs(int(value)) >= 2**63       # A whole number in the text has to fit an int.
-            return lit("number", "7" if huge else str(value))
-        return lit("boolean", value) if kind == "boolean" else lit("text", json.dumps(value) if kind == "json" else value)
+            return lit("number", "7" if huge or too_long(value) else str(value))
+        return lit("boolean", value) if kind == "boolean" else lit(kind if kind in t.TYPED and self.chance(0.3) else "text",
+                                                                json.dumps(value) if kind == "json" else value)
 
     def some_rows(self, create):
         table, found = self.model[create.table], []
@@ -452,15 +462,17 @@ class Maker:
         if value is None:
             return lit("text", row_id(999))
         written = word in ("int", "decimal", "boolean", "float") and (word != "float" or value == round(value, 3) and abs(value) < 1e6)
-        if word == "json" or self.chance(0.25) or not written and word in ("int", "decimal", "float"):
+        if word == "json" or self.chance(0.25) or word == "decimal" and too_long(value) or not written and word in ("int", "decimal", "float"):
             return self.param(value)
         if word == "boolean":
             return lit("boolean", value)
         if word in ("int", "decimal"):
             return lit("number", str(value))
         if word == "float":
-            return lit("number", self.pick([f"{value + 0.0:.2f}", str(int(value)) if value == int(value) else f"{value:.3f}"]))
-        return lit("text", value)
+            return lit("number", self.pick([f"{value + 0.0:.2f}", str(int(value)) if value == int(value) else f"{value:.3f}",
+                                            f"{value + 0.0:.3e}".replace("e+0", self.pick(["e", "E+", "e0"]))]))
+        typed = {"id": "uuid", "row": "uuid"}.get(word, word)       # A reference to several tables can't meet either form.
+        return lit(typed if typed in t.TYPED and self.chance(0.3) else "text", value)
 
     def param(self, value):
         word = f"p{len(self.params) + 1}"
@@ -1185,6 +1197,8 @@ def features(case):
                     found.add("order by in a list")
                 if x.small and x.small.limit:
                     found.add("limit in a list")
+            elif isinstance(x, t.Literal) and (x.kind in t.TYPED or x.kind == "number" and "e" in x.value.lower()):
+                found.add(f"{x.kind} '…'" if x.kind in t.TYPED else "an exponent")
             elif isinstance(x, t.Name) and x.name in ("nodes", "edges", "first", "last"):
                 found.add(x.name)
             elif isinstance(x, (t.Param, t.Dot, t.IsNull, t.Not, t.Logic, t.Arithmetic, t.Negative)):

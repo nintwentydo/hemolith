@@ -24,14 +24,17 @@ Someone building an app would run into these before the rest. The tables further
 | `whole-request-first` | Reads the whole request, then checks every name and type in it, then runs it. A mistake in the last statement beats a failure in the first. |
 | `any-one-error` | A request can break two rules at once. Any of them can be the one that's reported, but a mistake in its words, names or types beats a failure while it runs. The questions avoid it, so none depends on this. |
 | `plain-names` | A name is an ASCII letter or `_`, then letters, digits or `_`. |
-| `reserved` | These can't name a table, field, way back or alias: `select from where group having limit offset as and or not is null true false distinct all asc desc by one set unique check index between`. `order` can, because the worked examples have a field called `order`. |
+| `reserved` | Nothing can be called one of these 19 words, in any mix of capitals: `select from where having and or not is null true false as distinct all between unique check constraint references`. Every other word can be a name, such as `order`, `limit`, `group` or `index`. The error is `reserved_name`, or `syntax` where the word could start something else, such as a unique rule. |
+| `name-length` | A name has at most 63 letters. That goes for every name in a request, aliases and parameters too. |
 | `builtin-case` | Function, graph source and type names ignore case, like keywords. |
 | `not-equal` | Only `!=`. `<>` is refused. |
 | `no-chains` | Comparisons don't chain. `1 < x < 5` and `a = b is null` need brackets or `and`. |
-| `smallest-int` | `-` straight before a number is part of the number, so the smallest `int` can be written. `default - 5` is fine too. |
-| `number-forms` | `12` is an `int` and `12.50` is a `decimal(2)`. No `.5`, `5.` or `1e3`. |
+| `smallest-int` | `-` before a number is part of the number, so the smallest `int` can be written. A space between them changes nothing. |
+| `number-forms` | `12` is an `int`, `12.50` is a `decimal(2)` and `1e3` is a `float`. No `.5`, `5.` or zeros in front, such as `007`. |
+| `literal-digits` | A decimal in a request has at most 28 digits, not counting zeros in front, and at most 28 after the point. A few values with 29 digits fit too, but only as a parameter. |
+| `typed-literals` | A type can go before a quoted literal: `date '2026-12-31'`, and the same for `time`, `timestamp`, `bytes`, `json` and `uuid`, which is the ID of a row. It's for places with nothing to take a type from. A plain quoted literal still works everywhere else. |
 | `syntax-or-unsupported` | Text that doesn't fit the grammar is `syntax`, including `in`, `like`, `join` and `select *`. `unsupported` is for things that fit the grammar and are left out on purpose. |
-| `deep-nesting` | More than 100 levels of nesting is refused with `too_deep`. A chain of more than 100 dots counts too. It never crashes. |
+| `deep-nesting` | An expression can be 128 levels deep, and more is refused with `too_deep`. A field, parameter or literal is one level. Each `+ - * /`, comparison, `is null`, `not`, minus sign and function adds one to the deepest thing in it, so `1 + 1 + 1` is three. A run of `and`, or a run of `or`, adds one however long it is. Brackets, commas and dots add none, but at most 128 brackets, functions, `not`s and minus signs can be open at once. |
 
 ## Tables
 
@@ -40,7 +43,9 @@ Someone building an app would run into these before the rest. The tables further
 | `delete-words` | `on delete restrict`, `on delete cascade` and `on delete set null`, as in SQL. `restrict` is the default. |
 | `default-words` | `default` and then a literal, or `now()` on a `timestamp`. `now()` works nowhere else, and gives one moment for the whole request. |
 | `type-words` | `text boolean bytes json int float date time timestamp`, `decimal(2)` and `enum('open', 'paid')`. `decimal` has to say its places, 0 to 28. |
-| `table-rules` | After the fields, or between them: `unique (a, b)`, `index (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. |
+| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. |
+| `index-words` | `create index on Order (customer, placed)`, on its own and after its table. It can have a name before `on`, which no other index has. A table can't have the same index twice, and an index can't use `id`. It never changes an answer. |
+| `choice-length` | One choice of an enum has at most 255 bytes, all on one line, with no control characters. |
 | `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |
 | `row-id` | Every row has a field called `id`. You can read it, compare it, sort by it and set it in an insert. Nothing can change it. Two tables can use the same ID, so comparing the IDs of rows in different tables is refused (`type_mismatch`). |
 | `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |

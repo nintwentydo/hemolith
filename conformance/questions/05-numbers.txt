@@ -615,7 +615,9 @@ create table Fine (d decimal(28))
 table Fine d
 a ["7.9228162514264337593543950335"]
 --- ask
-select d, -d as low, d = 7.9228162514264337593543950335 as same from Fine
+select d, -d as low, d = $d as same from Fine
+--- params
+{"d": "7.9228162514264337593543950335"}
 --- answer
 {"d": "decimal(28)", "low": "decimal(28)", "same": "boolean"}
 ["7.9228162514264337593543950335", "-7.9228162514264337593543950335", true]
@@ -754,3 +756,44 @@ select n from Thing where d = $x
 --- params
 {"x": "1."}
 --- refuse bad_value
+
+=== How many digits a written decimal can have
+why: 28 digits is the most, and so is 28 after the point. Zeros in front don't count, and zeros at the end do. The two with 29 digits are small enough to keep, so a parameter can carry them. 12345678901234567890123456785 is less than 2^96, which is 79228162514264337593543950336.
+reading: literal-digits
+--- schema
+create table Fine (d decimal(28) optional, tenths decimal(1) optional)
+--- rows
+table Fine d tenths
+a ["0.0000000000000000000000000001", null]
+--- ask
+select d = 0.0000000000000000000000000001 as tiny, 1.000000000000000000000000000 as one, -123456789012345678901234567.8 as low from Fine
+--- answer
+{"tiny": "boolean", "one": "decimal(27)", "low": "decimal(1)"}
+[true, "1.000000000000000000000000000", "-123456789012345678901234567.8"]
+--- ask
+select 1.0000000000000000000000000000 as x from Fine
+--- refuse bad_value
+--- ask
+select 0.00000000000000000000000000001 as x from Fine
+--- refuse bad_value
+--- ask
+select 1234567890123456789012345678.5 as x from Fine
+--- refuse bad_value
+--- ask
+update Fine set tenths = 1234567890123456789012345678.5 where true
+--- refuse bad_value
+--- ask
+update Fine set tenths = $t where true
+--- params
+{"t": "1234567890123456789012345678.5"}
+--- changed 1
+--- after
+~ a {"tenths": "1234567890123456789012345678.5"}
+--- ask
+select 9223372036854775808 as x from Fine
+--- refuse bad_value
+--- ask
+select 9223372036854775808.0 as x from Fine
+--- answer
+{"x": "decimal(1)"}
+["9223372036854775808.0"]

@@ -36,13 +36,34 @@ class Readings(Case):
         self.table("syntax", "create table Café (n int)", "create table A (é int)", "create table 1a (n int)", "create table A (a-b int)")
 
     def test_reserved(self):
-        words = ("select from where group having limit offset as and or not is null true false distinct all asc desc by one set "
-                 "unique check index between").split()
-        for word in words:
-            self.table("reserved_name", f"create table A ({word} int)", f"create table {word} (n int)", f"create table A (n int, up references A optional inverse {word})")
-            self.refuses("reserved_name", f"select number from Item as {word}")
-        self.table(None, "create table order (order int, up references order optional inverse from1)")
-        self.works("select order.name from Person as order")
+        starts = ("from", "between", "unique", "check", "constraint")       # These start a rule or the ends of a table.
+        words = ("select from where having and or not is null true false as distinct all between unique check constraint "
+                 "references").split()
+        self.assertEqual(len(words), 19)
+        for word in [*words, *(w.upper() for w in words)]:
+            self.table("syntax" if word.lower() in starts else "reserved_name", f"create table A ({word} int)")
+            self.table("reserved_name", f"create table {word} (n int)", f"create table A (n int, up references A optional inverse {word})",
+                       f"create table A (n int); create index {word} on A (n)")
+            self.refuses("reserved_name", f"select number from Item as {word}", f"select number as {word} from Item")
+        for word in "group order by limit offset asc desc one set index update insert into delete create table on to count list exists date paths".split():
+            self.works(f"create table {word} ({word} int, up references {word} optional inverse {word}s, unique ({word}, up)); create index {word} on {word} ({word})")
+            self.works(f"insert into {word} set {word} = 1; insert into {word} set {word} = 2, up = one({word} where {word} = 1)", 2)
+            self.works(f"update {word} set {word} = 3 where {word} = 2; update one {word} set {word} = 4 where {word} = 3", 2)
+            self.gives(f"select {word}, up.{word} as {word}2, count({word}s) as n from {word} as {word}1 where {word} is not null group by {word}1 "
+                       f"order by {word} desc", [[4, 1, 0], [1, None, 1]])
+            self.gives(f"select {word} from {word} order by {word} asc limit 1 offset 1", [[4]])
+            self.gives(f"select list({word} from {word}s order by {word} desc limit 1) as {word}, count({word}s as a where a.{word} = 4) as n from {word} where {word} = 1", [[[4], 1]])
+            self.gives(f"select {word}, count(*) as n from {word} group by {word} having {word} > 1 order by {word} limit 5", [[4, 1]])
+            self.works(f"delete one from {word} where {word} = 4", 1)
+
+    def test_name_length(self):
+        fine, long = "n" * 63, "n" * 64
+        self.table(None, f"create table {fine} ({fine} int, up references {fine} optional inverse u{fine[1:]}); create index {fine} on {fine} ({fine})")
+        self.gives(f"select {fine}.number as {fine} from Item as {fine} where ${fine} = {fine}.number", [[1]], **{fine: 1})
+        self.table("long_name", f"create table {long} (n int)", f"create table A ({long} int)", f"create table A (up references A optional inverse {long})",
+                   f"create table A (n int); create index {long} on A (n)")
+        self.refuses("long_name", f"select number as {long} from Item", f"select number from Item as {long}", f"select {long} from Item")
+        self.refuses("long_name", f"select number from Item where number = ${long}", **{long: 1})
 
     def test_builtin_case(self):
         self.table(None, "CREATE TABLE A (b INT, c Decimal(2), d ENUM('x'), at TimeStamp DEFAULT NOW())")
@@ -62,15 +83,36 @@ class Readings(Case):
 
     def test_smallest_int(self):
         self.gives("select -9223372036854775808 as a from Item limit 1", [["-9223372036854775808"]], ["int"])
-        self.refuses("bad_value", "select 9223372036854775808 as a from Item", "select - 9223372036854775808 as a from Item")
+        self.gives("select - 9223372036854775808 as a from Item limit 1", [["-9223372036854775808"]], ["int"])
+        self.refuses("bad_value", "select 9223372036854775808 as a from Item", "select -9223372036854775809 as a from Item")
         self.works("create table Low (t text, n int default - 5, d decimal(2) default - 1.50, "
                    "f float default -0.5, m int default -9223372036854775808)")
         self.works("insert into Low set t = 'x'", 1)
         self.gives("select n, d, f, m from Low", [[-5, "-1.50", -0.5, "-9223372036854775808"]])
 
     def test_number_forms(self):
-        self.gives("select 12 as a, 12.50 as b from Item limit 1", [[12, "12.50"]], ["int", "decimal(2)"])
-        self.refuses("syntax", *(f"select {n} as a from Item" for n in (".5", "5.", "1e3", "1.5e3", "0x1")))
+        self.gives("select 12 as a, 12.50 as b, 1.5E3 as c, -2e-1 as d, 0e5 as e, 1e03 as f from Item limit 1", [[12, "12.50", 1500.0, -0.2, 0.0, 1000.0]],
+                   ["int", "decimal(2)", "float", "float", "float", "float"])
+        self.refuses("syntax", *(f"select {n} as a from Item" for n in (".5", "5.", "1e", "1e+", "0x1", "007", "00", "00.5", "-007", "01e3")),
+                     "select number from Item limit 03", "select hops from paths(Road, 01)")
+        self.refuses("bad_value", *(f"select {n} as a from Item" for n in ("1e400", "-1e400", "1e-400")))
+        self.gives("select number from Item where rate = 1e-1", [[1]])
+        self.refuses("type_mismatch", "select number from Item where qty = 1e0", "select price + 1e0 as a from Item")
+
+    def test_literal_digits(self):
+        self.gives(f"select 0.{'0' * 27}1 as a, 1.{'0' * 27} as b, -{'9' * 27}.9 as c from Item limit 1", [[f"0.{'0' * 27}1", f"1.{'0' * 27}", f"-{'9' * 27}.9"]])
+        self.refuses("bad_value", *(f"select {n} as a from Item" for n in (f"1.{'0' * 28}", f"0.{'0' * 28}1", f"0.{'0' * 29}", f"1{'0' * 27}.5", f"1{'0' * 28}.0")))
+        self.gives("select $n + 0.0 as a from Item limit 1", [["1" + "0" * 27 + ".5"]], n="1" + "0" * 27 + ".5")
+
+    def test_typed_literals(self):
+        self.gives("select date '2026-12-31' as a, TIME '09:30:00' as b, timestamp '2026-12-31T09:30:00Z' as c, bytes '00FF' as d, json '[1]' as e, "
+                   f"uuid '{ANA.upper()}' as f from Item limit 1", [["2026-12-31", "09:30:00", "2026-12-31T09:30:00Z", "00ff", [1], ANA]],
+                   ["date", "time", "timestamp", "bytes", "json", "id"])
+        self.gives(f"select number from Item where due = date '2026-01-31' and raw = bytes '00ff' and customer = uuid '{BO}' and customer.id = uuid '{BO}'", [[3]])
+        self.refuses("bad_value", *(f"select {w} 'x' as a from Item" for w in ("date", "time", "timestamp", "bytes", "json", "uuid")), "select json 'null' as a from Item")
+        self.refuses("type_mismatch", "select due = time '09:30:00' as a from Item", "select status = date '2026-01-01' as a from Item",
+                     f"select number from Item where about = uuid '{ANA}'", f"select number from Item where status = uuid '{ANA}'")
+        self.refuses("syntax", *(f"select {w} 'x' as a from Item" for w in ("text", "int", "decimal", "float", "boolean", "id", "enum")), "select date $n as a from Item")
 
     def test_syntax_or_unsupported(self):
         self.refuses("syntax", "select number from Item where number in (1)", "select number from Item where status like 'o'",
@@ -78,15 +120,27 @@ class Readings(Case):
         self.refuses("unsupported", "select about.title from Item", "select now() as a from Item")
 
     def test_deep_nesting(self):
-        def nest(n):
-            return f"select number from Item where {'(' * n}true{')' * n}"
-        self.works(nest(90))
-        self.refuses("too_deep", nest(101), nest(20_000), f"select {'- ' * 5000}1 as a from Item", f"select number from Item where {'not ' * 5000}true",
-                     f"select number from Item where {'exists(Item where ' * 500}true{')' * 500}")
-        # 100 dots are fine, and 101 aren't. Brackets don't start a chain that never ends.
-        self.gives(f"select {'boss.' * 100}name from Customer", [[None]] * 3)
-        self.refuses("too_deep", f"select {'boss.' * 101}name from Customer", f"select {'boss.' * 9000}name from Customer",
-                     f"select number from Item where exists({'customer.' * 101}items)")
+        def edge(deep, most, **params):
+            """The most that works, and one more."""
+            self.works(deep(most), **params)
+            self.refuses("too_deep", deep(most + 1), deep(20 * most), **params)
+        edge(lambda n: f"select number from Item where {'(' * n}true{')' * n}", 128)
+        for sign in "+-*/":
+            edge(lambda n: f"select number {sign} {f' {sign} '.join(['1'] * (n - 1))} as a from Item", 128)
+        edge(lambda n: f"select {'- ' * n}number as a from Item", 127)
+        edge(lambda n: f"select {'- ' * n}1 as a from Item", 128)       # The last minus is part of the 1.
+        edge(lambda n: f"select number from Item where {'not ' * n}flag", 127)
+        edge(lambda n: f"select number from Item where {'not ' * n}number = 1", 126)
+        edge(lambda n: f"select number from Item where {'(not ' * n}flag{')' * n}", 64)
+        edge(lambda n: f"select number from Item where ({' + '.join(['1'] * n)}) is null", 127)
+        edge(lambda n: f"select number from Item where exists(Post where {' + '.join(['1'] * n)} = 1)", 126)
+        edge(lambda n: f"select sum({' + '.join(['1'] * n)}) as a from Item", 127)
+        edge(lambda n: f"select list(title from Post order by {'- ' * n}one(Item where number = 1).number) as a from Item", 124)
+        for word in ("and", "or"):      # A long run is one level. Changing between them isn't.
+            self.works(f"select number from Item where {f' {word} '.join(['flag'] * 9000)}")
+        edge(lambda n: f"select number from Item where {'(' * (n - 1)}flag{''.join(f' {w} flag)' for w in (['and', 'or'] * n)[:n - 1])} and flag", 127)
+        # Dots add nothing, however many there are.
+        self.gives(f"select {'boss.' * 1000}name from Customer", [[None]] * 3)
 
     # Tables
 
@@ -113,10 +167,29 @@ class Readings(Case):
         self.table("bad_rule", "create table A (a decimal(29))")
 
     def test_table_rules(self):
-        self.table(None, "create table A (a int, unique (a, b), b int, index (a, b), check (a < b))",
+        self.table(None, "create table A (a int, unique (a, b), b int, check (a < b))",
                    LEFT + "create table B (a references A, from a to b, b references A)",
                    LEFT + "create table B (a references A, between a and b, b references A)")
         self.table("bad_ends", LEFT + "create table B (a references A, b references A, from a to b, between a and b)")
+        self.table("bad_rule", "create table A (a int unique, unique (a))", "create table A (a int, b int, unique (a, b), unique (b, a))",
+                   "create table A (a int check (a > 1), check ((a>1)))", "create table A (a int, unique (id))", "create table A (a int, unique (a, id))")
+        self.table(None, "create table A (a int unique, b int, unique (a, b), check (a > 1), check (1 < a))")
+
+    def test_index_words(self):
+        table = "create table A (a int, b int, c json); create table B (a int); "
+        self.table(None, table + "create index on A (a); create index on A (a, b); create index on A (b, a); create index on B (a); CREATE INDEX x ON A (b)")
+        self.table("duplicate_name", table + "create index x on A (a); create index x on B (a)")
+        self.table("bad_rule", table + "create index on A (a); create index x on A (a)", table + "create index on A (a, a)", table + "create index on A (c)",
+                   table + "create index on A (id)")
+        self.table("syntax", "create table A (a int, index (a))", table + "create index A (a)", table + "create index on A")
+        self.table("unknown_table", "create index on A (a); create table A (a int)")
+        self.table("unknown_field", table + "create index on A (d)")
+        self.works("create index on Item (qty); insert into Item set number = 9, customer = one(Customer where email = 'cy'), price = 1, qty = 1", 1)
+        self.refuses("bad_rule", "create index on Item (qty)")
+
+    def test_choice_length(self):
+        self.table(None, f"create table A (a enum('{'é' * 127}x', ''))")
+        self.table("bad_rule", f"create table A (a enum('{'é' * 128}'))", "create table A (a enum('a\nb'))", "create table A (a enum('a\x7fb'))")
 
     def test_later_tables(self):
         self.works("create table Hen (first_egg references Egg optional inverse layer, n int); create table Egg (hen references Hen optional inverse eggs)")
@@ -209,8 +282,9 @@ class Readings(Case):
 
     def test_decimal_size(self):
         big = 2**96 - 1
-        self.gives(f"select {str(big)[:-2]}.{str(big)[-2:]} as a from Item limit 1", [[f"{str(big)[:-2]}.{str(big)[-2:]}"]], ["decimal(2)"])
-        self.refuses("number_overflow", f"select {str(big)[:-2]}.{str(big)[-2:]} + 0.01 as a from Item")
+        most = f"{str(big)[:-2]}.{str(big)[-2:]}"
+        self.gives("select $n + 0.00 as a from Item limit 1", [[most]], ["decimal(2)"], n=most)
+        self.refuses("number_overflow", "select $n + 0.01 as a from Item", n=most)
 
     def test_decimal_places(self):
         self.gives("select 1.5 + 1.25 as a, 1.25 - 1 as b, 1.5 * 1.25 as c, 5.00 / 2 as d from Item limit 1",

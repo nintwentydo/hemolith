@@ -472,3 +472,38 @@ insert into Place set id = '019b0000-0000-7000-b000-00000000000a', name = 'x'
 --- changed 1
 --- after
 + Place {"id": "019b0000-0000-7000-b000-00000000000a", "name": "x"}
+
+=== An ID with its type in front
+why: IDs are written out here, because a label can't go inside a request. A typed ID can be the ID of a row in any table. It isn't text, so the name can't meet it.
+reading: typed-literals
+--- schema
+create table Place (name text);
+create table Trip (n int, place references Place)
+--- rows
+table Place name
+table Trip n place
+--- ask
+insert into Place set id = uuid '019b0000-0000-7000-8000-00000000000a', name = 'Perth';
+insert into Trip set n = 1, place = uuid '019B0000-0000-7000-8000-00000000000A';
+insert into Trip set n = 2, place = '019b0000-0000-7000-8000-00000000000a';
+select n from Trip where place = uuid '019b0000-0000-7000-8000-00000000000a' and place.id = uuid '019b0000-0000-7000-8000-00000000000a' order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- changed 3
+--- after
++ Place {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Perth"}
++ Trip {"n": 1, "place": "019b0000-0000-7000-8000-00000000000a"}
++ Trip {"n": 2, "place": "019b0000-0000-7000-8000-00000000000a"}
+--- ask
+select uuid '019b0000-0000-7000-8000-00000000000a' = uuid '019b0000-0000-7000-8000-00000000000b' as same from Place
+--- answer
+{"same": "boolean"}
+[false]
+--- ask
+select name from Place where name = uuid '019b0000-0000-7000-8000-00000000000a'
+--- refuse type_mismatch
+--- ask
+select name from Place where id = uuid 'Perth'
+--- refuse bad_value

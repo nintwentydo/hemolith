@@ -157,7 +157,7 @@ class Data:
 def add_tables(schema, text, only_tables=False):
     """Adds the tables a request makes, so the runner knows the type of each field."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, t.Create) or only_tables]
+        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex)) or only_tables]
         Checker(schema, {}, text).request(made)
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None
