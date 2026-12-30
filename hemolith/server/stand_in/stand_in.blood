@@ -22,6 +22,7 @@
 /// | `parameters` | a row for each parameter: its name, and `text to match` if it was plain text, or its type |
 /// | `who` | the name of the user who's asking |
 /// | `rows N` | N rows of six fields |
+/// | `rows N MS` | N rows, then a wait before the answer ends |
 /// | `slowly N MS` | N rows, one at a time, with a pause after each |
 /// | `fail after N` | N rows, then an error. It's the error alone if they fit in the first piece. |
 /// | `lists` | lists inside lists |
@@ -37,6 +38,7 @@
 /// | `clash N` | finishes its answer, then can't save it |
 /// | `flush N MS HOW` | adds N, as slowly as a disk that takes MS to save it. If HOW is `fails`, nobody knows whether it was saved. It was. |
 /// | `full` | finds that the disk is full |
+/// | `unsure` | says that it's busy, and that nobody knows whether anything was changed |
 /// | `undo MS` | waits until something stops it, and then can't undo what it did |
 /// | `open N WHEN` | leaves a row unfinished, and notices `early`, or only once it has added N |
 /// | `pad N BYTES` | adds N, and gives that much text |
@@ -58,7 +60,8 @@
 /// | `upkeep MS MESSAGE` | the same, and from now on it takes MS, and fails with MESSAGE if there is one |
 ///
 /// When it has stopped, it adds what it saw of upkeep to USERS_FILE.upkeep: how many calls, how many of them were
-/// on another thread or at the same time as one before, and how many queries ended after the last one began.
+/// on another thread or at the same time as one before, and how many queries ended after the last one began. Then it
+/// says how many queries ran.
 namespace stand_in
 
 priv const MS: u64 = 1_000_000
@@ -98,7 +101,7 @@ priv fn start()
     })
     let served = provide { StandIn(kept) } { try hemolith.server.serve(settings) }
     // In a file, because this can't wait for whatever reads the log.
-    let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)}\n" }
+    let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)} runs=${k.runs.load(.Acquire)}\n" }
     let noted = try add_line("$path.upkeep", saw)
     std.sync.Shared.release_with(move kept) { move k =>
         let Kept { users, names, book, upkeep, .. } = move k
@@ -296,7 +299,10 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         let name = kept.with() { k => k.names.with() { mut known => name_of(known, work.by) } }
         one_text(mut answer, "name", name)?
     }
-    else if first == "rows" { for i in 0..number(words, 1)? { push_order(mut answer, i)?; tell(send(mut answer))? } }
+    else if first == "rows" {
+        for i in 0..number(words, 1)? { push_order(mut answer, i)?; tell(send(mut answer))? }
+        if words.len() > 2 { pause(number(words, 2)?, mut answer, send)? }
+    }
     else if first == "slowly" {
         for i in 0..number(words, 1)? { push_order(mut answer, i)?; pause(number(words, 2)?, mut answer, send)? }
     }
@@ -343,6 +349,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     }
     else if first == "flush" { return flush(kept, work, words, mut answer, send)? }
     else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
+    else if first == "unsure" { fail hemolith.wire.Error.new(.Busy, "unsure", "The stand-in is too busy to know whether this happened.").with_maybe_done() }
     else if first == "undo" {
         let stopped = try pause(number(words, 1)?, mut answer, send)
         fail hemolith.wire.Error.new(.Broken, "not_undone", "The stand-in can't undo this. Nobody knows whether it happened, and send ${if stopped.is_ok() { "didn't stop" } else { "stopped" }} it.").with_maybe_done()
@@ -397,7 +404,7 @@ priv fn has_replies(first: str) -> bool { first == "add" || first == "fill" || f
 
 /// Whether a query changes something, or would if it worked.
 priv fn changes(first: str) -> bool {
-    has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "full" || first == "empty"
+    has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "unsure" || first == "full" || first == "empty"
         || first == "damage" || first == "role" || first == "revoke" || first == "user" || first == "remove"
 }
 
