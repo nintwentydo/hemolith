@@ -15,8 +15,11 @@ enum Op {
 
 struct Script { ops: Vec<Op>, write: Option<hemolith.run.WriteKey>, is_kept: bool }
 
-/// Runs a request, and says everything that it was told. True if it was saved.
-priv fn play(script: Script) -> (str, bool) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ReadError, hemolith.run.ChangeError } {
+/// What a script came to. `slow` is the place of a structure change that these tables won't do yet, and then nothing is kept.
+struct Played { said: str, is_saved: bool, slow: Option<u64> }
+
+/// Runs a request, and says everything that it was told.
+priv fn play(script: Script) -> Played needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ReadError, hemolith.run.ChangeError } {
     let out = ""
     let known = hemolith.run.Structure.unknown()
     hemolith.run.Rows.structure(mut known)?
@@ -24,10 +27,11 @@ priv fn play(script: Script) -> (str, bool) needs { hemolith.run.Rows, hemolith.
     if script.write is .Some(write) {
         let earlier = hemolith.run.Changes.earlier(write)?
         out.push("earlier $earlier\n")
-        if earlier != hemolith.run.Earlier.New { hemolith.run.Changes.undo(); return (out, false) }
+        if earlier != hemolith.run.Earlier.New { hemolith.run.Changes.undo(); return Played { said: out, is_saved: false, slow: .None } }
     }
+    let at: u64 = 0
     let done = try {
-        for op in script.ops { play_one(op, mut known, mut out)? }
+        for op in script.ops { play_one(op, mut known, mut out)?; at += 1 }
         if script.is_kept {
             let reply: Option<hemolith.run.SavedReply> = if script.write is .Some(write) { .Some(hemolith.run.SavedReply { write, reply: std.bytes.of_str(out) }) } else { .None }
             hemolith.run.Changes.finish(reply)?
@@ -36,21 +40,28 @@ priv fn play(script: Script) -> (str, bool) needs { hemolith.run.Rows, hemolith.
     match done {
         .Ok(_) => {
             if !script.is_kept { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? }
-            (out, script.is_kept)
+            Played { said: out, is_saved: script.is_kept, slow: .None }
         },
         .Err(e) => {
             out.push("refused $e\n")
             hemolith.run.Changes.undo()
+            if e is .Failed(why) {
+                if why.code == "change_needs_every_row" { hemolith.run.Changes.settle()?; return Played { said: out, is_saved: false, slow: .Some(at) } }
+            }
             if script.write is .Some(write) {
                 let kept = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: std.bytes.of_str(out) })?
                 out.push("kept $kept\n")
             } else { hemolith.run.Changes.settle()? }
-            (out, false)
+            Played { said: out, is_saved: false, slow: .None }
         },
     }
 }
 
 priv fn play_one(op: Op, mut known: hemolith.run.Structure, mut out: str) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    // A change that was left out can have been the one that made the table.
+    if op is .Insert { table, .. } | .Update { table, .. } | .Delete { table, .. } { if known.schema.table_named(table).is_none() { out.push("no such table\n"); return } }
+    // Whoever calls the services promises that each value fits its field.
+    if op is .Insert { table, row, .. } | .Update { table, row, .. } { if !fits(known.schema, table, row) { out.push("it doesn't fit\n"); return } }
     match op {
         .Insert { table, id, row } => { let _ = put_row(known.schema, table, id, row)?; out.push("in\n") },
         .Update { table, id, row } => {
@@ -75,6 +86,21 @@ priv fn play_one(op: Op, mut known: hemolith.run.Structure, mut out: str) needs 
         },
         .Look(seed) => look(known.schema, Dice { state: seed }, mut out) catch { e => fail read_refusal(e) },
     }
+}
+
+/// Whether a row can go in a table: nothing it needs is missing, and each reference points to a table that it can.
+priv fn fits(schema: hemolith.schema.Schema, table: str, row: [(str, hemolith.value.Value)]) -> bool {
+    let .Some(t) = schema.table_named(table) else { return false }
+    for f in t.fields {
+        let is_given = false
+        for i in 0..row.len() {
+            if row[i].0 != f.name { continue }
+            is_given = true
+            if row[i].1 is .Reference(to) { if f.kind is .Reference(targets) { if !targets.contains(to.table) { return false } } }
+        }
+        if !is_given && !f.optional { return false }
+    }
+    true
 }
 
 /// Every row there is, by table and number, with the end of its ID.
@@ -226,10 +252,44 @@ priv fn any_values(t: hemolith.schema.Table, made: [Named], own: u64, mut d: Dic
     given
 }
 
-priv fn any_script(schema: hemolith.schema.Schema, made: [Named], mut new: Vec<Named>, mut d: Dice, mut next_id: u64, mut next_write: u64) -> Script {
+priv fn any_script(first: hemolith.schema.Schema, made: [Named], mut new: Vec<Named>, mut d: Dice, mut next_id: u64, mut next_write: u64, mut next_name: u64) -> Script {
     let ops: Vec<Op> = []
     let all = made.to_vec()
-    for _ in 0..1 + d.pick(4) {
+    // As it is at each point of the script, if every change works.
+    let schema = first.clone()
+    for _ in 0..1 + d.pick(5) {
+        if d.chance(30) {
+            let t = schema.tables()[d.pick(schema.tables().len())]
+            let awaited: Option<Named> = .None
+            match d.pick(5) {
+                // Nothing to look at when the change needs every row.
+                0 | 1 => ops.push(.Delete { table: t.name.clone(), ids: [x.id for x in all if x.table == t.number], most: 60 }),
+                // Something that a row of this table could point at goes just before.
+                2 | 3 => {
+                    if any_near(t, schema, mut d) is .Some(near) {
+                        let rows = [x.id for x in all if x.table == near]
+                        if !rows.is_empty() { ops.push(.Delete { table: name_in(schema, near), ids: [rows[d.pick(rows.len())], rows[d.pick(rows.len())]], most: 40 }) }
+                    }
+                },
+                // A row of this table is left waiting for one that comes after.
+                _ => {
+                    if any_near(t, schema, mut d) is .Some(near) {
+                        next_id += 2
+                        awaited = .Some(Named { table: near, id: next_id })
+                        let row = any_values(t, all, next_id - 1, mut d)
+                        for f in t.fields { if f.kind is .Reference(targets) { if targets.contains(near) { row.retain { x => x.0 != f.name }; row.push((f.name.clone(), ref_to(near, next_id))) } } }
+                        ops.push(.Insert { table: t.name.clone(), id: next_id - 1, row })
+                        for x in [Named { table: t.number, id: next_id - 1 }, Named { table: near, id: next_id }] { new.push(x); all.push(x) }
+                    }
+                },
+            }
+            let changes = if d.chance(70) { any_change_to(schema, t, mut d, mut next_name) } else { any_change(schema, mut d, mut next_name) }
+            if (try hemolith.schema.apply(schema, changes, 777)) is .Ok(a) { schema = a.schema.clone() }
+            ops.push(.Restructure(changes))
+            if awaited is .Some(x) {
+                if schema.table(x.table) is .Some(to) { if d.chance(80) { ops.push(.Insert { table: to.name.clone(), id: x.id, row: any_values(to, all, x.id, mut d) }) } }
+            }
+        }
         let t = schema.tables()[d.pick(schema.tables().len())]
         let rows = [x.id for x in all if x.table == t.number]
         match d.pick(20) {
@@ -256,9 +316,16 @@ priv fn any_script(schema: hemolith.schema.Schema, made: [Named], mut new: Vec<N
     Script { ops, write, is_kept: d.chance(90) }
 }
 
-priv fn play_in_memory(store: hemolith.run.MemoryStore, script: Script) -> (str, bool) fails { hemolith.run.ReadError, hemolith.run.ChangeError } { provide { hemolith.run.Tables.InMemory(store) } { play(script)? } }
+/// A table that this one has a reference to, or `.None` if it has none.
+priv fn any_near(t: hemolith.schema.Table, schema: hemolith.schema.Schema, mut d: Dice) -> Option<u32> {
+    let near: Vec<u32> = []
+    for f in t.fields { if f.kind is .Reference(targets) { for x in targets { if schema.table(x).is_some() { near.push(x) } } } }
+    if near.is_empty() { .None } else { .Some(near[d.pick(near.len())]) }
+}
 
-priv fn play_here(mut s: Session, script: Script) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
+priv fn play_in_memory(store: hemolith.run.MemoryStore, script: Script) -> Played fails { hemolith.run.ReadError, hemolith.run.ChangeError } { provide { hemolith.run.Tables.InMemory(store) } { play(script)? } }
+
+priv fn play_here(mut s: Session, script: Script) -> Played needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
     let m = s.start()?
     defer m.close()
     provide { Tables.Stored(m) } { play(script)? }
@@ -285,30 +352,39 @@ test "compare: random requests give the same answers as the tables in memory" (s
         defer hemolith.run.MemoryStore.release(move store)
         let d = Dice { state: seed * 104_729 + 5 }
         let made: Vec<Named> = []
-        let (next_id, next_write): (u64, u64) = (0, 0)
-        let (saved, refused_ones): (u64, u64) = (0, 0)
+        let (next_id, next_write, next_name): (u64, u64, u64) = (0, 0, 0)
+        let (saved, refused_ones, slow, reshaped): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        let before: Vec<(u64, u64, u64)> = []
         let first = Script { ops: [.Restructure(many_shapes())], write: .None, is_kept: true }
         for round in 0u64..5 {
             let db = open("/db", small())?
             defer db.close()
             let s = db.open_session()?
             defer s.close()
-            if round == 0 { same(play_here(mut s, first)?.0, play_in_memory(store, first)?.0) }
+            if round == 0 { same(play_here(mut s, first)?.said, play_in_memory(store, first)?.said) } else { assert fingerprint(mut s)? == before }
             for _ in 0u64..30 {
                 let new: Vec<Named> = []
-                let script = any_script(store.schema(), made, mut new, mut d, mut next_id, mut next_write)
-                let (here, is_saved) = play_here(mut s, script)?
-                same(here, play_in_memory(store, script)?.0)
+                let script = any_script(store.schema(), made, mut new, mut d, mut next_id, mut next_write, mut next_name)
+                let here = play_here(mut s, script)?
+                while here.slow is .Some(at) {
+                    // The tables in memory would do it, so both go without it.
+                    slow += 1
+                    let _ = script.ops.remove(at)?
+                    here = play_here(mut s, script)?
+                }
+                same(here.said, play_in_memory(store, script)?.said)
                 check_all_is_well(mut s)?
-                if is_saved { saved += 1 } else { refused_ones += 1 }
+                if here.is_saved { saved += 1 } else { refused_ones += 1 }
+                if here.is_saved && here.said.contains("restructured") { reshaped += 1 }
                 // Mostly rows that are there, and now and then one that's gone or never was.
                 made = [x for x in made if d.chance(4)]
                 for x in new { if d.chance(4) { made.push(x) } }
                 for x in live_rows(store)? { made.push(x) }
             }
             let whole = Script { ops: [.Look(round)], write: .None, is_kept: false }
-            same(play_here(mut s, whole)?.0, play_in_memory(store, whole)?.0)
+            same(play_here(mut s, whole)?.said, play_in_memory(store, whole)?.said)
+            before = fingerprint(mut s)?
         }
-        assert saved > 80 && refused_ones > 20
+        assert saved > 40 && refused_ones > 20 && reshaped > 10 && slow > 0
     }
 }
