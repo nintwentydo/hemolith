@@ -11,7 +11,6 @@ Usage: hostile.py [--driver PATH] [--only WORDS]
 import argparse
 import base64
 import json
-import os
 import re
 import socket
 import subprocess
@@ -71,11 +70,12 @@ class Peer:
 class Server:
     """Follows `steps`, one for each request, and then the last one again. A step that gives back True keeps the connection."""
 
-    def __init__(self, *steps, whole=True):
+    def __init__(self, *steps, whole=True, host="127.0.0.1"):
         self.steps, self.whole, self.seen, self.began, self.lock = steps, whole, [], 0, threading.Lock()
         self.accepted = 0
-        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener = socket.create_server((host, 0), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
         self.port = self.listener.getsockname()[1]
+        self.address = f"[{host}]:{self.port}" if ":" in host else f"{host}:{self.port}"
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -139,6 +139,53 @@ def nameless(status, body):
     return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n" % (status, len(body)) + body
 
 
+def together(n):
+    """Replies once this many requests are waiting, so they have to be on connections of their own."""
+    barrier = threading.Barrier(n, timeout=20)
+
+    def step(p):
+        barrier.wait()
+        p.reply(DONE)
+        return True
+    return step
+
+
+def in_two(head, body, first):
+    """A reply that comes in two parts, with its end in the second."""
+    def step(p):
+        p.send(head.replace(b"NAME", p.id) + body[:first])
+        time.sleep(0.03)
+        p.send(body[first:])
+        return True
+    return step
+
+
+def checks_login(p):
+    login = base64.b64encode(b"ann:" + PASSWORD.encode())
+    right = b"Authorization: Basic " + login + b"\r\n" in p.seen[-1][3] + b"\r\n"
+    p.reply(DONE) if right else p.reply(BAD_LOGIN, 401)
+
+
+def slowly(p):
+    time.sleep(1)
+    p.reply(DONE)
+
+
+# --- What can come between two requests
+
+def pause(seconds):
+    return lambda run: time.sleep(seconds)
+
+
+def answered(n):
+    """Waits until this many requests have their answer."""
+    def step(run):
+        until = time.monotonic() + 20
+        while len(run.lines) < n and time.monotonic() < until:
+            time.sleep(0.005)
+    return step
+
+
 SENT_LATE = threading.Event()
 
 
@@ -166,8 +213,8 @@ def write(text="add 1", **more):
     return {"do": "write", "request": {"database": "shop", "query": text, **more}}
 
 
-def read(do="read"):
-    return {"do": do, "request": {"database": "shop", "query": "select n"}}
+def read(do="read", more={}, **request):
+    return {"do": do, "request": {"database": "shop", "query": "select n", **request}, **more}
 
 
 def big_write():
@@ -202,6 +249,25 @@ def connections(n):
     return check
 
 
+def says(*words):
+    def check(run):
+        for got in run.said:
+            for w in words:
+                assert w in got["message"], f"it didn't say {w!r}: {got['message']}"
+    return check
+
+
+def rows(n):
+    def check(run):
+        got = [s["answer"]["rows"] for s in run.said if "rows" in s.get("answer", {})]
+        assert got and {len(r) for r in got} == {n}, f"it gave {[len(r) for r in got]} rows"
+    return check
+
+
+def nothing_sent(run):
+    assert not run.server.seen, "something was sent"
+
+
 def within(low, high):
     def check(run):
         assert low <= run.seconds <= high, f"it took {run.seconds:.2f} seconds"
@@ -221,14 +287,34 @@ def gap(low, high, after=0):
     return check
 
 
-def rows_before(run):
-    got = run.said[0].get("rows_before", 0)
-    assert 0 < got <= 20_000, f"rows_before was {got}"
+def rows_before(low, high):
+    def check(run):
+        got = run.said[0].get("rows_before", 0)
+        assert low <= got <= high, f"it gave {got} rows before it failed"
+    return check
 
 
 NINE = b'{"changed":9,"complete":true}'
 SETTLED = b'{"error":{"code":"taken","message":"Taken.","settled":true,"maybe_done":false}}'
 ONE = "tries=1"
+ROWS = b'{"columns":[{"name":"t","type":"text"}],"rows":[["a"]],"changed":0,"complete":true}'
+
+
+def error(settled, maybe_done, code="odd"):
+    return json.dumps({"error": {"code": code, "message": "Odd.", "settled": settled, "maybe_done": maybe_done}}).encode()
+
+
+def long_answer(end):
+    """An answer of 65,600 bytes, just over what's held before the first rows are given."""
+    start = b'{"columns":[{"name":"t","type":"text"}],"rows":['
+    row = b'["%s"]' % (b"a" * 100)
+    n = (65_600 - len(start) - len(end)) // (len(row) + 1)
+    body = start + b",".join([row] * n)
+    return body + b" " * (65_600 - len(body) - len(end)) + end
+
+
+NO_END, FAILED = long_answer(b'],"changed":0}'), long_answer(b'],"error":{"code":"broke","message":"It broke.","settled":false,"maybe_done":false}}')
+SIZED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 65600\r\n\r\n"
 OK = reply(DONE)
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
 
@@ -256,13 +342,15 @@ CASES = [
     ("a row that never ends", Server(endless(CHUNKED, b"%x\r\n" % 65536 + (COLUMNS + b'[1,"').ljust(65536, b"a") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("columns that never end", Server(endless(CHUNKED, b'10000\r\n{"columns":['.ljust(65543, b" ") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "answer_too_big")),
+    ("an answer just over the limit", Server(in_two(b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 3000001\r\n\r\n", ROWS + b" " * (3_000_001 - len(ROWS)), 2_999_000)), [read()], ["most_answer_bytes=3000000"], ends("no_answer", "answer_too_big", 1)),
     ("an error that never ends", Server(endless(CHUNKED.replace(b"200", b"400"), b"10000\r\n" + b" " * 65536 + b"\r\n")), [write()], [ONE], ends("unknown", "bad_answer")),
     ("bytes left after a reply", Server(reply(DONE + b"HTTP/1.1 200 OK\r\n", length=len(DONE))), [write(), write()], [ONE], both(ends("worked"), connections(2))),
-    ("a late reply that nobody asked for", Server(then_nameless(200, NINE), OK), [write(), SENT_LATE, write()], [ONE], both(ends("worked"), changed(1), connections(2))),
+    ("a late reply that nobody asked for", Server(then_nameless(200, NINE), OK), [write(), lambda run: SENT_LATE.wait(20), write()], [ONE], both(ends("worked"), changed(1), connections(2))),
     # These come in place of the reply to the second write, which has happened.
     ("a reply with no name", Server(OK, raw(nameless(200, NINE)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal with no name on a used connection", Server(OK, raw(nameless(400, SETTLED)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal with no name on a new connection", Server(raw(nameless(400, BAD_LOGIN))), [write()], [], ends("refused", "bad_login", 1)),
+    ("a server at an IPv6 address", Server(checks_login, host="::1"), [write()], [ONE], ends("worked")),
     ("a server that closes", Server(reply(DONE, extra=b"Connection: close\r\n")), [write(), write()], [ONE], both(ends("worked"), connections(2))),
     ("a server that keeps a connection open", Server(OK), [write(), write()], [ONE], both(ends("worked"), connections(1))),
     ("a reply to another request", Server(raw(b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nHemolith-Request: x-1\r\n\r\n" + DONE), OK), [write()], [], both(ends("worked", tries=2), connections(2), same_bytes)),
@@ -273,6 +361,10 @@ CASES = [
     ("a 504 every time", Server(reply(b"", 504)), [write()], ["tries=3"], both(ends("unknown", tries=3), same_bytes)),
     ("an error that says maybe_done", Server(reply(b'{"error":{"code":"broken","message":"Broken.","settled":false,"maybe_done":true}}', 500)), [write()], [], ends("unknown", "broken", 1)),
     ("an error without its marks", Server(reply(b'{"error":{"code":"odd","message":"Odd."}}', 400)), [write()], [], ends("unknown", "odd", 1)),
+    # Any 500 on a write means that nobody knows, whatever else it says.
+    ("a 500 that says nothing happened", Server(reply(error(False, False), 500)), [write()], [], ends("unknown", "odd", 1)),
+    ("a 500 that says it's settled", Server(reply(error(True, False), 500)), [write()], [], ends("unknown", "odd", 1)),
+    ("a code that never means nothing happened", Server(reply(error(False, False, "saved_without_answer"), 409)), [write()], [], ends("unknown", "saved_without_answer", 1)),
     ("settled after nobody knows", Server(hang_up, reply(SETTLED, 409)), [write()], [], ends("refused", "taken", 2)),
     ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "too_busy", 2)),
     ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "too_busy", 3)),
@@ -280,25 +372,55 @@ CASES = [
     ("a bad login", Server(reply(BAD_LOGIN, 401)), [write()], [], ends("refused", "bad_login", 1)),
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 10))),
     ("a kept connection that dies", Server(OK, hang_up, OK), [write(), write()], ["first_wait_ms=20000", "longest_wait_ms=20000"], both(ends("worked"), gap(0, 9, 1))),
-    ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000", "tries=1000"], both(ends("unknown", "no_reply_in_time"), within(0.7, 15))),
+    ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000", "time_limit_ms=200", "tries=1000"], both(ends("unknown", "no_reply_in_time"), within(0.7, 15))),
     ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.4, 15))),
     ("a read that nobody answers", Server(hang_up), [read()], ["tries=3"], ends("no_answer", "lost_connection", 3)),
-    ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before)),
+    # The end is already here, so nothing may come out before it's been looked at.
+    ("an end that was never said, and came with the rows", Server(in_two(SIZED, NO_END, 60_000), reply(ROWS)), [read("read_each")], [], both(ends("worked", tries=2), rows(1), connections(2))),
+    ("an error that came with the rows", Server(in_two(CHUNKED, b"10040\r\n" + FAILED + b"\r\n0\r\n\r\n", 60_000)), [read("read_each")], [], both(ends("refused", "broke", 1), rows_before(0, 0))),
+    ("stopping at a row of an answer that's already gone wrong", Server(in_two(SIZED, NO_END, 60_000)), [read("read_each", {"stop_after": 1})], [ONE], both(ends("no_answer", "bad_answer"), rows_before(0, 0))),
+    ("stopping early", Server(cut_rows, OK), [read("read_each", {"stop_after": 3}), write()], [ONE], both(ends("worked"), rows(3), connections(2))),
+    ("a change that answers a read", Server(reply(DONE)), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
+    ("a type from a later version", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("money(2)"))),
+    ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("money(2)"))),
+    ("a read with a write ID", Server(reply(ROWS)), [read(write_id=OLD_ID), read("read_each", write_id=OLD_ID)], [], both(ends("refused", "not_a_read", 0), nothing_sent)),
+    # Kept connections
+    ("a connection that's been kept too long", Server(OK), [write(), answered(1), pause(0.5), write()], ["idle_ms=100"], both(ends("worked"), connections(2))),
+    ("more connections than it may keep", Server(together(4)), [write()] * 4 + [answered(4)] + [write()] * 4, ["threads=4", "idle_connections=1"], both(ends("worked"), connections(7))),
+    ("one dead connection means the others are too", Server(*[together(2)] * 2, hang_up, OK), [write(), write(), answered(2), write()], ["threads=2"], both(ends("worked"), connections(3))),
+    ("a request that may take longer than everything else", Server(slowly), [write(time_limit_ms=60_000)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], ends("worked")),
+    ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before(1, 20_000))),
 ]
+
+
+def watch(process, seconds):
+    """Waits for a program to end, and gives back the most memory it had, in MB. It's killed when the time is up."""
+    # What `wait4` says is no good for this, because it counts what this script had when it started the program.
+    most, until = 0, time.monotonic() + seconds
+    while process.poll() is None:
+        try:
+            found = re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{process.pid}/status").read_text())
+            most = max(most, int(found[1]) if found else 0)
+        except OSError:
+            pass
+        if time.monotonic() > until:
+            process.kill()
+        time.sleep(0.003)
+    return most / 1024
 
 
 class Run:
     def __init__(self, driver, folder, case):
         self.name, self.server, asks, settings, check = case
         password = Path(folder) / f"{id(self)}"
-        password.write_text(PASSWORD + "\n")
-        # An event among them has to happen before the next one is asked.
+        password.write_bytes(PASSWORD.encode() + b"\r\n")
+        # Anything else among them is something to wait for.
         steps, asks = asks, [ask for ask in asks if isinstance(ask, dict)]
         started = time.monotonic()
-        process = subprocess.Popen([driver, f"127.0.0.1:{self.server.port}", "ann", str(password), "first_wait_ms=20", *settings],
+        process = subprocess.Popen([driver, self.server.address, "ann", str(password), "first_wait_ms=20", *settings],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        said, wrong = {}, {}
-        readers = [threading.Thread(target=lambda d, f: d.update(x=f.read()), args=a) for a in ((said, process.stdout), (wrong, process.stderr))]
+        self.lines, wrong = [], {}
+        readers = [threading.Thread(target=lambda: self.lines.extend(process.stdout)), threading.Thread(target=lambda: wrong.update(x=process.stderr.read()))]
         for r in readers:
             r.start()
         for i, step in enumerate(steps):
@@ -306,24 +428,19 @@ class Run:
                 process.stdin.write((json.dumps({"id": i, **step}) + "\n").encode())
                 process.stdin.flush()
             else:
-                step.wait(20)
+                step(self)
         process.stdin.close()
-        killer = threading.Timer(20, process.kill)
-        killer.start()
-        # `wait4` says how much memory it ever had.
-        _, status, used = os.wait4(process.pid, 0)
-        killer.cancel()
-        process.returncode = os.waitstatus_to_exitcode(status)
+        self.megabytes = watch(process, 20)
+        self.seconds = time.monotonic() - started
         for r in readers:
             r.join()
-        self.seconds, self.megabytes = time.monotonic() - started, used.ru_maxrss / 1024
-        everything = said["x"] + wrong["x"]
+        everything = b"".join(self.lines) + wrong["x"]
         self.problem = ""
         try:
             assert process.returncode == 0, f"the driver ended with {process.returncode}: {wrong['x'].decode()[-600:]}"
             for secret in (PASSWORD.encode(), base64.b64encode(b"ann:" + PASSWORD.encode())):
                 assert secret not in everything, "the password is in what it wrote"
-            self.said = [json.loads(line) for line in said["x"].splitlines()]
+            self.said = [json.loads(line) for line in self.lines]
             assert len(self.said) == len(asks), f"{len(self.said)} lines came back"
             for i in range(len(self.said)):
                 if "unknown" == self.said[i]["outcome"] and asks[i]["do"].startswith("read"):

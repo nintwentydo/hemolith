@@ -188,10 +188,11 @@ if ended is .Err(e) && e.can_ask_again() {
 | `incomplete_answer` | The connection closed part way through the reply. |
 | `no_reply_in_time` | The reply didn't come, or didn't end, in time. |
 | `bad_answer` | What came back wasn't from Hemolith. It's often a proxy's own error page. |
+| `unknown_column_type` | The answer has a type of column that this version doesn't know. A newer one may. |
 | `wrong_reply` | The reply was to another request, or didn't say which one it was to. |
 | `answer_too_big` | The answer is over `most_answer_bytes`. Use `read_each`. |
 | `not_a_read` | `read` got something that doesn't only read. Nothing was sent. |
-| `bad_settings` | A setting is empty or out of range. |
+| `bad_settings` | A setting is empty or out of range, or `total_ms` is too short for one try. |
 | `bad_address` | The address isn't an IP address or a host name. |
 | `unprotected_address` | The address isn't this machine. |
 | `no_randomness` | The machine gave no random numbers, so there was no ID. Nothing was sent. |
@@ -208,7 +209,7 @@ Only `user`, `password` and `database` have to be there.
 | `extra_wait_ms` | 5,000 | How much longer than that to wait for the reply |
 | `connect_ms` | 5,000 | How long to wait for a connection. Looking up a name isn't part of it. |
 | `tries` | 6 | The most times to send one request |
-| `total_ms` | 60,000 | The most time for all of them |
+| `total_ms` | 60,000 | The most time for all of them. It has to be at least `time_limit_ms` and `extra_wait_ms` together. |
 | `first_wait_ms`, `longest_wait_ms` | 50, 2,000 | The waits between tries. Each is twice the one before. |
 | `most_answer_bytes` | 67,108,864 | The biggest answer that `read` holds |
 | `idle_connections`, `idle_ms` | 8, 30,000 | How many open connections to keep, and for how long |

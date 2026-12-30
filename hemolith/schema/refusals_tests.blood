@@ -76,8 +76,9 @@ priv fn code_of(r: Result<Applied, Error>) -> str {
 }
 
 /// What a list of changes to the shop is refused with: the code, which change, and the message.
-priv fn refusal(changes: [Change]) -> str fails { Error } {
-    let s = shop()?
+priv fn refusal(changes: [Change]) -> str fails { Error } { refusal_in(shop()?, changes) }
+
+priv fn refusal_in(s: Schema, changes: [Change]) -> str {
     match (try apply(s, changes, 0)) {
         .Ok(_) => "allowed",
         .Err(e) => {
@@ -116,9 +117,42 @@ test "an enum type can't have a built-in type's name" {
         // Nothing else reads as a type, so tables and fields can still have these names.
         assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
-    for word in ["texts", "integer", "Status2", "optional"] {
+    for word in ["texts", "Status2", "concurrently"] {
         assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "allowed"
     }
+}
+
+test "a type or an index can't have a name the query language reads as something else" {
+    // Its printed structure couldn't be loaded.
+    for word in ["integer", "uuid", "optional", "by", "key", "String"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "reserved_name 0: The query language reads $word as something else there, so an enum type can't be called that."
+        assert refusal([.RenameType { name: "Status", to: word.clone() }])?.starts_with("reserved_name 0")
+        // Tables, fields and indexes still can.
+        let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: word.clone() }] }
+        assert refusal([table(word, [field(word, .Int)]), .CreateIndex { table: word.clone(), index }])? == "allowed"
+    }
+    for word in ["concurrently", "Concurrently"] {
+        let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: "number" }] }
+        assert refusal([.CreateIndex { table: "Shipment", index }])? == "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        assert refusal([table(word, [field(word, .Int)])])? == "allowed"
+    }
+}
+
+test "nothing on a table can be called id" {
+    // Every row has one already, so a query couldn't say which it meant.
+    let message = "Every row already has an id, so no field of T can be called that."
+    assert refusal([table("T", [field("a", .Int), field("id", .Int)])])? == "field_taken 0: $message"
+    assert refusal([.AddField { table: "Shipment", field: optional("id", .Text) }])?.starts_with("field_taken 0: Every row")
+    assert refusal([.RenameField { table: "Shipment", field: "number", to: "id" }])?.starts_with("field_taken 0: Every row")
+    assert refusal([.SetInverse { table: "Shipment", field: "origin", inverse: .Some("id") }])?
+        == "inverse_taken all: Shipment.origin can't be called id from Warehouse, because Warehouse already has that name."
+    assert refusal([near(.Some("id"))])?.starts_with("inverse_taken")
+    // Capitals make it another name. Tables, rules and indexes don't share names with fields.
+    assert refusal([table("id", [field("ID", .Int), field("Id", .Int), field("id_2", .Int)])])? == "allowed"
+    assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("id"), text: "cost > 1" } }])? == "allowed"
+    let s = shop()?
+    s.tables[1].fields[0].name = "id"
+    assert why_not_loaded(s)? == "field_taken id"
 }
 
 test "names that clash are refused" {
@@ -179,13 +213,16 @@ test "ends have to be two different references that are required" {
         ends: .Some(.Between { a: "a", b: "b" }),
     })
     assert refusal([mixed])?.starts_with("ends_differ")
-    // The same tables in another order are still the same tables.
+    // An end is always a row of one table, whichever way the link goes.
+    let several = "end_several_tables all: Shipment.origin can't be an end, because it can point to more than one table."
+    assert refusal([to("origin", .Reference(["Warehouse", "Shipment"]))])? == several
+    assert refusal([to("destination", .Reference(["Shipment", "Warehouse"]))])?.starts_with("end_several_tables")
     let same: Change = .CreateTable(NewTable {
         name: "T",
-        fields: [field("a", .Reference(["Warehouse", "Shipment"])), field("b", .Reference(["Shipment", "Warehouse"]))],
+        fields: [field("a", .Reference(["Warehouse", "Shipment"])), field("b", .Reference(["Warehouse", "Shipment"]))],
         ends: .Some(.Between { a: "a", b: "b" }),
     })
-    assert refusal([same])? == "allowed"
+    assert refusal([same])?.starts_with("end_several_tables")
 }
 
 test "a rule on one end of a link that goes both ways is refused" {
@@ -193,6 +230,81 @@ test "a rule on one end of a link that goes both ways is refused" {
     assert refusal([knows(["year", "b"])])?.starts_with("one_end_unique")
     assert refusal([knows(["year"])])? == "allowed"
     assert refusal([knows(["b", "year", "a"])])? == "allowed"
+}
+
+/// Links between warehouses that go both ways, and what each warehouse calls the ones at the other end.
+priv fn near(inverse: Option<str>) -> Change {
+    .CreateTable(NewTable {
+        name: "Near",
+        fields: [field("a", .Reference(["Warehouse"])), field("b", .Reference(["Warehouse"])), field("km", .Int)],
+        ends: .Some(.Between { a: "a", b: "b", inverse: inverse.clone() }),
+    })
+}
+
+test "a link that goes both ways has one inverse for the pair" {
+    let s = apply(shop()?, [near(.Some("neighbours"))], 0)?.schema
+    let .Some(warehouse) = s.table_named("Warehouse") else { assert false; return }
+    let .Some(link) = s.table_named("Near") else { assert false; return }
+    // It isn't a field, because the rows can be found through either one.
+    assert s.inverse(warehouse.number, "neighbours") == .Some(.Pair { table: link.number, a: 0, b: 1 })
+    assert s.inverse(link.number, "neighbours").is_none() && s.inverse(warehouse.number, "Neighbours").is_none()
+    let .Some(shipment) = s.table_named("Shipment") else { assert false; return }
+    assert s.inverse(warehouse.number, "arrivals") == .Some(.Field(Link { table: shipment.number, slot: 2 }))
+
+    // The name is one of the warehouse's, so nothing else there can have it.
+    let taken = "inverse_taken all: Near can't be called name from Warehouse, because Warehouse already has that name."
+    assert refusal([near(.Some("name"))])? == taken
+    assert refusal([near(.Some("arrivals"))])?.starts_with("inverse_taken all: Near can't be called arrivals")
+    assert refusal([near(.Some("near")), .AddField { table: "Warehouse", field: optional("near", .Int) }])?.starts_with("inverse_taken")
+    assert refusal([near(.Some("near")), .SetInverse { table: "Shipment", field: "origin", inverse: .Some("near") }])?.starts_with("inverse_taken")
+    assert refusal([near(.Some("near")), .RenameTable { table: "Near", to: "Far" }, near(.Some("near"))])?.starts_with("inverse_taken")
+    assert refusal([near(.Some("km"))])? == "allowed"
+    assert refusal([near(.Some("not"))])?.starts_with("reserved_name") && refusal([near(.Some("a b"))])?.starts_with("bad_name")
+    assert refusal([near(.Some(""))])?.starts_with("bad_name")
+
+    // Renamed, taken away, and gone with the ends or the table. Each leaves the name free.
+    let was: Change = .AddField { table: "Warehouse", field: optional("neighbours", .Int) }
+    let list: Vec<Change> = [.SetPairInverse { table: "Near", inverse: .Some("close") }, was.clone()]
+    let renamed = apply(s, list, 0)?
+    assert renamed.steps.is_empty() && renamed.schema.inverse(warehouse.number, "close") == .Some(.Pair { table: link.number, a: 0, b: 1 })
+    list = [.SetPairInverse { table: "Near", inverse: .None }, was.clone()]
+    assert apply(s, list, 0)?.schema.inverse(warehouse.number, "neighbours").is_none()
+    list = [.SetEnds { table: "Near", ends: .None }, was.clone()]
+    assert (try apply(s, list, 0)).is_ok()
+    list = [.DropTable("Near"), was.clone()]
+    assert (try apply(s, list, 0)).is_ok()
+    list = [was]
+    assert (try apply(s, list, 0)).is_err()
+    // An end can move to a new slot after it's named, and that keeps the name.
+    let either = table("Trip", [field("a", .Reference(["Shipment", "Warehouse"])), field("b", .Reference(["Shipment", "Warehouse"]))])
+    let trips = apply(shop()?, [either], 0)?.schema
+    list = [
+        .SetEnds { table: "Trip", ends: .Some(.Between { a: "a", b: "b", inverse: .Some("stops") }) },
+        .SetType { table: "Trip", field: "a", kind: .Reference(["Warehouse"]) },
+        .SetType { table: "Trip", field: "b", kind: .Reference(["Warehouse"]) },
+    ]
+    let narrower = apply(trips, list, 0)?.schema
+    let .Some(trip) = narrower.table_named("Trip") else { assert false; return }
+    assert narrower.inverse(warehouse.number, "stops") == .Some(.Pair { table: trip.number, a: 2, b: 3 })
+    assert narrower.inverse(shipment.number, "stops").is_none()
+}
+
+test "a link that goes both ways can't have an inverse on one field" {
+    // It would show only the links that were saved that way round.
+    let own: Change = .SetInverse { table: "Near", field: "a", inverse: .Some("out") }
+    assert refusal([near(.None), own.clone()])? == "end_inverse all: Near goes both ways, so an inverse of a would miss the links saved the other way round. Name the pair instead: between a and b inverse out."
+    assert refusal([near(.Some("near")), own.clone()])?.ends_with("Name the pair instead: between a and b inverse near.")
+    assert refusal([near(.None), .SetInverse { table: "Near", field: "b", inverse: .Some("back") }])?.starts_with("end_inverse")
+    let both: NewEnds = .Between { a: "origin", b: "destination" }
+    assert refusal([.SetEnds { table: "Shipment", ends: .Some(both) }])?.ends_with("between origin and destination inverse departures.")
+    // It's fine on a one-way link, and on a field that isn't an end.
+    assert refusal([near(.None), own, .SetEnds { table: "Near", ends: one_way("a", "b") }])? == "allowed"
+    assert refusal([near(.None), .AddField { table: "Near", field: NewField { name: "via", kind: .Reference(["Warehouse"]), inverse: .Some("stops") } }])? == "allowed"
+    // Only a pair has a name like this.
+    let named: Change = .SetPairInverse { table: "Shipment", inverse: .Some("x") }
+    assert refusal([named])? == "not_both_ways 0: Shipment doesn't go both ways, so it has no pair to name. An inverse goes on a reference field."
+    assert refusal([.SetPairInverse { table: "Warehouse", inverse: .None }])?.starts_with("not_both_ways 0")
+    assert refusal([.SetPairInverse { table: "Nearr", inverse: .None }])?.starts_with("unknown_table 0")
 }
 
 test "delete rules and inverses are only for references" {
@@ -215,7 +327,11 @@ test "a default has to fit its field exactly" {
     assert refusal([one(.Decimal(3), .Int(5))])? == "allowed"
     // People write a float as 0.5.
     assert refusal([one(.Float, half.clone())])? == "allowed"
-    assert refusal([one(.Date, .Text("2026-12-30"))])?.starts_with("bad_default")
+    // Text in quotes takes the type of the field, except for numbers and booleans.
+    assert refusal([one(.Date, .Text("2026-12-30"))])? == "allowed"
+    assert refusal([one(.Date, .Text("2026-02-30"))])?.starts_with("bad_default")
+    assert refusal([one(.Json, .Text("null"))])?
+        == "default_not_allowed 0: T.a can't have that default. Leave the default out, and mark the field optional if it can be missing."
     assert refusal([one(.Choices(["x", "y"]), .Text("z"))])? == "unknown_choice 0: 'z' isn't one of the choices for T.a."
     assert refusal([one(.Reference(["Warehouse"]), .Missing)])?.starts_with("default_not_allowed")
     // JSON that isn't JSON never gets this far, because `read_json` is the only way to make one.
@@ -464,9 +580,14 @@ test "each change says what it needs doing to saved rows" {
     assert work_for([.CreateIndex { table: "Shipment", index: index(["number"]) }])? == "0 Shipment build index; "
     assert work_for([.SetEnds { table: "Shipment", ends: .None }])? == ""
     // Going both ways changes what "the same pair" means, so its rule is built again.
+    // The ends can't keep names of their own then.
     let both: NewEnds = .Between { a: "origin", b: "destination" }
-    assert work_for([.AddUnique { table: "Shipment", unique: unique(["destination", "origin"]) }, .SetEnds { table: "Shipment", ends: .Some(both) }])?
-        == "1 Shipment build unique; "
+    assert work_for([
+        .SetInverse { table: "Shipment", field: "origin", inverse: .None },
+        .SetInverse { table: "Shipment", field: "destination", inverse: .None },
+        .AddUnique { table: "Shipment", unique: unique(["destination", "origin"]) },
+        .SetEnds { table: "Shipment", ends: .Some(both) },
+    ])? == "3 Shipment build unique; "
     assert work_for([.AddChoice { of: .Named("Status"), choice: "lost" }])? == ""
     assert work_for([.RenameChoice { of: .Named("Status"), choice: "sent", to: "gone" }])? == ""
     assert work_for([.DropChoice { of: .Named("Status"), choice: "sent" }])? == "0 Shipment check rows; "
@@ -602,7 +723,7 @@ test "a table made by hand can't cause a crash" {
     assert (try hemolith.value.push_row(mut out, 1, t.slots(), nothing)) is .Err(e) && e.kind is .TooManyFields
     t.fields = []
     assert t.slots().is_empty() && t.field(0).is_none()
-    t.ends = .Some(.Between { a: 9, b: 9 })
+    t.ends = .Some(.Between { a: 9, b: 9, inverse: .Some("") })
     u.fields = [9, 9, 9]
     assert t.either_way(u) == .Some((2, 2))
     u.fields = []

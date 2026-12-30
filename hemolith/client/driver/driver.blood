@@ -13,7 +13,8 @@
 ///
 /// `do` is `read`, `read_each`, `write` or `structure`, and `request` is one as in `hemolith/wire/README.md`. The settings are
 /// the whole numbers in `hemolith.client.Settings`, and `threads`. With more than one thread, lines can come
-/// back in any order.
+/// back in any order. With `read_each`, `"stop_after":3` beside `do` stops it after 3 rows, and the reply has
+/// `"stopped":true`.
 namespace client_driver
 
 pub fn main()
@@ -35,11 +36,14 @@ priv fn run()
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } fails { Failed } {
     let (.Some(server), .Some(user), .Some(path)) = (std.sys.Env.arg(0), std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail failed(USAGE) }
     let password = std.sys.Fs.read_text(path) catch { _ => fail failed("The password file can't be read.") }
-    if password.ends_with("\n") { password = password[0..password.len() - 1].clone() }
+    if password.ends_with("\r\n") { password = password[0..password.len() - 2].clone() }
+    else if password.ends_with("\n") { password = password[0..password.len() - 1].clone() }
     let colon = std.text.rfind(server, ":") catch { _ => fail failed(USAGE) }
     let port = std.text.parse_u64(server[colon + 1..server.len()]) catch { _ => fail failed(USAGE) }
+    let host = server[0..colon]
+    let address = if host.starts_with("[") && host.ends_with("]") && host.len() > 2 { host[1..host.len() - 1].clone() } else { host.clone() }
     let settings = hemolith.client.Settings {
-        user, password: hemolith.client.Password.new(password), database: "shop", address: server[0..colon].clone(),
+        user, password: hemolith.client.Password.new(password), database: "shop", address,
         port: std.num.min(port, 65_535u64).to_u16(),
     }
     let threads = read_settings(mut settings)?
@@ -121,7 +125,7 @@ priv fn answer_lines(db: hemolith.client.Client, lines: std.sync.Channel<str>, o
 /// Runs one line. It fails only if the line itself makes no sense.
 priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.Bytes)
     needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Failed } {
-    let (id, what, request) = read_line(line) catch { _ => fail failed("This line isn't one the driver knows.") }
+    let (id, what, request, stop_after) = read_line(line) catch { _ => fail failed("This line isn't one the driver knows.") }
     let r = hemolith.wire.read_request(request) catch { e => fail failed("The request isn't one Hemolith knows: ${e.message}") }
     let ask = hemolith.client.Ask {
         query: r.query.clone(), parameters: r.parameters.clone(), database: .Some(r.database.clone()), write_id: r.write_id, time_limit_ms: r.time_limit_ms, row_limit: r.row_limit,
@@ -131,7 +135,7 @@ priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.By
     let ended: Result<(), hemolith.client.Error> = if what == "read" {
         try { let found = db.read(ask)?; push_worked(mut out, found.tries, .None, try hemolith.client.write_answer(found.answer)) }
     } else if what == "read_each" {
-        try { read_each(db, ask, mut out)? }
+        try { read_each(db, ask, stop_after, mut out)? }
     } else if what == "write" {
         try { let done = db.write(ask)?; push_worked(mut out, done.tries, .Some(done.write_id), try hemolith.client.write_answer(done.answer)) }
     } else if what == "structure" {
@@ -141,27 +145,30 @@ priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.By
     out.push_byte('}')
 }
 
-/// The ID as it was sent, what to do, and the request as it was sent.
-priv fn read_line(line: str) -> ([u8], str, [u8]) from { line } fails { std.json.Bad } {
+/// The ID as it was sent, what to do, the request as it was sent, and how many rows to stop after.
+priv fn read_line(line: str) -> ([u8], str, [u8], u64) from { line } fails { std.json.Bad } {
     let c = std.json.Cursor.new(line)
     let id = c.field("id")?
     let request = c.field("request")?
-    (id.raw()?, c.field("do")?.as_str()?, request.raw()?)
+    (id.raw()?, c.field("do")?.as_str()?, request.raw()?, c.u64_or("stop_after", std.u64.MAX)?)
 }
 
-priv fn read_each(db: hemolith.client.Client, ask: hemolith.client.Ask, mut out: std.bytes.Bytes)
+priv fn read_each(db: hemolith.client.Client, ask: hemolith.client.Ask, stop_after: u64, mut out: std.bytes.Bytes)
     needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { hemolith.client.Error } {
     let w = hemolith.wire.AnswerWriter.new()
     let begun = false
     let broken = false
+    let given: u64 = 0
     let last = db.read_each(ask) { row =>
         if !begun { begun = true; if (try w.columns(row.columns())).is_err() { broken = true } }
         if (try hemolith.client.write_row(mut w, row.columns(), row.cells())).is_err() { broken = true }
-        .GoOn
+        given += 1
+        if given == stop_after { .Stop } else { .GoOn }
     }?
     if !begun && (try w.columns(last.columns)).is_err() { broken = true }
     if (try w.finish()).is_err() { broken = true }
     push_worked(mut out, last.tries, .None, if broken { .Err(hemolith.wire.Error.new(.Broken, "broken", "A row couldn't be written.")) } else { .Ok(w.ready().to_vec()) })
+    if last.stopped { out.push_str(",\"stopped\":true") }
 }
 
 priv fn push_worked(mut out: std.bytes.Bytes, tries: u64, write_id: Option<std.Uuid>, answer: Result<Vec<u8>, hemolith.wire.Error>) {

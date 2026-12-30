@@ -84,7 +84,7 @@ test "damaged answers are refused in pieces just when they're refused whole" {
     let refused: u64 = 0
     for seed in 0..60_000u64 {
         let t = std.tape.fresh(seed)
-        let body = std.bytes.of_str(GOOD[t.pick(9)])
+        let body = std.bytes.of_str(GOOD[t.pick(GOOD.len())])
         for _ in 0..1 + t.pick(3) {
             let at = t.pick(body.len())
             let b = bytes[t.pick(bytes.len())]
@@ -96,6 +96,8 @@ test "damaged answers are refused in pieces just when they're refused whole" {
         }
         let want = whole(body)
         if want.is_some() { taken += 1 } else { refused += 1 }
+        // This is only asked about answers that were refused, so it sees the worst of them.
+        if unknown_type(body) is .Some(name) { assert want.is_none() && hemolith.wire.ColumnType.from_name(name).is_none() }
         if in_pieces(body, mut t, 30) != want { std.test.fail_msg("not the same for ${std.text.from_utf8_lossy(body)}") }
     }
     assert taken > 1000 && refused > 1000

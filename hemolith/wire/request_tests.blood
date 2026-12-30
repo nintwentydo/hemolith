@@ -66,6 +66,27 @@ test "a request that isn't right is refused, and says why" {
         (r#"{"database":"d","query":"q","parameters":{"a":1,"\u0061":3}}"#, "repeated_parameter", "'a'"),
         (r#"[]"#, "bad_request_field", "a JSON object"),
         (r#""a""#, "bad_request_field", "a JSON object"),
+        (r#" [1, {"a": null}] "#, "bad_request_field", "a JSON object, with a database and a query, at byte 1."),
+        (r#"-1.5e3"#, "bad_request_field", "a JSON object"),
+        (r#"null"#, "bad_request_field", "a JSON object"),
+        // Something else is only in the way if it's JSON.
+        (r#"nope"#, "bad_json", "isn't valid"),
+        (r#"123abc"#, "bad_json", "isn't valid"),
+        (r#"[1] x"#, "bad_json", "isn't valid JSON, at byte 4."),
+        (r#"[1,]"#, "bad_json", "isn't valid"),
+        (r#"[1"#, "bad_json", "stops"),
+        (r#""ab"#, "bad_json", "stops"),
+        (r#"tru"#, "bad_json", "stops"),
+        (r#"-"#, "bad_json", "stops"),
+        (r#"{"database":nope}"#, "bad_json", "isn't valid"),
+        (r#"{"database":tru"#, "bad_json", "stops"),
+        (r#"{"database":1"#, "bad_json", "stops"),
+        (r#"{"database":1x,"query":"q"}"#, "bad_json", "isn't valid"),
+        (r#"{"write_id":1x}"#, "bad_json", "isn't valid"),
+        (r#"{"parameters":nope}"#, "bad_json", "isn't valid"),
+        (r#"{"parameters":[1"#, "bad_json", "stops"),
+        (r#"{"parameters":{"a":{"date":nope}}}"#, "bad_json", "isn't valid"),
+        (r#"{"parameters":{"a":{"date":[1"#, "bad_json", "stops"),
         (r#""#, "bad_json", "stops"),
         (r#"{"database":"d","query":"q""#, "bad_json", "stops"),
         (r#"{"database":"d","query":"q"} x"#, "bad_json", "isn't valid JSON, at byte 29"),
@@ -110,7 +131,7 @@ test "values that say their type" {
         (r#"{"int":"9223372036854775807"}"#, "9223372036854775807"), (r#"{"int":-5}"#, "-5"),
         (r#"{"decimal":"12.50"}"#, "12.50"), (r#"{"decimal":5}"#, "5"), (r#"{"float":0.1}"#, "0.1"), (r#"{"float":"1e300"}"#, "1e300"),
         (r#"{"boolean":true}"#, "true"), (r#"{"bytes":"00FF"}"#, "00ff"), (r#"{"json":{"a":[1, 2]}}"#, "{\"a\":[1, 2]}"), (r#"{"json":null}"#, "null"),
-        (r#"{"json":"hi"}"#, "\"hi\""), (r#"{"date":"2026-12-31"}"#, "2026-12-31"), (r#"{"time":"09:30"}"#, "09:30:00"),
+        (r#"{"json":"hi"}"#, "\"hi\""), (r#"{"date":"2026-12-31"}"#, "2026-12-31"), (r#"{"time":"09:30:00"}"#, "09:30:00"),
         (r#"{"timestamp":"2026-12-31T19:30:00+10:00"}"#, "2026-12-31T09:30:00Z"), (r#"{"te\u0078t":"a"}"#, "a"),
     ]
     for (json, want) in cases {
@@ -354,6 +375,8 @@ test "nothing sent to a reader can trap" (seed: u64) {
 
 test "an end that could go on is cut short, and one that nothing could follow isn't UTF-8" {
     let some = [0x00u8, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xf8, 0xff]
+    let cut_short: u64 = 0
+    let broken: u64 = 0
     for a in some {
         for b in some {
             for c in some {
@@ -373,8 +396,11 @@ test "an end that could go on is cut short, and one that nothing could follow is
                     }
                     let short = match try open_json(end) { .Ok(_) => { std.test.fail_msg("$a $b $c passed"); false }, .Err(e) => e.kind == .CutShort }
                     if short != hope { std.test.fail_msg("$a $b $c, ${end.len()} bytes: cut short is $short, and hope is $hope") }
+                    if short { cut_short += 1 } else { broken += 1 }
                 }
             }
         }
     }
+    // Python's decoder counts the same.
+    assert (cut_short, broken) == (10_800, 39_075)
 }

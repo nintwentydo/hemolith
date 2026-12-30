@@ -61,7 +61,6 @@ priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
     let row_limit: Option<u64> = .None
     let read_only: Option<bool> = .None
     let transaction: Option<str> = .None
-    if peek(mut s)? != '{' { fail wrong(s.at) }
     take_byte(mut s, '{')?
     let first = true
     while next_key(mut s, mut first)? is .Some(key) {
@@ -92,16 +91,12 @@ priv fn fill<T>(mut place: Option<T>, name: str, move x: T) fails { Error } {
 }
 
 priv fn field_text(mut s: Scan, name: str) -> str fails { Trouble, Error } {
-    if peek(mut s)? != '"' { fail bad_field(name, "'$name' has to be text.") }
+    if peek(mut s)? != '"' { skip_other(mut s)?; fail bad_field(name, "'$name' has to be text.") }
     take_text(mut s)?
 }
 
 priv fn read_write_id(mut s: Scan) -> std.Uuid fails { Trouble, Error } {
-    if peek(mut s)? != '"' {
-        // Broken JSON is still broken JSON.
-        let _ = take_raw(mut s)?
-        fail bad_write_id()
-    }
+    if peek(mut s)? != '"' { skip_other(mut s)?; fail bad_write_id() }
     let text = take_text(mut s)?
     let id = hemolith.value.read_uuid(text) catch { hemolith.value.Error { .. } => fail bad_write_id() }
     if !hemolith.value.is_v7(id) { fail bad_write_id() }
@@ -130,7 +125,7 @@ priv fn field_bool(mut s: Scan, name: str) -> bool fails { Trouble, Error } {
 // --- Parameters -----------------------------------------------------------------------------------
 
 priv fn read_parameters(mut s: Scan) -> Vec<Parameter> fails { Trouble, Error } {
-    if peek(mut s)? != '{' { fail bad_field("parameters", "'parameters' has to be an object, such as {\"cost\": 500}.") }
+    if peek(mut s)? != '{' { skip_other(mut s)?; fail bad_field("parameters", "'parameters' has to be an object, such as {\"cost\": 500}.") }
     take_byte(mut s, '{')?
     let found: Vec<Parameter> = []
     let first = true
@@ -231,7 +226,7 @@ priv fn read_as(mut s: Scan, name: str, key: str) -> Given fails { Trouble, Erro
     if !known { fail not_typed(name) }
     let first = peek(mut s)?
     let number_there = first == '-' || (first >= '0' && first <= '9')
-    if first != '"' && !(is_number && number_there) { fail bad_value(name, key, .WrongType, 0) }
+    if first != '"' && !(is_number && number_there) { skip_other(mut s)?; fail bad_value(name, key, .WrongType, 0) }
     let .Some(text) = scalar_text(mut s)? else { fail not_typed(name) }
     if key == "text" { return .Value(.Text(text)) }
     if key == "enum" { return .Choice(text) }

@@ -15,7 +15,7 @@ from conformance.reference.errors import Refused, place  # noqa: E402
 from conformance.reference.evaluate import MOST_WORK  # noqa: E402
 from conformance.reference.values import parse_json  # noqa: E402
 
-# A request can nest 100 levels, and each level takes several calls. This leaves plenty of room.
+# A request can nest 128 levels, and each level takes several calls. This leaves plenty of room.
 sys.setrecursionlimit(20_000)
 
 

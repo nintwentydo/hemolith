@@ -199,7 +199,7 @@ MISTAKES = [
     ("room for open files is made while it serves", S + "server.blood",
      "    make_room_for_files(settings)?\n", "", attack("600 connections")),
     ("it listens before every thread has started", S + "server.blood",
-     "while shared.started.load(.Acquire) < wanted {", "while shared.started.load(.Acquire) < 1 {", attack("every thread starts first")),
+     "while shared.started.load(.Acquire) < wanted {", "while shared.started.load(.Acquire) < 1 {", BLOOD_SERVER),
     ("a small request waits for the big ones", S + "room.blood",
      "    if cost > s.small_reading_bytes {", "    if cost > 0 {", attack("more memory than there is")),
     ("a total can be too small for one request", S + "settings.blood",
@@ -303,6 +303,8 @@ MISTAKES = [
      attack("a client that has gone")),
     ("a client that has gone is looked for while still watching for room to send", S + "socket.blood",
      "    !watch(fd, mut c, false) || is_gone(", "    is_gone(", attack("a client that has gone")),
+    ("a big request's buffer stays", S + "socket.blood", "    if c.rx.cap() > 2 * READ_BYTES {", "    if false && c.rx.cap() > 2 * READ_BYTES {", BLOOD_SERVER),
+    ("a big answer's buffer stays", S + "socket.blood", "    if c.tx.cap() > 2 * READ_BYTES && ", "    if false && ", BLOOD_SERVER),
 
     # What the client is told
     ("the biggest body is told to try again for ever", S + "settings.blood",
@@ -319,6 +321,10 @@ MISTAKES = [
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
     ("two bytes that no character has count as cut short", W + "scan.blood",
      "return if second >= least && second <= most { back } else { 0 }", "return back", BLOOD_WIRE),
+    ("anything that starts like JSON counts as JSON", W + "scan.blood",
+     "    let _ = take_raw(mut s)?\n    if alone {", "    if alone {", BLOOD_WIRE),
+    ("what comes after a value that doesn't belong isn't looked at", W + "scan.blood",
+     "    if alone { check_end(mut s)?; return }\n", "    if alone { return }\n", answers("not an object")),
     ("a type can have two names", W + "types.blood",
      "        if at - first == 2 && s[first] == '0' { return .None }\n", "", BLOOD_WIRE),
 ]

@@ -8,6 +8,7 @@ priv struct Unsettled { priv query: str, priv id: std.Uuid }
 
 priv fn run_shell(o: ShellOptions) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Usage } {
+    let limit = read_time_limit(o.connection)?
     let db = connect(o.connection)?
     defer hemolith.client.Client.close(move db)
     let typing = std.sys.Stdio.is_tty(0)
@@ -28,11 +29,13 @@ priv fn run_shell(o: ShellOptions) -> u8
             if word == "help" { std.sys.Stdio.eprintln(HELP); continue }
             if word == "again" {
                 let .Some(u) = unsettled else { say("Every write so far has a clear ending, so there's nothing to ask about."); continue }
-                let ask = hemolith.client.Ask { query: u.query.clone(), write_id: .Some(u.id) }
+                let ask = hemolith.client.Ask { query: u.query.clone(), write_id: .Some(u.id), time_limit_ms: .Some(limit) }
                 let code = send_typed(db, ask, o.connection.format, mut unsettled)
                 worst = worse(worst, code)
                 continue
             }
+            // There's nothing to forget.
+            if word == "\\c" { continue }
             if hemolith.client.progress(line) is .Empty { continue }
         } else if word == "\\c" && !(hemolith.client.progress(request) is .InQuotes) {
             request = ""
@@ -42,7 +45,7 @@ priv fn run_shell(o: ShellOptions) -> u8
         request.push(line)
         // Only a line with a `;` in it can be the last one.
         if !line.contains(";") || !(hemolith.client.progress(request) is .Ended) { continue }
-        let code = send_typed(db, hemolith.client.Ask { query: request }, o.connection.format, mut unsettled)
+        let code = send_typed(db, hemolith.client.Ask { query: request, time_limit_ms: .Some(limit) }, o.connection.format, mut unsettled)
         worst = worse(worst, code)
         request = ""
     }
