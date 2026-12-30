@@ -120,15 +120,15 @@ priv fn answer_one(mut far: Far, at: u64, try_id: str, request: hemolith.wire.Re
     let trouble = if std.sim.TapeCtrl.pick(far.trouble_in) == 1 { 1 + std.sim.TapeCtrl.pick(8) } else { 0 }
     // These happen before the server looks at the ID.
     if trouble == 1 { return drop_peer(mut far, at, now) }
-    if trouble == 2 { return reply(mut far, at, now, try_id, 503, r#"{"error":{"code":"busy","message":"Too busy."}}"#, "") }
-    if trouble == 3 { return reply(mut far, at, now, try_id, 401, r#"{"error":{"code":"bad_login","message":"Wrong password."}}"#, "") }
+    if trouble == 2 { return reply(mut far, at, now, try_id, 503, r#"{"error":{"code":"busy","message":"Too busy.","settled":false,"maybe_done":false}}"#, "") }
+    if trouble == 3 { return reply(mut far, at, now, try_id, 401, r#"{"error":{"code":"bad_login","message":"Wrong password.","settled":false,"maybe_done":false}}"#, "") }
     let (status, body) = match request.write_id {
         .None => (200u64, rows_body()),
         .Some(id) => {
             let i: u64 = 0
             while i < far.saved.len() && far.saved[i].id != id { i += 1 }
             if i == far.saved.len() {
-                if std.sim.TapeCtrl.pick(3) == 1 { far.saved.push(Kept { id, status: 409, body: r#"{"error":{"code":"already_taken","message":"Taken."}}"# }) }
+                if std.sim.TapeCtrl.pick(3) == 1 { far.saved.push(Kept { id, status: 409, body: r#"{"error":{"code":"already_taken","message":"Taken.","settled":true,"maybe_done":false}}"# }) }
                 else {
                     far.happened.push(request.query.clone())
                     far.saved.push(Kept { id, status: 200, body: r#"{"changed":1,"complete":true}"# })

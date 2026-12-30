@@ -237,7 +237,7 @@ priv fn read_refusal(fd: std.os.Fd, mut line: Line, mut body: Body, status: u16,
 
 priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option<u64>) -> Came {
     Came {
-        outcome: .Refused { status, settled: is_settled(status, e.code), certain: is_certain(status, e.code) },
+        outcome: heard(status, e),
         trouble: trouble("", ""), refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
     }
 }

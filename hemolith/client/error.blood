@@ -35,7 +35,7 @@ pub enum Ending {
 /// Whether sending exactly the same write again, with the same ID, would show what became of it. It's false
 /// if this didn't end in [[Ending.Unknown]], or if the server would only say the same thing again.
 pub fn Error.can_ask_again(e: Error) -> bool {
-    e.ending is .Unknown && e.write_id.is_some() && e.tries > 0 && is_certain(200, e.code)
+    e.ending is .Unknown && e.write_id.is_some() && e.tries > 0 && asking_tells(e.code)
 }
 
 /// What went wrong on one try, when it wasn't a refusal from Hemolith.

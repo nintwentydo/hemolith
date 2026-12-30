@@ -6,9 +6,9 @@ namespace hemolith.client
 priv enum Outcome {
     /// A whole answer to this request.
     Worked,
-    /// A whole error from Hemolith. `settled` means it's the answer for every copy of the write. `certain` is
-    /// false for the few errors that never mean that nothing happened.
-    Refused { status: u16, settled: bool, certain: bool },
+    /// A whole error from Hemolith. `soon` means that another try may work. `settled` means it's the answer for
+    /// every copy of the write. `certain` is false if it says that something may have changed.
+    Refused { soon: bool, settled: bool, certain: bool },
     /// This try can't have done anything: there was no connection, or not all of the request went.
     NotRun,
     /// All of the request went, and what came back wasn't a whole reply to it.
@@ -47,11 +47,11 @@ priv fn next_step(mut s: Story, o: Outcome) -> Step {
     s.tries_left = s.tries_left.saturating_sub(1)
     match o {
         .Worked => return .Worked,
-        .Refused { status, settled, certain } => {
+        .Refused { soon, settled, certain } => {
             if s.is_write && !certain { return .Stop(.Unknown) }
             if s.is_write && settled { return .Stop(.Refused) }
             s.was_refused = true
-            if !is_worth_another_try(status) { return .Stop(ending_of(s)) }
+            if !soon { return .Stop(ending_of(s)) }
         },
         .NotRun => (),
         .Unsure => s.maybe_happened = s.is_write,
@@ -65,31 +65,22 @@ priv fn ending_of(s: Story) -> Ending {
     if s.maybe_happened { .Unknown } else if s.was_refused { .Refused } else { .NoAnswer }
 }
 
-priv fn is_worth_another_try(status: u16) -> bool { status == 408 || status == 502 || status == 503 || status == 504 }
-
-/// Whether an error can be believed when it reads as if nothing happened. A write whose outcome isn't known
-/// always gets a 500, and these codes say in words that it may have happened.
-priv fn is_certain(status: u16, code: str) -> bool {
-    status != 500 && code != "write_id_too_old" && code != "write_id_reused" && code != "damaged_reply" && code != "saved_without_answer"
+/// What a refusal says, with the status it came with.
+priv fn heard(status: u16, e: hemolith.wire.Error) -> Outcome {
+    // `write_id_reused` changed nothing itself, but it says that the write which had the ID first may have
+    // happened.
+    .Refused { soon: is_soon(status, e.code), settled: e.settled(), certain: !e.maybe_done() && e.code != "write_id_reused" }
 }
 
-// --- Delete this part once the server sends `settled` -------------------------------------------------
+/// Whether a refusal means "not now". The server says the same for its own mistake in writing an answer, and
+/// it would only make that again.
+priv fn is_soon(status: u16, code: str) -> bool { (status == 408 || status == 503) && code != "broken_answer" }
 
-/// Whether a refusal is the answer for every copy of a write. Until the server says so itself, this goes by
-/// the status and the code: a refusal from running a write is saved under its ID, and the ones below are made
-/// before the server looks at the ID.
-priv fn is_settled(status: u16, code: str) -> bool {
-    if status != 400 && status != 403 && status != 404 && status != 409 { return false }
-    for early in MADE_BEFORE_THE_ID { if code == early { return false } }
-    is_certain(status, code)
+/// Whether sending the same write again would tell what became of it. For these the server's own words say to
+/// look at the data, because it would only say the same thing again.
+priv fn asking_tells(code: str) -> bool {
+    code != "write_id_too_old" && code != "write_id_reused" && code != "damaged_reply" && code != "saved_without_answer"
 }
-
-priv const MADE_BEFORE_THE_ID: [str; 10] = [
-    // What a login may do can change between two copies.
-    "missing_permission", "unknown_database",
-    // So can how the server is reached, and its settings.
-    "unknown_host", "web_page", "unknown_path", "bad_target", "bad_http", "repeated_header", "bad_chunks", "time_limit_too_long",
-]
 
 // --- Waiting between tries ----------------------------------------------------------------------------
 
