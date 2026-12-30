@@ -73,10 +73,18 @@ priv fn put_linked(schema: hemolith.schema.Schema) needs { hemolith.run.Changes 
     }
 }
 
+/// Number 0 stands for a row that isn't there, so reading it has to say that, and mustn't give any other row.
+priv fn zero_is_nobody(table: u32) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let rows = hemolith.run.RowBatch.new()
+    hemolith.run.Rows.get(table, [0], mut rows)?
+    assert rows.len() == 1 && !rows.is_here(0)
+}
+
 /// Reads those links every way there is. The rows are numbered from `n` in each table. Row 2 has either been deleted or it hasn't.
 priv fn links_are_right(schema: hemolith.schema.Schema, n: u64, is_deleted: bool) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
     let p = number_of_table(schema, "P")
     let two = if is_deleted { 0 } else { n + 1 }
+    for table in [p, number_of_table(schema, "Follows"), number_of_table(schema, "Knows")] { zero_is_nobody(table)? }
     for most in [1u64, 2, 100] {
         let (from, to) = (index_of(schema, "Follows", "a"), index_of(schema, "Follows", "b"))
         assert links_by(most, from, p, n)? == [(n, two)]

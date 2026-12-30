@@ -941,6 +941,8 @@ priv enum Second {
     LookAndUndo,
     /// A change to the first one's row.
     BuildsOnIt,
+    /// The same change, sent through `hemolith.run`, and its answer can't be made. So it's undone, and it says that it was stopped.
+    NoAnswer,
     /// It was checked against the structure from before the first one, so `begin` refuses it.
     OldStructure,
     /// It only reads. That never waits, so it can't show anything of the first one's.
@@ -992,7 +994,8 @@ priv fn go_second(db: Database, what: Second, saw: std.sync.Atomic<u64>, answere
     }
 }
 
-priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError } {
+    if what == .NoAnswer { return without_an_answer(saw) }
     if what == .JustReads { return .Yes(if number_here(schema, "Person", 50)? == 0 { "nobody" } else { "person 50" }) }
     if (try begin_now()) is .Err(e) { return if e is .StructureChanged { .No("the structure changed") } else { heard_error(e) } }
     let own = key_at(MORNING, FIRST + if what == .BuildsOnIt { 2 } else { 1 })
@@ -1023,7 +1026,7 @@ priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.
             hemolith.run.Changes.settle()?
             .No("no, unique_clash")
         },
-        .NothingToSave | .LookAndUndo | .OldStructure | .JustReads => {
+        .NothingToSave | .LookAndUndo | .OldStructure | .JustReads | .NoAnswer => {
             if number_here(schema, "Person", 50)? != 0 { saw.store(1, .Release) }
             if what == .LookAndUndo { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? } else { hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})? }
             .Yes("looked")
@@ -1035,6 +1038,22 @@ priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.
             hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: own, reply: std.bytes.of_str("second") }), hemolith.run.Cutoff {})?
             .Yes("changed")
         },
+    }
+}
+
+priv fn without_an_answer(saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } {
+    let text = "update Person set name = 'fifty' where name = 'person 50'"
+    let request = hemolith.query.parse(text) catch { e => return .Failed("not read: ${e.message}") }
+    let params = hemolith.run.Params.new()
+    let known = hemolith.run.Structure.unknown()
+    let q = hemolith.run.Question { request, text, params, now: 0, limits: hemolith.run.Limits { work: 1_000_000, memory: 64_000_000, rows: 1000, until: .None } }
+    let done = try hemolith.run.change_request<str>(q, mut known, { _ => true }) { move done =>
+        if done.changed == 1 { saw.store(1, .Release) }
+        .None
+    }
+    match done {
+        .Ok(said) => .Yes(said),
+        .Err(e) => if e.maybe_done { .MaybeSaved(e.code()) } else if e.kind is .Stopped { .No("it was stopped") } else { .Failed(e.code()) },
     }
 }
 
@@ -1142,6 +1161,7 @@ priv fn is_right_answer(what: Second, heard: Heard) -> bool {
         .NothingToSave | .LookAndUndo => .Yes("looked"),
         .OldStructure => .No("the structure changed"),
         .BuildsOnIt => .Yes("changed"),
+        .NoAnswer => .No("it was stopped"),
         .JustReads => .Yes("nobody"),
     }
     match (heard, want) { (.No(a), .No(b)) => lasting(a) == b, _ => heard == want }
@@ -1149,7 +1169,7 @@ priv fn is_right_answer(what: Second, heard: Heard) -> bool {
 
 test "power: no answer comes before what it depends on is safe" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        for what in [Second.Repeat, Second.LateRefusal, Second.SameId, Second.Clash, Second.ClashWithNoKey, Second.NothingToSave, Second.LookAndUndo, Second.BuildsOnIt, Second.OldStructure, Second.JustReads] {
+        for what in [Second.Repeat, Second.LateRefusal, Second.SameId, Second.Clash, Second.ClashWithNoKey, Second.NothingToSave, Second.LookAndUndo, Second.BuildsOnIt, Second.NoAnswer, Second.OldStructure, Second.JustReads] {
             for fails in [false, true] {
                 for mix in 0..4u64 {
                     one_behind(what, fails, mix) catch {
