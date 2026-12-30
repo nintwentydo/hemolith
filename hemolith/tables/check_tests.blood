@@ -127,6 +127,125 @@ test "check: it names every kind of damage" {
     }
 }
 
+/// The settings that have to be there, and what each is allowed to say.
+test "check: it looks at every setting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let p = {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "P", 1, [])?
+                let _ = hemolith.run.Changes.insert(number_of_table(m.schema(), "P"), .None, row_of(m.schema(), "P", [])?)?
+                save_it()?
+            }
+            number_of_table(m.schema(), "P")
+        }
+        assert said(mut s)? == Vec.new<str>()
+        let head = saved_at(s, META, text_key("schema"))?
+        let piece = both(text_key("piece"), [0, 0, 0, 0])
+        let schema = saved_at(s, META, piece)?
+        let keys = saved_at(s, META, text_key("keys"))?
+        let longer = head.clone()
+        longer[15] = longer[15] + 1
+        let more = head.clone()
+        more[19] = 2
+        let other = hemolith.schema.save(hemolith.schema.Schema.new())?
+        let other_head = head[..8].to_vec()
+        other_head.push_u64_be(other.len())
+        other_head.push_u32_be(1)
+        let other_key = keys.clone()
+        other_key[3] = other_key[3] ^ 1
+        // What to put at a key, or nothing to take it out, and what the check should say about it.
+        let damage: Vec<(Vec<u8>, Option<Vec<u8>>, str)> = [
+            (text_key("format"), .None, "missing_setting format"),
+            (text_key("format"), .Some([9, 9, 9]), "bad_setting format"),
+            (text_key("format"), .Some([0, 0, 0, 2]), "bad_setting format"),
+            (text_key("database"), .None, "missing_setting database"),
+            (text_key("database"), .Some([9, 9, 9]), "bad_setting database"),
+            (text_key("database"), .Some(id_key(uid(1)).to_vec()), "bad_setting database"),
+            (text_key("keys"), .None, "missing_setting keys"),
+            (text_key("keys"), .Some([9, 9, 9]), "bad_setting keys"),
+            (text_key("keys"), .Some(other_key), "bad_setting keys"),
+            (text_key("keys"), .Some(both(keys, keys)), "bad_setting keys"),
+            (text_key("floor"), .Some([9, 9, 9]), "bad_setting floor"),
+            (text_key("floor"), .Some(Vec.filled<u8>(16, 0)), "bad_setting floor"),
+            (text_key("ids"), .Some([9, 9, 9]), "bad_setting ids"),
+            (text_key("ids"), .Some(number_key(0).to_vec()), "bad_setting ids"),
+            (text_key("ids"), .Some(number_key((1 << 48) + 1).to_vec()), "bad_setting ids"),
+            (text_key("schema"), .Some(longer), "bad_setting schema"),
+            (text_key("schema"), .Some(more), "missing_setting piece 1"),
+            (text_key("schema"), .Some(both(head[..16], [255, 255, 255, 255])), "missing_setting piece 1"),
+            (piece.clone(), .None, "missing_setting piece 0"),
+            (piece.clone(), .Some([9, 9, 9]), "bad_setting schema"),
+            (piece.clone(), .Some(both(schema[..schema.len() - 1], [255])), "bad_setting schema"),
+            (both(text_key("piece"), [0, 0, 0, 1]), .Some([1]), "extra_setting piece 1"),
+            (next_key(p).to_vec(), .Some([9, 9, 9]), "bad_setting next $p"),
+            (next_key(p).to_vec(), .Some(number_key(0).to_vec()), "bad_setting next $p"),
+            (next_key(p).to_vec(), .Some(number_key(MOST_ROWS + 2).to_vec()), "bad_setting next $p"),
+            (text_key("what"), .Some([1]), "extra_setting what"),
+        ]
+        for i in 0..damage.len() {
+            let (key, value, want) = damage[i].clone()
+            let was: Vec<u8> = []
+            let was_there = {
+                let n = s.inner.read()?
+                defer n.close()
+                n.tree(META)?.get(key, mut was)?
+            }
+            meddle(s, META, key, value)?
+            let got = settings_said(mut s)?
+            if !got.any({ x => x == want }) { let _ = dbg("$i: $got has no $want"); assert false }
+            meddle(s, META, key, if was_there { .Some(was) } else { .None })?
+            assert said(mut s)? == Vec.new<str>()
+        }
+        // A whole structure that makes sense, and isn't the one that this session has.
+        meddle(s, META, piece, .Some(other))?
+        meddle(s, META, text_key("schema"), .Some(other_head))?
+        assert settings_said(mut s)?.any({ x => x == "bad_setting schema" })
+        // Without its number, nobody gets as far as the check.
+        meddle(s, META, text_key("schema"), .Some([9, 9, 9]))?
+        assert (try said(mut s)) is .Err(Error.Failed { .. })
+    }
+}
+
+priv fn settings_said(mut s: Session) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    ["${p.code} ${p.detail}" for p in check(m, 20)?]
+}
+
+test "check: it never gives more problems than it was asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [["n"]], .None), new_index("P", ["n"])])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let p = {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1..=5u64 { let _ = put_row(m.schema(), "P", i, [("n", .Int(i.to_i64()))])? }
+                save_it()?
+            }
+            number_of_table(m.schema(), "P")
+        }
+        for i in 1..=5u64 { meddle(s, rows_tree(p), number_key(i), .Some([1, 2, 3]))? }
+        for name in ["one", "two", "three"] { meddle(s, META, text_key(name), .Some([]))? }
+        let m = s.start()?
+        defer m.close()
+        // Every setting, every row, and every entry in each of the three trees that rows decide.
+        let count = 3 + 5 + 3 * 5
+        assert check(m, 100)?.len() == count
+        for most in 0..=count { assert check(m, most)?.len() == most }
+    }
+}
+
 /// How many problems the store finds in the files.
 fn Database.open_session_and_check(db: Database) -> u64 needs { std.sys.Fs } fails { Error } {
     let s = db.open_session()?

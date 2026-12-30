@@ -892,13 +892,26 @@ test "power: nothing can be read between a save that failed and its undo" {
         Disk.set_trouble(Trouble { room: Disk.used() })
         provide { Tables.Stored(m) } {
             begin_now()?
+            let known = hemolith.run.Structure.unknown()
+            hemolith.run.Rows.structure(mut known)?
+            let before = known.id
+            let applied = hemolith.schema.apply(known.schema, [new_table("Late", [text_field("x")], [], .None)], 0)?
+            hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
             let number = put_row(m.schema(), "Person", 50, [("name", .Text("person 50")), ("note", .Text("n".repeat(300_000)))])?
             assert number_here(m.schema(), "Person", 50)? == number
+            hemolith.run.Rows.structure(mut known)?
+            assert known.id != before
             let full = try save_it()
             assert full is .Err(.Failed(_))
             assert (try number_here(m.schema(), "Person", 50)) is .Err(.Failed(hemolith.run.ReadError { code: "must_undo", .. }))
             assert (try change_it(m.schema(), "Person", 1, [("name", .Text("x"))])) is .Err(.Failed(hemolith.run.ReadError { code: "must_undo", .. }))
+            assert (try hemolith.run.Changes.settle()) is .Err(.Failed(hemolith.run.ReadError { code: "must_undo", .. }))
+            // The structure that it made is gone too.
+            assert (try hemolith.run.Rows.structure(mut known)) is .Err(hemolith.run.ReadError { code: "must_undo", .. })
             hemolith.run.Changes.undo()
+            hemolith.run.Changes.settle()?
+            hemolith.run.Rows.structure(mut known)?
+            assert known.id == before
             assert number_here(m.schema(), "Person", 50)? == 0
         }
     }
@@ -943,6 +956,10 @@ priv enum Second {
     BuildsOnIt,
     /// The same change, sent through `hemolith.run`, and its answer can't be made. So it's undone, and it says that it was stopped.
     NoAnswer,
+    /// It sees the first one's row, and then its own save is refused, so it's undone. Either the disk has no room, where the store
+    /// waits for the first one while it looks for some, or the clock gives no time, where nothing has waited for anything yet.
+    NoRoom,
+    NoTime,
     /// It was checked against the structure from before the first one, so `begin` refuses it.
     OldStructure,
     /// It only reads. That never waits, so it can't show anything of the first one's.
@@ -982,11 +999,20 @@ priv fn go_first(db: Database, changes_structure: bool) -> Heard needs { std.sys
 }
 
 /// `answered` goes up as soon as there's an answer. Closing the layer waits for things too, and would hide an answer that came early.
-priv fn go_second(db: Database, what: Second, saw: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn go_second(db: Database, what: Second, saw: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Disk } {
     let s = db.open_session() catch { e => return .Failed(e.code()) }
     defer s.close()
     let m = s.start() catch { e => return .Failed(e.code()) }
     defer m.close()
+    if what == .NoTime { provide { NoTimeAtAll } { ask_second(m, what, saw, answered) } } else { ask_second(m, what, saw, answered) }
+}
+
+priv layer NoTimeAtAll: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: hemolith.store.NO_TIME } }
+    ..
+}
+
+priv fn ask_second(m: Moment, what: Second, saw: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Disk } {
     provide { Tables.Stored(m) } {
         let heard = try { second_step(m.schema(), what, saw)? } catch { e => heard_error(e) }
         let _ = answered.fetch_add(1, .Release)
@@ -994,7 +1020,7 @@ priv fn go_second(db: Database, what: Second, saw: std.sync.Atomic<u64>, answere
     }
 }
 
-priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError } {
+priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random, Disk } fails { hemolith.run.ChangeError } {
     if what == .NoAnswer { return without_an_answer(saw) }
     if what == .JustReads { return .Yes(if number_here(schema, "Person", 50)? == 0 { "nobody" } else { "person 50" }) }
     if (try begin_now()) is .Err(e) { return if e is .StructureChanged { .No("the structure changed") } else { heard_error(e) } }
@@ -1030,6 +1056,16 @@ priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.
             if number_here(schema, "Person", 50)? != 0 { saw.store(1, .Release) }
             if what == .LookAndUndo { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? } else { hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})? }
             .Yes("looked")
+        },
+        .NoRoom | .NoTime => {
+            if number_here(schema, "Person", 50)? != 0 { saw.store(1, .Release) }
+            let _ = put_row(schema, "Person", 52, [("name", .Text("person 52")), ("note", .Text("n".repeat(300_000)))])?
+            if what == .NoRoom { Disk.set_trouble(Trouble { room: Disk.used() }) }
+            let .Err(why) = try hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {}) else { return .Yes("saved") }
+            if !(why is .Failed(hemolith.run.ReadError { code: "disk_full" | "not_a_time", .. })) { fail why }
+            hemolith.run.Changes.undo()
+            hemolith.run.Changes.settle()?
+            .No("not saved")
         },
         .BuildsOnIt => {
             let number = number_here(schema, "Person", 50)?
@@ -1113,6 +1149,7 @@ priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.
                 first = std.tasks.Task.join_ok(move a)
                 second = std.tasks.Task.join_ok(move b)
             }
+            Disk.set_trouble(Trouble {})
             if !has_seen { fail wrong("${if what == .JustReads { "a read waited for a write" } else { "the second request never saw what the first one did, so this showed nothing" }}. It heard $second") }
             if is_early && what != .JustReads { fail wrong("the second request was told $second before the first one was safe") }
             check_answers(db, what, fails, first, second)?
@@ -1162,6 +1199,7 @@ priv fn is_right_answer(what: Second, heard: Heard) -> bool {
         .OldStructure => .No("the structure changed"),
         .BuildsOnIt => .Yes("changed"),
         .NoAnswer => .No("it was stopped"),
+        .NoRoom | .NoTime => .No("not saved"),
         .JustReads => .Yes("nobody"),
     }
     match (heard, want) { (.No(a), .No(b)) => lasting(a) == b, _ => heard == want }
@@ -1169,7 +1207,7 @@ priv fn is_right_answer(what: Second, heard: Heard) -> bool {
 
 test "power: no answer comes before what it depends on is safe" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        for what in [Second.Repeat, Second.LateRefusal, Second.SameId, Second.Clash, Second.ClashWithNoKey, Second.NothingToSave, Second.LookAndUndo, Second.BuildsOnIt, Second.NoAnswer, Second.OldStructure, Second.JustReads] {
+        for what in [Second.Repeat, Second.LateRefusal, Second.SameId, Second.Clash, Second.ClashWithNoKey, Second.NothingToSave, Second.LookAndUndo, Second.BuildsOnIt, Second.NoAnswer, Second.NoRoom, Second.NoTime, Second.OldStructure, Second.JustReads] {
             for fails in [false, true] {
                 for mix in 0..4u64 {
                     one_behind(what, fails, mix) catch {
