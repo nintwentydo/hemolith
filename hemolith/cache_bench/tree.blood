@@ -1,0 +1,172 @@
+/// A file of 8 KB pages holding who's linked to whom, in order: from, to, link. Built once, from sorted links.
+///
+/// Every page starts with its height (0 for a leaf) and how many entries it has. An entry above the leaves is the first
+/// key under a child, and then that child's page number and checksum in one word.
+namespace hemolith.cache_bench
+
+priv const PEOPLE: u64 = 100_000
+priv const EACH: u64 = 20
+priv const HEAD: u64 = 2
+priv const LEAF: u64 = 3
+priv const INNER: u64 = 4
+
+@derive(Copy)
+struct Key { from: u64, to: u64, link: u64 }
+
+struct Tree { bytes: Vec<u8>, pages: u64, root: hemolith.pages.PageRef }
+
+@overflow(wrap)
+priv fn mix(n: u64) -> u64 {
+    let x = n + 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x ^ (x >> 31)
+}
+
+/// Who somebody is linked to. Everything here is worked out from this.
+priv fn friend(person: u64, i: u64) -> u64 { mix(person * EACH + i) % PEOPLE }
+
+priv fn links() -> Vec<Key> {
+    let out = Vec.with_capacity<Key>(PEOPLE * EACH)
+    for from in 0u64..PEOPLE {
+        let to = [friend(from, i) for i in 0u64..EACH]
+        to.sort()
+        for i in 0u64..EACH { out.push(Key { from, to: to[i], link: from * EACH + i }) }
+    }
+    out
+}
+
+/// Fills up the page that `words` holds, adds it to the file, and returns what points to it.
+priv fn add(mut bytes: Vec<u8>, words: [u64]) -> hemolith.pages.PageRef {
+    let start = bytes.len()
+    for w in words { bytes.push_u64_le(w) }
+    for _ in words.len()..hemolith.pages.WORDS { bytes.push_u64_le(0) }
+    let page = bytes.view_of()[start..start + hemolith.pages.PAGE]
+    hemolith.pages.PageRef { page: (start / hemolith.pages.PAGE).to_u32(), sum: hemolith.pages.checksum(page) }
+}
+
+priv fn build(links: [Key]) -> Tree {
+    let bytes: Vec<u8> = []
+    let level: Vec<(Key, hemolith.pages.PageRef)> = []
+    let fits = (hemolith.pages.WORDS - HEAD) / LEAF
+    let at: u64 = 0
+    while at < links.len() {
+        let n = std.num.min(fits, links.len() - at)
+        let words: Vec<u64> = [0, n]
+        for k in links[at..at + n] { words.push(k.from); words.push(k.to); words.push(k.link) }
+        level.push((links[at], add(mut bytes, words)))
+        at += n
+    }
+    let height: u64 = 1
+    let wide = (hemolith.pages.WORDS - HEAD) / INNER
+    while level.len() > 1 {
+        let up: Vec<(Key, hemolith.pages.PageRef)> = []
+        let i: u64 = 0
+        while i < level.len() {
+            let n = std.num.min(wide, level.len() - i)
+            let words: Vec<u64> = [height, n]
+            for j in i..i + n {
+                let (k, child) = level[j]
+                words.push(k.from); words.push(k.to); words.push(k.link)
+                words.push((child.page.to_u64() << 32) | child.sum.to_u64())
+            }
+            up.push((level[i].0, add(mut bytes, words)))
+            i += n
+        }
+        level = up
+        height += 1
+    }
+    let pages = bytes.len() / hemolith.pages.PAGE
+    Tree { bytes, pages, root: level[0].1 }
+}
+
+/// How many entries sort before `want`, or at it too if `or_equal`.
+@inline
+priv fn before(p: hemolith.pages.PageView, n: u64, step: u64, want: Key, or_equal: bool) -> u64 {
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let mid = (low + high) / 2
+        let at = HEAD + mid * step
+        let from = p.word(at) ?? 0
+        let less = if from != want.from { from < want.from } else {
+            let to = p.word(at + 1) ?? 0
+            if to != want.to { to < want.to } else {
+                let link = p.word(at + 2) ?? 0
+                if link != want.link { link < want.link } else { or_equal }
+            }
+        }
+        if less { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Where to go after a page. `EVERYTHING` and `NEXT_LEAF` can't be a page and its checksum: there's no such page number.
+priv const EVERYTHING: u64 = std.u64.MAX
+priv const NEXT_LEAF: u64 = std.u64.MAX - 1
+
+/// Looks at one page. A leaf adds whoever this person is linked to to `out`. Above the leaves, returns the child to look
+/// at next, and leaves the first key after that child in `bound`.
+@inline
+priv fn visit(p: hemolith.pages.PageView, want: Key, mut bound: Key, mut out: Vec<u64>) -> u64 {
+    if (p.word(0) ?? 0) == 0 {
+        let n = std.num.min(p.word(1) ?? 0, (hemolith.pages.WORDS - HEAD) / LEAF)
+        let i = before(p, n, LEAF, want, false)
+        while i < n {
+            let at = HEAD + i * LEAF
+            if (p.word(at) ?? 0) != want.from { return EVERYTHING }
+            out.push(p.word(at + 1) ?? 0)
+            i += 1
+        }
+        return NEXT_LEAF
+    }
+    let n = std.num.min(p.word(1) ?? 0, (hemolith.pages.WORDS - HEAD) / INNER)
+    let i = std.num.max(before(p, n, INNER, want, true), 1) - 1
+    if i + 1 < n {
+        let at = HEAD + (i + 1) * INNER
+        bound = Key { from: p.word(at) ?? 0, to: p.word(at + 1) ?? 0, link: p.word(at + 2) ?? 0 }
+    }
+    p.word(HEAD + i * INNER + 3) ?? EVERYTHING
+}
+
+/// Adds everybody that `person` is linked to to `out`.
+@inline
+priv fn friends<P: hemolith.pages.PageReader>(r: P, root: hemolith.pages.PageRef, person: u64, mut out: Vec<u64>)
+    needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let want = Key { from: person, to: 0, link: 0 }
+    while true {
+        let nobody = Key { from: std.u64.MAX, to: 0, link: 0 }
+        let bound = nobody
+        let next = (root.page.to_u64() << 32) | root.sum.to_u64()
+        while next < NEXT_LEAF {
+            let at = hemolith.pages.PageRef { page: (next >> 32).to_u32(), sum: (next & 0xFFFFFFFF).to_u32() }
+            let had = out.len()
+            let above = bound
+            // This can run more than once, so it starts again each time.
+            hemolith.pages.read(r, at) { p =>
+                out.truncate(had)
+                bound = above
+                next = visit(p, want, mut bound, mut out)
+            }?
+        }
+        if next == EVERYTHING || bound.from != person { return }
+        want = bound
+    }
+}
+
+/// Every page in ordinary memory, for a cache to be compared with. The same code reads both.
+@derive(Copy)
+struct InMemory { words: view Vec<std.sync.Atomic<u64>>, file: view std.os.Fd }
+
+impl hemolith.pages.PageReader for InMemory {
+    @inline
+    fn look(s: Self, at: hemolith.pages.PageRef, f: hemolith.pages.PageView -> ()) -> bool {
+        let start = at.page.to_u64() * hemolith.pages.WORDS
+        if start >= s.words.len() { return false }
+        let .Some(p) = hemolith.pages.PageView.over(s.words.view_of()[start..start + hemolith.pages.WORDS]) else { return false }
+        f(p)
+        true
+    }
+    fn file(s: Self) -> view std.os.Fd { s.file }
+    fn keep(_s: Self, _at: hemolith.pages.PageRef, _page: hemolith.pages.PageView) {}
+}
