@@ -32,7 +32,7 @@ Someone building an app would run into these before the rest. The tables further
 | `smallest-int` | `-` before a number is part of the number, so the smallest `int` can be written. A space between them changes nothing. |
 | `number-forms` | `12` is an `int`, `12.50` is a `decimal(2)` and `1e3` is a `float`. No `.5`, `5.` or zeros in front, such as `007`. |
 | `literal-digits` | A decimal in a request has at most 28 digits, not counting zeros in front, and at most 28 after the point. A few values with 29 digits fit too, but only as a parameter. |
-| `typed-literals` | A type can go before a quoted literal: `date '2026-12-31'`, and the same for `time`, `timestamp`, `bytes`, `json` and `uuid`, which is the ID of a row. It's for places with nothing to take a type from. A plain quoted literal still works everywhere else. |
+| `typed-literals` | A type can go before a quoted literal: `date '2026-12-31'`, and the same for `time`, `timestamp`, `bytes`, `json` and `uuid`, which is the ID of a row. An ID on its own can't set a reference to several tables, because it doesn't say which one. It's for places with nothing to take a type from. A plain quoted literal still works everywhere else. |
 | `syntax-or-unsupported` | Text that doesn't fit the grammar is `syntax`, including `in`, `like`, `join` and `select *`. `unsupported` is for things that fit the grammar and are left out on purpose. |
 | `deep-nesting` | An expression can be 128 levels deep, and more is refused with `too_deep`. A field, parameter or literal is one level. Each `+ - * /`, comparison, `is null`, `not`, minus sign and function adds one to the deepest thing in it, so `1 + 1 + 1` is three. A run of `and`, or a run of `or`, adds one however long it is. Brackets, commas and dots add none, but at most 128 brackets, functions, `not`s and minus signs can be open at once. |
 
@@ -43,7 +43,7 @@ Someone building an app would run into these before the rest. The tables further
 | `delete-words` | `on delete restrict`, `on delete cascade` and `on delete set null`, as in SQL. `restrict` is the default. |
 | `default-words` | `default` and then a literal, or `now()` on a `timestamp`. `now()` works nowhere else, and gives one moment for the whole request. |
 | `type-words` | `text boolean bytes json int float date time timestamp`, `decimal(2)` and `enum('open', 'paid')`. `decimal` has to say its places, 0 to 28. |
-| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. |
+| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. A field has at most one `check` of its own, and any others go after a comma. |
 | `index-words` | `create index on Order (customer, placed)`, on its own and after its table. It can have a name before `on`, which no other index has. A table can't have the same index twice, and an index can't use `id`. It never changes an answer. |
 | `choice-length` | One choice of an enum has at most 255 bytes, all on one line, with no control characters. |
 | `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |

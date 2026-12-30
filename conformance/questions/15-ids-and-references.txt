@@ -297,8 +297,8 @@ delete one from Photo where title = 'first'
 blocked by Comment.on_what 2
 
 === The wrong table for a reference to several
-why: A comment can be on a post or a photo, and not on another comment.
-reading: several-tables
+why: A comment can be on a post or a photo, and not on another comment. An ID on its own doesn't say which of the two tables it's from, with uuid in front or without. The ID of a post does say.
+reading: several-tables, typed-literals
 --- schema
 create table Post (title text);
 create table Photo (title text);
@@ -314,6 +314,30 @@ update Comment set on_what = one(Comment where n = 1) where true
 --- ask
 select n from Comment as c where on_what = c
 --- refuse type_mismatch
+--- ask
+insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'first';
+insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'same ID'
+--- changed 2
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "first"}
++ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "same ID"}
+--- ask
+update Comment set on_what = uuid '019b0000-0000-7000-8000-00000000000a' where true
+--- refuse type_mismatch
+--- ask
+insert into Comment set n = 2, on_what = uuid '019b0000-0000-7000-8000-00000000000a'
+--- refuse type_mismatch
+--- ask
+update Comment set on_what = '019b0000-0000-7000-8000-00000000000a' where true
+--- refuse type_mismatch
+--- ask
+select n from Comment where on_what = uuid '019b0000-0000-7000-8000-00000000000a'
+--- refuse type_mismatch
+--- ask
+update Comment set on_what = one(Photo where title = 'same ID').id where true
+--- changed 1
+--- after
+~ c1 {"on_what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}}
 
 === Delete rules on a reference to several tables
 why: Deleting post p1 takes comment 1, and clears the pin on row 1. Deleting photo h1 takes comment 2, and clears the pin on row 2. Post p2 has the third of each, which stays.

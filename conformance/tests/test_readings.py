@@ -148,7 +148,7 @@ class Readings(Case):
         self.table(None, *(f"create table A (up references A optional{rule})" for rule in
                            ("", " on delete restrict", " on delete cascade", " on delete set null")))
         self.table("syntax", "create table A (up references A optional on delete no action)")
-        self.table("bad_rule", LEFT + "create table B (a references A on delete set null)")
+        self.table("bad_field_option", LEFT + "create table B (a references A on delete set null)")
         self.refuses("delete_blocked", "delete from Customer where email = 'bo'")
 
     def test_default_words(self):
