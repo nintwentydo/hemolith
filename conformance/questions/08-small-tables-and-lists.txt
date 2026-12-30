@@ -1,0 +1,230 @@
+# Small tables inside a row, and lists.
+data: shipments
+
+=== A list keeps repeats, and keeps its shape
+why: A sends to B, B and C. E sends nothing, which is an empty list and not a missing one. C sends one, which is still a list.
+--- ask
+select name, list(destination.name from departures order by number) as places from Warehouse order by name
+--- answer
+{"name": "text", "places": "list(text)"}
+["A", ["B", "B", "C"]]
+["B", ["D", "B"]]
+["C", ["D"]]
+["D", ["A"]]
+["E", []]
+
+=== A list with no order can come in any order
+why: A's shipments are 1, 2 and 3. The design makes no promise about which comes first.
+--- ask
+select list(number from departures) as all_of_them from Warehouse where name = 'A'
+--- answer
+{"all_of_them": "list(int)"}
+[{"any order": [1, 2, 3]}]
+
+=== Several fields make a list of lists
+why: Read from the table, dearest first.
+--- ask
+select name, list(number, cost, weight from departures order by cost desc, number) as sent from Warehouse where name = 'A' or name = 'E' order by name
+--- answer
+{"name": "text", "sent": "list(int, int, int)"}
+["A", [[3, 700, null], [1, 500, null], [2, 500, 2]]]
+["E", []]
+
+=== Filter, sort, skip and stop inside a list
+why: Costs over 0 leaving B: only 4. The three from A by number downwards are 3, 2, 1. Skip one and take one leaves 2.
+--- ask
+select name, list(number from departures where cost > 0 order by number desc limit 1 offset 1) as second from Warehouse order by name
+--- answer
+{"name": "text", "second": "list(int)"}
+["A", [2]]
+["B", []]
+["C", []]
+["D", []]
+["E", []]
+--- ask
+select list(number from departures order by number limit 0) as none from Warehouse where name = 'A'
+--- answer
+{"none": "list(int)"}
+[[]]
+
+=== A missing value in a list stays there
+why: Shipments 1 and 3 have no weight and 2 weighs 2. In a list sorted by weight, missing comes last.
+--- ask
+select list(weight from departures order by number) as w, list(weight from departures order by weight, number) as sorted from Warehouse where name = 'A'
+--- answer
+{"w": "list(int)", "sorted": "list(int)"}
+[[null, 2, null], [2, null, null]]
+
+=== A list with no repeats
+why: A sends to B, B and C. Repeats go before the limit, so two are left.
+reading: list-distinct
+--- ask
+select list(distinct destination.name from departures order by destination.name limit 2) as places from Warehouse where name = 'A'
+--- answer
+{"places": "list(text)"}
+[["B", "C"]]
+--- ask
+select list(distinct destination.name from departures order by number) as places from Warehouse
+--- refuse distinct_order
+
+=== A list inside a list
+why: Lin did 10 on shipment 1 and 12 on shipment 3. Shipment 1 has inspections 10 and 11.
+--- ask
+select name, list(number, list(number from shipment.inspections order by number) from inspections order by number) as nested from Inspector where name = 'Lin'
+--- answer
+{"name": "text", "nested": "list(int, list(int))"}
+["Lin", [[10, [10, 11]], [12, [12]]]]
+
+=== Two conditions on the same inspection
+why: Shipment 1 has one by Lin (10) and one numbered 11 (by Mo), but no single inspection is both.
+--- ask
+select number from Shipment where exists(inspections where number = 11) and exists(inspections where inspector.name = 'Lin')
+--- answer
+{"number": "int"}
+[1]
+--- ask
+select number from Shipment where exists(inspections where number = 11 and inspector.name = 'Lin')
+--- answer
+{"number": "int"}
+
+=== A condition inside that's unknown doesn't count
+why: Only shipment 2 has a weight. For the others "weight > 1" is unknown, so they don't exist here, and "not exists" is a definite true.
+--- ask
+select name, exists(departures where weight > 1) as some, count(departures where not (weight > 1)) as light from Warehouse order by name
+--- answer
+{"name": "text", "some": "boolean", "light": "int"}
+["A", true, 0]
+["B", false, 0]
+["C", false, 0]
+["D", false, 0]
+["E", false, 0]
+
+=== Totals inside a row
+why: E has no departures, so its sum is 0 and its least is missing. C's one shipment has no weight, so that sum is missing.
+reading: other-totals
+--- ask
+select name, sum(cost from departures) as c, sum(weight from departures) as w, min(cost from departures) as least, max(cost from departures) as most from Warehouse order by name
+--- answer
+{"name": "text", "c": "int", "w": "int", "least": "int", "most": "int"}
+["A", 1700, 2, 500, 700]
+["B", 1100, null, 0, 1100]
+["C", 1300, null, 1300, 1300]
+["D", 1700, null, 1700, 1700]
+["E", 0, 0, null, null]
+--- sql
+select name, coalesce((select sum(cost) from shipment where origin = w.id), 0),
+case when exists (select 1 from shipment where origin = w.id) then (select sum(weight) from shipment where origin = w.id) else 0 end,
+(select min(cost) from shipment where origin = w.id), (select max(cost) from shipment where origin = w.id) from warehouse w order by name
+
+=== Ways to count a small table
+why: A sends three to two places, and one has a weight. Two of them cost 500 and go to one place.
+reading: count-table
+--- ask
+select count(departures) as a, count(* from departures) as b, count(weight from departures) as c,
+  count(distinct departures) as d, count(distinct destination from departures) as e,
+  count(departures where cost = 500) as f, count(distinct destination from departures where cost = 500) as g
+from Warehouse where name = 'A'
+--- answer
+{"a": "int", "b": "int", "c": "int", "d": "int", "e": "int", "f": "int", "g": "int"}
+[3, 3, 1, 3, 2, 2, 1]
+
+=== A whole table as a small table
+why: There are three inspections, whichever warehouse is asking.
+reading: count-table
+--- ask
+select name, count(Inspection) as n from Warehouse where name < 'C' order by name
+--- answer
+{"name": "text", "n": "int"}
+["A", 3]
+["B", 3]
+--- ask
+select name from Warehouse where exists(Inspection) and name = 'A'
+--- answer
+{"name": "text"}
+["A"]
+
+=== A small table of a small table is totalled inside out
+why: From A: shipment 1 has two inspections, 3 has one and 2 has none, so 3. Nothing else is inspected.
+--- ask
+select name, sum(count(inspections) from departures) as n from Warehouse order by name
+--- answer
+{"name": "text", "n": "int"}
+["A", 3]
+["B", 0]
+["C", 0]
+["D", 0]
+["E", 0]
+
+=== Reach a small table through a reference
+why: For each inspection, count what else is on its shipment. Shipment 1 has two and shipment 3 has one.
+--- ask
+select number, count(shipment.inspections) as n from Inspection order by number
+--- answer
+{"number": "int", "n": "int"}
+[10, 2]
+[11, 2]
+[12, 1]
+--- ask
+select sum(count(shipment.inspections)) as n from Inspection
+--- refuse repeats
+
+=== Only a list can sort or stop
+why: "The three dearest added up" isn't in the grammar yet, so it's refused and not half done.
+reading: list-only-tail
+--- ask
+select sum(cost from departures order by cost desc limit 2) from Warehouse
+--- refuse syntax
+--- ask
+select name from Warehouse where exists(departures limit 1)
+--- refuse syntax
+
+=== A list needs somewhere to come from
+why: list(name) alone doesn't say which rows.
+--- ask
+select list(name) from Warehouse
+--- refuse syntax
+
+=== A list is only an answer
+why: The design says a list is a result, never a value to compare.
+reading: list-opaque
+--- ask
+select name from Warehouse where list(number from departures) = 1
+--- refuse type_mismatch
+--- ask
+select name, list(number from departures) as l from Warehouse order by l
+--- refuse type_mismatch
+--- ask
+select distinct list(number from departures) as l from Warehouse
+--- refuse type_mismatch
+
+=== One, and a dot after it
+why: Shipment 6 goes from D to A.
+--- ask
+select number, one(Warehouse where name = 'E').name as spare from Shipment where origin = one(Warehouse where name = 'D')
+--- answer
+{"number": "int", "spare": "text"}
+[6, "E"]
+
+=== One is looked up even when no row needs it
+why: No warehouse is called X, so the question can't mean anything. No shipment has number 999 either, and a quiet empty answer would hide the mistake.
+reading: one-looks-first
+--- ask
+select number from Shipment where number = 999 and origin = one(Warehouse where name = 'X')
+--- refuse not_one
+--- ask
+update Shipment set origin = one(Warehouse where name = 'X') where number = 999
+--- refuse not_one
+
+=== One that depends on the row is looked up for each row
+why: Shipment 1 has two inspections, so it fails. Shipment 3 has exactly one, which is 12.
+--- ask
+select one(inspections where number > 0).number as i from Shipment where number = 3
+--- answer
+{"i": "int"}
+[12]
+--- ask
+select one(inspections where number > 0).number as i from Shipment where number = 1
+--- refuse not_one
+--- ask
+select one(inspections where number > 0).number as i from Shipment where number = 2
+--- refuse not_one

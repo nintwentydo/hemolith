@@ -1,0 +1,553 @@
+# Numbers are exact or refused. Every sum here was done on paper, and Postgres or SQLite checks the ones it can.
+
+=== The ends of int survive a save and a read
+why: The largest is 2^63 - 1 and the smallest is -2^63. Both travel as text because they're past 9,007,199,254,740,991.
+reading: smallest-int, text-numbers
+--- schema
+create table Num (n int unique, i int)
+--- rows
+table Num n i
+--- ask
+insert into Num set n = 1, i = 9223372036854775807;
+insert into Num set n = 2, i = -9223372036854775808;
+insert into Num set n = 3, i = $edge;
+insert into Num set n = 4, i = $past;
+select n, i, i - 1 < i as less from Num where n != 2 order by i, n
+--- params
+{"edge": 9007199254740991, "past": "9007199254740992"}
+--- answer
+{"n": "int", "i": "int", "less": "boolean"}
+[3, 9007199254740991, true]
+[4, "9007199254740992", true]
+[1, "9223372036854775807", true]
+--- changed 4
+--- after
++ Num {"n": 1, "i": "9223372036854775807"}
++ Num {"n": 2, "i": "-9223372036854775808"}
++ Num {"n": 3, "i": 9007199254740991}
++ Num {"n": 4, "i": "9007199254740992"}
+--- ask
+select max(i) - 1 as most, min(i) + 1 as least, sum(i) as total from Num where n < 3
+--- answer
+{"most": "int", "least": "int", "total": "int"}
+["9223372036854775806", "-9223372036854775807", -1]
+
+=== One past either end is refused
+why: 9223372036854775807 + 1 and its relatives need a 65th bit. None may wrap round to a negative number.
+--- schema
+create table Num (n int unique, i int)
+--- rows
+table Num n i
+top [1, "9223372036854775807"]
+low [2, "-9223372036854775808"]
+--- ask
+select i + 1 from Num where n = 1
+--- refuse number_overflow
+--- ask
+select i - 1 from Num where n = 2
+--- refuse number_overflow
+--- ask
+select -i from Num where n = 2
+--- refuse number_overflow
+--- ask
+select i * -1 from Num where n = 2
+--- refuse number_overflow
+--- ask
+select i * 2 from Num where n = 1
+--- refuse number_overflow
+--- ask
+update Num set i = i + 1 where true
+--- refuse number_overflow
+--- ask
+select n from Num where i + 1 > 0
+--- refuse number_overflow
+
+=== A number too big to write
+why: 9223372036854775808 is one past the largest int, and 2^96 is one past the largest decimal. The last has 5,000 digits.
+--- schema
+create table Num (n int, d decimal(0) optional)
+--- rows
+table Num n d
+r [1, null]
+--- ask
+select n from Num where n = 9223372036854775808
+--- refuse bad_value
+--- ask
+update Num set n = $big where true
+--- params
+{"big": "9223372036854775808"}
+--- refuse bad_value
+--- ask
+update Num set n = $big where true
+--- params
+{"big": 9223372036854775808}
+--- refuse bad_value
+--- ask
+update Num set d = $big where true
+--- params
+{"big": "79228162514264337593543950336"}
+--- refuse bad_value
+--- ask
+update Num set d = $big where true;
+select d from Num
+--- params
+{"big": "79228162514264337593543950335"}
+--- answer
+{"d": "decimal(0)"}
+["79228162514264337593543950335"]
+--- changed 1
+--- after
+~ r {"d": "79228162514264337593543950335"}
+--- ask
+select d + 1 from Num
+--- refuse number_overflow
+
+=== A total can pass the end on the way, but not finish there
+why: 9223372036854775807 + 1 - 1 is 9223372036854775807, whatever order the rows are added in. Without the last row it's one too many.
+reading: sum-end-only
+--- schema
+create table Num (n int, i int)
+--- rows
+table Num n i
+a [1, "9223372036854775807"]
+b [2, 1]
+c [3, -1]
+--- ask
+select sum(i) from Num
+--- answer
+{"sum(i)": "int"}
+["9223372036854775807"]
+--- ask
+select sum(i) from Num where n < 3
+--- refuse number_overflow
+--- ask
+select sum(i from Num where n < 3) as t from Num
+--- refuse number_overflow
+
+=== Decimals add and multiply exactly
+why: 0.10 + 0.20 is 0.30, which a float gets wrong. 0.10 x 0.20 is 0.0200, with 2 + 2 places. 3 x 0.10 is 0.30. 0.10 + 0.125 is 0.225, with the larger number of places.
+reading: decimal-places, number-forms
+--- schema
+create table Price (n int, a decimal(2), b decimal(2))
+--- rows
+table Price n a b
+p [3, "0.10", "0.20"]
+--- ask
+select a + b as added, a * b as product, n * a as three, a + 0.125 as more, a - b as less, -a as minus from Price
+--- answer
+{"added": "decimal(2)", "product": "decimal(4)", "three": "decimal(2)", "more": "decimal(3)", "less": "decimal(2)", "minus": "decimal(2)"}
+["0.30", "0.0200", "0.30", "0.225", "-0.10", "-0.10"]
+--- postgres
+select a + b, a * b, n * a, a + 0.125, a - b, -a from price
+--- ask
+select n from Price where a + b = 0.3 and a + b = 0.300 and n = 3.0 and n < 3.01
+--- answer
+{"n": "int"}
+[3]
+
+=== Decimal totals
+why: 0.10 ten times is exactly 1.00. 19.99 + 0.01 + the missing one is 20.00.
+--- schema
+create table Item (n int, kind int, price decimal(2) optional)
+--- rows
+table Item n kind price
+a [1, 1, "0.10"]
+b [2, 1, "0.10"]
+c [3, 1, "0.10"]
+d [4, 1, "0.10"]
+e [5, 1, "0.10"]
+f [6, 1, "0.10"]
+g [7, 1, "0.10"]
+h [8, 1, "0.10"]
+i [9, 1, "0.10"]
+j [10, 1, "0.10"]
+k [11, 2, "19.99"]
+l [12, 2, "0.01"]
+m [13, 2, null]
+n [14, 3, null]
+--- ask
+select kind, sum(price) as total, count(price) as known, min(price) as least, max(price) as most from Item group by kind order by kind
+--- answer
+{"kind": "int", "total": "decimal(2)", "known": "int", "least": "decimal(2)", "most": "decimal(2)"}
+[1, "1.00", 10, "0.10", "0.10"]
+[2, "20.00", 2, "0.01", "19.99"]
+[3, null, 0, null, null]
+--- postgres
+select kind, sum(price), count(price), min(price), max(price) from item group by kind order by kind
+--- ask
+select sum(price) from Item where n > 100
+--- answer
+{"sum(price)": "decimal(2)"}
+["0.00"]
+
+=== Hemolith never rounds a decimal to fit
+why: 1.255 has three places and the field has two. 1.250 is exactly 1.25, so nothing is lost. 7 is 7.00.
+reading: fits-by-value, text-numbers
+--- schema
+create table Price (n int unique, a decimal(2))
+--- rows
+table Price n a
+p [1, "5.00"]
+--- ask
+update Price set a = 1.255 where true
+--- refuse bad_value
+--- ask
+update Price set a = $a where true
+--- params
+{"a": "1.255"}
+--- refuse bad_value
+--- ask
+update Price set a = a * 0.999 where true
+--- refuse bad_value
+--- ask
+update Price set a = 1.250 where true; select a from Price
+--- answer
+{"a": "decimal(2)"}
+["1.25"]
+--- changed 1
+--- after
+~ p {"a": "1.25"}
+--- ask
+update Price set a = $a where true; select a from Price
+--- params
+{"a": "7"}
+--- answer
+{"a": "decimal(2)"}
+["7.00"]
+--- changed 1
+--- after
+~ p {"a": "7.00"}
+--- ask
+update Price set a = 8 where true; select a from Price
+--- answer
+{"a": "decimal(2)"}
+["8.00"]
+--- changed 1
+--- after
+~ p {"a": "8.00"}
+
+=== A decimal never fits an int
+why: The type is wrong, even when the value is whole.
+reading: fits-by-value
+--- schema
+create table Num (n int, a decimal(2))
+--- rows
+table Num n a
+p [1, "5.00"]
+--- ask
+update Num set n = a where true
+--- refuse type_mismatch
+--- ask
+update Num set n = 2.0 where true
+--- refuse type_mismatch
+
+=== Division is exact or refused
+why: 7 / 2 is 3.5, not 3. 1 / 8 is 0.125. 6 / 3 is 2. -7 / 2 is -3.5. 1 / 3 never ends. 5.00 / 2 is 2.5.
+reading: exact-division, decimal-places
+--- schema
+create table Num (n int, a decimal(2))
+--- rows
+table Num n a
+p [7, "5.00"]
+--- ask
+select n / 2 as half, 1 / 8 as eighth, 6 / 3 as two, -n / 2 as neg, a / 2 as half_a, 0 / n as zero from Num
+--- answer
+{"half": "decimal", "eighth": "decimal", "two": "decimal", "neg": "decimal", "half_a": "decimal", "zero": "decimal"}
+["3.5", "0.125", "2", "-3.5", "2.5", "0"]
+--- ask
+select 1 / 3 as third from Num
+--- refuse inexact
+--- ask
+select 1 / 3 * 3 as one_again from Num
+--- refuse inexact
+--- ask
+select n / 0 as x from Num
+--- refuse divide_by_zero
+--- ask
+select n / (a - 5) as x from Num
+--- refuse divide_by_zero
+--- ask
+select 0 / 0 as x from Num
+--- refuse divide_by_zero
+
+=== Dividing by zero in no rows is fine
+why: There's no row to divide.
+--- schema
+create table Num (n int)
+--- rows
+table Num n
+--- ask
+select 1 / n as x from Num
+--- answer
+{"x": "decimal"}
+
+=== A guard on the left stops the division
+why: The row with n = 0 fails the first test, so the second never runs. 8 / 2 is 4 and 8 / 4 is 2.
+reading: left-to-right
+--- schema
+create table Num (n int)
+--- rows
+table Num n
+a [0]
+b [2]
+c [4]
+--- ask
+select n from Num where n != 0 and 8 / n > 2
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Num where n = 0 or 8 / n = 2 order by n
+--- answer
+{"n": "int"}
+[0]
+[4]
+--- ask
+select n from Num where 8 / n > 2 and n != 0
+--- refuse divide_by_zero
+
+=== Dividing by a missing number gives a missing value
+why: Any arithmetic with a missing value is missing.
+--- schema
+create table Num (n int, d int optional)
+--- rows
+table Num n d
+a [1, null]
+--- ask
+select n / d as x, d / n as y from Num
+--- answer
+{"x": "decimal", "y": "decimal"}
+[null, null]
+
+=== Whole numbers and decimals compare exactly
+why: 9223372036854775806.5 sits between the two largest ints. As floats, all three are the same number.
+--- schema
+create table Num (n int, i int)
+--- rows
+table Num n i
+a [1, "9223372036854775806"]
+b [2, "9223372036854775807"]
+--- ask
+select n from Num where i > 9223372036854775806.5
+--- answer
+{"n": "int"}
+[2]
+--- postgres
+select n from num where i > 9223372036854775806.5
+
+=== Whole numbers past 2^53 don't blur together
+why: 9007199254740992 and 9007199254740993 are the same number as floats, and different as ints.
+--- schema
+create table Num (n int, i int unique)
+--- rows
+table Num n i
+a [1, "9007199254740992"]
+b [2, "9007199254740993"]
+--- ask
+select n from Num where i = $i
+--- params
+{"i": "9007199254740993"}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select count(distinct i) from Num
+--- answer
+{"count(distinct i)": "int"}
+[2]
+--- sql
+select count(distinct i) from num
+
+=== Averages are exact or refused
+why: (1 + 2) / 2 is 1.5. (1 + 1 + 2) / 3 never ends. A missing value isn't counted, so 4 and missing average 4. No rows give a missing average.
+reading: other-totals, exact-division
+--- schema
+create table Num (k int, n int optional)
+--- rows
+table Num k n
+a [1, 1]
+b [1, 2]
+c [2, 1]
+d [2, 1]
+e [2, 2]
+f [3, 4]
+g [3, null]
+h [4, null]
+--- ask
+select k, avg(n) as mean from Num where k != 2 group by k order by k
+--- answer
+{"k": "int", "mean": "decimal"}
+[1, "1.5"]
+[3, "4"]
+[4, null]
+--- ask
+select avg(n) from Num where k = 2
+--- refuse inexact
+--- ask
+select avg(n) as a, min(n) as b, max(n) as c, sum(n) as d, count(*) as e from Num where k > 9
+--- answer
+{"a": "decimal", "b": "int", "c": "int", "d": "int", "e": "int"}
+[null, null, null, 0, 0]
+
+=== Zero, and minus zero
+why: -0 is 0. As a decimal it's 0.00, never "-0.00". The float -0.0 is saved as 0.
+--- schema
+create table Zero (n int, d decimal(2), f float)
+--- rows
+table Zero n d f
+a [0, "0.00", 0.0]
+--- ask
+update Zero set n = -0, d = -0.00, f = -0.0 where true;
+select n, d, f, -d as minus_d, n * -5 as product from Zero where f = 0.0 and d = 0
+--- answer
+{"n": "int", "d": "decimal(2)", "f": "float", "minus_d": "decimal(2)", "product": "int"}
+[0, "0.00", 0.0, "0.00", 0]
+--- changed 1
+--- after
+
+=== Floats
+why: 0.1 + 0.2 as floats is 0.30000000000000004. That's the known answer in every language with 64-bit floats. The exact total of ten 0.1s rounds to 1.0, where adding them one by one gives 0.9999999999999999.
+reading: float-total, float-apart
+--- schema
+create table Reading (n int, f float)
+--- rows
+table Reading n f
+a [1, 0.1]
+b [2, 0.1]
+c [3, 0.1]
+d [4, 0.1]
+e [5, 0.1]
+f [6, 0.1]
+g [7, 0.1]
+h [8, 0.1]
+i [9, 0.1]
+j [10, 0.1]
+k [11, 0.2]
+--- ask
+select f + 0.2 as x from Reading where n = 1
+--- answer
+{"x": "float"}
+[0.30000000000000004]
+--- ask
+select sum(f) as total from Reading where n < 11
+--- answer
+{"total": "float"}
+[1.0]
+--- ask
+select count(*) from Reading where f = 0.1
+--- answer
+{"count(*)": "int"}
+[10]
+--- ask
+select n from Reading where f > $f
+--- params
+{"f": 0.15}
+--- answer
+{"n": "int"}
+[11]
+--- ask
+select n from Reading where f > n
+--- refuse type_mismatch
+--- ask
+select f / 0 as x from Reading
+--- refuse divide_by_zero
+
+=== A float that gets too big
+why: 1e308 x 10 is past the largest float, and Hemolith has no infinity.
+--- schema
+create table Reading (f float)
+--- rows
+table Reading f
+a [1e308]
+--- ask
+select f * 10 as x from Reading
+--- refuse number_overflow
+--- ask
+select f + f as x from Reading
+--- refuse number_overflow
+
+=== A float is never minus zero
+why: Computers keep two zeros, and 0 x -1.5 gives the negative one. The two are equal, so showing them differently would be odd.
+--- schema
+create table Reading (n int, f float)
+--- rows
+table Reading n f
+a [1, 0.0]
+b [2, 1.5]
+--- ask
+select f * $m as x, -f as y from Reading where n = 1
+--- params
+{"m": -1.5}
+--- answer
+{"x": "float", "y": "float"}
+[0.0, 0.0]
+--- ask
+update Reading set f = $z where n = 2
+--- params
+{"z": -0.0}
+--- changed 1
+--- after
+~ b {"f": 0.0}
+
+=== A float can't be added to an exact number
+why: The design keeps floats apart from exact numbers. A number written in the request can still go with either.
+reading: float-apart
+--- schema
+create table Reading (n int, f float, d decimal(2))
+--- rows
+table Reading n f d
+a [2, 0.5, "1.25"]
+--- ask
+select f + n as x from Reading
+--- refuse type_mismatch
+--- ask
+select d * f as x from Reading
+--- refuse type_mismatch
+--- ask
+select n / f as x from Reading
+--- refuse type_mismatch
+--- ask
+select f + 1 as x, f * 2.5 as y from Reading
+--- answer
+{"x": "float", "y": "float"}
+[1.5, 1.25]
+
+=== An exact number sent as a float is refused
+why: 12.5 as a JSON number has already been through a float in many programs. The formats page says decimals travel as text.
+--- schema
+create table Price (a decimal(2))
+--- rows
+table Price a
+p ["12.50"]
+--- ask
+select a from Price where a = $a
+--- params
+{"a": 12.5}
+--- refuse type_mismatch
+--- ask
+select a from Price where a = $a
+--- params
+{"a": "12.5"}
+--- answer
+{"a": "decimal(2)"}
+["12.50"]
+
+=== The longest decimals
+why: 28 places is the most. 2^96 - 1 is 79228162514264337593543950335, so with 28 places the most is 7.9228162514264337593543950335.
+reading: decimal-size
+--- schema
+create table Fine (d decimal(28))
+--- rows
+table Fine d
+a ["7.9228162514264337593543950335"]
+--- ask
+select d, -d as low, d = 7.9228162514264337593543950335 as same from Fine
+--- answer
+{"d": "decimal(28)", "low": "decimal(28)", "same": "boolean"}
+["7.9228162514264337593543950335", "-7.9228162514264337593543950335", true]
+--- ask
+select d + 0.0000000000000000000000000001 as x from Fine
+--- refuse number_overflow
+--- ask
+update Fine set d = 8 where true
+--- refuse bad_value

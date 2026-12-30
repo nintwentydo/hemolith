@@ -1,0 +1,24 @@
+# Rows from the language trial. Loans, reviews, payments, rides and friends.
+schema library
+table Member email name phone
+table Book isbn title genre
+table Loan ref member book fee returned days
+table Review code loan rating
+table Payment receipt member amount
+table Station code
+s_T ["T"]
+s_M ["M"]
+s_S ["S"]
+s_Z ["Z"]
+table Ride ticket origin destination minutes fare
+ride_ss ["ss", "@s_S", "@s_S", 1, 0]
+ride_tt ["tt", "@s_T", "@s_T", 1, 1]
+ride_direct ["direct", "@s_S", "@s_T", 9, 0]
+ride_slow ["slow", "@s_S", "@s_T", 10, 2]
+ride_one ["one", "@s_S", "@s_M", 2, 3]
+ride_two ["two", "@s_S", "@s_M", 2, 3]
+ride_red ["red", "@s_M", "@s_T", 2, 0]
+ride_blue ["blue", "@s_M", "@s_T", 2, 0]
+ride_back ["back", "@s_M", "@s_S", 1, 1]
+ride_in ["in", "@s_Z", "@s_M", 1, 0]
+table Friend a b

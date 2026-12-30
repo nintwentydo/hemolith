@@ -1,0 +1,279 @@
+# The three delete rules, and what blocks a delete. The first four are the worked delete table in the data model.
+data: tags
+
+=== Shipment 1 is blocked, and its assignment stays
+why: Inspections 10 and 11 block it. Assignment 20 would have gone, but nothing changes.
+--- ask
+delete one from Shipment where number = 1
+--- refuse delete_blocked
+blocked by Inspection.shipment 2
+
+=== Shipment 2 goes, and takes its assignment
+why: Nobody inspected it. Assignment 21 goes with it. The tag and both warehouses stay.
+reading: count-changed
+--- ask
+delete one from Shipment where number = 2
+--- changed 1
+--- after
+- s2
+- t21
+
+=== The tag is blocked by both assignments
+why: Assignments 20 and 21 use it, and that rule refuses.
+--- ask
+delete one from Tag where name = 'fragile'
+--- refuse delete_blocked
+blocked by Assignment.tag 2
+
+=== Warehouse A is blocked by four shipments
+why: 1, 2 and 3 leave it and 6 arrives.
+--- ask
+delete one from Warehouse where name = 'A'
+--- refuse delete_blocked
+blocked by Shipment.origin 3
+blocked by Shipment.destination 1
+
+=== What's in the way can go in the same request, in either order
+why: The rule is checked at the end. Shipment 1's inspections are gone by then, whether they went first or last. Assignment 20 goes with it.
+reading: blocked-at-end
+--- ask
+delete one from Shipment where number = 1;
+delete from Inspection where number < 12
+--- changed 3
+--- after
+- s1
+- i10
+- i11
+- t20
+
+=== A statement after a delete sees what went with it
+why: Assignment 21 went with shipment 2, so one is left.
+reading: cascade-now
+--- ask
+delete one from Shipment where number = 2;
+select count(*) as n from Assignment
+--- answer
+{"n": "int"}
+[1]
+--- changed 1
+--- after
+- s2
+- t21
+
+=== A blocked delete undoes the statements before it
+why: Warehouse F was added first. The delete is refused, so F goes too.
+--- ask
+insert into Warehouse set name = 'F';
+delete one from Warehouse where name = 'B'
+--- refuse delete_blocked
+
+=== Delete everything, then nothing's in the way
+why: In one request, in the worst order. By the end nothing points at anything.
+reading: blocked-at-end
+--- ask
+delete from Warehouse where true;
+delete from Shipment where true;
+delete from Tag where true;
+delete from Inspector where true;
+delete from Inspection where true;
+select count(*) as n from Assignment
+--- answer
+{"n": "int"}
+[0]
+--- changed 18
+--- after
+- A
+- B
+- C
+- D
+- E
+- lin
+- mo
+- fragile
+- s1
+- s2
+- s3
+- s4
+- s5
+- s6
+- s7
+- i10
+- i11
+- i12
+- t20
+- t21
+
+=== Clear the reference
+why: Bob and Cat report to Ann. When she goes they stay, with no boss. Dee still reports to Bob.
+--- schema
+create table Person (name text unique, boss references Person optional inverse team on delete set null)
+--- rows
+table Person name boss
+ann ["Ann", null]
+bob ["Bob", "@ann"]
+cat ["Cat", "@ann"]
+dee ["Dee", "@bob"]
+--- ask
+delete one from Person where name = 'Ann';
+select name, boss is null as free from Person order by name
+--- answer
+{"name": "text", "free": "boolean"}
+["Bob", true]
+["Cat", true]
+["Dee", false]
+--- changed 1
+--- after
+- ann
+~ bob {"boss": null}
+~ cat {"boss": null}
+
+=== Clearing can break a check, and then nothing happens
+why: Every task needs an owner or a team. Clearing the owner leaves neither.
+reading: row-rules-now
+--- schema
+create table Person (name text unique);
+create table Task (n int, owner references Person optional on delete set null, team text optional, check (owner is not null or team is not null))
+--- rows
+table Person name
+ann ["Ann"]
+bob ["Bob"]
+table Task n owner team
+t1 [1, "@ann", null]
+t2 [2, "@bob", "blue"]
+--- ask
+delete one from Person where name = 'Ann'
+--- refuse check_failed
+--- ask
+delete one from Person where name = 'Bob'
+--- changed 1
+--- after
+- bob
+~ t2 {"owner": null}
+
+=== A chain of deletes
+why: Deleting the top folder takes b, then c inside b, then the file in c. d is a separate top folder.
+--- schema
+create table Folder (name text unique, parent references Folder optional inverse folders on delete cascade);
+create table File (name text unique, folder references Folder inverse files on delete cascade)
+--- rows
+table Folder name parent
+a ["a", null]
+b ["b", "@a"]
+c ["c", "@b"]
+d ["d", null]
+table File name folder
+f1 ["f1", "@c"]
+f2 ["f2", "@d"]
+--- ask
+delete one from Folder where name = 'a'
+--- changed 1
+--- after
+- a
+- b
+- c
+- f1
+
+=== A chain that hits a refusal does nothing
+why: The file goes with its folder, but a link that refuses still points at the file.
+--- schema
+create table Folder (name text unique);
+create table File (name text unique, folder references Folder on delete cascade);
+create table Pin (n int, file references File)
+--- rows
+table Folder name
+a ["a"]
+b ["b"]
+table File name folder
+f1 ["f1", "@a"]
+f2 ["f2", "@b"]
+table Pin n file
+p1 [1, "@f1"]
+--- ask
+delete from Folder where true
+--- refuse delete_blocked
+blocked by Pin.file 1
+
+=== Two ways to the same row
+why: The pin goes with its folder, so it can't block the file. The order the rules are followed in can't matter.
+reading: blocked-at-end
+--- schema
+create table Folder (name text unique);
+create table File (name text unique, folder references Folder on delete cascade);
+create table Pin (n int, file references File, folder references Folder on delete cascade)
+--- rows
+table Folder name
+a ["a"]
+b ["b"]
+table File name folder
+f1 ["f1", "@a"]
+table Pin n file folder
+p1 [1, "@f1", "@a"]
+--- ask
+delete one from Folder where name = 'a'
+--- changed 1
+--- after
+- a
+- f1
+- p1
+
+=== A loop of deletes ends
+why: Three rows point at each other in a ring, and each goes with the one it points at. A fourth points at itself.
+--- schema
+create table Ring (name text unique, next references Ring on delete cascade)
+--- rows
+table Ring name next
+a ["a", "@b"]
+b ["b", "@c"]
+c ["c", "@a"]
+d ["d", "@d"]
+--- ask
+delete one from Ring where name = 'b'
+--- changed 1
+--- after
+- a
+- b
+- c
+--- ask
+delete one from Ring where name = 'd'
+--- changed 1
+--- after
+- d
+
+=== Rows that point at each other go together
+why: Each blocks the other alone. In one statement or one request, both are gone by the end.
+reading: blocked-at-end
+--- schema
+create table Pair (name text unique, other references Pair)
+--- rows
+table Pair name other
+a ["a", "@b"]
+b ["b", "@a"]
+c ["c", "@c"]
+--- ask
+delete one from Pair where name = 'a'
+--- refuse delete_blocked
+blocked by Pair.other 1
+--- ask
+delete one from Pair where name = 'c'
+--- changed 1
+--- after
+- c
+--- ask
+delete one from Pair where name = 'a';
+delete one from Pair where name = 'b'
+--- changed 2
+--- after
+- a
+- b
+
+=== A blocked delete can be fixed by moving what's in the way
+why: Inspections 10 and 11 move to shipment 2 first, so nothing blocks shipment 1. Assignment 20 goes with it.
+--- ask
+update Inspection set shipment = one(Shipment where number = 2) where shipment.number = 1;
+delete one from Shipment where number = 1
+--- changed 3
+--- after
+- s1
+- t20
+~ i10 {"shipment": "@s2"}
+~ i11 {"shipment": "@s2"}

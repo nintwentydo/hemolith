@@ -1,0 +1,257 @@
+# Row IDs, references by ID, and references to several tables.
+data: shipments
+
+=== Every row has an ID
+why: The IDs are the ones the rows were loaded with. Following a reference and reading its ID gives the row it points at.
+reading: row-id
+--- ask
+select id, origin.id as o, number from Shipment where number = 1
+--- answer
+{"id": "id", "o": "id", "number": "int"}
+["@s1", "@A", 1]
+--- ask
+select number from Shipment where origin.id = $id order by number
+--- params
+{"id": "@A"}
+--- answer
+{"number": "int"}
+[1]
+[2]
+[3]
+
+=== A reference compares with an ID
+why: Text that meets a reference is read as an ID. Shipments 4 and 7 leave B.
+reading: text-takes-type
+--- ask
+select number from Shipment where origin = $id order by number
+--- params
+{"id": "@B"}
+--- answer
+{"number": "int"}
+[4]
+[7]
+--- ask
+select number from Shipment where origin = 'B'
+--- refuse bad_value
+
+=== An app can make its own ID
+why: The decided rule. The new row keeps the ID it was given.
+reading: own-id
+--- ask
+insert into Warehouse set id = $id, name = 'F';
+select id, name from Warehouse where name = 'F'
+--- params
+{"id": "019b0000-0000-7abc-8def-0123456789ab"}
+--- answer
+{"id": "id", "name": "text"}
+["019b0000-0000-7abc-8def-0123456789ab", "F"]
+--- changed 1
+--- after
++ Warehouse {"id": "019b0000-0000-7abc-8def-0123456789ab", "name": "F"}
+
+=== An ID in capitals is the same ID
+why: Capitals mean nothing in hex. IDs always come back in lower case, so apps can compare them as text.
+reading: own-id
+--- ask
+insert into Warehouse set id = $id, name = 'F';
+select id from Warehouse where name = 'F'
+--- params
+{"id": "019B0000-0000-7ABC-8DEF-0123456789AB"}
+--- answer
+{"id": "id"}
+["019b0000-0000-7abc-8def-0123456789ab"]
+--- changed 1
+--- after
++ Warehouse {"id": "019b0000-0000-7abc-8def-0123456789ab", "name": "F"}
+--- ask
+select name from Warehouse where id = $id
+--- params
+{"id": "019B0000-0000-7ABC-8DEF-0123456789AB"}
+--- answer
+{"name": "text"}
+["F"]
+
+=== Hemolith makes an ID when there isn't one
+why: The new row has an ID, and it's not one of the others.
+--- ask
+insert into Warehouse set name = 'F';
+select count(id) as n, count(distinct id) as different from Warehouse
+--- answer
+{"n": "int", "different": "int"}
+[6, 6]
+--- changed 1
+--- after
++ Warehouse {"name": "F"}
+
+=== IDs that won't do
+why: The first is taken, the second is a random ID (version 4), and the third isn't an ID.
+reading: own-id
+--- ask
+insert into Warehouse set id = $id, name = 'F'
+--- params
+{"id": "@A"}
+--- refuse id_taken
+--- ask
+insert into Warehouse set id = '9b2f8f0e-52c1-4d6b-8a57-0c1d2e3f4a5b', name = 'F'
+--- refuse bad_value
+--- ask
+insert into Warehouse set id = 'F', name = 'F'
+--- refuse bad_value
+
+=== An ID never comes back
+why: The decided rule is that an ID is never reused, so a deleted row's ID stays used. If the request that used an ID was undone, the ID was never used.
+reading: own-id
+--- ask
+delete one from Warehouse where name = 'E'
+--- changed 1
+--- after
+- E
+--- ask
+insert into Warehouse set id = $id, name = 'E'
+--- params
+{"id": "@E"}
+--- refuse id_taken
+--- ask
+insert into Warehouse set id = '019b0000-0000-7abc-8def-0123456789ab', name = 'A'
+--- refuse unique_clash
+--- ask
+insert into Warehouse set id = '019b0000-0000-7abc-8def-0123456789ab', name = 'G'
+--- changed 1
+--- after
++ Warehouse {"id": "019b0000-0000-7abc-8def-0123456789ab", "name": "G"}
+
+=== An ID never changes
+why: The decided rule.
+reading: row-id
+--- ask
+update one Warehouse set id = '019b0000-0000-7abc-8def-0123456789ab' where name = 'A'
+--- refuse id_fixed
+
+=== A reference to a row that isn't there
+why: No warehouse has that ID, and a shipment's ID isn't a warehouse's.
+reading: set-by-id
+--- ask
+update one Shipment set origin = $id where number = 1
+--- params
+{"id": "019b0000-0000-7abc-8def-0123456789ab"}
+--- refuse missing_row
+--- ask
+update one Shipment set origin = $id where number = 1
+--- params
+{"id": "@s2"}
+--- refuse missing_row
+--- ask
+update one Shipment set origin = $id where number = 1
+--- params
+{"id": "@C"}
+--- changed 1
+--- after
+~ s1 {"origin": "@C"}
+
+=== Two rows that need each other
+why: Neither can be added first. With IDs made by the app they go in together, and references are checked at the end.
+reading: set-by-id
+--- schema
+create table Pair (name text unique, other references Pair)
+--- rows
+table Pair name other
+--- ask
+insert into Pair set id = $a, name = 'a', other = $b
+--- params
+{"a": "019b0000-0000-7000-8000-00000000000a", "b": "019b0000-0000-7000-8000-00000000000b"}
+--- refuse missing_row
+--- ask
+insert into Pair set id = $a, name = 'a', other = $b;
+insert into Pair set id = $b, name = 'b', other = $a;
+select name, other.name as other from Pair order by name
+--- params
+{"a": "019b0000-0000-7000-8000-00000000000a", "b": "019b0000-0000-7000-8000-00000000000b"}
+--- answer
+{"name": "text", "other": "text"}
+["a", "b"]
+["b", "a"]
+--- changed 2
+--- after
++ Pair a {"id": "019b0000-0000-7000-8000-00000000000a", "name": "a", "other": "@b"}
++ Pair b {"id": "019b0000-0000-7000-8000-00000000000b", "name": "b", "other": "@a"}
+
+=== A reference to one of several tables
+why: Two comments are on a post, one on a photo and one on nothing. Post p1 has two and photo h1 has one.
+reading: several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional inverse comments)
+--- rows
+table Post title
+p1 ["first"]
+p2 ["second"]
+table Photo title
+h1 ["first"]
+table Comment n on_what
+c1 [1, "@p1"]
+c2 [2, "@p1"]
+c3 [3, "@h1"]
+c4 [4, null]
+--- ask
+select title, count(comments) as n from Post order by title
+--- answer
+{"title": "text", "n": "int"}
+["first", 2]
+["second", 0]
+--- ask
+select title, list(n from comments) as l from Photo
+--- answer
+{"title": "text", "l": "list(int)"}
+["first", [3]]
+--- ask
+select n from Comment where on_what is null
+--- answer
+{"n": "int"}
+[4]
+--- ask
+select count(distinct on_what) as things from Comment
+--- answer
+{"things": "int"}
+[2]
+--- ask
+select count(*) as n from Comment group by on_what order by n desc limit 1
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where on_what = one(Photo where title = 'first')
+--- answer
+{"n": "int"}
+[3]
+--- ask
+update one Comment set on_what = one(Photo where title = 'first') where n = 4
+--- changed 1
+--- after
+~ c4 {"on_what": "@h1"}
+--- ask
+select on_what.title from Comment
+--- refuse unsupported
+--- ask
+delete one from Photo where title = 'first'
+--- refuse delete_blocked
+blocked by Comment.on_what 2
+
+=== The wrong table for a reference to several
+why: A comment can be on a post or a photo, and not on another comment.
+reading: several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional)
+--- rows
+table Post title
+table Photo title
+table Comment n on_what
+c1 [1, null]
+--- ask
+update Comment set on_what = one(Comment where n = 1) where true
+--- refuse type_mismatch
+--- ask
+select n from Comment as c where on_what = c
+--- refuse type_mismatch
