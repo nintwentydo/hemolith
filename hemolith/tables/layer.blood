@@ -236,13 +236,13 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn highest(table: u32) -> Option<u64> {
+    fn highest(table: u32) -> Option<u64> fails { hemolith.run.ReadError } {
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
         let done = try { check_reading(is_ours, d[0])?; read_highest(here, pick(own, here.s.plan), mut d[0], table)? }
         d[0].plan = own
         here.give_desk(move d)
-        match done { .Ok(last) => last, .Err(_) => .None }
+        done?
     }
 
     fn begin(structure: hemolith.run.StructureId, cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
@@ -283,7 +283,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) fails { hemolith.run.ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) -> u64 fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)

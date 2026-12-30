@@ -90,7 +90,7 @@ priv fn delete_some(schema: hemolith.schema.Schema, table: str, ids: [u64], cuto
     let numbers: Vec<u64> = []
     for id in ids { if (hemolith.run.Rows.number_of(t, uid(id)) catch { e => fail read_refusal(e) }) is .Some(n) { numbers.push(n) } }
     let cleared: Vec<hemolith.run.RowAt> = []
-    hemolith.run.Changes.delete(t, numbers, 1000, cutoff, mut cleared)?
+    let _ = hemolith.run.Changes.delete(t, numbers, 1000, cutoff, mut cleared)?
 }
 
 /// One whole request, as a server would do it, up to where it's told that it worked.
@@ -288,7 +288,7 @@ priv fn looks_at_hub(db: Database, w: Watch, cut_at: u64, by_time: bool) -> (u64
         begin_now()?
         cut_at_look(w, 0, false)
         let cleared: Vec<hemolith.run.RowAt> = []
-        hemolith.run.Changes.delete(number_of_table(m.schema(), "P"), [1], 1_000_000, cutoff_of(w), mut cleared)?
+        let _ = hemolith.run.Changes.delete(number_of_table(m.schema(), "P"), [1], 1_000_000, cutoff_of(w), mut cleared)?
         let deleting = count_in(w.looks)
         cut_at_look(w, cut_at, by_time)
         let done = try hemolith.run.Changes.finish(.None, cutoff_of(w))

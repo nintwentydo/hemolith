@@ -190,7 +190,7 @@ test "layer: nothing a caller passes in makes it trap" {
                         assert (try hemolith.run.Rows.number_of(t, uid(1))).is_err()
                         assert (try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: t, number: 1 }, .None, mut numbers)).is_err()
                         assert (try hemolith.run.Rows.targets(link, t, .None, mut numbers)).is_err()
-                        assert hemolith.run.Rows.highest(t).is_none()
+                        assert (try hemolith.run.Rows.highest(t)).is_err()
                     }
                 }
                 for i in [0u32, 99, std.u32.MAX, p] {
@@ -201,7 +201,7 @@ test "layer: nothing a caller passes in makes it trap" {
                 save_it()?
                 // The number of a row there never was, or of one that's gone, is skipped.
                 begin_now()?
-                hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, hemolith.run.Cutoff {}, mut cleared)?
+                assert hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, hemolith.run.Cutoff {}, mut cleared)? == 1
                 hemolith.run.Changes.undo()
                 for t in [0u32, 99, index] {
                     for way in 0..3u64 {
@@ -358,8 +358,8 @@ test "layer: after a change that failed, nothing can be read until it's undone" 
                 assert (try hemolith.run.Rows.number_of(p, uid(1))) == Result<Option<u64>, hemolith.run.ReadError>.Err(no.clone())
                 let link = index_of(schema, "C", "p")
                 assert (try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: p, number: 1 }, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())
-                assert (try hemolith.run.Rows.targets(link, p, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no)
-                assert hemolith.run.Rows.highest(p).is_none()
+                assert (try hemolith.run.Rows.targets(link, p, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())
+                assert (try hemolith.run.Rows.highest(p)) == Result<Option<u64>, hemolith.run.ReadError>.Err(no)
                 hemolith.run.Changes.undo()
                 assert rows_text(schema, "P")?.is_empty()
             }
