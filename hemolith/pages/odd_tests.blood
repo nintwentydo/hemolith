@@ -1,0 +1,267 @@
+/// Pages whose numbers fit together, but that our own code would never write.
+namespace hemolith.pages
+
+/// What goes on a page. Every key is `prefix` copies of `mark`, then a number, then filler. The numbers are all odd, so
+/// there's room between any two keys. They start at 0 for one mark, and halfway up for the other.
+@derive(Copy, Show)
+priv struct Mix {
+    mark: u8,
+    prefix: u64,
+    kw: u64,
+    vw: u64,
+    count: u64,
+    fixed: bool,
+    /// Whether keys and values of a slotted page have different lengths.
+    uneven: bool,
+    /// How much room is left where it needn't be: before a fixed page's values, or after each entry of a slotted one.
+    gap: u64,
+}
+
+priv const LOW: u8 = 97
+priv const HIGH: u8 = 200
+
+priv fn Mix.key(m: Mix, n: u64, width: u64) -> Vec<u8> {
+    let key = Vec.filled<u8>(m.prefix, m.mark)
+    let start = if m.mark == HIGH { 128u64 } else { 0u64 }
+    if m.kw == 1 { key.push((start + n).to_u8()) }
+    if m.kw >= 2 { key.push((start + (n >> 8)).to_u8()); key.push((n & 255).to_u8()) }
+    while key.len() < m.prefix + width { key.push(0x55) }
+    key
+}
+
+/// How long the rest of key `i` is, and its value.
+priv fn Mix.sizes(m: Mix, i: u64) -> (u64, u64) {
+    if m.uneven { (std.num.min(m.kw + i % 3, MAX_KEY - m.prefix), m.vw + i % 5) } else { (m.kw, m.vw) }
+}
+
+/// The page, with as many of the entries as fit. A branch gets its pointers from `below`.
+priv fn Mix.page(m: Mix, level: u64, below: [PageRef]) -> (Vec<u8>, Vec<Pair>) {
+    let b = Vec.filled<u8>(PAGE, 0)
+    let all: Vec<Pair> = []
+    let keys = START + pad8(m.prefix)
+    b.copy_from_slice(START, Vec.filled<u8>(m.prefix, m.mark), 0, m.prefix)
+    let most = if m.kw == 0 { 1 } else if m.kw == 1 { 60 } else { 16_000 }
+    if level > 0 { most = std.num.min(most, below.len()) }
+    let count = std.num.min(m.count, most)
+    if m.fixed {
+        while count > 1 && (keys + count * m.kw > PAGE - 8 || keys + count * (m.kw + m.vw) > PAGE) { count -= 1 }
+        let last = std.num.min(PAGE - count * m.vw, PAGE - 8)
+        let vals = last - (last - keys - count * m.kw) * m.gap / 4
+        put_head(mut b, level, true, count, 5, (m.prefix, m.kw, m.vw, vals))
+        for i in 0u64..count {
+            let key = m.key(2 * i + 1, m.kw)
+            let val = m.val(i, m.vw, below)
+            b.copy_from_slice(keys + i * m.kw, key, m.prefix, m.kw)
+            b.copy_from_slice(vals + i * m.vw, val, 0, m.vw)
+            all.push(Pair { key, val, long: false })
+        }
+        return (b, all)
+    }
+    let heap = PAGE
+    let dead: u64 = 0
+    for i in 0u64..count {
+        let (klen, vlen) = m.sizes(i)
+        if keys + (i + 1) * 8 + 2 + klen + vlen + m.gap > heap { count = i; break }
+        heap -= 2 + klen + vlen + m.gap
+        dead += m.gap
+        let key = m.key(2 * i + 1, klen)
+        let val = m.val(i, vlen, below)
+        put_entry(mut b, keys + i * 8, heap, key.view_of()[m.prefix..], val, false)
+        all.push(Pair { key, val, long: false })
+    }
+    put_head(mut b, level, false, count, 5, (m.prefix, heap, dead, 0))
+    (b, all)
+}
+
+priv fn Mix.val(_m: Mix, i: u64, len: u64, below: [PageRef]) -> Vec<u8> {
+    let val: Vec<u8> = []
+    if below.len() > 0 { val.push_u64_le(word_of(below[i])) }
+    while val.len() < len { val.push((i & 255).to_u8()) }
+    val.truncate(len)
+    val
+}
+
+priv fn some_mix(mut t: std.rand.Rng, mark: u8, level: u64) -> Mix {
+    let prefix = [0u64, 0, 1, 7, 8, 9, 100, 1000, 1023, 1024][t.below(10)]
+    let kw = std.num.min([0u64, 1, 1, 2, 7, 8, 9, 30, 200, 1024][t.below(10)], MAX_KEY - prefix)
+    let vw = if level > 0 && t.below(8) > 0 { 8 } else {
+        // Up to the most a leaf holds, one more than that, and far more.
+        [0u64, 1, 7, 8, 9, 100, 600, 2032 - std.num.min(prefix + kw, 1024), 2033 - prefix - kw, 2500, 4000, 7000][t.below(12)]
+    }
+    // At least one entry has to fit.
+    let vw = std.num.min(vw, PAGE - 64 - pad8(prefix) - kw)
+    Mix { mark, prefix, kw, vw, count: [1u64, 1, 2, 3, 1 + t.below(40), 30_000][t.below(6)], fixed: t.below(2) == 0, uneven: t.below(2) == 0 && level == 0, gap: t.below(5) }
+}
+
+/// A tree made of odd pages, and what's in it. Its keys are only in order if nothing about it is wrong.
+priv struct OddTree { toy: Toy, all: Vec<Pair>, whole: bool, say: str }
+
+/// `shape` 0 is one odd leaf, and 1 is a branch over two. 2 is an odd branch over small leaves, and 3 is a branch over two of
+/// those.
+priv fn odd_tree(mut t: std.rand.Rng, shape: u64) -> OddTree {
+    let toy = Toy.new()
+    let all: Vec<Pair> = []
+    let next: u32 = 20
+    let tops = Run.new()
+    let whole = true
+    let say = "shape $shape"
+    let level = shape / 2
+    let nowhere = Vec.filled<PageRef>(40, PageRef { page: 20, sum: 0 })
+    // Now and then the second page's keys don't come after the first's.
+    let marks = if t.below(5) == 0 { [HIGH, [LOW, HIGH][t.below(2)]] } else { [LOW, HIGH] }
+    for n in 0u64..1 + shape % 2 {
+        let m = some_mix(mut t, marks[n], level)
+        say.push(", $m")
+        let (b, pairs) = m.page(level, nowhere.view_of()[..if level > 0 { 40u64 } else { 0u64 }])
+        if level > 0 {
+            // Now that it's clear which keys fit, make a leaf for each.
+            let leaves: Vec<PageRef> = []
+            for i in 0u64..pairs.len() {
+                let run = Run.new()
+                run.push(pairs[i].key, [7u8], false)
+                leaves.push(toy.place(next, page_of(run, 0, 5)))
+                next += 1
+                pairs[i].val = [7u8]
+            }
+            b = m.page(level, leaves).0
+        }
+        whole = whole && is_whole(Plain { bytes: b })
+        let key: Vec<u8> = if n == 0 { [] } else if pairs[0].key.len() == 0 { [128u8] } else { pairs[0].key.clone() }
+        tops.push_child(key, toy.place(next, b))
+        next += 1
+        for p in move pairs { all.push(p) }
+    }
+    let at = ref_of(std.bytes.load_u64_le(tops.val(0), 0))
+    if tops.len() == 2 { at = toy.place(next, page_of(tops, level + 1, 5)); next += 1 }
+    toy.name_it(next, Root { at, level: (level + shape % 2).to_u8(), entries: all.len() })
+    OddTree { toy, all, whole, say }
+}
+
+/// A key that's in the tree, or near one that is, or at either end.
+priv fn near_key(mut t: std.rand.Rng, all: Vec<Pair>) -> Vec<u8> {
+    let what = t.below(8)
+    if all.len() == 0 || what == 0 { return [] }
+    if what == 1 { return [255u8, 255, 255] }
+    let key = all[[0u64, all.len() - 1, t.below(all.len())][t.below(3)]].key.clone()
+    if what == 2 && key.len() < MAX_KEY { key.push(0) }
+    if what == 3 { let _ = key.try_pop() }
+    if what == 4 && key.len() > 0 { let i = key.len() - 1; key[i] = key[i] ^ 1 }
+    key
+}
+
+/// Whether this is how a write may fail on a tree that's damaged.
+priv fn is_damage(e: Error) -> bool { e is .Damaged { .. } }
+
+priv fn odd_writes(mut t: std.rand.Rng, move tree: OddTree, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error, std.NotFound } {
+    let toy = std.mem.replace(mut tree.toy, Toy.new())
+    let all = std.mem.take(mut tree.all)
+    let s = OnShelf { shelf: toy.shelf, file }
+    let right = check_space(s, toy.space, toy.names, []).len() == 0
+    let w = Write.begin(s, toy.names, 6)
+    for _ in 0u64..1 + t.below(8) {
+        let key = near_key(mut t, all)
+        let spot = place_in(all, key)
+        let failed: Option<Error> = .None
+        if t.below(2) == 0 {
+            let most = 2032 - std.num.min(key.len(), 1024)
+            let val = Vec.filled<u8>([0u64, 1, 8, 9, 600, most, most + 1, 9000][t.below(8)], 3)
+            if (try w.put(1, key, val)) is .Err(e) { failed = .Some(e) } else if right {
+                if spot.exact { all[spot.at].val = val } else { all.insert(spot.at, Pair { key, val, long: false })? }
+            }
+        } else {
+            match (try w.delete(1, key)) {
+                .Err(e) => failed = .Some(e),
+                .Ok(was) => if right { assert was == spot.exact; if was { let _ = all.try_remove(spot.at) } },
+            }
+        }
+        if failed is .Some(e) {
+            if right || !is_damage(e) { std.test.fail_msg("$e: ${tree.say}") }
+            return
+        }
+    }
+    let sealed = match (try w.seal(mut toy.space)) {
+        .Ok(done) => done,
+        .Err(e) => { if right || !is_damage(e) { std.test.fail_msg("seal: $e: ${tree.say}") }; return },
+    }
+    // Whatever was wrong with the tree, pages that were fine by themselves can't have become one that isn't.
+    if tree.whole { for p in sealed.pages { if !is_whole(p.words.as_view()) { std.test.fail_msg("made a bad page: ${tree.say}") } } }
+    if !right { return }
+    toy.accept(move sealed)
+    let s = OnShelf { shelf: toy.shelf, file }
+    no_problems(check_space(s, toy.space, toy.names, []))
+    let c = Cursor.open(s, find_tree(s, toy.names, 1)?, [], .None, .Forwards)
+    let val: Vec<u8> = []
+    for p in all {
+        assert c.next()? && c.key() == p.key.view_of()
+        c.load(mut val)?
+        assert val == p.val
+    }
+    assert !c.next()?
+}
+
+test "any page whose numbers fit together can be changed, or is refused" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 4000)
+        for go in 0u64..400 {
+            let tree = odd_tree(mut t, go % 4)
+            odd_writes(mut t, move tree, file)?
+        }
+    }
+}
+
+test "an entry too big for a leaf is damage, and never a trap" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for fixed in [true, false] {
+            // A key and a value can take 2032 bytes together. The last of these fills the page to the end.
+            for sizes in [(0u64, 1u64, 2031u64, true), (0, 1, 2032, false), (100, 1, 1931, true), (100, 1, 1932, false), (1000, 24, 1008, true), (1000, 24, 1009, false), (0, 1, if fixed { 8167 } else { 8157 }, false)] {
+                let (prefix, kw, vw, fits) = sizes
+                let (b, all) = Mix { mark: LOW, prefix, kw, vw, count: 1, fixed, uneven: false, gap: 0 }.page(0, [])
+                let p = Plain { bytes: b }
+                let .Some(h) = head_of(p) else { std.test.fail_msg("no head"); return }
+                let run = Run.new()
+                assert is_whole(p) == fits && run.take(p, h, 0, 1) == fits
+                let toy = one_tree(b, 0, 1)
+                let s = OnShelf { shelf: toy.shelf, file }
+                assert check_space(s, toy.space, toy.names, []).len() == (if fits { 0 } else { 2 })
+                // The reader here lets any page through, the way one from memory gets past the check.
+                for above in [false, true] {
+                    let w = Write.begin(s, toy.names, 6)
+                    let key: Vec<u8> = if above { [255u8] } else { [] }
+                    let got = try w.put(1, key, [1u8])
+                    // A slotted page may have room for the new one as it is.
+                    assert got == (if fits { .Ok(()) } else { .Err(damaged(12)) }) || (!fixed && got.is_ok())
+                }
+                // Putting something small in its place is fine.
+                let w = Write.begin(s, toy.names, 6)
+                w.put(1, all[0].key, [1u8])?
+                w.put(1, [255u8], [1u8])?
+            }
+        }
+        // The values of a branch are always 8 bytes.
+        for vw in [0u64, 7, 9, 100] {
+            for fixed in [true, false] {
+                let (b, _) = Mix { mark: LOW, prefix: 0, kw: 1, vw, count: 2, fixed, uneven: false, gap: 0 }.page(1, [PageRef { page: 20, sum: 0 }, PageRef { page: 21, sum: 0 }])
+                let .Some(h) = head_of(Plain { bytes: b }) else { std.test.fail_msg("no head"); return }
+                let run = Run.new()
+                assert !is_whole(Plain { bytes: b }) && !run.take(Plain { bytes: b }, h, 0, 2)
+            }
+        }
+    }
+}
+
+test "a tree that says it's empty too soon isn't thrown away" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // It has three entries, and its root says two.
+        let toy = one_tree(leaf(5, [1u8, 2, 3]), 0, 2)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        assert w.delete(1, [1u8])?
+        assert (try w.delete(1, [2u8])) is .Err(.Damaged { .. })
+        assert (try w.seal(mut toy.space)) is .Err(.WriteStopped)
+    }
+}

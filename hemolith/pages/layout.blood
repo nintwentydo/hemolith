@@ -266,7 +266,7 @@ priv fn is_whole_tree_page<P: Raw>(p: P) -> bool {
         let .Some(e) = entry_of(p, h, i) else { return false }
         let .Some(slot) = p.u64(h.keys + i * 8) else { return false }
         let head = slot >> 32
-        if !head_matches(p, e, head) { return false }
+        if !head_matches(p, e, head) || is_long(h.prefix + e.klen, e.vlen) { return false }
         if last is .Some(b) {
             // The first four bytes nearly always say which key is bigger.
             if head < before || (head == before && !(order_inside(p, b.key, b.klen, e.key, e.klen) is .Some(.Less))) { return false }
@@ -290,6 +290,7 @@ priv fn is_whole_tree_page<P: Raw>(p: P) -> bool {
 
 /// The same for a fixed page. `head_of` has already checked that all its entries are inside it.
 priv fn is_whole_fixed<P: Raw>(p: P, h: Head) -> bool {
+    if is_long(h.prefix + h.kw, h.vw) { return false }
     let keep = first_bytes(h.kw)
     let before: u64 = 0
     for i in 0u64..h.count {

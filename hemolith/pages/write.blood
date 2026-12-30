@@ -244,6 +244,9 @@ priv fn own_path<S: PageReader + std.Copy>(mut w: Write<S>, t: u64) needs { std.
 // Putting.
 
 /// Whether an entry is too big for a leaf. At least four of the biggest that aren't have to fit on a page.
+///
+/// Laying pages out relies on it, so a page that has one anyway counts as damaged. No branch does: its keys are at most
+/// `MAX_KEY` bytes, and its values are 8.
 priv fn is_long(klen: u64, vlen: u64) -> bool { 10 + klen + vlen > (PAGE - START) / 4 }
 
 priv fn put_in<S: PageReader + std.Copy>(mut w: Write<S>, t: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
@@ -325,6 +328,8 @@ priv fn go_up<S>(mut w: Write<S>, t: u64, key: [u8], tail: bool) fails { Error }
         let i = d.to_u64()
         let h = draft_head(w, d)?
         let level = h.level.to_u64()
+        let low: Vec<u8> = if step.below { lowest_key(w, k, key)? } else { [] }
+        if w.ups.len() > 0 && !go_after(Plain { bytes: w.drafts[i].bytes }, h, step, low, w.ups) { fail damaged(w.drafts[i].was) }
         if !step.below && w.ups.len() == 1 {
             let ups = std.mem.replace(mut w.ups, Run.new())
             let done = insert_into(mut w.drafts[i].bytes, h, step.index + 1, ups.key(0), ups.val(0), false)
@@ -332,11 +337,7 @@ priv fn go_up<S>(mut w: Write<S>, t: u64, key: [u8], tail: bool) fails { Error }
             w.ups = ups
             if done { continue }
         }
-        let low: Vec<u8> = []
-        if step.below {
-            low = lowest_key(w, k, key)?
-            if w.ups.len() == 0 && lower_first(mut w.drafts[i].bytes, h, low) { continue }
-        }
+        if step.below && w.ups.len() == 0 && lower_first(mut w.drafts[i].bytes, h, low) { continue }
         let run = std.mem.replace(mut w.run, Run.new())
         run.clear()
         let p = Plain { bytes: w.drafts[i].bytes }
@@ -365,6 +366,16 @@ priv fn go_up<S>(mut w: Write<S>, t: u64, key: [u8], tail: bool) fails { Error }
         relay(mut w, d, level, false)
         w.trees[t].now = Root { at: private(d), level: level.to_u8(), entries: old.entries }
     }
+}
+
+/// Whether the new pages' keys belong right after the entry that `step` took. They do, unless a damaged branch led to a page
+/// with keys that weren't meant to be there. `low` is what the first entry's key is about to become, if it changes.
+priv fn go_after<P: Raw>(p: P, h: Head, step: Step, low: [u8], ups: Run) -> bool {
+    let .Some(first) = seek(p, h, ups.key(0)) else { return false }
+    let .Some(last) = seek(p, h, ups.key(ups.len() - 1)) else { return false }
+    let next = step.index + 1
+    if last.at > next || (last.at == next && last.exact) { return false }
+    if step.below { std.bytes.cmp(low, ups.key(0)) == .Less } else { first.at == next }
 }
 
 /// The key that a branch's first entry gets when `key` is smaller than all it had: the start of `key`, or the key that leads
@@ -471,6 +482,7 @@ priv fn delete_in<S: PageReader + std.Copy>(mut w: Write<S>, t: u64, key: [u8]) 
         k -= 1
         gone = joined
     }
+    if w.trees[t].now.entries == 0 { fail damaged(w.drafts[w.path[0].at.sum.to_u64()].was) }
     shorten(mut w, t)?
     true
 }
@@ -508,6 +520,9 @@ priv fn join<S: PageReader + std.Copy>(mut w: Write<S>, k: u64, level: u8) -> Op
                 if right { run.append(w.other) }
                 w.run = run
                 if !ok { fail damaged(w.drafts[d.to_u64()].was) }
+                // If a damaged branch led to two pages that don't follow each other, one page of both could never be read.
+                let edge = if right { mine.count } else { w.other.len() }
+                if std.bytes.cmp(w.run.key(edge - 1), w.run.key(edge)) != .Less { fail damaged(source_of(w).name(at)) }
                 let f = NOTHING
                 for n in 0u64..w.run.len() { f = f.with(w.run, n) }
                 if !f.ok() { continue }

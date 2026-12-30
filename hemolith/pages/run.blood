@@ -35,13 +35,15 @@ fn Run.append(mut r: Run, more: Run) {
     for it in more.items { r.items.push(Item { key: it.key + at, val: it.val + at, ..it }) }
 }
 
-/// Adds a page's entries `from` to `to`, with their whole keys. False if any of them don't make sense.
+/// Adds a page's entries `from` to `to`, with their whole keys. False if any of them don't make sense, or are of a size that
+/// can't be laid out again.
 fn Run.take<P: Raw>(mut r: Run, p: P, h: Head, from: u64, to: u64) -> bool {
     for i in from..to {
         let .Some(e) = entry_of(p, h, i) else { return false }
         let at = r.bytes.len()
         if !p.copy_out(START, h.prefix, mut r.bytes) || !p.copy_out(e.key, e.klen, mut r.bytes) || !p.copy_out(e.val, e.vlen, mut r.bytes) { return false }
         let klen = h.prefix + e.klen
+        if is_long(klen, e.vlen) || (h.level > 0 && e.vlen != 8) { return false }
         r.items.push(Item { key: at, klen, val: at + klen, vlen: e.vlen, long: e.long })
     }
     true
