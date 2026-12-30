@@ -119,6 +119,8 @@ LIES = {
     "a-new-id-is-random": in_dump(lambda tables: [r.update(id=r["id"][:14] + "4" + r["id"][15:]) for r in tables["Parcel"]
                                                   if not r["id"].startswith("019b0000-0000-7")]),
     "a-field-goes": in_dump(lambda tables: [r.pop("weight") for r in tables["Parcel"]]),
+    "fractions-in-a-dump": in_dump(lambda tables: [r.update({k: float(v)}) for rows in tables.values() for r in rows
+                                                   for k, v in r.items() if type(v) is int]),
     "a-table-appears": in_dump(lambda tables: tables.update(Extra=[])),
     "nothing-is-saved": None,
     "crash": when_asked(crash),
@@ -128,6 +130,7 @@ LIES = {
     "not-json": when_asked(lambda reply: "sorry"),
     "not-built": when_asked(lambda reply: {"error": {"code": "not_built"}}),
     "says-more": when_asked(lambda reply: {**reply, "partial": True}),
+    "rows-after-a-change": when_asked(lambda reply: reply if {"columns", "error"} & set(reply) else {**reply, "rows": []}),
     "warns": when_asked(lambda reply: {**reply, "warnings": []}),
     "null-error": when_asked(lambda reply: {**reply, "error": None}),
     "ok-is-one": when("open", {"ok": 1}),

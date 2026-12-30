@@ -64,10 +64,10 @@ insert into Dial set n = 1, rate = 0
 --- after
 + Dial {"n": 1, "rate": 0.0}
 --- ask
-insert into Dial set n = 2, rate = 5, note = '[0.0]'
+insert into Dial set n = 2, rate = 5, note = '0.0'
 --- changed 1
 --- after
-+ Dial {"n": 2, "rate": 5.0, "note": [0.0]}
++ Dial {"n": 2, "rate": 5.0, "note": 0.0}
 """
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "questions").mkdir()
@@ -103,6 +103,7 @@ class Lies(unittest.TestCase):
         "a-table-goes": ("Scanned parcels count once", "Scan"),
         "a-new-id-is-random": ("Add one, then take away another", "UUIDv7"),
         "a-field-goes": ("Scanned parcels count once", "weight"),
+        "fractions-in-a-dump": ("Scanned parcels count once", "it has 1.0"),
         "a-table-appears": ("Scanned parcels count once", "Extra"),
         "nothing-is-saved": ("One change and a total", "800"),
         "crash": ("Scanned parcels count once", "stopped"),
@@ -112,6 +113,7 @@ class Lies(unittest.TestCase):
         "not-json": ("Scanned parcels count once", "JSON"),
         "not-built": ("Scanned parcels count once", "not built"),
         "says-more": ("Scanned parcels count once", "partial"),
+        "rows-after-a-change": ("Add one, then take away another", "columns or rows"),
         "warns": ("Scanned parcels count once", "warnings"),
         "null-error": ("Scanned parcels count once", "with a code"),
         "ok-is-one": ("Scanned parcels count once", "didn't load"),
