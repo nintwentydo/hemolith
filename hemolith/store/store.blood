@@ -44,6 +44,8 @@ pub enum Error {
     TooManySessions,
     /// The write or load belongs to another database than the session.
     OtherDatabase,
+    /// `NO_TIME` was given as the time of a write.
+    NotATime,
     /// A page couldn't be used, or a key or value was refused.
     Page { error: hemolith.pages.Error },
     Log { error: hemolith.log.Error },
@@ -65,6 +67,7 @@ pub fn Error.code(e: Error) -> str {
         .WriteTooLarge { .. } => "write_too_large",
         .TooManySessions => "too_many_sessions",
         .OtherDatabase => "other_database",
+        .NotATime => "not_a_time",
         .Page { error } => error.code(),
         .Log { error } => error.code(),
         .Cache { error } => error.code(),
@@ -85,6 +88,7 @@ impl Show for Error {
             .WriteTooLarge { most } => s.push("this write needs more than the $most bytes of memory it can have"),
             .TooManySessions => s.push("too many things are using this database at once"),
             .OtherDatabase => s.push("this write belongs to another database"),
+            .NotATime => s.push("a write can't have the lowest possible time"),
             .Page { error } => s.push("$error"),
             .Log { error } => s.push("the log: $error"),
             .Cache { error } => s.push("$error"),
@@ -92,6 +96,9 @@ impl Show for Error {
         }
     }
 }
+
+/// The store's own records in the log have this time, so nobody else's can.
+pub const NO_TIME: i64 = std.i64.MIN
 
 /// What the trees held after one write.
 @derive(Copy)
