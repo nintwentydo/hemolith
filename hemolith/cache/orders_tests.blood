@@ -6,22 +6,25 @@ namespace hemolith.cache
 /// Runs a scene, and checks that nothing goes wrong and that the events it's about really happened.
 priv fn all_right(s: Scene, most: u64, twins: bool, at_least: u64, events: [u64])
     needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
-    let t = every_order(s, most, .None, twins)?
-    let _ = dbg("$s, up to $most switches: ${t.orders} orders, ${t.bad} wrong ${t.wrong}")
-    assert t.bad == 0
-    assert t.orders >= at_least
-    for e in events { assert t.events[e] > 0 }
+    // With frames set aside for reads under way, and without.
+    for sets_aside in [false, true] {
+        let t = every_order(s, most, .None, twins, sets_aside)?
+        let _ = dbg("$s, up to $most switches${if sets_aside { ", frames set aside" } else { "" }}: ${t.orders} orders, ${t.bad} wrong ${t.wrong}")
+        assert t.bad == 0
+        assert t.orders >= at_least
+        for e in events { assert t.events[e] > 0 }
+    }
 }
 
 /// Plants a mistake, and checks that this scene notices.
 priv fn caught(broken: Rule, s: Scene, most: u64, twins: bool, fault: Fault)
     needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
-    let t = every_order(s, most, broken, twins)?
+    let t = every_order(s, most, broken, twins, s == .Spare)?
     let _ = dbg("$broken, $s: ${t.bad} of ${t.orders} orders, ${t.faults[fault.number()]} of them $fault ${t.wrong}")
     assert t.faults[fault.number()] > 0
 }
 
-// The numbers are from `event_of`: 2 pinned, 3 put back, 4 refused, 5 dropped, 6 filled.
+// The numbers are from `event_of`: 2 pinned, 3 found a frame still in use, 4 refused, 5 dropped, 6 filled.
 
 test "nothing goes wrong in any order: Reuse" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Reuse, 2, false, 500, [3, 5])? } }
 
@@ -44,6 +47,30 @@ test "nothing goes wrong in any order: OldTicket" { provide { std.sys.MemFs, std
 test "nothing goes wrong in any order: Forget" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Forget, 3, true, 200, [5])? } }
 
 test "nothing goes wrong in any order: Empty" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Empty, 3, false, 20, [5])? } }
+
+test "nothing goes wrong in any order: Again" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Again, 3, false, 500, [3, 5])? } }
+
+test "nothing goes wrong in any order: Newcomer" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Newcomer, 3, false, 500, [3, 5])? } }
+
+test "nothing goes wrong in any order: Pinned" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Pinned, 3, false, 500, [2, 5])? } }
+
+test "nothing goes wrong in any order: Spare" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.Spare, 3, false, 100, [3, 5])? } }
+
+test "a planted mistake is noticed: VacateSpare" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.VacateSpare, .Spare, 2, false, .Mixed)?
+} }
+
+test "a planted mistake is noticed: PutItBack" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.PutItBack, .Again, 3, false, .Lists)?
+} }
+
+test "a planted mistake is noticed: CountSeats" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.CountSeats, .Newcomer, 2, false, .Mixed)?
+} }
+
+test "a planted mistake is noticed: MindPins" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    caught(.MindPins, .Pinned, 2, false, .Mixed)?
+} }
 
 test "a planted mistake is noticed: CheckAfterAnnounce" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     caught(.CheckAfterAnnounce, .Reuse, 2, false, .Mixed)?

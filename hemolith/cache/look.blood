@@ -89,9 +89,8 @@ fn Cache.let_go<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, hold: Hold) {
 
 /// Finds out for certain whether a page is in memory. If it is, pins its frame, so that nobody refills it.
 ///
-/// A chain can lead a reader astray, and a page's number is taken out for a moment while we see whether its frame is in
-/// use. Neither can happen while we hold the mutex. This matters because a page that isn't in the file yet would be
-/// reported as damaged if we missed it.
+/// A chain can lead a reader astray if it changes at the wrong moment, and it can't change while we hold the mutex. This
+/// matters because a page that isn't in the file yet would be reported as damaged if we missed it.
 @cold
 fn Cache.settle<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, want: u64) -> Hold {
     let hold = c.locked { mut b =>
@@ -102,6 +101,8 @@ fn Cache.settle<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, want: u64) -> 
         } else {
             b.misses += 1
             b.start_read(seat)
+            // The page will need a frame once it's been read, and handing the mutex over again costs more than claiming.
+            if b.sets_aside && !c.seats[seat].has_spare() { c.seats[seat].set_spare(c.claim(mut b, 0)) }
             NOTHING
         }
     }

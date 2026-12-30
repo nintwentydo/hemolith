@@ -55,12 +55,19 @@ priv fn audit<S: Steps + std.Shareable>(c: Cache<S>) -> str {
                 if p == .Free || p == .Retired {
                     if holds != EMPTY { wrong = "an unused frame can still be found" }
                 } else if holds == EMPTY || c.frames.find(page_of(holds)) != f { wrong = "a page can't be found, or is there twice" }
-                if c.is_used(b, f) { wrong = "a frame is in use, and nobody is looking" }
+                if b.frames[f.to_u64()].pins > 0 || c.is_looked_at(f, b.ever_open) { wrong = "a frame is in use, and nobody is looking" }
                 f = b.frames[f.to_u64()].after
                 n += 1
             }
             if n != b.len(p) { wrong = "a list has the wrong length" }
             listed += n
+        }
+        // A frame set aside for a read is on no list.
+        for i in 0u64..c.seats.len() {
+            if c.seats[i].take_spare() is .Some(claim) {
+                if b.frames[claim.frame.to_u64()].place == .Filling { listed += 1 }
+                c.seats[i].set_spare(claim)
+            }
         }
         if listed != b.frames.len() { wrong = "a frame was lost" }
         if b.len(.Unwritten) != b.unwritten { wrong = "the count of unwritten pages is wrong" }

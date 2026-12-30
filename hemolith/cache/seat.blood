@@ -10,6 +10,9 @@ struct Seating {
     /// The frame that each look is using, plus 1. 0 is an unused word.
     priv using: [std.sync.Atomic<u32>; 8],
     priv hits: std.sync.Atomic<u64>,
+    /// A frame set aside for the next page that this seat reads from the file: how many seats there were, then the frame
+    /// plus 1. 0 is none.
+    priv spare: std.sync.Atomic<u64>,
 }
 
 fn Seating.new() -> Seating {
@@ -18,15 +21,15 @@ fn Seating.new() -> Seating {
             std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0),
             std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u32>(0),
         ],
-        hits: std.sync.Atomic.new<u64>(0),
+        hits: std.sync.Atomic.new<u64>(0), spare: std.sync.Atomic.new<u64>(0),
     }
 }
 
 /// Says that a look is using frame `f`, in the first unused word. Returns which word, or `WORDS_EACH` if they're all taken.
 ///
-/// `SeqCst` pairs with `Cache.take`, which takes the page number out and then reads these words. Either `take` sees
-/// this, or the look's next load sees that the page number has gone. A `Release` store would let the look's load go
-/// first, and then neither would see the other.
+/// `SeqCst` pairs with `Cache.take`, which takes the page number out, and `Cache.vacate`, which then reads these words.
+/// Either `vacate` sees this, or the look's next load sees that the page number has gone. A `Release` store would let the
+/// look's load go first, and then neither would see the other.
 @inline(always)
 fn Seating.announce(s: Seating, f: u32) -> u64 {
     for i in 0u64..WORDS_EACH {
@@ -56,6 +59,19 @@ fn Seating.is_using(s: Seating, f: u32) -> bool {
 fn Seating.is_empty(s: Seating) -> bool {
     for i in 0u64..WORDS_EACH { if s.using[i].load(.SeqCst) != 0 { return false } }
     true
+}
+
+fn Seating.has_spare(s: Seating) -> bool { s.spare.load(.Relaxed) != 0 }
+/// Needs the mutex, and there must be no spare.
+/// `Release` pairs with `take_spare`, so that whoever takes the frame also sees that its page number is out.
+fn Seating.set_spare(s: Seating, claim: Claim) {
+    if claim.frame != NONE { s.spare.store((claim.seats << 32) | (claim.frame + 1).to_u64(), .Release) }
+}
+/// Takes the spare frame, if there is one. A swap, so that only one of two threads on one handle gets it.
+fn Seating.take_spare(s: Seating) -> Option<Claim> {
+    let n = s.spare.swap(0, .AcqRel)
+    if n == 0 { return .None }
+    .Some(Claim { frame: (n & 0xFFFF_FFFF).to_u32() - 1, seats: n >> 32, held: EMPTY })
 }
 
 /// A load and a store, not a `fetch_add`, because only this seat's thread writes here and an add would cost as much as
@@ -99,5 +115,9 @@ pub fn Seat.reader<S>(s: Seat<S>, file: view std.os.Fd) -> Reader<S> from { s, f
 
 pub fn Seat.close<S: Steps + std.Shareable>(move s: Seat<S>) {
     let Seat { cache, n } = move s
-    cache.locked { mut b => b.reads[n].open = false }
+    cache.locked { mut b =>
+        b.reads[n].open = false
+        // Left over from a read that failed. Somebody may still be looking at it.
+        if cache.seats[n].take_spare() is .Some(claim) { if !cache.steps.skips(.ReturnSpare) { b.place(claim.frame, .Retired) } }
+    }
 }

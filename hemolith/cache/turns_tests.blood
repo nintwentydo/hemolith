@@ -37,7 +37,7 @@ struct Turns {
 /// Which steps we count, to prove that a scene reached what it's about.
 priv fn event_of(step: Step) -> u64 {
     match step {
-        .Pinned => 2, .PutBack => 3, .Refused { .. } => 4, .Dropped { .. } => 5, .HalfFilled => 6,
+        .Pinned => 2, .StillUsed => 3, .Refused { .. } => 4, .Dropped { .. } => 5, .HalfFilled => 6,
         .Announced => 7, _ => 0,
     }
 }

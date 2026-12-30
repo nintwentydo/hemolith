@@ -155,18 +155,28 @@ enum Scene {
     Forget,
     /// Somebody asks for exactly what an empty frame holds.
     Empty,
+    /// A reader needs the same page again while it's looking at it, and the writer has just claimed its frame.
+    Again,
+    /// A reader takes a seat that nobody has had before, while the writer is claiming a frame.
+    Newcomer,
+    /// A reader whose seat has no words left, so its look is pinned.
+    Pinned,
+    /// Another thread misses a page, and is given the frame that a reader is looking at.
+    Spare,
 }
 
-fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared => 3, .Unsaved => 4, _ => 2 } }
+fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .Again => 3, .Unsaved => 4, _ => 2 } }
 fn Scene.threads(s: Scene) -> u64 { match s { .Reuse | .Shared => 3, _ => 2 } }
 
 fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
     match s {
-        .Reuse | .Nested | .Shared | .Empty => { w.save(c, 0, 1); w.save(c, 1, 1) },
+        .Reuse | .Nested | .Shared | .Empty | .Newcomer | .Pinned => { w.save(c, 0, 1); w.save(c, 1, 1) },
+        .Again => { w.save(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
         .Replace | .Forget => w.save(c, 0, 1),
         .LateKeep | .KeepOver | .TwoKeeps => { w.file[0].store(1, .Relaxed); w.newest[0].store(1, .Relaxed) },
         .Unsaved => { let _ = w.put(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
         .OldTicket => {},
+        .Spare => { w.save(c, 0, 1); w.save(c, 1, 1); w.file[2].store(1, .Relaxed); w.newest[2].store(1, .Relaxed) },
     }
 }
 
@@ -176,6 +186,17 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
         match s {
             .Reuse | .Shared => w.read(r, me - 1) {},
             .Nested => w.read(r, 0) { w.read(r, 1) {} },
+            .Again => w.read(r, 0) { w.read(r, 0) {} },
+            .Newcomer => match try c.open_seat() {
+                .Ok(seat) => { w.read(seat.reader(r.file), 0) {}; Seat.close(move seat) },
+                .Err(_) => w.fault(.Stuck),
+            },
+            .Pinned => {
+                // There's no such frame, so this only uses up the words.
+                let words = [c.seats[r.seat].announce(1000) for _ in 0u64..WORDS_EACH]
+                w.read(r, 0) {}
+                for i in words { c.seats[r.seat].finish(i) }
+            },
             .Empty => {
                 let any = false
                 let _ = r.look(hemolith.pages.PageRef { page: NO_PAGE, sum: std.u32.MAX }) { _ => any = true }
@@ -192,10 +213,12 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
         return
     }
     match s {
-        .Reuse | .Nested | .Shared | .Empty | .Unsaved => { w.save(c, 3, 1); w.save(c, 4, 1) },
-        .Replace | .LateKeep => { w.save(c, 0, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
+        .Reuse | .Nested | .Shared | .Empty | .Unsaved | .Newcomer => { w.save(c, 3, 1); w.save(c, 4, 1) },
+        .Again => w.save(c, 3, 1),
+        .Replace | .LateKeep | .Pinned => { w.save(c, 0, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
         .KeepOver => { let _ = w.put(c, 0, 2) },
         .TwoKeeps => w.read(r, 0) {},
+        .Spare => w.read(r, 2) {},
         .OldTicket => {
             let one = w.put(c, 0, 1)
             w.file[0].store(1, .SeqCst)
@@ -253,7 +276,7 @@ priv fn one_order(s: Scene, w: World, c: Cache<Turns>, file: view std.os.Fd, mut
 }
 
 /// Runs a scene in every order with up to `most` forced switches, and checks each one.
-priv fn every_order(s: Scene, most: u64, broken: Rule, twins: bool) -> Tally needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.NotFound, Error } {
+priv fn every_order(s: Scene, most: u64, broken: Rule, twins: bool, sets_aside: bool) -> Tally needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.NotFound, Error } {
     std.sys.Fs.write("/data", Vec.new<u8>())?
     let file = std.sys.Fs.open("/data", .Read)?
     defer std.sys.Fs.close_quiet(move file)
@@ -262,7 +285,8 @@ priv fn every_order(s: Scene, most: u64, broken: Rule, twins: bool) -> Tally nee
     let tally = Tally { orders: 0, bad: 0, faults: Vec.filled<u64>(FAULTS, 0), events: Vec.filled<u64>(EVENTS, 0), wrong: "" }
     while true {
         w.reset()
-        let c = Cache.with_steps(move t, small(s.frames(), 3))?
+        let c = Cache.with_steps(move t, small(s.frames(), 4))?
+        c.books.with { mut b => b.sets_aside = sets_aside }
         try { one_order(s, w, c, file, mut tally)? } catch { e => { tally.wrong = "$e"; w.fault(.Lists) } }
         t = c.into_steps()
         tally.orders += 1

@@ -1,8 +1,12 @@
-/// Changing which pages are in memory. All of it happens under the mutex, except copying a page's words into a frame.
+/// Changing which pages are in memory. All of it happens under the mutex, except seeing who's still looking at a frame and
+/// copying a page into it. Meanwhile the frame is `Filling`, so nobody else touches it.
 namespace hemolith.cache
 
 /// How many used pages the clock passes, clearing their marks, before it takes the next one anyway.
 priv const MARKS: u64 = 128
+
+/// How many frames to try before giving up, when somebody is still looking at each.
+priv const GOES: u64 = 8
 
 /// Proof of which `put` a page came from. Give it to `written` once that page is in the file.
 @derive(Copy, Eq, Show)
@@ -11,21 +15,24 @@ pub struct Ticket { priv page: u32, priv n: u64 }
 /// Adds a new page, or replaces one, before anyone asks for it. It stays in memory until `written` or `forget`.
 ///
 /// Once this returns, nobody who looks for this page number can find an older page, even one with the same checksum. If
-/// it fails, nothing has changed.
+/// it fails, the older page is still there.
 pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) -> Ticket fails { Error } {
     if at.page == NO_PAGE { fail .NoSuchPage { page: at.page } }
     let full = false
-    let f = c.locked { mut b =>
+    // The mistake: counting the seats before the page number is out, so that one opened in between is missed.
+    let early = if c.steps.skips(.CountSeats) { c.locked { mut b => b.ever_open } } else { std.u64.MAX }
+    let claim = c.locked { mut b =>
         // Replacing an unwritten page doesn't add to them once we're done, so it may go one over until then.
         let old = c.frames.find(at.page)
         let spare: u64 = if old != NONE && b.frames[old.to_u64()].place == .Unwritten { 1 } else { 0 }
-        if b.unwritten >= b.most_unwritten + spare { full = true; NONE } else {
-            let f = c.claim(mut b)
-            if f != NONE { b.unwritten += 1 }
-            f
-        }
+        if b.unwritten >= b.most_unwritten + spare { full = true; NO_CLAIM } else { b.unwritten += 1; c.claim(mut b, 0) }
     }
-    if f == NONE { fail if full { Error.Full } else { Error.Busy } }
+    if full { fail .Full }
+    let f = c.vacate(Claim { frame: claim.frame, seats: std.num.min(claim.seats, early), held: claim.held })
+    if f == NONE {
+        c.locked { mut b => b.unwritten -= 1 }
+        fail .Busy
+    }
     c.fill(f, pack(at), page)
     c.locked { mut b =>
         b.tickets += 1
@@ -76,12 +83,17 @@ pub fn Cache.forget<S: Steps + std.Shareable>(c: Cache<S>, page: u32) {
 
 /// Keeps a page that was just read from the file, if it's still current and there's room.
 fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) {
-    let f = c.locked { mut b =>
-        let f = if c.may_keep(mut b, seat, at.page) { c.claim(mut b) } else { NONE }
-        if f == NONE { b.finish_read(seat) }
-        f
+    let spare = c.seats[seat].take_spare()
+    let claim = match spare {
+        .Some(claim) => claim,
+        .None => c.locked { mut b => if c.may_keep(mut b, seat, at.page) { c.claim(mut b, 0) } else { NO_CLAIM } },
     }
-    if f == NONE { c.steps.at(.Refused { page: at.page }); return }
+    let f = if spare.is_some() && c.steps.skips(.VacateSpare) { claim.frame } else { c.vacate(claim) }
+    if f == NONE {
+        c.locked { mut b => b.finish_read(seat) }
+        c.steps.at(.Refused { page: at.page })
+        return
+    }
     c.fill(f, pack(at), page)
     let kept = c.locked { mut b =>
         // Everything can have changed while we copied, so ask again.
@@ -112,91 +124,117 @@ fn Cache.may_keep<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, seat: u64
     c.steps.skips(.OneCopy)
 }
 
-/// Finds a frame to refill and takes it off every list. `NONE` if everything is in use or unwritten.
+/// A frame that's off every list and holds no page, so nobody new can look at it. Somebody may still be looking from before.
+@derive(Copy)
+struct Claim {
+    frame: u32,
+    /// How many seats had ever been opened when the frame was claimed. A look from a seat opened later can't be using it.
+    seats: u64,
+    /// The page it held. Only for the mistake planted in `vacate`.
+    held: u64,
+}
+
+priv const NO_CLAIM: Claim = Claim { frame: NONE, seats: 0, held: EMPTY }
+
+/// Picks a frame to refill. No frame if everything is pinned, unwritten or being filled.
 ///
-/// Tries the free frames, then the retired ones, then drops a page. It considers each frame once, and passes at most
-/// `MARKS` more that were only marked as used.
-fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books) -> u32 {
+/// Tries the free frames, then the retired ones, then drops a page. After the first `go` it leaves the retired ones until
+/// last, because somebody was still looking at one. It considers each frame once, and passes at most `MARKS` more that
+/// were only marked as used.
+fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> Claim {
     let free = b.first(.Free)
-    if free != NONE { b.place(free, .Filling); return free }
-    let f = b.first(.Retired)
-    while f != NONE {
-        if !c.is_used(b, f) { b.place(f, .Filling); return f }
-        f = b.frames[f.to_u64()].after
-    }
+    if free != NONE { b.place(free, .Filling); return Claim { frame: free, seats: 0, held: EMPTY } }
+    let retired = b.first(.Retired)
+    // A pin can't be added to a retired frame, because nobody can find it.
+    while retired != NONE && c.is_pinned(b, retired) { retired = b.frames[retired.to_u64()].after }
+    if retired != NONE && go == 0 { b.place(retired, .Filling); return Claim { frame: retired, seats: b.ever_open, held: EMPTY } }
     let new_first = b.len(.New) > b.most_new || b.len(.Main) == 0
     for from in if new_first { [Place.New, Place.Main] } else { [Place.Main, Place.New] } {
         let left = b.len(from)
         let marks = std.num.min(left, MARKS)
         while left > 0 {
-            f = b.first(from)
+            let f = b.first(from)
             if from == .Main && marks > 0 && c.frames.head(f).clear_used() {
                 marks -= 1
                 b.place(f, from)
                 continue
             }
-            let page = page_of(c.frames.head(f).holds(.Relaxed))
-            if c.take(mut b, f, page) {
-                if from == .New { b.ghosts.add(page) }
+            let held = c.frames.head(f).holds(.Relaxed)
+            if c.take(mut b, f, page_of(held)) {
+                if from == .New { b.ghosts.add(page_of(held)) }
                 b.dropped += 1
-                c.steps.at(.Dropped { page })
-                return f
+                c.steps.at(.Dropped { page: page_of(held) })
+                // The mistake in `take` has already looked at the seats.
+                return Claim { frame: f, seats: if c.steps.skips(.TakeOutFirst) { 0 } else { b.ever_open }, held }
             }
-            // Somebody is looking at it right now, so it's no time to drop it.
             b.place(f, from)
             left -= 1
         }
     }
-    NONE
+    if retired == NONE { return NO_CLAIM }
+    b.place(retired, .Filling)
+    Claim { frame: retired, seats: b.ever_open, held: EMPTY }
 }
 
-/// Takes a page out of a frame, unless somebody is looking at it. Never waits.
+/// Takes a page out of its frame, unless the frame is pinned.
 fn Cache.take<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, f: u32, page: u32) -> bool {
-    if b.frames[f.to_u64()].pins > 0 { return false }
-    let head = c.frames.head(f)
-    let was = head.holds(.Relaxed)
-    if c.steps.skips(.TakeOutFirst) {
-        // The mistake: seeing who's here and only then locking the door.
-        if c.is_used(b, f) { return false }
-        c.steps.at(.TakingOut)
-        head.hold(EMPTY, .SeqCst)
-    } else {
-        c.steps.at(.TakingOut)
-        // `SeqCst` pairs with the announcement in `Seating.announce`: a look that announced too late for `is_used` to
-        // see finds the frame empty.
-        head.hold(EMPTY, .SeqCst)
-        c.steps.at(.TakenOut)
-        if c.is_used(b, f) {
-            // Nothing in the frame has changed, so it can go straight back.
-            head.hold(was, .SeqCst)
-            c.steps.at(.PutBack)
-            return false
-        }
-    }
+    if c.is_pinned(b, f) { return false }
+    // The mistake: seeing who's here and only then locking the door.
+    if c.steps.skips(.TakeOutFirst) && c.is_looked_at(f, b.ever_open) { return false }
+    c.steps.at(.TakingOut)
+    // `SeqCst` pairs with the announcement in `Seating.announce`: a look that announced too late for `vacate` to see finds
+    // the frame empty.
+    c.frames.head(f).hold(EMPTY, .SeqCst)
+    c.steps.at(.TakenOut)
     c.frames.unlink(f, page)
     b.place(f, .Filling)
     true
 }
 
-/// Whether anybody is looking at a frame. Reads every seat that has ever been opened, once.
-fn Cache.is_used<S: Steps + std.Shareable>(c: Cache<S>, b: Books, f: u32) -> bool {
-    if b.frames[f.to_u64()].pins > 0 { return true }
-    if c.steps.skips(.ReadSeats) { return false }
-    for i in 0u64..b.ever_open { if c.seats[i].is_using(f) { return true } }
+/// Makes sure that nobody is still looking at a claimed frame. If somebody is, retires it and claims another, up to
+/// `GOES` times. Returns `NONE` if that wasn't enough.
+///
+/// Reads the seats without the mutex. Every look writes to its seat, so each read has to fetch that memory from another
+/// core, and with the mutex everyone else would have to wait for that.
+///
+/// A page that turns out to be in use can't go back in its frame: somebody may have read it from the file again by now,
+/// or replaced it.
+fn Cache.vacate<S: Steps + std.Shareable>(c: Cache<S>, first: Claim) -> u32 {
+    let claim = first
+    for go in 1u64..GOES + 1 {
+        if claim.frame == NONE || c.steps.skips(.ReadSeats) || !c.is_looked_at(claim.frame, claim.seats) { return claim.frame }
+        c.steps.at(.StillUsed)
+        let used = claim
+        claim = c.locked { mut b =>
+            if c.steps.skips(.PutItBack) && used.held != EMPTY {
+                c.frames.head(used.frame).hold(used.held, .SeqCst)
+                c.frames.link(used.frame, page_of(used.held))
+                b.place(used.frame, .New)
+            } else if !c.steps.skips(.ReuseRetired) { b.place(used.frame, .Retired) }
+            if go < GOES { c.claim(mut b, go) } else { NO_CLAIM }
+        }
+    }
+    claim.frame
+}
+
+/// Whether one of the first `seats` seats is looking at a frame. Reads each once.
+fn Cache.is_looked_at<S: Steps>(c: Cache<S>, f: u32, seats: u64) -> bool {
+    for i in 0u64..seats { if c.seats[i].is_using(f) { return true } }
     false
 }
+
+@inline
+fn Cache.is_pinned<S: Steps>(c: Cache<S>, b: Books, f: u32) -> bool { b.frames[f.to_u64()].pins > 0 && !c.steps.skips(.MindPins) }
 
 /// Hides a page's frame, if it has one. Whoever is already looking at it can finish.
 fn Cache.retire<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, page: u32) {
     let f = c.frames.find(page)
     if f == NONE { return }
-    // `SeqCst` for the same reason as in `Cache.take`: `is_used` reads the seats after this.
+    // `SeqCst` for the same reason as in `Cache.take`: whoever claims this frame reads the seats after this.
     c.frames.head(f).hold(EMPTY, .SeqCst)
     c.frames.unlink(f, page)
     if b.frames[f.to_u64()].place == .Unwritten { b.unwritten -= 1 }
-    if !c.is_used(b, f) { b.place(f, .Free) }
-    else if c.steps.skips(.ReuseRetired) { b.place(f, .Filling) }
-    else { b.place(f, .Retired) }
+    b.place(f, .Retired)
 }
 
 /// Copies a page into a frame that we claimed. Nobody can find the frame yet, and nobody is still looking at it.

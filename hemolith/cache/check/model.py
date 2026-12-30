@@ -64,8 +64,10 @@ class Cache:
     def read(s, p):
         if s.has(p): s.hits += 1; s.marked.add(p); s.tell(2); return
         s.misses += 1
+        # With plenty of frames, a miss makes room before it reads the page, not after.
+        room = s.frames >= 16 and s.make_room()
         s.tell(3)
-        if s.make_room(): s.arrive(p)
+        if room or s.make_room(): s.arrive(p)
 
     def put(s, p):
         """Returns a ticket, or None if there's no room."""

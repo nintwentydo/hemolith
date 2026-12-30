@@ -21,9 +21,9 @@ priv const ANSWERS: [Answer; 6] = [
     Answer { frames: 2, pages: 10, seed: 1, hits: 34773, misses: 45358, refused: 4326, dropped: 48003, digest: 0xae9fb871cd58c634 },
     Answer { frames: 3, pages: 10, seed: 2, hits: 46486, misses: 33524, refused: 2724, dropped: 35801, digest: 0x769d5b343ce4c9a3 },
     Answer { frames: 10, pages: 40, seed: 3, hits: 37018, misses: 43085, refused: 1520, dropped: 46955, digest: 0xee7043ba7bb36a30 },
-    Answer { frames: 64, pages: 400, seed: 4, hits: 25951, misses: 54953, refused: 823, dropped: 60398, digest: 0x696cd6f81059ddd5 },
-    Answer { frames: 500, pages: 2000, seed: 5, hits: 41875, misses: 41970, refused: 210, dropped: 45074, digest: 0x49666ff34abb05ff },
-    Answer { frames: 2000, pages: 9000, seed: 6, hits: 57994, misses: 39959, refused: 0, dropped: 38426, digest: 0x1feed294f0cc771f },
+    Answer { frames: 64, pages: 400, seed: 4, hits: 25951, misses: 54953, refused: 823, dropped: 60398, digest: 0x2d5ebb3e8b6b0f2b },
+    Answer { frames: 500, pages: 2000, seed: 5, hits: 41875, misses: 41970, refused: 210, dropped: 45074, digest: 0x172af323ca9db20b },
+    Answer { frames: 2000, pages: 9000, seed: 6, hits: 57994, misses: 39959, refused: 0, dropped: 38426, digest: 0x7a119742d473856f },
 ]
 
 priv const OPERATIONS: u64 = 100_000

@@ -18,10 +18,11 @@ pub enum Step {
     Looked,
     /// A look had to go through the mutex.
     Pinned,
-    /// A frame's page number is out while we see who's using it, and then back because someone was.
+    /// Before and after a frame's page number comes out, so that nobody new can look at it.
     TakingOut,
     TakenOut,
-    PutBack,
+    /// Somebody was still looking at a frame that was claimed.
+    StillUsed,
     /// Before a frame's first word changes, and halfway through.
     Filling,
     HalfFilled,
@@ -55,6 +56,11 @@ pub enum Rule {
     FillFirst,
     ClearAnnounce,
     ReuseRetired,
+    PutItBack,
+    CountSeats,
+    MindPins,
+    VacateSpare,
+    ReturnSpare,
     EmptyIsNothing,
 }
 

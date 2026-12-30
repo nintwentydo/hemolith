@@ -53,6 +53,35 @@ test "a failed read is an error that names the page, and leaves nothing behind" 
     }
 }
 
+/// Misses a page through a seat, never keeps it, closes the seat, and says what's wrong with the cache.
+priv fn give_up_reading(broken: Rule, file: view std.os.Fd) -> str fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Jitter { broken, salt: std.sync.Atomic.new<u64>(1) }, small(32, 2))?
+    defer Cache.close(move c)
+    let page = page_words(1, 1)?
+    for p in 1u32..33 { let _ = c.written(c.put(at(p, 1), page.as_view())?) }
+    for _ in 0u64..3 {
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        for p in 100u32..103 {
+            let found = seat.reader(file).look(at(p, 1)) { _ => {} }
+            if found { return "found a page that was never there" }
+        }
+        // However many reads fail, a seat holds on to one frame at most.
+        if c.stats().pages < 29 { return "too many frames set aside" }
+    }
+    audit(c)
+}
+
+test "a frame set aside for a read that failed comes back when its seat closes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert give_up_reading(.None, file)? == ""
+        assert give_up_reading(.ReturnSpare, file)? == "a frame was lost"
+    }
+}
+
 test "a damaged page is never kept, and loads once it's mended" {
     provide { std.sys.MemFs } {
         let bytes = page_bytes(0, 1)

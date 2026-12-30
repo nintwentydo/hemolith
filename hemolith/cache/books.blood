@@ -6,7 +6,7 @@ namespace hemolith.cache
 enum Place {
     /// Holds nothing, and nobody is looking.
     Free,
-    /// Its page was replaced or forgotten. Somebody may still be looking at it.
+    /// Its page was replaced or forgotten, or was dropped while somebody was looking. They may still be.
     Retired,
     /// Arrived not long ago. First in, first out, however often it's looked at.
     New,
@@ -14,7 +14,7 @@ enum Place {
     Main,
     /// Not in the file yet, so it can't be dropped.
     Unwritten,
-    /// Somebody is copying a page into it. It's on no list.
+    /// Somebody has claimed it, to copy a page into. It's on no list.
     Filling,
 }
 
@@ -66,6 +66,9 @@ struct Books {
     /// Frames holding unwritten pages, or about to.
     priv unwritten: u64,
     priv most_unwritten: u64,
+    /// Whether a miss claims a frame before its page has been read. Each seat can hold on to one, so this needs plenty of
+    /// frames for each seat. Otherwise there might be none left for `put`.
+    sets_aside: bool,
     /// `New` gives up a page before `Main` does once it's longer than this. A tenth of the frames did best in
     /// `check/policies.py`.
     priv most_new: u64,
@@ -87,7 +90,7 @@ fn Books.new(frames: u64, seats: u64) -> Books {
     let b = Books {
         frames: entries, lists: [none, none, none, none, none], ghosts: Ghosts.new(ghosts_for(frames)), reads,
         changes: 0, changed, ever_open: 0, unwritten: 0, most_unwritten: frames - std.num.max(frames / 4, 1),
-        most_new: std.num.max(frames / 10, 1), tickets: 0, misses: 0, kept: 0, twice: 0, dropped: 0,
+        sets_aside: frames / 16 >= seats, most_new: std.num.max(frames / 10, 1), tickets: 0, misses: 0, kept: 0, twice: 0, dropped: 0,
     }
     for f in 0u64..frames { b.place(f.to_u32(), .Free) }
     b

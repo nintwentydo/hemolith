@@ -203,6 +203,8 @@ priv fn crowd(frames: u64, readers: u64, broken: Rule, twins: bool, by_the_rule:
     for i in 0u64..PEOPLE { s.home[i].store(256 + i, .Relaxed); s.file[i].store(1, .Relaxed) }
     let c = Cache.with_steps(Jitter { broken, salt: std.sync.Atomic.new<u64>(1) }, small(frames, readers))?
     defer Cache.close(move c)
+    // The real rule never sets frames aside in a cache this small, so half of the runs do it anyway.
+    c.books.with { mut b => b.sets_aside = twins != by_the_rule }
     let ids = [i for i in 0u64..readers + 1]
     std.tasks.par_for(ids.view_of()) { me =>
         if me == readers { s.writer(c, ms) } else { try { s.reader(c, me, file)? } catch { e => { s.fault(.Stuck); let _ = try std.sys.Stdio.write_out("stopped: $e\n") } } }
@@ -213,7 +215,7 @@ priv fn crowd(frames: u64, readers: u64, broken: Rule, twins: bool, by_the_rule:
     for i in 0u64..FAULTS { bad += s.faults[i].load(.Relaxed) }
     let looks = s.looks.load(.Relaxed)
     let st = c.stats()
-    std.sys.Stdio.write_out("$broken, $frames frames, $readers readers, ${if by_the_rule { "by the rule" } else { "too soon" }}, ${if twins { "same" } else { "real" }} checksums: $looks reads, ${s.failed.load(.Relaxed)} failed, ${s.writes.load(.Relaxed)} writes, ${st.dropped} dropped, ${st.twice} read twice, wrong ${[s.faults[i].load(.Relaxed) for i in 0u64..FAULTS]} $wrong\n")?
+    std.sys.Stdio.write_out("$broken, $frames frames${if twins != by_the_rule { ", some set aside" } else { "" }}, $readers readers, ${if by_the_rule { "by the rule" } else { "too soon" }}, ${if twins { "same" } else { "real" }} checksums: $looks reads, ${s.failed.load(.Relaxed)} failed, ${s.writes.load(.Relaxed)} writes, ${st.dropped} dropped, ${st.twice} read twice, wrong ${[s.faults[i].load(.Relaxed) for i in 0u64..FAULTS]} $wrong\n")?
     (bad, looks)
 }
 
