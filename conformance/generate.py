@@ -286,7 +286,7 @@ class Maker:
             words = self.rng.sample(["name", "kind", "cost", "size", "order", "note", "day", "flag", "rate", "price", "end", "limit", "group", "one"], self.rng.randint(1, 5))
             fields = [self.scalar_field(w) for w in words]
             for w in self.rng.sample(["shop", "parent", "owner", "about"], self.pick([0, 1, 1, 2])):
-                targets = self.rng.sample(names[:i + 1], 2 if i and self.chance(0.12) else 1)
+                targets = self.rng.sample(names[:i + 1], 2 if i and self.chance(0.3) else 1)
                 loose = names[i] in targets or self.chance(0.4)
                 rule = self.pick(["cascade", "restrict", None, None] + (["set null"] * 2 if loose else []))
                 fields.append(self.new_field(w, "references", tuple((x, 0) for x in targets), optional=loose,

@@ -23,7 +23,7 @@ from conformance.compare import Loose
 from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
 from conformance.reader import Reader, known_codes
-from conformance.reference import text as t
+from conformance.reference import check, text as t
 from conformance.reference.evaluate import Ranked
 from conformance.tests.liar import LIES, TRUE
 from conformance.to_sql import Disagree, Skip, translate
@@ -334,6 +334,26 @@ class Noticing(unittest.TestCase):
         old = getattr(holder, name)
         setattr(holder, name, new(old))
         self.addCleanup(setattr, holder, name, old)
+
+    def test_sql_objects_when_rows_are_put_in_order_or_two_tables_meet(self):
+        """Its text would sort, and two tables can use one ID, so agreeing with the reference would prove nothing."""
+        post, photo = ({"table": name, "id": generate.row_id(1)} for name in ("Post", "Photo"))
+        schema = ("create table Post (n int); create table Photo (n int); "
+                  "create table Pin (n int, what references Post | Photo, post references Post)")
+        rows = {"Post": [{"id": post["id"], "n": 1}], "Photo": [{"id": photo["id"], "n": 1}],
+                "Pin": [{"id": generate.row_id(5), "n": 1, "what": photo, "post": post["id"]}]}
+        wrong = ["select n from Pin where post.id < $post", "select n from Pin where what.id >= post.id", "select n from Pin order by what.id",
+                 "select max(what.id) as m from Pin", "select min(what.id from Pin) as m from Post", "select list(n from Pin order by what.id) as l from Post",
+                 "select n from Pin where post = $photo", "select n from Pin where post.id = $photo", "select id from Photo where id = $post"]
+        cases = [case(text, {name: value for name, value in (("post", post), ("photo", photo)) if f"${name}" in text}, schema, rows) for text in wrong]
+        checks = Checks("sqlite")
+        self.addCleanup(checks.close)
+        for c in cases:
+            self.assertEqual(checks.check(c), "refused", c.text)
+        self.spoil(check.Checker, "sortable", lambda old: lambda self, node, doing: node)
+        self.spoil(check.Checker, "comparable", lambda old: lambda *_: True)
+        for c in cases:
+            self.assertRegex(self.differs(checks, c) or "", "in order|compared a row", c.text)
 
     def test_a_wrong_sum_is_found_and_made_smaller(self):
         self.spoil(generate, "translate", lambda old: lambda text, *a, **k: old(text.replace("sum(", "max("), *a, **k))

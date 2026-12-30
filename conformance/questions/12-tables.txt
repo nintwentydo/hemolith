@@ -270,7 +270,7 @@ create table T (a references Nowhere)
 mentions Nowhere
 
 === Following a reference to a table that never comes
-why: E's references can wait for P until the end of the request, but nothing can read a P that isn't there yet.
+why: E's references can wait for P until the end of the request, but nothing can read a P that isn't there yet, even if it comes later.
 reading: later-tables
 --- schema
 create table Q (n int)
@@ -281,6 +281,16 @@ select list(id from nodes) as n from paths(E, 1)
 --- ask
 create table E (a references P);
 select a.n as n from E
+--- refuse unknown_table
+--- ask
+create table E (a references P);
+select a.id from E;
+create table P (n int)
+--- refuse unknown_table
+--- ask
+create table E (a references P | Q);
+select a.id from E;
+create table P (n int)
 --- refuse unknown_table
 
 === A table can refer to itself

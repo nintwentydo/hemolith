@@ -167,7 +167,10 @@ class Translator:
         if a.soft == "uuid" and b.kind == "row":
             return self.typed_text(a.raw, b)
         if a.kind == "json" and a.soft == "param" and b.kind in ("row", "id", "table_and_id"):
-            return Sql(self.text(a.raw["id"].lower()), "row" if b.kind == "row" else "id", tables=(a.raw["table"],))
+            table, id = a.raw["table"], a.raw["id"].lower()
+            if b.kind == "row":
+                return Sql(self.text(id), "row", tables=(table,))
+            return Sql(self.text(f"{table}/{id}"), "table_and_id", tables=(table,))
         if b.kind == "float" and a.kind in ("int", "decimal") and a.soft == "number":
             if a.raw is None:
                 return replace(a, code=self.pick(f"cast({a.code} as real)", f"({a.code})::float8"), kind="float")
@@ -191,6 +194,8 @@ class Translator:
 
     def sorting(self, a):
         """SQL whose order is the order Hemolith gives this kind of value."""
+        if a.kind in ("row", "table_and_id"):
+            raise Disagree(f"The reference put {a.kind} values in order.")
         if a.kind == "enum":
             cases = " ".join(f"when {self.text(c)} then {i}" for i, c in enumerate(a.choices))
             return f"(case {a.code} {cases} end)"
@@ -451,15 +456,19 @@ class Translator:
         sign = "<>" if tree.sign == "!=" else tree.sign
         if a.kind == "row" or "table_and_id" in (a.kind, b.kind):
             if tree.sign not in ("=", "!="):
-                raise Disagree("The reference put rows from several tables in order.")
+                raise Disagree("The reference put rows in order.")
+            if not set(a.tables) & set(b.tables):
+                raise Disagree(f"The reference compared a row of {a.tables} with one of {b.tables}.")
             return Sql(f"({self.row_code(a, b)} {sign} {self.row_code(b, a)})", "boolean")
         if tree.sign in ("=", "!="):
             return Sql(f"({a.code} {sign} {b.code})", "boolean")
         return Sql(f"({self.sorting(a)} {sign} {self.sorting(b)})", "boolean")
 
     def row_code(self, a, b):
-        """An ID, with its table in front if either side could be in several."""
-        return f"('{a.tables[0]}/' || {a.code})" if len(a.tables) == 1 < len(b.tables) else a.code
+        """An ID, with its table in front if either side has that. Two IDs from one table can do without."""
+        def says(x):
+            return x.kind == "table_and_id" or len(x.tables) > 1
+        return f"('{a.tables[0]}/' || {a.code})" if says(b) and not says(a) else a.code
 
     # Functions
 

@@ -363,7 +363,7 @@ class Lists(unittest.TestCase):
                             ("list(int)", 1), ("null", 0), ("float", -0.0), ("decimal", "-0"), ("decimal(0)", "-0"), ("decimal(2)", "-0.00"),
                             ("list(float)", [1.0, -0.0]), ("list(decimal(2))", Loose.any_order(["0.00", "-0.00"])),
                             ("list(int, float)", [[1, -0.0]]), ("list(list(decimal))", [["0"], ["-0"]]),
-                            *(("table_and_id", v) for v in (row_id, {"table": "Post"}, {"id": row_id}, {"table": "Post", "id": None}, {"table": None, "id": row_id},
+                            *(("table_and_id", v) for v in (row_id, {"table": "Post"}, {"id": row_id}, {"table": "Post", "id": None}, {"table": None, "id": row_id}, {"table": "", "id": row_id},
                                                             {"table": "Post", "id": row_id.upper()}, {"table": "Post", "id": row_id, "n": 1}, ["Post", row_id]))]:
             with self.subTest(type=type, value=value):
                 self.assertIsNotNone(problem(type, value))

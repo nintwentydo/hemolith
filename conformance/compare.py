@@ -256,7 +256,7 @@ def problem(type, value):
     if name == "json":
         return None
     if name == "table_and_id":
-        fits = isinstance(value, dict) and set(value) == {"table", "id"} and isinstance(value["table"], str)
+        fits = isinstance(value, dict) and set(value) == {"table", "id"} and isinstance(value["table"], str) and value["table"]
         return None if fits and value["id"] is not None and problem("id", value["id"]) is None else said
     if name == "boolean":
         return None if isinstance(value, bool) else said

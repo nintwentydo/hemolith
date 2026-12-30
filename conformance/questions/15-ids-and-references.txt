@@ -462,6 +462,59 @@ select n, exists(Comment as other where other.what.id = c.also.id and other.n !=
 [3, false]
 [5, true]
 
+=== IDs with their tables can meet if they share one
+why: What can be a post or a photo, seen can be a photo or a video, and heard can be a video or a note. By row, what and seen are: photo h1 and photo h1; post p1 and video v1; photo h2 and photo h1. Only the first pair is the same. What and heard have no table in common, so they can never be equal, and comparing them is a mistake.
+reading: several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Note (title text);
+create table Comment (n int, what references Post | Photo, seen references Photo | Video, heard references Video | Note optional)
+--- rows
+table Post title
+p1 ["post"]
+table Photo title
+h1 ["photo"]
+h2 ["photo"]
+table Video title
+v1 ["video"]
+table Note title
+table Comment n what seen heard
+c1 [1, "@h1", "@h1", "@v1"]
+c2 [2, "@p1", "@v1", "@v1"]
+c3 [3, "@h2", "@h1", null]
+--- ask
+select n from Comment where what.id = seen.id
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Comment where what = seen
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Comment where what.id != seen.id order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+--- ask
+select n from Comment where seen.id = heard.id
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where what.id = heard.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where heard.id != what.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = heard
+--- refuse type_mismatch
+
 === Count and group by an ID with its table
 why: The post and the photo have the same ID, ending in a. What points at post a twice, photo a once, post b once and nothing once. That's four values, three of them different. Grouping by the reference or by its ID gives the same four groups.
 reading: several-tables, missing-group, count-reference, list-distinct
@@ -526,6 +579,11 @@ select list(distinct what.id from Comment where n < 4) as l from Photo
 {"l": "list(table_and_id)"}
 [{"any order": [{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]}]
 --- ask
+select count(what.id from Comment) as n, count(distinct what.id from Comment) as things from Photo
+--- answer
+{"n": "int", "things": "int"}
+[4, 3]
+--- ask
 select n from Comment group by what.id
 --- refuse not_fixed
 
@@ -563,6 +621,12 @@ select min(what.id) as least from Comment
 --- ask
 select max(what.id) as most from Comment
 --- refuse type_mismatch
+--- ask
+select min(what.id from Comment) as least from Post
+--- refuse type_mismatch
+--- ask
+select title, max(what.id from Comment where n = 1) as most from Post
+--- refuse type_mismatch
 
 === What an ID with its table can't be compared with
 why: It has to meet a value that also says which table it's from, and that table has to be one of its own. A row isn't an ID, with one table or several.
@@ -599,6 +663,12 @@ select n from Comment where what = what.id
 --- refuse type_mismatch
 --- ask
 select n from Comment where what = post.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = post
+--- refuse type_mismatch
+--- ask
+select n from Comment where post = what.id
 --- refuse type_mismatch
 --- ask
 select n from Comment where what.id = 'Post'
@@ -679,6 +749,20 @@ select n from Comment where what = $ref order by n
 --- answer
 {"n": "int"}
 [1]
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where $ref = post
+--- params
+{"ref": {"table": "Post", "id": "@p2"}}
+--- answer
+{"n": "int"}
+[2]
 --- ask
 select n from Comment where $ref = what.id order by n
 --- params
@@ -879,6 +963,16 @@ select n from Comment where post.id = $ref
 --- ask
 select n from Comment where what = $ref
 --- params
+{"ref": {"table": "Post", "id": null}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
 {"ref": ["Post", "@p1"]}
 --- refuse type_mismatch
 --- ask
@@ -931,6 +1025,11 @@ select n from Comment where post.id >= $ref
 {"ref": {"table": "Post", "id": "@p1"}}
 --- refuse type_mismatch
 --- ask
+select n from Comment where $ref < post.id
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
 select n from Comment where post > $ref
 --- params
 {"ref": {"table": "Post", "id": "@p1"}}
@@ -957,7 +1056,7 @@ insert into Post set id = $ref, title = 'second'
 --- refuse type_mismatch
 
 === Set a reference from a parameter with a table and an ID
-why: Photo h1 and post p1 are there. The ID of p1 isn't a photo's, so that points at nothing. A post can be added in the same request that points at it. Note takes the same parameter as JSON, whatever is in it.
+why: Photo h1 and post p1 are there. The ID of p1 isn't a photo's, so that points at nothing. A post can be added in the same request that points at it. Note takes the same parameter as JSON, whatever is in it. The ID of p1 ends in 1, and it's saved in lower case. A missing parameter clears the reference.
 reading: reference-parameter, set-by-id, several-tables
 --- schema
 create table Post (title text);
@@ -1009,6 +1108,20 @@ insert into Note set n = 2, j = $odd
 --- after
 + Note {"n": 1, "j": {"table": "Post", "id": "@p1"}}
 + Note {"n": 2, "j": {"table": "Nothing", "id": "x"}}
+--- ask
+update Comment set what = $ref where n = 1
+--- params
+{"ref": {"table": "Post", "id": "019B0000-0000-7000-8000-000000000001"}}
+--- changed 1
+--- after
+~ c1 {"what": {"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}}
+--- ask
+update Comment set what = $ref where n = 1
+--- params
+{"ref": null}
+--- changed 1
+--- after
+~ c1 {"what": null}
 
 === The wrong table for a reference to several
 why: A comment can be on a post or a photo, and not on another comment. An ID on its own doesn't say which of the two tables it's from, with uuid in front or without. The ID of a post does say.

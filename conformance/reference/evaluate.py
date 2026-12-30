@@ -227,7 +227,7 @@ class Evaluator:
         return Fraction(value)
 
     def stored(self, ref, at=None):
-        row = self.state.rows[ref.table].get(ref.id)
+        row = self.state.rows.get(ref.table, {}).get(ref.id)
         if row is None:
             raise Refused("missing_row", f"This reads a {ref.table} that isn't there. An earlier step may have deleted "
                           "it, or a later one may still have to add it.", at)
@@ -258,7 +258,7 @@ class Evaluator:
         ends = self.state.schema.tables[name].ends
         for link in self.table(name):
             a, b = self.stored(link)[ends.a], self.stored(link)[ends.b]
-            if all(end.id in self.state.rows[end.table] for end in (a, b)):
+            if all(end.id in self.state.rows.get(end.table, ()) for end in (a, b)):
                 yield link, a, b
 
     def local(self, node, frame):

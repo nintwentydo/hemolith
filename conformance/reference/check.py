@@ -322,6 +322,8 @@ class Checker:
             raise Refused("unknown_field", f"{base.said!r} is {self.a(type)}, so it has no {name!r}.", tree.at)
         if len(type.tables) > 1:
             if name == "id":
+                for table in type.tables:
+                    self.table(table, tree.at)
                 return Get(Type("table_and_id", tables=type.tables), tree.at, said, base, name)
             raise Refused("unsupported", f"{base.said!r} can be a row of {' or '.join(type.tables)}, so a dot can't "
                           f"say which fields it means yet. Only {base.said}.id works.", tree.at)
@@ -359,8 +361,8 @@ class Checker:
         """Refuses anything but a simple value."""
         self.one_value(node)
         if node.type.name in ("row", "route"):
-            raise Refused("whole_row", f"{node.said!r} is a whole row, and {doing} needs one value. Pick a field, "
-                          f"such as {node.said}.{self.example(node.type)}.", node.at)
+            tip = "" if isinstance(node, Value) else f" Pick a field, such as {node.said}.{self.example(node.type)}."
+            raise Refused("whole_row", f"{node.said!r} is a whole row, and {doing} needs one value.{tip}", node.at)
         return node
 
     def example(self, type):
