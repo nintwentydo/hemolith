@@ -26,11 +26,12 @@ type Size struct {
 	People, Posts, Likes        int
 	MeanFriends                 float64
 	Islands                     int
+	Ties                        bool // many orders and posts share a time, and times don't rise with IDs
 }
 
 var sizes = map[string]Size{
-	// tiny is for tests only. It is never timed.
-	"tiny":  {Customers: 500, Products: 60, Orders: 2_000, People: 400, Posts: 1_500, Likes: 6_000, MeanFriends: 12, Islands: 6},
+	// tiny is for tests only, and it's where the awkward cases live. It is never timed.
+	"tiny":  {Customers: 500, Products: 60, Orders: 6_000, People: 400, Posts: 1_500, Likes: 6_000, MeanFriends: 12, Islands: 6, Ties: true},
 	"small": {Customers: 100_000, Products: 10_000, Orders: 500_000, People: 20_000, Posts: 200_000, Likes: 1_000_000, MeanFriends: 46, Islands: 40},
 	"large": {Customers: 2_000_000, Products: 200_000, Orders: 15_000_000, People: 1_000_000, Posts: 5_000_000, Likes: 40_000_000, MeanFriends: 57, Islands: 400},
 }
@@ -260,6 +261,7 @@ func genProductsAndOrders(dir string, size Size, seed uint64, add func(*csvFile)
 		return err
 	}
 	step := float64(shopEnd-shopStart) / float64(size.Orders+1)
+	quarters := stream(seed, "quarters")
 	buf := make([]byte, 0, 256)
 	for i := 1; i <= size.Orders; i++ {
 		// Some customers buy far more often: squaring a random number favours low positions,
@@ -282,9 +284,11 @@ func genProductsAndOrders(dir string, size Size, seed uint64, add func(*csvFile)
 				return err
 			}
 		}
-		// Whole minutes, so two orders by one customer can share a time and the tie rule matters.
 		at := shopStart + int64(step*float64(i))
 		at -= at % 60_000
+		if size.Ties {
+			at = shopStart + quarters.Int64N(24)*90*dayMs
+		}
 		orders.num(int64(i))
 		orders.num(int64(customer))
 		orders.num(at)
@@ -455,6 +459,7 @@ func genPostsAndLikes(dir string, size Size, seed uint64, add func(*csvFile) err
 	if err != nil {
 		return err
 	}
+	quarters := stream(seed, "quarters")
 	span := float64(shopEnd-shopStart) / 2
 	start := shopStart + (shopEnd-shopStart)/2
 	created := make([]int64, size.Posts+1)
@@ -464,6 +469,9 @@ func genPostsAndLikes(dir string, size Size, seed uint64, add func(*csvFile) err
 		author := scatter(int(u*u*float64(size.People)), size.People) + 1
 		at := start + int64(span*float64(i)/float64(size.Posts+1))
 		at -= at % 60_000
+		if size.Ties {
+			at = start + quarters.Int64N(12)*90*dayMs
+		}
 		created[i] = at
 		c.num(int64(i))
 		c.num(int64(author))

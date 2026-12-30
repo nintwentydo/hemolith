@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -95,6 +96,8 @@ type Ledger struct {
 	OrderLines   int64            `json:"order_lines"`
 	LineQuantity int64            `json:"line_quantity"`
 	LineValue    int64            `json:"line_value"`
+	LineProducts int64            `json:"line_products"` // each line's product ID times its quantity
+	OrderIDs     int64            `json:"order_ids"`     // the new orders' IDs, added up
 	Refused      int64            `json:"refused"`
 	Unknown      int64            `json:"unknown"`
 	Deleted      []int64          `json:"deleted"`
@@ -118,6 +121,8 @@ func (l *Ledger) merge(o *Ledger) {
 	l.OrderLines += o.OrderLines
 	l.LineQuantity += o.LineQuantity
 	l.LineValue += o.LineValue
+	l.LineProducts += o.LineProducts
+	l.OrderIDs += o.OrderIDs
 	l.Refused += o.Refused
 	l.Unknown += o.Unknown
 	l.Deleted = append(l.Deleted, o.Deleted...)
@@ -307,15 +312,17 @@ func (w *Worker) insertOrder(ctx context.Context, o Order) (string, error) {
 	}
 	w.ledger.Orders++
 	w.ledger.OrderTotal += o.Total
+	w.ledger.OrderIDs += o.ID
 	w.ledger.keep(w.r, savedOrder{Order: o})
 	return "", nil
 }
 
 func (w *Worker) placeOrder(ctx context.Context, o Order, items []Item) (string, error) {
-	want, short, quantity := int64(0), false, int64(0)
+	want, short, quantity, products := int64(0), false, int64(0), int64(0)
 	for _, it := range items {
 		want += it.Quantity * w.prices[it.Product]
 		quantity += it.Quantity
+		products += it.Product * it.Quantity
 		short = short || it.Quantity > maxStock
 	}
 	total, ok, err := w.c.PlaceOrder(ctx, o, items)
@@ -332,9 +339,11 @@ func (w *Worker) placeOrder(ctx context.Context, o Order, items []Item) (string,
 	o.Total = want
 	w.ledger.Orders++
 	w.ledger.OrderTotal += want
+	w.ledger.OrderIDs += o.ID
 	w.ledger.OrderLines += int64(len(items))
 	w.ledger.LineQuantity += quantity
 	w.ledger.LineValue += want
+	w.ledger.LineProducts += products
 	w.ledger.keep(w.r, savedOrder{o, items})
 	if total != want {
 		return fmt.Sprintf("order %d: total is %d, expected %d", o.ID, total, want), nil
@@ -393,6 +402,57 @@ func (w *Worker) deleteOrder(ctx context.Context, mixed bool) (string, error) {
 	}
 	w.ledger.Deleted = append(w.ledger.Deleted, id)
 	return "", nil
+}
+
+// checkRules tries what the database must refuse, and returns what it let through. Each is an order that can't be saved,
+// so nothing may have changed afterwards.
+func checkRules(ctx context.Context, d DB, w *Work) (tried int, problems []string, err error) {
+	before, err := d.Changes(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	c, err := d.Client(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer c.Close()
+	nobody, nothing := w.customers+1, int64(len(w.prices))
+	good := []Item{{1, 1}, {2, 1}}
+	for i, try := range []struct {
+		what     string
+		customer int64
+		items    []Item // none means insert_order
+		refusal  error  // nil means PlaceOrder answers "refused"
+	}{
+		{"one product that doesn't exist", 1, []Item{{1, 1}, {nothing, 1}}, nil},
+		{"only a product that doesn't exist", 1, []Item{{nothing, 1}}, nil},
+		{"more than there is of one product", 1, []Item{{1, 1}, {2, maxStock * 10}}, nil},
+		{"a customer who doesn't exist, with products", nobody, good, errNoCustomer},
+		{"a customer who doesn't exist", nobody, nil, errNoCustomer},
+	} {
+		o := Order{ID: newOrderBase + int64(i), Customer: try.customer, PlacedAt: shopEnd, Status: "new", Note: "refuse me"}
+		ok := false
+		if try.items == nil {
+			err = c.InsertOrder(ctx, o)
+		} else {
+			_, ok, err = c.PlaceOrder(ctx, o, try.items)
+		}
+		if tried++; ok || !errors.Is(err, try.refusal) {
+			problems = append(problems, fmt.Sprintf("an order for %s: accepted is %v, error is %v", try.what, ok, err))
+		}
+	}
+	if err := c.InsertOrder(ctx, Order{ID: 1, Customer: 1, PlacedAt: shopEnd, Status: "new", Note: "refuse me"}); err == nil {
+		problems = append(problems, "a second order with ID 1 was accepted")
+	}
+	tried++
+	after, err := d.Changes(ctx)
+	if err != nil {
+		return tried, problems, err
+	}
+	if !maps.Equal(before, after) {
+		problems = append(problems, fmt.Sprintf("refused orders changed something: %v became %v", before, after))
+	}
+	return tried, problems, nil
 }
 
 // readBack looks for the ledger's writes in the database, through the same questions an app would ask.

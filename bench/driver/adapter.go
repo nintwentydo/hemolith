@@ -88,10 +88,10 @@ type DB interface {
 	Client(ctx context.Context) (Client, error)
 	// Load fills an empty database from the CSV files. It runs after Spec.Prepare.
 	Load(ctx context.Context, csvDir string) error
-	// Totals counts and sums everything stored, using the names in WORKLOADS.md. It must read the rows, not its own statistics.
+	// Totals counts and sums everything stored, using the names in oracle.py. It must read the rows, not its own statistics.
 	Totals(ctx context.Context) (map[string]int64, error)
 	// Changes is quicker, for after writing to the large data: how many orders and order lines there are, how much stock is left,
-	// and new_orders, new_order_total, new_order_lines, new_line_quantity and new_line_value for orders from newOrderBase up.
+	// how many orders have each status, and the same sums as Totals over only the orders from newOrderBase up, with names starting "new_".
 	Changes(ctx context.Context) (map[string]int64, error)
 	// Settings reads settings back from the running database, durability first.
 	Settings(ctx context.Context) (map[string]string, error)
@@ -131,7 +131,7 @@ type Spec struct {
 	LogDirs    []string          `json:"log_dirs,omitempty"`    // under /data. These get real copies, not clones
 	PlainCSV   bool              `json:"plain_csv,omitempty"`   // also wants the CSV files without their header line
 	UnsafeArgs []string          `json:"unsafe_args,omitempty"` // turns saving off, to prove the safety check notices
-	UnsafeEnv  map[string]string `json:"unsafe_env,omitempty"`
+	LoadFiles  []string          `json:"load_files,omitempty"`  // its settings files that shape the loaded data. Changing one means loading again
 	Isolation  string            `json:"isolation"`
 	Notes      []string          `json:"notes,omitempty"`
 }
@@ -162,6 +162,12 @@ func openDB(ctx context.Context, name string, c Config) (DB, error) {
 		return nil, fmt.Errorf("unknown database %q; there are %v", name, adapterNames())
 	}
 	return a.open(ctx, c)
+}
+
+// addStatus records how many orders have a status, and those orders' IDs added up. The IDs show when the wrong order was changed.
+func addStatus(out map[string]int64, status string, orders, ids int64) {
+	out["orders "+status] += orders
+	out["order_ids "+status] += ids
 }
 
 // errUnknown marks a write that may or may not have been saved.

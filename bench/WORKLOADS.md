@@ -17,7 +17,7 @@ milliseconds since 1970 in UTC.
 | customers (id, email, name, city, joined, note) | 100,000 | 2,000,000 |
 | products (id, sku, name, category, price, stock) | 10,000 | 200,000 |
 | orders (id, customer, placed_at, status, total, note) | 500,000 | 15,000,000 |
-| order lines (order, line, product, quantity, price) | 1,500,656 | 44,992,438 |
+| order lines (order, line, product, quantity, price) | 1,500,458 | 45,004,996 |
 
 | Social | small | large |
 | --- | ---: | ---: |
@@ -30,7 +30,10 @@ milliseconds since 1970 in UTC.
   hidden line-ups, which is why friends share friends. The other 10% are random.
 - **No route:** 1 person in 100 has no friends, and a few small groups know only each other.
 - **Buyers and authors:** some buy or post far more than others. Products and likes are spread evenly.
-- **Order times** are whole minutes, so two orders can share a time and the tie rule gets used.
+- **Order notes** are 200 to 600 characters, so orders on the large data don't fit in 3 GB of memory.
+- **Times** almost never tie where it matters. No answer on small has a tie in it, and two on large do, so those sizes can't show whether a database
+  follows the tie rules below. The tiny data can: many of its orders and posts share a time, times don't rise with IDs, and a quarter of its
+  `filtered_route` questions need a friendship made exactly on the date. Tiny is only for checking, and is never timed.
 
 The databases must enforce, where they can: emails and SKUs are unique, an order's customer and products exist, an order line's order exists,
 and stock never goes below zero.
@@ -41,7 +44,8 @@ The oracle picks a fixed pool of questions with a fixed seed. Timed runs draw fr
 
 | Workloads | Questions in the pool |
 | --- | ---: |
-| `order_by_id`, `customer_by_email`, `customer_orders` | 100,000 each |
+| `order_by_id` | 100,000 on small, 1,000,000 on large |
+| `customer_by_email`, `customer_orders` | 100,000 each |
 | `friends_of_friends`, `shortest_route`, `filtered_route`, `friend_feed` | 2,000 each |
 | `reachable_3` | 2,000 on small, 300 on large |
 

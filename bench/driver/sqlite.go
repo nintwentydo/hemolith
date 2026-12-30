@@ -11,6 +11,8 @@ package main
 #include <mimalloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <sys/mman.h>
 
 // The C library here is musl, whose memory allocator makes threads wait for each other. With it, eight clients sorting
 // were no faster than one. Linking mimalloc replaces that allocator for all the C code. This gives it to SQLite by name
@@ -25,6 +27,23 @@ static void bench_shutdown(void *x) {}
 static int use_mimalloc(void) {
 	static sqlite3_mem_methods m = { bench_malloc, bench_free, bench_realloc, bench_size, bench_round, bench_init, bench_shutdown, 0 };
 	return sqlite3_config(SQLITE_CONFIG_MALLOC, &m);
+}
+
+// Linux reads 128 KB around every page that's missing from a mapped file, unless it's told the reads are random.
+static int read_randomly(const char *path) {
+	FILE *f = fopen("/proc/self/maps", "r");
+	if (!f) return 0;
+	char line[4400];
+	int told = 0;
+	while (fgets(line, sizeof line, f)) {
+		size_t from, to, n = strlen(line);
+		if (n && line[n - 1] == '\n') line[--n] = 0;
+		size_t m = strlen(path);
+		if (n > m && !strcmp(line + n - m, path) && sscanf(line, "%zx-%zx", &from, &to) == 2)
+			told += !madvise((void *)from, to - from, MADV_RANDOM);
+	}
+	fclose(f);
+	return told;
 }
 
 typedef struct { unsigned char *p; size_t n, cap; long long rows; } rowbuf;
@@ -77,6 +96,7 @@ import "C"
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -95,6 +115,7 @@ func init() {
 	register(Spec{
 		Name: "sqlite", Label: "SQLite 3.55", IsDatabase: true, Embedded: true,
 		UnsafeArgs: []string{"-opt", "synchronous=OFF"},
+		LoadFiles:  []string{"schema.sql", "indexes.sql"},
 		Isolation:  "serialisable (the only one it has): one writer at a time",
 		Notes:      []string{"Runs inside the client, so it skips the network."},
 	}, func(ctx context.Context, c Config) (DB, error) {
@@ -138,9 +159,11 @@ func (d *liteDB) open(pragmas string) (*liteConn, error) {
 	if err := c.exec(pragmas); err != nil {
 		return nil, err
 	}
-	if s := d.cfg.Options["synchronous"]; s != "" {
-		if err := c.exec("PRAGMA synchronous = " + s); err != nil {
-			return nil, err
+	for _, p := range []string{"synchronous", "mmap_size", "cache_size"} {
+		if s := d.cfg.Options[p]; s != "" {
+			if err := c.exec("PRAGMA " + p + " = " + s); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return c, nil
@@ -416,8 +439,8 @@ func (d *liteDB) Changes(context.Context) (map[string]int64, error) {
 		{"order_lines", "SELECT count(*) FROM order_lines"},
 		{"stock", "SELECT sum(stock) FROM products"},
 		{"new_orders new_order_total", fmt.Sprintf("SELECT count(*), coalesce(sum(total), 0) FROM orders WHERE id >= %d", newOrderBase)},
-		{"new_order_lines new_line_quantity new_line_value", fmt.Sprintf(
-			"SELECT count(*), coalesce(sum(quantity), 0), coalesce(sum(quantity * price), 0) FROM order_lines WHERE order_id >= %d", newOrderBase)},
+		{"new_order_lines new_line_quantity new_line_value new_line_products", fmt.Sprintf("SELECT count(*), coalesce(sum(quantity), 0), "+
+			"coalesce(sum(quantity * price), 0), coalesce(sum(quantity * product), 0) FROM order_lines WHERE order_id >= %d", newOrderBase)},
 	})
 }
 
@@ -426,7 +449,8 @@ func (d *liteDB) Totals(context.Context) (map[string]int64, error) {
 		{"customers", "SELECT count(*) FROM customers"},
 		{"products stock", "SELECT count(*), sum(stock) FROM products"},
 		{"orders order_total", "SELECT count(*), sum(total) FROM orders"},
-		{"order_lines line_quantity line_value", "SELECT count(*), sum(quantity), sum(quantity * price) FROM order_lines"},
+		{"order_lines line_quantity line_value line_products",
+			"SELECT count(*), sum(quantity), sum(quantity * price), sum(quantity * product) FROM order_lines"},
 		{"people", "SELECT count(*) FROM people"},
 		{"friendships friend_since_seconds", "SELECT count(*), sum(since / 1000) FROM friendships WHERE person < friend"},
 		{"posts", "SELECT count(*) FROM posts"},
@@ -454,16 +478,41 @@ func (d *liteDB) count(questions []liteCount) (map[string]int64, error) {
 			out[n] = r.num()
 		}
 	}
-	return out, nil
+	if err := c.prepare("statuses", "SELECT status, count(*), sum(id) FROM orders GROUP BY status"); err != nil {
+		return nil, err
+	}
+	r, err := c.run("statuses", nil)
+	for range r.rows {
+		addStatus(out, r.text(), r.num(), r.num())
+	}
+	return out, err
 }
 
-func (d *liteDB) Settings(context.Context) (map[string]string, error) {
-	c, err := d.open(d.pragmas)
+// mapping asks Linux how the database file is mapped. In its list, "rr" means it was told that reads are random.
+func (d *liteDB) mapping() string {
+	ours, answer := false, "not mapped"
+	for _, line := range readLines("/proc/self/smaps") {
+		if head, _, _ := strings.Cut(line, " "); strings.Contains(head, "-") { // the first line of each mapping starts with its addresses
+			ours = strings.HasSuffix(line, d.path())
+		}
+		if flags, ok := strings.CutPrefix(line, "VmFlags:"); ok && ours {
+			if !slices.Contains(strings.Fields(flags), "rr") {
+				return "mapped, with Linux's usual reading ahead"
+			}
+			answer = "mapped, for random reads (MADV_RANDOM)"
+		}
+	}
+	return answer
+}
+
+func (d *liteDB) Settings(ctx context.Context) (map[string]string, error) {
+	client, err := d.Client(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer c.close()
-	out := map[string]string{"version": C.GoString(C.sqlite3_libversion())}
+	defer client.Close()
+	c := client.(*liteClient)
+	out := map[string]string{"version": C.GoString(C.sqlite3_libversion()), "database file": d.mapping()}
 	for _, p := range []string{"journal_mode", "synchronous", "foreign_keys", "mmap_size", "cache_size", "page_size", "wal_autocheckpoint"} {
 		if err := c.prepare(p, "PRAGMA "+p); err != nil {
 			return nil, err
@@ -490,9 +539,11 @@ type liteClient struct {
 	sql  bool // answer link questions with one SQL statement each, instead of many small queries
 	nums [6]int64
 	// For walking the friend graph. mark[p] holds the number of the walk that last reached p, so nothing needs clearing.
+	// They take 12 bytes for each person, which is 12 MB a client on the large data, so they wait until a question needs them.
 	mark, from []int32
 	count      []int32
 	walk       int32
+	people     int64
 }
 
 func (d *liteDB) Client(context.Context) (Client, error) {
@@ -512,12 +563,27 @@ func (d *liteDB) Client(context.Context) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := r.num() + 1
-	return &liteClient{liteConn: c, db: d, sql: d.cfg.Options["links"] == "sql",
-		mark: make([]int32, n), from: make([]int32, n), count: make([]int32, n)}, nil
+	n := r.num() + 1                                                            // IDs start at 1
+	if d.cfg.Options["advice"] != "none" && d.cfg.Options["mmap_size"] != "0" { // that first read mapped the file
+		p := C.CString(d.path())
+		defer C.free(unsafe.Pointer(p))
+		if C.read_randomly(p) == 0 {
+			return nil, errors.New("found no mapped file to give advice about")
+		}
+	}
+	return &liteClient{liteConn: c, db: d, sql: d.cfg.Options["links"] == "sql", people: n}, nil
 }
 
-func (c *liteClient) Close() error { return c.liteConn.close() }
+func (c *liteClient) Close() error {
+	for _, a := range [][]int32{c.mark, c.from, c.count} {
+		C.free(unsafe.Pointer(unsafe.SliceData(a)))
+	}
+	return c.liteConn.close()
+}
+
+// perPerson makes a zeroed array with a number for each person. It's C's memory, because Go's collector would let garbage
+// grow to match it.
+func perPerson(n int64) []int32 { return unsafe.Slice((*int32)(C.calloc(C.size_t(n), 4)), n) }
 
 func (c *liteClient) args(v ...int64) []int64 { return c.nums[:copy(c.nums[:], v)] }
 
@@ -664,6 +730,9 @@ func (c *liteClient) friends(person, since int64) ([]int64, error) {
 }
 
 func (c *liteClient) newWalk() int32 {
+	if c.mark == nil {
+		c.mark, c.from = perPerson(c.people), perPerson(c.people)
+	}
 	if c.walk > 1<<30 {
 		clear(c.mark)
 		c.walk = 0
@@ -686,6 +755,9 @@ func (c *liteClient) FriendsOfFriends(_ context.Context, person int64) (out []Su
 			return err
 		}
 		mine := slices.Clone(got)
+		if c.count == nil {
+			c.count = perPerson(c.people)
+		}
 		var seen []int64
 		for _, f := range mine {
 			theirs, err := c.friends(f, 0)
@@ -823,22 +895,14 @@ func (c *liteClient) FilteredRoute(ctx context.Context, from, to, since int64) (
 	return
 }
 
+type post struct{ at, id int64 }
+
+// newerPost sorts posts newest first. If times tie, the highest ID goes first. It's a variable so that plant.go can break it.
+var newerPost = func(a, b post) int { return cmp.Or(cmp.Compare(b.at, a.at), cmp.Compare(b.id, a.id)) }
+
 func (c *liteClient) FriendFeed(_ context.Context, person int64) (out []FeedItem, err error) {
-	type pick struct{ at, id int64 }
-	newer := func(a, b pick) int {
-		if a.at != b.at {
-			if a.at > b.at {
-				return -1
-			}
-			return 1
-		}
-		if a.id > b.id {
-			return -1
-		}
-		return 1
-	}
 	err = c.snapshot(func() error {
-		var best []pick
+		var best []post
 		if c.sql {
 			r, err := c.run("sql_friend_feed", c.args(person))
 			if err != nil {
@@ -846,7 +910,7 @@ func (c *liteClient) FriendFeed(_ context.Context, person int64) (out []FeedItem
 			}
 			for range r.rows {
 				id := r.num()
-				best = append(best, pick{r.num(), id})
+				best = append(best, post{r.num(), id})
 			}
 		} else {
 			got, err := c.friends(person, 0)
@@ -860,11 +924,11 @@ func (c *liteClient) FriendFeed(_ context.Context, person int64) (out []FeedItem
 				}
 				for range r.rows {
 					id := r.num()
-					p := pick{r.num(), id}
-					if len(best) == 10 && newer(p, best[9]) > 0 {
+					p := post{r.num(), id}
+					if len(best) == 10 && newerPost(p, best[9]) > 0 {
 						break
 					}
-					i, _ := slices.BinarySearchFunc(best, p, newer)
+					i, _ := slices.BinarySearchFunc(best, p, newerPost)
 					if best = slices.Insert(best, i, p); len(best) > 10 {
 						best = best[:10]
 					}

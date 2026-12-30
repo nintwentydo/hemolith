@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,8 +67,8 @@ type Measurement struct {
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
 	ClientLimit  int      `json:"client_cores_allowed"`
 	PoolBytes    int64    `json:"client_pool_bytes"` // the client's own memory, before it asked anything
-	// Requests per second in each second of warming up, before the lock was taken.
-	Settling []float64 `json:"settling,omitempty"`
+	// Warming up, before the lock was taken.
+	Settling []Stretch `json:"settling,omitempty"`
 }
 
 type counters struct {
@@ -82,6 +81,7 @@ type counters struct {
 }
 
 type meter struct {
+	embedded     bool // the database runs inside this program, so its cgroup holds the client as well
 	cgroup, disk string
 	cores        map[string]bool // the timing cores, as "cpu24"
 	clientCores  map[string]bool // the ones that are only for the client
@@ -95,7 +95,7 @@ func (m meter) now() counters {
 	}
 	if m.cgroup != "" {
 		for _, line := range readLines(filepath.Join(m.cgroup, "cpu.stat")) {
-			if v, ok := strings.CutPrefix(line, "usage_usec "); ok {
+			if v, ok := strings.CutPrefix(line, "usage_usec "); ok && !m.embedded {
 				n, _ := strconv.ParseFloat(v, 64)
 				c.server = n / 1e6
 			}
@@ -211,22 +211,24 @@ type Bench struct {
 	seed    uint64
 	ledger  Ledger
 	mu      sync.Mutex
-	clients map[int][]Client
+	clients []Client // as many as any measurement needs. The smaller ones use the first few
 }
 
 func (b *Bench) connect(ctx context.Context, n int) ([]Client, error) {
-	if c := b.clients[n]; c != nil {
-		return c, nil
+	if have := len(b.clients); have < n {
+		more := make([]Client, n-have)
+		errs := make([]error, len(more))
+		var wg sync.WaitGroup
+		for i := range more {
+			wg.Go(func() { more[i], errs[i] = b.db.Client(ctx) })
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			return nil, err
+		}
+		b.clients = append(b.clients, more...)
 	}
-	out := make([]Client, n)
-	errs := make([]error, n)
-	var wg sync.WaitGroup
-	for i := range n {
-		wg.Go(func() { out[i], errs[i] = b.db.Client(ctx) })
-	}
-	wg.Wait()
-	b.clients[n] = out
-	return out, errors.Join(errs...)
+	return b.clients[:n], nil
 }
 
 type tally struct {
@@ -319,17 +321,34 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	return tallies, start, nil
 }
 
-// settle runs a workload a second at a time until its speed is level, or until most.
-func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) ([]float64, error) {
-	var speeds []float64
-	for began := time.Now(); time.Since(began) < most; {
+// Stretch is a few seconds of settling, and what each request cost. Speed alone can't show whether a database is warm, because
+// one that's starved by other programs looks level too. What a request costs doesn't depend on how busy the cores are.
+type Stretch struct {
+	Seconds   float64 `json:"seconds"`
+	PerSecond float64 `json:"per_second"`
+	CPU       float64 `json:"cpu_us"` // the database's processor time for each request
+	Reads     float64 `json:"reads"`  // reads from the disk for each request
+}
+
+const (
+	shortestStretch = 5.0  // seconds
+	enoughCPU       = 10.0 // seconds of processor time, so a starved database gets longer
+	longestStretch  = 20.0 // for one that mostly waits for the disk
+)
+
+// settle runs a workload until each request costs the same as before, or until most.
+func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) ([]Stretch, error) {
+	var out []Stretch
+	began := time.Now()
+	from, requests, seconds := b.meter.now(), int64(0), 0.0
+	for {
 		ts, start, err := b.burst(ctx, workload, n, time.Second)
 		if err != nil {
 			return nil, err
 		}
-		done, last := 0, start
+		last, none := start, false
 		for _, t := range ts {
-			done += int(t.took.total)
+			requests += t.took.total
 			if t.last.After(last) {
 				last = t.last
 			}
@@ -339,38 +358,44 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 				}
 				fmt.Fprintf(os.Stderr, "while settling %s with %d clients: %s\n", workload, n, e)
 			}
-			if t.none {
-				return speeds, nil
-			}
+			none = none || t.none
 		}
-		speeds = append(speeds, float64(done)/max(last.Sub(start).Seconds(), 1e-9))
-		if level(speeds) || workload == "delete_order" && b.work.nextDelete.Load() > b.work.orders/4 { // leave enough to time
-			break
+		seconds += last.Sub(start).Seconds()
+		now := b.meter.now()
+		cpu := now.server - from.server
+		if b.meter.embedded || b.meter.cgroup == "" { // the database is in this program, or there isn't one
+			cpu = now.client - from.client
+		}
+		over := time.Since(began) >= most || none || workload == "delete_order" && b.work.nextDelete.Load() > b.work.orders/4 // leave enough to time
+		if seconds >= shortestStretch && (cpu >= enoughCPU || seconds >= longestStretch) || over && seconds >= shortestStretch {
+			each := float64(max(requests, 1))
+			out = append(out, Stretch{seconds, float64(requests) / seconds, 1e6 * cpu / each, float64(now.rops-from.rops) / each})
+			from, requests, seconds = now, 0, 0
+		}
+		if over || level(out) {
+			return out, nil
 		}
 	}
-	return speeds, nil
 }
 
-// level says whether the speed has stopped changing: three stretches of five seconds in a row, each within 5% of the one before.
-// The middle second of each stretch stands for it, so one bad second doesn't matter.
-func level(speeds []float64) bool {
-	const stretch = 5
-	k := len(speeds)
-	if k < 3*stretch {
+// level says whether requests have stopped getting cheaper: three stretches in a row, each within 5% of the one before.
+func level(s []Stretch) bool {
+	if len(s) < 3 {
 		return false
 	}
-	middle := func(back int) float64 {
-		s := slices.Clone(speeds[k-back*stretch : k-(back-1)*stretch])
-		slices.Sort(s)
-		return s[stretch/2]
+	for i := len(s) - 2; i < len(s); i++ {
+		if !near(s[i-1].CPU, s[i].CPU, 0) || !near(s[i-1].Reads, s[i].Reads, 0.05) {
+			return false
+		}
 	}
-	a, b, c := middle(3), middle(2), middle(1)
-	return math.Abs(b-a) < 0.05*a && math.Abs(c-b) < 0.05*b
+	return true
 }
+
+// near is true for two numbers within 5% of each other, or no further apart than small.
+func near(a, b, small float64) bool { return math.Abs(b-a) <= max(0.05*a, small) }
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
 	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores}
-	retries, refused := b.db.Retries(), b.ledger.Refused
 	ts, _, err := b.burst(ctx, workload, n, warm)
 	if err != nil {
 		return nil, err
@@ -385,6 +410,7 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 	}
 	all := &times{}
 	for len(m.Repeats) < repeats {
+		retries, refused := b.db.Retries(), b.ledger.Refused
 		before := b.meter.now()
 		watch := watchForFreezes()
 		ts, start, err := b.burst(ctx, workload, n, length)
@@ -430,7 +456,9 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 			m.StoppedEarly = m.StoppedEarly || t.none
 		}
 		took := after.at.Sub(before.at)
-		if frozen > 0 && b.spare >= took && !m.StoppedEarly {
+		// Never throw away more than we keep. A very busy database might starve the thread that watches for freezes, and then every slow
+		// repeat would look frozen.
+		if frozen > 0 && b.spare >= took && len(m.ThrownAway) < repeats && !m.StoppedEarly {
 			b.spare -= took
 			m.ThrownAway = append(m.ThrownAway, r)
 			continue
@@ -440,12 +468,13 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		}
 		m.Repeats = append(m.Repeats, r)
 		m.Requests += r.Requests
+		m.Retries += b.db.Retries() - retries
+		m.Refused += b.ledger.Refused - refused
 		if m.StoppedEarly {
 			break
 		}
 	}
 	m.P50, m.P95, m.P99, m.Slowest = all.at(0.50), all.at(0.95), all.at(0.99), float64(all.slowest)/1000
-	m.Retries, m.Refused = b.db.Retries()-retries, b.ledger.Refused-refused
 	return m, nil
 }
 

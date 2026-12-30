@@ -7,6 +7,7 @@ plainest method that finishes in reasonable time. The rules it follows are in WO
     python3 oracle.py compare --csv DIR --pool DIR --got DIR    check a database's full answers
     python3 oracle.py totals --csv DIR                  counts and sums for the whole data set
     python3 oracle.py after --csv DIR --pool DIR --ledger FILE  the same, after the writes in a ledger
+    python3 oracle.py awkward --csv DIR --pool DIR      count the questions that would catch a query with its rules slightly wrong
 """
 
 import argparse
@@ -291,12 +292,34 @@ def link_answer(task):
     return distance(lambda p: FRIENDS.of_since(p, cutoff), a, b)
 
 
+def misses_the_day(friends, a, b, cutoff):
+    """Does the answer change if friendships made exactly on the date are left out?"""
+    return distance(lambda p: friends.of_since(p, cutoff), a, b) != distance(lambda p: friends.of_since(p, cutoff + 1), a, b)
+
+
+def on_the_day(friends, people, k):
+    """filtered_route questions whose every shortest route uses a friendship made exactly on the date. Half are longer than one step."""
+    r = random.Random(SEED + 3)
+    direct, longer = [], []
+    while len(direct) < k // 2 or len(longer) < k - k // 2:
+        a, b, cutoff = r.randint(1, people), r.randint(1, people), r.choice(friends.since)
+        found = direct if b in friends.of(a) else longer
+        if found is direct:
+            cutoff = friends.since[friends.start[a] + friends.of(a).index(b)]
+        if a != b and len(found) < (k // 2 if found is direct else k - k // 2) and misses_the_day(friends, a, b, cutoff):
+            found.append((a, b, cutoff))
+    return direct + longer
+
+
 def job_links(csv_dir, out_dir, n, q, workers):
     global FRIENDS
     FRIENDS = Friends(csv_dir, n["people"])
     # Cutoffs are picked so that between 5% and 60% of friendships are new enough.
     ordered = sorted(random.Random(SEED + 1).sample(FRIENDS.since, min(len(FRIENDS.since), 100_000)))
     filtered = [(a, b, ordered[int(len(ordered) * (0.40 + 0.55 * u))]) for a, b, u in q["filtered"]]
+    if n["people"] < 1_000:  # a date that falls exactly on a friendship is too rare to leave to chance
+        exact = on_the_day(FRIENDS, n["people"], len(filtered) // 4)
+        filtered[: len(exact)] = exact
     tasks = [("suggest", p) for p in q["suggest"]]
     tasks += [("reach", p) for p in q["reach"]]
     tasks += [("route", pair) for pair in q["route"]]
@@ -360,17 +383,22 @@ def part_of_totals(job):
         t = {"products": n, "stock": stock}
     elif name == "orders":
         total = n = 0
+        count, ids = Counter(), Counter()
         for row in rows(csv_dir, name):
             n += 1
             total += int(row[4])
+            count[row[3]] += 1
+            ids[row[3]] += int(row[0])
         t = {"orders": n, "order_total": total}
+        t |= {"orders " + text(s): k for s, k in count.items()} | {"order_ids " + text(s): k for s, k in ids.items()}
     elif name == "order_lines":
-        n = quantity = value = 0
-        for _, _, _, q, p in rows(csv_dir, name):
+        n = quantity = value = products = 0
+        for _, _, product, q, p in rows(csv_dir, name):
             n += 1
             quantity += int(q)
             value += int(q) * int(p)
-        t = {"order_lines": n, "line_quantity": quantity, "line_value": value}
+            products += int(q) * int(product)
+        t = {"order_lines": n, "line_quantity": quantity, "line_value": value, "line_products": products}
     elif name == "friendships":
         n = since = 0
         for _, _, s in rows(csv_dir, name):
@@ -401,26 +429,73 @@ def after(csv_dir, pool_dir, ledger_path, changes=False):
         t = json.load(f)
     with open(ledger_path) as f:
         ledger = json.load(f)
-    for k in ("orders", "order_total", "order_lines", "line_quantity", "line_value"):
+    sums = ("orders", "order_total", "order_lines", "line_quantity", "line_value", "line_products")
+    for k in sums:
         t[k] += ledger[k]
     t["stock"] -= ledger["line_quantity"]
     gone = set(ledger["deleted"] or [])
     if len(gone) != len(ledger["deleted"] or []):
         raise SystemExit("the ledger has the same order deleted twice")
-    if gone:
+    now = {int(i): status for i, status in (ledger["updated"] or {}).items()}
+
+    def count(status, orders, ids):
+        for k, v in (("orders " + status, orders), ("order_ids " + status, ids)):
+            t[k] = t.get(k, 0) + v
+
+    count("new", ledger["orders"], ledger["order_ids"])
+    if gone or now:
         for row in rows(csv_dir, "orders"):
-            if int(row[0]) in gone:
+            i = int(row[0])
+            if i in gone:
                 t["orders"] -= 1
                 t["order_total"] -= int(row[4])
-        for order, _, _, q, p in rows(csv_dir, "order_lines"):
+            if i in gone or i in now:
+                count(text(row[3]), -1, -i)
+            if i in now and i not in gone:
+                count(now[i], 1, i)
+    if gone:
+        for order, _, product, q, p in rows(csv_dir, "order_lines"):
             if int(order) in gone:
                 t["order_lines"] -= 1
                 t["line_quantity"] -= int(q)
                 t["line_value"] -= int(q) * int(p)
+                t["line_products"] -= int(q) * int(product)
     if changes:
-        t = {k: t[k] for k in ("orders", "order_lines", "stock")}
-        t |= {"new_" + k: ledger[k] for k in ("orders", "order_total", "order_lines", "line_quantity", "line_value")}
+        t = {k: v for k, v in t.items() if k in ("orders", "order_lines", "stock") or k.startswith(("orders ", "order_ids "))}
+        t |= {"new_" + k: ledger[k] for k in sums}
     return dict(sorted(t.items()))
+
+
+def awkward(csv_dir, pool_dir):
+    """Count the questions whose answers would change if a query got one of its rules slightly wrong.
+
+    Works from the CSV files again instead of trusting how the questions were made. Small files only.
+    """
+    def questions(workload):
+        with open(os.path.join(pool_dir, workload + ".jsonl"), encoding="utf-8") as f:
+            return [json.loads(line)["q"] for line in f]
+
+    def ties(entries, keep):
+        """Does a tie decide the order of those kept, and does one decide which are kept?"""
+        times = [e[0] for e in sorted(entries, reverse=True)]
+        return len(set(times[:keep])) < len(times[:keep]), len(times) > keep and times[keep - 1] == times[keep]
+
+    friends = Friends(csv_dir, count_rows(csv_dir, "people"))
+    orders, posts = {}, {}
+    for row in rows(csv_dir, "orders"):
+        orders.setdefault(int(row[1]), []).append((int(row[2]), int(row[0])))
+    for row in rows(csv_dir, "posts"):
+        posts.setdefault(int(row[1]), []).append((int(row[2]), int(row[0])))
+    asked = [ties(orders.get(c, []), NEWEST_ORDERS) for (c,) in questions("customer_orders")]
+    feeds = [ties([e for f in friends.of(p) for e in posts.get(f, [])], FEED_POSTS) for (p,) in questions("friend_feed")]
+    routes = [(friends, *q) for q in questions("filtered_route")]
+    return {
+        "customer_orders with a tie among the ten": sum(a for a, _ in asked),
+        "customer_orders with a tie at the tenth place": sum(b for _, b in asked),
+        "friend_feed with a tie among the ten": sum(a for a, _ in feeds),
+        "friend_feed with a tie at the tenth place": sum(b for _, b in feeds),
+        "filtered_route that needs a friendship made exactly on the date": sum(misses_the_day(*q) for q in routes),
+    }
 
 
 def run_job(job):
@@ -445,6 +520,16 @@ def answers(csv_dir, out_dir, workers):
     t = totals(csv_dir)
     with open(os.path.join(out_dir, "totals.json"), "w") as f:
         json.dump(t, f, indent=2)
+    if n["people"] < 1_000:
+        need_awkward(awkward(csv_dir, out_dir))
+
+
+def need_awkward(counts, least=10):
+    """tiny is the only set where these cases happen, so without them a wrong tie rule would pass every check."""
+    for case, k in counts.items():
+        print(f"  {k} questions for {case}")
+    if min(counts.values()) < least:
+        raise SystemExit(f"the tiny questions need at least {least} of each awkward case")
 
 
 # ---------------------------------------------------------------- checking a database's answers
@@ -492,6 +577,8 @@ def compare(csv_dir, pool_dir, got_dir, only=()):
             if got.readline():
                 problems.append(f"{workload}: more answers than questions")
         checked[workload] = seen
+    if not any(checked.values()):
+        problems.append("nothing was checked")
     steps = {}
     for workload, route, cutoff in routes:
         for a, b in zip(route, route[1:]):
@@ -512,7 +599,7 @@ def compare(csv_dir, pool_dir, got_dir, only=()):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["answers", "compare", "totals", "after"])
+    p.add_argument("command", choices=["answers", "compare", "totals", "after", "awkward"])
     p.add_argument("--csv", required=True)
     p.add_argument("--out")
     p.add_argument("--pool")
@@ -526,14 +613,20 @@ def main():
         answers(a.csv, a.out, a.workers)
     elif a.command == "totals":
         print(json.dumps(totals(a.csv), indent=2))
+    elif a.command == "awkward":
+        need_awkward(awkward(a.csv, a.pool))
     elif a.command == "after":
         print(json.dumps(after(a.csv, a.pool, a.ledger, a.changes), indent=2))
     else:
         checked, problems = compare(a.csv, a.pool, a.got, a.only.split(",") if a.only else ())
         for w, n in checked.items():
             print(f"  {w}: {n} answers checked")
-        for line in problems[:20]:
-            print("  WRONG " + line)
+        shown = Counter()
+        for line in problems:
+            workload = line.split(":")[0].split(" ")[0]
+            shown[workload] += 1
+            if shown[workload] <= 5:
+                print("  WRONG " + line)
         if problems:
             print(f"{len(problems)} problems")
             sys.exit(1)

@@ -15,14 +15,18 @@ are our own, and nobody has audited them.
 You need Linux with cgroup v2, Docker, Python 3.11 or later, and about 150 GB free on a real disk that can clone files (XFS or Btrfs).
 
 ```sh
-python3 bench/bench.py all --size small --preset first    # build, generate, load, check, time, report
-python3 bench/bench.py all --size large --preset final --no-lock --server-cores 0-7 --client-cores 8-15
+python3 bench/bench.py all --preset final --no-lock     # everything, on both sizes, on a machine nothing else is using
+python3 bench/bench.py all --size small --preset first   # shorter runs, one size
 python3 bench/bench.py compare RESULTS_FOLDER ANOTHER_FOLDER
 ```
 
+`all` builds the client, then starts with the tiny data, where it checks every answer and plants mistakes to prove that the checks work. Then for
+each size it makes the data, loads it, checks every answer, counts flushes and times everything. Last, it writes the results page.
+
 Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
-skipped, so an interrupted run picks up where it stopped. `--again` repeats a step. `--help` lists the rest, such as folders and cores.
-`time` prints an estimate before it starts. `--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run.
+skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings
+or the preset, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
+`all` and `time` print an estimate before they start, and `steps.json` in the results says how long each step really took. `--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run.
 
 Run the tests, which need no database:
 
@@ -48,13 +52,19 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 ## How it's kept fair
 
 - **Same limits.** Each database gets the same four cores, the same disk, and 3 GB of memory with no swap. Linux's file cache counts towards the
-  3 GB. The cap is read back from the kernel, and files are dropped from the cache before each start.
+  3 GB. Both caps are read back from the kernel, and files are dropped from the cache before each start.
 - **Same rules.** Unique emails and SKUs, references that must exist, and no negative stock. Neo4j Community can't enforce the last one, so its query checks.
 - **Same safety.** Every database flushes every commit to disk. We count the flush calls with `strace` instead of trusting the settings.
-- **Same start.** Each write workload starts from a new copy of the same loaded database. Data files are cloned. Log files are really copied,
-  because the first write to a cloned block is slower.
-- **Tuned.** Each database is set up the way its own documentation advises. What we tried is below.
-- **Warmed up.** Each workload runs until its speed settles, before any timing. The JSON has the speed for each second of that.
+- **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
+  long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower, and the results say
+  how much that matters.
+- **Tuned.** Each database is set up the way its own documentation advises. What we tried is below. Neo4j keeps the settings its image comes with,
+  and ours are added at the end. The settings and Java options in the results are read back from the running server.
+- **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
+  reads for each request, over three stretches in a row, and each has to be within 5% of the one before. Speed alone isn't enough: when other
+  programs were using the cores, a cold Neo4j looked level too. A stretch is at least 5 seconds, and longer if the database isn't getting much
+  processor time. It gets up to 90 seconds in all, or 120 for `final`. If requests were still getting cheaper at the end, the result says so.
+- **Never more than three settling at once,** each on its own cores.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter will make one from each number.
 
 ### Differences you should know about
@@ -74,7 +84,7 @@ The winner of each is in bold. Times are for the whole set of questions, and the
 | Postgres | `friends_of_friends`, 2,000 questions | **`NOT IN` 1.8 s**, counting first 2.7 s, `NOT EXISTS` 2.9 s |
 | Postgres | `reachable_3`, 400 questions | **`UNION ALL` then `count(DISTINCT …)` 7.8 s**, a recursive query 8.6 s, `UNION` 9.4 s, following only the last link 12.3 s |
 | Postgres | Row estimates on the large data | It thought people had 864 friends and not 56, so `reachable_3` took about 10 s. A sample of 5,000 fixed the guess, but then planning one join took 260 ms. **Telling it how many different values there are** fixed both |
-| Postgres | When to plan, `friends_of_friends` on the large data | 2,000 questions with that bigger sample: planning each time 48 s, letting Postgres choose 24 s, **planning once 4 s**. Left to choose, some connections planned every request and others didn't. The plan was the same good one each time |
+| Postgres | When to plan, `friends_of_friends` on the large data | 2,000 questions with that bigger sample: planning each time 48 s, letting Postgres choose 24 s, **planning once 4 s**. Left to choose, some connections planned every request and others didn't. The plan was the same good one each time. It read exactly the same number of pages either way, for every link query and `customer_orders` |
 | Postgres | `place_order` | One statement for all the lines deadlocked. **Taking the lines in product order** didn't |
 | Postgres | `place_order` sent as one batch | Slower than **a statement at a time in one function call**: 1,277 a second against 2,386 with 32 clients. One run each, side by side on two cores |
 | Neo4j | `friends_of_friends`, 2,000 questions | **A `CALL` subquery 2.9 s**, no labels 3.3 s, the plain pattern 4.2 s, `NOT EXISTS` 6.6 s |
@@ -94,7 +104,13 @@ A database that's fast and wrong is no use, so nothing is timed until every answ
 1. [oracle.py](oracle.py) works out the right answers from the CSV files alone. It shares no code with the client.
 2. Each database answers every question in the pool, and the oracle marks them. It proves each route step by step.
 3. Every timed answer is compared too. One wrong answer voids that measurement.
-4. After every write run, counts and sums must equal the loaded data plus what the database said it saved, and a sample is read back.
+4. After every write run, counts and sums must equal the loaded data plus what the database said it saved. They cover every row, including which
+   product is on each line and how many orders have each status. A sample is read back too. On large, sums over the order lines only cover the new
+   ones, because adding up all 45 million takes Neo4j too long.
+5. Each database must refuse six orders that can't be right, such as one for a product that doesn't exist, and nothing may change.
+
+The tiny data holds the awkward cases: orders and posts that share a time, and friendships made exactly on the date asked about. They're too rare
+in the other two sizes to test anything, so `all` checks tiny first, and the oracle refuses to go on if tiny ever loses them.
 
 `bench.py plant` makes mistakes on purpose and fails if a check misses one. The results folder has what each check caught.
 
@@ -105,8 +121,12 @@ A database that's fast and wrong is no use, so nothing is timed until every answ
 - **Timed out** requests are failures and are always shown.
 - **Client was the limit** means the client used over 80% of its cores, so the database could have gone faster.
 - **Void** means don't use the number.
-- **Frozen** means the whole machine stopped for a moment during a repeat. If there's time, that repeat is thrown away and run again. The JSON keeps
-  what was thrown away.
+- **Still speeding up** means the database hadn't finished warming up, so its real speed is higher.
+- **Other programs took** some of the timing cores means the number may be too low.
+- **One flush** is how long the disk took to flush one small write just before that workload: the middle of 100. The disk is shared, so compare it
+  before you compare two write results.
+- **Frozen** means the whole machine stopped for a moment during a repeat. If there's time, that repeat is thrown away and run again, but never more
+  repeats than we keep. If counting them would move the median by more than a tenth, the result says what it would be. The JSON keeps them.
 
 ## Add a database
 

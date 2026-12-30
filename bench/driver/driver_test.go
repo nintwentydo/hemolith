@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -196,16 +199,98 @@ func TestTimesAreWithinOnePercent(t *testing.T) {
 }
 
 func TestLevel(t *testing.T) {
-	climbing := []float64{}
-	for i := range 40 {
-		climbing = append(climbing, 1000*(1-math.Exp(-float64(i)/12)))
+	var warming, filling []Stretch
+	for i := range 12 {
+		warming = append(warming, Stretch{PerSecond: 1000, CPU: 300 * (1 + math.Exp(-float64(i)/2)), Reads: 0.01})
+		filling = append(filling, Stretch{PerSecond: 1000, CPU: 300, Reads: 4 * math.Exp(-float64(i)/2)})
 	}
-	for k, want := range map[int]bool{14: false, 20: false, 25: false, 40: true} {
-		if level(climbing[:k]) != want {
-			t.Errorf("after %d seconds, level is %v", k, !want)
+	for k, want := range map[int]bool{2: false, 3: false, 5: false, 12: true} {
+		if level(warming[:k]) != want {
+			t.Errorf("after %d stretches at one speed, with requests getting cheaper, level is %v", k, !want)
 		}
 	}
-	if !level([]float64{100, 101, 99, 100, 10, 100, 102, 98, 100, 101, 5, 100, 99, 101, 100}) {
-		t.Error("two bad seconds stopped it from being level")
+	for k, want := range map[int]bool{3: false, 6: false, 12: true} {
+		if level(filling[:k]) != want {
+			t.Errorf("after %d stretches with a cache still filling, level is %v", k, !want)
+		}
+	}
+	if !level([]Stretch{{PerSecond: 900, CPU: 300}, {PerSecond: 4000, CPU: 305}, {PerSecond: 100, CPU: 298}}) {
+		t.Error("the speed swung because other programs came and went, and each request cost the same, so it's level")
+	}
+}
+
+// tiny is the only set where times tie, so it's the only one that can catch a wrong tie rule.
+// oracle.py counts the questions that depend on this, and refuses to write answers without them.
+func TestTinyHasTimesThatTie(t *testing.T) {
+	dir := t.TempDir()
+	if err := generate(dir, "tiny", 20261230); err != nil {
+		t.Fatal(err)
+	}
+	for file, owner := range map[string]int{"orders.csv": 1, "posts.csv": 1} {
+		ties, backwards := 0, 0
+		last, seen := int64(0), map[string]bool{}
+		err := eachRow(filepath.Join(dir, file), func(cols [][]byte) error {
+			key := string(cols[owner]) + "/" + string(cols[2])
+			if seen[key] {
+				ties++
+			}
+			seen[key] = true
+			at, err := strconv.ParseInt(string(cols[2]), 10, 64)
+			if at < last {
+				backwards++
+			}
+			last = at
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ties < 100 || backwards < 100 {
+			t.Errorf("%s: %d rows share an owner and a time with another, and %d are older than the row before", file, ties, backwards)
+		}
+	}
+}
+
+func TestCPUOfAnEmbeddedDatabaseIsCountedOnce(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cpu.stat"), []byte("usage_usec 3000000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := (meter{cgroup: dir}).now().server; got != 3 {
+		t.Errorf("a server's container used 3 seconds, and we read %v", got)
+	}
+	if got := (meter{cgroup: dir, embedded: true}).now().server; got != 0 {
+		t.Errorf("an embedded database's container holds the client too, so it should add nothing, and it added %v", got)
+	}
+}
+
+func TestSmallerRunsReuseTheSameClients(t *testing.T) {
+	db := &countingDB{}
+	b := &Bench{db: db}
+	for _, n := range []int{8, 32, 1, 32} {
+		c, err := b.connect(context.Background(), n)
+		if err != nil || len(c) != n {
+			t.Fatalf("asked for %d, got %d, %v", n, len(c), err)
+		}
+	}
+	if n := db.opened.Load(); n != 32 {
+		t.Errorf("opened %d", n)
+	}
+}
+
+type countingDB struct {
+	DB
+	opened atomic.Int64
+}
+
+func (d *countingDB) Client(context.Context) (Client, error) { d.opened.Add(1); return nil, nil }
+
+func TestPlantingNeedsSomethingToBreak(t *testing.T) {
+	q := map[string]string{"a": "ORDER BY id DESC"}
+	if err := change(q, "id DESC", "id ASC", "a"); err != nil || q["a"] != "ORDER BY id ASC" {
+		t.Errorf("%v %q", err, q["a"])
+	}
+	if change(q, "id DESC", "id ASC", "a") == nil || change(q, "id DESC", "id ASC", "gone") == nil {
+		t.Error("a mistake that changes nothing went unnoticed")
 	}
 }

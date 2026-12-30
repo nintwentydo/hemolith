@@ -20,7 +20,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|settings|ask|commits|time|readback|stub [flags]")
+		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|changes|settings|ask|rules|commits|time|readback|stub [flags]")
 		os.Exit(2)
 	}
 	debug.SetGCPercent(400)
@@ -111,8 +111,13 @@ func run(command string, args []string) error {
 		return err
 	}
 	defer d.Close()
+	embedded := adapters[*db].spec.Embedded
+	if embedded { // Go's memory comes out of the database's 3 GB, so don't let it pile up
+		debug.SetGCPercent(100)
+		debug.SetMemoryLimit(512 << 20)
+	}
 	if *plant != "" {
-		if d, err = plantMistake(d, *plant); err != nil {
+		if d, err = plantMistake(ctx, d, *plant); err != nil {
 			return err
 		}
 	}
@@ -146,6 +151,16 @@ func run(command string, args []string) error {
 		return printJSON(s)
 	case "ask":
 		return askEverything(ctx, d, *pool, *out, *workloads, counts[0])
+	case "rules":
+		work, err := loadWork(*pool)
+		if err != nil {
+			return err
+		}
+		tried, problems, err := checkRules(ctx, d, work)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"tried": tried, "problems": problems})
 	case "commits":
 		return commits(ctx, d, *pool, *count)
 	case "readback":
@@ -172,18 +187,31 @@ func run(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		watched, clients := map[string]bool{}, map[string]bool{}
-		for _, c := range strings.Split(*cores, ",") {
-			watched["cpu"+c] = true
+		watched, clients := coreNames(*cores), coreNames(*own)
+		// We settle on the quiet cores and get moved to the timing cores later, so count those. Go would count the cores it started on.
+		mine := clients
+		if embedded {
+			mine = watched
 		}
-		for _, c := range strings.Split(*own, ",") {
-			clients["cpu"+c] = true
+		if len(mine) == 0 {
+			return fmt.Errorf("say which cores the client will be timed on")
 		}
-		b := &Bench{name: *db, db: d, work: work, meter: meter{*cgroup, *disk, watched, clients}, seed: *seed, clients: map[int][]Client{},
+		runtime.GOMAXPROCS(len(mine))
+		b := &Bench{name: *db, db: d, work: work, meter: meter{embedded, *cgroup, *disk, watched, clients}, seed: *seed,
 			limit: time.Duration(*limit * float64(time.Second))}
-		return timeAll(ctx, b, strings.Split(*workloads, ","), counts, *repeats, *warm, *seconds, *settleFor, *out, *plant)
+		return timeAll(ctx, b, strings.Split(*workloads, ","), counts, *repeats, *warm, *seconds, *settleFor, *out, *plant, len(mine))
 	}
 	return fmt.Errorf("unknown command")
+}
+
+func coreNames(list string) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range strings.Split(list, ",") {
+		if c != "" {
+			out["cpu"+c] = true
+		}
+	}
+	return out
 }
 
 func filter(in []string, keep func(string) bool) (out []string) {
@@ -208,14 +236,12 @@ func numbers(s string) (out []int, err error) {
 
 // timeAll settles, says READY, waits for "GO" and some spare seconds, times everything, and says DONE.
 // bench.py holds the timing lock and moves the containers between GO and DONE.
-func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, repeats int, warm, seconds, settleFor float64, out, plant string) error {
+func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, repeats int, warm, seconds, settleFor float64, out, plant string, cores int) error {
 	secs := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
-	for _, n := range counts {
-		if _, err := b.connect(ctx, n); err != nil {
-			return err
-		}
+	if _, err := b.connect(ctx, slices.Max(counts)); err != nil {
+		return err
 	}
-	settling := map[string][]float64{}
+	settling := map[string][]Stretch{}
 	var mem runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&mem) // the questions and answers are nearly all of this
@@ -242,13 +268,13 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 		b.spare = secs(s)
 	}
 	if plant == "busy-client" {
-		stop := burn(runtime.GOMAXPROCS(0))
+		stop := burn(cores)
 		defer stop()
 	}
 	var results []*Measurement
 	for _, w := range workloads {
 		for _, n := range counts {
-			m, err := b.measure(ctx, w, n, repeats, secs(warm), secs(seconds), runtime.GOMAXPROCS(0))
+			m, err := b.measure(ctx, w, n, repeats, secs(warm), secs(seconds), cores)
 			if err != nil {
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
@@ -455,6 +481,11 @@ func askEverything(ctx context.Context, d DB, pool, out, only string, clients in
 				return rows, checkList(q, a), err
 			})
 		}},
+	}
+	for _, name := range strings.Split(only, ",") {
+		if only != "" && !slices.ContainsFunc(steps, func(s step) bool { return s.name == name }) {
+			return fmt.Errorf("%q isn't a question we have answers for", name)
+		}
 	}
 	for _, s := range steps {
 		if !want(s.name) {

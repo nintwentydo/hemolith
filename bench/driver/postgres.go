@@ -25,6 +25,7 @@ func init() {
 		Entrypoint: "postgres", Args: []string{"-c", "config_file=/settings/postgres/postgresql.conf", "-c", "port=" + pgPort},
 		Env:        map[string]string{"PGDATA": "/data/pg"},
 		UnsafeArgs: []string{"-c", "fsync=off"},
+		LoadFiles:  []string{"schema.sql", "functions.sql", "indexes.sql"},
 		LogDirs:    []string{"pg/pg_wal"},
 		Isolation:  "read committed (its default)",
 	}, openPostgres)
@@ -89,7 +90,7 @@ func (d *pgDB) Client(ctx context.Context) (Client, error) {
 			return nil, fmt.Errorf("preparing %s: %w", name, err)
 		}
 	}
-	return &pgClient{db: d, conn: conn, batch: d.cfg.Options["place_order"] == "batch"}, nil
+	return &pgClient{db: d, conn: conn}, nil
 }
 
 func (d *pgDB) Retries() int64 { return d.retries.Load() }
@@ -219,8 +220,9 @@ func (d *pgDB) Changes(ctx context.Context) (map[string]int64, error) {
 		{"SELECT count(*) FROM order_lines", []string{"order_lines"}},
 		{"SELECT sum(stock)::bigint FROM products", []string{"stock"}},
 		{fmt.Sprintf("SELECT count(*), coalesce(sum(total), 0)::bigint FROM orders WHERE id >= %d", newOrderBase), []string{"new_orders", "new_order_total"}},
-		{fmt.Sprintf("SELECT count(*), coalesce(sum(quantity), 0)::bigint, coalesce(sum(quantity * price), 0)::bigint FROM order_lines WHERE order_id >= %d", newOrderBase),
-			[]string{"new_order_lines", "new_line_quantity", "new_line_value"}},
+		{fmt.Sprintf("SELECT count(*), coalesce(sum(quantity), 0)::bigint, coalesce(sum(quantity * price), 0)::bigint, "+
+			"coalesce(sum(quantity * product), 0)::bigint FROM order_lines WHERE order_id >= %d", newOrderBase),
+			[]string{"new_order_lines", "new_line_quantity", "new_line_value", "new_line_products"}},
 	})
 }
 
@@ -229,7 +231,8 @@ func (d *pgDB) Totals(ctx context.Context) (map[string]int64, error) {
 		{"SELECT count(*) FROM customers", []string{"customers"}},
 		{"SELECT count(*), sum(stock)::bigint FROM products", []string{"products", "stock"}},
 		{"SELECT count(*), sum(total)::bigint FROM orders", []string{"orders", "order_total"}},
-		{"SELECT count(*), sum(quantity)::bigint, sum(quantity * price)::bigint FROM order_lines", []string{"order_lines", "line_quantity", "line_value"}},
+		{"SELECT count(*), sum(quantity)::bigint, sum(quantity * price)::bigint, sum(quantity * product)::bigint FROM order_lines",
+			[]string{"order_lines", "line_quantity", "line_value", "line_products"}},
 		{"SELECT count(*) FROM people", []string{"people"}},
 		{"SELECT count(*), sum(since / 1000)::bigint FROM friendships WHERE person < friend", []string{"friendships", "friend_since_seconds"}},
 		{"SELECT count(*) FROM posts", []string{"posts"}},
@@ -257,7 +260,14 @@ func (d *pgDB) count(ctx context.Context, questions []pgCount) (map[string]int64
 			out[n] = vals[i]
 		}
 	}
-	return out, nil
+	rows, err := conn.Query(ctx, "SELECT status, count(*), sum(id)::bigint FROM orders GROUP BY status")
+	if err != nil {
+		return nil, err
+	}
+	var status string
+	var orders, ids int64
+	_, err = pgx.ForEachRow(rows, []any{&status, &orders, &ids}, func() error { addStatus(out, status, orders, ids); return nil })
+	return out, err
 }
 
 func (d *pgDB) Settings(ctx context.Context) (map[string]string, error) {
@@ -280,9 +290,8 @@ func (d *pgDB) Settings(ctx context.Context) (map[string]string, error) {
 }
 
 type pgClient struct {
-	db    *pgDB
-	conn  *pgx.Conn
-	batch bool
+	db   *pgDB
+	conn *pgx.Conn
 }
 
 func (c *pgClient) Close() error { return c.conn.Close(context.Background()) }
@@ -377,18 +386,9 @@ func (c *pgClient) PlaceOrder(ctx context.Context, o Order, items []Item) (total
 		products[i], quantities[i] = it.Product, it.Quantity
 	}
 	err = c.write(ctx, func() error {
-		if !c.batch {
-			return c.conn.QueryRow(ctx, "place_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).Scan(&total)
-		}
-		b := &pgx.Batch{} // sent in one go, and one transaction because nothing in it says otherwise
-		for _, it := range items {
-			b.Queue("batch_take_stock", it.Product, it.Quantity)
-		}
-		b.Queue("batch_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).QueryRow(func(r pgx.Row) error { return r.Scan(&total) })
-		b.Queue("batch_lines", o.ID, products, quantities)
-		return c.conn.SendBatch(ctx, b).Close()
+		return c.conn.QueryRow(ctx, "place_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).Scan(&total)
 	})
-	if s := sqlState(err); s == "HM001" || s == "23514" {
+	if sqlState(err) == "HM001" {
 		return 0, false, nil
 	}
 	return total, err == nil, err

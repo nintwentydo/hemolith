@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,7 @@ func init() {
 		PlainCSV:  true,
 		Env:       map[string]string{"BOLT_PORT": neoPort},
 		LogDirs:   []string{"neo4j/transactions"},
+		LoadFiles: []string{"import.sh", "constraints.cypher", "import"},
 		Isolation: "read committed (its default)",
 		Notes: []string{
 			"Community Edition doesn't include Enterprise's faster parallel and pipelined query runtimes.",
@@ -86,13 +88,23 @@ func (d *neoDB) Load(ctx context.Context, _ string) error {
 type neoCount struct{ names, cypher string }
 
 func (d *neoDB) Changes(ctx context.Context) (map[string]int64, error) {
-	return d.count(ctx, []neoCount{
+	out, err := d.count(ctx, []neoCount{
 		{"orders", "MATCH (n:Order) RETURN count(n)"},
 		{"order_lines", "MATCH ()-[l:CONTAINS]->() RETURN count(l)"},
 		{"stock", "MATCH (n:Product) RETURN sum(n.stock)"},
 		{"new_orders new_order_total", fmt.Sprintf("MATCH (n:Order) WHERE n.id >= %d RETURN count(n), sum(n.total)", newOrderBase)},
-		{"new_order_lines new_line_quantity new_line_value", fmt.Sprintf(
-			"MATCH (n:Order)-[l:CONTAINS]->() WHERE n.id >= %d RETURN count(l), sum(l.quantity), sum(l.quantity * l.price)", newOrderBase)},
+		{"new_order_lines new_line_quantity new_line_value new_line_products", fmt.Sprintf("MATCH (n:Order)-[l:CONTAINS]->(p) WHERE n.id >= %d "+
+			"RETURN count(l), sum(l.quantity), sum(l.quantity * l.price), sum(l.quantity * p.id)", newOrderBase)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, d.statuses(ctx, out)
+}
+
+func (d *neoDB) statuses(ctx context.Context, out map[string]int64) error {
+	return d.eachPart(ctx, "Order", "RETURN n.status, count(*), sum(n.id)", func(v []any) {
+		addStatus(out, v[0].(string), v[1].(int64), v[2].(int64))
 	})
 }
 
@@ -126,72 +138,69 @@ func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reading every link has to find as many as Neo4j says it has, and then their sums are over all of them.
 	for _, p := range []struct{ label, link, names, sums string }{
-		{"Order", "CONTAINS", "order_lines line_quantity line_value", "sum(l.quantity), sum(l.quantity * l.price)"},
+		{"Order", "CONTAINS", "order_lines line_quantity line_value line_products", "sum(l.quantity), sum(l.quantity * l.price), sum(l.quantity * m.id)"},
 		{"Person", "FRIEND", "friendships friend_since_seconds", "sum(l.since / 1000)"},
 	} {
-		sums, err := d.sumLinks(ctx, p.label, p.link, p.sums)
+		names, read := strings.Fields(p.names), int64(0)
+		err := d.eachPart(ctx, p.label, "MATCH (n)-[l:"+p.link+"]->(m) RETURN count(l), "+p.sums, func(v []any) {
+			read += v[0].(int64)
+			for i, n := range names[1:] {
+				out[n] += v[i+1].(int64)
+			}
+		})
 		if err != nil {
 			return nil, err
 		}
-		names := strings.Fields(p.names)
-		if sums[0] != out[names[0]] {
-			return nil, fmt.Errorf("%s: Neo4j says it has %d links, and reading them found %d", p.link, out[names[0]], sums[0])
-		}
-		for i, n := range names[1:] {
-			out[n] = sums[i+1]
+		if read != out[names[0]] {
+			return nil, fmt.Errorf("%s: Neo4j says it has %d links, and reading them found %d", p.link, out[names[0]], read)
 		}
 	}
-	return out, nil
+	return out, d.statuses(ctx, out)
 }
 
-// sumLinks reads every link of one kind, a range of starting nodes at a time. Community runs a query on one core,
-// so a single query over 45 million order lines takes many minutes.
-func (d *neoDB) sumLinks(ctx context.Context, label, link, sums string) ([]int64, error) {
+// eachPart asks one question of every node with a label, a range of IDs at a time, four ranges at once, and hands over each row.
+// Community runs a query on one core, so a single query over 45 million order lines takes many minutes.
+func (d *neoDB) eachPart(ctx context.Context, label, question string, row func(v []any)) error {
 	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
 	defer c.Close()
-	rows, err := c.run(ctx, "MATCH (n:"+label+") RETURN min(n.id), max(n.id)", nil)
+	rows, err := c.run(ctx, fmt.Sprintf("MATCH (n:%s) WHERE n.id < %d RETURN coalesce(min(n.id), 0), coalesce(max(n.id), 0)", label, newOrderBase), nil)
 	if err != nil {
-		return nil, err
-	}
-	if rows[0].Values[0] == nil { // no nodes left, such as after deleting every order
-		return make([]int64, 1+strings.Count(sums, "sum(")), nil
+		return err
 	}
 	low, high := rows[0].Values[0].(int64), rows[0].Values[1].(int64)
 	const parts, workers = 64, 4
 	step := (high-low)/parts + 1
-	query := "MATCH (n:" + label + ") WHERE n.id >= $from AND n.id < $to MATCH (n)-[l:" + link + "]->() RETURN count(l), " + sums
+	query := "MATCH (n:" + label + ") WHERE n.id >= $from AND n.id < $to " + question
 	var next atomic.Int64
-	totals, errs := make([][]int64, workers), make([]error, workers)
+	var mu sync.Mutex
+	errs := make([]error, workers)
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Go(func() {
 			c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
 			defer c.Close()
-			totals[w] = make([]int64, 1+strings.Count(sums, "sum("))
-			for part := next.Add(1) - 1; part < parts; part = next.Add(1) - 1 {
-				rows, err := c.run(ctx, query, map[string]any{"from": low + part*step, "to": low + (part+1)*step})
+			for part := next.Add(1) - 1; part <= parts; part = next.Add(1) - 1 {
+				from, to := low+part*step, low+(part+1)*step
+				if part == parts { // everything new, in one part
+					from, to = newOrderBase, math.MaxInt64
+				}
+				rows, err := c.run(ctx, query, map[string]any{"from": from, "to": to})
 				if err != nil {
 					errs[w] = err
 					return
 				}
-				for i := range totals[w] {
-					totals[w][i] += rows[0].Values[i].(int64)
+				mu.Lock()
+				for _, r := range rows {
+					row(r.Values)
 				}
+				mu.Unlock()
 			}
 		})
 	}
 	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
-	all := make([]int64, len(totals[0]))
-	for _, t := range totals {
-		for i, v := range t {
-			all[i] += v
-		}
-	}
-	return all, nil
+	return errors.Join(errs...)
 }
 
 func (d *neoDB) Settings(ctx context.Context) (map[string]string, error) {

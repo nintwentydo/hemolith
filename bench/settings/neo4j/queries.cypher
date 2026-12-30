@@ -20,20 +20,21 @@ MATCH (c:Customer {id: $customer})
 CREATE (c)-[:PLACED]->(o:Order {id: $id, placed_at: $placed_at, status: $status, total: $total, note: $note})
 RETURN 1
 
-// Taking stock locks each product until the end. If any is short, the stock goes back in the same transaction, so nobody sees it move.
+// Taking stock locks each product until the end. If any is short or doesn't exist, the stock goes back in the same transaction,
+// so nobody sees it move. OPTIONAL keeps a row for a product that doesn't exist. Without it, that line would be dropped without a word.
 // name: place_order
 MATCH (c:Customer {id: $customer})
 UNWIND $items AS item
-MATCH (p:Product {id: item[1]})
+OPTIONAL MATCH (p:Product {id: item[1]})
 SET p.stock = p.stock - item[2]
-WITH c, collect([p, item[0], item[2], p.price]) AS taken, min(p.stock) AS lowest, sum(p.price * item[2]) AS total
-CALL (c, taken, lowest, total) {
-  WITH c, taken, lowest, total WHERE lowest >= 0
+WITH c, collect([p, item[0], item[2], p.price]) AS taken, min(p.stock) >= 0 AND count(p) = size($items) AS fine, sum(p.price * item[2]) AS total
+CALL (c, taken, fine, total) {
+  WITH c, taken, fine, total WHERE fine
   CREATE (c)-[:PLACED]->(o:Order {id: $id, placed_at: $placed_at, status: $status, total: total, note: $note})
   FOREACH (t IN taken | FOREACH (p IN [t[0]] | CREATE (o)-[:CONTAINS {line: t[1], quantity: t[2], price: t[3]}]->(p)))
   RETURN true AS ok
   UNION
-  WITH c, taken, lowest, total WHERE lowest < 0
+  WITH c, taken, fine, total WHERE NOT fine
   FOREACH (t IN taken | FOREACH (p IN [t[0]] | SET p.stock = p.stock + t[2]))
   RETURN false AS ok
 }
