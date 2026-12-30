@@ -530,6 +530,11 @@ class Noticing(unittest.TestCase):
             ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "divide_by_zero"]}, False),
             ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "inexact"]}, False),
             ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "unknown_field"]}, True),
+            # If it can only mean delete_blocked, it has to say what's in the way.
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": "delete_blocked"}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["delete_blocked", "delete_blocked"]}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "delete_blocked"]}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["inexact", "delete_blocked"]}, False),
         ]:
             with self.subTest(text, codes=codes):
                 checks = Checks(program, codes=codes)
@@ -547,6 +552,14 @@ class Noticing(unittest.TestCase):
             code, out = self.run_against("wrong-code", "--count", "1", "--codes", str(path))
         self.assertEqual(code, 1)
         self.assertIn("Can't use the codes", out)
+
+    def test_it_says_when_another_reason_needed_a_list(self):
+        for codes, said in [({"divide_by_zero": "inexact"}, "refused for another reason"),
+                            ({"divide_by_zero": ["syntax", "inexact"]},
+                             "refused for another reason, with divide_by_zero, which --codes gives several meanings")]:
+            checks, broken = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing", codes=codes), case("select 1 / 0 as x from Shop")
+            self.addCleanup(checks.close)
+            self.assertEqual(checks.compare_program(broken, checks.ask(broken)), said)
 
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()

@@ -985,10 +985,11 @@ class Checks:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
                             "with --codes.")
         same = asked.code in meanings if code else asked.code is None
-        another = bool(code and asked.code and not same and asked.code not in STATIC and set(meanings) - STATIC)
+        other = set(meanings) - STATIC      # A request can break two rules once it runs, and these are the ones it could be.
+        another = bool(code and asked.code and not same and asked.code not in STATIC and other)
         if not same and not another:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
-        if another and meanings == ("delete_blocked",) and not blockers_fit(error.get("blockers")):
+        if another and other == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
             raise Different(f"The rows in the way aren't listed the way format.md shows. The program gives {said}")
         if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
@@ -996,7 +997,7 @@ class Checks:
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
         if asked.code:
             if another:
-                return "refused for another reason"
+                return "refused for another reason" + (f", with {code}, which --codes gives several meanings" if len(meanings) > 1 else "")
             return "refused" if len(meanings) == 1 or code == asked.code else f"refused with {code}, which --codes also lets mean {asked.code}"
         if asked.answer is None and {"columns", "rows"} & set(got):
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
