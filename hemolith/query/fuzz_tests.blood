@@ -29,6 +29,10 @@ priv fn probe(source: [u8]) -> bool {
                 let _ = dbg("$text\n${e.code.name()} ${e.start} ${e.end} ${e.text}\n${e.message}")
                 assert false
             }
+            if misleads(text, e) is .Some(why) {
+                let _ = dbg("$text\n${e.code.name()} ${e.start} ${e.end} ${e.text}\n${e.message}\n-> ${e.correction ?? ""}\n$why")
+                assert false
+            }
             false
         },
     }

@@ -104,7 +104,7 @@ priv fn is_null(p: Parser, side: Parsed) -> bool { p.request.exprs[side.id.at.to
 priv fn null_test(mut p: Parser, value: Parsed) -> Parsed fails { Stop } {
     let is = advance(mut p)
     let negated = eat_word(mut p, .Not)
-    if !at_word(p, .Null) { fail bad_is(mut p, is, negated) }
+    if !at_word(p, .Null) { fail bad_is(mut p, value, is, negated) }
     let last = advance(mut p)
     add(mut p, .IsNull { value: value.id, negated }, joined(value.span, span_of(last)), value.depth + 1, COMPARE)?
 }
@@ -217,9 +217,9 @@ priv fn after_dot(mut p: Parser, before: Parsed) -> Parsed fails { Stop } {
         .One { path, .. } => .Some(path),
         _ => .None,
     }
-    let .Some(path) = found else { fail bad_dot(mut p, before) }
+    let .Some(path) = found else { fail bad_dot(mut p, .Some(before)) }
     more_path(mut p, mut path)?
-    let old = std.Vec.replace(mut p.request.exprs, at, .Now) catch { NotFound => fail bad_dot(mut p, before) }
+    let old = std.Vec.replace(mut p.request.exprs, at, .Now) catch { NotFound => fail bad_dot(mut p, .Some(before)) }
     p.request.exprs[at] = match move old {
         .One { rows, .. } => .One { rows, path },
         _ => .Field(path),
@@ -250,10 +250,9 @@ priv fn word_expression(mut p: Parser, token: Token, min: u8) -> Parsed fails { 
     match next.kind {
         .Open => return call(mut p)?,
         .Text => return typed_literal(mut p)?,
-        .Word => if starts_case(p) { fail no_case(mut p) },
         _ => (),
     }
-    let path = dotted_path(mut p, "a field")?
+    let path = dotted_path(mut p, "the name of a field")?
     if at_kind(p, .Open) { fail dotted_call(mut p, token) }
     add(mut p, .Field(path), Span { start: token.start, end: previous(p).end }, 1, WHOLE)?
 }

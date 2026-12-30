@@ -19,10 +19,25 @@ priv fn lower(p: Parser, token: Token) -> str {
     out
 }
 
-/// The token's text, short enough to put in a sentence.
+/// The token's text, short enough to put in a sentence. A sign that would look like part of the
+/// sentence's own punctuation is spelled out.
 @cold
 priv fn shown(p: Parser, token: Token) -> str {
-    shorten(p.source, token.start.to_u64(), token.end.to_u64())
+    match token.kind {
+        .Dot => "a dot",
+        .Comma => "a comma",
+        .Semicolon => "a semicolon",
+        .Open => "an opening bracket",
+        .Close => "a closing bracket",
+        _ => shorten(p.source, token.start.to_u64(), token.end.to_u64()),
+    }
+}
+
+/// The text at a span for use in a correction, or `.None` if it's too long to repeat.
+@cold
+priv fn written(p: Parser, span: Span) -> Option<str> {
+    if span.end - span.start > MAX_ERROR_TEXT_BYTES.to_u32() { return .None }
+    .Some(p.source[span.start.to_u64()..span.end.to_u64()].clone())
 }
 
 @cold
@@ -33,7 +48,7 @@ priv fn at_end(p: Parser) -> bool { peek(p).kind is .End | .Semicolon }
 priv fn starts_value(token: Token) -> bool {
     match token.kind {
         .Word => !is_reserved(token.word) || token.word is .Not | .Null | .True | .False,
-        .Parameter | .Integer | .Decimal | .Float | .Text | .Open | .Minus => true,
+        .Parameter | .Integer | .Decimal | .Float | .Text | .Quoted | .Marked | .Open | .Minus => true,
         _ => false,
     }
 }
@@ -78,17 +93,18 @@ priv fn typing_slips(text: str, word: str) -> Option<u64> {
 /// Whether `next` can come straight after the keyword `word`.
 @cold
 priv fn fits_after(p: Parser, word: Word, next: Token) -> bool {
+    let named = is_plain_name(next) || next.kind == .Quoted
     match word {
         .Group | .Order => next.word == .By,
         .Where | .Having | .And | .Or | .By | .Default => starts_value(next),
         .Is => next.word is .Null | .Not,
         .Limit | .Offset => next.kind is .Integer | .Parameter,
-        .From | .As | .Into | .Table | .Column | .To | .References | .Inverse | .Rename => is_plain_name(next),
-        .Set => is_plain_name(next) && look(p, 2).kind == .Equal,
+        .From | .As | .Into | .Table | .Column | .To | .References | .Inverse | .Rename => named,
+        .Set => named && look(p, 2).kind is .Equal | .Dot | .End,
         .Select => next.kind != .End,
-        .Insert => next.word == .Into || is_plain_name(next),
-        .Delete => next.word is .From | .One || is_plain_name(next),
-        .Update | .Alter | .Create | .Drop => is_plain_name(next),
+        .Insert => next.word == .Into || named,
+        .Delete => next.word is .From | .One || named,
+        .Update | .Alter | .Create | .Drop => named,
         .Asc | .Desc => next.kind is .End | .Semicolon | .Comma | .Close || next.word is .Limit | .Offset,
         _ => true,
     }
@@ -99,6 +115,100 @@ priv fn misspelling(mut p: Parser, meant: Word) -> Stop {
     let token = peek(p)
     let word = word_text(meant)
     stop(mut p, .MisspeltKeyword, span_of(token), "Did you mean $word?", .Some(word))
+}
+
+/// What the writer probably meant by the next token, once nothing that can go here fits it. Every
+/// hint about other databases is asked for here or after the same kind of failure, or is about words
+/// that can't be valid together. So `case`, `when`, `like` and the rest still work as names.
+/// `wanted` is any keywords that could go here.
+@cold
+priv fn recognised(mut p: Parser, wanted: [Word]) -> Option<Stop> {
+    let token = peek(p)
+    if token.kind == .Quoted { return .Some(wrong_quotes(mut p, .Either)) }
+    if token.kind == .Marked { return .Some(other_parameter(mut p, false)) }
+    if token.kind == .Dot && !(previous(p).kind is .Word | .Quoted) && ends_value(previous(p)) { return .Some(bad_dot(mut p, .None)) }
+    if case_before(p) is .Some(at) { return .Some(no_case(mut p, at)) }
+    // `upsert` is a word we know, so it isn't a misspelling of `insert`.
+    if foreign(mut p) is .Some(found) { return .Some(found) }
+    if misspelt(p, wanted) is .Some(word) { return .Some(misspelling(mut p, word)) }
+    .None
+}
+
+/// Where the `case` is, if the next token is just after it in `case when ... end` or
+/// `case value when ... end`.
+@cold
+priv fn case_before(p: Parser) -> Option<Token> {
+    let last = previous(p)
+    if p.at == 0 || lower(p, last) != "case" || (p.at >= 2 && p.tokens[p.at - 2].kind == .Dot) { return .None }
+    let depth: u64 = 0
+    let i = p.at
+    while i < p.tokens.len() {
+        let token = p.tokens[i]
+        match token.kind {
+            .Open => { depth += 1 },
+            .Close => {
+                if depth == 0 { return .None }
+                depth -= 1
+            },
+            .Comma | .Semicolon => if depth == 0 { return .None },
+            .Word => if depth == 0 && lower(p, token) == "when" { return .Some(last) },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+/// What could go where something is in the wrong quotes.
+@derive(Copy)
+priv enum QuotedAs { Name, Text, Either }
+
+/// Something in double, curly or back quotes. In SQL, double quotes and backticks are for names.
+/// But many people write text in double quotes, so where both would fit it doesn't guess.
+@cold
+priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
+    let token = peek(p)
+    let span = span_of(token)
+    let inside = quoted_text(p.source, token)
+    let mark = p.source.byte(token.start.to_u64())
+    let is_text = mark == 0xe2 && curly_at(p.source, token.start.to_u64()) is .Some('\'')
+    let one: QuotedAs = match fits {
+        .Either if mark == '`' => .Name,
+        .Either if is_text => .Text,
+        _ => fits,
+    }
+    match one {
+        .Name => {
+            if is_legal_name(inside) { return stop(mut p, .WrongQuotes, span, "Names don't need quotes.", .Some(inside)) }
+            stop(mut p, .WrongQuotes, span, "Names don't need quotes, and this can't be one. A name has only the letters a to z, digits and _, and can't start with a digit or be a keyword like select.", .None)
+        },
+        .Text => {
+            let fix: str = ""
+            put_text(mut fix, inside)
+            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", .Some(fix))
+        },
+        .Either => {
+            // `select cost "total" from ...` gives the column another name.
+            if is_legal_name(inside) && ends_value(previous(p)) && current_clause(p) is .Select | .From {
+                return stop(mut p, .WrongQuotes, span, "Names don't need quotes. To give this another name, put as before it.", .Some("as $inside"))
+            }
+            stop(mut p, .WrongQuotes, span, "If this is a name, write it without quotes. If it's text, put it in single quotes.", .None)
+        },
+    }
+}
+
+/// A parameter the way another database writes it. `fits` says whether a value can go here.
+@cold
+priv fn other_parameter(mut p: Parser, fits: bool) -> Stop {
+    let token = peek(p)
+    let end = token.end.to_u64()
+    let name = p.source[token.start.to_u64() + 1..end].clone()
+    let runs_on = letter_end(p.source, end) > end || (end < p.source.len() && p.source.byte(end) == '$')
+    let has_name = name.len() > 0 && !is_digit(name.byte(0))
+    let message = if has_name { "Parameters start with $$, like $$name." } else { "Parameters have names here. Write one like $$name." }
+    // Only the writer knows what `$1` or `?` should be called.
+    let fix: Option<str> = if !fits || runs_on || name.len() > MAX_NAME_BYTES { .None } else if has_name { .Some("$$$name") } else { .Some("$$...") }
+    stop(mut p, .BadParameter, span_of(token), message, move fix)
 }
 
 /// Whether a join starts this many steps on, as in `join`, `left join` or `full outer join`.
@@ -115,37 +225,35 @@ priv fn foreign(mut p: Parser) -> Option<Stop> {
     let token = peek(p)
     let text = lower(p, token)
     if text.is_empty() { return .None }
-    let next = lower(p, look(p, 1))
+    let after = look(p, 1)
+    let next = lower(p, after)
     let span = span_of(token)
     if starts_join(p, 0) {
-        let last = if text == "join" { span } else if next == "join" { span_of(look(p, 1)) } else { span_of(look(p, 2)) }
+        let last = if text == "join" { span } else if next == "join" { span_of(after) } else { span_of(look(p, 2)) }
         return .Some(stop(mut p, .NotSupported, joined(span, last), "Hemolith has no join. Follow a reference with a dot, as in origin.name, or ask about related rows with exists(...), count(...) or list(...).", .None))
     }
-    if token.word == .Between {
-        return .Some(stop(mut p, .NotSupported, span, "Hemolith has no between for values. Write both ends, as in cost >= 10 and cost <= 20.", .Some(">= ... and ... <=")))
+    if token.word == .Not {
+        if other_test(mut p, joined(span, span_of(after)), next, true) is .Some(found) { return .Some(found) }
     }
+    if other_test(mut p, span, text, false) is .Some(found) { return .Some(found) }
     if token.word == .With {
         return .Some(stop(mut p, .NotSupported, span, "Hemolith has no with here. It only goes in drop table ... with data and drop column ... with data.", .None))
     }
+    if token.word == .Into {
+        return .Some(stop(mut p, .NotSupported, span, "Hemolith can't save what a select finds in a table yet. Add the rows with insert into Table set field = value.", .None))
+    }
     if token.word == .On && next == "conflict" {
-        return .Some(stop(mut p, .NotSupported, joined(span, span_of(look(p, 1))), "Hemolith has no on conflict yet. An insert that breaks a unique rule is refused.", .None))
+        return .Some(stop(mut p, .NotSupported, joined(span, span_of(after)), "Hemolith has no on conflict yet. An insert that breaks a unique rule is refused.", .None))
     }
-    if token.word == .Not && (next == "in" || next == "like" || next == "ilike" || next == "between") {
-        p.at += 1
-        return foreign(mut p)
-    }
-    let calls_window = (text == "over" || text == "filter") && look(p, 1).kind == .Open
-    let known: [Foreign; 22] = [
-        Foreign { word: "in", message: "Hemolith has no in yet. Compare each value and join them with or, as in status = 'open' or status = 'paid'.", correction: "= ... or ... = ..." },
-        Foreign { word: "like", message: "Hemolith can't match patterns yet.", correction: "" },
-        Foreign { word: "ilike", message: "Hemolith can't match patterns yet.", correction: "" },
-        Foreign { word: "similar", message: "Hemolith can't match patterns yet.", correction: "" },
+    if text == "fetch" { return .Some(no_fetch(mut p)) }
+    let calls_window = (text == "over" || text == "filter") && after.kind == .Open
+    let counts = after.kind is .Integer | .Parameter
+    let known: [Foreign; 17] = [
         Foreign { word: "union", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
         Foreign { word: "intersect", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
         Foreign { word: "except", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
         Foreign { word: "minus", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
         Foreign { word: "returning", message: "Hemolith has no returning yet. Add a select after the change, in the same request.", correction: "; select ..." },
-        Foreign { word: "fetch", message: "Use limit to keep the first rows.", correction: "limit" },
         Foreign { word: "take", message: "Use limit to keep the first rows.", correction: "limit" },
         Foreign { word: "top", message: "Use limit to keep the first rows. It goes at the end.", correction: "limit" },
         Foreign { word: "skip", message: "Use offset to leave out the first rows.", correction: "offset" },
@@ -163,11 +271,52 @@ priv fn foreign(mut p: Parser) -> Option<Stop> {
         let Foreign { word, message, correction } = known[i]
         if text != word || ((word == "over" || word == "filter") && !calls_window) { continue }
         // An ordinary name can sit here by mistake, such as `from Sort sort`. Then it's an alias.
-        if (word == "sort" && next != "by") || (word == "minus" && next != "select") || (word == "window" && look(p, 1).kind != .Word) { continue }
-        let fix: Option<str> = if correction.is_empty() { .None } else { .Some(correction.clone()) }
+        if (word == "sort" && next != "by") || (word == "minus" && next != "select") || (word == "window" && after.kind != .Word) { continue }
+        let needs_count = correction == "limit" || correction == "offset"
+        let fix: Option<str> = if correction.is_empty() || (needs_count && !counts) { .None } else { .Some(correction.clone()) }
         return .Some(stop(mut p, .NotSupported, span, message.clone(), move fix))
     }
     .None
+}
+
+/// `in`, `between` and the ones that match patterns, with or without a `not` before them.
+@cold
+priv fn other_test(mut p: Parser, span: Span, word: str, negated: bool) -> Option<Stop> {
+    if word == "in" {
+        return .Some(if negated {
+            stop(mut p, .NotSupported, span, "Hemolith has no in yet. Compare with each value and join them with and, as in status != 'open' and status != 'paid'.", .Some("!= ... and ... != ..."))
+        } else {
+            stop(mut p, .NotSupported, span, "Hemolith has no in yet. Compare with each value and join them with or, in brackets, as in (status = 'open' or status = 'paid').", .Some("= ... or ... = ..."))
+        })
+    }
+    if word == "between" {
+        return .Some(if negated {
+            stop(mut p, .NotSupported, span, "Hemolith has no between for values. Compare with both ends, in brackets, as in (cost < 10 or cost > 20).", .Some("< ... or ... > ..."))
+        } else {
+            stop(mut p, .NotSupported, span, "Hemolith has no between for values. Compare with both ends, as in cost >= 10 and cost <= 20.", .Some(">= ... and ... <= ..."))
+        })
+    }
+    if word == "like" || word == "ilike" || word == "similar" || word == "rlike" || word == "regexp" || word == "glob" {
+        return .Some(stop(mut p, .NotSupported, span, "Hemolith can't match patterns yet.", .None))
+    }
+    .None
+}
+
+/// `fetch first 5 rows only`, or a `fetch` that isn't that.
+@cold
+priv fn no_fetch(mut p: Parser) -> Stop {
+    let message = "Use limit to keep the first rows."
+    let token = peek(p)
+    let has_count = look(p, 2).kind is .Integer | .Parameter
+    let rows = look(p, if has_count { 3 } else { 2 })
+    let last = look(p, if has_count { 4 } else { 3 })
+    let first = lower(p, look(p, 1))
+    let word = lower(p, rows)
+    if (first == "first" || first == "next") && (word == "row" || word == "rows") && lower(p, last) == "only" {
+        let count = if has_count { token_text(p, look(p, 2)).to_owned() } else { "1" }
+        return stop(mut p, .NotSupported, joined(span_of(token), span_of(last)), message, .Some("limit $count"))
+    }
+    stop(mut p, .NotSupported, span_of(token), message, .None)
 }
 
 /// The clause the next token is in, worked out by looking back from it.

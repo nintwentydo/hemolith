@@ -4,8 +4,10 @@ namespace hemolith.query
 ///
 /// `start` and `end` are byte offsets into the request. `line` and `column` count from 1, and
 /// `column` counts characters. `text` is what's at that place, cut short if it's long.
-/// `correction` is what to write there instead, when there's a likely answer. It holds `...` where
-/// only the writer knows what goes in.
+///
+/// `correction` is what to put in place of `start..end`, exactly as it's written. An empty text means
+/// take it out. There's only one when it's clear what the writer meant and the result means that.
+/// It holds `...` where only the writer knows what goes in, so a tool can use any that doesn't.
 pub struct Error {
     pub code: Code,
     pub start: u64,
@@ -152,8 +154,40 @@ priv fn explain(source: str, move report: Report) -> Error {
     let from = source.floor_char_boundary(std.num.min(start, source.len()))
     let to = std.num.max(from, source.floor_char_boundary(std.num.min(end, source.len())))
     let (line, column) = place(bytes, from)
-    Error { code, start: from, end: to, line, column, text: shorten(source, from, to), message, correction }
+    let fix: Option<str> = match move correction {
+        // It's meant to be typed in, so a very long one is no help.
+        .Some(text) if text.len() > MAX_ERROR_TEXT_BYTES * 2 => .None,
+        // An invisible character is taken out so that what's around it does join up.
+        .Some(text) if code != .UnexpectedCharacter => .Some(spaced(source, from, to, move text)),
+        other => other,
+    }
+    Error { code, start: from, end: to, line, column, text: shorten(source, from, to), message, correction: fix }
 }
+
+/// A correction with a space at either end if it would run into what's next to it there. Without
+/// one, the `and` for `a&&b` would make `aandb`.
+@cold
+priv fn spaced(source: str, start: u64, end: u64, move text: str) -> str {
+    let bytes: [u8] = source
+    let before: u8 = if start > 0 { bytes[start - 1] } else { ' ' }
+    let after: u8 = if end < bytes.len() { bytes[end] } else { ' ' }
+    if text.is_empty() { return if sticks(before, after) { " " } else { "" } }
+    let out: str = if sticks(before, text.byte(0)) { " " } else { "" }
+    out.push(text)
+    if sticks(text.byte(text.len() - 1), after) { out.push(" ") }
+    out
+}
+
+/// Whether two characters mean something else side by side than they do apart, as in `ab`, `--`,
+/// `<=` or `''`.
+priv fn sticks(left: u8, right: u8) -> bool {
+    let left_word = is_word_byte(left) || left >= 0x80 || left == '$'
+    let right_word = is_word_byte(right) || right >= 0x80 || right == '$'
+    (left_word && right_word) || (left == '\'' && right == '\'') || (left == '.' && is_digit(right)) || (is_digit(left) && right == '.')
+        || (is_sign(left) && is_sign(right))
+}
+
+priv fn is_sign(b: u8) -> bool { b == '-' || b == '/' || b == '*' || b == '<' || b == '>' || b == '=' || b == '!' || b == '|' }
 
 /// The line and column of a byte offset, both from 1. The column counts characters.
 priv fn place(bytes: [u8], at: u64) -> (u64, u64) {

@@ -141,6 +141,22 @@ test "errors: lines and columns" {
     assert place_of("select a -- to the end\r]") == "2:1"
 }
 
+test "errors: comments from other languages" {
+    // At the start of a line it can only be a comment, so it can be turned into one.
+    for mark in ["//", "#", "/* note */"] {
+        for before in ["", "  ", "\t"] {
+            let text = "select a\n$before$mark\nfrom T"
+            let e = problem(text)
+            assert e.code == .NotSupported
+            let fix = e.correction ?? "none"
+            assert verdict("${text[..e.start]}$fix${text[e.end..]}") == "ok"
+        }
+    }
+    assert problem("select a // b\nfrom T").correction.is_none()
+    assert problem("select a /* note */ from T").correction.is_none()
+    assert problem("select a /* one\ntwo */\nfrom T").correction.is_none()
+}
+
 test "errors: bad UTF-8" {
     let sources: [([u8], u64); 6] = [
         (b"\xff", 0),

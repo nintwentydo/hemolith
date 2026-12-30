@@ -96,13 +96,13 @@ priv fn whole(mut p: Parser, word: Word, least: i64) -> Whole fails { Stop } {
 /// What a `select` reads from.
 priv fn source(mut p: Parser) -> Source fails { Stop } {
     if at_kind(p, .Open) && look(p, 1).word == .Select { fail nested_select(mut p) }
-    if !at_name(p) { fail no_name(mut p, "a table") }
-    if look(p, 1).kind != .Open { return .Table(name(mut p, "a table")?) }
+    if !at_name(p) { fail no_name(mut p, "the name of a table") }
+    if look(p, 1).kind != .Open { return .Table(table_name(mut p, "the name of a table")?) }
     let kind = peek(p).word
     if !(kind is .Paths | .Reachable | .Shortest | .Cheapest) { fail unknown_source(mut p) }
     p.at += 1
     open_bracket(mut p, "")?
-    let table = name(mut p, "a table")?
+    let table = table_name(mut p, "the name of a table")?
     let found: Source = match kind {
         .Paths => {
             if !eat(mut p, .Comma) { fail paths_needs_steps(mut p, table) }
@@ -110,11 +110,12 @@ priv fn source(mut p: Parser) -> Source fails { Stop } {
         },
         .Cheapest => {
             if !eat(mut p, .Comma) { fail cheapest_needs_cost(mut p, table) }
-            .Cheapest { table, cost: name(mut p, "the field that holds the cost")? }
+            .Cheapest { table, cost: name(mut p, "the name of the field that holds the cost")? }
         },
         .Reachable => .Reachable(table),
         _ => .Shortest(table),
     }
+    if !at_kind(p, .Close) { fail after_graph(mut p) }
     close_bracket(mut p, ")")?
     found
 }

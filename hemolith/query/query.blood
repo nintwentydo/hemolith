@@ -8,6 +8,11 @@
 ///   request so close to [[MAX_TEXT_BYTES]] that the spaces [[print]] puts in take it over.
 /// - No expression is deeper than [[MAX_DEPTH]], so code that reads a tree can recurse safely.
 /// - No text can stop the server. Whatever is wrong comes back as an [[Error]].
+///
+/// A word is only reserved if a request couldn't be read without that. Any other word works as a name
+/// everywhere, except that an index can't be called `concurrently`. In other databases
+/// `create index concurrently on T (a)` builds an index without holding up writes. Hemolith can't do
+/// that, so it refuses the request and doesn't make an index with that name.
 namespace hemolith.query
 
 /// The longest request in bytes: 256 KiB. Values belong in `$parameters`, which don't count.

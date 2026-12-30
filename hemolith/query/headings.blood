@@ -36,10 +36,23 @@ priv fn check_headings(mut p: Parser, columns: Vec<Column>) -> () fails { Stop }
 
 @cold
 priv fn same_heading(mut p: Parser, column: Column, move heading: str) -> Stop {
-    let value = p.request.span(column.value)
+    let value = with_brackets(p, p.request.span(column.value))
     let span = if column.alias is .Some(name) { name.span } else { value }
     let short = shorten(heading, 0, heading.len())
-    let text = shorten(p.source, value.start.to_u64(), value.end.to_u64())
-    let fix: Option<str> = if column.alias.is_some() { .None } else { .Some("$text as ...") }
+    let fix: Option<str> = if column.alias.is_none() && written(p, value) is .Some(text) { .Some("$text as ...") } else { .None }
     stop(mut p, .DuplicateHeading, span, "Two columns are called $short. Give one a different name with as.", move fix)
+}
+
+/// A column's span along with any brackets around the whole of it, which the tree doesn't keep.
+@cold
+priv fn with_brackets(p: Parser, span: Span) -> Span {
+    let first = p.tokens.len() - 1
+    while first > 0 && p.tokens[first].start > span.start { first -= 1 }
+    let last = first
+    while p.tokens[last].end < span.end && last + 1 < p.tokens.len() { last += 1 }
+    while first > 0 && last + 1 < p.tokens.len() && p.tokens[first - 1].kind == .Open && p.tokens[last + 1].kind == .Close {
+        first -= 1
+        last += 1
+    }
+    joined(span_of(p.tokens[first]), span_of(p.tokens[last]))
 }

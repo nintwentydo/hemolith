@@ -3,7 +3,7 @@ namespace hemolith.query
 priv fn insert(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
     if !eat_word(mut p, .Into) { fail insert_needs_into(mut p) }
-    let table = name(mut p, "a table")?
+    let table = table_name(mut p, "the name of a table")?
     if !eat_word(mut p, .Set) { fail insert_needs_set(mut p, table) }
     let sets = assignments(mut p)?
     if !at_kind(p, .End) && !at_kind(p, .Semicolon) { fail after_insert(mut p) }
@@ -13,11 +13,12 @@ priv fn insert(mut p: Parser) -> Statement fails { Stop } {
 priv fn update(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
     // `one` is the keyword unless it's the table's own name, as in `update one set cost = 1`. Only
-    // a table called `one` can have `set`, a field and `=` straight after it.
-    let is_table = look(p, 1).word == .Set && look(p, 3).kind == .Equal
+    // a table called `one` can have `set`, a field and `=` straight after it. The dot and the quotes
+    // are mistakes, but they're mistakes in the field's name.
+    let is_table = look(p, 1).word == .Set && (look(p, 3).kind is .Equal | .Dot || look(p, 2).kind == .Quoted)
     let one = at_word(p, .One) && !is_table
     if one { p.at += 1 }
-    let table = name(mut p, "a table")?
+    let table = table_name(mut p, "the name of a table")?
     if !eat_word(mut p, .Set) { fail update_needs_set(mut p, table) }
     let sets = assignments(mut p)?
     let filter = write_filter(mut p, .Update)?
@@ -28,7 +29,7 @@ priv fn delete(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
     let one = eat_word(mut p, .One)
     if !eat_word(mut p, .From) { fail delete_needs_from(mut p) }
-    let table = name(mut p, "a table")?
+    let table = table_name(mut p, "the name of a table")?
     let filter = write_filter(mut p, .Delete)?
     .Delete { one, table, filter }
 }
@@ -45,7 +46,7 @@ priv fn write_filter(mut p: Parser, action: Word) -> ExprId fails { Stop } {
 priv fn assignments(mut p: Parser) -> Vec<Assignment> fails { Stop } {
     let sets: Vec<Assignment> = Vec.with_capacity(4)
     while true {
-        let field = name(mut p, "a field")?
+        let field = name(mut p, "the name of a field")?
         if !eat(mut p, .Equal) { fail no_equals(mut p, field) }
         let value = any_expression(mut p)?
         sets.push(Assignment { field, value })

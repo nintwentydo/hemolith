@@ -11,6 +11,12 @@ priv enum TokenKind {
     Float,
     /// Text in single quotes. The span includes them.
     Text,
+    /// Something in double, curly or back quotes. It never fits, but only the parser knows whether a
+    /// name or a value belongs there. Nothing after it is read, so `End` comes next.
+    Quoted,
+    /// A parameter the way another database writes it: `$1`, `?`, `:name` or `@name`. It's like
+    /// [[TokenKind.Quoted]], because it's only right to make it a `$name` where a value belongs.
+    Marked,
     Comma, Dot, Semicolon, Open, Close, Bar,
     Star, Slash, Plus, Minus,
     Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual,
@@ -82,7 +88,11 @@ priv fn read_tokens(source: str, mut report: Report) -> Vec<Token> fails { Stop 
             },
             '$' => {
                 at = word_end(bytes, at)
-                if at == start + 1 || is_digit(next) || (at < len && (bytes[at] >= 0x80 || bytes[at] == '$')) {
+                if is_digit(next) {
+                    tokens.push(Token { kind: .Marked, word: .Name, start: start.to_u32(), end: at.to_u32() })
+                    break
+                }
+                if at == start + 1 || (at < len && bytes[at] == '$') || letter_end(source, at) > at {
                     fail bad_parameter(source, start, mut report)
                 }
                 if at - start - 1 > MAX_NAME_BYTES { fail long_name(source, start, at, mut report) }
@@ -95,12 +105,18 @@ priv fn read_tokens(source: str, mut report: Report) -> Vec<Token> fails { Stop 
                     number.kind
                 } else if is_word_byte(b) {
                     at = word_end(bytes, at)
-                    if at < len && bytes[at] >= 0x80 { fail strange_letter(source, start, mut report) }
+                    if letter_end(source, at) > at { fail strange_letter(source, start, mut report) }
                     if at - start > MAX_NAME_BYTES { fail long_name(source, start, at, mut report) }
                     word = word_at(bytes, start, at)
                     .Word
                 } else {
-                    fail strange(source, tokens, start, mut report)
+                    // The parser says what's wrong with these, once it's read what comes before them.
+                    let end = quoted_end(source, start)
+                    let odd: TokenKind = if end > start { .Quoted } else { .Marked }
+                    if end == start { end = marked_end(source, tokens, start) }
+                    if end == start { fail strange(source, tokens, start, mut report) }
+                    tokens.push(Token { kind: odd, word: .Name, start: start.to_u32(), end: end.to_u32() })
+                    break
                 }
             },
         }
@@ -182,9 +198,16 @@ priv fn read_number(source: str, tokens: Vec<Token>, start: u64, mut report: Rep
         at = end
         kind = .Float
     }
-    let runs_on = at < len && (is_word_byte(bytes[at]) || bytes[at] >= 0x80)
+    let runs_on = (at < len && is_word_byte(bytes[at])) || letter_end(source, at) > at
     if runs_on || (bytes[start] == '0' && whole_end > start + 1) { fail bad_number(source, tokens, start, mut report) }
     Token { kind, word: .Name, start: start.to_u32(), end: at.to_u32() }
+}
+
+/// Where a letter outside a to z ends, or `at` if there isn't one there.
+@inline
+priv fn letter_end(source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    if at < bytes.len() && bytes[at] >= 0x80 { other_letter_end(source, at) } else { at }
 }
 
 @inline

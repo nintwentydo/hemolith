@@ -82,11 +82,18 @@ priv fn at_name(p: Parser) -> bool {
     token.kind == .Word && !is_reserved(token.word)
 }
 
-/// Reads a name. `what` says what it names, for the error.
+/// Reads a name. `what` says what it is for the error, such as `the name of a field`.
 priv fn name(mut p: Parser, what: str) -> Name fails { Stop } {
     if !at_name(p) { fail no_name(mut p, what) }
     let token = advance(mut p)
     Name { text: token_text(p, token).to_owned(), span: span_of(token) }
+}
+
+/// Reads the name of a table. There are no schemas, so it never has a dot.
+priv fn table_name(mut p: Parser, what: str) -> Name fails { Stop } {
+    let found = name(mut p, what)?
+    if at_kind(p, .Dot) { fail no_schema(mut p, found) }
+    found
 }
 
 /// Reads a dotted path into the request's names.
@@ -103,7 +110,7 @@ priv fn dotted_path(mut p: Parser, what: str) -> Path fails { Stop } {
 priv fn more_path(mut p: Parser, mut path: Path) -> () fails { Stop } {
     while at_kind(p, .Dot) {
         p.at += 1
-        let next = name(mut p, "a field")?
+        let next = name(mut p, "the name of a field")?
         p.request.names.push(move next)
         path.count += 1
     }
@@ -143,8 +150,7 @@ priv fn statements(mut p: Parser) -> () fails { Stop } {
     }
     while !at_kind(p, .End) {
         if at_kind(p, .Semicolon) {
-            let token = peek(p)
-            fail stop(mut p, .EmptyStatement, span_of(token), "There's no statement before this semicolon. Take it out.", .Some(""))
+            fail empty_statement(mut p)
         }
         let next = statement(mut p)?
         p.request.statements.push(move next)

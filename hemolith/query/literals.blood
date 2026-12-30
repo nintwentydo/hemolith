@@ -73,7 +73,7 @@ priv fn float_literal(mut p: Parser, token: Token, at: Span, negative: bool) -> 
     }
     if value == 0.0 {
         if any_nonzero_digit(text) {
-            fail stop(mut p, .NumberOutOfRange, at, "This number is too close to zero for a float. Write 0e0 if you mean zero.", .Some("0e0"))
+            fail stop(mut p, .NumberOutOfRange, at, "This number is too close to zero for a float. Write 0e0 if you mean zero.", .None)
         }
         return 0.0
     }
@@ -145,11 +145,10 @@ priv fn day_at_front(text: [u8]) -> Result<std.time.Date, DayError> {
 }
 
 priv fn date_literal(mut p: Parser, at: Span, text: str) -> std.time.Date fails { Stop } {
-    let day = day_at_front(text)
-    match day {
+    match day_at_front(text) {
         .Ok(date) if text.len() == 10 => date,
         .Err(.NoSuchDay) if text.len() == 10 => fail stop(mut p, .BadDate, at, "There's no such day. Dates go from 0001-01-01 to 9999-12-31.", .None),
-        _ => fail stop(mut p, .BadDate, at, "Write a date as year, month and day, like date '2026-12-31'.", .Some("'2026-12-31'")),
+        _ => fail stop(mut p, .BadDate, at, "Write a date as year, month and day, like date '2026-12-31'.", quoted_fix(mended_date(text))),
     }
 }
 
@@ -186,10 +185,9 @@ priv fn clock_at(text: [u8], from: u64) -> Result<(std.time.TimeOfDay, u64), Clo
 priv fn time_literal(mut p: Parser, at: Span, text: str) -> std.time.TimeOfDay fails { Stop } {
     match clock_at(text, 0) {
         .Ok((time, end)) if end == text.len() => time,
-        .Err(.NoSeconds) if text.len() == 5 => fail stop(mut p, .BadTime, at, "Write the seconds too.", .Some("'$text:00'")),
         .Err(.Finer) => fail stop(mut p, .BadTime, at, "A time can have at most 6 digits after the seconds.", .None),
         .Err(.NoSuchTime) => fail stop(mut p, .BadTime, at, "There's no such time. Times go from 00:00:00 to 23:59:59.999999.", .None),
-        _ => fail stop(mut p, .BadTime, at, "Write a time as hours, minutes and seconds, like time '09:30:00'.", .Some("'09:30:00'")),
+        _ => fail stop(mut p, .BadTime, at, "Write a time as hours, minutes and seconds, like time '09:30:00'.", quoted_fix(mended_time(text))),
     }
 }
 
@@ -205,27 +203,23 @@ priv fn timestamp_literal(mut p: Parser, at: Span, text: str) -> i64 fails { Sto
     let date = match day_at_front(bytes) {
         .Ok(date) => date,
         .Err(.NoSuchDay) => fail stop(mut p, .BadTimestamp, at, "There's no such day. Dates go from 0001-01-01 to 9999-12-31.", .None),
-        .Err(.Shape) => fail bad_timestamp(mut p, at),
+        .Err(.Shape) => fail bad_timestamp(mut p, at, text),
     }
-    if !byte_is(bytes, 10, 'T') && !byte_is(bytes, 10, ' ') { fail bad_timestamp(mut p, at) }
+    if !byte_is(bytes, 10, 'T') && !byte_is(bytes, 10, ' ') { fail bad_timestamp(mut p, at, text) }
     let (time, end) = match clock_at(bytes, 11) {
         .Ok(found) => found,
         .Err(.Finer) => fail stop(mut p, .BadTimestamp, at, "A timestamp can have at most 6 digits after the seconds.", .None),
         .Err(.NoSuchTime) => fail stop(mut p, .BadTimestamp, at, "There's no such time. Times go from 00:00:00 to 23:59:59.999999.", .None),
-        .Err(.NoSeconds) if text.len() >= 16 => fail stop(mut p, .BadTimestamp, at, "Write the seconds too.", .Some("'${text[..16]}:00${text[16..]}'")),
-        .Err(_) => fail bad_timestamp(mut p, at),
+        .Err(_) => fail bad_timestamp(mut p, at, text),
     }
-    if end == text.len() {
-        fail stop(mut p, .BadTimestamp, at, "Say which time zone this is in. Add Z for UTC, or an offset such as +11:00.", .Some("'${text}Z'"))
-    }
+    if end == text.len() { fail no_zone(mut p, at) }
     let offset: i64 = 0
     if !(byte_is(bytes, end, 'Z') && end + 1 == text.len()) {
         let ahead = byte_is(bytes, end, '+')
-        if !ahead && !byte_is(bytes, end, '-') { fail bad_offset(mut p, at) }
-        let .Some(hours) = digits_at(bytes, end + 1, 2) else { fail bad_offset(mut p, at) }
-        if end + 3 == text.len() { fail stop(mut p, .BadTimestamp, at, "Write the offset with its minutes too.", .Some("'$text:00'")) }
-        let .Some(minutes) = digits_at(bytes, end + 4, 2) else { fail bad_offset(mut p, at) }
-        if !byte_is(bytes, end + 3, ':') || end + 6 != text.len() { fail bad_offset(mut p, at) }
+        if !ahead && !byte_is(bytes, end, '-') { fail bad_offset(mut p, at, text) }
+        let .Some(hours) = digits_at(bytes, end + 1, 2) else { fail bad_offset(mut p, at, text) }
+        let .Some(minutes) = digits_at(bytes, end + 4, 2) else { fail bad_offset(mut p, at, text) }
+        if !byte_is(bytes, end + 3, ':') || end + 6 != text.len() { fail bad_offset(mut p, at, text) }
         let distance = hours * 60 + minutes
         if minutes > 59 || distance > MAX_OFFSET_MINUTES {
             fail stop(mut p, .BadTimestamp, at, "No time zone is this far from UTC. Offsets go up to 15:59 either way.", .None)
@@ -246,28 +240,42 @@ priv fn clock_micros(time: std.time.TimeOfDay) -> i64 {
     seconds * 1_000_000 + time.nano.to_i64() / 1000
 }
 
+/// A timestamp that isn't written the right way. It never fills in a zone, because that would choose
+/// which moment it is.
 @cold
-priv fn bad_timestamp(mut p: Parser, at: Span) -> Stop {
-    stop(mut p, .BadTimestamp, at, "Write a timestamp as a date, a time and a zone, like timestamp '2026-12-31T09:30:00+11:00'.", .Some("'2026-12-31T09:30:00+11:00'"))
+priv fn bad_timestamp(mut p: Parser, at: Span, text: str) -> Stop {
+    let mended = mended_timestamp(text)
+    let example = "like timestamp '2026-12-31T09:30:00+11:00'"
+    if mended is .Some((_, zone)) && zone.is_empty() { return stop(mut p, .BadTimestamp, at, "Write a timestamp as a date, a time with its seconds, and a zone, $example.", .None) }
+    let fix: Option<str> = if mended is .Some((front, zone)) { .Some("$front$zone") } else { .None }
+    stop(mut p, .BadTimestamp, at, "Write a timestamp as a date, a time and a zone, $example.", quoted_fix(move fix))
 }
 
 @cold
-priv fn bad_offset(mut p: Parser, at: Span) -> Stop {
-    stop(mut p, .BadTimestamp, at, "End the timestamp with Z for UTC, or an offset such as +11:00.", .None)
+priv fn bad_offset(mut p: Parser, at: Span, text: str) -> Stop {
+    let fix: Option<str> = if mended_timestamp(text) is .Some((front, zone)) { .Some("$front$zone") } else { .None }
+    stop(mut p, .BadTimestamp, at, "End the timestamp with Z for UTC, or an offset with its minutes, such as +11:00.", quoted_fix(move fix))
+}
+
+@cold
+priv fn no_zone(mut p: Parser, at: Span) -> Stop {
+    stop(mut p, .BadTimestamp, at, "Say which time zone this is in. Add Z for UTC, or an offset such as +11:00.", .None)
 }
 
 priv fn bytes_literal(mut p: Parser, at: Span, text: str) -> Vec<u8> fails { Stop } {
     let marked = text.starts_with("\\x")
     let digits: view str = if marked { text[2..] } else { text[..] }
-    let whole = digits.len() % 2 == 0
-    for i in 0..digits.len() {
-        if !std.text.is_ascii_hexdigit(digits.byte(i)) {
-            fail stop(mut p, .BadBytes, at, "Write bytes in hex after \\x, like bytes '\\x00ff'.", .Some("'\\x00ff'"))
-        }
-    }
-    if !whole { fail stop(mut p, .BadBytes, at, "Each byte is two hex digits, and this has an odd number of them.", .None) }
+    if !is_hex(digits) { fail stop(mut p, .BadBytes, at, "Write bytes in hex after \\x, like bytes '\\x00ff'.", .None) }
+    if digits.len() % 2 != 0 { fail stop(mut p, .BadBytes, at, "Each byte is two hex digits, and this has an odd number of them.", .None) }
     if !marked { fail stop(mut p, .BadBytes, at, "Start the hex with \\x.", .Some("'\\x$digits'")) }
     std.text.from_hex(digits) catch { _ => fail stop(mut p, .BadBytes, at, "Hemolith can't read these bytes.", .None) }
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
 }
 
 /// Checks that a text is one JSON value. It doesn't keep the value, only the text.
