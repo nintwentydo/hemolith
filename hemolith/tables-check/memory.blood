@@ -1,14 +1,14 @@
 // The tables that are held in memory. They have no files, so closing and opening again does nothing.
 namespace hemolith.tables_check
 
-priv fn serve_memory() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, SetClock } {
+priv fn serve_memory(c: Cuts) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, SetClock } {
     let store = hemolith.run.MemoryStore.new() catch { hemolith.run.ReadError { .. } => return 1 }
     let known = hemolith.run.Structure.unknown()
     let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
     while next_ask(mut lines) is .Some(ask) {
         if ask is .Start {
             hemolith.run.MemoryStore.read_clock(store)
-            if !at_memory(store, mut lines, mut known) { break }
+            if !at_memory(c, store, mut lines, mut known) { break }
             continue
         }
         if ask is .Open { make: true, .. } {
@@ -24,15 +24,15 @@ priv fn serve_memory() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Rando
 }
 
 /// Answers lines at one moment, until it ends. False if there are no more lines.
-priv fn at_memory(store: hemolith.run.MemoryStore, mut lines: std.io.StdinLineReader, mut known: hemolith.run.Structure) -> bool needs { std.sys.Stdio, std.sys.Clock, SetClock } {
+priv fn at_memory(c: Cuts, store: hemolith.run.MemoryStore, mut lines: std.io.StdinLineReader, mut known: hemolith.run.Structure) -> bool needs { std.sys.Stdio, std.sys.Clock, SetClock } {
     provide { hemolith.run.Tables.InMemory(store) } {
-        let c = new_caller(known) catch { hemolith.run.ReadError { code, detail, .. } => return send(refused(code, detail)) }
-        known = hemolith.run.Structure { id: c.known.id, schema: c.known.schema.clone() }
+        let caller = new_caller(known) catch { hemolith.run.ReadError { code, detail, .. } => return send(refused(code, detail)) }
+        known = hemolith.run.Structure { id: caller.known.id, schema: caller.known.schema.clone() }
         let going = send(.Structure { structure: say_structure(known.id, known.schema) })
         while going {
             let .Some(ask) = next_ask(mut lines) else { return false }
             if ask is .End { break }
-            going = send(if is_outside(ask) { answer_outside(ask) } else { answer_call(ask, mut c) })
+            going = send(if is_outside(ask) { answer_outside(ask) } else { answer_call(ask, c, mut caller) })
         }
     }
     send(.Fine)

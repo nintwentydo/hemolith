@@ -11,6 +11,10 @@ can't happen is skipped, so any part of a history is a history too. That's what 
     ["look"], ["finish", {"size": 100}], ["undo"], ["leave"]      size is how long to make the reply
     ["reopen"], ["tidy"], ["clock", {"ms": 5}]    ms is how far to move it
     ["kill"]    stops the program without closing anything, even in the middle of a request, so that opening has to use the log
+
+A begin, delete, restructure or finish can also have `"cut": [3, "flag"]` or `"cut": [3, "time"]`. That tells it to give up at its third
+look, if it gets that far. Then nothing may be left of the request. The driver looks, sends everything again up to that step, and this
+time the step isn't cut short. So whatever comes next in the history goes on as if nothing had happened.
 """
 import hashlib
 import random
@@ -27,6 +31,9 @@ START = 1_800_000_000_000
 
 # Events that only happen in the middle of a request.
 INSIDE = {"insert", "update", "delete", "restructure", "look", "finish", "undo", "leave"}
+
+
+CUT = "cut short"
 
 
 class Wrong(Exception):
@@ -109,16 +116,73 @@ class Runner:
         if (name in INSIDE) != (self.request is not None) and name != "kill":
             return False
         self.events.append(event)
-        if getattr(self, "on_" + name)(**said) is False:
+        before = self.request["events"] if self.request else []
+        went = getattr(self, "on_" + name)(**said)
+        if went is False:
             self.events.pop()
             return False
+        event = [name, {k: v for k, v in said.items() if k != "cut"}]
+        if went == CUT:
+            self.send_again([*before, event])
+        if self.request:
+            self.request["events"] = [*before, event]
         return True
 
-    def on_begin(self, key=None, print=0, at=0, id=None):
-        found = self.tell("Start")["structure"]
-        self.check_structure(found)
-        self.tell("Begin", structure=None, opened=None)
-        self.request = {"key": None, "steps": [], "changes": Counter(), "restructured": False, "order": ""}
+    def send_again(self, events):
+        """Does a request again that was cut short, up to the step where that happened."""
+        for i, (name, said) in enumerate(events):
+            went = getattr(self, "on_" + name)(**said)
+            if went is False or not self.request and i < len(events) - 1:
+                raise Wrong(f"a request was cut short, and this went another way when it was sent again: {name} {short(said)}")
+
+    # Requests that are told to give up
+
+    def ask_until(self, cut, what, **said):
+        """Asks for something, and has it give up at a look, if there's one to give up at. The last thing this gives is whether it did."""
+        if not cut:
+            return *self.ask(what, **said), False
+        look, how = cut
+        self.tell("Cut", look=look, by_time=how == "time")
+        kind, found = self.ask(what, **said)
+        made = self.program.ask("Looks")[1]["made"]
+        code = found["why"]["code"] if kind == "Refused" else None
+        if code not in ("stopped", "out_of_time"):
+            if made >= look:
+                raise Wrong(f"{what} was told to give up at look {look}, by the {how}. It looked {made} times and said {code or 'yes'}")
+            self.counts["told to give up, but only after the last look"] += made == look - 1 and what == "Finish" and code is None
+            return kind, found, False
+        if code != {"flag": "stopped", "time": "out_of_time"}[how] or made != (look if how == "time" else look - 1):
+            raise Wrong(f"{what} was told to give up at look {look}, by the {how}. It said {code} after {made}")
+        self.counts[f"cut short: {what.lower()}, by the {how}"] += 1
+        return kind, found, True
+
+    def give_up(self, cut):
+        """Ends a request that was cut short. A third of the time the database is opened again, or stopped dead, before anything else."""
+        self.counts["cut short: a write with an ID"] += self.request["key"] is not None
+        self.counts["cut short: after a structure change"] += self.request["restructured"]
+        # They get new IDs next time, because Hemolith's own are never used twice.
+        ours = [label for label in self.request.get("new", ()) if self.ids[label] in self.made.get(self.spots[label][0], ())]
+        self.end(undo=True, truth=True, is_cut=True)
+        for label in ours:
+            del self.ids[label]
+        if self.layer["files"] and cut[0] % 3 == 0:
+            self.on_kill() if cut[1] == "flag" else self.on_reopen()
+        return CUT
+
+    def on_begin(self, key=None, print=0, at=0, id=None, cut=None):
+        self.check_structure(self.tell("Start")["structure"])
+        kind, found, is_cut = self.ask_until(cut, "Begin", structure=None, opened=None)
+        if is_cut:
+            # It has no turn any more, so there's nothing to undo, and the next one doesn't have to wait.
+            self.check_stuck("not_begun")
+            if cut[0] % 2 == 0:
+                self.tell("End")
+                self.look_around(False)
+                self.check_structure(self.tell("Start")["structure"])
+            self.tell("Begin", structure=None, opened=None)
+        elif kind == "Refused":
+            raise Wrong(f"Begin was refused with {found['why']}")
+        self.request = {"key": None, "steps": [], "events": [], "changes": Counter(), "restructured": False, "order": ""}
         if key is not None:
             id = self.keys.setdefault(key, id or make_id(self.clock + at, f"{self.seed} {key}"))
             self.request["key"] = {"id": id, "print": print}
@@ -248,7 +312,7 @@ class Runner:
         self.truth.update(t, spot[1], full)
         self.note_targets(t, full)
 
-    def on_delete(self, rows, most=0):
+    def on_delete(self, rows, most=0, cut=None):
         spots = [self.spots[r] for r in rows if r in self.spots]
         t = self.truth.shape.numbered(spots[0][0]) if spots else None
         if t is None or any(n != t.number for n, _ in spots):
@@ -258,7 +322,9 @@ class Runner:
         size = len(gone) + len(cleared)
         if size + most < 0:
             return False
-        kind, found = self.ask("Delete", table=t.number, numbers=numbers, most=size + most)
+        kind, found, is_cut = self.ask_until(cut, "Delete", table=t.number, numbers=numbers, most=size + most)
+        if is_cut:
+            return self.give_up(cut)
         right = [{"code": "too_many_rows"}] if most < 0 else []
         if most == 0 and size:
             self.counts["most reached exactly"] += 1
@@ -274,7 +340,7 @@ class Runner:
         for spot in cleared:
             self.request["changes"][spot] += 1
 
-    def on_restructure(self, changes):
+    def on_restructure(self, changes, cut=None):
         try:
             shape, rows, right = reshape(self.truth, changes)
             right = right or [r for r in broken_rules(shape.changed([]).guess(), rows, self.truth.shape)
@@ -283,7 +349,9 @@ class Runner:
             return False            # it names something that isn't there
         was_there = sum(len(r) for r in rows.values())
         waiting = self.waiting()
-        kind, found = self.ask("Restructure", changes=changes)
+        kind, found, is_cut = self.ask_until(cut, "Restructure", changes=changes)
+        if is_cut:
+            return self.give_up(cut)
         if kind == "Refused" and found["why"]["code"] == "bad_line":
             if self.events[-1][0] == "restructure" and self.layer.get("shrinking"):
                 self.end(undo=True, truth=True)
@@ -348,11 +416,14 @@ class Runner:
         self.look("in the middle of a request")
         self.counts["looks in the middle of a request"] += 1
 
-    def on_finish(self, size=0):
+    def on_finish(self, size=0, cut=None):
         right = self.truth.verdict()
         key = self.request["key"]
         reply = f"reply {len(self.events)}".ljust(size, ".")
-        kind, found = self.ask("Finish", key=key, reply=reply)
+        kind, found, is_cut = self.ask_until(cut, "Finish", key=key, reply=reply)
+        if is_cut:
+            self.counts["cut short: a finish that was going to refuse"] += bool(right)
+            return self.give_up(cut)
         if kind == "Refused":
             self.refuse(found["why"], right or [])
             self.note_mix(found["why"]["code"])
@@ -381,11 +452,11 @@ class Runner:
         self.end(undo=False, truth=True)
         self.counts["requests left open"] += 1
 
-    def end(self, undo, truth=False, refused=None):
-        """Ends a request that changes nothing, in the order a server does it."""
+    def end(self, undo, truth=False, refused=None, is_cut=False):
+        """Ends a request that changes nothing, in the order a server does it. One that was cut short leaves no refusal on record."""
         key = self.request["key"]
-        if refused:
-            self.check_stuck()
+        if refused or is_cut:
+            self.check_stuck("must_undo")
         if undo:
             self.tell("Undo")
             if refused and key:
@@ -410,13 +481,14 @@ class Runner:
         if self.second and (wrong := self.second.finish(self, refused, undone)):
             raise Wrong(wrong)
 
-    def check_stuck(self):
+    def check_stuck(self, right):
+        """Nothing but an undo can come next, or a begin if there's nothing to undo."""
         t = next(iter(self.truth.shape.tables), None)
         if t:
             for what, said in (("Delete", {"table": t.number, "numbers": [], "most": 1}), ("Finish", {"key": None, "reply": ""})):
                 kind, found = self.ask(what, **said)
-                if kind != "Refused" or found["why"]["code"] != "must_undo":
-                    raise Wrong(f"after a refusal, {what} said {kind} {short(found)}, and it should have said must_undo")
+                if kind != "Refused" or found["why"]["code"] != right:
+                    raise Wrong(f"after a refusal, {what} said {kind} {short(found)}, and it should have said {right}")
 
     def keep_refusal(self, key, refused):
         reply = f"refused with {refused['code']} at {len(self.events)}"

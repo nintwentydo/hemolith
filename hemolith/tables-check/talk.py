@@ -8,7 +8,7 @@ class Crashed(Exception):
     """The program stopped, or never answered. Both are always wrong: nothing that's sent can be allowed to do that."""
 
 
-UNITS = {"Close", "Start", "End", "Tidy", "Check", "Undo", "Settle", "Structure"}
+UNITS = {"Close", "Start", "End", "Tidy", "Check", "Undo", "Settle", "Structure", "Looks"}
 
 
 class Program:

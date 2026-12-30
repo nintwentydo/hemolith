@@ -35,8 +35,8 @@ from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True},
-    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False},
+    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True, "gives_up": False},
+    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False, "gives_up": True},
 }
 
 
@@ -51,6 +51,10 @@ REQUIRED = {"answered by the reference too", "looks in the middle of a request",
               for what in (f"with {problem} waiting", f"so that {problem} went away"))}
 # What has to come up as well, if a layer can change the structure of a table with rows in it, or if it can't.
 SLOW = {True: {"refused: does_not_fit"}, False: {"refused: change_needs_every_row"}}
+# And what has to come up if a layer gives up when it's told to.
+GIVES_UP = {*(f"cut short: {what}, by the {how}" for what in ("begin", "delete", "restructure", "finish") for how in ("flag", "time")),
+            "cut short: a write with an ID", "cut short: after a structure change", "cut short: a finish that was going to refuse",
+            "told to give up, but only after the last look"}
 
 
 def attempt(options, seed, events=None, requests=0, shrinking=False, blind=False):
@@ -206,7 +210,8 @@ def main():
     for name, n in sorted(counts.items()):
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
-    never = sorted((REQUIRED | SLOW[layer["slow_changes"]]) - {name for name, n in counts.items() if n}) if options.stories is None else []
+    required = REQUIRED | SLOW[layer["slow_changes"]] | (GIVES_UP if layer["gives_up"] else set())
+    never = sorted(required - {name for name, n in counts.items() if n}) if options.stories is None else []
     if never:
         print("These never came up, so nothing was learned about them: " + ", ".join(never))
     return bool(faults or never)
