@@ -1163,7 +1163,7 @@ def smaller_cases(case):
             yield replace(case, rows=case.rows | {name: rows[:i] + rows[i + 1:]})
     for i, table in enumerate(case.tables):
         for new in smaller(table):
-            if not isinstance(new, type(table)) or not new.fields:
+            if not isinstance(new, type(table)) or not getattr(new, "fields", True):
                 continue
             rows = case.rows
             if isinstance(new, t.Create):
@@ -1182,7 +1182,7 @@ def size(case):
     return len(case.text) + len(case.schema) + len(json.dumps(case.rows))
 
 
-def shrink(case, checks, seconds=20):
+def shrink(case, checks, seconds=20, cuts=smaller_cases):
     """Keeps cutting while the two answers still differ. Gives the smallest case it finds, and how they differ."""
     def differs(c):
         try:
@@ -1195,7 +1195,7 @@ def shrink(case, checks, seconds=20):
     improved = True
     while improved and time.monotonic() < stop:
         improved = False
-        for new in smaller_cases(case):
+        for new in cuts(case):
             if time.monotonic() > stop:
                 break
             if size(new) < size(case) and (found := differs(new)):

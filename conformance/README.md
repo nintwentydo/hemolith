@@ -4,7 +4,7 @@ This folder checks that Hemolith gives the right answers. It holds questions wit
 
 It needs Python 3.13 and nothing else. The Postgres checks also need Docker. Each run starts a container of its own, with no network and a name like `hemolith-conformance-2a69b32f7d2b`. It goes away when the run ends, even if the run fails or is stopped, so two runs can't get in each other's way.
 
-## The five commands
+## The six commands
 
 Run them from the top of the repo.
 
@@ -13,10 +13,11 @@ Run them from the top of the repo.
 | `python3 conformance/run.py` | Asks every question and compares the answers. |
 | `python3 conformance/check_sql.py` | Runs the SQL written beside a question on SQLite and Postgres, to check the expected answer itself. |
 | `python3 conformance/generate.py --against sqlite` | Makes random tables, rows and requests, and looks for two answers that differ. `postgres` works too. |
+| `python3 conformance/changes.py --against postgres` | Does the same for changes to the structure. Each case mixes `alter table` and its relatives with inserts, updates, deletes and reads, then compares every row. |
 | `python3 conformance/mutants.py` | Plants one mistake at a time in a copy of the reference, and fails if no question notices. |
 | `python3 -m unittest discover -s conformance/tests -t .` | Tests the tools themselves. |
 
-The first four have `--help`. `generate.py` makes the same cases every time, so give it another `--seed` for new ones. You can run several seeds at once against Postgres. To save starting a container each time, use `--keep`. Those runs share one called `hemolith-conformance`, and leave it running. Remove it with `docker rm -f -v hemolith-conformance` once nobody else is using it.
+All but the last have `--help`. `generate.py` and `changes.py` make the same cases every time, so give them another `--seed` for new ones. You can run several seeds at once against Postgres. To save starting a container each time, use `--keep`. Those runs share one called `hemolith-conformance`, and leave it running. Remove it with `docker rm -f -v hemolith-conformance` once nobody else is using it.
 
 The unit tests can also run a file at a time, side by side. This runs four at once, and fails if any of them does:
 
@@ -26,16 +27,17 @@ printf '%s\n' conformance/tests/test_*.py | xargs -P 4 -n 1 python3 -m unittest
 
 ## Checking a Blood program
 
-Give either of these a command that starts your program:
+Give any of these a command that starts your program:
 
 ```sh
 python3 conformance/run.py --target "path/to/program" --allow-not-built
 python3 conformance/generate.py --against "path/to/program" --count 2000
+python3 conformance/changes.py --against "path/to/program"
 ```
 
 The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that [translates them](format.md#error-codes).
 
-If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so `generate.py` only counts those. The questions check that each code is right.
+If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` or `changes.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so they only count those. The questions check that each code is right.
 
 ### Over HTTP
 
@@ -44,6 +46,35 @@ There's no HTTP target yet. A small program between the two could do it without 
 - **`open`**: make a new database, send the `create table` text, then insert the rows. Pass values as parameters and set each `id`. Send every row in one request, so rows that point at each other can go in together.
 - **`ask`**: pass the text and parameters straight through.
 - **`dump`**: select every field of every table, in the format's own forms. Two things can't be read directly. For a reference to several tables, look for the row in each table. For a two-way link, `paths(Knows, 1)` gives both ends in both orders, so nothing can say which end was saved as `a`. An HTTP target has to compare those as a pair.
+
+## Changes to a structure
+
+`changes.py` ends with a table. It says how often each kind of change worked, was refused because of the rows, was refused for its words, and was skipped. A run of 1000 cases or more fails if a kind never worked or was never refused, because then it hasn't been checked. Fewer cases only say so.
+
+Without `--against`, it checks the reference against itself. The same requests have to give the same answers in three other ways: with the rows stored in another order, in a new database made with the finished structure, and with a list's changes sent one by one.
+
+Postgres makes the same changes with real `alter table` commands. It does some things differently on purpose:
+
+| In Hemolith | In Postgres | What `changes.py` does |
+| --- | --- | --- |
+| A value has to fit its new type exactly. | It rounds, as in `1.50` to `2`. | Asks Postgres which rows wouldn't fit exactly, and compares those with `misfits`. Then it converts the rest. |
+| A list is judged by where it ends up. | Each command is judged by itself. | Drops the rules of each table the list touches, moves the values, then adds the rules the list ends with. |
+| A refusal lists the rows in the way. | It names one at most. | Asks for every one of them before it adds the rule. |
+| Losing data waits for `with data`. | It drops a field or a table without asking. | Asks whether there are rows first. |
+| An enum can lose a choice, and changes type by its text. | An enum type can't lose one. | Keeps the choice as text, with a check. |
+| A reference can point at several tables. | A foreign key has one table. | Uses two columns, the table and the ID, with no foreign key. |
+| `between a and b` is one pair in either order. | There's nothing like it. | Uses a unique index on the smaller ID and the larger one. |
+
+It skips these, and prints how many there were and which kinds of change were in them:
+
+- **A request that's refused for its words**, such as an unknown field. Postgres has its own rules for those.
+- **A change that Postgres has nothing like**: ways back, `named by`, the ends of a link, and the names of enum types. They change no rows. The rest of the request still runs.
+- **A default that doesn't fit its new type.** Postgres would round it.
+- **Arithmetic that Hemolith refuses.** Postgres rounds, or gives another error.
+- **A refused read, update, insert or delete**, unless Postgres refuses it for the same reason. It can check a plain insert, and a delete that a link blocks.
+- **An ID that a deleted row had.** Postgres lets another row use it.
+- **A missing row, or a blocked delete, behind a reference to several tables.** There's no foreign key to notice.
+- **A pair or a link that's only right once the request ends.** Postgres can't wait that long for some of them.
 
 ## Adding a question
 
@@ -80,5 +111,6 @@ select number from Parcel where not exists(scans) order by number
 - **Whether the design is right.** It checks one reading of it. [readings.md](readings.md) lists the choices nobody has decided yet.
 - **Anything about saving, crashes, or two requests at once.** The reference runs one request at a time and keeps everything in memory.
 - **Anything about speed.** The reference tries every route one by one, and stops with `work_limit` after a million steps. A better engine will answer some of those.
-- **That random changes are right.** SQL only checks reads. A random insert, update or delete is checked against another program, and against itself with its rows stored in another order. The written questions cover the rules.
-- **Everything SQL does differently.** SQLite has no exact decimals and Postgres can't hold a NUL. `generate.py` skips those cases and prints how many.
+- **That random changes are right.** SQL only checks reads. In `generate.py`, a random insert, update or delete is checked against another program, and against itself with its rows stored in another order. `changes.py` compares every row with Postgres, but it takes the new values of an insert or update from the reference. Only the defaults are Postgres's own. The written questions cover the rules.
+- **Everything SQL does differently.** SQLite has no exact decimals and Postgres can't hold a NUL. `generate.py` and `changes.py` skip those cases and print how many.
+- **Which code is right for a change that's refused for its words.** `changes.py` only checks that its own two models agree on the structure. The written questions check the codes, and `mutants.py` checks the questions.

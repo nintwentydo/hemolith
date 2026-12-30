@@ -1,0 +1,608 @@
+"""Makes random tables and rows, and random requests that change their structure."""
+from collections import Counter
+from dataclasses import replace
+
+from . import generate
+from .changes_case import NEXT, ROWS, STATIC, Case, Made, said, used
+from .generate import lit, name, nodes, row_id
+from .reference import structure_text as s
+from .reference import text as t
+from .reference.database import Database
+from .reference.errors import Refused
+from .shape import Shape, join
+
+# Every kind of change, and whether it looks at the rows that are there. Each has to work at least once and be refused at least
+# once, and one that looks at rows has to be refused because of them.
+KINDS = {
+    "create table": False, "drop table": True, "rename to": False,
+    "add column": True, "drop column": True, "rename column": False,
+    "int to decimal": True, "int to float": True, "decimal to int": True, "decimal to decimal": True, "enum to enum": True,
+    "reference to reference": True, "a type to itself": False, "any other type": False,
+    "set default": False, "drop default": False, "set optional": False, "drop optional": True,
+    "set on delete": False, "set inverse": False, "drop inverse": False, "set inverse of a pair": False, "drop inverse of a pair": False,
+    "add value": False, "rename value": False, "drop value": True,
+    "add unique": True, "add check": True, "drop unique": False, "drop check": False, "drop constraint": False,
+    "add from": False, "add between": True, "drop from": False, "drop between": False, "add named by": False, "drop named by": False,
+    "create index": False, "drop index": False,
+    "create type": False, "drop type": False, "alter type rename to": False, "alter type add value": False,
+    "alter type rename value": False, "alter type drop value": True}
+NEVER_WORKS = {"any other type"}
+
+
+TYPES = {"Stage": ("open", "paid", "done"), "Grade": ("b", "a")}       # the two lists of choices generate.py uses
+TABLES = ("Shop", "Trip", "Person", "Note", "Item", "Store", "Place", "Box")
+FIELDS = ("colour", "stock", "level", "grade", "total", "label", "since", "extra", "name", "cost")
+WAYS = ("others", "links", "peers", "back", "near", "pals")
+CONVERTS = {("int", "decimal"), ("int", "float"), ("decimal", "int")}
+
+
+def kind_of(atom, shape):
+    """What one change counts as."""
+    match atom:
+        case s.Alter():
+            e = atom.edits[0]
+            if e.what == "type":
+                table = shape.tables.get(atom.table)
+                old, new = table.fields[e.name][0], "row" if e.value.type == "references" else "enum" if e.value.type == "named" else e.value.type
+                if old == new:
+                    return {"decimal": "decimal to decimal", "enum": "enum to enum", "row": "reference to reference"}.get(old, "a type to itself")
+                return f"{old} to {new}" if (old, new) in CONVERTS else "any other type"
+            if e.what in ("add ends", "drop ends"):
+                return f"{e.what[:-5]} {'between' if e.value.both_ways else 'from'}"
+            return e.what + (" of a pair" if e.what.endswith("inverse") and not e.name else "")
+        case s.AlterType():
+            return f"alter type {atom.edit.what}"
+    return {t.Create: "create table", t.CreateIndex: "create index", s.CreateType: "create type", s.DropTable: "drop table",
+            s.DropType: "drop type", s.DropIndex: "drop index"}[type(atom)]
+
+
+class Maker(generate.Maker):
+    """Builds requests a statement at a time. The reference says whether each one works so far, so most requests do, and one that
+    doesn't has a single thing wrong with it."""
+
+    def __init__(self, seed, simple=False):
+        """`simple` leaves out what Postgres can't do the same way."""
+        super().__init__(seed, nul=not simple)
+        self.simple, self.done, self.spoilt, self.next = simple, Counter(), Counter(), []
+        self.last = None        # the table and field that changed last. One change on top of another finds the most.
+
+    def case(self):
+        tables, rows = self.data()
+        tables, self.rows = self.with_types(tables), self.with_huge(tables, rows)
+        self.shape, self.params, self.free = Shape.of(tables), {}, self.rng.sample(range(100, 1000), 200)
+        self.model = self.shape.tables
+        self.db, case = Database(most_work=30_000), Case(tables, self.rows, (), {})
+        self.db.open(case.schema, self.rows)
+        requests, made, self.last = [], [], None
+        for _ in range(self.pick([1, 2, 2, 3, 3])):
+            request, *what = self.requested()
+            requests += [NEXT, *request]
+            made.append(Made(*what))
+        return replace(case, request=tuple(requests[1:]), params=self.params, made=tuple(made))
+
+    def with_types(self, tables):
+        """Gives some enum fields a type with a name, so two tables can share one."""
+        if self.chance(0.3):
+            return tables
+        types = [s.CreateType(0, 0, word, 0, tuple((c, 0) for c in choices)) for word, choices in TYPES.items()]
+        by_choices = {tuple((c, 0) for c in choices): word for word, choices in TYPES.items()}
+
+        def typed(f):
+            word = f.type == "enum" and by_choices.get(f.details)
+            return replace(f, type="named", details=((word, 0),)) if word and self.chance(0.6) else f
+        return (*types, *(replace(x, fields=tuple(map(typed, x.fields))) if isinstance(x, t.Create) else x for x in tables))
+
+    def with_huge(self, tables, rows):
+        """Puts a number in that only some types can hold, if the rules let it."""
+        found = [(name, i, f) for name, table in self.model.items() for i in range(len(rows[name])) for f, kind in table.fields.items()
+                 if kind[0] in ("int", "decimal") and f != "toll"]
+        if not found or self.chance(0.6):
+            return rows
+        table, i, f = self.pick(found)
+        kind, places = self.model[table].fields[f]
+        number = self.pick(["9223372036854775807", "9007199254740993", "-9007199254740993"])
+        if kind == "decimal":       # The first two don't fit an int, and the last one only just does.
+            number = self.pick(["9223372036854775808", "-9223372036854775809", number]) + ("." + "0" * int(places) if int(places) else "")
+        new = rows | {table: [row | {f: number} if n == i else row for n, row in enumerate(rows[table])]}
+        try:
+            Database().open(Case(tables, new, (), {}).schema, new)
+            return new
+        except Refused:
+            return rows
+
+    def ask(self, request):
+        """What the reference says to a request, and the rows it leaves. Nothing is kept."""
+        before = self.db.state
+        try:
+            self.db.ask(said(request), used(request, self.params))
+            return None, self.db.dump(), self.db.state
+        except Refused as error:
+            return error.code, None, None
+        except Exception:       # The checks run it again, and say so.
+            return "broke", None, None
+        finally:
+            self.db.state = before
+
+    def requested(self):
+        """One request, the kinds of its changes, which one got it refused, and the code."""
+        request, kinds, culprit, code, state = (), (), None, None, None
+        start = self.shape, self.rows
+        way_out, self.next = None, []
+        for _ in range(self.pick([1, 1, 2, 2, 3, 4, 5])):
+            new = way_out or self.next and self.next.pop(0)
+            new, kind = (new, kind_of(new, self.shape)) if new else self.statement()
+            if new is None:
+                continue
+            tried = self.chance(0.6) and join(request, new) or (*request, new)
+            found, rows, after = self.ask(tried)
+            if not kind and found and (code or self.chance(0.8 if found in STATIC else 0.5)):
+                continue
+            request, kinds, state = tried, (*kinds, kind) if kind else kinds, after
+            culprit, code = (None if found is None else culprit if code else kind), found
+            if found is not None and found not in ROWS:
+                break
+            if kind:
+                self.shape = self.shape.after(new)
+                self.model = self.shape.tables
+                self.last = self.touched(new) or self.last
+            self.rows = rows or self.rows
+            way_out = found and kind and self.chance(0.4) and self.undo(new) or None
+            if found and not way_out:
+                break
+        if code is None and self.model and self.chance(0.4):
+            new = self.chance(0.3) and self.sorted_by_last() or self.select()
+            found, rows, after = self.ask((*request, new))
+            if found is None:
+                request, state = (*request, new), after
+        if code is None and state:
+            self.db.state = state
+        else:
+            self.shape, self.rows = start
+            self.model = self.shape.tables
+        return (request, kinds, culprit, code) if request else self.requested()
+
+    @staticmethod
+    def touched(atom):
+        """The table and field a change leaves behind, by the names they have after it."""
+        if not isinstance(atom, s.Alter):
+            return None
+        e = atom.edits[0]
+        if e.what == "rename to":
+            return e.to, None
+        return atom.table, e.to if e.what == "rename column" else e.value.name if e.what == "add column" else e.name
+
+    def sorted_by_last(self):
+        """The field that changed last, in order. For an enum, nothing else shows where its choices go."""
+        table, word = self.last or (None, None)
+        if table not in self.model or self.model[table].fields.get(word, ("row",))[0] not in generate.ORDERED:
+            return None
+        return t.Select(0, 0, False, (t.Column(name(word), word, 0),), t.Source(0, 0, "table", table, 0), None, 0, None, (), None,
+                        ((name(word), self.chance(0.3)),), None, None)
+
+    def statement(self):
+        """A statement, and the kind of change it is if it's one."""
+        if not self.model or self.chance(0.75):
+            return self.change_of_structure()
+        return (self.select() if self.chance(0.15) else self.change()), None
+
+    def change_of_structure(self):
+        """The kinds that have turned up least come up most, so none is left out."""
+        kinds = list(KINDS)
+        while kinds:
+            kind = self.rng.choices(kinds, [1 / (4 + self.done[k]) for k in kinds])[0]
+            kinds.remove(kind)
+            new = getattr(self, "make_" + kind.replace(" ", "_"))()
+            if new is not None:
+                kind = kind_of(new, self.shape)     # It might take another change first.
+                self.done[kind] += 1
+                if not self.next and not self.simple and self.chance(0.04 + 0.3 / (1 + self.spoilt[kind])):
+                    self.spoilt[kind] += 1
+                    new = self.wrong_name(new)
+                return new, kind
+        return None, None
+
+    def undo(self, atom):
+        """What takes back a change the rows don't suit. A list is judged where it ends, so it works again."""
+        if not isinstance(atom, s.Alter):
+            return None
+        e, table = atom.edits[0], self.shape.tables[atom.table]
+        match e.what:
+            case "add unique":
+                return self.edit(table, "drop unique", names=e.names)
+            case "add check":
+                return self.edit(table, "drop check", value=e.value)
+            case "drop optional":
+                return self.edit(table, "set optional", name=e.name)
+            case "add column" if not e.value.checks and not e.value.unique and not e.value.default and self.chance(0.5):
+                return self.edit(table, "set optional", name=e.value.name)
+            case "add column" | "type" | "drop value" if len(table.fields) > 1 and self.unused(table, e.name or e.value.name):
+                return self.edit(table, "drop column", name=e.name or e.value.name, sure=self.chance(0.9))
+        return None
+
+    def wrong_name(self, atom):
+        """The same change with one name wrong."""
+        if isinstance(atom, s.Alter):
+            e = atom.edits[0]
+            if e.name and self.chance(0.6):
+                wrong = self.pick(["nothing", "id"])
+                return replace(atom, edits=(replace(e, name=wrong, value=replace(e.value, name=wrong) if e.what == "type" else e.value),))
+            if e.names:
+                return replace(atom, edits=(replace(e, names=("nothing", *e.names[1:])),))
+        if isinstance(atom, (s.AlterType, s.DropType)):
+            return replace(atom, type="Nothing")
+        if isinstance(atom, s.CreateType):
+            return replace(atom, choices=atom.choices * 2)
+        if isinstance(atom, s.DropIndex) and atom.name:
+            return replace(atom, name="nothing")
+        return replace(atom, table="Nothing" if not isinstance(atom, t.Create) else self.pick(self.model or ["select"]))
+
+    # Statements about rows
+
+    def change(self):
+        new = super().change()
+        if not isinstance(new, t.Insert):
+            return new
+        id = row_id(self.free.pop()) if self.free and self.chance(0.95) else new.sets[0][2].value
+        return replace(new, sets=(("id", 0, lit("text", id)), *new.sets[1:]))
+
+    # Parts of a change
+
+    def edit(self, table, what, **more):
+        return s.Alter(0, 0, table.name, 0, (s.Edit(0, 0, what, **more),))
+
+    def table(self, fits=lambda table: True):
+        """A table that something can be done to. One with rows comes up more."""
+        found = [x for x in self.model.values() if fits(x)]
+        again = [x for x in found if self.last and x.name == self.last[0]]
+        if again and self.chance(0.3):
+            return again[0]
+        return self.pick([x for x in found if self.rows.get(x.name)] or found) if found and self.chance(0.8) else self.pick(found) if found else None
+
+    def field(self, *kinds, fits=lambda table, name: True):
+        """A field, as its table and its name. None if there's none that fits."""
+        found = [(x, w) for x in self.model.values() for w, k in x.fields.items() if (not kinds or k[0] in kinds) and fits(x, w)]
+        again = [(x, w) for x, w in found if (x.name, w) == self.last]
+        if again and self.chance(0.3):
+            return again[0]
+        full = [(x, w) for x, w in found if self.rows.get(x.name)]
+        return self.pick(full if full and self.chance(0.8) else found) if found else (None, None)
+
+    def about(self, what, *kinds, fits=lambda table, name: True, **more):
+        table, word = self.field(*kinds, fits=fits)
+        return table and self.edit(table, what, name=word, **more)
+
+    def new_word(self, words, taken):
+        free = [w for w in words if w not in taken]
+        return self.pick(free) if free and self.chance(0.96) else self.pick(list(taken) or words)
+
+    def new_field_name(self, table):
+        return self.new_word(FIELDS, {*table.fields, *table.ways})
+
+    def new_way(self):
+        return self.new_word(WAYS, {w for x in self.model.values() for w in (*x.fields, *x.ways)})
+
+    def new_rule(self, table):
+        return self.new_word(("first", "second", "third"), table.names) if self.chance(0.5) else ""
+
+    def unused(self, table, word):
+        """Whether nothing stops a field from going."""
+        return not (any(word in names for names in table.uniques) or any(word in fields for _, fields, _ in table.indexes)
+                    or word in (*(table.ends or ())[:2], table.named_by) or self.checked(table, word))
+
+    def checked(self, table, word):
+        return any(x == name(word) for check in table.checks for x in nodes(check))
+
+    def default(self, kind):
+        word, details = kind
+        return self.starting_value(word, tuple((c, 0) for c in details) if word == "enum" else (str(details), 0) if word == "decimal" else ())
+
+    def referenced(self, table):
+        return any(table.name in k[1] for x in self.model.values() if x is not table for k in x.fields.values() if k[0] == "row")
+
+    def rule(self, table, word=None):
+        """A check on a table, or on one field. Its rows often pass it."""
+        fields = {w: k for w, k in table.fields.items() if (w == word if word else k[0] not in ("json", "row"))}
+        if not fields:
+            return None
+        word = self.pick(fields)
+        kind = fields[word]
+        numbers = [w for w, k in table.fields.items() if k[0] in ("int", "decimal")]
+        alike = [w for w, k in table.fields.items() if w != word and k == kind]
+        roll = self.rng.random()
+        if kind[0] in ("int", "decimal") and roll < 0.3:
+            signs = "+-*" if self.simple else "+-*//"        # Postgres rounds a division, and Hemolith refuses to.
+            made = t.Arithmetic(0, 0, name(word), ((self.pick(signs), name(self.pick(numbers))),))
+            return t.Compare(0, 0, self.pick(["<", ">", "!=", ">="]), made, lit("number", self.pick(["0", "1", "-3", "10"])))
+        if roll < 0.4:
+            return t.Logic(0, 0, self.pick(["and", "or"]), (t.IsNull(0, 0, name(word), self.chance(0.5)), self.simple_rule(word, kind)))
+        if roll < 0.45:
+            return t.Not(0, 0, self.simple_rule(word, kind))
+        if alike and roll < 0.65:
+            return t.Compare(0, 0, self.pick(["<", "<=", "!=", "="]), name(word), name(self.pick(alike)))
+        return self.simple_rule(word, kind)
+
+    def simple_rule(self, word, kind):
+        if kind[0] in ("json", "row"):
+            return t.IsNull(0, 0, name(word), self.chance(0.5))
+        return t.Compare(0, 0, self.pick(["!=", "!=", ">=", ">=", "<", "="]), name(word), self.default(kind))
+
+    # One function for each kind in KINDS. None means nothing here suits it.
+
+    def make_create_table(self):
+        word = self.new_word(TABLES, self.model)
+        fields = [self.scalar_field(w) for w in self.rng.sample(FIELDS, self.pick([1, 2, 3]))]
+        if self.chance(0.6):
+            targets = self.rng.sample([*self.model, word], self.pick([1, 1, 2]) if self.model else 1)
+            fields.append(self.new_field("owner", "references", tuple((x, 0) for x in dict.fromkeys(targets)), optional=word in targets or self.chance(0.5),
+                                         inverse=self.new_way() if self.chance(0.5) else None))
+        return t.Create(0, 0, word, 0, tuple(fields), (), (), ())
+
+    def make_drop_table(self):
+        table = self.table(lambda x: not self.referenced(x)) if self.chance(0.7) else self.table()
+        return table and s.DropTable(0, 0, table.name, 0, self.chance(0.75))
+
+    def make_rename_to(self):
+        table = self.table()
+        return table and self.edit(table, "rename to", to=table.name if self.chance(0.05) else self.new_word(TABLES, self.model))
+
+    def make_add_column(self):
+        table = self.table()
+        if not table:
+            return None
+        word = self.new_field_name(table)
+        if self.chance(0.25):
+            targets = self.rng.sample(list(self.model), min(len(self.model), self.pick([1, 1, 2])))
+            loose = self.chance(0.8)
+            f = self.new_field(word, "references", tuple((x, 0) for x in targets), loose, inverse=self.new_way() if self.chance(0.5) else None,
+                               on_delete=self.pick(["cascade", "restrict", None, *(["set null"] if loose else [])]))
+        else:
+            f = replace(self.scalar_field(word), unique=self.chance(0.12))
+            kind = Shape().kind(table, f)
+            if not f.default and not f.optional and self.chance(0.7):
+                f = replace(f, default=self.default(kind))
+            if self.chance(0.25) and kind[0] != "json":
+                f = replace(f, checks=((self.simple_rule(word, kind), 0),))
+            if f.type == "enum" and self.shape.types and self.chance(0.4):
+                f = self.of_a_type(f)
+        return self.edit(table, "add column", value=f)
+
+    def of_a_type(self, f):
+        """The same field with one of the enum types that have a name."""
+        word = self.pick(self.shape.types)
+        default = f.default and lit("text", self.pick(self.shape.types[word]))
+        return replace(f, type="named", details=((word, 0),), default=default, checks=())
+
+    def make_drop_column(self):
+        easy = self.chance(0.8)
+        table, word = self.field(fits=lambda x, w: not easy or len(x.fields) > 1 and self.unused(x, w))
+        return table and self.edit(table, "drop column", name=word, sure=self.chance(0.75))
+
+    def make_rename_column(self):
+        easy = self.chance(0.85)
+        table, word = self.field(fits=lambda x, w: not easy or not self.checked(x, w))
+        return table and self.edit(table, "rename column", name=word, to=word if self.chance(0.05) else self.new_field_name(table))
+
+    def huge(self, table, word):
+        """Whether a field has a number near the limits, which is where a conversion can fail."""
+        return any(row[word] is not None and abs(int(row[word])) >= 2**53 for row in self.rows.get(table.name, ()))
+
+    def to_type(self, kind, make):
+        """Gives a field another type. `make` gives the type's word and details."""
+        easy, table = self.chance(0.9), None
+        if kind == "int" and self.chance(0.5):
+            table, word = self.field(kind, fits=self.huge)
+        if table is None:
+            table, word = self.field(kind, fits=lambda x, w: not easy or not self.checked(x, w) or self.chance(0.3))
+        return table and self.edit(table, "type", name=word, value=self.new_field(word, *make(table, word)))
+
+    def places(self, choices="0122346"):
+        return "decimal", (self.pick([*choices, "11", "28"]), 0)
+
+    def make_int_to_decimal(self):
+        return self.to_type("int", lambda x, w: self.places("0369" if self.huge(x, w) else "0122346"))
+
+    def make_int_to_float(self):
+        return self.to_type("int", lambda x, w: ("float", ()))
+
+    def make_decimal_to_int(self):
+        return self.to_type("decimal", lambda x, w: ("int", ()))
+
+    def make_decimal_to_decimal(self):
+        return self.to_type("decimal", lambda x, w: self.places())
+
+    def make_enum_to_enum(self):
+        def choices(table, word):
+            if self.shape.types and self.chance(0.3):
+                return "named", ((self.pick(self.shape.types), 0),)
+            old = list(table.fields[word][1])
+            new = self.rng.sample(old, len(old) - (len(old) > 1 and self.chance(0.4))) + (["new"] if self.chance(0.3) and "new" not in old else [])
+            return "enum", tuple((c, 0) for c in new)
+        return self.to_type("enum", choices)
+
+    def make_reference_to_reference(self):
+        def targets(table, word):
+            old = table.fields[word][1]
+            new = [x for x in self.model if (x in old) != self.chance(0.3)] or [self.pick(self.model)]
+            return "references", tuple((x, 0) for x in self.rng.sample(new, len(new)))
+        return self.to_type("row", targets)
+
+    def make_a_type_to_itself(self):
+        return self.to_type(self.pick(["int", "text", "float", "date", "json", "boolean", "bytes", "time", "timestamp"]), lambda x, w: x.fields[w])
+
+    def make_any_other_type(self):
+        def other(table, word):
+            old = table.fields[word][0]
+            return self.pick([k for k in ("int", "text", "float", "date", "json", "boolean") if k != old and (old, k) not in CONVERTS]), ()
+        return self.to_type(self.pick(["int", "text", "float", "date", "json", "boolean", "decimal", "enum", "row"]), other)
+
+    def make_set_default(self):
+        table, word = self.field()
+        if not table:
+            return None
+        kind = table.fields[word]
+        easy = kind[0] != "row" and self.chance(0.92)
+        return self.edit(table, "set default", name=word, value=self.default(kind) if easy else lit("text", "no such thing"))
+
+    def make_drop_default(self):
+        return self.about("drop default", fits=lambda x, w: w in x.defaults or self.chance(0.1))
+
+    def make_set_optional(self):
+        return self.about("set optional", fits=lambda x, w: w not in x.optional and (w not in (x.ends or ()) or self.chance(0.1)))
+
+    def make_drop_optional(self):
+        return self.about("drop optional", fits=lambda x, w: w in x.optional)
+
+    def make_set_on_delete(self):
+        return self.about("set on delete", "row", to=self.pick(["cascade", "restrict", "set null"]))
+
+    def make_set_inverse(self):
+        return self.about("set inverse", "row", to=self.new_way())
+
+    def make_drop_inverse(self):
+        return self.about("drop inverse", "row", fits=lambda x, w: w in x.back or self.chance(0.2))
+
+    def make_set_inverse_of_a_pair(self):
+        table = self.table(lambda x: x.ends and (x.ends[2] or self.chance(0.1)))
+        return table and self.edit(table, "set inverse", to=self.new_way())
+
+    def make_drop_inverse_of_a_pair(self):
+        table = self.table(lambda x: x.ends and (x.ends[2] or self.chance(0.1)))
+        return table and self.edit(table, "drop inverse")
+
+    def own_choice(self, what, **more):
+        """A change to a field's own choices. `more` picks each part from the choices there are."""
+        table, word = self.field("enum", fits=lambda x, w: w not in x.enums or self.chance(0.1))
+        return table and self.edit(table, what, name=word, **{k: pick(table.fields[word][1]) for k, pick in more.items()})
+
+    def new_choice(self, old):
+        return self.new_word(("new", "lost", "it's", "a", "open"), old)
+
+    def make_add_value(self):
+        return self.own_choice("add value", to=self.new_choice)
+
+    def make_rename_value(self):
+        return self.own_choice("rename value", choice=self.pick, to=self.new_choice)
+
+    def make_drop_value(self):
+        return self.own_choice("drop value", choice=self.pick)
+
+    def type_choice(self, what, **more):
+        if not self.shape.types:
+            return None
+        word = self.pick(self.shape.types)
+        return s.AlterType(0, 0, word, 0, s.Edit(0, 0, what, **{k: pick(self.shape.types[word]) for k, pick in more.items()}))
+
+    def make_alter_type_add_value(self):
+        return self.type_choice("add value", to=self.new_choice)
+
+    def make_alter_type_rename_value(self):
+        return self.type_choice("rename value", choice=self.pick, to=self.new_choice)
+
+    def make_alter_type_drop_value(self):
+        return self.type_choice("drop value", choice=self.pick)
+
+    def make_alter_type_rename_to(self):
+        return self.type_choice("rename to", to=lambda old: self.new_word(("Stage", "Grade", "Mood", "Step"), self.shape.types))
+
+    def make_create_type(self):
+        return s.CreateType(0, 0, self.new_word(("Stage", "Grade", "Mood", "Step"), self.shape.types), 0,
+                            tuple((c, 0) for c in self.rng.sample(["open", "paid", "done", "a", "b"], self.pick([1, 2, 3]))))
+
+    def make_drop_type(self):
+        spare = [x for x in self.shape.types if not any(x in table.enums.values() for table in self.model.values())]
+        return s.DropType(0, 0, self.pick(spare if spare and self.chance(0.8) else self.shape.types), 0) if self.shape.types else None
+
+    def make_add_unique(self):
+        table = self.table()
+        if not table:
+            return None
+        able = [w for w, k in table.fields.items() if k[0] != "json"] or list(table.fields)
+        both = table.ends and table.ends[2] and self.chance(0.5)
+        names = table.ends[:2] if both else self.rng.sample(able, min(len(able), self.pick([1, 1, 2])))
+        return self.edit(table, "add unique", name=self.new_rule(table), names=tuple(names))
+
+    def make_add_check(self):
+        table = self.table()
+        rule = table and self.rule(table)
+        return rule and self.edit(table, "add check", name=self.new_rule(table), value=rule)
+
+    def make_drop_unique(self):
+        table = self.table(lambda x: x.uniques)
+        if table:
+            names = self.pick(table.uniques)
+            return self.edit(table, "drop unique", names=tuple(self.rng.sample(names, len(names))))
+
+    def make_drop_check(self):
+        table = self.table(lambda x: x.checks)
+        return table and self.edit(table, "drop check", value=self.pick(table.checks))
+
+    def make_drop_constraint(self):
+        table = self.table(lambda x: x.names)
+        return table and self.edit(table, "drop constraint", name=self.pick(table.names))
+
+    def add_ends(self, both):
+        """Any two references will do, as long as they're required and point at one table each. Most tables don't have two."""
+        def able(table):
+            return [w for w, k in table.fields.items() if k[0] == "row" and len(k[1]) == 1 and w not in table.optional
+                    and not (both and w in table.back)]
+        table = self.table(lambda x: len(able(x)) > 1 and (not x.ends or self.chance(0.05)))
+        if table:
+            a, b = self.rng.sample(able(table), 2)
+            return self.edit(table, "add ends", value=t.NewEnds(a, b, both, self.new_way() if both and self.chance(0.6) else None, 0, 0))
+
+    def make_add_from(self):
+        return self.add_ends(False)
+
+    def make_add_between(self):
+        """Two links between the same rows in opposite orders only clash if there's a unique rule, so this looks for some."""
+        def swapped(table):
+            ends = [w for w, k in table.fields.items() if k[0] == "row" and len(k[1]) == 1 and w not in table.optional]
+            rows = self.rows.get(table.name, ())
+            pairs = [(a, b) for a in ends for b in ends if a < b and table.fields[a] == table.fields[b]
+                     and {(row[a], row[b]) for row in rows if row[a] != row[b]} & {(row[b], row[a]) for row in rows}]
+            return pairs[0] if pairs and not (table.ends and table.ends[2]) else None
+        table = self.chance(0.7) and self.table(swapped)
+        if not table:
+            return self.add_ends(True)
+        steps = [self.edit(table, "drop ends", value=t.NewEnds(*table.ends, None, 0, 0))] if table.ends else []
+        steps += [self.edit(table, "drop inverse", name=w) for w in swapped(table) if w in table.back]
+        steps += [self.edit(table, "add unique", names=swapped(table))] if not any(set(names) == set(swapped(table)) for names in table.uniques) else []
+        new, *self.next = *steps, self.edit(table, "add ends", value=t.NewEnds(*swapped(table), True, None, 0, 0))
+        return new
+
+    def drop_ends(self, both):
+        table = self.table(lambda x: x.ends and x.ends[2] == both)
+        if table:
+            a, b, _ = table.ends
+            if self.chance(0.5 if both else 0.1):       # A pair is the same in either order, and a direction isn't.
+                a, b = b, a
+            return self.edit(table, "drop ends", value=t.NewEnds(a, b, both, None, 0, 0))
+
+    def make_drop_from(self):
+        return self.drop_ends(False)
+
+    def make_drop_between(self):
+        return self.drop_ends(True)
+
+    def make_add_named_by(self):
+        return self.about("add named by", fits=lambda x, w: (not x.named_by or self.chance(0.1)) and (x.fields[w][0] != "json" or self.chance(0.1)))
+
+    def make_drop_named_by(self):
+        return self.about("drop named by", fits=lambda x, w: w == x.named_by)
+
+    def index_fields(self, table):
+        able = [w for w, k in table.fields.items() if k[0] != "json"] or list(table.fields)
+        fields = tuple(self.rng.sample(able, self.rng.randint(1, min(3, len(able)))))
+        return fields, tuple(f for f in fields if self.chance(0.4))
+
+    def make_create_index(self):
+        table = self.table()
+        if table:
+            word = self.new_word(("quick", "slow", "even"), {i[0] for x in self.model.values() for i in x.indexes if i[0]}) if self.chance(0.6) else None
+            return t.CreateIndex(0, 0, word, 0, table.name, 0, *self.index_fields(table))
+
+    def make_drop_index(self):
+        table = self.table(lambda x: x.indexes)
+        if table:
+            word, fields, down = self.pick(table.indexes)
+            return s.DropIndex(0, 0, word, None, (), ()) if word and self.chance(0.6) else s.DropIndex(0, 0, None, table.name, fields, down)
