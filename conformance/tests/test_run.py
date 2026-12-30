@@ -25,7 +25,7 @@ def runner(*args, folder=SAMPLE):
 
 def liar(name, *args):
     # Only the lie that never replies needs a short wait. A busy computer can take two seconds to start Python.
-    wait = "2" if name == "hang" else "60"
+    wait = "2" if name in ("hang", "skip-a-line") else "60"      # Neither ever replies.
     done = subprocess.run([sys.executable, str(HERE.parent / "run.py"), "--folder", str(SAMPLE), "--timeout", wait,
                            "--target", f"{sys.executable} {HERE / 'liar.py'} {name}", *args],
                           capture_output=True, text=True)
@@ -77,7 +77,7 @@ class Lies(unittest.TestCase):
         "nothing-is-saved": ("One change and a total", "800"),
         "crash": ("Scanned parcels count once", "stopped"),
         "hang": ("Scanned parcels count once", "2 seconds"),
-        "skip-a-line": ("Scanned parcels count once", ""),
+        "skip-a-line": ("Scanned parcels count once", "2 seconds"),
         "say-it-twice": ("Scanned parcels count once", ""),
         "not-json": ("Scanned parcels count once", "JSON"),
         "not-built": ("Scanned parcels count once", "not built"),

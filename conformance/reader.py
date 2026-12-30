@@ -306,7 +306,7 @@ class Reader:
             if done:
                 raise BadQuestion("One --- ask has two results.")
             self.refusal(step, rest, body)
-        elif word == "changed" and re.fullmatch(r"\d+", rest, re.ASCII):
+        elif word == "changed" and re.fullmatch(r"\d{1,9}", rest, re.ASCII):
             if step.code or step.changed is not None:
                 raise BadQuestion("--- changed is here twice, or it follows a refusal.")
             step.changed = int(rest)
@@ -339,7 +339,7 @@ class Reader:
                     groups.append([])
                     takes.append(None)
                 continue
-            take = re.fullmatch(r"take (\d+)", line, re.ASCII)
+            take = re.fullmatch(r"take (\d{1,9})", line, re.ASCII)
             if take and order == "tied" and not groups[-1] and takes[-1] is None:
                 takes[-1] = int(take[1])
                 continue
@@ -388,7 +388,7 @@ class Reader:
             raise BadQuestion(f"There's no error code called {code!r}.")
         step.code = code
         for line in filter(None, map(str.strip, body)):
-            blocked = re.fullmatch(r"blocked by (\w+)\.(\w+) (\d+)", line, re.ASCII)
+            blocked = re.fullmatch(r"blocked by (\w+)\.(\w+) (\d{1,9})", line, re.ASCII)
             if line.startswith("mentions "):
                 step.mentions.append(line[9:].strip())
             elif blocked:

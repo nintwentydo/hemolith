@@ -36,8 +36,11 @@ def key(type, value):
     """Something equal only for values that are exactly the same. 1, 1.0, "1" and true all differ,
     except that a float column can say 5 or 5.0."""
     name, items = split_type(type) if type else ("", [])
-    if name == "float" and isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e309:
-        return "number", repr(float(value))
+    if name == "float" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return "number", repr(float(value))
+        except OverflowError:       # A whole number too big for any float, so it matches nothing.
+            return "too big", value
     if name == "list" and isinstance(value, list):
         if len(items) == 1:
             return "list", tuple(key(items[0], v) for v in value)

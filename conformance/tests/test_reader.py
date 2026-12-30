@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from conformance.compare import Loose, problem, rows_fit
+from conformance.compare import Loose, difference, key, problem, rows_fit
 from conformance.reader import known_codes, known_readings
 from conformance.tests.test_run import runner
 
@@ -180,6 +180,13 @@ class Lists(unittest.TestCase):
         self.assertTrue(rows_fit(types, loose, [[[1, 2]], [[2, 1]]]))
         self.assertTrue(rows_fit(types, loose, [[[1, 2]], [[1, 2]]]))
         self.assertFalse(rows_fit(types, loose, [[[2, 1]], [[2, 1]]]))
+
+    def test_a_number_too_big_for_a_float_only_fails_to_match(self):
+        for huge in (10**400, -10**400):
+            reply = {"columns": [["f", "float"], ["l", "list(float)"]], "rows": [[huge, [huge]]], "changed": 0}
+            columns = [("f", "float"), ("l", "list(float)")]
+            self.assertTrue(difference(columns, Loose.in_order([[1.0, [1.0]]]), reply))
+        self.assertEqual(key("float", 5), key("float", 5.0))
 
     def test_ties(self):
         loose = Loose((((([1]), ([2]), ([2])), 2),))
