@@ -139,6 +139,9 @@ priv fn reference_only(mut p: Parser, option: str) -> Stop {
     let token = peek(p)
     let last = look(p, 1)
     let span = if token.word == .On && last.word == .Delete { joined(span_of(token), span_of(last)) } else { span_of(token) }
+    if token.word == .On && last.word == .Update {
+        return stop(mut p, .NotSupported, joined(span_of(token), span_of(last)), "Hemolith can't change a field by itself when its row changes. Set it in each update.", .None)
+    }
     if token.word == .On && last.word != .Delete { return bad_on_field(mut p) }
     stop(mut p, .BadFieldOption, span, "Only a field that references a table can have $option.", .None)
 }
@@ -217,7 +220,8 @@ priv fn bad_on(mut p: Parser) -> Stop {
         // Take in what it asks for as well, so that all of it can go.
         let next = look(p, 1)
         let text = lower(p, next)
-        let last = if text == "set" || text == "no" { look(p, 2) } else if text == "cascade" || text == "restrict" { next } else { token }
+        let two_words = (text == "set" || text == "no") && look(p, 2).kind == .Word
+        let last = if two_words { look(p, 2) } else if text == "cascade" || text == "restrict" { next } else { token }
         let span = joined(span_of(previous(p)), span_of(last))
         return stop(mut p, .NotSupported, span, "A row's ID never changes, so there's no on update. Leave it out.", .Some(""))
     }
@@ -660,9 +664,10 @@ priv fn bad_add(mut p: Parser) -> Stop {
     let token = peek(p)
     if is_plain_name(token) {
         let text = shown(p, token)
-        // In MySQL, `add index a` isn't a field.
-        let is_index = lower(p, token) == "index" || lower(p, token) == "key"
-        return stop(mut p, .Expected, span_of(token), "To add a field, write column before its name.", if is_index { .None } else { .Some("column $text") })
+        // Two other words might not be a field and its type. MySQL has `add index a` and `add partition a`.
+        let next = look(p, 1).word
+        let is_sure = next is .Text | .Boolean | .Bytes | .Json | .Enum | .Int | .Decimal | .Float | .Date | .Time | .Timestamp | .References
+        return stop(mut p, .Expected, span_of(token), "To add a field, write column before its name.", if is_sure { .Some("column $text") } else { .None })
     }
     unexpected(mut p, "column, unique, check, constraint, from, between or named by", [])
 }

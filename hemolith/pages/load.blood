@@ -1,0 +1,212 @@
+/// Building a whole tree at once, from entries that are already in order.
+namespace hemolith.pages
+
+/// Builds a tree from entries in key order, which is much faster than putting them one at a time.
+///
+/// Pages come out as they're finished, so what's being loaded can be bigger than memory. Write them to the file as they come.
+/// Then give the tree to a write with `Write.adopt`. If the load is given up partway, call `abandon`.
+pub struct Loader {
+    priv number: u64,
+    /// How many bytes of a page to fill.
+    priv limit: u64,
+    priv entries: u64,
+    priv last: Vec<u8>,
+    /// The page being filled at each level, from the leaves up.
+    priv levels: Vec<Filling>,
+    priv pages: Bits,
+    /// Something failed partway through an entry, so what's here can't be trusted any more.
+    priv stopped: bool,
+}
+
+priv struct Filling {
+    run: Run,
+    fit: Fit,
+    /// The key that will lead to this page from the level above.
+    low: Vec<u8>,
+}
+
+/// A tree that a `Loader` built.
+pub struct Loaded { priv number: u64, priv root: Root, priv pages: Bits }
+
+/// Starts a load for this write. `fill` is how full to make each page, from 50 to 100 percent. Full pages take the least
+/// space, and leaving some room helps if entries will be added in between later.
+pub fn Write.loader<S>(w: Write<S>, fill: u64) -> Loader {
+    Loader { number: w.number, limit: START + (PAGE - START) * std.num.clamp(fill, 50, 100) / 100, entries: 0, last: [], levels: [], pages: Bits.new(), stopped: false }
+}
+
+/// Adds an entry. Its key has to come after the last one's, or this fails with `Error.OutOfOrder` and nothing changes.
+///
+/// Any finished pages are added to `out`, and have to be in the file before anyone reads the tree.
+///
+/// A key or value that's refused changes nothing, and the load can carry on. After any other error every call fails with
+/// `Error.WriteStopped`, and all that's left is to call `abandon`.
+pub fn Loader.add(mut l: Loader, mut space: Space, key: [u8], value: [u8], mut out: Vec<NewPage>) fails { Error } {
+    if l.stopped { fail Error.WriteStopped }
+    if key.len() > MAX_KEY { fail Error.KeyTooLong { len: key.len() } }
+    if value.len() > MAX_VALUE { fail Error.ValueTooLong { len: value.len() } }
+    if l.entries > 0 && !(std.bytes.cmp(l.last, key) is .Less) { fail Error.OutOfOrder { at: l.entries } }
+    l.stopped = true
+    let long = is_long(key.len(), value.len())
+    let stub: Vec<u8> = []
+    if long { push_long(load_pieces(mut l, mut space, value, mut out)?, mut stub) }
+    let low: Vec<u8> = if l.entries == 0 { cut_key(key).to_vec() } else { separator(l.last, key).to_vec() }
+    let val: [u8] = if long { stub.view_of() } else { value }
+    fill_level(mut l, mut space, 0, low, key, val, long, mut out)?
+    l.last.clear()
+    l.last.push_bytes(key)
+    l.entries += 1
+    l.stopped = false
+}
+
+/// Finishes the tree. The last pages are added to `out`. If it fails, the load is gone and its page numbers are given back.
+pub fn Loader.finish(move l: Loader, mut space: Space, mut out: Vec<NewPage>) -> Loaded fails { Error } {
+    let root = try { if l.stopped { fail Error.WriteStopped }; finish_levels(mut l, mut space, mut out)? } catch { e => { l.abandon(mut space); fail e } }
+    Loaded { number: l.number, root, pages: std.mem.replace(mut l.pages, Bits.new()) }
+}
+
+/// Gives back the page numbers of a load that won't be used.
+pub fn Loader.abandon(mut l: Loader, mut space: Space) {
+    free_pages(mut space, l.pages)
+    l.pages = Bits.new()
+    l.stopped = true
+}
+
+/// Gives back the page numbers of a loaded tree that no write will take.
+pub fn Loaded.abandon(move l: Loaded, mut space: Space) { free_pages(mut space, l.pages) }
+
+priv fn free_pages(mut space: Space, pages: Bits) { for n in pages_in(pages, .None) { free_page(mut space, n.to_u32()) } }
+
+priv fn finish_levels(mut l: Loader, mut space: Space, mut out: Vec<NewPage>) -> Root fails { Error } {
+    if l.entries == 0 { return EMPTY }
+    let i: u64 = 0
+    while true {
+        let n = l.levels[i].run.len()
+        let low = l.levels[i].low.clone()
+        let at = finish_page(mut l, mut space, i, n, mut out)?
+        if i + 1 == l.levels.len() { return Root { at, level: i.to_u8(), entries: l.entries } }
+        let word: Vec<u8> = []
+        word.push_u64_le(word_of(at))
+        i += 1
+        fill_level(mut l, mut space, i, low, low, word, false, mut out)?
+    }
+    EMPTY
+}
+
+/// Adds an entry to the page being filled at a level. If it doesn't fit, that page is finished, and the level above is told.
+priv fn fill_level(mut l: Loader, mut space: Space, level: u64, low: [u8], key: [u8], val: [u8], long: bool, mut out: Vec<NewPage>) fails { Error } {
+    if level == l.levels.len() { l.levels.push(Filling { run: Run.new(), fit: NOTHING, low: low.to_vec() }) }
+    let n = l.levels[level].run.len()
+    l.levels[level].run.push(key, val, long)
+    let fit = l.levels[level].fit.with(l.levels[level].run, n)
+    if fit.size() <= l.limit { l.levels[level].fit = fit; return }
+    // It goes on a page of its own. Two of the biggest entries always fit in half a page, so this never leaves one empty.
+    let at = finish_page(mut l, mut space, level, n, mut out)?
+    let before = std.mem.replace(mut l.levels[level].low, low.to_vec())
+    l.levels[level].run.clear()
+    l.levels[level].run.push(key, val, long)
+    l.levels[level].fit = NOTHING.with(l.levels[level].run, 0)
+    let word: Vec<u8> = []
+    word.push_u64_le(word_of(at))
+    fill_level(mut l, mut space, level + 1, before, before, word, false, mut out)?
+}
+
+/// Lays out the first `n` entries at a level as a page.
+priv fn finish_page(mut l: Loader, mut space: Space, level: u64, n: u64, mut out: Vec<NewPage>) -> PageRef fails { Error } {
+    let b = Vec.with_capacity<u8>(PAGE)
+    l.levels[level].run.lay_out(0, n, l.levels[level].fit, level, l.number, mut b)
+    emit(mut l, mut space, b, mut out)?
+}
+
+/// Gives a finished page its number and checksum.
+priv fn emit(mut l: Loader, mut space: Space, b: Vec<u8>, mut out: Vec<NewPage>) -> PageRef fails { Error } {
+    let number: Vec<u32> = []
+    take_pages(mut space, 1, mut number)?
+    let _ = l.pages.add(number[0].to_u64())
+    // As in `seal`: a mistake has to be found before the page gets a checksum.
+    if !is_whole(Plain { bytes: b }) { fail damaged(number[0]) }
+    let at = PageRef { page: number[0], sum: checksum(b) }
+    let .Some(words) = PageWords.from_bytes(b) else { fail damaged(at.page) }
+    out.push(NewPage { at, words })
+    at
+}
+
+priv fn load_pieces(mut l: Loader, mut space: Space, value: [u8], mut out: Vec<NewPage>) -> LongValue fails { Error } {
+    let n = pieces_for(value.len())
+    let list = long_page(LIST, n, l.number)
+    let first = PageRef { page: 0, sum: 0 }
+    for i in 0u64..n {
+        let from = i * PER_PIECE
+        let to = std.num.min(from + PER_PIECE, value.len())
+        let b = long_page(PIECE, to - from, l.number)
+        b.push_bytes(value[from..to])
+        b.resize_u8(PAGE, 0)
+        first = emit(mut l, mut space, b, mut out)?
+        list.push_u64_le(word_of(first))
+    }
+    if n > 1 {
+        list.resize_u8(PAGE, 0)
+        first = emit(mut l, mut space, list, mut out)?
+    }
+    LongValue { len: value.len(), at: first, born: l.number }
+}
+
+/// Makes a loaded tree the tree called `tree`, in place of whatever was there. The load has to be one this write started, and
+/// its pages have to be readable by now.
+///
+/// Its page numbers belong to this write from now on, even if this fails. If it was loaded for another write, that's
+/// `Error.OtherWritesLoad`, nothing else changes, and the numbers are given back by `seal` or `abandon`.
+pub fn Write.adopt<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64, move loaded: Loaded) needs { std.sys.Fs } fails { Error } {
+    if loaded.number != w.number { w.refused.add_all(loaded.pages); fail Error.OtherWritesLoad }
+    // From here on the pages are this write's, and `seal` or `abandon` deals with them.
+    w.loaded.add_all(loaded.pages)
+    w.clear(tree)?
+    let t = open_tree(mut w, tree)?
+    w.trees[t].now = loaded.root
+}
+
+/// Empties a tree. It reads every page of it, to find out when each was made. A tree that leads to the same page twice is
+/// damaged, and following it anyway could take forever.
+pub fn Write.clear<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64) needs { std.sys.Fs } fails { Error } {
+    if w.stopped { fail Error.WriteStopped }
+    w.stopped = true
+    let t = open_tree(mut w, tree)?
+    let root = w.trees[t].now
+    let todo: Vec<(PageRef, u8)> = []
+    if root.entries > 0 { todo.push((root.at, root.level)) }
+    let below: Vec<PageRef> = []
+    let longs: Vec<LongValue> = []
+    let seen = Bits.new()
+    while todo.try_pop() is .Some(next) {
+        let (at, level) = next
+        if !is_new(mut seen, at) { fail damaged(at.page) }
+        let ok = false
+        let born: u64 = 0
+        below.clear()
+        longs.clear()
+        if at.page == 0 {
+            if source_of(w).draft(at) is .Some(p) { ok = pointers_in(p, level, mut below, mut longs) }
+        } else {
+            read(w.s, at) { p => below.clear(); longs.clear(); born = p.u64(8) ?? std.u64.MAX; ok = pointers_in(p, level, mut below, mut longs) }?
+        }
+        if !ok || born > w.number { fail damaged(source_of(w).name(at)) }
+        let_go(mut w, at, born)
+        for to in below { todo.push((to, level - 1)) }
+        for v in longs {
+            let had = w.replaced.len()
+            let_go_value(mut w, v)?
+            for i in had..w.replaced.len() { if !seen.add(w.replaced[i].page.to_u64()) { fail damaged(w.replaced[i].page) } }
+        }
+    }
+    w.trees[t].now = EMPTY
+    w.stopped = false
+}
+
+/// Whether this page hasn't come up before. A write's own pages have no number, and only ever one pointer to them.
+priv fn is_new(mut seen: Bits, at: PageRef) -> bool { at.page == 0 || seen.add(at.page.to_u64()) }
+
+/// Drops a write that was given a loaded tree, whether or not it took it, and gives back the load's page numbers. A write that
+/// wasn't can just be dropped.
+pub fn Write.abandon<S>(move w: Write<S>, mut space: Space) {
+    free_pages(mut space, w.loaded)
+    free_pages(mut space, w.refused)
+}
