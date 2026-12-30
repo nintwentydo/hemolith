@@ -11,6 +11,8 @@ priv enum FileError {
     Missing { entry: u64 }
     CutShort { entry: u64 }
     Other { entry: u64 }
+    /// The other file, which says which rows pass.
+    NoAnswer { row: u64 }
 }
 
 /// Entries in key order, one straight after the other: the key's length in one byte, the key, then the
@@ -140,9 +142,12 @@ priv enum Answer { Hits(Vec<hemolith.search.Hit>), Rows(Vec<u64>), Scores(Vec<Op
 
 priv fn ask(what: Ask, search: hemolith.search.Search, kind: hemolith.search.Match) -> Answer needs { hemolith.search.TextIndex } fails { hemolith.search.Error, hemolith.search.ReadFailed } {
     match what {
-        .Best => .Hits(hemolith.search.find_best(search, kind, 5, hemolith.search.AllRows {})?),
-        .BestOfSome => .Hits(hemolith.search.find_best(search, kind, 5, some_rows())?),
-        .Rows => .Rows(hemolith.search.find_rows(search, kind, hemolith.search.AllRows {})?),
+        .Best => .Hits(hemolith.search.find_best(search, kind, 5, hemolith.search.every_row)?),
+        .BestOfSome => {
+            let some = some_rows()
+            .Hits(hemolith.search.find_best(search, kind, 5) { rows, mut out => answer_only(some, rows, mut out) }?)
+        },
+        .Rows => .Rows(hemolith.search.find_rows(search, kind, hemolith.search.every_row)?),
         .Scores => .Scores(hemolith.search.score_rows(search, kind, [3, 7, 1_200, 9_999])?),
     }
 }
@@ -246,5 +251,102 @@ test "a file that's missing or cut short gives its own error, never a partial an
         assert failed_partway > 200
         assert failed_in_a_list > 20
         assert not_needed > 100
+    }
+}
+
+/// Which rows pass, from a file with one byte for each row: 1 if it does.
+priv struct RowFile {
+    path: str
+    reads: std.cell.Cell<u64>
+    /// The first row asked about that's at or after `watch_from`.
+    watch_from: u64
+    seen: std.cell.Cell<Option<u64>>
+}
+
+/// A filter that reads. It keeps its own error in `why`, as a [[hemolith.search.TextIndex]] layer does.
+priv fn RowFile.answer(x: RowFile, why: std.cell.Cell<Option<FileError>>, rows: [u64], mut out: Vec<bool>) -> Result<(), hemolith.search.ReadFailed> needs { std.sys.Fs } {
+    for row in rows {
+        if row >= x.watch_from && x.seen.get() is .None { x.seen.set(.Some(row)) }
+        let byte = try { read_part(x.path, row, 1)? } catch {
+            std.sys.IoError { .. } => {
+                why.set(.Some(FileError.NoAnswer { row }))
+                return .Err(hemolith.search.ReadFailed {})
+            },
+        }
+        x.reads.set(x.reads.get() + 1)
+        out.push(byte[0] == 1)
+    }
+    .Ok(())
+}
+
+/// Finds the best 5 rows, or every row, with both the index and the filter in files.
+priv fn ask_files(x: FileIndex, passing: RowFile, best: bool, search: hemolith.search.Search, kind: hemolith.search.Match) -> Answer needs { std.sys.Fs } fails { hemolith.search.Error, FileError } {
+    let why: std.cell.Cell<Option<FileError>> = std.cell.Cell.new(.None)
+    try {
+        provide { hemolith.search.TextIndex.InFile(x, why) } {
+            if best {
+                .Hits(hemolith.search.find_best(search, kind, 5) { rows, mut out => passing.answer(why, rows, mut out) }?)
+            } else {
+                .Rows(hemolith.search.find_rows(search, kind) { rows, mut out => passing.answer(why, rows, mut out) }?)
+            }
+        }
+    } catch {
+        hemolith.search.ReadFailed {} => if why.get() is .Some(e) { fail e } else { fail hemolith.search.Error { kind: .DamagedIndex } },
+        _ => ?,
+    }
+}
+
+test "a filter that can't read its file gives its own error, never a shorter list" {
+    let index = some_index()?
+    // Half of the 10 rows with `rare` pass, which is just enough for the best 5.
+    let passes = [if row % 4 == 3 { 0u8 } else { 1 } for row in 0u64..1_500]
+    provide { std.sys.MemFs } {
+        let file = FileIndex.write("/index", index.entries())?
+        let passing = RowFile { path: "/passing", reads: std.cell.Cell.new(0), watch_from: 0, seen: std.cell.Cell.new(.None) }
+        let searches = [hemolith.search.read_search("the common rare")?, hemolith.search.read_search("rare w7 other")?, hemolith.search.read_search("common")?]
+        let failed_partway: u64 = 0
+        let not_needed: u64 = 0
+        // The first round has no file. After that, each round loses the answers from another row on.
+        for round in 0u64..31 {
+            let lost = if round == 0 { 0 } else { (round - 1) * 50 + round }
+            passing.watch_from = lost
+            for search in searches {
+                for kind in [hemolith.search.Match.AnyWord, .EveryWord] {
+                    for best in [true, false] {
+                        // With the whole file, see which lost row the filter would be asked about first.
+                        std.sys.Fs.write("/passing", passes)?
+                        passing.seen.set(.None)
+                        let answer = ask_files(file, passing, best, search, kind)?
+                        let first_lost = passing.seen.get()
+                        let same = try {
+                            provide { hemolith.search.TextIndex.InMemory(index) } {
+                                if best {
+                                    Answer.Hits(hemolith.search.find_best(search, kind, 5) { rows, mut out => for row in rows { out.push(row % 4 != 3) }; .Ok(()) }?)
+                                } else {
+                                    Answer.Rows(hemolith.search.find_rows(search, kind) { rows, mut out => for row in rows { out.push(row % 4 != 3) }; .Ok(()) }?)
+                                }
+                            }
+                        } catch { hemolith.search.ReadFailed {} => .Rows([]), _ => ? }
+                        assert answer == same
+
+                        if round == 0 { std.sys.Fs.remove("/passing")? } else { std.sys.Fs.write("/passing", passes[0..lost].to_vec())? }
+                        passing.reads.set(0)
+                        let ended: Result<Answer, FileError> = try { .Ok(ask_files(file, passing, best, search, kind)?) } catch {
+                            hemolith.search.Error { kind: found, row } => fail hemolith.search.Error { kind: found, row },
+                            e => .Err(e),
+                        }
+                        if first_lost is .Some(row) {
+                            assert ended == .Err(.NoAnswer { row })
+                            if passing.reads.get() > 0 { failed_partway += 1 }
+                        } else {
+                            assert ended == .Ok(answer.clone())
+                            not_needed += 1
+                        }
+                    }
+                }
+            }
+        }
+        assert failed_partway > 200
+        assert not_needed > 10
     }
 }

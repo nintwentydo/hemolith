@@ -36,19 +36,42 @@ priv fn bench_text(input: str) needs { std.sys.Stdio } fails { std.sys.IoError, 
     for (kind, name) in [(hemolith.search.Match.AnyWord, "any word"), (.EveryWord, "every word")] {
         for limit in [1u64, 10, 100, std.u64.MAX] {
             let best = if limit == std.u64.MAX { "all" } else { "$limit" }
-            provide { hemolith.search.TextIndex.InMemory(index) } { time_searches(searches, kind, limit, "$name, best $best")? }
-            provide { hemolith.search.TextIndex.Arrays(plain) } { time_searches(searches, kind, limit, "$name, best $best, from plain arrays")? }
+            provide { hemolith.search.TextIndex.InMemory(index) } { time_searches(searches, kind, limit, "$name, best $best", hemolith.search.every_row)? }
+            provide { hemolith.search.TextIndex.Arrays(plain) } { time_searches(searches, kind, limit, "$name, best $best, from plain arrays", hemolith.search.every_row)? }
         }
     }
 }
 
-priv fn time_searches(searches: [hemolith.search.Search], kind: hemolith.search.Match, limit: u64, name: str) needs { std.sys.Stdio, hemolith.search.TextIndex } fails { std.sys.IoError, hemolith.search.Error, hemolith.search.ReadFailed } {
+/// Times the best 10 with no filter, and with one that passes 1 row in 100. The input is the same as for
+/// [[bench_text]]. It takes seconds, so two versions can be timed in turn.
+priv fn bench_filter(input: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error, hemolith.search.ReadFailed } {
+    let lines = input.lines()
+    let count = std.num.parse_u64(lines[0])?
+    let changes: Vec<hemolith.search.Change> = []
+    for n in 0..count {
+        for c in hemolith.search.index_changes(n, .None, .Some(hemolith.search.count_words(lines[1 + n]))) { changes.push(c.clone()) }
+    }
+    let index = hemolith.search.MemoryIndex.new()
+    index.apply(move changes)?
+    let searches = [hemolith.search.read_search(line)? for line in lines[1 + count..lines.len()]]
+    provide { hemolith.search.TextIndex.InMemory(index) } {
+        for (kind, name) in [(hemolith.search.Match.AnyWord, "any word"), (.EveryWord, "every word")] {
+            time_searches(searches, kind, 10, "$name, no filter", hemolith.search.every_row)?
+            time_searches(searches, kind, 10, "$name, 1 row in 100 passes") { rows, mut out =>
+                for row in rows { out.push(row % 100 == 0) }
+                .Ok(())
+            }?
+        }
+    }
+}
+
+priv fn time_searches(searches: [hemolith.search.Search], kind: hemolith.search.Match, limit: u64, name: str, passes: ([u64], mut Vec<bool>) -> Result<(), hemolith.search.ReadFailed>) needs { std.sys.Stdio, hemolith.search.TextIndex } fails { std.sys.IoError, hemolith.search.Error, hemolith.search.ReadFailed } {
     let times: Vec<u64> = []
     let found: u64 = 0
     for round in 0u64..4 {
         for s in searches {
             let start = std.perf.now_ns()
-            found += hemolith.search.find_best(s, kind, limit, hemolith.search.AllRows {})?.len()
+            found += hemolith.search.find_best(s, kind, limit, passes)?.len()
             // The first round only warms up.
             if round > 0 { times.push(std.perf.now_ns() - start) }
         }
@@ -60,13 +83,19 @@ priv fn time_searches(searches: [hemolith.search.Search], kind: hemolith.search.
     // Reading is counted apart from the timing.
     let counting = Counting { listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0) }
     let all: u64 = 0
+    let asked: u64 = 0
     for s in searches {
-        let _ = provide { hemolith.search.TextIndex.Counted(counting) } { hemolith.search.find_best(s, kind, limit, hemolith.search.AllRows {})? }
+        let _ = provide { hemolith.search.TextIndex.Counted(counting) } {
+            hemolith.search.find_best(s, kind, limit) { rows, mut out =>
+                asked += rows.len()
+                passes(rows, mut out)
+            }?
+        }
         for w in s.words() { all += hemolith.search.TextIndex.rows_with(w)? }
     }
     let listed = counting.listed.load(.Relaxed)
     let looked_up = counting.looked_up.load(.Relaxed)
-    std.sys.Stdio.write_out("  $name: median ${times[times.len() / 2] / 1_000} us, mean ${sum / times.len() / 1_000}, 99th in 100 ${times[times.len() * 99 / 100] / 1_000}, ${found / 4} found; read $listed in lists and looked up $looked_up, of $all\n")?
+    std.sys.Stdio.write_out("  $name: median ${times[times.len() / 2] / 1_000} us, mean ${sum / times.len() / 1_000}, 99th in 100 ${times[times.len() * 99 / 100] / 1_000}, ${found / 4} found; read $listed in lists and looked up $looked_up, of $all; filter asked about $asked\n")?
 }
 
 /// An index that costs next to nothing to read, to see what the searching itself costs.

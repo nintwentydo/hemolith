@@ -97,8 +97,11 @@ priv fn offer_row(q: Query, mut top: Top, row: u64, stored: [f32]) fails { Error
     top.offer(distance, row)?
 }
 
-/// Decides which rows a scan may look at. It's a trait because Blood 0.0.27 won't hand a closure
-/// that the caller passed in on to other threads.
+/// Decides which rows a scan may look at.
+///
+/// It can't read from disk or fail, unlike the filter of [[find_best]]. Whoever calls a scan has already
+/// read the rows to put their vectors in one block, so there's nothing left to read. It's a trait because
+/// Blood 0.0.27 won't hand a closure that the caller passed in on to other threads.
 pub trait Filter {
     fn passes(f: Self, row: u64) -> bool
 }

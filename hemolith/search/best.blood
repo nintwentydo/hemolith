@@ -20,7 +20,7 @@ priv struct Found {
 }
 
 /// Always holds the best `limit` rows, and rarely many more. Every row in it passes the filter.
-priv fn likely_with_any<F: Filter>(words: Lookup, limit: u64, filter: F) -> Table needs { TextIndex } fails { Error, ReadFailed } {
+priv fn likely_with_any(words: Lookup, limit: u64, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Table needs { TextIndex } fails { Error, ReadFailed } {
     let order = [at for at in 0..words.words.len() if words.words[at].rows > 0]
     order.sort_by { a, b => words.words[a].rows.cmp(words.words[b].rows) }
     // The most that the words from each position on can add together.
@@ -55,7 +55,7 @@ priv fn likely_with_any<F: Filter>(words: Lookup, limit: u64, filter: F) -> Tabl
                 read_list(words, at, mut list)?
                 table.lists[at] = .Some(move list)
             }
-            add_new_rows(rows_in(table, some), filter, mut found)?
+            add_new_rows(rows_in(table, some), mut found, passes)?
         }
         table.rows = [f.row for f in found]
         for at in some {
@@ -87,35 +87,34 @@ priv fn bar(found: [Found], limit: u64) -> Option<f64> {
 priv fn rows_in(table: Table, some: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
     for at in some { if table.lists[at] is .Some(list) { out.append_copy(list.rows) } }
-    if some.len() > 1 { tidy(mut out, AllRows {}) }
+    if some.len() > 1 { tidy(mut out) }
     out
 }
 
-/// Afterwards `found` has all of `rows`. The filter sees each row once, and no row's length is read
-/// until it has passed.
-priv fn add_new_rows<F: Filter>(rows: [u64], filter: F, mut found: Vec<Found>) needs { TextIndex } fails { Error, ReadFailed } {
-    let new: Vec<Found> = []
+/// Afterwards `found` has all of `rows`. The filter is asked about each row once, and no row's length is
+/// read until it has passed.
+priv fn add_new_rows(rows: [u64], mut found: Vec<Found>, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) needs { TextIndex } fails { Error, ReadFailed } {
+    let new: Vec<u64> = []
     let n: u64 = 0
     for row in rows {
         while n < found.len() && found[n].row < row { n += 1 }
-        if n < found.len() && found[n].row == row { continue }
-        new.push(Found { row, so_far: 0.0, length: 0, passes: filter.passes(row) })
+        if n == found.len() || found[n].row != row { new.push(row) }
     }
-    let lengths = lengths_of([f.row for f in new if f.passes])?
-    let next: u64 = 0
-    for i in 0..new.len() {
-        if new[i].passes {
-            new[i].length = lengths[next]
-            next += 1
-        }
-    }
+    let passing = ask(new, passes)?
+    let lengths = lengths_of([new[i] for i in 0..new.len() if passing[i]])?
 
     let all: Vec<Found> = Vec.with_capacity(found.len() + new.len())
     let a: u64 = 0
-    for f in new {
-        while a < found.len() && found[a].row < f.row {
+    let next: u64 = 0
+    for i in 0..new.len() {
+        while a < found.len() && found[a].row < new[i] {
             all.push(found[a])
             a += 1
+        }
+        let f = Found { row: new[i], so_far: 0.0, length: 0, passes: passing[i] }
+        if f.passes {
+            f.length = lengths[next]
+            next += 1
         }
         all.push(f)
     }

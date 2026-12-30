@@ -24,6 +24,12 @@ impl hemolith.search.Filter for Only {
     fn passes(f: Self, row: u64) -> bool { f.rows.contains(row) }
 }
 
+/// The same filter for a text search.
+priv fn answer_only(f: Only, rows: [u64], mut out: Vec<bool>) -> Result<(), hemolith.search.ReadFailed> {
+    for row in rows { out.push(f.rows.contains(row)) }
+    .Ok(())
+}
+
 priv fn answer(input: [u8]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let r = std.bytes.Reader.new(input)
     let out = std.bytes.Bytes.new()
@@ -170,7 +176,11 @@ priv fn Index.best(x: Index, typed: str, kind: hemolith.search.Match, filtered: 
     let search = hemolith.search.read_search(typed)?
     try {
         provide { hemolith.search.TextIndex.InMemory(x.entries) } {
-            if filtered { hemolith.search.find_best(search, kind, limit, x.passing)? } else { hemolith.search.find_best(search, kind, limit, hemolith.search.AllRows {})? }
+            if filtered {
+                hemolith.search.find_best(search, kind, limit) { rows, mut out => answer_only(x.passing, rows, mut out) }?
+            } else {
+                hemolith.search.find_best(search, kind, limit, hemolith.search.every_row)?
+            }
         }
     } catch { hemolith.search.ReadFailed {} => { assert false; [] }, _ => ? }
 }
@@ -179,7 +189,11 @@ priv fn Index.rows(x: Index, typed: str, kind: hemolith.search.Match, filtered: 
     let search = hemolith.search.read_search(typed)?
     try {
         provide { hemolith.search.TextIndex.InMemory(x.entries) } {
-            if filtered { hemolith.search.find_rows(search, kind, x.passing)? } else { hemolith.search.find_rows(search, kind, hemolith.search.AllRows {})? }
+            if filtered {
+                hemolith.search.find_rows(search, kind) { rows, mut out => answer_only(x.passing, rows, mut out) }?
+            } else {
+                hemolith.search.find_rows(search, kind, hemolith.search.every_row)?
+            }
         }
     } catch { hemolith.search.ReadFailed {} => { assert false; [] }, _ => ? }
 }

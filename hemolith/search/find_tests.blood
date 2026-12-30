@@ -13,12 +13,12 @@ priv fn index_of(rows: [Row]) -> MemoryIndex fails { Error } {
 
 // Nothing in memory can fail to be read, so these three stop the test if a search says so.
 
-priv fn best_in<F: Filter>(index: MemoryIndex, search: Search, kind: Match, limit: u64, filter: F) -> Vec<Hit> fails { Error } {
-    try { provide { TextIndex.InMemory(index) } { find_best(search, kind, limit, filter)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
+priv fn best_in(index: MemoryIndex, search: Search, kind: Match, limit: u64, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Vec<Hit> fails { Error } {
+    try { provide { TextIndex.InMemory(index) } { find_best(search, kind, limit, passes)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
 }
 
-priv fn rows_in_index<F: Filter>(index: MemoryIndex, search: Search, kind: Match, filter: F) -> Vec<u64> fails { Error } {
-    try { provide { TextIndex.InMemory(index) } { find_rows(search, kind, filter)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
+priv fn rows_in_index(index: MemoryIndex, search: Search, kind: Match, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Vec<u64> fails { Error } {
+    try { provide { TextIndex.InMemory(index) } { find_rows(search, kind, passes)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
 }
 
 priv fn scores_in(index: MemoryIndex, search: Search, kind: Match, rows: [u64]) -> Vec<Option<f64>> fails { Error } {
@@ -84,7 +84,7 @@ priv fn random_search(mut r: std.rand.Rng) -> Search {
 /// again for each repeat takes about 10,000.
 @budget(max_heap_allocs: 4_000)
 priv fn find_on_a_budget(index: MemoryIndex, search: Search) -> Vec<u64> fails { Error } {
-    rows_in_index(index, search, .EveryWord, AllRows {})?
+    rows_in_index(index, search, .EveryWord, every_row)?
 }
 
 test "typing the same words again and again takes no longer" {
@@ -109,6 +109,25 @@ priv const LETTERS: [str; 24] = [
     "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x",
 ]
 
+/// Passes the rows in `passing`, and notes every row it's asked about.
+priv fn note(passing: Only, rows: [u64], mut out: Vec<bool>, mut asked: Vec<u64>) -> Result<(), ReadFailed> {
+    assert !rows.is_empty()
+    for i in 1..rows.len() { assert rows[i - 1] < rows[i] }
+    for row in rows {
+        asked.push(row)
+        out.push(passing.passes(row))
+    }
+    .Ok(())
+}
+
+/// Whether no row is there twice, and each is one of `possible`.
+priv fn once_each(asked: Vec<u64>, possible: Vec<u64>) -> bool {
+    let sorted = asked.clone()
+    sorted.sort()
+    sorted.dedup()
+    sorted.len() == asked.len() && sorted.all { row => possible.contains(row) }
+}
+
 test "every way to find rows matches scoring each one" (seed: u64) {
     let r = std.rand.seeded(seed)
     let ties: u64 = 0
@@ -122,12 +141,20 @@ test "every way to find rows matches scoring each one" (seed: u64) {
             for kind in [Match.AnyWord, .EveryWord] {
                 let all = ref_scores(rows, search, kind)?
                 let some = [h for h in all if passing.passes(h.row)]
+                // Every word is only checked after the filter, so it can be asked about any row.
+                let possible = if kind == .AnyWord { [h.row for h in all] } else { [x.row for x in rows] }
                 for limit in [0u64, 1, 2, 3, 10, std.u64.MAX] {
-                    assert same_hits(best_in(index, search, kind, limit, AllRows {})?, ref_top(all, limit, .Largest))
-                    assert same_hits(best_in(index, search, kind, limit, passing)?, ref_top(some, limit, .Largest))
+                    assert same_hits(best_in(index, search, kind, limit, every_row)?, ref_top(all, limit, .Largest))
+                    let asked: Vec<u64> = []
+                    let best = best_in(index, search, kind, limit) { rows, mut out => note(passing, rows, mut out, mut asked) }?
+                    assert same_hits(best, ref_top(some, limit, .Largest))
+                    assert once_each(asked, possible)
                 }
-                assert rows_in_index(index, search, kind, AllRows {})? == [h.row for h in all]
-                assert rows_in_index(index, search, kind, passing)? == [h.row for h in some]
+                assert rows_in_index(index, search, kind, every_row)? == [h.row for h in all]
+                let asked: Vec<u64> = []
+                let found_rows = rows_in_index(index, search, kind) { rows, mut out => note(passing, rows, mut out, mut asked) }?
+                assert found_rows == [h.row for h in some]
+                assert once_each(asked, possible)
 
                 // Any rows, in any order, with repeats and some the index has never seen.
                 let picked = [r.below(200) for _ in 0u64..20]
@@ -174,7 +201,7 @@ test "the last digit of a sum never decides which rows are kept" (seed: u64) {
     let best = ref_top(all, 30, .Largest)
     assert best[0].value != best[29].value && best[0].value - best[29].value < 1e-12
     for limit in [1u64, 2, 3, 5, 29, 30, 31] {
-        assert same_hits(best_in(index, search, .AnyWord, limit, AllRows {})?, ref_top(all, limit, .Largest))
+        assert same_hits(best_in(index, search, .AnyWord, limit, every_row)?, ref_top(all, limit, .Largest))
     }
 }
 
@@ -185,12 +212,14 @@ priv struct Watched {
     /// Rows looked up one by one.
     looked_up: std.sync.Atomic<u64>
     reads: std.sync.Atomic<u64>
+    /// How many times each of the first 5,000 rows has had its length read.
+    lengths: Vec<std.sync.Atomic<u64>>
     /// The read that fails, counting from 0.
     fails_at: u64
 }
 
 priv fn Watched.new(fails_at: u64) -> Watched {
-    Watched { listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0), reads: std.sync.Atomic.new(0), fails_at }
+    Watched { listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0), reads: std.sync.Atomic.new(0), lengths: [std.sync.Atomic.new(0) for _ in 0u64..5_000], fails_at }
 }
 
 priv fn step(w: Watched) fails { ReadFailed } {
@@ -227,6 +256,7 @@ priv layer TextIndex.Watching(w: view Watched): TextIndex needs { TextIndex } {
     fn row_words(rows: [u64], mut out: Vec<u64>) fails { Error, ReadFailed } {
         step(w)?
         TextIndex.row_words(rows, mut out)?
+        for row in rows { if row < w.lengths.len() { add(w.lengths[row], 1) } }
     }
 }
 
@@ -242,13 +272,13 @@ test "a search with a rare word reads little of the common ones" {
     let index = index_of(big_rows())?
     let watched = Watched.new(std.u64.MAX)
     let search = read_search("the common rare")?
-    let hits = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_best(search, .AnyWord, 5, AllRows {})? }
+    let hits = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_best(search, .AnyWord, 5, every_row)? }
     assert [h.row for h in hits] == [7, 507, 1007, 1507, 2007]
     // The 10 rows with `rare`, and then only those 10 for the two common words.
     assert watched.listed.load(.Relaxed) == 10
     assert watched.looked_up.load(.Relaxed) == 20
     // With more rows wanted than have `rare`, there's nothing to skip.
-    let _ = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_best(search, .AnyWord, 11, AllRows {})? }
+    let _ = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_best(search, .AnyWord, 11, every_row)? }
     assert watched.listed.load(.Relaxed) == 10 + 10 + 2_500 + 5_000
 }
 
@@ -256,41 +286,85 @@ test "lists longer than one read come back whole" {
     let rows = big_rows()
     let index = index_of(rows)?
     let the = read_search("the")?
-    assert rows_in_index(index, the, .AnyWord, AllRows {})? == [r.row for r in rows]
-    assert rows_in_index(index, the, .EveryWord, AllRows {})? == [r.row for r in rows]
+    assert rows_in_index(index, the, .AnyWord, every_row)? == [r.row for r in rows]
+    assert rows_in_index(index, the, .EveryWord, every_row)? == [r.row for r in rows]
     // 1,024 rows is exactly one read, and so there's one more to see that it's the end.
     for count in [1_023u64, 1_024, 1_025, 2_048] {
         let some = index_of(rows[0..count])?
-        assert rows_in_index(some, the, .AnyWord, AllRows {})?.len() == count
+        assert rows_in_index(some, the, .AnyWord, every_row)?.len() == count
     }
 }
 
-/// Counts how often it's asked about each row.
-priv struct Asked { rows: Vec<std.sync.Atomic<u64>> }
-
-impl Filter for Asked {
-    fn passes(f: Self, row: u64) -> bool {
-        let _ = f.rows[row].fetch_add(1, .Relaxed)
-        row % 3 == 0
-    }
-}
-
-test "the filter sees each row once, and the best that pass are found behind better ones" {
+test "the filter is asked about each row once, and nothing is measured until it has passed" {
     let index = index_of(big_rows())?
     // Every row with `rare` has the other two as well.
     let search = read_search("the other rare")?
-    for kind in [Match.AnyWord, .EveryWord] {
-        let filter = Asked { rows: [std.sync.Atomic.new(0) for _ in 0u64..5_000] }
-        let hits = best_in(index, search, kind, 3, filter)?
-        assert [h.row for h in hits] == [507, 2007, 3507]
-        let asked: u64 = 0
-        for row in 0..filter.rows.len() {
-            let times = filter.rows[row].load(.Relaxed)
-            assert times <= 1
-            asked += times
+    let cases = [
+        // Three of the 10 rows with `rare` pass, so nobody asks about the rest.
+        (Match.AnyWord, 3u64, 10u64),
+        (.EveryWord, 3, 10),
+        (.EveryWord, 100, 10),
+        // 100 of the 2,500 rows with `other` pass, and a row with only `the` can't beat those.
+        (.AnyWord, 100, 2_500),
+        // Only 833 of them pass, so every row is asked about. Half of them come up in two lists.
+        (.AnyWord, 1_000, 5_000),
+    ]
+    for (kind, limit, expected) in cases {
+        let watched = Watched.new(std.u64.MAX)
+        let asked = Vec.filled(5_000, 0u64)
+        let hits = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } {
+            find_best(search, kind, limit) { rows, mut out =>
+                for row in rows {
+                    asked[row] += 1
+                    out.push(row % 3 == 0)
+                }
+                .Ok(())
+            }?
         }
-        // Only the 10 rows with `rare`.
-        assert asked == 10
+        assert [h.row for h in hits][0..3] == [507, 2007, 3507]
+        let total: u64 = 0
+        for row in 0..asked.len() {
+            assert asked[row] <= 1
+            total += asked[row]
+            assert watched.lengths[row].load(.Relaxed) == 0 || (asked[row] == 1 && row % 3 == 0)
+        }
+        assert total == expected
+    }
+}
+
+priv fn find_either(best: bool, search: Search, kind: Match, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) needs { TextIndex } fails { Error, ReadFailed } {
+    if best { let _ = find_best(search, kind, 5, passes)? } else { let _ = find_rows(search, kind, passes)? }
+}
+
+test "a filter that fails or miscounts is an error, whatever answers it gave" {
+    let index = index_of(big_rows()[0..100])?
+    let search = read_search("the common")?
+    for kind in [Match.AnyWord, .EveryWord] {
+        // How many answers it adds past the right number, and whether it says it failed.
+        for (extra, fails) in [(0i64, true), (-1, true), (-1, false), (1, false), (-1_000, false), (0, false)] {
+            for best in [true, false] {
+                let asked: u64 = 0
+                let given: u64 = 0
+                let ended = try {
+                    provide { TextIndex.InMemory(index) } {
+                        find_either(best, search, kind) { rows, mut out =>
+                            asked = rows.len()
+                            given = std.num.max(asked.to_i64() + extra, 0).to_u64()
+                            for _ in 0..given { out.push(true) }
+                            if fails { .Err(ReadFailed {}) } else { .Ok(()) }
+                        }?
+                    }
+                    "found"
+                } catch {
+                    ReadFailed {} => "failed",
+                    Error { kind: why, row } => {
+                        assert why == .WrongFilter { rows: asked, found: given } && row is .None
+                        "miscounted"
+                    },
+                }
+                assert ended == (if fails { "failed" } else if extra == 0 { "found" } else { "miscounted" })
+            }
+        }
     }
 }
 
@@ -308,8 +382,8 @@ test "a read that fails is always an error, never fewer rows" {
                 let failed = try {
                     provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } {
                         match way {
-                            0 => { let _ = find_best(search, kind, 5, AllRows {})? },
-                            1 => { let _ = find_rows(search, kind, AllRows {})? },
+                            0 => { let _ = find_best(search, kind, 5, every_row)? },
+                            1 => { let _ = find_rows(search, kind, every_row)? },
                             _ => { let _ = score_rows(search, kind, [7, 8, 9])? },
                         }
                         false
@@ -339,13 +413,13 @@ test "an index made with other rules has to be built again" {
         entries[0].value = value.clone()
         let old = MemoryIndex.from_entries(move entries)
         for kind in [Match.AnyWord, .EveryWord] {
-            assert (try best_in(old, search, kind, 5, AllRows {})) == .Err(Error { kind: .OldIndex })
-            assert (try rows_in_index(old, search, kind, AllRows {})) == .Err(Error { kind: .OldIndex })
+            assert (try best_in(old, search, kind, 5, every_row)) == .Err(Error { kind: .OldIndex })
+            assert (try rows_in_index(old, search, kind, every_row)) == .Err(Error { kind: .OldIndex })
             assert (try scores_in(old, search, kind, [1])) == .Err(Error { kind: .OldIndex })
         }
     }
     let missing = MemoryIndex.from_entries(index.entries()[1..index.entries().len()].to_vec())
-    assert (try rows_in_index(missing, search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
+    assert (try rows_in_index(missing, search, .AnyWord, every_row)) == .Err(Error { kind: .DamagedIndex })
 }
 
 test "an index that lost or gained an entry is an error when the search reads it" {
@@ -364,7 +438,7 @@ test "an index that lost or gained an entry is an error when the search reads it
         let _ = entries.remove(at)?
         let lost = MemoryIndex.from_entries(move entries)
         for kind in [Match.AnyWord, .EveryWord] {
-            let answer = try best_in(lost, search, kind, 10, AllRows {})
+            let answer = try best_in(lost, search, kind, 10, every_row)
             if about_dog {
                 assert answer?.len() == 3
             } else {
@@ -377,7 +451,7 @@ test "an index that lost or gained an entry is an error when the search reads it
     assert changed == 16
     let extra = index.entries().to_vec()
     extra.push(Entry { key: times_key("cat", 3), value: count_value(1) })
-    assert (try rows_in_index(MemoryIndex.from_entries(move extra), search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
+    assert (try rows_in_index(MemoryIndex.from_entries(move extra), search, .AnyWord, every_row)) == .Err(Error { kind: .DamagedIndex })
 }
 
 test "any damage at all gives an answer or an error, never a trap" (seed: u64) {
@@ -404,12 +478,12 @@ test "any damage at all gives an answer or an error, never a trap" (seed: u64) {
         let search = random_search(mut r)
         for kind in [Match.AnyWord, .EveryWord] {
             for limit in [1u64, std.u64.MAX] {
-                match try best_in(damaged, search, kind, limit, AllRows {}) {
+                match try best_in(damaged, search, kind, limit, every_row) {
                     .Ok(hits) => { for h in hits { assert h.value > 0.0 && h.value.is_finite() } },
                     .Err(_) => errors += 1,
                 }
             }
-            let _ = try rows_in_index(damaged, search, kind, AllRows {})
+            let _ = try rows_in_index(damaged, search, kind, every_row)
             let _ = try scores_in(damaged, search, kind, [0, 1, 2, 3, 4, 5])
         }
     }
@@ -446,8 +520,8 @@ test "an index that breaks its promises is caught" {
     let search = read_search("cat")?
     for lie in [Lie.Backwards, .Again, .NeverEnds, .OneMore, .OneFewer, .Zero] {
         for kind in [Match.AnyWord, .EveryWord] {
-            assert try { provide { TextIndex.Lying(lie) } { let _ = find_best(search, kind, 5, AllRows {})?; false } } catch { ReadFailed {} => false, Error { .. } => true }
-            assert try { provide { TextIndex.Lying(lie) } { let _ = find_rows(search, kind, AllRows {})?; false } } catch { ReadFailed {} => false, Error { .. } => true }
+            assert try { provide { TextIndex.Lying(lie) } { let _ = find_best(search, kind, 5, every_row)?; false } } catch { ReadFailed {} => false, Error { .. } => true }
+            assert try { provide { TextIndex.Lying(lie) } { let _ = find_rows(search, kind, every_row)?; false } } catch { ReadFailed {} => false, Error { .. } => true }
             assert try { provide { TextIndex.Lying(lie) } { let _ = score_rows(search, kind, [1, 2])?; false } } catch { ReadFailed {} => false, Error { .. } => true }
         }
     }
@@ -471,7 +545,7 @@ test "every word means everything typed" {
         ("mug nothing", []),
     ]
     for (typed, expected) in cases {
-        assert rows_in_index(index, read_search(typed)?, .EveryWord, AllRows {})? == expected
+        assert rows_in_index(index, read_search(typed)?, .EveryWord, every_row)? == expected
     }
 }
 
@@ -490,7 +564,7 @@ test "a part of two different things typed can be missing if both joined forms a
         ("a-b-c a-b", [3]),
     ]
     for (typed, expected) in cases {
-        assert rows_in_index(index, read_search(typed)?, .EveryWord, AllRows {})? == expected
+        assert rows_in_index(index, read_search(typed)?, .EveryWord, every_row)? == expected
     }
 }
 
@@ -498,8 +572,8 @@ test "an index with no rows finds nothing" {
     let index = MemoryIndex.new()
     let search = read_search("anything at all")?
     for kind in [Match.AnyWord, .EveryWord] {
-        assert best_in(index, search, kind, 5, AllRows {})?.is_empty()
-        assert rows_in_index(index, search, kind, AllRows {})?.is_empty()
+        assert best_in(index, search, kind, 5, every_row)?.is_empty()
+        assert rows_in_index(index, search, kind, every_row)?.is_empty()
         assert scores_in(index, search, kind, [1])? == [.None]
     }
 }
@@ -509,7 +583,7 @@ test "a search with thousands of words takes no longer for each one" {
     let index = index_of(rows)?
     let typed = std.text.join(["w$n x${n / 2}" for n in 0u64..6_000], " ")
     let search = read_search(typed)?
-    assert best_in(index, search, .AnyWord, std.u64.MAX, AllRows {})?.len() == 6_000
-    assert best_in(index, search, .AnyWord, 3, AllRows {})?.len() == 3
-    assert rows_in_index(index, search, .EveryWord, AllRows {})?.is_empty()
+    assert best_in(index, search, .AnyWord, std.u64.MAX, every_row)?.len() == 6_000
+    assert best_in(index, search, .AnyWord, 3, every_row)?.len() == 3
+    assert rows_in_index(index, search, .EveryWord, every_row)?.is_empty()
 }

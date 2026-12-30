@@ -1,6 +1,7 @@
 /// Finds rows by the words they have, best first.
 ///
-/// Rows the filter refuses are left out before anything is ranked. Ties go by the lowest row number.
+/// Rows the filter refuses are left out before anything is ranked or measured. Ties go by the lowest row
+/// number.
 /// Anything wrong in the index is an error, and never just fewer rows.
 namespace hemolith.search
 
@@ -20,7 +21,7 @@ pub struct RowTimes { pub rows: Vec<u64>, pub times: Vec<u64> }
 /// Where the entries of an index are read from. A search needs one, and whoever calls it provides it:
 ///
 /// ```blood
-/// provide { TextIndex.InMemory(index) } { find_best(search, .AnyWord, 10, AllRows {})? }
+/// provide { TextIndex.InMemory(index) } { find_best(search, .AnyWord, 10, every_row)? }
 /// ```
 ///
 /// It's a service so that a layer can read files: a trait's methods can't have `needs`.
@@ -31,7 +32,7 @@ pub struct RowTimes { pub rows: Vec<u64>, pub times: Vec<u64> }
 ///
 /// ```blood
 /// let why: std.cell.Cell<Option<PageError>> = std.cell.Cell.new(.None)
-/// try { provide { TextIndex.Stored(tree, why) } { find_best(search, kind, limit, filter)? } } catch {
+/// try { provide { TextIndex.Stored(tree, why) } { find_best(search, kind, limit, passes)? } } catch {
 ///     ReadFailed {} => if why.get() is .Some(e) { fail e } else { fail Error { kind: .DamagedIndex } },
 ///     _ => ?,
 /// }
@@ -63,13 +64,27 @@ pub service TextIndex {
     fn row_words(rows: [u64], mut out: Vec<u64>) fails { Error, ReadFailed }
 }
 
+/// Lets every row through. It's the `passes` for a search with no filter.
+pub fn every_row(rows: [u64], mut out: Vec<bool>) -> Result<(), ReadFailed> {
+    for _ in rows { out.push(true) }
+    .Ok(())
+}
+
 /// The best `limit` rows. A value is a score, so higher is better.
-pub fn find_best<F: Filter>(search: Search, kind: Match, limit: u64, filter: F) -> Vec<Hit> needs { TextIndex } fails { Error, ReadFailed } {
+///
+/// `passes` is the filter. It's given rows in ascending order, and adds `true` or `false` for each. No
+/// row is given to it twice in one search. It can read the rows from disk, and when it can't, it keeps
+/// its own error the way a [[TextIndex]] layer does and returns `.Err(ReadFailed {})`:
+///
+/// ```blood
+/// find_best(search, .AnyWord, 10) { rows, mut out => language_is(table, "en", why, rows, mut out) }?
+/// ```
+pub fn find_best(search: Search, kind: Match, limit: u64, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Vec<Hit> needs { TextIndex } fails { Error, ReadFailed } {
     let words = look_up_words(search)?
     if limit == 0 { return [] }
     let table = match kind {
-        .AnyWord => likely_with_any(words, limit, filter)?,
-        .EveryWord => rows_with_every(search, words, filter)?,
+        .AnyWord => likely_with_any(words, limit, passes)?,
+        .EveryWord => rows_with_every(search, words, passes)?,
     }
     let scores = scores_of(mut table, words)?
     let top = Top.new(limit, .Largest)
@@ -77,19 +92,20 @@ pub fn find_best<F: Filter>(search: Search, kind: Match, limit: u64, filter: F) 
     top.finish()
 }
 
-/// Every matching row, in row order, without scores.
-pub fn find_rows<F: Filter>(search: Search, kind: Match, filter: F) -> Vec<u64> needs { TextIndex } fails { Error, ReadFailed } {
+/// Every matching row that passes, in row order, without scores. `passes` works as in [[find_best]].
+pub fn find_rows(search: Search, kind: Match, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Vec<u64> needs { TextIndex } fails { Error, ReadFailed } {
     let words = look_up_words(search)?
     match kind {
         .AnyWord => {
             let found = RowTimes { rows: [], times: [] }
             for at in 0..words.words.len() { read_list(words, at, mut found)? }
             let rows = std.mem.take(mut found.rows)
-            tidy(mut rows, filter)
+            tidy(mut rows)
+            keep_passing(mut rows, passes)?
             rows
         },
         .EveryWord => {
-            let table = rows_with_every(search, words, filter)?
+            let table = rows_with_every(search, words, passes)?
             std.mem.take(mut table.rows)
         },
     }
@@ -100,7 +116,7 @@ pub fn find_rows<F: Filter>(search: Search, kind: Match, filter: F) -> Vec<u64> 
 pub fn score_rows(search: Search, kind: Match, rows: [u64]) -> Vec<Option<f64>> needs { TextIndex } fails { Error, ReadFailed } {
     let words = look_up_words(search)?
     let table = new_table(rows.to_vec(), words.words.len())
-    tidy(mut table.rows, AllRows {})
+    tidy(mut table.rows)
     if kind == .EveryWord { keep_every(mut table, search, words)? }
     let scores = scores_of(mut table, words)?
     let out: Vec<Option<f64>> = []
@@ -238,11 +254,24 @@ priv fn seek_far(rows: [u64], row: u64, from: u64) -> u64 {
     low
 }
 
-/// Sorts rows, drops repeats, and drops those the filter refuses.
-priv fn tidy<F: Filter>(mut rows: Vec<u64>, filter: F) {
+/// Sorts rows and drops repeats.
+priv fn tidy(mut rows: Vec<u64>) {
     rows.sort_unstable()
     rows.dedup()
-    rows.retain { row => filter.passes(row) }
+}
+
+/// The filter's answer for each row. The rows are in ascending order.
+priv fn ask(rows: [u64], passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Vec<bool> fails { Error, ReadFailed } {
+    let out: Vec<bool> = Vec.with_capacity(rows.len())
+    if rows.is_empty() { return out }
+    passes(rows, mut out)?
+    if out.len() != rows.len() { fail Error { kind: .WrongFilter { rows: rows.len(), found: out.len() } } }
+    out
+}
+
+priv fn keep_passing(mut rows: Vec<u64>, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) fails { Error, ReadFailed } {
+    let passing = ask(rows, passes)?
+    rows = [rows[i] for i in 0..rows.len() if passing[i]]
 }
 
 /// Rows still in the running, and what's been read about them so far.
@@ -346,7 +375,7 @@ priv fn rarest_part(group: Group, words: Lookup) -> u64 {
 }
 
 /// The rows that pass the filter and have everything typed.
-priv fn rows_with_every<F: Filter>(search: Search, words: Lookup, filter: F) -> Table needs { TextIndex } fails { Error, ReadFailed } {
+priv fn rows_with_every(search: Search, words: Lookup, passes: ([u64], mut Vec<bool>) -> Result<(), ReadFailed>) -> Table needs { TextIndex } fails { Error, ReadFailed } {
     let table = new_table([], words.words.len())
     let first = search.groups[by_cost(search, words)[0]]
     // Any row with this group has its rarest part or its joined form.
@@ -358,7 +387,8 @@ priv fn rows_with_every<F: Filter>(search: Search, words: Lookup, filter: F) -> 
         table.rows.append_copy(list.rows)
         table.lists[at] = .Some(move list)
     }
-    tidy(mut table.rows, filter)
+    tidy(mut table.rows)
+    keep_passing(mut table.rows, passes)?
     keep_every(mut table, search, words)?
     table
 }
