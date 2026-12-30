@@ -101,14 +101,20 @@ priv fn save_for(db: hemolith.store.Store, rows: u64, who: u64, millis: u64, cou
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.store.Error, hemolith.pages.Error, Broken } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.store.Error, Broken } {
     let args = std.os.args()
-    if args.len() < 2 { std.sys.Stdio.eprintln("usage: store_check create|scatter|save FOLDER [NUMBER...]"); return 2 }
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: store_check create|load|scatter|save|check|cramped|run|show FOLDER [NUMBER...]"); return 2 }
     let folder = args[1].clone()
     let numbers = Vec.filled<u64>(4, 0)
     for i in 2u64..std.num.min(args.len(), 6) { numbers[i - 2] = std.num.parse_u64(args[i])? }
     let options = hemolith.store.Options {}
-    if args[0] == "create" { hemolith.store.create(folder, options)?; return 0 }
+    match args[0] {
+        "create" => { hemolith.store.create(folder, options)?; return 0 },
+        "cramped" => { hemolith.store.create(folder, cramped(1))?; return 0 },
+        "run" => { provide { std.tasks.PoolTasks } { run(folder, numbers[0])? }; return 1 },
+        "show" => { show(folder)?; return 0 },
+        _ => {},
+    }
     let from = std.sys.Clock.now()
     let db = hemolith.store.open<hemolith.store.Error>(folder, options, again)?
     defer db.close()

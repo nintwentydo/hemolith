@@ -1,0 +1,191 @@
+"""Plants one mistake at a time in a copy of the store, and checks that the tests meant to notice it do.
+
+Run from the workspace root: python3 hemolith/store/checks/mistakes.py FOLDER [TEXT...]
+FOLDER is for the copies, and each TEXT picks mistakes by name.
+
+Each mistake names the tests that have to notice it, and only those run. The script fails if they miss it, if a patch no longer fits
+the code, or if a patched copy doesn't compile. Mistakes in how the store uses the log or the pages are sometimes easiest to plant in
+those packages, but it's always the store's own tests that have to notice.
+
+A test that was still going after TIMEOUT seconds is "hung". That only counts for the mistakes in WAITS, which leave somebody waiting
+for ever. The model in model_tests.blood has its own planted mistakes, because it only shares the design.
+"""
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SIDE_BY_SIDE = 6
+JOBS = 3
+TIMEOUT = 150
+
+STORE, TIDY, WRITE, OPEN, SESSION, LOAD = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load'))
+LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
+PAGES_FILE, PAGES_READER = 'hemolith/pages/file.blood', 'hemolith/pages/reader.blood'
+
+# The first flush in save_root is for the pages, and the second is for the root.
+FLUSH = '    flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }\n'
+PAGES_FLUSH = '    let map = write_map(store, saved.map, changes)?\n' + FLUSH
+ROOT_WRITE = '    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }\n'
+ROOT_FLUSH = ROOT_WRITE + FLUSH
+RELEASE = '        let _ = d.space.release(saved.number)\n'
+LOG_WAIT = '    if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }\n'
+LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
+
+# What it does wrong, the tests that have to notice and the seeds they get if it isn't the usual eight, then (file, code, code to put there instead) for each
+# place. Those with a number are the ones from the log trial.
+MISTAKES = [
+    ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
+    ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
+    ('2. shows a change before the flush', 'threads: a refusal', '', [
+        (WRITE, 'names: sealed.names }, move sealed)\n    logged\n', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    logged\n'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+    ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
+    ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
+    ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
+    ("4. ignores a root's generation", 'ordinary:', '', [(PAGES_FILE, 'if best.is_none() || root.generation > generation {', 'if best.is_none() {')]),
+    ("4. ignores a log block's generation", 'power: any', '', [
+        (LOG_OPEN, 'if h.generation != generation { w.ended = true; continue }', ''),
+        (LOG_OPEN, 'h.generation == generation && makes_sense', 'makes_sense')]),
+    ('5. after a crash, carries on in the old log', 'power: any', '0:16', [(LOG_OPEN, 'let generation = old.generation + 2', 'let generation = old.generation')]),
+    ('6. writes the root before its pages are flushed', 'power: any', '', [(TIDY, PAGES_FLUSH, PAGES_FLUSH.replace(FLUSH, ''))]),
+    ('7. keeps every generation in one log file', 'power: any', '0:16', [
+        (LOG, '{ if generation % 2 == 0 { f.log0 } else { f.log1 } }', '{ if generation > 0 { f.log0 } else { f.log1 } }'),
+        (LOG_OPEN, 'h.index == index && h.generation % 2 == file &&', 'h.index == index &&')]),
+    ('7. lets go of the old log file before the root is safe', 'threads: the power', '0:16', [
+        (TIDY, 'log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }', 'log.finish(move switched) { mark => kept = .Some(mark) }'),
+        (TIDY, '    let done: Option<()> = try log.finish(move switched) { mark => kept', '    let kept: Option<hemolith.log.Mark> = .None\n    let done: Option<()> = try log.finish(move switched) { mark => kept'),
+        (TIDY, '    // Only helps to notice damage later, so', '    if kept is .Some(mark) { let saved: Option<()> = try s.save_root(state, changes, mark, log_sizes); if saved.is_none() { store.stop(); fail Error.Stopped } }\n    // Only helps to notice damage later, so')]),
+    ('8. uses old pages again before the new root is safe', 'power: any', '0:16', [
+        (TIDY, RELEASE, ''), (TIDY, '    let (saved, unsure) = store.with_desk { mut d => (d.saved, d.unsure) }\n', '    let (saved, unsure) = store.with_desk { mut d => let _ = d.space.release(d.saved.number); (d.saved, d.unsure) }\n')]),
+    ('9. uses pages again while somebody is reading them', 'ordinary: a snapshot', '', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
+    ('9. the same, with many readers', 'threads: many', '0:2', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
+    ('10. keeps one root', 'power: any', '0:16', [(PAGES_FILE, '    let newest = newest_slot(slots)\n', '    if slots.len() > 0 { return 0 }\n    let newest = newest_slot(slots)\n')]),
+    ('11. saves a write as two halves', 'power: any', '', [
+        (WRITE, 'fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n',
+                'fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n    if (try log.append(time, record[..record.len / 2])) is .Err(e) { fail log_error(e) }\n')]),
+    ('12. tries a failed log flush again', 'errors: each', '', [(LOG, LOG_FLUSH, 'if !t.records.is_empty() { if !(try { flush(fd)?; true } catch { _ => false }) { flush(fd)? } }')]),
+    ('12. tries a failed flush of the data file again', 'errors: each', '', [(TIDY, '{ std.sys.Fs.sync(data, .Stable)? }', '{ if (try std.sys.Fs.sync(data, .Stable)) is .Err(_) { std.sys.Fs.sync(data, .Stable)? } }')]),
+    ("13. a tidy-up forgets what the last write did", 'power: any', '', [(TIDY, 'names: state.names, map, pages, extra', 'names: if saved.number > 1 { saved.names } else { state.names }, map, pages, extra')]),
+    ('14. trusts a root that might only be in memory', 'errors: a failed', '', [(OPEN, 'let proven = opening.root_proven() || core.options.machine_restarted', 'let proven = opening.root_proven() || core.options.machine_restarted || unsure_is_fine()'), (OPEN, 'priv fn release_all(', 'priv fn unsure_is_fine() -> bool { true }\n\npriv fn release_all(')]),
+    ('15. takes damage in the middle of the log for the end', 'damage: in any', '', [
+        (LOG_OPEN, 'if !fits || first.safe_blocks > first.found {', 'if !fits {'),
+        (LOG_OPEN, '(b.0 != joiner.last || b.1 > first.found || !between_records(joiner))', '(b.0 != joiner.last)'),
+        (LOG_OPEN, 'if second.safe_blocks > second.found { fail damaged_at(second) }', '')]),
+    ('16. says a note is safe before a flush covers it', 'power: any', '0:16', [(LOG, 'index: s.next_block, safe_blocks: s.safe_blocks,', 'index: s.next_block, safe_blocks: s.next_block,')]),
+    ("17. the log names a root that isn't safe yet", 'errors: flushes', '', [(LOG, 'base: s.base, root: s.root }', 'base: s.base, root: s.generation }')]),
+    ('18. never gives up on a failing disk', 'errors: it gives up', '', [(OPEN, '        if unsure >= hemolith.pages.ROOT_SLOTS - 1 { fail Error.DiskKeepsFailing }\n', '')]),
+    ('19. lets writes in during a structure change', 'threads: everyone', '', [
+        (WRITE, '    if id != s.store.id { fail Error.OtherDatabase }\n    defer s.store.turn.release(1)\n    s.room_for(inner.pages() + FEW, .Ordinary)?\n', '    if id != s.store.id { fail Error.OtherDatabase }\n    s.store.turn.release(1)\n    s.room_for(inner.pages() + FEW, .Ordinary)?\n')]),
+    ("20. says a structure change is done too early", 'power: any', '0:16', [
+        (TIDY, ROOT_FLUSH, ROOT_WRITE), (TIDY, '    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)?; s.copy_root()? }', '    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)? }'),
+        (TIDY, 'let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
+    ('21. a refusal goes out before the flush under it', 'threads: a refusal', '', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
+    ('21. the same, when the flush under it fails', 'threads: a write or flush', '', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
+
+    # A failed flush.
+    ("carries on after a failed log flush", 'errors: each', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { return }\n')]),
+    ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
+    ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    // Only helps', '    if done.is_none() { return }\n    // Only helps')]),
+    ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, '{ std.sys.Fs.sync(data, .Stable)? }', '{ std.sys.Fs.sync(data, .Ordered)? }')]),
+    ("lets go of the older roots at once after a failed flush", 'errors: a failed', '', [(OPEN, '        if proven { release_all(core, mut older) }', '        release_all(core, mut older)')]),
+    ("doesn't count failed openings", 'errors: it gives up', '', [(OPEN, 'd.unsure = if proven { 0 } else { d.unsure + 1 }', 'd.unsure = 0')]),
+
+    # Damage.
+    ('one copy of the root after a structure change', 'damage: to the newest', '', [(TIDY, '; s.copy_root()? }', ' }')]),
+    ('nothing in the log about a structure change', 'damage: to the newest', '', [(TIDY, 'let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
+    ("doesn't leave a note when things go quiet", 'damage: to the last', '', [(TIDY, '    log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }\n', '    let _ = log\n')]),
+    ("doesn't look at how long the log's files are", 'damage: a log file', '', [(OPEN, '        check_sizes(folder, found.log_sizes)?\n', '')]),
+    ("doesn't save the size of a log file that grew", 'damage: a log file', '', [(WRITE, '    if s.log is .Some(log) && s.store.has_grown(log.used()) { s.save_sizes()? }\n', '')]),
+    ("the full check doesn't look at pages", 'damage: in any', '', [('hemolith/store/check.blood', '    problems\n}', '    let _ = problems\n    []\n}')]),
+
+    # Room.
+    ('keeps nothing back for deletes', 'full:', '', [(TIDY, '(if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 })', '0')]),
+    ("doesn't check for room before a write goes in the log", 'full:', '', [(WRITE, '    s.room_for(inner.pages() + FEW, room)?\n', ''), (WRITE, '        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed)?\n        append', '        put_pages(s, sealed)?\n        append')]),
+    ("doesn't tidy up when it runs out", 'full:', '', [(TIDY, 'if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }', 'if e != Error.DiskFull || !s.tidy_in_turn()? || e == Error.DiskFull { fail e }')]),
+    ('a refused write keeps its pages', 'full:', '', [(WRITE, 'e => { undo(store, sealed); if', 'e => { if')]),
+    ("leaves an old page in memory when a tidy-up uses its number", 'threads: many', '0:16', [(TIDY, '    store.with_desk { mut d => for p in sealed.pages { hide_page(store, mut d, p.at.page) } }\n', '')]),
+    ("leaves an old page in memory when a load uses its number", 'power: a day', '0:16', [(LOAD, '    store.with_desk { mut d => for p in out { hide_page(store, mut d, p.at.page) } }\n', '')]),
+    ('a write as big as it likes', 'odd:', '', [(WRITE, '    if w.inner.pages() > w.most { fail', '    if false { fail')]),
+    ('refuses its own old writes on opening', 'odd:', '', [(OPEN, 'let w = s.start(base, std.u64.MAX)', 'let w = s.start(base, s.store.options.write_bytes / hemolith.pages.PAGE)')]),
+
+    # Being shared.
+    ("two can open it at once", 'odd: only', '', [(OPEN, '    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch', '    if false { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch')]),
+    ("uses another database's write", 'odd: a write', '', [(WRITE, '    if store != s.store.id { fail Error.OtherDatabase }\n    if time', '    let _ = store\n    if time')]),
+    ('two at once can write to the data file', 'threads: many', '', [(TIDY, '    s.store.file_turn.acquire(1)\n    defer s.store.file_turn.release(1)\n    let _ = s.write_waiting()?\n', '    let _ = s.write_waiting()?\n')]),
+    ("never waits for a tidy-up that can't keep up", 'threads: writes', '0:4', [(TIDY, '{ limit.saturating_mul(2) } else { limit }) { s.tidy()? }', '{ std.u64.MAX } else { limit }) { s.tidy()? }')]),
+    ("the full check doesn't hold what it reads", 'threads: many', '', [
+        ('hemolith/store/check.blood', '        let _ = d.space.hold(d.saved.number)\n', ''), ('hemolith/store/check.blood', '    store.with_desk { mut d => let _ = d.space.release(root.number) }\n', '')]),
+    ("a tidy-up doesn't give the file's turn back", 'ordinary:', '', [(TIDY, '    let store = s.store\n    defer store.file_turn.release(1)\n    let Tidy', '    let store = s.store\n    let Tidy')]),
+]
+
+# These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.
+WAITS = {"a tidy-up doesn't give the file's turn back"}
+
+
+def copy_workspace(root, to):
+    for name in ('workspace.blood', 'package.lock'):
+        shutil.copy(os.path.join(root, name), to)
+    shutil.copytree(os.path.join(root, 'hemolith'), os.path.join(to, 'hemolith'), ignore=shutil.ignore_patterns('.blood'))
+
+
+def try_one(root, parent, patches, tests, seeds):
+    """Runs these tests with these patches. Gives back which failed, which hung, and what went wrong if it couldn't."""
+    copy = tempfile.mkdtemp(prefix='mistake-', dir=parent)
+    try:
+        copy_workspace(root, copy)
+        for file, old, new in patches:
+            path = os.path.join(copy, file)
+            code = open(path).read()
+            if code.count(old) != 1:
+                return [], [], f'the patch no longer fits {file}: {old[:60]!r} is there {code.count(old)} times'
+            open(path, 'w').write(code.replace(old, new))
+        # It stops at the first test that fails. One is enough.
+        run = subprocess.run(['blood', 'test', 'hemolith/store', '--release', '-x', '-k', tests] + (['--seeds', seeds] if seeds else []),
+                             cwd=copy, capture_output=True, text=True,
+                             env={**os.environ, 'BLOOD_JOBS': str(JOBS), 'NO_COLOR': '1', 'BLOOD_NO_VERDICT_CACHE': '1', 'BLOOD_TEST_TIMEOUT_MS': str(TIMEOUT * 1000)})
+        text = run.stdout + run.stderr
+        total = re.search(r'executed=(\d+) passed=(\d+) failed=(\d+) skipped=\d+ refused=(\d+)', text)
+        if not total or int(total[4]) or not int(total[1]):
+            return [], [], "it doesn't compile:\n" + text[-1500:]
+        failed, hung = [], []
+        for test, how in re.findall(r'^hemolith\.store\.(.+?) \(depth[^\n]*\n  (?!pass)(\w+)', text, re.M):
+            (hung if how == 'timeout' else failed).append(test)
+        if len(failed) + len(hung) != int(total[3]):
+            return [], [], f'{total[3]} tests failed, and this script only found the names of {len(failed) + len(hung)}:\n' + text[-1500:]
+        return failed, hung, ''
+    finally:
+        shutil.rmtree(copy)
+
+
+def main():
+    parent, *rest = sys.argv[1:]
+    # One copy at the start, so that every mistake goes into the same code even if somebody edits it meanwhile.
+    root = tempfile.mkdtemp(prefix='code-', dir=parent)
+    copy_workspace(os.getcwd(), root)
+    start = time.time()
+    chosen = [m for m in MISTAKES if not rest or any(text in m[0] for text in rest)]
+    bad = 0
+    print('| Planted mistake | Noticed | By |\n| --- | --- | --- |', flush=True)
+    with concurrent.futures.ThreadPoolExecutor(SIDE_BY_SIDE) as pool:
+        jobs = [(name, tests, pool.submit(try_one, root, parent, patches, tests, seeds)) for name, tests, seeds, patches in chosen]
+        for name, tests, job in jobs:
+            failed, hung, wrong = job.result()
+            if wrong:
+                print(f'BAD: {name}: {wrong}', flush=True)
+                bad += 1
+            elif failed or (hung and name in WAITS):
+                print(f'| {name} | {"Yes" if failed else "Hung"} | {(failed + hung)[0]} |', flush=True)
+            else:
+                print(f'BAD: {name}: {tests!r} missed it, hung {hung}', flush=True)
+                bad += 1
+    shutil.rmtree(root)
+    print(f'{len(chosen)} mistakes, {bad} bad, {time.time() - start:.0f} s')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

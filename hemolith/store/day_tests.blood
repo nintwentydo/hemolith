@@ -97,9 +97,9 @@ priv fn expected(a: App, count: u64) -> Expected {
                 .Put { tree, key, size } => { let _ = trees[tree].insert(key, value_for(st, i + 1, key, size)) },
                 .Delete { tree, key } => { let _ = trees[tree].remove(key) },
                 .Drop { tree } => trees[tree] = Map.new<u64, Vec<u8>>(),
-                .Load { tree, count } => {
+                .Load { tree, count: rows } => {
                     trees[tree] = Map.new<u64, Vec<u8>>()
-                    for key in 0u64..count { let _ = trees[tree].insert(key, value_for(st, i + 1, key, SIZES[(key + st.seed) % 7])) }
+                    for key in 0u64..rows { let _ = trees[tree].insert(key, value_for(st, i + 1, key, SIZES[(key + st.seed) % 7])) }
                 },
             }
         }
@@ -311,7 +311,10 @@ priv fn is_disks_fault(w: Wrong, stopped: bool) -> bool { match w { .Unreadable 
 
 /// The app starts, has a day, and stops without warning. It only fails if the store did something wrong, and not just because the
 /// disk did. Gives false if an error ended the day.
-priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs } fails { Wrong } {
+priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs } fails { Wrong } { live_until(mut a, options, seed, steps, true)? }
+
+/// The same, and the day only ends with a full check if `checks`. That starts with a tidy-up, so nothing in the log matters after it.
+priv fn live_until(mut a: App, options: Options, seed: u64, steps: u64, checks: bool) -> bool needs { std.sys.Fs } fails { Wrong } {
     let opened = come_back(mut a, options)?
     let .Some(db) = move opened else { return false }
     defer db.close()
@@ -323,13 +326,13 @@ priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs 
         .Ok(_) => true,
         .Err(e) => { if !is_disks_fault(e, stopped) { fail e }; false },
     }
-    if went { is_healthy(s)? }
+    if went && checks { is_healthy(s)? }
     went
 }
 
 /// With nobody reading, every page has to be right, and either free or used by exactly one thing.
 priv fn is_healthy(s: Session) needs { std.sys.Fs } fails { Wrong } {
-    let problems = s.check() catch { _ => return }
+    let problems = s.check() ?? { return }
     if problems.len() > 0 { fail Wrong.Unhealthy }
     let (pages, free, live) = s.store.with_desk { mut d => (d.space.pages(), d.space.free(), d.space.live()) }
     // The header, the root slots, and the two pages that a map this small has.

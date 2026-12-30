@@ -219,7 +219,7 @@ pub fn Write.give_up<T>(move w: Write, s: Session, move answer: T) -> Unsure<T> 
         // A write that has loaded a tree holds page numbers.
         let going: Option<hemolith.pages.Parked> = .Some(move inner)
         s.store.with_desk { mut d =>
-            if std.mem.take(mut going) is .Some(p) { let w = p.pick_up(hemolith.pages.Uncached { file: s.store.data }); w.abandon(mut d.space) }
+            if std.mem.take(mut going) is .Some(p) { p.pick_up(hemolith.pages.Uncached { file: s.store.data }).abandon(mut d.space) }
         }
         s.store.turn.release(1)
     }

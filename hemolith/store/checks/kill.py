@@ -1,0 +1,270 @@
+"""Kills a real program that's using the store, at random moments, then checks its files with a reader that isn't written in Blood.
+
+Build the program first, from the workspace root:
+    blood build hemolith.store_check.main --release -o ./store_check
+Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test)
+
+After each kill it works out what the database holds from the bytes of the data file and the log, and compares that with everything
+the program had told anyone, with what that many writes should have made, and with what the store itself shows afterwards. It also
+checks that the data file's own list of pages in use is exactly the pages its trees use.
+
+A kill only stops the program. Linux still holds anything that wasn't flushed, so this doesn't test a power cut.
+"""
+import concurrent.futures
+import importlib.util
+import os
+import random
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+PAGE = 8192
+FIRST = 9
+KEEPS, TURNS = 300, 16
+NO_TIME = -2 ** 63
+CALLERS = 6
+SIDE_BY_SIDE = 4
+
+# The log has a reader of its own, which isn't written in Blood either.
+spec = importlib.util.spec_from_file_location('log_kill', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../log/checks/kill.py'))
+log_kill = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(log_kill)
+
+
+def stir(n):
+    x = (n % 2147483647 * 48271 + 11) % 2147483647
+    return (x * 48271 + 11) % 2147483647
+
+
+def some_row(n):
+    size = (12, 100, 300, 900, 3000, 9000, 30_000, 500)[stir(n) % 8]
+    unit = bytes((n * 31 + i * (n % 7 + 1)) % 256 for i in range(251))
+    return (struct.pack('<Q', n) + unit * (size // 251 + 1))[:size]
+
+
+def key(n):
+    return struct.pack('>Q', n)
+
+
+def expected(count):
+    """Everything that should be there after this many writes."""
+    if count == 0:
+        return {}
+    recent = range(max(1, count - KEEPS + 1), count + 1)
+    trees = {1: {key(n): some_row(n) for n in recent}, 2: {key(n % TURNS): some_row(n) for n in recent if n > count - TURNS}, 3: {b'n': struct.pack('<Q', count)}}
+    return {(tree, k): v for tree, entries in trees.items() for k, v in entries.items()}
+
+
+class DataFile:
+    def __init__(self, path):
+        self.raw = open(path, 'rb').read()
+        self.used = set()
+        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 1, PAGE), 'the file starts wrong'
+        assert struct.unpack_from('<I', self.raw, 32)[0] == zlib.crc32(self.raw[:32]), 'the header is damaged'
+
+    def page(self, ref):
+        """A page that something points to. Each one can only be used once."""
+        number, crc = ref & 0xFFFFFFFF, ref >> 32
+        assert number >= FIRST and number not in self.used, f'page {number} is used twice, or is not for trees'
+        self.used.add(number)
+        b = self.raw[number * PAGE:(number + 1) * PAGE]
+        assert len(b) == PAGE and zlib.crc32(b) == crc, f'page {number} is damaged'
+        return b
+
+    def newest_root(self):
+        best = None
+        for slot in range(8):
+            b = self.raw[(slot + 1) * PAGE:(slot + 2) * PAGE]
+            if len(b) < PAGE or struct.unpack_from('<I', b, PAGE - 4)[0] != zlib.crc32(b[:PAGE - 4]):
+                continue
+            magic, place, generation, number, pages = struct.unpack_from('<IIQQQ', b)
+            assert magic == 0x31526D48 and place == slot, 'a root is in the wrong slot'
+            size = struct.unpack_from('<H', b, 66)[0]
+            version, unsure, log_generation, log_number, log0, log1 = struct.unpack('<IIQQQQ', b[68:68 + size])
+            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), unsure=unsure)
+            assert version == 1
+            if best is None or generation > best['generation']:
+                best = root
+        assert best, 'there is no root'
+        return best
+
+    def tree(self, root):
+        """Every entry of a tree, in order."""
+        ref, entries, level = struct.unpack('<QQB', root)
+        found = list(self.under(ref, level)) if entries else []
+        assert len(found) == entries, 'a tree has the wrong number of entries'
+        assert all(a[0] < b[0] for a, b in zip(found, found[1:])), 'a tree is out of order'
+        return found
+
+    def under(self, ref, level):
+        b = self.page(ref)
+        magic, its_level, layout, count, _born, prefix, x, y, z = struct.unpack_from('<IBBHQHHHH', b)
+        assert magic == 0x31546D48 and its_level == level and count > 0, 'a page is the wrong kind'
+        shared = b[24:24 + prefix]
+        start = 24 + (prefix + 7) // 8 * 8
+        for i in range(count):
+            long = False
+            if layout == 0:
+                rest = b[start + i * x:start + (i + 1) * x]
+                value = b[z + i * y:z + (i + 1) * y]
+            else:
+                at, length = struct.unpack_from('<HH', b, start + i * 8)
+                size = struct.unpack_from('<H', b, at)[0]
+                long, size = size >= 0x8000, size & 0x7FFF
+                rest = b[at + 2:at + 2 + length]
+                value = b[at + 2 + length:at + 2 + length + size]
+            if level:
+                below = list(self.under(struct.unpack('<Q', value)[0], level - 1))
+                assert below[0][0] >= shared + rest, 'a branch has the wrong key'
+                yield from below
+            else:
+                yield shared + rest, self.long(value) if long else value
+
+    def long(self, value):
+        size, ref, born = struct.unpack('<IQQ', value)
+        each = PAGE - 16
+        refs = [ref]
+        if size > each:
+            b = self.page(ref)
+            n = (size + each - 1) // each
+            assert struct.unpack_from('<IIQ', b) == (0x314C6D48, n, born), 'a list of pages is wrong'
+            refs = struct.unpack_from(f'<{n}Q', b, 16)
+        parts = []
+        for r in refs:
+            b, n = self.page(r), min(size, each)
+            assert struct.unpack_from('<IIQ', b) == (0x31566D48, n, born), 'part of a long value is wrong'
+            parts.append(b[16:16 + n])
+            size -= n
+        return b''.join(parts)
+
+
+def read_database(folder):
+    """What the newest root leads to, the root itself, and the records after it."""
+    data = DataFile(folder + '/data')
+    root = data.newest_root()
+    there = {}
+    for name, tree in data.tree(root['names']):
+        for k, v in data.tree(tree):
+            there[struct.unpack('>Q', name)[0], k] = v
+    # The list of pages in use doesn't have its own pages in it.
+    named = set(data.used)
+    listed = set()
+    for name, bits in data.tree(root['map']):
+        n = int.from_bytes(bits, 'little')
+        first = struct.unpack('>Q', name)[0] * len(bits) * 8
+        listed.update(first + i for i in range(len(bits) * 8) if n >> i & 1)
+    assert listed == named, 'the list of pages in use is wrong'
+    assert max(data.used | {0}) < root['pages'] <= len(data.raw) // PAGE, 'the root has the wrong length'
+
+    for i in (0, 1):
+        assert os.path.getsize(f'{folder}/log{i}') >= root['sizes'][i], 'a log file is shorter than the root says'
+    generation, number = root['log']
+    records, blocks = [], 0
+    for g in (generation, generation + 1):
+        raw, more, befores = log_kill.read_generation(folder, g, number, generation)
+        assert g == generation or all(before <= blocks for before in befores), 'blocks are missing from the generation before'
+        blocks += more
+        at = 0
+        while at + log_kill.RECORD.size <= len(raw):
+            size, n, when = log_kill.RECORD.unpack_from(raw, at)
+            end = at + log_kill.RECORD.size + size
+            if end > len(raw):
+                break
+            number += 1
+            assert n == number, 'a log record has the wrong number'
+            if when != NO_TIME:
+                records.append(raw[at + log_kill.RECORD.size:end])
+            at = end
+    return there, root, records
+
+
+def shown(raw):
+    there, at = {}, 0
+    while at < len(raw):
+        tree, size = struct.unpack_from('<QI', raw, at)
+        k = raw[at + 12:at + 12 + size]
+        at += 12 + size
+        size = struct.unpack_from('<I', raw, at)[0]
+        there[tree, k] = raw[at + 4:at + 4 + size]
+        at += 4 + size
+    return there
+
+
+def count_of(there):
+    return struct.unpack('<Q', there[3, b'n'])[0] if there else 0
+
+
+def kill_again_and_again(program, parent, seed, kills):
+    folder = tempfile.mkdtemp(prefix=f'kill-{seed}-', dir=parent)
+    db = folder + '/db'
+    rnd = random.Random(seed)
+    subprocess.run([program, 'cramped', db], check=True)
+    counts = dict(kills=0, writes=0, roots=0, replayed=0, unheard=0, before_open=0)
+    last, generation = 0, 1
+    for run in range(1, kills + 1):
+        with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
+            p = subprocess.Popen([program, 'run', db, str(CALLERS)], stdout=out, stderr=errors)
+            # Some of them die while they're still opening.
+            time.sleep(rnd.uniform(0, 0.02) if run % 5 == 0 else rnd.uniform(0.02, 0.25))
+            early = p.poll()
+            p.send_signal(signal.SIGKILL)
+            p.wait()
+        assert early is None, f'the program stopped by itself: {early} {open(folder + "/errors").read()}'
+        assert not os.path.getsize(folder + '/errors'), open(folder + '/errors').read()
+        lines = [x.split() for x in open(folder + '/said').read().split('\n')[:-1]]
+        told = max([int(n) for _, n in lines] + [last])
+        opened = [int(n) for what, n in lines if what == 'open']
+        assert not opened or opened == [last], f'it opened with {opened} writes, and there were {last}'
+
+        there, root, records = read_database(db)
+        count = count_of(there)
+        assert there == expected(count), 'the data file holds the wrong things'
+        for record in records:
+            count += 1
+            assert record == struct.pack('<Q', count) + some_row(count), f'the record of write {count} is wrong'
+        assert count >= told, f'somebody was told about write {told}, and the files only have {count}'
+        if run % 3 == 0:
+            # Opening it moves everything into the data file, so this reader goes first.
+            again = subprocess.run([program, 'show', db], capture_output=True)
+            assert again.returncode == 0, f"it wouldn't open: {again.stderr.decode()}"
+            assert shown(again.stdout) == expected(count), 'the store shows the wrong things'
+
+        counts['kills'] += 1
+        counts['writes'] += count - last
+        counts['roots'] += root['generation'] - generation
+        counts['replayed'] += len(records)
+        counts['unheard'] += count > told
+        counts['before_open'] += not opened
+        last, generation = count, root['generation']
+    shutil.rmtree(folder)
+    return counts
+
+
+def main():
+    program, kills, folders = os.path.abspath(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+    bad = False
+    for folder in folders:
+        assert os.listdir(folder) == [], f'{folder} has to be empty'
+    with concurrent.futures.ProcessPoolExecutor(SIDE_BY_SIDE * len(folders)) as pool:
+        jobs = {f: [pool.submit(kill_again_and_again, program, f, seed, kills // SIDE_BY_SIDE) for seed in range(SIDE_BY_SIDE)] for f in folders}
+        for i, folder in enumerate(folders):
+            total = {}
+            for job in jobs[folder]:
+                try:
+                    for k, v in job.result().items():
+                        total[k] = total.get(k, 0) + v
+                except Exception as e:
+                    bad = True
+                    print(f'BAD on disk {i + 1}: {type(e).__name__}: {e}. Its files are still there.')
+            print(f'disk {i + 1}: {total.get("kills", 0)} kills, {total.get("before_open", 0)} of them while opening, {total.get("writes", 0)} writes, '
+                  f'{total.get("roots", 0)} new roots, {total.get("replayed", 0)} records after the newest root, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

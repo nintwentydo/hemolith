@@ -13,9 +13,9 @@ priv fn tally(mut t: Outcomes, o: Outcome) {
 
 /// Opens it, reads everything and runs the check. What was said to be safe has to be there.
 priv fn outcome(a: App) -> Outcome needs { std.sys.Fs } {
-    let db = open<Error>("/db", small(), step_back) catch { _ => return .WontOpen }
+    let db = open<Error>("/db", small(), step_back) ?? { return .WontOpen }
     defer db.close()
-    let s = db.open_session() catch { _ => return .WrongAnswer }
+    let s = db.open_session() ?? { return .WrongAnswer }
     defer s.close()
     let read = try look_with(a, s)
     // A session that has met damage may read every page from the disk, so this one is new.
@@ -28,21 +28,22 @@ priv fn outcome(a: App) -> Outcome needs { std.sys.Fs } {
 }
 
 priv fn check_again(db: Store) -> Option<u64> needs { std.sys.Fs } {
-    let s = db.open_session() catch { _ => return .None }
+    let s = db.open_session() ?? { return .None }
     defer s.close()
-    let problems = s.check() catch { _ => return .None }
+    let problems = s.check() ?? { return .None }
     .Some(problems.len())
 }
 
-/// The ways one page can go bad: a flipped bit in several places, a wiped piece, or all of it wiped.
-priv const HARMS: u64 = 9
+/// The ways one page can go bad: a flipped bit in several places, a wiped piece, or all of it wiped. Place 85 is inside the first
+/// record of a block of the log.
+priv const HARMS: u64 = 10
 
 priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
-    if how < 6 {
-        let at = start + [0u64, 9, 40, 70, len / 2, len - 1][how]
+    if how < 7 {
+        let at = start + [0u64, 9, 40, 70, 85, len / 2, len - 1][how]
         b[at] = b[at] ^ 0x10
-    } else if how < 8 {
-        for i in start + (how - 6) * 4 * PIECE..start + ((how - 6) * 4 + 1) * PIECE { b[i] = 0 }
+    } else if how < 9 {
+        for i in start + (how - 7) * 4 * PIECE..start + ((how - 7) * 4 + 1) * PIECE { b[i] = 0 }
     } else { for i in start..start + len { b[i] = 0 } }
 }
 
@@ -138,7 +139,7 @@ priv fn harm_log(seed: u64, saves: u64, rests: bool, cuts_short: bool) -> (u64, 
             for block in 0u64..good[f].len() / 4096 {
                 for how in 0u64..HARMS {
                     let b = good[f].clone()
-                    if cuts_short { b.truncate(block * 4096 + [0u64, 512, 1, 4095, 2048, 40, 8, 3000, 100][how]) } else { harm(mut b, block * 4096, 4096, how) }
+                    if cuts_short { b.truncate(block * 4096 + [0u64, 512, 1, 4095, 2048, 40, 8, 3000, 100, 64][how]) } else { harm(mut b, block * 4096, 4096, how) }
                     if b == good[f] { continue }
                     for i in 0u64..3 { Drive.replace(files[i], if i == f { b.view_of() } else { good[i].view_of() }) }
                     match outcome(a) { .Right => right += 1, .WontOpen => refused += 1, _ => lost += 1 }
@@ -190,7 +191,7 @@ priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
 /// The power goes at every step from a structure change to the end of the write after it, if there is one. Then the newest root is
 /// damaged as well: one copy, or all of them. Going back to the root before would leave the change out, so that must never happen
 /// without anyone noticing.
-priv fn cut_then_damage(seed: u64, at: u64, mix: u64, all: bool, more: bool) -> (Outcome, bool) needs { std.sys.Fs } {
+priv fn cut_then_damage(seed: u64, at: u64, mix: u64, how: u64, all: bool, more: bool) -> (Outcome, bool) needs { std.sys.Fs } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app()
         let went: Option<()> = try history(mut a, seed, [])
@@ -201,7 +202,8 @@ priv fn cut_then_damage(seed: u64, at: u64, mix: u64, all: bool, more: bool) -> 
         let data = Drive.find("data")
         let b = Drive.bytes(data, false)
         for start in newest_roots(b) {
-            harm(mut b, start, hemolith.pages.PAGE, mix % HARMS)
+            // The first eight ways always change something in a root.
+            harm(mut b, start, hemolith.pages.PAGE, how)
             if !all { break }
         }
         Drive.replace(data, b.view_of())
@@ -224,8 +226,8 @@ test "damage: to the newest root, after a power cut around a structure change" (
     provide { std.sys.MemFs } {
         let finished: u64 = 0
         for at in 1u64..60 {
-            for mix in 0u64..9 {
-                let (o, done) = cut_then_damage(1 + seed / 4, at, mix * 8 + mix + at * 72, all, more)
+            for mix in 0u64..8 {
+                let (o, done) = cut_then_damage(1 + seed / 4, at, mix * 9 + at * 72, (mix + at) % 8, all, more)
                 if o == .Lost || o == .WrongAnswer || o == .CheckMissedIt { let _ = dbg("cut at $at, mix $mix, all copies $all, more after $more: $o") }
                 assert !(o == .Lost || o == .WrongAnswer || o == .CheckMissedIt)
                 // With one copy left, all of it is still there. With none, it has to refuse.

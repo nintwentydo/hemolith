@@ -53,6 +53,7 @@ priv const FIRST: u64 = 1 + hemolith.pages.ROOT_SLOTS
 ///
 /// If the log is damaged, this refuses. Nothing can use the database until this returns.
 pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> Store needs { std.sys.Fs } fails { Error, E } {
+    if memory_here() is .Some(most) && options.cache_bytes > most { fail Error.NotEnoughMemory { most } }
     let lock = take_lock(folder)?
     let (data, found, cache) = {
         errdefer std.sys.Fs.close_quiet(move lock)
@@ -80,6 +81,28 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         replay<E>(core, move opening, move older, apply)?
     }
     Store { core: move core, log: move log }
+}
+
+/// How much memory this program can have, if the system says. A container can have less than the computer does.
+priv fn memory_here() -> Option<u64> needs { std.sys.Fs } {
+    let computer = number_in("/proc/meminfo", "MemTotal:")
+    let container = number_in("/sys/fs/cgroup/memory.max", "")
+    match (computer, container) {
+        (.Some(kb), .Some(bytes)) => .Some(std.num.min(kb.saturating_mul(1024), bytes)),
+        (.Some(kb), .None) => .Some(kb.saturating_mul(1024)),
+        (.None, bytes) => bytes,
+    }
+}
+
+/// The number that comes after `label` in one of Linux's own files. Nothing if there's no such file or number.
+priv fn number_in(path: str, label: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? { return .None }
+    for line in text.lines() {
+        if !line.starts_with(label) { continue }
+        let digits = line[label.len()..line.len()].trim().split(" ")
+        for d in digits { return .Some(std.num.parse_u64(d) ?? { return .None }) }
+    }
+    .None
 }
 
 /// What the data file says about itself.

@@ -4,7 +4,7 @@
 namespace hemolith.store
 
 pub struct Options {
-    /// Memory for busy pages. It never uses more than this for them.
+    /// Memory for busy pages. It never uses more than this for them. Each session takes about 80 KB of it to read with.
     pub cache_bytes: u64 = 67_108_864,
     /// The most sessions that can be open at once.
     pub sessions: u64 = 64,
@@ -46,6 +46,8 @@ pub enum Error {
     OtherDatabase,
     /// `NO_TIME` was given as the time of a write.
     NotATime,
+    /// `cache_bytes` is more memory than there is. Without this, Linux would stop the program.
+    NotEnoughMemory { most: u64 },
     /// A page couldn't be used, or a key or value was refused.
     Page { error: hemolith.pages.Error },
     Log { error: hemolith.log.Error },
@@ -68,6 +70,7 @@ pub fn Error.code(e: Error) -> str {
         .TooManySessions => "too_many_sessions",
         .OtherDatabase => "other_database",
         .NotATime => "not_a_time",
+        .NotEnoughMemory { .. } => "not_enough_memory",
         .Page { error } => error.code(),
         .Log { error } => error.code(),
         .Cache { error } => error.code(),
@@ -89,6 +92,7 @@ impl Show for Error {
             .TooManySessions => s.push("too many things are using this database at once"),
             .OtherDatabase => s.push("this write belongs to another database"),
             .NotATime => s.push("a write can't have the lowest possible time"),
+            .NotEnoughMemory { most } => s.push("the cache is set to more than the $most bytes of memory there are"),
             .Page { error } => s.push("$error"),
             .Log { error } => s.push("the log: $error"),
             .Cache { error } => s.push("$error"),
