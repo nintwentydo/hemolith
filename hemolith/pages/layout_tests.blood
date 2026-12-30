@@ -145,7 +145,7 @@ test "a separator is bigger than everything before it, and short keys keep their
     assert separator(a, b).len() == 16
 }
 
-test "a page with two neighbours swapped, or a branch that leads to page 0, is never let in" {
+test "a page with two neighbours swapped, or a branch that leads to a page with a fixed use, is never let in" {
     // Keys that differ early, and keys where only what's past the first four or eight bytes differs.
     for late in [false, true] {
         for uneven in [false, true] {
@@ -159,7 +159,7 @@ test "a page with two neighbours swapped, or a branch that leads to page 0, is n
                     if late { key.push_u64_be(std.u64.MAX); key.push_u32_be(7) } else { key.push_u64_be((i + 1) << 56); key.push_u32_be(0) }
                     key.push_u64_be((if late { i } else { 100 - i }) << 8)
                     if uneven && i % 3 == 0 { key.push(1) }
-                    run.push(key, [(i + 1).to_u8(), 0, 0, 0, 0, 0, 0, 0], false)
+                    run.push(key, [(i + 10).to_u8(), 0, 0, 0, 0, 0, 0, 0], false)
                 }
                 let f = NOTHING
                 for i in 0u64..run.len() { f = f.with(run, i) }
@@ -180,10 +180,12 @@ test "a page with two neighbours swapped, or a branch that leads to page 0, is n
                 }
                 for i in 0u64..h.count {
                     let .Some(e) = entry_of(Plain { bytes: b }, h, i) else { std.test.fail_msg("not an entry"); return }
-                    let nowhere = b.clone()
-                    nowhere.put_u32_le(e.val, 0)
-                    // In a leaf that's a value like any other.
-                    assert is_whole(Plain { bytes: nowhere }) == (level == 0)
+                    for page in [0u32, 8] {
+                        let elsewhere = b.clone()
+                        elsewhere.put_u32_le(e.val, page)
+                        // In a leaf that's a value like any other.
+                        assert is_whole(Plain { bytes: elsewhere }) == (level == 0)
+                    }
                 }
             }
         }

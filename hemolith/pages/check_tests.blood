@@ -33,7 +33,7 @@ priv fn page_of(run: Run, level: u64, born: u64) -> Vec<u8> {
 }
 
 /// Puts a page on the shelf at `page`, and counts it as in use.
-priv fn Toy.place(mut toy: Toy, page: u32, b: Vec<u8>) -> PageRef {
+fn Toy.place(mut toy: Toy, page: u32, b: Vec<u8>) -> PageRef {
     let at = PageRef { page, sum: checksum(b) }
     if PageWords.from_bytes(b) is .Some(words) { toy.shelve([NewPage { at, words }]) }
     let _ = toy.space.live.add(page.to_u64())
@@ -44,7 +44,7 @@ priv fn Toy.place(mut toy: Toy, page: u32, b: Vec<u8>) -> PageRef {
 
 /// What each build does differently. Everything else about it is right.
 @derive(Copy, Eq, Show)
-priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, AstrayLast, Twice, TwiceNamed, Newer, NewerNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength, LongBorn }
+priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, AstrayLast, Twice, TwiceNamed, Newer, NewerNames, OlderNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength, LongBorn }
 
 /// Tree 1 is a branch (page 12) over two leaves (10 and 11). Tree 2 is a leaf (13) with a long value (14). The names are 15.
 /// Everything was made by write 5.
@@ -65,7 +65,7 @@ priv fn build(wrong: Wrong) -> Toy {
     let one = Root { at: top, level: 1, entries: if wrong == .Count { 7 } else { 6 } }
     let trees: Vec<(u64, Root)> = [(1, one), (2, other)]
     if wrong == .TwiceNamed { trees.push((3, other)) }
-    let names = names_page(if wrong == .NewerNames { 6 } else { 5 }, trees)
+    let names = names_page(if wrong == .NewerNames { 6 } else if wrong == .OlderNames { 4 } else { 5 }, trees)
     if wrong == .ShortName || wrong == .NotARoot {
         let run = Run.new()
         for t in trees {
@@ -110,6 +110,7 @@ priv fn expected(wrong: Wrong) -> Vec<Problem> {
         .TwiceNamed => [Problem { page: 13, tree: .Some(3), what: .UsedTwice }, Problem { page: 13, tree: .Some(3), what: .Count { found: 0, want: 1 } }],
         .Newer => [in_one(11, .Newer)],
         .NewerNames => [anywhere(15, .Newer)],
+        .OlderNames => [in_one(12, .Newer), Problem { page: 13, tree: .Some(2), what: .Newer }],
         .Count => [in_one(12, .Count { found: 6, want: 7 })],
         .ShortName | .NotARoot => [anywhere(15, .NotAName)],
         .Unlisted => [anywhere(11, .MissingFromMap)],
@@ -124,7 +125,7 @@ test "the full check finds each kind of trouble, and nothing else" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .AstrayLast, .Twice, .TwiceNamed, .Newer, .NewerNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength, .LongBorn] {
+        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .AstrayLast, .Twice, .TwiceNamed, .Newer, .NewerNames, .OlderNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength, .LongBorn] {
             let toy = build(wrong)
             finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), expected(wrong), "$wrong")
         }
@@ -226,5 +227,123 @@ test "the full check notices a page that went bad in memory" {
             assert found.len() > 0 && found[0].page.to_u64() == page
             assert found[0].what == .Unreadable { error: Error.Damaged { page: page.to_u32(), what: .Checksum } }
         }
+    }
+}
+
+/// Puts one tree on a shelf, with its names.
+priv fn one_tree(top: Vec<u8>, level: u8, entries: u64) -> Toy {
+    let toy = Toy.new()
+    let at = toy.place(12, top)
+    let names = toy.place(15, names_page(5, [(1, Root { at, level, entries })]))
+    toy.names = Root { at: names, level: 0, entries: 1 }
+    toy.number = 5
+    toy.space.newest = 5
+    toy
+}
+
+test "the full check finds entries that share bytes of their page" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Two entries of 24 bytes, ten bytes apart. The count of unused bytes is wrong as well, so that it all adds up.
+        let b = Vec.filled<u8>(PAGE, 0)
+        put_head(mut b, 0, false, 2, 5, (0, 8100, 44, 0))
+        put_entry(mut b, START + 8, 8110, [2u8, 2u8], Vec.filled<u8>(20, 7), false)
+        let first = Vec.filled<u8>(20, 7)
+        first.put_u16_le(6, 20)
+        first.put_u16_le(8, 0x0202)
+        put_entry(mut b, START, 8100, [1u8, 1u8], first, false)
+        assert is_whole_tree_page(Plain { bytes: b })
+        let toy = one_tree(b, 0, 2)
+        finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), [in_one(12, .Unreadable { error: damaged(12) }), in_one(12, .Count { found: 0, want: 2 })], "shared bytes")
+        // Entries in any order in the page are fine, as long as they're apart.
+        let b = Vec.filled<u8>(PAGE, 0)
+        put_head(mut b, 0, false, 3, 5, (0, 8100, PAGE - 8100 - 22 * 3, 0))
+        put_entry(mut b, START, 8122, [1u8], Vec.filled<u8>(19, 7), false)
+        put_entry(mut b, START + 8, 8144, [2u8], Vec.filled<u8>(19, 7), false)
+        put_entry(mut b, START + 16, 8100, [3u8], Vec.filled<u8>(19, 7), false)
+        let toy = one_tree(b, 0, 3)
+        no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+    }
+}
+
+test "the header and the root slots are never taken for a tree's pages" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for page in [1u32, 8, 9] {
+            let fine = page == 9
+            let at = PageRef { page, sum: 1 }
+            let bytes: Vec<u8> = []
+            Root { at, level: 0, entries: 1 }.push_to(mut bytes)
+            assert Root.from_bytes(bytes).is_some() == fine
+            // A branch of each layout, a leaf with a long value, and a long value's list.
+            assert is_whole(Plain { bytes: branch(1, 5, [(1u8, PageRef { page: 20, sum: 1 }), (2u8, at)]) }) == fine
+            let run = Run.new()
+            run.push_child([1u8], at)
+            run.push_child([2u8, 2u8], PageRef { page: 20, sum: 1 })
+            assert is_whole(Plain { bytes: page_of(run, 1, 5) }) == fine
+            let stub: Vec<u8> = []
+            push_long(LongValue { len: 5000, at, born: 5 }, mut stub)
+            let run = Run.new()
+            run.push([1u8], stub, true)
+            assert is_whole(Plain { bytes: page_of(run, 0, 5) }) == fine
+            let list = long_page(LIST, 2, 5)
+            list.push_u64_le(word_of(PageRef { page: 20, sum: 1 }))
+            list.push_u64_le(word_of(at))
+            list.resize_u8(PAGE, 0)
+            assert is_whole(Plain { bytes: list }) == fine
+        }
+        // A whole tree that's in a root slot.
+        let toy = Toy.new()
+        let names = toy.place(8, names_page(5, [(1, Root { at: toy.place(10, leaf(5, [1u8])), level: 0, entries: 1 })]))
+        let found = check_space(OnShelf { shelf: toy.shelf, file }, toy.space, Root { at: names, level: 0, entries: 1 }, [])
+        assert found.len() > 0 && found[0].page == 8 && found[0].what == .UsedTwice
+    }
+}
+
+test "the same leaf twice is noticed even if its only key is the empty one" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let run = Run.new()
+        run.push([], [42u8], false)
+        let same = toy.place(10, page_of(run, 0, 5))
+        let run = Run.new()
+        run.push_child([], same)
+        run.push_child([1u8], same)
+        let toy = { let t = one_tree(page_of(run, 1, 5), 1, 2); t.shelf[10] = std.mem.replace(mut toy.shelf[10], .None); t }
+        reads_fail(toy, file, Error.Damaged { page: 10, what: .Contents }, "empty key")?
+    }
+}
+
+test "a page whose numbers can't be right is refused" {
+    let good = leaf(5, [1u8, 2, 3])
+    let slotted = { let run = Run.new(); run.push([1u8], [1u8], false); run.push([2u8], [1u8, 2u8], false); page_of(run, 0, 5) }
+    assert is_whole(Plain { bytes: good }) && is_whole(Plain { bytes: slotted })
+    for b in [good, slotted.clone()] {
+        for bad in [(4u64, 41u8), (4u64, 255u8), (5u64, 2u8), (6u64, 0u8)] {
+            let c = b.clone()
+            c[bad.0] = bad.1
+            assert head_of(Plain { bytes: c }).is_none() && !is_whole(Plain { bytes: c })
+        }
+    }
+    // The fourth number isn't used in a slotted page.
+    slotted.put_u16_le(22, 1)
+    assert head_of(Plain { bytes: slotted }).is_none()
+    // Pages for long values: how many bytes, and how many pages in a list.
+    for n in [(PIECE, 0u64, true), (PIECE, PER_PIECE, true), (PIECE, PER_PIECE + 1, false), (LIST, 0, false), (LIST, 1, false), (LIST, 2, true), (LIST, PER_PIECE / 8, true), (LIST, PER_PIECE / 8 + 1, false)] {
+        let b = long_page(n.0, n.1, 5)
+        while b.len() < PAGE { b.push_u64_le(9) }
+        assert is_whole(Plain { bytes: b }) == n.2
+    }
+    // A long value from after the page that has it, or longer than any can be.
+    for v in [(5000u64, 5u64, true), (5000, 6, false), (MAX_VALUE, 5, true), (MAX_VALUE + 1, 5, false)] {
+        let stub: Vec<u8> = []
+        push_long(LongValue { len: v.0, at: PageRef { page: 20, sum: 1 }, born: v.1 }, mut stub)
+        let run = Run.new()
+        run.push([1u8], stub, true)
+        assert is_whole(Plain { bytes: page_of(run, 0, 5) }) == v.2
     }
 }

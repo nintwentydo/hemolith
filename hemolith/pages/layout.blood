@@ -233,6 +233,10 @@ priv fn order_inside<P: Raw>(p: P, a: u64, alen: u64, b: u64, blen: u64) -> Opti
     .Some(alen.cmp(blen))
 }
 
+/// Whether a page in the file could be a tree's: not the header, and not a root slot.
+@inline
+priv fn could_be_ours(at: PageRef) -> bool { at.page.to_u64() >= FIRST_FREE }
+
 /// Whether what a page holds makes sense by itself. A page that isn't one of ours passes: whoever reads it finds that out.
 priv fn is_whole<P: Raw>(p: P) -> bool {
     let .Some(a) = p.u64(0) else { return false }
@@ -244,7 +248,7 @@ priv fn is_whole<P: Raw>(p: P) -> bool {
     if n < 2 || n > PER_PIECE / 8 { return false }
     for i in 0u64..n {
         let .Some(to) = p.u64(LONG_START + i * 8) else { return false }
-        if ref_of(to).page == 0 { return false }
+        if !could_be_ours(ref_of(to)) { return false }
     }
     true
 }
@@ -270,16 +274,17 @@ priv fn is_whole_tree_page<P: Raw>(p: P) -> bool {
         before = head
         if h.level > 0 {
             let .Some(to) = child_of(p, h, i) else { return false }
-            if to.page == 0 { return false }
+            if !could_be_ours(to) { return false }
         }
         if e.long {
             let .Some(v) = long_at(p, e.val) else { return false }
-            if v.at.page == 0 || v.len > MAX_VALUE || v.born > born { return false }
+            if !could_be_ours(v.at) || v.len > MAX_VALUE || v.born > born { return false }
         }
         bytes += 2 + e.klen + e.vlen
         last = .Some(e)
     }
-    // Entries can't share bytes, or what's left after taking one out would be wrong.
+    // Every byte belongs to an entry or is counted as unused. That doesn't prove that no two entries share any, if the page
+    // was made wrong to begin with. Only the full check looks for that.
     bytes + h.dead == PAGE - h.vals
 }
 
@@ -299,7 +304,7 @@ priv fn is_whole_fixed<P: Raw>(p: P, h: Head) -> bool {
         before = head
         if h.level > 0 {
             let .Some(to) = child_of(p, h, i) else { return false }
-            if to.page == 0 { return false }
+            if !could_be_ours(to) { return false }
         }
     }
     true

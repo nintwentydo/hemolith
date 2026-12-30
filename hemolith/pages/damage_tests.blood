@@ -522,3 +522,27 @@ test "a page number isn't used again while the old page is needed, even if both 
         assert toy.space.is_free(long.page)
     }
 }
+
+test "a long value that can't all be read gives none of it" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        w.put(1, [1u8], Vec.filled<u8>(30_000, 1))?
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        // Its four pages come first, then the list. Without the last of the four, three can still be read.
+        toy.shelf[FIRST_FREE + 3] = .None
+        let s = OnShelf { shelf: toy.shelf, file }
+        let root = find_tree(s, toy.names, 1)?
+        let val = Vec.filled<u8>(5, 5)
+        assert (try get(s, root, [1u8], mut val)).is_err() && val.len() == 0
+        let c = Cursor.open(s, root, [], .None, .Forwards)
+        assert c.next()?
+        val = Vec.filled<u8>(5, 5)
+        assert (try c.load(mut val)).is_err() && val.len() == 0
+        val = Vec.filled<u8>(5, 5)
+        if c.value() is .Long { value } { assert (try load(s, value, mut val)).is_err() && val.len() == 0 } else { std.test.fail_msg("it isn't long") }
+    }
+}

@@ -123,12 +123,13 @@ fn Checker.tree<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64
 /// Checks a page and everything under it, and gives the number of entries there. Its keys have to be from `low` on and
 /// before `high`, and it can't have been made after write `born`.
 fn Checker.page<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64>, at: PageRef, level: u8, low: [u8], high: Option<[u8]>, born: u64, is_names: bool, mut found: Vec<Named>) -> u64 needs { std.sys.Fs } {
-    if !k.seen.add(at.page.to_u64()) { k.report(at.page, tree, .UsedTwice); return 0 }
+    if !k.first_use(tree, at) { return 0 }
     let .Some(b) = k.bytes(s, tree, at) else { return 0 }
     let p = Plain { bytes: b }
     let bad = Trouble.Unreadable { error: damaged(at.page) }
     if !is_whole_tree_page(p) { k.report(at.page, tree, bad); return 0 }
     let .Some(h) = head_of(p) else { k.report(at.page, tree, bad); return 0 }
+    if !entries_are_apart(p, h) { k.report(at.page, tree, bad); return 0 }
     let made = p.u64(8) ?? std.u64.MAX
     if made > born { k.report(at.page, tree, .Newer) }
     if h.level != level { k.report(at.page, tree, .Level { found: h.level, want: level }); return 0 }
@@ -161,6 +162,27 @@ fn Checker.page<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64
     h.count
 }
 
+/// Whether nothing else uses this page. The header and the root slots already have one.
+fn Checker.first_use(mut k: Checker, tree: Option<u64>, at: PageRef) -> bool {
+    if could_be_ours(at) && k.seen.add(at.page.to_u64()) { return true }
+    k.report(at.page, tree, .UsedTwice)
+    false
+}
+
+/// Whether no two entries of a page share any of its bytes.
+priv fn entries_are_apart<P: Raw>(p: P, h: Head) -> bool {
+    if h.fixed { return true }
+    let places: Vec<u64> = []
+    for i in 0u64..h.count {
+        let .Some(e) = entry_of(p, h, i) else { return false }
+        // It starts with the two bytes before its key.
+        places.push(((e.key - 2) << 16) | (e.val + e.vlen))
+    }
+    places.sort_u64()
+    for i in 1u64..places.len() { if places[i] >> 16 < places[i - 1] & 0xFFFF { return false } }
+    true
+}
+
 /// Reads a page and checks its checksum, even if it came from memory, where nobody has checked it since.
 fn Checker.bytes<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64>, at: PageRef) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let b: Vec<u8> = []
@@ -172,7 +194,7 @@ fn Checker.bytes<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u6
 /// Checks a long value: that its pages hold as much as the leaf says, and that nothing else uses them.
 fn Checker.long<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64>, v: LongValue) needs { std.sys.Fs } {
     if v.len <= PER_PIECE { k.piece(s, tree, v.at, v.len, v.born); return }
-    if !k.seen.add(v.at.page.to_u64()) { k.report(v.at.page, tree, .UsedTwice); return }
+    if !k.first_use(tree, v.at) { return }
     let .Some(b) = k.bytes(s, tree, v.at) else { return }
     let p = Plain { bytes: b }
     let n = pieces_for(v.len)
@@ -186,7 +208,7 @@ fn Checker.long<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64
 }
 
 fn Checker.piece<S: PageReader + std.Copy>(mut k: Checker, s: S, tree: Option<u64>, at: PageRef, len: u64, born: u64) needs { std.sys.Fs } {
-    if !k.seen.add(at.page.to_u64()) { k.report(at.page, tree, .UsedTwice); return }
+    if !k.first_use(tree, at) { return }
     let .Some(b) = k.bytes(s, tree, at) else { return }
     if !is_long_page(Plain { bytes: b }, PIECE, len, born) { k.report(at.page, tree, .Unreadable { error: damaged(at.page) }) }
 }

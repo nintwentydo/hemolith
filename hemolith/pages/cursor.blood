@@ -208,12 +208,12 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
     }
     let .Some(more) = took else { fail damaged(src.name(at)) }
     // Each leaf has to carry on from the last. If not, a damaged branch has sent us somewhere else.
-    if !(aim is .Key) && got.edge.len() > 0 && got.n > had {
+    if !(aim is .Key) && got.has_edge && got.n > had {
         let near = if r.back { got.key(got.n - 1) } else { got.key(had) }
         let order = std.bytes.cmp(near, got.edge)
         if (if r.back { order != .Less } else { order != .Greater }) { fail damaged(src.name(at)) }
     }
-    if more && got.n > had { set_edge(mut got, if r.back { 0 } else { got.n - 1 }) } else if aim is .Key { got.edge.clear() }
+    if more && got.n > had { set_edge(mut got, if r.back { 0 } else { got.n - 1 }) } else if aim is .Key { got.has_edge = false }
     more
 }
 
@@ -222,6 +222,7 @@ priv fn set_edge(mut got: Entries, i: u64) {
     edge.clear()
     edge.push_bytes(got.key(i))
     got.edge = edge
+    got.has_edge = true
 }
 
 @inline
