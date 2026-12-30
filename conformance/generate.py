@@ -35,7 +35,7 @@ from conformance.reference.errors import Refused  # noqa: E402
 from conformance.reference.evaluate import Ranked  # noqa: E402
 from conformance.reference.values import to_json  # noqa: E402
 from conformance.reference.serve import cap_memory  # noqa: E402
-from conformance.reader import known_codes  # noqa: E402
+from conformance.reader import BadQuestion, Codes, known_codes  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 from conformance.to_sql import Disagree, Skip, translate  # noqa: E402
 
@@ -871,7 +871,8 @@ class Asked:
 
 class Checks:
     def __init__(self, against, keep=False, timeout=20, codes=None):
-        self.against, self.loaded, self.codes, self.known = against, None, codes or {}, known_codes()
+        self.against, self.loaded, self.known = against, None, known_codes()
+        self.codes = codes if isinstance(codes, Codes) else Codes(codes)
         self.engine = SQLite() if against == "sqlite" else Postgres(keep) if against == "postgres" else None
         self.program = Program(against, timeout) if against and not self.engine else None
 
@@ -944,23 +945,26 @@ class Checks:
         said = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
-        code = self.codes.get(code, code)
         if code == "not_built":
             return "skipped because the program hasn't built it"
-        if code is not None and code not in self.known:
+        meanings = self.codes.meanings(code) if code else ()
+        if set(meanings) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
                             "with --codes.")
-        if code == "delete_blocked" and not blockers_fit(error.get("blockers")):
-            raise Different(f"The rows in the way aren't listed the way format.md shows. The program gives {said}")
-        another = bool(code and asked.code and code != asked.code and not {code, asked.code} & STATIC)
-        if code != asked.code and not another:
+        same = asked.code in meanings if code else asked.code is None
+        another = bool(code and asked.code and not same and asked.code not in STATIC and set(meanings) - STATIC)
+        if not same and not another:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
+        if another and meanings == ("delete_blocked",) and not blockers_fit(error.get("blockers")):
+            raise Different(f"The rows in the way aren't listed the way format.md shows. The program gives {said}")
         if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
         if saved(dump, case.floats) != saved(asked.dump, case.floats):
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
         if asked.code:
-            return "refused for another reason" if another else "refused"
+            if another:
+                return "refused for another reason"
+            return "refused" if len(meanings) == 1 or code == asked.code else f"refused with {code}, which --codes also lets mean {asked.code}"
         if asked.answer is None and {"columns", "rows"} & set(got):
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
@@ -1285,14 +1289,19 @@ def main(args=None):
     parser.add_argument("--against", metavar="WHAT", help="sqlite, postgres, or a command that runs a program. "
                         "Without it, only the checks on the reference itself run.")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="leave the Postgres container running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")
     parser.add_argument("--reference", metavar="FOLDER", help="use the copy of the reference in here")
     options = parser.parse_args(args)
     maker = Maker(options.seed, writes=options.against not in ("sqlite", "postgres"), nul=options.against != "postgres")
-    checks = Checks(options.against, options.keep, options.timeout, json.loads(Path(options.codes).read_text()) if options.codes else {})
+    try:
+        codes = Codes.read(options.codes) if options.codes else Codes()
+    except BadQuestion as error:
+        print(f"Can't use the codes in {options.codes}. {error}")
+        return 1
+    checks = Checks(options.against, options.keep, options.timeout, codes)
     outcomes, codes, used, empty, answers, found = Counter(), Counter(), Counter(), 0, 0, 0
     if options.reference:
         cap_memory()        # A mistake in it could try routes that never end.
@@ -1341,7 +1350,7 @@ def main(args=None):
         return 1 if found else 0
     print(f"{outcomes.total()} requests, {outcomes['agreed']} agreed, {outcomes['differed']} differed, {outcomes['refused']} refused")
     for why, count in outcomes.most_common():
-        if why.startswith(("skipped", "refused for")):
+        if why.startswith(("skipped", "refused ")):
             print(f"  {count} {why}")
     print(f"{answers} gave rows or a total, and {empty} of those were empty")
     print("Refused: " + ", ".join(f"{code} {count}" for code, count in codes.most_common() if count))

@@ -107,7 +107,13 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `underflow` | A float result that isn't zero, and is too small for a float to hold |
 | `work_limit` | The request needs too much work |
 
-If your program uses other names, give the runner a JSON file that translates them with `--codes`.
+If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give it a list:
+
+```json
+{"no_such_table": "unknown_table", "bad_limit": ["bad_count", "syntax"]}
+```
+
+A refusal passes if the expected code is in the list. The runner then says how many refusals needed a list and which codes they were, because a long list can hide a real mistake. Keep them short.
 
 ## Writing a question
 

@@ -22,7 +22,7 @@ from conformance import generate, mutants
 from conformance.compare import Loose
 from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
-from conformance.reader import Reader
+from conformance.reader import Reader, known_codes
 from conformance.reference import text as t
 from conformance.reference.evaluate import Ranked
 from conformance.tests.liar import LIES, TRUE
@@ -418,11 +418,29 @@ class Noticing(unittest.TestCase):
             ("select nothing from Shop", {"unknown_field": "unknown_table"}, True),
             ("select nothing from Shop", {"unknown_field": "inexact"}, True),
             ("select 1 / 0 as x from Shop", {"divide_by_zero": "long_name"}, True),
+            ("select nothing from Shop", {"unknown_field": ["syntax", "unknown_field"]}, False),
+            ("select nothing from Shop", {"unknown_field": ["syntax", "unknown_table"]}, True),
+            ("select nothing from Shop", {"unknown_field": ["syntax", "inexact"]}, True),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "divide_by_zero"]}, False),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "inexact"]}, False),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": ["syntax", "unknown_field"]}, True),
         ]:
             with self.subTest(text, codes=codes):
                 checks = Checks(program, codes=codes)
                 self.addCleanup(checks.close)
                 self.assertEqual(bool(self.differs(checks, case(text))), wrong)
+
+    def test_it_counts_refusals_that_needed_a_list(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "codes.json"
+            path.write_text(json.dumps({"syntax": sorted(known_codes())}))
+            code, out = self.run_against("wrong-code", "--count", "60", "--codes", str(path))
+            self.assertEqual(code, 0, out)
+            self.assertRegex(out, r"\n  \d+ refused with syntax, which --codes also lets mean (?!syntax)\w+\n")
+            path.write_text('{"syntax": ["nope"]}')
+            code, out = self.run_against("wrong-code", "--count", "1", "--codes", str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("Can't use the codes", out)
 
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()

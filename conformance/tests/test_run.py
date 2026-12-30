@@ -14,6 +14,8 @@ from pathlib import Path
 
 from conformance import run
 from conformance.compare import key
+from conformance.reader import Codes, Step
+from conformance.run import Wrong, check_reply
 from conformance.targets import Program, Trouble
 from conformance.tests.liar import LIES, TRUE
 
@@ -286,6 +288,66 @@ class Filters(unittest.TestCase):
             codes.write_text('{"syntax": "check_failed"}')
             code, out = liar("wrong-code", "--only", "A negative cost", "--codes", str(codes))
         self.assertEqual(code, 0, out)
+
+
+    def refused(self, codes, question="A negative cost"):
+        """Every refusal says syntax here, and this one should be check_failed."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "codes.json"
+            path.write_text(codes if isinstance(codes, str) else json.dumps(codes))
+            return liar("wrong-code", "--only", question, "--codes", str(path))
+
+    def test_a_code_can_mean_one_of_several(self):
+        code, out = self.refused({"syntax": ["bad_count", "check_failed"]})
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refusal passed only because --codes gives its code several meanings:\n  syntax as check_failed: 1", out)
+
+    def test_a_list_that_does_not_fit_still_fails(self):
+        for wrong in (["bad_count", "unknown_field"], ["syntax", "bad_count"], ["bad_count"]):
+            code, out = self.refused({"syntax": wrong})
+            self.assertEqual(code, 1, out)
+            self.assertIn("1 failed", out)
+            self.assertIn("should be refused with check_failed, and it was refused with syntax", out)
+            self.assertEqual("0 refusals passed only because" in out, len(wrong) > 1, out)
+
+    def test_a_list_only_counts_where_it_was_needed(self):
+        """The same code for both sides passes by itself, and a list of one is only a translation."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "codes.json"
+            for codes, said in [({"check_failed": ["check_failed", "bad_value"]}, "0 refusals passed only because"), ({"check_failed": ["check_failed"]}, "")]:
+                path.write_text(json.dumps(codes))
+                code, out = liar("nothing", "--only", "A negative cost", "--codes", str(path))
+                self.assertEqual(code, 0, out)
+                self.assertEqual("only because" in out, bool(said), out)
+                self.assertIn(said, out)
+
+    def test_a_plain_translation_never_counts(self):
+        """Even when another code in the file has a list."""
+        code, out = self.refused({"syntax": "check_failed", "bad_limit": ["bad_count", "syntax"]})
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 refusals passed only because --codes gives their code several meanings.", out)
+
+    def test_blockers_are_checked_under_any_name(self):
+        step = Step(1, "delete Address where true", code="delete_blocked", blockers=[{"table": "Shipment", "field": "to", "count": 2}])
+        for name, codes in [("delete_blocked", {}), ("in_use", {"in_use": "delete_blocked"}), ("in_use", {"in_use": ["delete_blocked", "syntax"]})]:
+            for blockers, fits in [(step.blockers, True), ([{**step.blockers[0], "count": 1}], False), ([], False), (None, False)]:
+                reply = {"error": {"code": name, "message": "", **({} if blockers is None else {"blockers": blockers})}}
+                with self.subTest(name=name, codes=codes, blockers=blockers):
+                    if fits:
+                        check_reply(step, reply, None, Codes(codes))
+                    else:
+                        self.assertRaisesRegex(Wrong, "The blockers should be Shipment.to 2", check_reply, step, reply, None, Codes(codes))
+
+    def test_a_file_of_codes_has_to_make_sense(self):
+        for codes, why in [({"syntax": "chek_failed"}, "chek_failed"), ({"syntax": ["check_failed", "nope"]}, "nope"), ({"syntax": []}, "syntax"),
+                           ({"syntax": 5}, "syntax"), ({"syntax": [["check_failed"]]}, "syntax"), (["syntax"], "object"), ("{", "JSON"),
+                           ('{"syntax": "check_failed", "syntax": "bad_count"}', "twice")]:
+            code, out = self.refused(codes)
+            self.assertEqual(code, 1, out)
+            self.assertIn("Can't use the codes", out)
+            self.assertIn(why, out)
+            self.assertNotIn("Traceback", out)
+            self.assertNotIn("passed", out)
 
 
 class Readme(unittest.TestCase):

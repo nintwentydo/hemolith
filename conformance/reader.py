@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,6 +66,39 @@ def words_in(page, heading):
 
 def known_codes():
     return words_in("format.md", "### Error codes")
+
+
+class Codes:
+    """What a program's error codes mean in ours. One of its codes can stand for several of ours."""
+    def __init__(self, given=None):
+        self.given = {theirs: (ours,) if isinstance(ours, str) else tuple(ours) for theirs, ours in (given or {}).items()}
+        self.needed = Counter()     # (their code, ours) for each refusal that only passed because of a list
+
+    @staticmethod
+    def read(path):
+        """Reads the file for `--codes`. A slip in it could let a wrong code pass, so it has to be right."""
+        given = read_json(read(Path(path)), "The file")
+        if not isinstance(given, dict):
+            raise BadQuestion("The file has to be a JSON object, from the program's codes to ours.")
+        for theirs, ours in given.items():
+            ours = [ours] if isinstance(ours, str) else ours
+            if not isinstance(ours, list) or not ours or not all(isinstance(c, str) for c in ours):
+                raise BadQuestion(f"{theirs!r} needs one of our codes, or a list of them.")
+            for unknown in set(ours) - known_codes():
+                raise BadQuestion(f"{theirs!r} means {unknown!r}, which isn't one of the codes in format.md.")
+        return Codes(given)
+
+    def meanings(self, code):
+        return self.given.get(code, (code,))
+
+    def report(self):
+        """How many refusals needed a list. A long one could hide a real mistake, so this is always said."""
+        if all(len(ours) == 1 for ours in self.given.values()):
+            return ""
+        n = self.needed.total()
+        lines = [f"\n  {theirs} as {ours}: {count}" for (theirs, ours), count in self.needed.most_common()]
+        return (f"{n} refusal{'s' * (n != 1)} passed only because --codes gives {'its' if n == 1 else 'their'} code several meanings"
+                + (":" if n else ".") + "".join(lines))
 
 
 def read(path):
