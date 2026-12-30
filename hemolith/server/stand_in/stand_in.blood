@@ -1,0 +1,383 @@
+/// A server with no database behind it, for testing clients and `hemolith.server` itself.
+///
+/// ```
+/// stand_in setup NAME USERS_FILE
+/// stand_in serve USERS_FILE [setting=number …]
+/// ```
+///
+/// `setup` can run again with another name to make another user. They're all admins here.
+///
+/// | Query | Answer |
+/// | --- | --- |
+/// | `echo` | one row, with a column for each parameter, in its own type |
+/// | `parameters` | a row for each parameter: its name, and `text to match` if it was plain text, or its type |
+/// | `who` | the name of the user who's asking |
+/// | `rows N` | N rows of six fields |
+/// | `slowly N MS` | N rows, one at a time, with a pause after each |
+/// | `fail after N` | N rows, then an error. It's the error alone if they fit in the first piece. |
+/// | `lists` | lists inside lists |
+/// | `change N` | no rows, and N changed |
+/// | `work MS` | keeps a processor busy, then one row |
+/// | `wait MS` | waits, then one row |
+/// | `late MS N` | waits without looking at the time limit, then N rows |
+/// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
+/// | `add N` | adds N to a total, and gives the total. With a `write_id`, a repeat gets the first reply. |
+/// | `total` | the total |
+/// | `refuse` | always refused, and nothing is added. With a `write_id`, the refusal is saved. If that ID has an earlier reply, it's sent instead, once the refusal is on its way. |
+/// | `clash N` | finishes its answer, then can't save it |
+/// | `pad N BYTES` | adds N, and gives that much text |
+/// | `damage` | damages the saved reply for its `write_id` |
+/// | `old`, `new`, `moved` | the three refusals that every part of Hemolith shares |
+/// | `runs` | how many queries have run so far, with this one |
+namespace stand_in
+
+priv const MS: u64 = 1_000_000
+
+pub fn main()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
+    let ended = provide { std.tasks.PoolTasks } { try start() }
+    if ended is .Err(message) {
+        std.sys.Stdio.eprintln(message.text)
+        std.sys.Process.exit(1)
+    }
+}
+
+priv struct Failed { priv text: str }
+
+priv const USAGE: str = "Usage:\n  stand_in setup NAME USERS_FILE\n  stand_in serve USERS_FILE [setting=number ...]"
+
+priv fn start()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    let verb = std.sys.Env.arg(0) ?? ""
+    if verb == "setup" {
+        let (.Some(name), .Some(path)) = (std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail Failed { text: USAGE } }
+        provide { UsersFile(path) } {
+            hemolith.server.set_up_admin(name) catch { e => fail Failed { text: e.message } }
+        }
+        return
+    }
+    let .Some(path) = std.sys.Env.arg(1) else { fail Failed { text: USAGE } }
+    if verb != "serve" { fail Failed { text: USAGE } }
+    let settings = read_settings()?
+    let users = load_users(path)?
+    let kept = std.sync.Shared.new(Kept { settings: settings.clone(), users: move users, runs: std.sync.Atomic.new(0u64), book: std.sync.Mutex.new(Book { replies: Map.new<std.Uuid, Vec<u8>>() }), names: std.sync.Mutex.new([]) })
+    let served = provide { StandIn(kept) } { try hemolith.server.serve(settings) }
+    std.sync.Shared.release_with(move kept) { move k =>
+        let Kept { names, book, .. } = move k
+        let _ = std.sync.Mutex.into_inner(move book)
+        let _ = std.sync.Mutex.into_inner(move names)
+    }
+    if served is .Err(e) { fail Failed { text: e.message.clone() } }
+}
+
+priv fn load_users(path: str) -> hemolith.access.State needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    if !(std.sys.Fs.exists(path) ?? true) { return hemolith.access.State.new() catch { _ => fail Failed { text: "No users." } } }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 64_000_000) catch { _ => fail Failed { text: "The users file can't be read." } }
+    hemolith.access.State.from_bytes(bytes.view_of()) catch { _ => fail Failed { text: "The users file is damaged." } }
+}
+
+/// Keeps the users in one file that only its owner can read.
+priv layer UsersFile(path: str): hemolith.server.SavedUsers needs { std.sys.Fs } {
+    fn load() -> Option<Vec<u8>> fails { hemolith.server.SetupError } {
+        if !(std.sys.Fs.exists(path) ?? true) { return .None }
+        let bytes = std.sys.Fs.read_regular_bounded(path, 64_000_000) catch {
+            _ => fail hemolith.server.SetupError { message: "The users file can't be read. Nothing was changed." }
+        }
+        .Some(bytes.into_vec())
+    }
+    fn save(state: [u8]) fails { hemolith.server.SetupError } {
+        // A new file from this can only be read by its owner.
+        std.sys.Fs.write(path, state.to_vec()) catch { _ => fail hemolith.server.SetupError { message: "The users file can't be written. No admin was made." } }
+    }
+}
+
+/// Settings given as `name=number`, so checks can make every limit small enough to reach.
+priv fn read_settings() -> hemolith.server.Settings needs { std.sys.Env } fails { Failed } {
+    let s = hemolith.server.Settings { setup_command: "stand_in setup NAME USERS_FILE" }
+    let i: u64 = 2
+    while std.sys.Env.arg(i) is .Some(given) {
+        i += 1
+        let at = given.find("=") ?? given.len()
+        let name = given[0..at]
+        let text = given[std.num.min(at + 1, given.len())..given.len()]
+        if name == "unprotected_address" { s.unprotected_address = .Some(text.clone()); continue }
+        if name == "host_name" { s.host_names.push(text.clone()); continue }
+        let number = std.text.parse_u64(text) catch { _ => fail Failed { text: "'$given' isn't a setting and a number." } }
+        if name == "port" && number <= 65_535 { s.port = number.to_u16() }
+        else if name == "connections" { s.connections = number }
+        else if name == "running" { s.running = number }
+        else if name == "turn_wait_ms" { s.turn_wait_ms = number }
+        else if name == "max_head_bytes" { s.max_head_bytes = number }
+        else if name == "max_headers" { s.max_headers = number }
+        else if name == "max_body_bytes" { s.max_body_bytes = number }
+        else if name == "max_bodies_bytes" { s.max_bodies_bytes = number }
+        else if name == "max_structure_body_bytes" { s.max_structure_body_bytes = number }
+        else if name == "structures_running" { s.structures_running = number }
+        else if name == "max_reading_bytes" { s.max_reading_bytes = number }
+        else if name == "reading_bytes_per_byte" { s.reading_bytes_per_byte = number }
+        else if name == "query_reading_bytes" { s.query_reading_bytes = number }
+        else if name == "structure_reading_bytes" { s.structure_reading_bytes = number }
+        else if name == "small_reading_bytes" { s.small_reading_bytes = number }
+        else if name == "head_time_ms" { s.head_time_ms = number }
+        else if name == "request_time_ms" { s.request_time_ms = number }
+        else if name == "idle_time_ms" { s.idle_time_ms = number }
+        else if name == "time_limit_ms" { s.time_limit_ms = number }
+        else if name == "max_time_limit_ms" { s.max_time_limit_ms = number }
+        else if name == "first_piece_bytes" { s.first_piece_bytes = number }
+        else if name == "piece_bytes" { s.piece_bytes = number }
+        else if name == "stop_time_ms" { s.stop_time_ms = number }
+        else { fail Failed { text: "There's no setting '$name'." } }
+    }
+    s
+}
+
+priv struct Kept {
+    priv settings: hemolith.server.Settings,
+    priv users: hemolith.access.State,
+    priv runs: std.sync.Atomic<u64>,
+    priv book: std.sync.Mutex<Book>,
+    /// The name behind each login that has worked.
+    priv names: std.sync.Mutex<Vec<(hemolith.access.Login, str)>>,
+}
+
+/// What `add` keeps: a total, and the first reply to each write with an ID.
+priv struct Book { priv total: u64 = 0, priv replies: Map<std.Uuid, Vec<u8>> }
+
+priv layer StandIn(kept: std.sync.Shared<Kept>):
+    hemolith.server.Database needs { std.sys.Clock } {
+    fn has_admin() -> bool { kept.with() { k => k.users.has_admin() } }
+    fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
+        let tried = kept.with() { k => try k.users.log_in(name, password) }
+        let login = tried?
+        kept.with() { k => k.names.with() { mut known => if name_of(known, login).is_empty() { known.push((login, name.clone())) } } }
+        login
+    }
+    fn run(by: hemolith.access.Login, kind: hemolith.server.RequestKind, request: hemolith.wire.Request, mut answer: hemolith.wire.AnswerWriter,
+           send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+        let run = kept.with() { k => k.runs.fetch_add(1, .AcqRel) } + 1
+        let words = request.query.split(" ")
+        let first = word(words, 0)
+        if first == "echo" { echo(request.parameters, mut answer)? }
+        else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
+        else if first == "who" {
+            let name = kept.with() { k => k.names.with() { mut known => name_of(known, by) } }
+            one_text(mut answer, "name", name)?
+        }
+        else if first == "rows" { for i in 0..number(words, 1)? { push_order(mut answer, i)?; tell(send(mut answer))? } }
+        else if first == "slowly" {
+            for i in 0..number(words, 1)? { push_order(mut answer, i)?; pause(number(words, 2)?, mut answer, send)? }
+        }
+        else if first == "fail" {
+            for i in 0..number(words, 2)? { push_order(mut answer, i)?; tell(send(mut answer))? }
+            fail hemolith.wire.Error { position: .Some(hemolith.wire.Position { start: 0, end: 4, line: 1, column: 1 }),
+                ..hemolith.wire.Error.new(.BadRequest, "made_to_fail", "This query always fails.").with_detail("correction", "rows") }
+        }
+        else if first == "lists" { lists(mut answer)? }
+        else if first == "change" { answer.changed(number(words, 1)?) }
+        else if first == "work" {
+            let until = std.sys.Clock.now() + number(words, 1)? * MS
+            let sum: u64 = 0
+            while std.sys.Clock.now() < until {
+                for i in 0..100_000u64 { sum = (sum * 31 + i) % 1_000_003 }
+                tell(send(mut answer))?
+            }
+            one_text(mut answer, "done", "${sum % 2}")?
+        }
+        else if first == "wait" { pause(number(words, 1)?, mut answer, send)?; one_text(mut answer, "done", "yes")? }
+        else if first == "late" {
+            std.sys.Clock.sleep(std.time.millis(number(words, 1)?.to_i64()))
+            for i in 0..number(words, 2)? { push_order(mut answer, i)? }
+            return
+        }
+        else if first == "read" {
+            // As much as the server's own sum, in small pieces that are all written to.
+            let most = kept.with() { k => match kind { .Query => k.settings.query_reading_bytes, .Structure => k.settings.structure_reading_bytes } }
+            let each = kept.with() { k => k.settings.reading_bytes_per_byte }
+            let pieces: Vec<Vec<u8>> = []
+            for _ in 0..std.num.min(request.query.len() * each, most) / 65_536 {
+                pieces.push([1u8; 65_536].to_vec())
+                tell(send(mut answer))?
+            }
+            pause(number(words, 1)?, mut answer, send)?
+            one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
+        }
+        else if first == "add" || first == "pad" || first == "refuse" || first == "clash" || first == "damage" || first == "total" {
+            let kept_total = kept.with() { k => k.book.with() { mut book => try write(mut book, request, words, mut answer, send) } }
+            kept_total?
+            return
+        }
+        else if first == "old" { fail hemolith.wire.write_id_too_old() }
+        else if first == "new" { fail hemolith.wire.write_id_too_new() }
+        else if first == "moved" { fail hemolith.wire.structure_changed() }
+        else if first == "runs" {
+            answer.columns([hemolith.wire.Column { name: "runs", kind: .Int }])?
+            answer.begin_row()?
+            answer.int(run.to_i64())?
+            answer.end_row()?
+        }
+        else { fail hemolith.wire.Error.new(.BadRequest, "unknown_query", "The stand-in only knows a few made-up queries.") }
+        tell(send(mut answer))?
+    }
+}
+
+/// The write queries, in the order that a real one works in.
+priv fn write(mut book: Book, request: hemolith.wire.Request, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
+              send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+    let first = word(words, 0)
+    let earlier: Option<Vec<u8>> = if request.write_id is .Some(id) { book.replies.lookup(id) } else { .None }
+    if first == "damage" {
+        if earlier is .Some(saved) && request.write_id is .Some(id) {
+            let bad = saved.clone()
+            bad[bad.len() / 2] = bad[bad.len() / 2] ^ 1
+            book.replies.insert(id, bad)
+        }
+        return
+    }
+    if first == "refuse" {
+        // Part of an answer is written before it's refused, and only then does it look for an earlier reply.
+        one_text(mut answer, "total", "nothing yet")?
+        tell(send(mut answer))?
+        let e = hemolith.wire.Error.new(.Conflict, "refused", "This write is always refused.")
+        answer.finish_with_error(e)
+        if earlier is .Some(saved) { answer.send_again(saved.view_of())?; return }
+        if request.write_id is .Some(id) { book.replies.insert(id, e.to_saved()?) }
+        fail e
+    }
+    if earlier is .Some(saved) { answer.send_again(saved.view_of())?; return }
+    let more = if first == "total" { 0 } else { number(words, 1)? }
+    let total = book.total + more
+    one_text(mut answer, "total", if first == "pad" { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
+    answer.changed(more)
+    tell(send(mut answer))?
+    if request.write_id is .Some(id) {
+        let saved = answer.finish_to_save()?
+        if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
+        book.replies.insert(id, saved)
+    } else if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
+    book.total = total
+}
+
+priv fn word(words: Vec<str>, i: u64) -> str { words.get(i) ?? "" }
+
+priv fn number(words: Vec<str>, i: u64) -> u64 fails { hemolith.wire.Error } {
+    let n = std.text.parse_u64(word(words, i)) catch { _ => fail hemolith.wire.Error.new(.BadRequest, "bad_query", "This query needs a number.") }
+    if n > 100_000_000 { fail hemolith.wire.Error.new(.BadRequest, "bad_query", "That number is too big.") }
+    n
+}
+
+priv fn tell(move stop: Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { match move stop { .Some(e) => fail e, .None => () } }
+
+/// Waits `ms`, asking whether to stop every 10 ms.
+priv fn pause(ms: u64, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
+    needs { std.sys.Clock } fails { hemolith.wire.Error } {
+    let until = std.sys.Clock.now() + ms * MS
+    loop {
+        tell(send(mut answer))?
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 10 * MS)))
+    }
+}
+
+priv fn name_of(known: Vec<(hemolith.access.Login, str)>, by: hemolith.access.Login) -> str {
+    for k in known { if k.0 == by { return k.1.clone() } }
+    ""
+}
+
+priv fn one_text(mut a: hemolith.wire.AnswerWriter, column: str, text: str) fails { hemolith.wire.Error } {
+    a.columns([hemolith.wire.Column { name: column.clone(), kind: .Text }])?
+    a.begin_row()?
+    a.text(text)?
+    a.end_row()?
+}
+
+/// The type a parameter was sent as.
+priv fn type_of(g: hemolith.wire.Given) -> hemolith.wire.ColumnType {
+    match g {
+        .Plain(_) => .Text,
+        .Choice(_) => .Enum,
+        .Row { .. } => .Id,
+        .Value(v) => match v {
+            .Missing => .Null,
+            .Text(_) => .Text,
+            .Bool(_) => .Bool,
+            .Bytes(_) => .Bytes,
+            .Json(_) => .Json,
+            .Enum(_) => .Enum,
+            .Int(_) => .Int,
+            .Decimal(_) => .Decimal(.None),
+            .Float(_) => .Float,
+            .Date(_) => .Date,
+            .Time(_) => .Time,
+            .Timestamp(_) => .Timestamp,
+            .Reference(_) => .Id,
+        },
+    }
+}
+
+priv fn echo(given: Vec<hemolith.wire.Parameter>, mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
+    a.columns([hemolith.wire.Column { name: p.name.clone(), kind: type_of(p.value) } for p in given])?
+    a.begin_row()?
+    for p in given {
+        match p.value {
+            .Plain(text) => a.text(text)?,
+            .Choice(name) => a.choice(name)?,
+            .Row { table, id } => if table is .Some(t) { a.id_in(t, id)? } else { a.id(id)? },
+            .Value(v) => a.value(v)?,
+        }
+    }
+    a.end_row()?
+}
+
+priv fn list_parameters(given: Vec<hemolith.wire.Parameter>, mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
+    a.columns([hemolith.wire.Column { name: "name", kind: .Text }, hemolith.wire.Column { name: "type", kind: .Text }])?
+    for p in given {
+        a.begin_row()?
+        a.text(p.name)?
+        a.text(if p.value is .Plain(_) { "text to match" } else { type_of(p.value).name() })?
+        a.end_row()?
+    }
+}
+
+priv fn lists(mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
+    a.columns([
+        hemolith.wire.Column { name: "numbers", kind: .List([.Int]) },
+        hemolith.wire.Column { name: "lines", kind: .List([.Text, .Decimal(.Some(2)), .List([.Bool])]) },
+    ])?
+    a.begin_row()?
+    a.begin_list()?
+    for i in 1..=3i64 { a.int(i)? }
+    a.end_list()?
+    a.begin_list()?
+    a.begin_item()?
+    a.text("bolt")?
+    a.decimal(cents(1250))?
+    a.begin_list()?
+    a.bool(true)?
+    a.end_list()?
+    a.end_item()?
+    a.end_list()?
+    a.end_row()?
+}
+
+priv fn cents(n: i64) -> decimal.Decimal { decimal.Decimal.from_i64_scale(n, 2) ?? decimal.Decimal.from_i64(0) }
+
+/// Row `i` of the made-up orders. It's always the same for the same `i`.
+priv fn push_order(mut a: hemolith.wire.AnswerWriter, i: u64) fails { hemolith.wire.Error } {
+    if i == 0 {
+        a.columns([
+            hemolith.wire.Column { name: "id", kind: .Id }, hemolith.wire.Column { name: "name", kind: .Text },
+            hemolith.wire.Column { name: "cost", kind: .Decimal(.Some(2)) }, hemolith.wire.Column { name: "placed_on", kind: .Date },
+            hemolith.wire.Column { name: "status", kind: .Enum }, hemolith.wire.Column { name: "quantity", kind: .Int },
+        ])?
+    }
+    let mixed = i * 2_654_435_761
+    a.begin_row()?
+    a.id(std.Uuid { hi: 0x019b_7e00_0000_7000 + i % 4096, lo: 0x8000_0000_0000_0000 + mixed % 2_147_483_647 })?
+    a.text("customer number ${i % 50_000}")?
+    a.decimal(cents((i % 1_000_000).to_i64()))?
+    a.date(20_454 + (i % 365).to_i32())?
+    a.choice(match i % 3 { 0 => "open", 1 => "paid", _ => "sent" })?
+    a.int((i % 500).to_i64())?
+    a.end_row()?
+}

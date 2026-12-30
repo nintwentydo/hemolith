@@ -1,0 +1,170 @@
+namespace hemolith.wire
+
+priv fn two_rows() -> AnswerWriter fails { Error } {
+    let w = AnswerWriter.new()
+    w.columns([Column { name: "a", kind: .Int }])?
+    for i in 0..2i64 { w.begin_row()?; w.int(i)?; w.end_row()? }
+    w.changed(2)
+    w
+}
+
+priv fn saved_rows() -> Vec<u8> fails { Error } {
+    let w = two_rows()?
+    w.finish_to_save()?
+}
+
+priv fn text_of(w: AnswerWriter) -> str { std.text.from_utf8_lossy(w.ready()) }
+
+test "a saved answer comes back exactly as it was" {
+    let first = two_rows()?
+    let saved = first.finish_to_save()?
+    assert first.has_ended() && first.refusal().is_none()
+    // Whatever was on its way, even a refusal or half a row, gives way to it.
+    let empty = AnswerWriter.new()
+    let refused = AnswerWriter.new()
+    refused.finish_with_error(Error.new(.Conflict, "clash", "No."))
+    let half = two_rows()?
+    half.begin_row()?
+    let finished = AnswerWriter.new()
+    finished.finish()?
+    let all = [empty, refused, half, finished]
+    for again in mut all {
+        again.send_again(saved.view_of())?
+        assert text_of(again) == text_of(first)
+        assert again.rows() == 2 && again.has_ended() && again.refusal().is_none()
+    }
+}
+
+test "a saved refusal comes back as the same refusal, of the same kind" {
+    for kind in KINDS {
+        let e = Error { position: .Some(Position { start: 1, end: 2, line: 1, column: 2 }), ..Error.new(kind, "clash", "It's \"taken\".") }
+        let first = AnswerWriter.new()
+        first.finish_with_error(e)
+        let again = two_rows()?
+        again.send_again(e.to_saved()?.view_of())?
+        assert text_of(again) == text_of(first)
+        assert again.refusal() is .Some(r) && r.kind == kind && r.code == "clash"
+        assert again.rows() == 0
+    }
+}
+
+test "an error replaces an answer that was finished, or that came back" {
+    let e = Error.new(.Busy, "not_saved", "No.")
+    let finished = two_rows()?
+    let saved = finished.finish_to_save()?
+    finished.finish_with_error(e)
+    let again = AnswerWriter.new()
+    again.send_again(saved.view_of())?
+    again.finish_with_error(e)
+    for w in [finished, again] {
+        assert text_of(w) == "{\"error\":{\"code\":\"not_saved\",\"message\":\"No.\"}}"
+        assert w.refusal() is .Some(r) && r.kind == .Busy
+    }
+}
+
+test "nothing can take the place of an answer that has begun to leave" {
+    let saved = saved_rows()?
+    let w = two_rows()?
+    w.clear_ready()
+    assert (try w.send_again(saved.view_of())) is .Err(e) && e.kind == .Broken
+    assert (try w.finish_to_save()) is .Err(e) && e.kind == .Broken
+    assert !w.has_ended()
+}
+
+test "damaged replies are refused, whichever byte is wrong" {
+    let answer = saved_rows()?
+    let refusal = Error.new(.Conflict, "clash", "No.").to_saved()?
+    for saved in [answer, refusal] {
+        for i in 0..saved.len() {
+            for flip in [1u8, 0x80, 0xff] {
+                let bad = saved.clone()
+                bad[i] = bad[i] ^ flip
+                assert_damaged(bad.view_of())
+            }
+            assert_damaged(saved.view_of()[0..i])
+        }
+        let longer = saved.clone()
+        longer.push(0)
+        assert_damaged(longer.view_of())
+    }
+    // A checksum that's right, over a kind that isn't there or a refusal that isn't one.
+    assert_damaged(to_saved(9, 0, b"{}")?.view_of())
+    assert_damaged(to_saved(4, 0, b"{\"changed\":0,\"complete\":true}")?.view_of())
+}
+
+priv fn assert_damaged(saved: [u8]) needs { std.test.Asserts } {
+    let w = two_rows() catch { _ => { std.test.fail_msg("no rows"); return } }
+    let before = text_of(w)
+    assert (try w.send_again(saved)) is .Err(e) && e.code == "damaged_reply" && e.kind == .Broken
+    assert text_of(w) == before && !w.has_ended()
+}
+
+test "a reply over the limit is refused before it's saved" {
+    let fits = MAX_SAVED_BYTES - SAVED_HEAD_BYTES
+    // All but the text itself.
+    let around = "{\"columns\":[{\"name\":\"a\",\"type\":\"text\"}],\"rows\":[[\"\"]],\"changed\":0,\"complete\":true}".len()
+    for (over, works) in [(0u64, true), (1u64, false)] {
+        let w = AnswerWriter.new()
+        w.columns([Column { name: "a", kind: .Text }])?
+        w.begin_row()?
+        w.text(std.text.repeat("x", fits - around + over))?
+        w.end_row()?
+        let saved = try w.finish_to_save()
+        assert saved.is_ok() == works
+        if saved is .Ok(bytes) {
+            assert bytes.len() == MAX_SAVED_BYTES
+            let again = AnswerWriter.new()
+            again.send_again(bytes.view_of())?
+        }
+        if saved is .Err(e) { assert e.code == "reply_too_big" && e.kind == .Limit && e.message.contains("Nothing was changed") }
+    }
+    let long = Error.new(.Conflict, "clash", std.text.repeat("x", MAX_SAVED_BYTES))
+    assert (try long.to_saved()) is .Err(e) && e.code == "reply_too_big"
+}
+
+test "a write ID that's too old never reads as if the write didn't happen" {
+    let old = write_id_too_old()
+    assert old.kind == .Conflict && old.code == "write_id_too_old"
+    assert old.message.contains("doesn't know whether") && old.message.contains("Look at the data")
+    assert !old.message.lower().contains("nothing happened") && !old.message.lower().contains("nothing was changed")
+    let new = write_id_too_new()
+    assert new.kind == .BadRequest && new.code == "write_id_too_new"
+    assert new.message.contains("more than a day ahead") && new.message.contains("Nothing happened")
+    let moved = structure_changed()
+    assert moved.kind == .Busy && moved.code == "structure_changed"
+    assert moved.message.contains("Nothing happened") && moved.message.contains("safe to send")
+}
+
+test "a write ID that came with something else never reads as if that didn't happen" {
+    let e = write_id_reused()
+    assert e.kind == .Conflict && e.code == "write_id_reused"
+    let message = e.message.lower()
+    for word in ["query", "parameters", "database", "login", "may have happened", "look at the data", "new write_id"] { assert message.contains(word) }
+    for word in ["nothing", "didn't", "wasn't", "not ", "no change", "refused"] { assert !message.contains(word) }
+}
+
+test "a blocked delete says what's in the way, and whether there's more that this login can't see" {
+    let id = hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000001")?
+    let blockers = [Blocker { table: "order \"line\"", field: "item", count: 12, first: [id, id] }, Blocker { table: "secret", field: "item", count: 1, first: [] }]
+    let out = std.bytes.Bytes.new()
+    push_error(mut out, delete_blocked("3 rows are in the way.", blockers, true))
+    let id_text = "\"019b7e00-0000-7000-8000-000000000001\""
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"error\":{\"code\":\"delete_blocked\",\"message\":\"3 rows are in the way.\",\"details\":{\"blockers\":[{\"table\":\"order \\\"line\\\"\",\"field\":\"item\",\"count\":12,\"first\":[$id_text,$id_text]},{\"table\":\"secret\",\"field\":\"item\",\"count\":1,\"first\":[]}],\"hidden_blockers\":true}}}"
+    // Both are there even when there's nothing to say.
+    out.clear()
+    push_error(mut out, delete_blocked("x", [], false))
+    assert std.text.from_utf8_lossy(out.view_of()).contains("\"details\":{\"blockers\":[],\"hidden_blockers\":false}")
+}
+
+test "a list of blockers that's too long to send says how many aren't on it" {
+    let name = std.text.repeat("n", 128)
+    let many = [Blocker { table: name.clone(), field: name.clone(), count: std.u64.MAX, first: [] } for _ in 0u64..5000]
+    let e = delete_blocked("x", many, false)
+    // It can still be saved as the reply to a write.
+    assert e.to_saved()?.len() < MAX_SAVED_BYTES
+    let .Json(list) = e.details[0].value else { std.test.fail_msg("no list"); return }
+    let text = list.text().to_owned()
+    let listed = text.split("\"table\"").len() - 1
+    let .Int(left_out) = e.details[2].value else { std.test.fail_msg("no count"); return }
+    assert e.details[2].name == "blockers_left_out" && listed > 1000 && listed + left_out.to_u64() == 5000
+}

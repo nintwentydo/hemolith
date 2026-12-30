@@ -1,0 +1,263 @@
+// A refusal, and how it's written.
+namespace hemolith.wire
+
+/// Why a request was refused.
+@derive(Show)
+pub struct Error {
+    /// For the server, which picks the HTTP status from it. It isn't sent.
+    pub kind: Error.Kind,
+    /// A short name that never changes, for programs to act on, such as `unknown_field`.
+    pub code: str,
+    /// What's wrong and how to fix it, in words a person can use. The wording can change.
+    pub message: str,
+    /// Where in the query text the problem is.
+    pub position: Option<Position> = .None,
+    /// More for programs to use, such as `correction`.
+    pub details: Vec<Detail> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// The request itself is wrong, and sending it again won't help.
+    BadRequest,
+    /// The login isn't allowed to do this.
+    NotAllowed,
+    NotFound,
+    /// It doesn't fit what's saved, such as a unique clash.
+    Conflict,
+    /// It asked for more than a limit allows.
+    Limit,
+    /// Try again later.
+    Busy,
+    /// Something is wrong on the server.
+    Broken,
+    /// What a client gets when it reads an error. The kind isn't sent, so use the code.
+    NotSent,
+}
+
+/// A stretch of the query text. `start` and `end` are bytes from 0, and `end` is just past it.
+/// `line` and `column` count from 1.
+@derive(Copy, Eq, Show)
+pub struct Position { pub start: u64, pub end: u64, pub line: u64, pub column: u64 }
+
+/// `value` is sent the way it would be in an answer. Text, booleans, ints and JSON read back as
+/// themselves. Anything else reads back as text.
+@derive(Show)
+pub struct Detail { pub name: str, pub value: hemolith.value.Value }
+
+pub fn Error.new(kind: Error.Kind, code: str, message: str) -> Error {
+    Error { kind, code: code.clone(), message: message.clone() }
+}
+
+/// Adds one detail made of text.
+pub fn Error.with_detail(move e: Error, name: str, text: str) -> Error {
+    e.details.push(Detail { name: name.clone(), value: .Text(text.clone()) })
+    e
+}
+
+// --- Errors that mean the same wherever they're found ------------------------------------------------
+
+/// The time inside a write ID is so long ago that its record may have been thrown away.
+///
+/// **Hemolith doesn't know whether the write happened**, and the message says so. It must never read as
+/// if it didn't.
+pub fn write_id_too_old() -> Error {
+    Error.new(.Conflict, "write_id_too_old",
+        "This write_id is too old for Hemolith to remember, so it doesn't know whether this write already happened. Look at the data before you send it again with a new write_id.")
+}
+
+/// The time inside a write ID is more than a day ahead of the server's clock.
+pub fn write_id_too_new() -> Error {
+    Error.new(.BadRequest, "write_id_too_new",
+        "The time in this write_id is more than a day ahead of the server's clock. Nothing happened. Check the clock on the machine that made it.")
+}
+
+/// This ID came before with something else: a different text, parameters, database or login.
+///
+/// **What it came with then may have happened**, and an app that changed its login partway could be the one
+/// asking. So the message says that, and never that nothing happened. It doesn't say which of them differs,
+/// because the other write could be someone else's.
+pub fn write_id_reused() -> Error {
+    Error.new(.Conflict, "write_id_reused",
+        "This write_id came before with a different query, parameters, database or login, and what it came with then may have happened. Look at the data before you send this again with a new write_id.")
+}
+
+/// Other people's changes to the structure kept getting in the way of this request.
+pub fn structure_changed() -> Error {
+    Error.new(.Busy, "structure_changed",
+        "The structure of the database kept changing while this request was starting. Nothing happened, and it's safe to send it again.")
+}
+
+/// Rows that stop a delete, through one field that points at what would go.
+@derive(Eq, Show)
+pub struct Blocker {
+    pub table: str,
+    pub field: str,
+    /// How many there are.
+    pub count: u64,
+    /// The first few. It's empty if the login can't read that table.
+    pub first: Vec<std.Uuid>,
+}
+
+/// The most text for the list of blockers.
+priv const MAX_BLOCKERS_BYTES: u64 = 500_000
+
+/// A delete that something still points at. Its details are always these two:
+///
+/// - `blockers`: a list of `{"table", "field", "count", "first"}`
+/// - `hidden_blockers`: whether rows that this login can't know about are in the way too
+///
+/// With thousands of long names the list could be too long to send. Then there's a third,
+/// `blockers_left_out`, with how many aren't on it.
+pub fn delete_blocked(message: str, blockers: [Blocker], hidden_blockers: bool) -> Error {
+    let list = std.bytes.Bytes.with_capacity(256)
+    let listed: u64 = 0
+    list.push_byte('[')
+    for b in blockers {
+        let one = std.bytes.Bytes.with_capacity(128)
+        push_blocker(mut one, b)
+        if list.len() + one.len() + 2 > MAX_BLOCKERS_BYTES { break }
+        if listed > 0 { list.push_byte(',') }
+        list.push_bytes(one.view_of())
+        listed += 1
+    }
+    list.push_byte(']')
+    // This is JSON that was just written, so it can always be read.
+    let value = hemolith.value.read_json(std.text.from_utf8_lossy(list.view_of())) ?? .Missing
+    let e = Error.new(.Conflict, "delete_blocked", message)
+    e.details.push(Detail { name: "blockers", value })
+    e.details.push(Detail { name: "hidden_blockers", value: .Bool(hidden_blockers) })
+    if listed < blockers.len() { e.details.push(Detail { name: "blockers_left_out", value: .Int((blockers.len() - listed).to_i64()) }) }
+    e
+}
+
+priv fn push_blocker(mut out: std.bytes.Bytes, b: Blocker) {
+    out.push_str("{\"table\":")
+    std.json.push_str(mut out, b.table)
+    out.push_str(",\"field\":")
+    std.json.push_str(mut out, b.field)
+    out.push_str(",\"count\":")
+    push_int(mut out, std.num.min(b.count, std.i64.MAX.to_u64()).to_i64())
+    out.push_str(",\"first\":[")
+    for i in 0..b.first.len() {
+        out.push_str(if i > 0 { ",\"" } else { "\"" })
+        push_uuid(mut out, b.first[i])
+        out.push_byte('"')
+    }
+    out.push_str("]}")
+}
+
+/// Writes an answer that's only an error: `{"error":{…}}`.
+pub fn push_error(mut out: std.bytes.Bytes, e: Error) {
+    out.push_str("{\"error\":")
+    push_error_object(mut out, e)
+    out.push_byte('}')
+}
+
+priv fn push_error_object(mut out: std.bytes.Bytes, e: Error) {
+    out.push_str("{\"code\":")
+    std.json.push_str(mut out, e.code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    if e.position is .Some(p) {
+        out.push_str(",\"position\":{\"start\":")
+        out.push_u64(p.start)
+        out.push_str(",\"end\":")
+        out.push_u64(p.end)
+        out.push_str(",\"line\":")
+        out.push_u64(p.line)
+        out.push_str(",\"column\":")
+        out.push_u64(p.column)
+        out.push_byte('}')
+    }
+    if e.details.len() > 0 {
+        out.push_str(",\"details\":{")
+        for i in 0..e.details.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, e.details[i].name)
+            out.push_byte(':')
+            push_detail(mut out, e.details[i].value)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+priv fn push_detail(mut out: std.bytes.Bytes, v: hemolith.value.Value) {
+    match v {
+        .Missing => out.push_str("null"),
+        .Bool(x) => out.push_str(if x { "true" } else { "false" }),
+        .Int(x) => push_int(mut out, x),
+        .Json(x) => out.push_str(x.text()),
+        _ => {
+            // Only an enum's choice has no text without the schema, and nobody has a reason to send one.
+            let text = hemolith.value.to_text(v) ?? ""
+            std.json.push_str(mut out, text)
+        },
+    }
+}
+
+/// A whole number, as text if JavaScript would round it.
+priv fn push_int(mut out: std.bytes.Bytes, x: i64) {
+    let plain = x >= -LARGEST_PLAIN_INT && x <= LARGEST_PLAIN_INT
+    if !plain { out.push_byte('"') }
+    out.push_i64(x)
+    if !plain { out.push_byte('"') }
+}
+
+/// Reads the object after `"error":`.
+priv fn read_error(mut s: Scan) -> Error fails { Trouble } {
+    let code: Option<str> = .None
+    let message: Option<str> = .None
+    let position: Option<Position> = .None
+    let details: Vec<Detail> = []
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        let at = s.at
+        if key == "code" { set_once(mut code, take_text(mut s)?, at)? }
+        else if key == "message" { set_once(mut message, take_text(mut s)?, at)? }
+        else if key == "position" { set_once(mut position, read_position(mut s)?, at)? }
+        else if key == "details" { read_details(mut s, mut details)? }
+        else { let _ = take_raw(mut s)? }
+    }
+    let .Some(code) = code else { fail wrong(s.at) }
+    let .Some(message) = message else { fail wrong(s.at) }
+    Error { kind: .NotSent, code, message, position, details }
+}
+
+priv fn read_position(mut s: Scan) -> Position fails { Trouble } {
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    let line: Option<u64> = .None
+    let column: Option<u64> = .None
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        let at = s.at
+        if key == "start" { set_once(mut start, take_count(mut s)?, at)? }
+        else if key == "end" { set_once(mut end, take_count(mut s)?, at)? }
+        else if key == "line" { set_once(mut line, take_count(mut s)?, at)? }
+        else if key == "column" { set_once(mut column, take_count(mut s)?, at)? }
+        else { let _ = take_raw(mut s)? }
+    }
+    match (start, end, line, column) {
+        (.Some(start), .Some(end), .Some(line), .Some(column)) => Position { start, end, line, column },
+        _ => fail wrong(s.at),
+    }
+}
+
+priv fn read_details(mut s: Scan, mut details: Vec<Detail>) fails { Trouble } {
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(name) {
+        let value = take_detail(mut s)?
+        details.push(Detail { name, value })
+    }
+}
+
+/// Fills an empty place. A second value for it is trouble, because there's no telling which was meant.
+priv fn set_once<T>(mut place: Option<T>, move x: T, at: u64) fails { Trouble } {
+    if place.is_some() { fail wrong(at) }
+    place = .Some(x)
+}
