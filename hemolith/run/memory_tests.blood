@@ -446,6 +446,16 @@ test "two databases with the same structure number don't get each other's struct
             assert known.schema.table_named("Right").is_some() && known.schema.table_named("Left").is_none()
             assert known.id.number == id.number
         }
+        // The same goes for a new database in an old store.
+        provide { Tables.InMemory(left) } { Rows.structure(mut known)? }
+        let old = known.id
+        left.clear()
+        restructure_now(left, [new_table("Newer", [int_field("n")], [], .None)])?
+        provide { Tables.InMemory(left) } {
+            assert (try Changes.begin(old)) == Result<(), ChangeError>.Err(.StructureChanged)
+            Rows.structure(mut known)?
+        }
+        assert known.id.number == old.number && known.schema.table_named("Newer").is_some()
     }
 }
 
