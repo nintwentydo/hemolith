@@ -1,0 +1,147 @@
+/// The full check, on small trees built by hand with one thing wrong at a time.
+namespace hemolith.pages
+
+/// A leaf with these one-byte keys and values.
+priv fn leaf(born: u64, keys: [u8]) -> Vec<u8> {
+    let run = Run.new()
+    for i in 0u64..keys.len() { run.push(keys[i..i + 1], keys[i..i + 1], false) }
+    page_of(run, 0, born)
+}
+
+priv fn branch(level: u64, born: u64, below: [(u8, PageRef)]) -> Vec<u8> {
+    let run = Run.new()
+    for b in below { run.push_child([b.0], b.1) }
+    page_of(run, level, born)
+}
+
+priv fn names_page(born: u64, trees: [(u64, Root)]) -> Vec<u8> {
+    let run = Run.new()
+    for t in trees {
+        let bytes: Vec<u8> = []
+        t.1.push_to(mut bytes)
+        run.push(name_key(t.0), bytes, false)
+    }
+    page_of(run, 0, born)
+}
+
+priv fn page_of(run: Run, level: u64, born: u64) -> Vec<u8> {
+    let f = NOTHING
+    for i in 0u64..run.len() { f = f.with(run, i) }
+    let b: Vec<u8> = []
+    run.lay_out(0, run.len(), f, level, born, mut b)
+    b
+}
+
+/// Puts a page on the shelf at `page`, and counts it as in use.
+priv fn Toy.place(mut toy: Toy, page: u32, b: Vec<u8>) -> PageRef {
+    let at = PageRef { page, sum: checksum(b) }
+    if PageWords.from_bytes(b) is .Some(words) { toy.shelve([NewPage { at, words }]) }
+    let _ = toy.space.live.add(page.to_u64())
+    let _ = toy.space.busy.add(page.to_u64())
+    toy.space.pages = std.num.max(toy.space.pages, page.to_u64() + 1)
+    at
+}
+
+/// What each build does differently. Everything else about it is right.
+@derive(Copy, Eq, Show)
+priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, Twice, TwiceNamed, Newer, NewerNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength }
+
+/// Tree 1 is a branch (page 12) over two leaves (10 and 11). Tree 2 is a leaf (13) with a long value (14). The names are 15.
+/// Everything was made by write 5.
+priv fn build(wrong: Wrong) -> Toy {
+    let toy = Toy.new()
+    let a = toy.place(10, leaf(5, [1u8, 2, 3]))
+    let b = toy.place(11, leaf(if wrong == .Newer { 6 } else { 5 }, if wrong == .Astray { [4u8, 6, 7] } else { [5u8, 6, 7] }))
+    let second = if wrong == .Twice { a } else if wrong == .Absent { PageRef { page: 16, sum: 1 } } else { b }
+    let top = toy.place(12, branch(if wrong == .Level { 2 } else { 1 }, 5, [(if wrong == .AstrayFirst { 2u8 } else { 1u8 }, a), (5u8, second)]))
+    let long = long_page(PIECE, 5000, 5)
+    long.resize_u8(PAGE, 9)
+    let stub: Vec<u8> = []
+    push_long(LongValue { len: if wrong == .LongLength { 5001 } else { 5000 }, at: toy.place(14, long), born: 5 }, mut stub)
+    let run = Run.new()
+    run.push([1u8], stub, true)
+    if wrong == .LongTwice { run.push([2u8], stub, true) }
+    let other = Root { at: toy.place(13, page_of(run, 0, 5)), level: 0, entries: run.len() }
+    let one = Root { at: top, level: 1, entries: if wrong == .Count { 7 } else { 6 } }
+    let trees: Vec<(u64, Root)> = [(1, one), (2, other)]
+    if wrong == .TwiceNamed { trees.push((3, other)) }
+    let names = names_page(if wrong == .NewerNames { 6 } else { 5 }, trees)
+    if wrong == .ShortName || wrong == .NotARoot {
+        let run = Run.new()
+        for t in trees {
+            let bytes: Vec<u8> = []
+            t.1.push_to(mut bytes)
+            run.push(name_key(t.0), bytes, false)
+        }
+        if wrong == .ShortName { run.push([1u8], run.val(0).to_vec(), false) } else { run.push(name_key(9), Vec.filled<u8>(ROOT_BYTES, 0), false) }
+        names = page_of(run, 0, 5)
+    }
+    let at = toy.place(15, names)
+    let entries: u64 = if wrong == .TwiceNamed || wrong == .ShortName || wrong == .NotARoot { 3 } else { 2 }
+    toy.names = Root { at, level: 0, entries }
+    toy.number = 5
+    toy.space.newest = 5
+    match wrong {
+        .Unlisted => { let _ = toy.space.live.remove(11) },
+        .Extra => { let _ = toy.space.live.add(20) },
+        .Free => { let _ = toy.space.busy.remove(11) },
+        _ => {},
+    }
+    toy
+}
+
+priv fn in_one(page: u32, what: Trouble) -> Problem { Problem { page, tree: .Some(1), what } }
+priv fn anywhere(page: u32, what: Trouble) -> Problem { Problem { page, tree: .None, what } }
+
+/// Every problem that the check should find, in the order it finds them.
+priv fn expected(wrong: Wrong) -> Vec<Problem> {
+    match wrong {
+        .Nothing | .HeldFree => [],
+        .Absent => [
+            in_one(16, .Unreadable { error: Error.Damaged { page: 16, what: .Missing } }), in_one(12, .Count { found: 3, want: 6 }),
+            anywhere(16, .MissingFromMap), anywhere(11, .OnlyInMap), anywhere(16, .FreeButNeeded),
+        ],
+        .Level => [
+            in_one(12, .Level { found: 2, want: 1 }), in_one(12, .Count { found: 0, want: 6 }), anywhere(10, .OnlyInMap), anywhere(11, .OnlyInMap),
+        ],
+        .Astray => [in_one(11, .Astray)],
+        .AstrayFirst => [in_one(10, .Astray)],
+        .Twice => [in_one(10, .UsedTwice), in_one(12, .Count { found: 3, want: 6 }), anywhere(11, .OnlyInMap)],
+        .TwiceNamed => [Problem { page: 13, tree: .Some(3), what: .UsedTwice }, Problem { page: 13, tree: .Some(3), what: .Count { found: 0, want: 1 } }],
+        .Newer => [in_one(11, .Newer)],
+        .NewerNames => [anywhere(15, .Newer)],
+        .Count => [in_one(12, .Count { found: 6, want: 7 })],
+        .ShortName | .NotARoot => [anywhere(15, .NotAName)],
+        .Unlisted => [anywhere(11, .MissingFromMap)],
+        .Extra => [anywhere(20, .OnlyInMap)],
+        .Free => [anywhere(11, .FreeButNeeded)],
+        .LongTwice => [Problem { page: 14, tree: .Some(2), what: .UsedTwice }],
+        .LongLength => [Problem { page: 14, tree: .Some(2), what: .Unreadable { error: damaged(14) } }],
+    }
+}
+
+test "the full check finds each kind of trouble, and nothing else" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .Twice, .TwiceNamed, .Newer, .NewerNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength] {
+            let toy = build(wrong)
+            finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), expected(wrong), "$wrong")
+        }
+        // The newest state is empty, and the one before it is still held. One of its pages could be handed out.
+        let toy = build(.HeldFree)
+        let old = toy.names
+        toy.space.live = Bits.new()
+        let s = OnShelf { shelf: toy.shelf, file }
+        finds(check_space(s, toy.space, EMPTY, [(old, 5)]), [], "held")
+        assert toy.space.busy.remove(14)
+        finds(check_space(s, toy.space, EMPTY, [(old, 5)]), [Problem { page: 14, tree: .None, what: .FreeButNeeded }], "held, with a free page")
+        finds(check_space(s, toy.space, EMPTY, []), [], "no longer held")
+    }
+}
+
+priv fn finds(got: Vec<Problem>, want: Vec<Problem>, what: str) needs { std.test.Asserts } {
+    let same = got.len() == want.len()
+    if same { for i in 0u64..got.len() { same = same && got[i].page == want[i].page && got[i].tree == want[i].tree && got[i].what == want[i].what } }
+    if !same { std.test.fail_msg("$what: found ${[("$p") for p in got]}, but wanted ${[("$p") for p in want]}") }
+}
