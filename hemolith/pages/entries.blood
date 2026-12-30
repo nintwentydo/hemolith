@@ -61,8 +61,19 @@ pub fn Entries.value(e: Entries, i: u64) -> Value {
 }
 
 /// Loads a long value into `out`. It has to come from a state that's still held.
+///
+/// For one from `Write.under` or `Write.cursor`, use `Write.load`. This can't see pages that aren't in the file yet.
 pub fn load<S: PageReader + std.Copy>(s: S, value: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     load_long(Source { s, drafts: .None }, value, mut out)?
+}
+
+/// Loads a long value that came from this write, whether or not the write put it there. If it fails, `out` is left empty.
+///
+/// Do it before the write changes anything else. After that, the value's pages may hold something new.
+pub fn Write.load<S: PageReader + std.Copy>(w: Write<S>, value: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    if w.stopped { fail Error.WriteStopped }
+    load_long(source_of(w), value, mut out)?
 }
 
 /// Goes back to the first `n` entries.

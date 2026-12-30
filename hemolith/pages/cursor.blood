@@ -99,7 +99,7 @@ pub fn under<S: PageReader + std.Copy>(s: S, root: Root, prefix: [u8], mut out: 
     under_from(Source { s, drafts: .None }, root, prefix, mut out)?
 }
 
-/// Like `under`, in a tree as this write has it now.
+/// Like `under`, in a tree as this write has it now. To load a long value from it, use `Write.load`.
 pub fn Write.under<S: PageReader + std.Copy>(w: Write<S>, tree: u64, prefix: [u8], mut out: Entries) needs { std.sys.Fs } fails { Error } {
     out.clear()
     let root = current(w, tree)?
@@ -207,13 +207,18 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
         read(src.s, at) { p => keep_first(mut got, had, bytes); took = copy_part(p, r, aim, mut got) }?
     }
     let .Some(more) = took else { fail damaged(src.name(at)) }
-    // Each leaf has to carry on from the last. If not, a damaged branch has sent us somewhere else.
-    if !(aim is .Key) && got.has_edge && got.n > had {
+    // Each leaf has to carry on from the last. If not, a damaged branch has sent us somewhere else. If nothing before it was
+    // in the range, it still can't go back past where the range starts.
+    if !(aim is .Key) && got.n > had {
         let near = if r.back { got.key(got.n - 1) } else { got.key(had) }
-        let order = std.bytes.cmp(near, got.edge)
-        if (if r.back { order != .Less } else { order != .Greater }) { fail damaged(src.name(at)) }
+        let ok = if got.has_edge {
+            let order = std.bytes.cmp(near, got.edge)
+            if r.back { order == .Less } else { order == .Greater }
+        } else if r.back { !r.ends || std.bytes.cmp(near, r.to) == .Less } else { std.bytes.cmp(near, r.from) != .Less }
+        if !ok { fail damaged(src.name(at)) }
     }
-    if more && got.n > had { set_edge(mut got, if r.back { 0 } else { got.n - 1 }) } else if aim is .Key { got.has_edge = false }
+    // Only the first leaf can have nothing in the range and still have more after it.
+    if more && got.n > had { set_edge(mut got, if r.back { 0 } else { got.n - 1 }) } else { got.has_edge = false }
     more
 }
 

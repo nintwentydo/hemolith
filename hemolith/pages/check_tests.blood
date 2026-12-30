@@ -234,11 +234,15 @@ test "the full check notices a page that went bad in memory" {
 priv fn one_tree(top: Vec<u8>, level: u8, entries: u64) -> Toy {
     let toy = Toy.new()
     let at = toy.place(12, top)
-    let names = toy.place(15, names_page(5, [(1, Root { at, level, entries })]))
-    toy.names = Root { at: names, level: 0, entries: 1 }
+    toy.name_it(15, Root { at, level, entries })
+    toy
+}
+
+/// Makes this tree 1, and the only one there is. The tree of names goes on `page`.
+fn Toy.name_it(mut toy: Toy, page: u32, root: Root) {
+    toy.names = Root { at: toy.place(page, names_page(5, [(1, root)])), level: 0, entries: 1 }
     toy.number = 5
     toy.space.newest = 5
-    toy
 }
 
 test "the full check finds entries that share bytes of their page" {
@@ -328,6 +332,14 @@ test "a page whose numbers can't be right is refused" {
             let c = b.clone()
             c[bad.0] = bad.1
             assert head_of(Plain { bytes: c }).is_none() && !is_whole(Plain { bytes: c })
+        }
+    }
+    // One key of 1025 bytes, where only its last byte is too many.
+    for prefix in [0u64, 1000, MAX_KEY] {
+        for over in [0u64, 1] {
+            let b = Vec.filled<u8>(PAGE, 0)
+            put_head(mut b, 0, true, 1, 5, (prefix, MAX_KEY - prefix + over, 8, PAGE - 8))
+            assert head_of(Plain { bytes: b }).is_none() == (over == 1) && is_whole(Plain { bytes: b }) == (over == 0)
         }
     }
     // The fourth number isn't used in a slotted page.
