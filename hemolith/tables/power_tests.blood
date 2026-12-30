@@ -1198,8 +1198,8 @@ priv fn one_of_the_crowd(db: Database, who: u64) -> Vec<Heard> needs { std.sys.F
     heard
 }
 
-/// Everyone sends at once while something goes wrong. Gives how many requests nobody knew about.
-priv fn crowd(t: Trouble, mix: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+/// Everyone sends at once, with or without something going wrong. Gives how many requests nobody knew about.
+priv fn crowd(t: Option<Trouble>, mix: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
     let maybe: u64 = 0
     provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
         make_it()?
@@ -1208,8 +1208,11 @@ priv fn crowd(t: Trouble, mix: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks }
             let db = open("/db", small())?
             defer db.close()
             some_people(db)?
-            Disk.set_trouble(t)
+            Disk.set_trouble(t ?? Trouble {})
             heard = std.tasks.par_map([who for who in 0..PAIRS * 2]) { who => one_of_the_crowd(db, who) }
+        }
+        if t.is_none() {
+            for all in heard { for h in all { if h is .Failed(_) | .MaybeSaved(_) { fail wrong("nothing went wrong, and somebody heard $h") } } }
         }
         if mix % 4 == 0 { Disk.drop_locks() } else { Disk.cut(mix) }
         let db = open("/db", small())?
@@ -1268,7 +1271,7 @@ test "power: many sessions at once all get an answer, and it's true" (seed: u64)
         let maybe: u64 = 0
         for n in 0..12u64 {
             let at = 1 + (seed * 12 + n) * 7 % 60
-            let t = match n % 4 { 0 => Trouble { flush: at / 2 + 1, shows_lost: n % 8 == 0 }, 1 => Trouble { power: at }, 2 => Trouble { write: at }, _ => Trouble {} }
+            let t: Option<Trouble> = match n % 4 { 0 => .Some(Trouble { flush: at / 2 + 1, shows_lost: n % 8 == 0 }), 1 => .Some(Trouble { power: at }), 2 => .Some(Trouble { write: at }), _ => .None }
             maybe += crowd(t, seed * 12 + n) catch {
                 Wrong { why } => { say_wrong("trouble ${n % 4} at $at, mix ${seed * 12 + n}", why); 0 },
                 e => fail e,
