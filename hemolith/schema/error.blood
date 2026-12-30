@@ -20,7 +20,7 @@ pub struct Error {
 @derive(Copy, Eq, Show)
 pub enum Error.Kind {
     // Names.
-    BadName, LongName, ReservedName,
+    BadName, LongName, ReservedName, BuiltInType,
     UnknownTable, UnknownField, UnknownType, UnknownChoice, UnknownRule, UnknownIndex,
     TableTaken, FieldTaken, InverseTaken, RuleTaken, IndexTaken, ChoiceTaken,
     // Fields.
@@ -46,6 +46,7 @@ pub fn Error.code(e: Error) -> str {
         .BadName => "bad_name",
         .LongName => "long_name",
         .ReservedName => "reserved_name",
+        .BuiltInType => "built_in_type",
         .UnknownTable => "unknown_table",
         .UnknownField => "unknown_field",
         .UnknownType => "unknown_type",
@@ -101,6 +102,7 @@ pub fn Error.message(e: Error) -> str {
         .BadName => "A name is letters, digits and _, and doesn't start with a digit. \"$name\" isn't.",
         .LongName => "A name can have at most $MAX_NAME_BYTES characters, and \"$name\" is longer.",
         .ReservedName => "The query language uses the word $name, so nothing can be called that.",
+        .BuiltInType => "$name is a built-in type, so an enum type can't be called that.",
         .UnknownTable => "There's no table called $name.",
         .UnknownField => "$owner has no field called $name.",
         .UnknownType => "There's no enum type called $name. If the same request creates it, create it first.",
