@@ -1,6 +1,7 @@
 """Reads questions and data sets in the form format.md describes, and refuses sloppy ones."""
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .reference.schema import Schema
 from .reference.values import from_json, to_json
 
 HERE = Path(__file__).resolve().parent
+sys.setrecursionlimit(20_000)       # A request can nest 100 levels, and reading one takes several calls for each.
 PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
          "sql", "sqlite", "postgres")
 
@@ -435,3 +437,5 @@ class Reader:
         if step.code is None and step.after is None and (writes(step.ask) or step.changed):
             raise BadQuestion("It changes something and has no --- after. Say what's different, or leave --- after "
                               "empty if nothing is.")
+        if step.after is not None and step.changed is None:
+            raise BadQuestion("It has --- after and no --- changed, so a wrong count would go unnoticed.")

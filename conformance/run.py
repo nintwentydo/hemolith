@@ -13,7 +13,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
-from conformance.compare import Loose, difference, key, show  # noqa: E402
+from conformance.compare import Loose, difference, key, problem, show  # noqa: E402
 from conformance.reader import BadQuestion, Label, Reader, add_tables, known_readings  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 
@@ -135,6 +135,8 @@ class Expected:
                 id = row.get("id") if isinstance(row, dict) else None
                 if not isinstance(id, str) or id in seen:
                     raise Wrong(f"{name} has a row with no ID, or two with the same one: {json.dumps(row)[:200]}")
+                if problem("id", id):
+                    raise Wrong(f"{name} has a row whose ID isn't a UUIDv7 in lower case: {id}")
                 seen[id] = row
             for id, row in rows.items():
                 if id not in seen:
@@ -203,9 +205,9 @@ def check_reply(step, reply, expected, codes):
         if "columns" in reply or "rows" in reply:
             raise Wrong("The request ends in a change, so the reply shouldn't have columns or rows.")
     else:
-        problem = difference(step.columns, relabel(step.rows, expected.labels), reply)
-        if problem:
-            raise Wrong(problem)
+        wrong = difference(step.columns, relabel(step.rows, expected.labels), reply)
+        if wrong:
+            raise Wrong(wrong)
     changed = reply.get("changed")
     wanted = step.changed if step.changed is not None else 0 if step.after is None else changed
     if type(changed) is not int or changed != wanted:

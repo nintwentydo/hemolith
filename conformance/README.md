@@ -2,7 +2,7 @@
 
 This folder checks that Hemolith gives the right answers. It holds questions with answers worked out by hand, and a second, slow implementation of the language in plain Python. If the two disagree, one of them is wrong, or the design isn't clear.
 
-It needs Python 3.13 and nothing else. The Postgres checks also need Docker. They start a container called `slice10-postgres` with no network, and remove it when they finish.
+It needs Python 3.13 and nothing else. The Postgres checks also need Docker. They start a container called `hemolith-conformance` with no network, and remove it when they finish.
 
 ## The five commands
 
@@ -16,7 +16,7 @@ Run them from the top of the repo.
 | `python3 conformance/mutants.py` | Plants one mistake at a time in a copy of the reference, and fails if no question notices. |
 | `python3 -m unittest discover -s conformance/tests -t .` | Tests the tools themselves. |
 
-The first four have `--help`. `generate.py` makes the same cases every time, so give it another `--seed` for new ones. To run several seeds at once against Postgres, use `--keep` so they share the container, then remove it with `docker rm -f -v slice10-postgres`.
+The first four have `--help`. `generate.py` makes the same cases every time, so give it another `--seed` for new ones. To run several seeds at once against Postgres, use `--keep` so they share the container, then remove it with `docker rm -f -v hemolith-conformance`.
 
 ## Checking a Blood program
 

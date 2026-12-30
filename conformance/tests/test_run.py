@@ -24,7 +24,9 @@ def runner(*args, folder=SAMPLE):
 
 
 def liar(name, *args):
-    done = subprocess.run([sys.executable, str(HERE.parent / "run.py"), "--folder", str(SAMPLE), "--timeout", "2",
+    # Only the lie that never replies needs a short wait. A busy computer can take two seconds to start Python.
+    wait = "2" if name == "hang" else "60"
+    done = subprocess.run([sys.executable, str(HERE.parent / "run.py"), "--folder", str(SAMPLE), "--timeout", wait,
                            "--target", f"{sys.executable} {HERE / 'liar.py'} {name}", *args],
                           capture_output=True, text=True)
     return done.returncode, done.stdout + done.stderr
@@ -69,6 +71,7 @@ class Lies(unittest.TestCase):
         "another-row-changes": ("Scanned parcels count once", "@p3"),
         "a-row-goes": ("A failure undoes the first step", "@n12"),
         "a-table-goes": ("Scanned parcels count once", "Scan"),
+        "a-new-id-is-random": ("Add one, then take away another", "UUIDv7"),
         "a-field-goes": ("Scanned parcels count once", "weight"),
         "a-table-appears": ("Scanned parcels count once", "Extra"),
         "nothing-is-saved": ("One change and a total", "800"),

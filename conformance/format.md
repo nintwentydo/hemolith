@@ -64,7 +64,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `syntax` | The text doesn't fit the grammar |
 | `too_deep` | Too many levels of nesting |
 | `unsupported` | It fits the grammar, but it's left out on purpose |
-| `unknown_table`, `unknown_field`, `unknown_function`, `unknown_param` | A name that isn't there |
+| `unknown_table`, `unknown_field`, `unknown_function`, `unknown_param` | A name that isn't there. Where only a table or a small table will do, as in `exists(x)` or `list(y from x)`, it's `unknown_table`. |
 | `duplicate_name` | Two tables, fields, headings or aliases with one name, or one field set twice |
 | `reserved_name` | A word that can't be a name |
 | `type_mismatch` | Two types that don't go together, or a condition that isn't true or false |
@@ -134,7 +134,7 @@ The parts, in the order they happen:
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
 | `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain, or `blocked by Inspection.shipment 2`. |
-| `--- changed 1` | How many rows changed. After an `answer` it's an extra check. On its own it means the request ended in a change. |
+| `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |
 

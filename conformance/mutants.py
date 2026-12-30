@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -60,6 +61,8 @@ MISTAKES = [
     ("any UUID will do", "values.py", "[0-9a-f]{4}-7[0-9a-f]{3}-", "[0-9a-f]{4}-[0-9a-f]{4}-"),
     ("JSON can be a bare null", "values.py", "if value is None:\n            raise Refused(\"bad_value\", \"A JSON field",
      "if False:\n            raise Refused(\"bad_value\", \"A JSON field"),
+    ("JSON keeps the last of two equal names", "values.py", "return found if len(found) == len(pairs) else", "return found if True else"),
+    ("JSON rounds a long number", "values.py", "return value if same else", "return value if math.isfinite(value) else"),
     # Tables
     ("a two-way link can have one unique end", "schema.py", "& set(names)) == 1:", "& set(names)) == 9:"),
     ("a required reference can be cleared", "schema.py", 'if f.on_delete == "set null" and not f.optional:', "if False:"),
@@ -81,6 +84,7 @@ MISTAKES = [
      'elif False:\n                raise Refused("count_row"'),
     ("sum(distinct …) is allowed", "check.py", 'if tree.how == "distinct" and tree.name in ("sum", "avg"):', "if False:"),
     ("a field can be compared with itself", "check.py", "if isinstance(left, (Get, Row)) and left == right:", "if False:"),
+    ("a written null can be a condition", "check.py", "if isinstance(node, Value) and node.type == NULL and not node.soft:", "if False:"),
     ("= null is allowed", "check.py", 'if isinstance(side, t.Literal) and side.kind == "null":', "if False:"),
     ("a column can vary in a group", "check.py", "            for node in every:\n                self.fixed(node, group)", "            pass"),
     ("a grouped expression can't be selected", "check.py", "if node in group or isinstance(node, (Total, Heading)):",
@@ -252,8 +256,9 @@ def main(args=None):
         return 1
     mistakes = [m for m in MISTAKES if not options.only or options.only.lower() in m[0].lower()]
     missed, bad = [], 0
-    with ThreadPoolExecutor(options.jobs) as pool:
-        for mistake, (wrong, caught) in zip(mistakes, pool.map(lambda m: try_mistake(m, questions, options), mistakes)):
+    with ProcessPoolExecutor(options.jobs) as pool:
+        attempt = partial(try_mistake, questions=questions, options=options)
+        for mistake, (wrong, caught) in zip(mistakes, pool.map(attempt, mistakes)):
             if wrong:
                 bad += 1
                 print(f"✗ {mistake[0]}\n    Can't be used, because {wrong}", flush=True)

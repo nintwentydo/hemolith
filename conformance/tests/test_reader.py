@@ -87,6 +87,7 @@ class Reading(unittest.TestCase):
         for name, old, new, why in [
             ("no after", "--- after\n- b\n", "", "no --- after"),
             ("unknown label", "- b", "- c", "label 'c'"),
+            ("after with no count", "--- changed 1\n", "--- answer\n{\"n\": \"int\"}\n", "no --- changed"),
             ("unknown code", "--- changed 1\n--- after\n- b", "--- refuse nonsense", "nonsense"),
             ("after a refusal", "--- changed 1", "--- refuse not_one", "after an answer"),
             ("two results", "--- changed 1", "--- changed 1\n--- changed 1", "twice"),

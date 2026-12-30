@@ -19,7 +19,7 @@ from fractions import Fraction
 from .compare import split_type
 from .reference import text as t
 
-CONTAINER, IMAGE = "slice10-postgres", "postgres:18-alpine"
+CONTAINER, IMAGE = "hemolith-conformance", "postgres:18-alpine"
 
 
 class SqlError(Exception):

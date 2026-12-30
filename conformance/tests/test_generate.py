@@ -227,7 +227,8 @@ class Noticing(unittest.TestCase):
             checks.check(case("select cost from Shop order by cost"))
 
     def test_every_kind_of_lie_from_a_program_is_found(self):
-        only_the_runner = {"nothing", "vague-message", "another-row-changes", "a-row-goes", "a-table-goes", "a-field-goes"}
+        only_the_runner = {"nothing", "vague-message", "another-row-changes", "a-row-goes", "a-table-goes", "a-field-goes",
+                           "a-new-id-is-random"}
         cases = []
         for seed in (1, 2):
             maker = Maker(seed)
@@ -239,7 +240,7 @@ class Noticing(unittest.TestCase):
                                                                                  "src references Shop inverse leaves on delete restrict,")))
 
         def caught(lie):
-            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}", timeout=2)
+            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}", timeout=2 if lie == "hang" else 60)
             try:
                 return next((str(error) for error in map(partial(self.differs, checks), cases) if error), None)
             finally:

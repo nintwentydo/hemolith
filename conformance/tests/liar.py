@@ -98,6 +98,8 @@ LIES = {
     "another-row-changes": in_dump(dearer),
     "a-row-goes": in_dump(lambda tables: tables["Scan"].pop()),
     "a-table-goes": in_dump(lambda tables: tables.pop("Scan")),
+    "a-new-id-is-random": in_dump(lambda tables: [r.update(id=r["id"][:14] + "4" + r["id"][15:]) for r in tables["Parcel"]
+                                                  if not r["id"].startswith("019b0000-0000-7")]),
     "a-field-goes": in_dump(lambda tables: [r.pop("weight") for r in tables["Parcel"]]),
     "a-table-appears": in_dump(lambda tables: tables.update(Extra=[])),
     "nothing-is-saved": None,
