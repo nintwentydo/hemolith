@@ -68,10 +68,14 @@ priv fn try_everything(mut t: std.rand.Rng, toy: Toy, s: Careless, n: u64) needs
             let key = if tree == 1 { even_key(i) } else { odd_key(i) }
             let _ = try get(s, root, key, mut val)
             let _ = try under(s, root, key.view_of()[..t.below(key.len())], mut got)
-            let c = Cursor.open(s, root, key, .None, if t.below(2) == 0 { .Backwards } else { .Forwards })
+            let way = if t.below(2) == 0 { Direction.Backwards } else { Direction.Forwards }
+            let c = Cursor.open(s, root, key, .None, way)
             let going = true
             let steps: u64 = 0
             while going && steps < 3 * n { going = (try c.next()) is .Ok(true); if going { let _ = try c.load(mut val) }; steps += 1 }
+            let end = if tree == 1 { even_key(t.below(n)) } else { odd_key(t.below(n)) }
+            let _ = try part(s, root, key, if t.below(3) == 0 { .None } else { .Some(end) }, way, t.below(2 * n), mut got)
+            for i in 0u64..got.len() { if got.value(i) is .Long { value } { let _ = try load(s, value, mut val) } }
         }
     }
     let w = Write.begin(s, toy.names, toy.number + 1)
@@ -85,7 +89,7 @@ priv fn try_everything(mut t: std.rand.Rng, toy: Toy, s: Careless, n: u64) needs
             _ => (try w.under(2, [], mut got)).is_ok(),
         }
     }
-    let space = Space.new()
+    let space = toy.space.clone()
     let _ = try w.seal(mut space)
     let _ = check_space(s, space, toy.names, [])
 }
@@ -175,11 +179,17 @@ priv fn flicker_is_right(toy: Toy, s: Flicker, calm: OnShelf) needs { std.sys.Fs
         under(calm, find_tree(calm, toy.names, 1)?, prefix, mut want)?
         assert got.len() == want.len() && got.len() == (if i < 150 { 20 } else { 0 })
         for j in 0u64..got.len() { assert got.key(j) == want.key(j) }
+        for way in [Direction.Forwards, .Backwards] {
+            let end = even_key(i * 20 + 1500)
+            let more = part(s, find_tree(s, toy.names, 1)?, prefix, .Some(end), way, i * 10, mut got)?
+            assert more == part(calm, find_tree(calm, toy.names, 1)?, prefix, .Some(end), way, i * 10, mut want)? && got.len() == want.len()
+            for j in 0u64..got.len() { assert got.key(j) == want.key(j) }
+        }
     }
     // The same write, with and without the wrong pages, seals to the same bytes.
     let sums: Vec<u32> = []
     for go in 0u64..2 {
-        let space = Space.new()
+        let space = toy.space.clone()
         let names = if go == 0 { change_some(Write.begin(s, toy.names, 9), mut space)? } else { change_some(Write.begin(calm, toy.names, 9), mut space)? }
         if names.top() is .Some(at) { sums.push(at.sum) }
     }

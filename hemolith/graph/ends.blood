@@ -1,0 +1,98 @@
+/// Chooses which end of a pinned pair to search from next.
+namespace hemolith.graph
+
+/// A row that a search begins at, until its links are followed.
+@derive(Copy)
+priv struct FirstRow {
+    priv row: u64,
+    priv way: Way,
+    /// Whether it's still to be followed.
+    priv is_waiting: bool,
+    /// The row at the other end, if a link straight to it settles the question.
+    priv seeks: Option<u64>,
+    /// Whether counting came across that link.
+    priv is_joined: bool,
+    /// How many of its links have been counted, the last of them, and whether there are more
+    /// worth counting.
+    priv counted: u64,
+    priv last: Option<u64>,
+    priv more: bool,
+    priv room: u64,
+}
+
+/// The two ends of a pair, for one search.
+///
+/// A search follows the side with fewer rows waiting. That goes wrong when a side has only its
+/// first row waiting, and that row has 50,000 links. So this counts some of the links first. It
+/// changes how much gets read, and never the answer.
+priv struct Ends {
+    priv near: FirstRow,
+    priv far: FirstRow,
+}
+
+/// A first row waits while it has more links than this for each row waiting on the other side.
+/// Following those rows is then likely to be less work.
+priv const BUSY_LINKS: u64 = 16
+
+priv fn new_first_row(row: u64, way: Way, is_waiting: bool) -> FirstRow {
+    FirstRow { row, way, is_waiting, seeks: .None, is_joined: false, counted: 0, last: .None, more: true, room: FIRST_ROOM }
+}
+
+/// Both ends of the pair in `plan`.
+priv fn new_ends(plan: Plan) -> Ends {
+    Ends { near: new_first_row(plan.anchor, plan.way, true), far: new_first_row(plan.other, reversed(plan.way), true) }
+}
+
+/// Whether to follow the near side next, when this many rows are waiting on each side. The caller
+/// must then follow the side this picks.
+priv fn is_near_next(mut e: Ends, mut kit: Kit, near: u64, far: u64) -> bool needs { Links } fails { Stop } {
+    let picks_near = near <= far
+    if e.near.is_waiting && e.far.is_waiting {
+        picks_near = is_near_quieter(mut e, mut kit)?
+    } else if picks_near && e.near.is_waiting {
+        picks_near = !is_busy(mut e.near, mut kit, far)?
+    } else if !picks_near && e.far.is_waiting {
+        picks_near = is_busy(mut e.far, mut kit, near)?
+    }
+    if picks_near { e.near.is_waiting = false } else { e.far.is_waiting = false }
+    picks_near
+}
+
+/// Counts links at each end in turn, four times as many each round, until one end runs out. That
+/// can read a few times as many links as the quieter row has. Asking again costs nothing.
+priv fn is_near_quieter(mut e: Ends, mut kit: Kit) -> bool needs { Links } fails { Stop } {
+    while e.near.more && e.far.more {
+        count_links(mut e.near, mut kit, std.u64.MAX)?
+        if e.near.more { count_links(mut e.far, mut kit, std.u64.MAX)? }
+    }
+    !e.near.more
+}
+
+/// Whether a first row has too many links to follow while `others` rows wait on the other side.
+/// It counts no more than it needs to, and carries on from where it got to last time.
+priv fn is_busy(mut f: FirstRow, mut kit: Kit, others: u64) -> bool needs { Links } fails { Stop } {
+    let most = others.saturating_mul(BUSY_LINKS)
+    while f.more && f.counted <= most { count_links(mut f, mut kit, most - f.counted + 1)? }
+    f.counted > most
+}
+
+/// Counts some more links of a first row, up to `most` of them. Nothing uses the links themselves,
+/// and whatever reads next clears them.
+priv fn count_links(mut f: FirstRow, mut kit: Kit, most: u64) needs { Links } fails { Stop } {
+    if f.last is .None { spend(mut kit.meter, 1)? }
+    keep_links(mut kit.batch, 0)
+    // Costs aren't needed yet. If the read fails then so does the walk, so there's no need to put
+    // this back.
+    let weighted = kit.batch.weighted
+    kit.batch.weighted = false
+    f.more = read_links(mut kit, f.row, f.way, f.last, std.num.min(f.room, most))?
+    let count = kit.batch.links.len()
+    if count > 0 { f.last = .Some(kit.batch.links[count - 1]) }
+    if f.seeks is .Some(other) && kit.batch.rows.contains(other) {
+        f.is_joined = true
+        f.more = false
+    }
+    f.counted = f.counted + count
+    f.room = std.num.min(f.room * 4, MOST_ROOM)
+    kit.batch.weighted = weighted
+}

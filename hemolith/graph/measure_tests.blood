@@ -1,0 +1,133 @@
+/// Times walks over a big skewed graph, if `HEMOLITH_GRAPH_MEASURE` is set. Otherwise it only runs
+/// the same questions over a small one.
+/// `README.md` says how to run it.
+namespace hemolith.graph
+
+priv const MEASURED_ROWS: u64 = 150_000
+priv const MEASURED_LINKS: u64 = 1_000_000
+/// Far enough apart that a walk can't keep the rows in a plain array.
+priv const WIDE_GAP: u64 = 1_000_003
+
+priv struct Measured {
+    source: SortedLinks,
+    rows: u64,
+    /// The step from one row number to the next.
+    gap: u64,
+}
+
+/// A ring through every row, so each has a link both ways, and then `count` links that favour a
+/// few rows. The busiest row has about one link in 50.
+priv fn measured_graph(rows: u64, count: u64, gap: u64) -> Measured {
+    let d = Dice { state: 2_026 }
+    let links: Vec<Link> = []
+    for i in 0..rows {
+        links.push(Link { link: 3 * i, start: 7 + i * gap, end: 7 + (i + 1) % rows * gap, cost: 50 })
+    }
+    for i in 0..count {
+        let (start, end) = (favoured(mut d, rows), favoured(mut d, rows))
+        links.push(Link { link: 3 * i + 1, start: 7 + start * gap, end: 7 + end * gap, cost: (1 + roll(mut d, 100)).to_i64() })
+    }
+    Measured { source: SortedLinks.new(links, false), rows, gap }
+}
+
+/// A row picked with a cube, so low numbers come up most.
+priv fn favoured(mut d: Dice, rows: u64) -> u64 {
+    let r = roll(mut d, 1 << 20)
+    let n = ((r * r) >> 20) * r
+    // Spreads the favoured rows over the whole range.
+    ((n >> 20) * rows / (1 << 20)) * 7_919 % rows
+}
+
+priv struct Timing {
+    /// Nanoseconds for each question, sorted.
+    times: Vec<u64>,
+    answers: u64,
+    work: u64,
+}
+
+/// Runs one question from `count` different rows. Pairs go to a different random row each time.
+priv fn time_each(graph: Measured, ask: Ask, count: u64, most: u64, is_pair: bool, one_sided: bool) -> Timing fails { Error } {
+    let d = Dice { state: 99 }
+    let timing = Timing { times: Vec.with_capacity(count), answers: 0, work: 0 }
+    for _ in 0..count {
+        let start = 7 + roll(mut d, graph.rows) * graph.gap
+        let end = 7 + roll(mut d, graph.rows) * graph.gap
+        let limits = Limits { work: std.u64.MAX, memory: 4_000_000_000 }
+        let before = std.perf.now_ns()
+        let walk = Walk.new(ask, only(start), if is_pair { only(end) } else { .Any }, limits)?
+        if one_sided { search_from_one_side(mut walk, start) }
+        let answers: u64 = 0
+        provide { Links.Sorted(graph.source) } {
+            while answers < most && walk.next()? { answers = answers + 1 }
+        }
+        timing.times.push(std.perf.now_ns() - before)
+        timing.answers = timing.answers + answers
+        timing.work = timing.work + (std.u64.MAX - walk.left().work)
+    }
+    timing.times.sort()
+    timing
+}
+
+/// Makes a pinned pair search only from its start, to show what searching from both ends saves.
+priv fn search_from_one_side(mut w: Walk, start: u64) {
+    w.next_anchor = 1
+    w.plan = Plan { anchor: start, way: .Out, from_end: false, both_ways: false, others: 1, other: 0, home: false }
+    w.stage = .Open
+    if w.ask == .Shortest {
+        let _ = try start_outward(mut w.steps, w.plan, 1, mut w.kit.meter)
+    } else {
+        let _ = try start_outward(mut w.costs, w.plan, 1, mut w.kit.meter)
+    }
+}
+
+/// Whether to measure these questions. `1` means all of them.
+priv fn has_name(wanted: str, name: str) -> bool { wanted == "1" || wanted.contains(name) }
+
+priv fn micros(ns: u64) -> str { "${ns / 1_000}.${ns / 100 % 10}" }
+
+priv fn report(name: str, t: Timing) -> () needs { std.sys.Stdio } {
+    let count = t.times.len()
+    let total: u64 = 0
+    for ns in t.times { total = total + ns }
+    let per_unit = total * 10 / std.num.max(t.work, 1)
+    std.sys.Stdio.eprintln("| $name | ${micros(t.times[count / 2])} | ${micros(t.times[count * 99 / 100])} | ${t.answers / count} | ${t.work / count} | ${per_unit / 10}.${per_unit % 10} |")
+}
+
+@timeout(ms: 280000)
+test "measure walks on a big graph" {
+    // Searching from both ends finds just what searching from one end does.
+    let small = measured_graph(1_000, 6_000, WIDE_GAP)
+    for ask in [Ask.Shortest, .Cheapest] {
+        let both = time_each(small, ask, 60, std.u64.MAX, true, false)?
+        let one = time_each(small, ask, 60, std.u64.MAX, true, true)?
+        assert both.answers >= 60 && both.answers == one.answers
+        assert both.work < one.work
+    }
+    provide { std.sys.Host } {
+        let wanted = std.sys.Env.var("HEMOLITH_GRAPH_MEASURE") ?? ""
+        if wanted == "" { return }
+        let graph = measured_graph(MEASURED_ROWS, MEASURED_LINKS, WIDE_GAP)
+        let all = std.u64.MAX
+        std.sys.Stdio.eprintln("| Question | Median µs | 99th percentile µs | Answers | Work | ns per unit of work |")
+        std.sys.Stdio.eprintln("| --- | --- | --- | --- | --- | --- |")
+        if has_name(wanted, "friends") {
+            report("Friends of friends, all", time_each(graph, .Paths { steps: 2 }, 2_000, all, false, false)?)
+            report("Friends of friends, first 10", time_each(graph, .Paths { steps: 2 }, 2_000, 10, false, false)?)
+        }
+        if has_name(wanted, "reachable") {
+            report("Reachable, all", time_each(graph, .Reachable, 100, all, false, false)?)
+            report("Reachable, first 10", time_each(graph, .Reachable, 2_000, 10, false, false)?)
+            report("Reachable, one pair", time_each(graph, .Reachable, 1_000, all, true, false)?)
+            let close = measured_graph(MEASURED_ROWS, MEASURED_LINKS, 1)
+            report("Reachable, all, rows numbered close together", time_each(close, .Reachable, 100, all, false, false)?)
+        }
+        if has_name(wanted, "shortest") {
+            report("Shortest for one pair, from both ends", time_each(graph, .Shortest, 1_000, all, true, false)?)
+            report("Shortest for one pair, from one end", time_each(graph, .Shortest, 100, all, true, true)?)
+        }
+        if has_name(wanted, "cheapest") {
+            report("Cheapest for one pair, from both ends", time_each(graph, .Cheapest, 1_000, all, true, false)?)
+            report("Cheapest for one pair, from one end", time_each(graph, .Cheapest, 60, all, true, true)?)
+        }
+    }
+}

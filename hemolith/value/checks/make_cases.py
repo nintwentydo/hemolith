@@ -12,7 +12,9 @@ To run the bigger file: HEMOLITH_VALUE_CASES=FILE blood test hemolith/value -k P
 """
 
 import argparse
+import collections
 import datetime
+import decimal
 import functools
 import json
 import math
@@ -539,6 +541,123 @@ def long_number(r):
     return whole + "." + "0" * r.choice([0, 0, 1, 20, 27, 28, 30, 60]) + r.choice(["5", "1", "0", str(r.getrandbits(r.randint(1, 100)))])
 
 
+def nearest_float(x):
+    """The float nearest to a fraction, with a tie going to the even one. Python promises that when it
+    divides two whole numbers. This holds it to the rule anyway, against the floats on either side."""
+    f = float(x)
+    away = abs(Fraction(f) - x)
+    for other in (math.nextafter(f, math.inf), math.nextafter(f, -math.inf)):
+        if math.isfinite(other):
+            gap = abs(Fraction(other) - x)
+            assert away < gap or (away == gap and bits_of(f) % 2 == 0)
+    return f
+
+
+def float_average(whole, count):
+    """The exact total over the count, rounded once. It can't be too big, because no value is. It's
+    refused if it isn't zero and would become zero."""
+    average = nearest_float(whole / count)
+    if whole and not average:
+        raise Refused("underflow")
+    return ("flt", average + 0.0)
+
+
+TINY = Fraction(1, 2**1074)
+MOST_FLOAT = float.fromhex("0x1.fffffffffffffp+1023")
+
+
+def floats_adding_to(whole):
+    """A few floats that add up to a fraction exactly. It has to be a whole number of `TINY`s."""
+    left = whole / TINY
+    assert left.denominator == 1
+    left, sign, found = abs(left.numerator), -1 if whole < 0 else 1, []
+    while left:
+        step = max(left.bit_length() - 53, 0)
+        part = min(Fraction((left >> step) << step) * TINY, Fraction(MOST_FLOAT))
+        found.append(sign * float(part))
+        left -= int(part / TINY)
+    return found
+
+
+def averages(p, counts):
+    """A list of floats whose exact average is half way between two floats, or just to one side.
+
+    It can have words such as `x60` in it, for doubling everything so far 60 times. That's how the count
+    gets past 2^53."""
+    r = p.r
+    edges = [5e-324, 1e-323, 2.5e-323, math.ldexp(1, -1022), math.nextafter(math.ldexp(1, -1022), 0), math.ldexp(1, -1021), 1.0, 2.0, 0.1, 3.0,
+             math.nextafter(1.0, 0), math.nextafter(2.0, 0), math.nextafter(2.0**60, 0), math.nextafter(2.0**-1000, 0), MOST_FLOAT,
+             math.nextafter(MOST_FLOAT, 0), 2.0**1023, 0.0]
+    low = r.choice([lambda: r.choice(edges), lambda: r.choice(edges), lambda: abs(p.flt()), lambda: math.ldexp(r.getrandbits(53), r.randint(-1080, 960)),
+                    lambda: math.nextafter(math.ldexp(1, r.randint(-1070, 1000)), 0)])()
+    high = math.nextafter(low, math.inf)
+    if not math.isfinite(high):
+        low, high = math.nextafter(low, 0), low
+    sign = r.choice((1, -1))
+    n = 2 * r.choice([1, 2, 3, 5, 6, 7])
+    half = (Fraction(low) + Fraction(high)) / 2
+    # The same tie, made of the two floats beside it, or of a few floats of other sizes and some zeros.
+    values = [low, high] * (n // 2)
+    other = floats_adding_to(half * n)
+    if len(other) <= n and r.random() < 0.6:
+        values = other + [0.0] * (n - len(other))
+    if n >= 6 and r.random() < 0.3:
+        # Two huge ones that cancel. Added up as floats, they'd wipe out everything else.
+        extra = floats_adding_to(half * n)
+        if len(extra) <= n - 2:
+            values = [MOST_FLOAT, -MOST_FLOAT] + extra + [0.0] * (n - 2 - len(extra))
+    if 0.0 in values and low and r.random() < 0.6:
+        # Not quite the middle after all. This is far too small to show in the sum, and still decides.
+        hair = r.choice((1, -1)) * math.ldexp(high, -r.randint(54, 130))
+        values[values.index(0.0)] = hair
+        counts["a hair from the middle"] += hair != 0
+    r.shuffle(values)
+    values = [sign * v + 0.0 for v in values]
+    which = r.choice(["on", "above", "below"])
+    if which != "on":
+        # One more value, a step from the middle. The more rows there are, the less it moves.
+        step = high if which == "above" else low
+        values.append(sign * step + 0.0)
+    if r.random() < 0.5:
+        # After doubling the tie is still a tie, and the last value is lost among up to 2^63 rows.
+        most = 63 - n.bit_length()
+        last = [] if which == "on" else [values.pop()]
+        values += ["x%d" % r.choice([1, 40, 53, 54, most, r.randint(1, most)])] + last
+    counts[which + (" doubled" if any(isinstance(v, str) for v in values) else "")] += 1
+    counts["to a power of two"] += math.frexp(high)[0] == 0.5
+    counts["under the normal floats"] += high <= math.ldexp(1, -1022)
+    counts["beside half of the smallest"] += low == 0
+    counts["a sum past the biggest"] += abs(half * n) > Fraction(MOST_FLOAT)
+    return values
+
+
+def grown_average(values):
+    """The answer for a list that can have doublings in it."""
+    whole, count = Fraction(0), 0
+    for v in values:
+        if isinstance(v, str):
+            whole, count = whole * 2 ** int(v[1:]), count * 2 ** int(v[1:])
+        else:
+            whole, count = whole + Fraction(v), count + 1
+    assert count < 2**64
+    return float_average(whole, count)
+
+
+# Each side of half of the smallest float, and exactly on it, with a few rows and with more than 2^53.
+SMALLEST = [
+    [5e-324, 0.0], [5e-324, 5e-324, 0.0], [5e-324, 0.0, 0.0], [-5e-324, 0.0], [-5e-324, -5e-324, 0.0], [-5e-324, 0.0, 0.0],
+    [5e-324, 0.0, "x60"], [5e-324, 0.0, "x60", 5e-324], [5e-324, 0.0, "x60", 0.0], [-5e-324, 0.0, "x60"], [-5e-324, 0.0, "x60", -5e-324],
+    [-5e-324, 0.0, "x60", 0.0], [5e-324, -5e-324, "x60"], [5e-324, "x63"], [1.0, -1.0], [MOST_FLOAT, "x63"], [-MOST_FLOAT, "x63"],
+    # Far below half: one of the smallest among a few rows, and among 2^60.
+    [5e-324, 0.0, 0.0, 0.0], [-5e-324, 0.0, 0.0, 0.0, 0.0], [0.0, "x60", 5e-324], [0.0, "x60", -5e-324], [1e-300, "x63", -1e-300],
+    # A tie, then the same with a little more or a little less: near enough to be divided, and too far away for that.
+    [1.0, 2.0**-53, 0.0, 0.0], [1.0, 2.0**-53, 2.0**-54, 0.0], [1.0, 2.0**-53, 2.0**-80, 0.0], [1.0, 2.0**-53, -(2.0**-80), 0.0],
+    [-1.0, -(2.0**-53), -(2.0**-54), 0.0], [-1.0, -(2.0**-53), -(2.0**-80), 0.0],
+    # 2^64 - 1 rows of 0.1, which is as many as there can be.
+    [0.1] + ["x1", 0.1] * 63,
+]
+
+
 def text_near(p, t):
     """Text that's right, nearly right, or wrong."""
     r = p.r
@@ -619,7 +738,8 @@ def json_answer(s):
         raise ValueError(word)
 
     try:
-        value = json.loads(s, parse_constant=refuse, object_pairs_hook=list)
+        # Python won't read a whole number of more than 4,300 digits, so these are left as text.
+        value = json.loads(s, parse_constant=refuse, object_pairs_hook=list, parse_int=str, parse_float=str)
     except RecursionError:
         return "!json_too_deep"
     except ValueError:
@@ -630,7 +750,7 @@ def json_answer(s):
         return "!bad_json"
     if re.search("[\ud800-\udfff]", repr_all(value)):
         return "!bad_json"
-    return "ok"
+    return changed_json(s)
 
 
 def repr_all(v):
@@ -639,6 +759,156 @@ def repr_all(v):
     if isinstance(v, (list, tuple)):
         return "\n".join(repr_all(x) for x in v)
     return ""
+
+
+def number_trouble(digits):
+    """What's wrong with a number that has to come back the same, if anything."""
+    if re.fullmatch("-?[0-9]+", digits):
+        # Any longer is too big, because JSON has no zeros at the front.
+        fits = len(digits) <= 20 and I64_MIN <= int(digits) <= I64_MAX
+        return None if fits else "json_int_too_big"
+    if not re.search("[1-9]", re.split("[eE]", digits)[0]):
+        # The reference refuses `0e99999999999999999999`, because that exponent is more than Python's
+        # `Decimal` can hold. It's 0 whatever the exponent is, so ours takes it. Don't compare those.
+        return None
+    x = float(digits)
+    if x == 0 or math.isinf(x) or decimal.Decimal(digits) != decimal.Decimal(repr(x)):
+        return "json_too_many_digits"
+    return None
+
+
+def changed_json(s):
+    """Says ok if valid JSON would come back with the values it had, or what's wrong and where.
+
+    A number is refused as soon as it's read, and a name when its object ends. That's the order Python's
+    hooks run in, so they give the first problem without having to know any of this. The second walk below
+    is only for where it is."""
+    def number(digits):
+        trouble = number_trouble(digits)
+        if trouble:
+            raise Refused(trouble)
+
+    def once(pairs):
+        if len(dict(pairs)) < len(pairs):
+            raise Refused("json_name_twice")
+
+    try:
+        json.loads(s, parse_int=number, parse_float=number, object_pairs_hook=once)
+        found = "ok"
+    except Refused as e:
+        found = str(e)
+    walked = first_change(s)
+    assert walked.split(":")[0] == found, (s, found, walked)
+    return "ok" if found == "ok" else "!" + walked
+
+
+def first_change(s):
+    """The same answer from a walk over the pieces of the text, with the place in bytes. A name that's
+    there twice is reported at the second one, and the earliest second one if there are several."""
+    objects = []
+    pieces = list(re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{}:,]|[^\s\[\]{}:,"]+', s))
+    for piece, after in zip(pieces, pieces[1:] + [None]):
+        text, at = piece[0], len(s[: piece.start()].encode())
+        if text == "{":
+            objects.append([])
+        elif text == "}":
+            seen = set()
+            for name, place in objects.pop():
+                if name in seen:
+                    return "json_name_twice:%d" % place
+                seen.add(name)
+        elif text[0] == '"' and after and after[0] == ":":
+            objects[-1].append((json.loads(text), at))
+        elif text[0] in "-0123456789" and number_trouble(text):
+            return "%s:%d" % (number_trouble(text), at)
+    return "ok"
+
+
+def edge_number(p):
+    """A number near something: the ends of an int or a float, or the most digits a float keeps."""
+    r = p.r
+    x = abs(p.flt()) or 1.0
+    digits = lambda n: str(r.randint(10 ** (n - 1), 10**n - 1))
+
+    def near_half():
+        # Half way between two floats, or on one of them, cut off after some digits.
+        y = math.nextafter(x, 0)
+        with decimal.localcontext(prec=1100):
+            half = (decimal.Decimal(x) + decimal.Decimal(r.choice([x, y]))) / 2
+            return format(half, ".%de" % r.choice([14, 15, 16, 16, 17, 25]))
+
+    text = r.choice([
+        lambda: str(p.int()),
+        lambda: str(r.choice([I64_MAX, I64_MIN, I64_MAX + 1, I64_MIN - 1, 2**64 - 1, 2**64, 10**18, 10**19, 10**19 - 1, -(10**19)]) + r.choice([0, 0, 1, -1])),
+        lambda: str(p.int()) + "0" * r.randint(1, 25),
+        lambda: float_text(p.flt()),
+        lambda: "%.*e" % (r.randint(13, 18), p.flt()),
+        near_half,
+        # 15 to 18 digits, with the point anywhere, and sometimes zeros at either end.
+        lambda: digits(r.randint(15, 18)) + "e%d" % r.choice([r.randint(-345, 310), r.randint(-30, 30)]),
+        lambda: digits(r.randint(1, 9)) + "." + digits(r.randint(6, 10)) + "0" * r.choice([0, 0, 1, 30]),
+        lambda: "0." + "0" * r.choice([0, 1, 5, 330]) + digits(r.randint(1, 18)) + "0" * r.choice([0, 3, 400]) + r.choice(["", "e-3", "E+330", "e5"]),
+        lambda: "%d.%de%d" % (r.randint(1, 9), r.randint(0, 99), r.choice([307, 308, 309, -307, -308, -309, -322, -323, -324, -325, 400, -400])),
+        lambda: r.choice(NUMBERS),
+    ])()
+    if not re.match("-", text) and r.random() < 0.3:
+        text = "-" + text
+    return text
+
+
+NUMBERS = [
+    "0", "-0", "0.0", "-0.0", "0e5", "-0E-5", "0.000e400", "0e99999999999999999999", "0.0e-99999999999999999999", "1.50", "1e22", "1e23", "1.0E+2",
+    "5e-324", "4e-324", "3e-324", "2e-324", "7e-324", "1e-323", "9.9e-324", "100000000000000000000e0", "123456789012345678900000e-3",
+    "0.12345678901234567890", "9007199254740993.0", "9007199254740992.0", "9007199254740993", "1e400", "1e-400", "1e99999999999999999999",
+    "1e-99999999999999999999", "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308", "17976931348623157e292", "1.8e308",
+    "2.2250738585072014e-308", "2.225073858507201e-308", "2.2250738585072011e-308", "9223372036854775807", "9223372036854775808",
+    "-9223372036854775808", "-9223372036854775809", "9223372036854775807.0", "9223372036854775808.0", "18446744073709551616", "0.1", "0.10000000000000001",
+    "0.30000000000000004", "123456789012345678.0", "12345678901234567.0", "1234567890123456.0", "999999999999999.9", "9999999999999999.0",
+    "99999999999999999.0", "1" + "0" * 40 + "e-40", "0." + "0" * 40 + "1e41", "1e00000000000000000000001", "10e-1", "1000000000000000000000",
+    # 16 digits, where two numbers in a row share a float.
+    "9.022003322453833", "9.022003322453832", "-9.022003322453833",
+    "0.1" + "0" * 50, "0.1" + "0" * 50 + "1", "1e" + "9" * 40, "-1e-" + "9" * 40, "0e" + "9" * 40,
+]
+
+# Each of these is one name, written in every way that JSON can write it.
+SAME_NAMES = [
+    ['"a"', '"\\u0061"'], ['"\U0001f600"', '"\\ud83d\\ude00"', '"\\uD83D\\uDE00"'], ['"\u00e9"', '"\\u00e9"', '"\\u00E9"'],
+    ['"e\u0301"', '"e\\u0301"', '"\\u0065\u0301"'], ['""'], ['"\\\\"', '"\\u005c"'], ['"\\""', '"\\u0022"'], ['"a\\\\"', '"\\u0061\\u005C"'], ['"/"', '"\\/"', '"\\u002f"'],
+    ['"\\n"', '"\\u000a"', '"\\u000A"'], ['"\\u0000"'], ['"\\u0000\\u0000"'], ['"A"'], ['"a "'], ['"\\b\\f\\r\\t"', '"\\u0008\\u000c\\u000d\\u0009"'], ['"\\\\u0061"'],
+    ['"name_that_is_long_enough_1"', '"name_that_is_long_enough_\\u0031"'], ['"name_that_is_long_enough_2"'], ['"{"'], ['"}:"'], ['"\\\\\\""'], ['"\uffff"', '"\\uffff"'],
+]
+
+
+def random_json(p, depth, many):
+    """Valid JSON that often repeats a name, or has a number near an edge."""
+    r = p.r
+    gap = lambda: r.choice(["", "", "", "", " ", "\n  ", "\t", "\r\n"])
+    kind = r.random()
+    if depth and kind < 0.45:
+        n = r.choice([0, 1, 2, 3, 5, 8, 9, 10, 17, 18, 34, 40]) if many else r.choice([0, 1, 2, 3, 5])
+        pool = [r.choice(each) for each in SAME_NAMES] + ['"n%d"' % i for i in range(60 if many else 0)]
+        names = r.sample(pool, min(n, len(pool)))
+        if n > 1 and r.random() < 0.2:
+            # One of the names again, written in any of its ways.
+            again = r.choice([each for each in SAME_NAMES for name in names if name in each] or [names])
+            names.insert(r.randrange(n + 1), r.choice(again))
+        inner = lambda: random_json(p, r.choice([0, 0, 0, depth - 1]), many)
+        return "{" + gap() + ("," + gap()).join(name + gap() + ":" + gap() + inner() + gap() for name in names) + "}"
+    if depth and kind < 0.7:
+        return "[" + gap() + ("," + gap()).join(random_json(p, depth - 1, many) + gap() for _ in range(r.randint(0, 4))) + "]"
+    if kind < 0.8:
+        return r.choice(r.choice(SAME_NAMES))
+    if kind < 0.9:
+        return r.choice(["true", "false", "null", "1", "12.5", "-3"])
+    # Most are fine, or nearly every document would be refused for a number.
+    return edge_number(p) if r.random() < 0.3 else str(round(r.uniform(-1000, 1000), r.randint(0, 4)))
+
+
+def damaged(r, s):
+    """The same text with one small thing wrong with it."""
+    at = r.randrange(len(s) + 1)
+    junk = r.choice(['"', "\\", "{", "}", "[", "]", ":", ",", "0", "-", ".", "e", "\\u", "\\ud83d", " ", "\x00", "\u00e9", "9" * 20])
+    return s[:at] + r.choice(["", junk]) + s[at + r.choice([0, 1, 3]) :]
 
 
 # ---- the cases ----
@@ -704,8 +974,17 @@ def cases(seed, size):
         for b in TRUTHS:
             say("logic and %s %s = %s" % (a, b, TRUTHS[min(TRUTHS.index(a), TRUTHS.index(b))]))
             say("logic or %s %s = %s" % (a, b, TRUTHS[max(TRUTHS.index(a), TRUTHS.index(b))]))
-    for s in JSONS:
+    for s in JSONS + NUMBERS + ["{%s:1,%s:2}" % (a, b) for each in SAME_NAMES for a in each for b in each]:
         say("json %s = %s" % (hexed(s), json_answer(s)))
+    counts = collections.Counter()
+    for i in range(140 * size):
+        s = edge_number(p) if i % 3 == 0 else random_json(p, r.choice([1, 2, 3, 5]), size > 1)
+        s = damaged(r, s) if i % 8 == 0 else s
+        said = json_answer(s)
+        counts[said.split(":")[0]] += 1
+        say("json %s = %s" % (hexed(s), said))
+    # A kind of answer that never came up would look like one that passed.
+    assert len(counts) == 5 and min(counts.values()) > 3, counts
     for _ in range(60 * size):
         x = p.flt()
         say("show %s = %s" % (tok(("flt", x)), hexed(float_text(x))))
@@ -795,10 +1074,7 @@ def cases(seed, size):
             if not known:
                 return None
             if t == "flt":
-                whole = as_float(total)[1]
-                if whole and not whole / len(known):
-                    raise Refused("underflow")
-                return ("flt", whole / len(known) + 0.0)
+                return float_average(total, len(known))
             return ("dec", exact(total / len(known)))
 
         listed = " ".join(map(tok, values)) or "."
@@ -813,11 +1089,56 @@ def cases(seed, size):
             most = lambda best: max((v for v in known if number(v) == best), key=lambda v: v[1].p if v[0] == "dec" else 0)
             say("min %s %s = %s" % (t, listed, tok(most(min(map(number, known))))))
             say("max %s %s = %s" % (t, listed, tok(most(max(map(number, known))))))
+    counts = collections.Counter()
+    tries = [averages(p, counts) for _ in range(70 * size)]
+    for values in SMALLEST + tries:
+        words = " ".join(v if isinstance(v, str) else tok(("flt", v)) for v in values)
+        say("grow %s = %s" % (words, answer(lambda: grown_average(values))))
+    # A kind of case that never came up would look like one that passed.
+    assert len(counts) == 11 and min(counts.values()) > 1, counts
     return out
 
 
+def checksum(h, text):
+    """Adds some text to a checksum (FNV-1a), so a lot can be checked without listing it."""
+    for b in text.encode():
+        h = (h ^ b) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def every_power():
+    """The shortest text of every power of two a float can hold, and of the floats on either side."""
+    h = 0xCBF29CE484222325
+    for step in range(-1074, 1024):
+        x = math.ldexp(1.0, step)
+        for each in (math.nextafter(x, 0), x, math.nextafter(x, math.inf)):
+            h = checksum(h, float_text(each) + ";")
+    return h
+
+
+def long_numbers():
+    """Whether JSON can keep each of 20,000 numbers of 15 to 18 digits, and the shortest text of the float
+    nearest to each. Blood makes the same numbers, with the same random numbers (splitmix64)."""
+    h, state, kept = 0xCBF29CE484222325, 1, 0
+
+    def pick(n):
+        nonlocal state
+        state = (state + 0x9E3779B97F4A7C15) % 2**64
+        z = (state ^ state >> 30) * 0xBF58476D1CE4E5B9 % 2**64
+        z = (z ^ z >> 27) * 0x94D049BB133111EB % 2**64
+        return (z ^ z >> 31) % n
+
+    for _ in range(20_000):
+        size = 10 ** (14 + pick(4))
+        text = "%de%d" % (size + pick(9 * size), pick(664) - 344)
+        good, x = number_trouble(text) is None, float(text)
+        kept += good
+        h = checksum(h, ("kept " if good else "refused ") + (float_text(x) if x and math.isfinite(x) else "none") + ";")
+    return h, kept
+
+
 def every_date():
-    """A checksum (FNV-1a) of every date there is, so all 3.6 million are checked without listing them."""
+    """A checksum of every date there is, all 3.6 million."""
     h = 0xCBF29CE484222325
     step = datetime.timedelta(days=1)
     d = datetime.date.min
@@ -846,6 +1167,10 @@ def main():
             f.write("namespace hemolith.value\n\n")
             f.write("/// A checksum of every date from 0001-01-01 to 9999-12-31, as Python prints them.\n")
             f.write("priv const EVERY_DATE: u64 = 0x%016x\n\n" % every_date())
+            f.write("/// A checksum of the shortest text of every power of two, and of the floats on either side.\n")
+            f.write("priv const EVERY_POWER: u64 = 0x%016x\n\n" % every_power())
+            f.write("/// A checksum of 20,000 long numbers, and how many of them JSON can keep.\n")
+            f.write("priv const LONG_NUMBERS: u64 = 0x%016x\npriv const LONG_NUMBERS_KEPT: u64 = %d\n\n" % long_numbers())
             f.write('priv const GENERATED: str = r#"' + "\n".join(lines) + '\n"#\n')
     print(len(lines), "lines")
 

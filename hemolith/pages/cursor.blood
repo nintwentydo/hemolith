@@ -6,8 +6,10 @@ pub enum Direction { Forwards, Backwards }
 
 /// Which keys to read: from `from` on, and before `to` if there is one. To leave `from` itself out, or to let `to` in, add a
 /// zero byte to it.
+///
+/// `most` is how many entries to stop at.
 @derive(Copy)
-priv struct Range { from: [u8], to: [u8], ends: bool, back: bool }
+priv struct Range { from: [u8], to: [u8], ends: bool, back: bool, most: u64 }
 
 /// Walks a range of a tree, one entry at a time.
 ///
@@ -48,7 +50,7 @@ pub fn Write.cursor<S: PageReader + std.Copy>(w: Write<S>, tree: u64, from: [u8]
 pub fn Cursor.next<S: PageReader + std.Copy>(mut c: Cursor<S>) -> bool needs { std.sys.Fs } fails { Error } {
     if c.left == 0 && !refill(mut c)? { return false }
     c.left -= 1
-    c.now = if c.back { c.left } else { c.got.n - 1 - c.left }
+    c.now = c.got.n - 1 - c.left
     true
 }
 
@@ -77,7 +79,7 @@ priv fn refill<S: PageReader + std.Copy>(mut c: Cursor<S>) -> bool needs { std.s
     got.clear()
     let more = c.more
     let started = c.started
-    let r = Range { from: c.from, to: c.to, ends: c.ends, back: c.back }
+    let r = Range { from: c.from, to: c.to, ends: c.ends, back: c.back, most: std.u64.MAX }
     let failed: Option<Error> = .None
     while more && got.n == 0 {
         more = try {
@@ -110,13 +112,37 @@ priv fn under_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, prefix:
     out.clear()
     let end = std.mem.take(mut out.end)
     let ends = after_all_under(prefix, mut end)
-    let r = Range { from: prefix, to: end, ends, back: false }
-    let done = try {
-        let more = first_leaf(src, root, r, mut out)?
-        while more { more = next_leaf(src, root, r, mut out)? }
-    }
-    if done is .Err(e) { out.clear(); fail e }
+    let done = try { part_from(src, root, Range { from: prefix, to: end, ends, back: false, most: std.u64.MAX }, mut out)? }
     out.end = end
+    if done is .Err(e) { fail e }
+}
+
+/// Copies up to `most` entries of a range into `out`, in the order asked for. False means that there are no more after them.
+///
+/// The range goes from `from` on, and stops before `to` if there is one. Going backwards starts at its end. To carry on, ask
+/// again from the last key: forwards, make `from` that key with a zero byte added, and backwards, make it `to`. After true,
+/// that can still turn out to be nothing.
+///
+/// It uses the memory of `out` again, so once that's big enough nothing is allocated. If it fails, `out` is left empty.
+pub fn part<S: PageReader + std.Copy>(s: S, root: Root, from: [u8], to: Option<[u8]>, way: Direction, most: u64, mut out: Entries) -> bool needs { std.sys.Fs } fails { Error } {
+    part_from(Source { s, drafts: .None }, root, range(from, to, way, most), mut out)?
+}
+
+/// Like `part`, in a tree as this write has it now. To load a long value from it, use `Write.load`.
+pub fn Write.part<S: PageReader + std.Copy>(w: Write<S>, tree: u64, from: [u8], to: Option<[u8]>, way: Direction, most: u64, mut out: Entries) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    let root = current(w, tree)?
+    part_from(source_of(w), root, range(from, to, way, most), mut out)?
+}
+
+priv fn range(from: [u8], to: Option<[u8]>, way: Direction, most: u64) -> Range { Range { from, to: to ?? [], ends: to.is_some(), back: way == .Backwards, most } }
+
+priv fn part_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, r: Range, mut out: Entries) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    errdefer out.clear()
+    let more = first_leaf(src, root, r, mut out)?
+    while more && out.n < r.most { more = next_leaf(src, root, r, mut out)? }
+    more
 }
 
 /// The first key after all those that start with `prefix`. False if there isn't one.
@@ -210,7 +236,7 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
     // Each leaf has to carry on from the last. If not, a damaged branch has sent us somewhere else. If nothing before it was
     // in the range, it still can't go back past where the range starts.
     if !(aim is .Key) && got.n > had {
-        let near = if r.back { got.key(got.n - 1) } else { got.key(had) }
+        let near = got.key(had)
         let ok = if got.has_edge {
             let order = std.bytes.cmp(near, got.edge)
             if r.back { order == .Less } else { order == .Greater }
@@ -218,14 +244,14 @@ priv fn go_to_leaf<S: PageReader + std.Copy>(src: Source<S>, top: PageRef, from_
         if !ok { fail damaged(src.name(at)) }
     }
     // Only the first leaf can have nothing in the range and still have more after it.
-    if more && got.n > had { set_edge(mut got, if r.back { 0 } else { got.n - 1 }) } else { got.has_edge = false }
+    if more && got.n > had && got.n < r.most { set_edge(mut got) } else { got.has_edge = false }
     more
 }
 
-priv fn set_edge(mut got: Entries, i: u64) {
+priv fn set_edge(mut got: Entries) {
     let edge = std.mem.take(mut got.edge)
     edge.clear()
-    edge.push_bytes(got.key(i))
+    edge.push_bytes(got.key(got.n - 1))
     got.edge = edge
     got.has_edge = true
 }
@@ -249,7 +275,7 @@ priv fn aim_in<P: Raw>(p: P, at: PageRef, level: u8, r: Range, aim: Aim) -> Opti
     .Some((Step { at, index, count: h.count, exact: false, below: false }, to))
 }
 
-/// Copies the part of the range that's in a leaf, and says whether it carries on in the next one. `.None` if the leaf makes
+/// Copies the part of the range that's in a leaf, and says whether there may be more of it. `.None` if the leaf makes
 /// no sense, or can't be the one that comes next.
 @inline
 priv fn copy_part<P: Raw>(p: P, r: Range, aim: Aim, mut got: Entries) -> Option<bool> {
@@ -265,6 +291,11 @@ priv fn copy_part<P: Raw>(p: P, r: Range, aim: Aim, mut got: Entries) -> Option<
         let .Some(spot) = seek(p, h, r.to) else { return .None }
         to = spot.at
     }
-    if from < to && !add_entries(mut got, p, h, from, to) { return .None }
-    .Some(if r.back { from == 0 } else { to == h.count })
+    if from >= to { return .Some(if r.back { from == 0 } else { to == h.count }) }
+    // Only the ones nearest to where the range starts, if there are more than asked for.
+    let room = r.most - got.n
+    let cut = to - from > room
+    if cut { if r.back { from = to - room } else { to = from + room } }
+    if !add_entries(mut got, p, h, from, to, r.back) { return .None }
+    .Some(cut || (if r.back { from == 0 } else { to == h.count }))
 }
