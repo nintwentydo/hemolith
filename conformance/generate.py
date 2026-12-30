@@ -35,6 +35,7 @@ from conformance.reference.errors import Refused  # noqa: E402
 from conformance.reference.evaluate import Ranked  # noqa: E402
 from conformance.reference.values import to_json  # noqa: E402
 from conformance.reference.serve import cap_memory  # noqa: E402
+from conformance.reader import known_codes  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 from conformance.to_sql import Disagree, Skip, translate  # noqa: E402
 
@@ -828,7 +829,7 @@ class Asked:
 
 class Checks:
     def __init__(self, against, keep=False, timeout=20, codes=None):
-        self.against, self.loaded, self.codes = against, None, codes or {}
+        self.against, self.loaded, self.codes, self.known = against, None, codes or {}, known_codes()
         self.engine = SQLite() if against == "sqlite" else Postgres(keep) if against == "postgres" else None
         self.program = Program(against, timeout) if against and not self.engine else None
 
@@ -904,6 +905,9 @@ class Checks:
         code = self.codes.get(code, code)
         if code == "not_built":
             return "skipped because the program hasn't built it"
+        if code is not None and code not in self.known:
+            raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
+                            "with --codes.")
         another = bool(code and asked.code and code != asked.code and not {code, asked.code} & STATIC)
         if code != asked.code and not another:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
@@ -1254,9 +1258,13 @@ def main(args=None):
         return 1
     finally:
         cap_memory(resource.RLIM_INFINITY)      # Docker needs more than the cap to tidy up.
-        checks.close()
+        try:
+            checks.close()
+        except Trouble as error:
+            found += 1
+            print(f"Found after the last request: {error}")
     if options.quiet:
-        return 0
+        return 1 if found else 0
     print(f"{outcomes.total()} requests, {outcomes['agreed']} agreed, {outcomes['differed']} differed, {outcomes['refused']} refused")
     for why, count in outcomes.most_common():
         if why.startswith(("skipped", "refused for")):

@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import compare
 from .compare import Loose, problem, row_problem, split_type
 from .reference import text as t
 from .reference.check import Checker
@@ -70,13 +71,11 @@ def known_readings():
     return words_in("readings.md", "# Where the design is silent")
 
 
-def read_json(text, what):
-    def refuse(word):
-        raise ValueError(f"{word} isn't JSON")
+def read_json(text, what, halves=False):
     try:
-        return json.loads(text, parse_constant=refuse)
+        return compare.read_json(text, halves)
     except ValueError as error:
-        raise BadQuestion(f"{what} isn't JSON: {text[:80]} ({error})") from None
+        raise BadQuestion(f"{what} isn't JSON the runner can use: {text[:80]} ({error})") from None
 
 
 class Data:
@@ -295,7 +294,7 @@ class Reader:
         if name == "params":
             if done or step.params:
                 raise BadQuestion("--- params goes straight after --- ask, once.")
-            step.params = question.data.unlabel(read_json(text, "--- params"), labels)
+            step.params = question.data.unlabel(read_json(text, "--- params", halves=True), labels)
             if not isinstance(step.params, dict):
                 raise BadQuestion("--- params needs a JSON object.")
         elif word == "answer" and rest in ("", "any order", "tied"):

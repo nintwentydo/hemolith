@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from conformance import run
+from conformance.compare import key
 from conformance.targets import Program, Trouble
 from conformance.tests.liar import LIES, TRUE
 
@@ -64,10 +65,15 @@ insert into Dial set n = 1, rate = 0
 --- after
 + Dial {"n": 1, "rate": 0.0}
 --- ask
-insert into Dial set n = 2, rate = 5, note = '0.0'
+insert into Dial set n = 2, rate = 5
 --- changed 1
 --- after
-+ Dial {"n": 2, "rate": 5.0, "note": 0.0}
++ Dial {"n": 2, "rate": 5.0}
+--- ask
+insert into Dial set n = 3, rate = 0.5, note = '0.0'
+--- changed 1
+--- after
++ Dial {"n": 3, "rate": 0.5, "note": 0.0}
 """
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "questions").mkdir()
@@ -75,7 +81,7 @@ insert into Dial set n = 2, rate = 5, note = '0.0'
             self.assertEqual(liar("nothing", folder=folder)[0], 0)
             code, out = liar("no-points", folder=folder)
         self.assertEqual(code, 1, out)
-        self.assertIn("ask 2 of 2", out)
+        self.assertIn("ask 3 of 3", out)
 
 
 class Lies(unittest.TestCase):
@@ -95,6 +101,8 @@ class Lies(unittest.TestCase):
         "rename-a-column": ("Two steps from A", "PARCELS"),
         "wrong-type": ("Scanned parcels count once", "int"),
         "wrong-code": ("A negative cost is refused", "check_failed"),
+        "unknown-code": ("A negative cost is refused", "check_failed"),
+        "message-in-pieces": ("A negative cost is refused", "with a code"),
         "vague-message": ("A negative cost is refused", "cost"),
         "wrong-blockers": ("Scans block a delete", "Scan.parcel"),
         "wrong-count": ("One change and a total", "changed"),
@@ -110,6 +118,7 @@ class Lies(unittest.TestCase):
         "hang": ("Scanned parcels count once", "2 seconds"),
         "skip-a-line": ("Scanned parcels count once", "2 seconds"),
         "say-it-twice": ("Scanned parcels count once", ""),
+        "nested-too-deep": ("Scanned parcels count once", "levels deep"),
         "not-json": ("Scanned parcels count once", "JSON"),
         "not-built": ("Scanned parcels count once", "not built"),
         "says-more": ("Scanned parcels count once", "partial"),
@@ -128,7 +137,13 @@ class Lies(unittest.TestCase):
     }
 
     def test_every_lie_is_covered(self):
-        self.assertEqual(set(self.NOTICED), set(LIES))
+        self.assertEqual(set(self.NOTICED) | {"one-line-too-many"}, set(LIES))
+
+    def test_a_line_after_the_last_reply_is_noticed(self):
+        code, out = liar("one-line-too-many", "--only", "Scanned parcels count once")
+        self.assertEqual(code, 1, out)
+        for words in ("After the last question", "nobody asked for", "1 passed, 1 failed"):
+            self.assertIn(words, out)
 
     def test_each_lie_is_noticed(self):
         with ThreadPoolExecutor(8) as pool:
@@ -176,10 +191,30 @@ class Replies(unittest.TestCase):
         for said in ("0.1", "-0.0", "0.10", "1e-3", "1E+3", "5e-324", "1.7976931348623157e308", "9007199254740993",
                      "0.30000000000000004", "100000000000000000000", "0", "-5"):
             self.assertEqual(json.dumps(self.reply(f'{{"rows": [[{said}]]}}')), json.dumps({"rows": [[json.loads(said)]]}))
-        for said in ("0.10000000000000001", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "-0",
+        for said in ("0.10000000000000001", "1.0000000000000001e+0", "5.9604644775390625e-8", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "-0",
                      "9007199254740993.0", "0.30000000000000004000000000000001"):
             with self.assertRaisesRegex(Trouble, f"{re.escape(said)} isn't"):
                 self.reply(f'{{"rows": [[{said}]]}}')
+
+    def test_a_float_field_can_say_a_whole_number_only_if_it_is_the_float(self):
+        for said in (5, 5.0, 10**16, 10**23, -(2**53)):
+            self.assertEqual(key("float", said), key("float", float(said)))
+        for said, near in [(2**53 + 1, 2.0**53), (10**16 + 1, 1e16), (int(1e23), 1e23), (10**400, 1e300), (True, 1.0)]:
+            self.assertNotEqual(key("float", said), key("float", near))
+
+    def test_a_reply_nests_as_deep_as_json_can_and_no_deeper(self):
+        for depth, fine in [(150, True), (600, False), (7000, False)]:
+            line = '{"rows": ' + "[" * depth + "]" * depth + "}"
+            if fine:
+                self.assertEqual(list(self.reply(line)), ["rows"])
+            else:
+                with self.assertRaisesRegex(Trouble, "levels deep"):
+                    self.reply(line)
+
+    def test_a_program_that_closes_its_output_does_not_hang_the_runner(self):
+        target = Program(shlex.join([sys.executable, "-c", "import os, time; input(); os.close(1); time.sleep(60)"]), 3)
+        with self.assertRaisesRegex(Trouble, "closed its output"):
+            target.send({"dump": True})
 
     def test_a_reply_that_cannot_be_read_is_a_failure(self):
         for line in ("sorry", '{"rows": [[NaN]]}', "[" * 100_000, "9" * 5000, '{"rows": [["\\ud800"]]}'):
@@ -191,7 +226,8 @@ class Replies(unittest.TestCase):
 
     def test_an_error_is_an_object_with_a_code(self):
         self.assertEqual(self.reply('{"error": {"code": "syntax"}}'), {"error": {"code": "syntax"}})
-        for error in ('"syntax"', "[]", "{}", "false", "null", '{"code": 5}', '{"code": null}'):
+        self.assertEqual(self.reply('{"error": {"code": "syntax", "message": "No."}}')["error"]["message"], "No.")
+        for error in ('{"code": "syntax", "message": {"cost": 1}}', '{"code": "syntax", "message": null}', '"syntax"', "[]", "{}", "false", "null", '{"code": 5}', '{"code": null}'):
             with self.assertRaisesRegex(Trouble, "with a code"):
                 self.reply(f'{{"error": {error}}}')
 

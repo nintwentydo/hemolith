@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -323,6 +324,30 @@ class Noticing(unittest.TestCase):
             self.addCleanup(checks.close)
             for text in ("select cost from Shop order by cost", "update Shop set cost = 1 where cost = 5"):
                 self.assertIn(word, self.differs(checks, case(text)) or "nothing", (lie, text))
+
+    def test_a_line_after_the_last_reply_is_found(self):
+        for args in ([], ["--quiet"]):
+            code, out = self.run_against("one-line-too-many", "--count", "1", *args)
+            self.assertEqual(code, 1, out)
+            self.assertIn("nobody asked for", out)
+            self.assertEqual("1 requests" in out, not args, out)
+
+    def test_a_code_that_is_not_in_the_list_is_found(self):
+        checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} unknown-code")
+        self.addCleanup(checks.close)
+        self.assertIn("isn't one of the codes", self.differs(checks, case("select 1 / 0 as x from Shop")) or "nothing")
+
+    def test_only_a_float_field_can_say_5_for_a_float(self):
+        floats = {("Shop", "rate")}
+        self.assertEqual(generate.saved({"Shop": [{"rate": 5}]}, floats), generate.saved({"Shop": [{"rate": 5.0}]}, floats))
+        self.assertNotEqual(generate.saved({"Trip": [{"rate": 5}]}, floats), generate.saved({"Trip": [{"rate": 5.0}]}, floats))
+        self.assertNotEqual(generate.saved({"Shop": [{"n": 5}]}, floats), generate.saved({"Shop": [{"n": 5.0}]}, floats))
+
+    @staticmethod
+    def run_against(lie, *args):
+        done = subprocess.run([sys.executable, str(Path(generate.__file__)), "--seed", "1", *args, "--against",
+                               f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}"], capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
 
     def test_a_program_can_use_other_names_for_errors(self):
         broken = case("select nothing from Shop")

@@ -23,7 +23,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 {"columns": [["number", "int"], ["name", "text"]], "rows": [[1, "B"], [2, "B"]], "changed": 0}
 ```
 
-**An error** needs a `code`. The rest is optional, and a question only checks it if it says so.
+**An error** needs a `code`, and `delete_blocked` needs its `blockers` too. The rest is optional, and a question only checks it if it says so. A `message` is text. Nothing checks `line`, `column` or any other key you add to an error.
 
 ```json
 {"error": {"code": "delete_blocked", "message": "…", "line": 1, "column": 8,
@@ -34,7 +34,8 @@ An error is the whole reply. Leave `error` out of an answer, instead of sending 
 
 - Each line is JSON in UTF-8, with no half of a character pair.
 - A name is in an object once.
-- A number with a point or an exponent has no more digits than a float keeps. `0.1`, `0.10` and `1e-1` are fine. `0.10000000000000001` and `1e-500` would be rounded, so they fail, and so does `-0`.
+- A number with a point or an exponent is the shortest one that gives its float, and so is any number in a `float` field. That's what Python and JavaScript print. `0.1`, `0.10` and `1e-1` are all fine, because they're the same number. `0.10000000000000001` isn't, and neither are `1e-500` and `-0`.
+- Nothing is nested more than 500 levels deep.
 
 A program that's still being built can answer with the code `not_built`. The runner counts those apart, and they still fail the run unless you pass `--allow-not-built`.
 
