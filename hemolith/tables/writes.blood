@@ -298,8 +298,6 @@ fn update_row(m: Here, plan: Plan, mut d: Desk, table: u32, number: u64, row: [u
     let t = table_for(plan, table)?
     check_new_row(plan.tables[t], row)?
     if !load_old(m, mut d, t, RowKey { table, number })? { fail refused("no_such_row", number) }
-    let .Some(saved) = open_saved(d.old) else { fail .Failed(damaged_row(number)) }
-    let id = saved.id
     fill_pointers(m, plan, mut d, t, number, row, true)?
     replace_row(m, plan, mut d, RowKey { table, number }, .Some(row))?
     d.work.has_inserts = true
@@ -409,8 +407,6 @@ priv fn clear_references(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap
         let t = table_for(plan, row.table)?
         if !load_old(m, mut d, t, key)? { fail .Failed(damaged_row(row.number)) }
         let bytes = without(plan.tables[t], plan.schema, d.old, row.number, slots.get_cloned(key) ?? []) catch { e => fail .Failed(e) }
-        let .Some(saved) = open_saved(d.old) else { fail .Failed(damaged_row(row.number)) }
-        let id = saved.id
         fill_pointers(m, plan, mut d, t, row.number, bytes, true)?
         replace_row(m, plan, mut d, key, .Some(bytes))?
         cleared.push(row)
