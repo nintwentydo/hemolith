@@ -1140,6 +1140,229 @@ def tables_by_name(server):
     expect(root.manage("list_roles") == before, "a role changed")
 
 
+# --- What changes while a list is being made ---------------------------------------------------------------
+
+
+class Held:
+    """A request to `/manage` that waits for the answer to a question of its own, about `tables` or `databases`. Whatever a check does
+    now comes in the middle of it."""
+
+    def __init__(self, server, question, action, client=None, **fields):
+        # The queries for this go to a database that no check removes.
+        self.root, self.question, self.got = server.client(), question, []
+        self.held = int(self.root.value(f"hold {question}", database="kept"))
+        client = client or server.client()
+        self.thread = threading.Thread(target=lambda: self.got.append(tried(client, action, **fields)))
+        self.thread.start()
+        expect(self.waits_again(), f"{action} never asked for {question}")
+
+    def waits_again(self):
+        """Whether it has come to a question that has to wait, and not to its end."""
+        until = time.monotonic() + 20
+        while int(self.root.value("hold", database="kept")) == self.held:
+            expect(time.monotonic() < until, "it neither waits nor ends")
+            if not self.thread.is_alive():
+                return False
+            time.sleep(0.002)
+        self.held += 1
+        return True
+
+    def go_on(self, then="nothing"):
+        """Lets it have its answer. With `then`, the next question of that kind has to wait too."""
+        self.root.ask(f"hold {then}", database="kept")
+
+    def answer(self):
+        self.go_on()
+        self.thread.join()
+        expect(self.got, "it broke")
+        return self.got[0]
+
+
+def in_any_order(permissions):
+    return sorted(json.dumps(p, sort_keys=True) for p in permissions)
+
+
+def allows(answer, role):
+    """What a list of roles says that this one allows."""
+    expect(isinstance(answer, dict), f"the list was refused: {answer}")
+    [found] = [r["permissions"] for r in answer["roles"] if r["name"] == role]
+    return in_any_order(found)
+
+
+def a_database_goes_during_a_list(server):
+    """A list of roles needs the names of databases and of their tables, and those are two questions. If a database is removed
+    in between, its permissions are all there or all gone. Some of them would look like the whole answer."""
+    root = server.client()
+    root.manage("create_role", role="both")
+    everything_in = {d: [{"allow": "read", "database": d, "table": t} for t in ts] + [{"allow": "structure", "database": d}, {"allow": "export", "database": d}]
+                     for d, ts in (("shop", ("Order", "Customer")), ("vault", ("Secret", "Audit")))}
+    for d, given in everything_in.items():
+        root.manage("grant", role="both", permissions=given)
+    root.manage("create_database", database="kept")
+    for gone, left in (("shop", "vault"), ("vault", None)):
+        listing = Held(server, "tables", "list_roles")
+        root.manage("remove_database", database=gone)
+        shown = [json.loads(p) for p in allows(listing.answer(), "both")]
+        expect(in_any_order(p for p in shown if p["database"] == gone) in ([], in_any_order(everything_in[gone])), f"with {gone} removed halfway, the list has {shown}")
+        if left:
+            expect(in_any_order(p for p in shown if p["database"] == left) == in_any_order(everything_in[left]), f"it left out some of {left}: {shown}")
+
+
+def a_list_is_from_one_moment(server):
+    """A role moves from one database to another while it's being listed. It can always do something, so no list may say that it can
+    do nothing. That would be the role from before, with the databases from after."""
+    root = server.client()
+    root.manage("create_database", database="kept")
+    old, new = permission("read:1.1"), permission("structure:2")
+    for question in ("tables", "databases"):
+        root.manage("create_role", role=question)
+        root.manage("grant", role=question, permissions=[old])
+        listing = Held(server, question, "list_roles")
+        root.manage("grant", role=question, permissions=[new])
+        root.manage("remove_database", database="shop")
+        shown = allows(listing.answer(), question)
+        expect(shown in [in_any_order(x) for x in ([old], [old, new], [new])], f"with {question} asked for halfway, the role could do {shown}")
+        expect(allows(root.manage("list_roles"), question) == in_any_order([new]), "the next list is wrong")
+        # The next round needs a table again.
+        root.manage("create_database", database="shop")
+        root.ask("table Order")
+
+
+def a_list_that_keeps_changing(server):
+    """A role moves on to another database every time that it's being listed. The list still ends, and is never a mix: in the end it takes
+    a turn, as a change does. When it can't have one either, it says so."""
+    root = server.client()
+    root.manage("create_database", database="kept")
+    root.manage("create_role", role="r")
+    can_read = lambda n: {"allow": "read", "database": f"d{n}", "table": "Old"}
+    n, moments = 0, []
+
+    def move_on():
+        """Whether this could have its turn."""
+        nonlocal n
+        got = tried(root, "create_database", database=f"d{n + 1}")
+        expect(got in ({}, "management_busy"), f"a new database got {got}")
+        if got == "management_busy":
+            return False
+        root.ask(server.make_old, database=f"d{n + 1}")
+        root.manage("grant", role="r", permissions=[can_read(n + 1)])
+        if n:
+            root.manage("remove_database", database=f"d{n}")
+        n += 1
+        moments.extend(in_any_order(map(can_read, x)) for x in ([n - 1, n], [n]))
+        return True
+
+    move_on()
+    listing = Held(server, "tables", "list_roles")
+    while move_on():
+        expect(n < 20, "the list goes on for ever")
+        listing.go_on("tables")
+        if not listing.waits_again():
+            break
+    shown = allows(listing.answer(), "r")
+    expect(shown in moments, f"after {n} moves the role could do {shown}")
+    # The same, but now someone else has the turn by the time that the list needs one.
+    listing = Held(server, "tables", "list_roles")
+    for go in range(20):
+        expect(move_on(), "nobody else should have a turn")
+        saving = Saving(server, "create_role", role=f"slow{go}")
+        listing.go_on("tables")
+        again = listing.waits_again()
+        saving.finish()
+        if not again:
+            break
+    expect(listing.answer() == "management_busy", f"the list got {listing.got}")
+
+
+def asked_before_they_left(server):
+    """An admin who's removed halfway doesn't hear about anything that was made after that."""
+    root = server.client()
+    root.manage("create_database", database="kept")
+    good = "a password that is long enough"
+    for how in ("remove_user", "replace_password"):
+        for action, fields in (("list_databases", {}), ("create_database", {"database": f"secret {how}"}), ("list_roles", {})):
+            tried(root, "remove_user", user="boss")
+            tried(root, "remove_database", database=f"secret {how}")
+            root.manage("create_user", user="boss", kind="admin", password=good)
+            request = Held(server, "databases", action, server.log_in("boss", good), **fields)
+            root.manage(how, user="boss")
+            root.manage("create_database", database=f"secret {how}")
+            got = request.answer()
+            expect(got == "bad_login", f"after {how}, {action} got {got}")
+
+
+def lists_beside_changes(server):
+    """Lists from four connections while an admin goes on changing things. Each one has to be what there was at one moment while it was
+    being made, and Python knows every moment."""
+    root = server.client()
+    rng = random.Random(16)
+    # The databases in the order they were made, with what the role can do in each. `None` is for every database.
+    there, may = ["shop", "vault"], {"shop": [], "vault": [], None: []}
+    moments, begun, over, seen = [], 0, [], []
+
+    def note():
+        moments.append((list(there), in_any_order(p for ps in may.values() for p in ps)))
+
+    root.manage("create_role", role="r")
+    note()
+
+    def ask():
+        c = server.client()
+        while not over:
+            for action in ("list_roles", "list_databases"):
+                first = len(moments) - 1
+                got = c.manage(action)
+                # The change that's being made now can show already.
+                seen.append((action, first, begun, got["databases"] if action == "list_databases" else allows(got, "r")))
+        c.close()
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for t in threads:
+        t.start()
+    try:
+        until = time.monotonic() + 6
+        n = 0
+        while time.monotonic() < until:
+            n += 1
+            given = [d for d in there if may[d]]
+            # Mostly a role that moves on to a new database, because that's when old and new could get mixed up.
+            name = f"d{n}"
+            steps = [("create_database", {"database": name}), "table", ("grant", name), ("remove_database", {"database": rng.choice(given)}) if len(given) > 2 else None]
+            if rng.random() < 0.2 and given:
+                steps.append(("revoke", rng.choice(given)))
+            for step in steps:
+                if step is None:
+                    continue
+                if step == "table":
+                    root.ask(server.make_old, database=name)
+                    continue
+                action, what = step
+                if action in ("grant", "revoke"):
+                    if what not in there:
+                        continue
+                    all_of_it = [{"allow": "read", "database": what, "table": "Old"}, {"allow": "structure", "database": what}, {"allow": "add", "database": what, "all_tables": True}]
+                    fields = {"role": "r", "permissions": all_of_it}
+                    then = lambda: may.update({what: all_of_it if action == "grant" else []})
+                elif action == "create_database":
+                    fields, then = what, lambda: (there.append(name), may.update({name: []}))
+                else:
+                    fields, then = what, lambda: (there.remove(what["database"]), may.pop(what["database"]))
+                begun = len(moments)
+                root.manage(action, **fields)
+                then()
+                note()
+    finally:
+        over.append(True)
+        for t in threads:
+            t.join()
+    for action, first, last, got in seen:
+        part = 0 if action == "list_databases" else 1
+        expect(any(got == m[part] for m in moments[first: last + 1]), f"{action} between moments {first} and {last} got {got}, and there was {[m[part] for m in moments[first: last + 1]]}")
+    mixed = sum(last > first for _, first, last, _ in seen)
+    expect(mixed > 20, f"only {mixed} lists met a change")
+    print(f"      {len(seen)} lists beside {len(moments)} changes, and {mixed} of them met one")
+
+
 # --- Secrets ----------------------------------------------------------------------------------------------
 
 
@@ -1334,12 +1557,12 @@ PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
     (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
-    (databases_come_and_go, ["root"], {}), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
+    (databases_come_and_go, ["root"], {}), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (a_database_goes_during_a_list, ["root"], PATIENT), (a_list_is_from_one_moment, ["root"], PATIENT), (a_list_that_keeps_changing, ["root"], {"turn_wait_ms": 50}), (asked_before_they_left, ["root"], PATIENT), (lists_beside_changes, ["root"], PATIENT), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
+STAND_IN_ONLY = [a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
 
 
 def check_given(a, chosen):

@@ -32,7 +32,8 @@ WORKSPACE = HERE.parents[2]
 S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
 BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
-BLOOD_USERS, BLOOD_KIND = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/access/access_tests.blood")
+BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
+BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 
 
 def attack(words):
@@ -306,9 +307,9 @@ MISTAKES = [
     ("a change waits for its turn without end", S + "users.blood",
      "take(u.turn, 1, until)", "take(u.turn, 1, until + 1_000_000_000_000)", manage("waiting ends")),
     ("a list waits for a change", S + "manage.blood",
-     "only_looks(ready.wanted) && is_sure(users) {", "only_looks(ready.wanted) && is_sure(users) && false {", manage("waiting ends")),
+     "only_looks(ready.wanted) && is_sure(users) && (", "only_looks(ready.wanted) && is_sure(users) && false && (", manage("waiting ends")),
     ("a list is answered while nobody knows what's saved", S + "manage.blood",
-     "only_looks(ready.wanted) && is_sure(users) {", "only_looks(ready.wanted) {", manage("saving fails")),
+     "only_looks(ready.wanted) && is_sure(users) && (", "only_looks(ready.wanted) && (", manage("saving fails")),
     ("a change goes ahead while nobody knows what's saved", S + "manage.blood",
      "                else if (try settle(users)) is .Err(why) { .Err(why) }\n", "", manage("saving fails")),
     ("the server forgets that nobody knows what's saved", S + "users.blood",
@@ -334,7 +335,7 @@ MISTAKES = [
      ("        let .Ok(first) = entered else { answer = .Err(bad_login()); return }\n        answer = if false { .Err(bad_login()) }\n", "else { change_users(users) { mut s => try edit(mut s, ready, first) } }", "priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage, by: hemolith.access.Login) ->", "    // Logging in"),
      manage("waiting with an old password")),
     ("the login isn't checked again before a database is made", S + "manage.blood",
-     "    let _ = look_at(users) { s => try enter(s, ready) }?\n", "", manage("waiting with an old password")),
+     "    let _ = look_at(users) { s => try enter(s, ready) }?\n    let there", "    let there", manage("waiting with an old password")),
     ("an old request goes on as someone new with the same login", S + "manage.blood",
      "    if by.number() != ready.number { fail bad_login() }\n", "", manage("someone else with the same login")),
     ("databases are listed in any order", S + "manage.blood",
@@ -343,14 +344,14 @@ MISTAKES = [
      ("        let entered = look_at(users) { s => try enter(s, ready) }\n", "        else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }\n"),
      ("        let ready_files = try prepare_files(users, ready, stop)\n        let entered = look_at(users) { s => try enter(s, ready) }\n", "        else if ready_files is .Err(why) { .Err(why) }\n"), manage("files come first")),
     ("files are made for a name that's taken", S + "manage.blood",
-     "    check_new_name(ready.wanted, databases_now()?, database)?\n", "", manage("files come first")),
+     "    check_new_name(ready.wanted, there, database)?\n    if (try", "    if (try", manage("files come first")),
     ("everyone waits while a new database's files are made", S + "manage.blood",
      ("        else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }\n", "    let _ = look_at(users) { s => try enter(s, ready) }?\n    let there"),
      ("", "    let _ = look_at(users) { s => try enter(s, ready) }?\n    prepare_files(users, ready, { => .None })?\n    let there"), manage("files come first")),
     ("files are made while nobody knows what's saved", S + "manage.blood",
      "    if !is_sure(users) { return }\n", "", manage("files come first")),
     ("files are made for a client that has left", S + "manage.blood",
-     "    if stop() is .Some(why) { fail why }\n    check_new_name", "    check_new_name", manage("files for nobody")),
+     "    if stop() is .Some(why) { fail why }\n    let there", "    let there", manage("files for nobody")),
     ("a client that left while files were made gets an answer", S + "manage.blood",
      "        if stop() is .Some(why) { fail why }\n        fail did_nothing(e)", "        fail did_nothing(e)", manage("files come first")),
     ("an ordinary user waits like a manager", S + "manage.blood",
@@ -380,10 +381,32 @@ MISTAKES = [
     ("what still allows something is listed twice", S + "manage.blood",
      "if !left.contains(way) { left.push(way) }", "left.push(way)", manage("tables by name")),
     ("a list that waited goes on with the old login", S + "manage.blood",
-     ("        answer = if entered is .Err(why) { .Err(why) }\n", "is_sure(users) { look_at(users) { s => try look(s, ready) } }", "else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready) } }",
+     ("        answer = if entered is .Err(why) { .Err(why) }\n", "(look_beside_changes(users, ready))", "else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready) } }",
+      "priv fn look_beside_changes(users: Users, ready: ReadyToManage) ->", ".Some(look_at(users) { s => try look(s, ready) })", "look_while_same(users) { s => try look(s, ready) }",
       "priv fn look(s: hemolith.access.State, ready: ReadyToManage) ->", "    let by = enter(s, ready)?\n    match ready.wanted {"),
-     ("        let .Ok(first) = entered else { answer = .Err(bad_login()); return }\n        answer = if false { .Err(bad_login()) }\n", "is_sure(users) { look_at(users) { s => try look(s, ready, first) } }", "else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready, first) } }",
+     ("        let .Ok(first) = entered else { answer = .Err(bad_login()); return }\n        answer = if false { .Err(bad_login()) }\n", "(look_beside_changes(users, ready, first))", "else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready, first) } }",
+      "priv fn look_beside_changes(users: Users, ready: ReadyToManage, first: hemolith.access.Login) ->", ".Some(look_at(users) { s => try look(s, ready, first) })", "look_while_same(users) { s => try look(s, ready, first) }",
       "priv fn look(s: hemolith.access.State, ready: ReadyToManage, by: hemolith.access.Login) ->", "    match ready.wanted {"), manage("lists with an old password")),
+
+    # Managing: a list is what there was at one moment
+    ("a database that goes during a list only takes its tables with it", S + "manage.blood",
+     "    Names { databases: in_order(databases_now()?), tables }\n", "    Names { databases: first, tables }\n", manage("a database goes during a list")),
+    ("a list has the roles from before a change and the databases from after it", S + "users.blood",
+     "        if u.changes.load(.Acquire) == before { return .Some(found) }\n", "        if u.changes.load(.Acquire) >= before { return .Some(found) }\n", manage("a list is from one moment")),
+    ("a change to the roles isn't counted", S + "users.blood",
+     "    let _ = u.changes.fetch_add(1, .AcqRel)\n", "", BLOOD_LISTS),
+    ("the last try at a list is good enough", S + "users.blood",
+     "        if u.changes.load(.Acquire) == before { return .Some(found) }\n    }\n    .None\n", "        if u.changes.load(.Acquire) == before { return .Some(found) }\n    }\n    .Some(look_at(u, body))\n", manage("a list that keeps changing")),
+    ("a list starts again without end", S + "users.blood",
+     "priv const MOST_LOOKS: u64 = 3\n", "priv const MOST_LOOKS: u64 = 1_000_000\n", manage("a list that keeps changing")),
+    ("a list asks for the tables of databases that went long ago", S + "manage.blood",
+     "if tables.contains(database) || name_of(first, database) is .None { continue }", "if tables.contains(database) { continue }", BLOOD_LISTS),
+    ("a list of databases goes on after its admin was removed", S + "manage.blood",
+     "    if ready.wanted is .ListUsers { return", "    if ready.wanted is .ListUsers || ready.wanted is .ListDatabases { return", manage("asked before they left")),
+    ("someone who was removed hears which names are taken since", S + "manage.blood",
+     "    let _ = look_at(users) { s => try enter(s, ready) }?\n    check_new_name", "    check_new_name", manage("asked before they left")),
+
+    # Managing: more on requests and databases
     ("a request to manage can't come in chunks", S + "connection.blood",
      "let read = if head.chunked { read_chunks(fd, mut c, path, mut room, until, shared) { body => try hemolith.wire.read_manage(body) }? }", "let read = if head.chunked && false { read_chunks(fd, mut c, path, mut room, until, shared) { body => try hemolith.wire.read_manage(body) }? }", manage("in pieces")),
     ("the connection is cut while the client still sends", S + "manage.blood",

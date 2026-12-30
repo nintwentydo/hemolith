@@ -149,10 +149,12 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
     }
     // Both give the newest first, because a layer can use any order.
     fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        wait_if_held(kept, "databases")
         be_sure(kept)?
         kept.with() { k => k.registry.with() { mut r => [table(r.list[r.list.len() - 1 - i].number, r.list[r.list.len() - 1 - i].name) for i in 0..r.list.len()] } }
     }
     fn tables(database: u32) -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        wait_if_held(kept, "tables")
         be_sure(kept)?
         let shut = kept.with() { k => k.registry.with() { mut r => r.shut.clone() } }
         let failed = hemolith.wire.Error.new(.Broken, "database_unavailable", "The stand-in was told that its tables can't be read.")
@@ -175,6 +177,38 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
 
 /// How often the server has had files made for a new database, and how that goes.
 priv struct Files { priv asked: u64 = 0, priv how: str = "" }
+
+/// Which question from the server has to wait next, `tables` or `databases`. Then a check can change something before it's answered.
+/// `held` is how many have had to wait so far, and the first `let_go` of them can go on.
+priv struct Hold { priv next: str = "", priv held: u64 = 0, priv let_go: u64 = 0 }
+
+/// Waits if this question is the next one that has to. Only one is ever caught, so the others go on.
+priv fn wait_if_held(kept: std.sync.Shared<Kept>, question: str) needs { std.sys.Clock } {
+    let mine = kept.with() { k => k.hold.with() { mut h =>
+        if h.next != question { 0 } else {
+            h.next = ""
+            h.held += 1
+            h.held
+        }
+    } }
+    // A check that broke mustn't leave this here for ever.
+    for _ in 0..6_000 {
+        let goes = kept.with() { k => k.hold.with() { mut h => h.let_go >= mine } }
+        if goes { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Lets go of whatever waits, and says which question waits next. Gives back how many have had to so far.
+priv fn hold_next(kept: std.sync.Shared<Kept>, words: Vec<str>) -> u64 {
+    kept.with() { k => k.hold.with() { mut h =>
+        if words.len() > 1 {
+            h.let_go = h.held
+            h.next = word(words, 1).clone()
+        }
+        h.held
+    } }
+}
 
 /// There's nothing to get ready here, so this only counts, and waits or fails when it's told to.
 priv fn prepare(kept: std.sync.Shared<Kept>) needs { std.sys.Clock } fails { hemolith.wire.Error } {

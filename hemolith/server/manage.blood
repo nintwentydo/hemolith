@@ -55,7 +55,7 @@ priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) 
         // Before it waits, or someone who can't change anything could still hold up everyone who can.
         let entered = look_at(users) { s => try enter(s, ready) }
         answer = if entered is .Err(why) { .Err(why) }
-        else if only_looks(ready.wanted) && is_sure(users) { look_at(users) { s => try look(s, ready) } }
+        else if only_looks(ready.wanted) && is_sure(users) && (look_beside_changes(users, ready)) is .Some(found) { found }
         else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }
         else {
             with_turn(users, std.sys.Clock.now() + wait_ns) {
@@ -101,18 +101,24 @@ priv fn needs_admin(m: hemolith.wire.Manage) -> bool {
 
 // --- Questions ------------------------------------------------------------------------------------
 
+/// Answers a question without a turn, so that a slow save by someone else doesn't hold it up. It gives nothing if the users and
+/// roles kept changing. With a turn they can't, and neither can the databases.
+priv fn look_beside_changes(users: Users, ready: ReadyToManage) -> Option<Result<hemolith.wire.Managed, Refusal>> needs { Management } {
+    // All of this comes from one state, so it can't be a mix.
+    if ready.wanted is .ListUsers { return .Some(look_at(users) { s => try look(s, ready) }) }
+    look_while_same(users) { s => try look(s, ready) }
+}
+
 priv fn look(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
     let by = enter(s, ready)?
     match ready.wanted {
         .ListUsers => .Users([user_entry(u) for u in s.list_users(by) catch { e => fail refusal_for(e) }]),
         .ListRoles => {
-            let names = names_now()?
-            let list: Vec<hemolith.wire.RoleEntry> = []
-            for r in s.list_roles(by) catch { e => fail refusal_for(e) } {
-                let permissions: Option<Vec<hemolith.wire.Permission>> = match r.permissions { .Some(ps) => .Some(in_words(mut names, ps)?), .None => .None }
-                list.push(hemolith.wire.RoleEntry { name: r.name.clone(), permissions })
-            }
-            .Roles(list)
+            let roles = s.list_roles(by) catch { e => fail refusal_for(e) }
+            let held: Vec<hemolith.access.Permission> = []
+            for r in roles { if r.permissions is .Some(ps) { for p in ps { held.push(p) } } }
+            let names = names_for(held)?
+            .Roles([hemolith.wire.RoleEntry { name: r.name.clone(), permissions: match r.permissions { .Some(ps) => .Some(in_words(names, ps)), .None => .None } } for r in roles])
         },
         _ => .Databases([d.name.clone() for d in in_order(databases_now()?)]),
     }
@@ -160,8 +166,7 @@ priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wir
         for p in given {
             for way in s.revoke(by, role, p) catch { e => fail refusal_for(e) } { if !left.contains(way) { left.push(way) } }
         }
-        let names = names_now()?
-        return .StillAllowedBy(in_words(mut names, left)?)
+        return .StillAllowedBy(in_words(names_for(left)?, left))
     }
     edit_users(mut s, by, ready.wanted) catch {
         hemolith.access.Error.NameTaken { name } => fail name_taken(ready.wanted, name),
@@ -208,7 +213,10 @@ priv fn prepare_files(users: Users, ready: ReadyToManage, stop: || -> Option<Ref
     // Then nobody gets an answer about anything until that's settled, and this change will try to when it has its turn.
     if !is_sure(users) { return }
     if stop() is .Some(why) { fail why }
-    check_new_name(ready.wanted, databases_now()?, database)?
+    let there = databases_now()?
+    // Whoever asks may have been removed since, and then can't hear about a database that was made after that.
+    let _ = look_at(users) { s => try enter(s, ready) }?
+    check_new_name(ready.wanted, there, database)?
     if (try Management.prepare_database()) is .Err(e) {
         // It can have taken a while.
         if stop() is .Some(why) { fail why }
@@ -300,14 +308,29 @@ priv fn table_number(tables: Map<u32, Vec<Numbered>>, database: u32, name: str) 
     match list.get_view(at) { .Some(t) if t.name == name => .Some(t.number), _ => .None }
 }
 
-/// The names behind numbers, each list looked up once and kept in order of number.
+/// The names behind numbers, each list in order of number.
 priv struct Names { priv databases: Vec<Numbered>, priv tables: Map<u32, Vec<Numbered>> }
 
-priv fn names_now() -> Names needs { Management } fails { Refusal } { Names { databases: in_order(databases_now()?), tables: Map.new<u32, Vec<Numbered>>() } }
+/// The names for these permissions, which have to come from a state that's no newer than this call.
+///
+/// These are several questions, and a database can be removed between two of them. It has no tables any more then, and that looks
+/// like a database whose permissions for tables are all gone. **So the databases in the answer are asked for last.** One that's still
+/// there then was there all along, and its tables are right. One that isn't gets left out with everything in it.
+priv fn names_for(permissions: [hemolith.access.Permission]) -> Names needs { Management } fails { Refusal } {
+    // Roles keep permissions for databases that went long ago, and there can be many. This saves asking for their tables.
+    let first = in_order(databases_now()?)
+    let tables: Map<u32, Vec<Numbered>> = Map.new<u32, Vec<Numbered>>()
+    for p in permissions {
+        let .Rows { database, tables: .One(_), .. } = p else { continue }
+        if tables.contains(database) || name_of(first, database) is .None { continue }
+        tables.insert(database, in_order(tables_now(database)?))
+    }
+    Names { databases: in_order(databases_now()?), tables }
+}
 
 /// Permissions as people know them. It leaves out those for a database or table that's gone. They allow nothing, and
 /// never will, because numbers aren't used again.
-priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> needs { Management } fails { Refusal } {
+priv fn in_words(names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> {
     let found: Vec<hemolith.wire.Permission> = []
     for p in permissions {
         match p {
@@ -317,7 +340,6 @@ priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) ->
                 match tables {
                     .All => found.push(.Rows { action, database: name, table: .None }),
                     .One(table) => {
-                        if !names.tables.contains(database) { names.tables.insert(database, in_order(tables_now(database)?)) }
                         let .Some(list) = names.tables.get_view(database) else { continue }
                         if name_of(list.view_of(), table) is .Some(table) { found.push(.Rows { action, database: name, table: .Some(table) }) }
                     },

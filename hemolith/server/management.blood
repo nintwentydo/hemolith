@@ -40,7 +40,8 @@ pub shareable service Management {
     /// hold numbers, and people use names.
     ///
     /// **Fail if they can't be read just now.** With no tables to go by, a list of roles would leave out permissions that
-    /// still count.
+    /// still count. **Only give nothing for a database that's gone for good.** From then on [[Management.databases]] can't have it
+    /// either, not even if removing it still fails. The server asks for that after this, to find out which lists of tables it can use.
     fn tables(database: u32) -> Vec<Numbered> fails { hemolith.wire.Error }
 
     /// Gets the files of a new database ready, for a [[Management.create_database]] that's about to come. That can take a
