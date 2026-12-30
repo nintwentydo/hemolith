@@ -347,7 +347,7 @@ priv fn find_users(m: Here, plan: Plan, mut d: Desk, i: u64, target: RowKey, f: 
     let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
     let is_stopped = false
     let is_bad = false
-    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards) { key, value =>
+    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, A_FEW) { key, value =>
         let .Some(number) = last_number(key) else { is_bad = true; return false }
         if points.both_ways {
             // The entry is for either end, or both. This reference only counts if the target is at its own.
