@@ -217,3 +217,13 @@ One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
 - **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.
+
+The users, the roles and the list of databases are in a small database of their own. If its disk fails, logins and queries carry on, and changes to users and databases are refused with `not_saved` until it works again. The server can't start without it.
+
+**If the disk keeps failing,** the server refuses to open a database at all, and says that changes keep failing to reach the disk. That's to protect what was saved: Linux can show a program something that never got to the disk, and only a restart of the computer clears that up. So:
+
+1. Check the disk, and copy the folder somewhere safe if you can.
+2. Restart the computer. Starting only the server again isn't enough.
+3. Start the server once with `machine_restarted=yes`. From then on, start it without.
+
+Don't say `machine_restarted=yes` if it isn't true. The server could then build on something that was never saved, and lose what was.

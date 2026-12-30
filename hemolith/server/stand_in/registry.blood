@@ -131,7 +131,7 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
         let path = kept.with() { k => k.users_path.clone() }
         save_file(kept, path, state)?
     }
-    fn databases() -> Vec<hemolith.server.Numbered> {
+    fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
         // Newest first, because a layer can give them in any order.
         kept.with() { k => k.registry.with() { mut r => [table(r.list[r.list.len() - 1 - i].number, r.list[r.list.len() - 1 - i].name) for i in 0..r.list.len()] } }
     }

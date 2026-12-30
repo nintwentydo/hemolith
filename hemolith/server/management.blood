@@ -30,7 +30,10 @@ pub shareable service Management {
     fn save_users(state: [u8]) fails { hemolith.wire.Error }
 
     /// Every database there is now, in any order.
-    fn databases() -> Vec<Numbered>
+    ///
+    /// **Fail if nobody knows,** because a flush failed while one was being made or removed. Otherwise someone could hear that a database
+    /// is there, and find it gone after a restart. Give the code `not_saved`, and a kind that's `Broken`.
+    fn databases() -> Vec<Numbered> fails { hemolith.wire.Error }
 
     /// Every table of this database now, or nothing if it isn't there any more. Permissions hold numbers, and
     /// people use names. The order doesn't matter.

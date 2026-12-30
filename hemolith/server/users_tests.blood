@@ -30,7 +30,7 @@ priv layer Kept(held: std.sync.Shared<Held>): Management needs { std.sys.Clock }
         if how == 'n' { fail e }
         if how == 'o' || how == 'w' { fail e.with_maybe_done() }
     }
-    fn databases() -> Vec<Numbered> { [Numbered { number: 1, name: "shop" }] }
+    fn databases() -> Vec<Numbered> fails { hemolith.wire.Error } { [Numbered { number: 1, name: "shop" }] }
     fn tables(database: u32) -> Vec<Numbered> { if database == 1 { [Numbered { number: 7, name: "Order" }] } else { [] } }
     fn create_database(name: str) fails { hemolith.wire.Error } { fail hemolith.wire.disk_full(name) }
     fn remove_database(number: u32) fails { hemolith.wire.Error } { fail hemolith.wire.disk_full("$number") }

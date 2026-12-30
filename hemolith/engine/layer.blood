@@ -26,7 +26,13 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         if done is .Err(why) { fail not_saved(why) }
     }
 
-    fn databases() -> Vec<hemolith.server.Numbered> { shared.with { e => e.numbered() } }
+    fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        let found = shared.with { e => try e.numbered() }
+        match move found {
+            .Ok(all) => all,
+            .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and it's still failing. This request did nothing."),
+        }
+    }
 
     fn tables(database: u32) -> Vec<hemolith.server.Numbered> { shared.with { e => e.tables_of(database) } }
 
@@ -80,7 +86,13 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
     }
 }
 
-fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> {
+/// See `hemolith.server.Management.databases`.
+fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if e.is_unsure.load(.Acquire) {
+        e.turn.acquire(1)
+        defer e.turn.release(1)
+        e.be_sure()?
+    }
     e.places.all.with { mut all =>
         [hemolith.server.Numbered { number: all[i].number, name: all[i].name.clone() } for i in 0..all.len_linear() if !all[i].is_removed]
     }
@@ -98,7 +110,7 @@ fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> n
 }
 
 /// Keeps the users where the server finds them, for the setup command. Nothing else can have the folder open meanwhile.
-pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock } {
+pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn load() -> Option<Vec<u8>> fails { hemolith.server.SetupError } {
         e.load_users() catch { why => fail hemolith.server.SetupError { message: "The saved users can't be read: $why." } }
     }

@@ -46,13 +46,11 @@ linear struct Place {
     is_claimed: bool,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
-    /// How many times in a row it has failed to open, or has stopped soon after it opened.
-    failures: u64,
-    opened_at: u64,
+    tries: Tries,
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), health: .Opening, is_removed: false, is_claimed: false, next_look: 0, failures: 0, opened_at: 0 }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), health: .Opening, is_removed: false, is_claimed: false, next_look: 0, tries: Tries {} }
 }
 
 /// What a request finds under a name.

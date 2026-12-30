@@ -5,12 +5,6 @@ namespace hemolith.engine
 priv const MS: u64 = 1_000_000
 /// How often each database gets its upkeep.
 priv const UPKEEP_NS: u64 = 100 * MS
-/// How long to wait before opening a database again that failed to open, or that stopped soon after it opened. If it still can't be
-/// opened after the last, someone has to start the server again. Each try uses up one of the few places that a new root can go, so
-/// there can't be many. The store's README says why.
-priv const TRY_AGAIN_NS: [u64; 3] = [1_000 * MS, 10_000 * MS, 60_000 * MS]
-/// Once a database has worked for this long, earlier trouble doesn't count any more.
-priv const CALM_NS: u64 = 60_000 * MS
 /// How long to wait for the requests that are still using a database, before looking again.
 priv const WAIT_NS: u64 = 10 * MS
 
@@ -74,12 +68,12 @@ priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
     s.upkeep()?
 }
 
-/// The small database needs the same. If someone is using it, that can wait.
+/// The small database needs the same. If someone is using it, that can wait. [[Engine.with_own]] says so if it can't be opened.
 fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     if !e.turn.try_acquire(1) { return }
     defer e.turn.release(1)
     let kept = try { e.be_sure()?; e.with_own { o => try o.upkeep() }? }
-    if kept is .Err(why) { std.sys.Stdio.eprintln("The server's own small database: $why.") }
+    if kept is .Err(why) { if !(why is .MaybeSaved || why is .OwnWaiting || why is .OwnGivenUp) { std.sys.Stdio.eprintln("The server's own small database: $why.") } }
 }
 
 /// Claims whichever place needs something first.
@@ -117,12 +111,9 @@ priv fn Engine.after_upkeep(e: Engine, number: u32, is_working: bool) needs { st
         for i in 0..all.len_linear() {
             if all[i].number != number { continue }
             all[i].is_claimed = false
-            if now.saturating_sub(all[i].opened_at) >= CALM_NS { all[i].failures = 0 }
-            let n = all[i].failures
             if is_working { all[i].next_look = now + UPKEEP_NS } else {
                 all[i].health = .Opening
-                all[i].failures = n + 1
-                all[i].next_look = if n == 0 { now } else { now + TRY_AGAIN_NS[std.num.min(n, TRY_AGAIN_NS.len()) - 1] }
+                all[i].next_look = all[i].tries.stopped(now)
             }
             if all[i].is_removed { all[i].next_look = 0 }
         }
@@ -139,7 +130,7 @@ priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs {
             if all[i].number != number { continue }
             all[i].is_claimed = false
             all[i].health = .Fine
-            all[i].opened_at = now
+            all[i].tries.opened(now)
             all[i].next_look = if all[i].is_removed { 0 } else { now + UPKEEP_NS }
             std.mem.swap(mut all[i].open, mut share)
         }
@@ -168,19 +159,17 @@ fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random,
     match move opened {
         .Ok(o) => e.put_in_place(number, move o),
         .Err(why) => {
-            std.sys.Stdio.eprintln("Database $number can't be opened: $why")
-            let text = "$why"
+            let text = "$why${match why { .Store { error } => way_out(error), _ => "" }}"
+            std.sys.Stdio.eprintln("Database $number can't be opened: $text")
             let can_pass = can_pass(why)
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
                 for i in 0..all.len_linear() {
                     if all[i].number != number { continue }
                     all[i].is_claimed = false
-                    let n = all[i].failures
-                    let is_worth_it = can_pass && n < TRY_AGAIN_NS.len()
-                    all[i].failures = n + 1
-                    all[i].health = if is_worth_it { .Waiting(text.clone()) } else { .Broken(text.clone()) }
-                    all[i].next_look = if all[i].is_removed { 0 } else if is_worth_it { now + TRY_AGAIN_NS[n] } else { std.u64.MAX }
+                    let again = if can_pass { all[i].tries.not_opened(now) } else { Option<u64>.None }
+                    all[i].health = if again.is_some() { .Waiting(text.clone()) } else { .Broken(text.clone()) }
+                    all[i].next_look = if all[i].is_removed { 0 } else { again ?? std.u64.MAX }
                 }
             }
         },
@@ -192,11 +181,15 @@ priv fn can_pass(why: hemolith.tables.Error) -> bool {
     match why {
         .NoRandomness => true,
         .OtherFormat { .. } | .Failed { .. } => false,
-        .Store { error } => match error {
-            .Disk { .. } | .DiskFull | .Stopped | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
-            .Log { error: .Stopped | .DiskFull } => true,
-            _ => false,
-        },
+        .Store { error } => can_store_pass(error),
+    }
+}
+
+fn can_store_pass(why: hemolith.store.Error) -> bool {
+    match why {
+        .Disk { .. } | .DiskFull | .Stopped | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
+        .Log { error: .Stopped | .DiskFull } => true,
+        _ => false,
     }
 }
 
