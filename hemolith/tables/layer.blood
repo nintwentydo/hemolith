@@ -39,7 +39,7 @@ enum Phase {
 
 priv fn new_desk(key: std.crypto.SipKey) -> Desk {
     Desk {
-        is_used: false, phase: .Idle, trees: Trees { write: Vec.new_linear<hemolith.store.Write>(), roots: [], moment: 1 }, unsure: Vec.new_linear<hemolith.store.Unsure<()>>(),
+        is_used: false, phase: .Idle, trees: Trees { write: Vec.new_linear<hemolith.store.Write>(), roots: [], moment: 1, part: hemolith.pages.Entries.new(), mark: [] }, unsure: Vec.new_linear<hemolith.store.Unsure<()>>(),
         is_unsettled: false, common: [], plan: [], kit: Kit {}, work: Work.new(key), old: [], new: [], value: [], from: [], to: [], pointers: [],
     }
 }
@@ -54,7 +54,7 @@ fn drop_desk(s: hemolith.store.Session, move d: Desk) needs { std.sys.Fs } {
 }
 
 priv fn wait_quietly(s: hemolith.store.Session, move u: hemolith.store.Unsure<()>) needs { std.sys.Fs } {
-    let _ = try u.wait(s)
+    match (try u.wait(s)) { .Ok(_) | .Err(_) => {} }
 }
 
 /// Where a layer stands: what it takes from the moment, kept in one place so that no call has to work it out again.
@@ -100,7 +100,8 @@ priv fn leave(m: Here, is_ours: bool) needs { std.sys.Fs } {
     if !is_ours { return }
     let d = m.take_desk()
     end_early(m, mut d[0])
-    settle_all(m, mut d[0]) catch { _ => {} }
+    // Whoever left the request didn't ask, so there's nobody to tell. The next one waits for it again.
+    if (try settle_all(m, mut d[0])) is .Err(_) { d[0].is_unsettled = true }
     d[0].phase = .Idle
     d[0].is_used = false
     m.give_desk(move d)

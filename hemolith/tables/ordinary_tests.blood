@@ -1,0 +1,50 @@
+/// The ordinary things: make a database, change it, read it, and open it again.
+namespace hemolith.tables
+
+test "ordinary: rows are there after opening again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let ids: Vec<std.Uuid> = []
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [
+                new_table("Person", [text_field("name"), int_field("age")], [["name"]], .None),
+                new_index("Person", ["-age"]),
+            ])?
+            let m = s.start()?
+            defer m.close()
+            assert m.structure() == 2
+            let schema = m.schema()
+            let person = number_of_table(schema, "Person")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for (name, age) in [("Ann", 41i64), ("Bo", 7), ("Cy", 23)] {
+                    let new = hemolith.run.Changes.insert(person, .None, row_of(schema, "Person", [("name", .Text(name.clone())), ("age", .Int(age))])?)?
+                    ids.push(new.id)
+                }
+                // A request sees its own changes.
+                assert rows_text(schema, "Person")?.len() == 3
+                hemolith.run.Changes.finish(.None)?
+            }
+        }
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let person = number_of_table(schema, "Person")
+        provide { Tables.Stored(m) } {
+            assert rows_text(schema, "Person")? == ["1 name=Ann age=41", "2 name=Bo age=7", "3 name=Cy age=23"]
+            let .Some(t) = schema.table_named("Person") else { assert false; return }
+            assert whole_range(t.indexes[0].number, everything(), false)? == [1u64, 3, 2]
+            assert whole_range(t.indexes[0].number, everything(), true)? == [2u64, 3, 1]
+            for i in 0..ids.len() { assert hemolith.run.Rows.number_of(person, ids[i])? == .Some(i + 1) }
+            assert hemolith.run.Rows.highest(person) == .Some(3)
+        }
+    }
+}

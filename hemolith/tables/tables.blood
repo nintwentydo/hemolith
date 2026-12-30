@@ -164,7 +164,7 @@ priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.sto
 }
 
 /// Opens the database in `folder`. Everything that was ever said to be saved is there.
-pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
     let store = open_store(folder, options.store)?
     errdefer store.close()
@@ -210,26 +210,32 @@ pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.t
 
 /// The newest moment that's safe on the disk. This never waits for a write.
 pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } fails { Error } {
-    let snapshot = s.inner.read() catch { e => fail store_error(e) }
-    let got = try start_reading(snapshot, s.plan)
-    match move got {
-        .Err(e) => {
-            snapshot.close()
-            fail e
-        },
-        .Ok(newer) => {
-            if newer is .Some(plan) { s.plan = plan }
-            s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }
-            Moment { s, snapshot: move snapshot }
-        },
+    loop {
+        let known = s.plan.number
+        let snapshot = s.inner.read() catch { e => fail store_error(e) }
+        match move (try newer_plan(snapshot, known)) {
+            .Ok(.None) => {
+                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }
+                return Moment { s, snapshot: move snapshot }
+            },
+            .Ok(.Some(plan)) => {
+                // The next snapshot nearly always has the same structure. If not, this goes round again.
+                snapshot.close()
+                s.plan = plan
+            },
+            .Err(e) => {
+                snapshot.close()
+                fail e
+            },
+        }
     }
 }
 
-/// The moment's plan, if that isn't the one we have.
-priv fn start_reading(n: hemolith.store.Snapshot, plan: Plan) -> Option<Plan> needs { std.sys.Fs } fails { Error } {
+/// The moment's plan, if its number isn't the one we know.
+priv fn newer_plan(n: hemolith.store.Snapshot, known: u64) -> Option<Plan> needs { std.sys.Fs } fails { Error } {
     let meta = n.tree(META) catch { e => fail read_error(page_fault(e)) }
     let number = structure_number({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
-    if number == plan.number { return .None }
+    if number == known { return .None }
     let newer = load_plan({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
     .Some(newer)
 }
