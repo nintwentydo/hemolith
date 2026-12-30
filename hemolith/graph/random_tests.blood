@@ -2,6 +2,7 @@
 namespace hemolith.graph
 
 /// A small random number generator, so a failing seed can be run again.
+@derive(Copy)
 priv struct Dice {
     state: u64,
 }

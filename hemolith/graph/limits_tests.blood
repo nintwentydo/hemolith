@@ -117,6 +117,27 @@ test "every work limit gives the whole answer or the work limit error" (seed: u6
     }
 }
 
+test "every link and row read costs work" {
+    // All the links go to the same row, so reading them is nearly all there is to do.
+    let count: u64 = 10_000
+    let links = [Link { link: i, start: 1, end: 2, cost: i.to_i64() } for i in 0..count]
+    for two_way in [false, true] {
+        let source = SortedLinks.new(links, two_way)
+        // None of these list more than a few answers, so listing them isn't what costs.
+        for ask in [Ask.Paths { steps: 3 }, .Reachable, .Cheapest] {
+            let ends: Vec<u64> = if ask is .Paths { .. } { [9] } else { [] }
+            let run = run_within(source, ask, [1], ends, PLENTY)
+            assert run.error is .None && run.briefs.len() <= 3
+            assert PLENTY.work - run.left.work >= count
+            let tight = Limits { work: count - 1, memory: PLENTY.memory }
+            assert run_within(source, ask, [1], ends, tight).error == Option.Some(Error.WorkLimit)
+        }
+    }
+    let apart = SortedLinks.new([Link { link: i, start: i, end: i, cost: 0 } for i in 0..count], false)
+    let run = run_within(apart, .Paths { steps: 2 }, [], [], PLENTY)
+    assert run.briefs.is_empty() && PLENTY.work - run.left.work >= count * 2
+}
+
 test "every memory limit gives the whole answer or the memory limit error" (seed: u64) {
     let runs = if seed == 0 { long_trials() } else { trials(seed) }
     for t in runs {

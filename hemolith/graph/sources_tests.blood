@@ -119,6 +119,7 @@ test "a source that goes wrong is an error, and never a short answer" {
 }
 
 /// Goes wrong when asked which rows have links.
+@derive(Copy)
 priv struct FaultyRows {
     fault: Fault,
 }
@@ -167,6 +168,7 @@ test "a bad list of rows is an error" {
 }
 
 /// Gives a different answer every time it's asked, without breaking the rules for one batch.
+@derive(Copy)
 priv struct Fickle {
     seed: u64,
     two_way: bool,
@@ -200,10 +202,18 @@ test "a source that keeps changing its mind can't stop the server" (seed: u64) {
     for n in 0..150u64 {
         let source = Fickle { seed: seed * 1_000 + n, two_way: n % 2 == 1 }
         for ask in RANDOM_KINDS {
-            // Any answer or error will do. It has to finish without a trap.
-            let _ = run_within(source, ask, [], [], modest)
-            let _ = run_within(source, ask, [n % 6], [n % 5], modest)
-            let _ = run_within(source, ask, [n % 6, 5], [n % 5, 2, 3], modest)
+            // Any answers will do, and so will an error that fits. It has to finish without a trap.
+            for run in [
+                run_within(source, ask, [], [], modest),
+                run_within(source, ask, [n % 6], [n % 5], modest),
+                run_within(source, ask, [n % 6, 5], [n % 5, 2, 3], modest),
+            ] {
+                let is_fair = match run.error {
+                    .None => true,
+                    .Some(error) => error is .WorkLimit || error is .MemoryLimit || error is .BrokenSource,
+                }
+                assert is_fair
+            }
         }
     }
 }

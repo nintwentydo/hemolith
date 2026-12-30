@@ -3,7 +3,8 @@
 /// Rows: A is 1, B is 2, C is 3, D is 4.
 namespace hemolith.graph
 
-priv const PLENTY: Limits = Limits { work: 100_000_000, memory: 1_000_000_000 }
+/// More than any test needs, and little enough that a walk that runs away soon stops.
+priv const PLENTY: Limits = Limits { work: 5_000_000, memory: 100_000_000 }
 
 priv fn shipments() -> Vec<Link> {
     [
