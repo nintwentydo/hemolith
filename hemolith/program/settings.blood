@@ -41,6 +41,7 @@ priv fn set(mut s: hemolith.server.Settings, mut o: hemolith.engine.Options, nam
         "max_headers" => s.max_headers = n,
         "max_body_bytes" => s.max_body_bytes = n,
         "max_structure_body_bytes" => s.max_structure_body_bytes = n,
+        "max_manage_body_bytes" => s.max_manage_body_bytes = n,
         "max_bodies_bytes" => s.max_bodies_bytes = n,
         "structures_running" => s.structures_running = n,
         "max_reading_bytes" => s.max_reading_bytes = n,
