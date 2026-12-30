@@ -126,6 +126,13 @@ priv fn saved_matches(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.A
         let own = Bits.new()
         assert tree_pages(Source { s: Uncached { file }, drafts: .None }, again.map, mut own)?
         assert again.space.free() == again.space.pages() - FIRST_FREE - again.space.live() - own.ones
+        // Both know exactly which pages the map is in.
+        assert pages_in(again.space.map, .None) == pages_in(own, .None) && pages_in(shop.space.map, .None) == pages_in(own, .None)
+        // The one that carried on has nothing waiting that only a state before this one needs.
+        let needed = Bits.new()
+        pages_of(Uncached { file }, root, mut needed)?
+        pages_of(Uncached { file }, SavedRoot { names: shop.names, number: shop.number, map: EMPTY, extra: [], ..root }, mut needed)?
+        for n in FIRST_FREE..shop.space.pages() { assert shop.space.is_free(n.to_u32()) == !needed.has(n) }
         // Carry on from the file, and not from what was in memory. That loses the late writes, so sometimes don't.
         if late == 0 { assert shop.space.free() == again.space.free() }
         if late == 0 || t.below(2) == 0 { shop = again }

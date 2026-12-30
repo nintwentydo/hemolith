@@ -325,3 +325,37 @@ test "a top page newer than the write is refused when the tree gets shorter" {
         assert (try w.delete(1, [5u8])) == .Err(Error.Damaged { page: 12, what: .Contents })
     }
 }
+
+test "a page that couldn't be copied isn't counted as held in memory" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        w.put(1, [1u8], [1u8])?
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        // The names, the leaf on the way down, and then the leaf again to copy it. Each of them fails in turn.
+        let failed: u64 = 0
+        for fail_at in 0u64..3 {
+            let looks = [std.sync.Atomic.new<u64>(0)]
+            let w = Write.begin(Careless { shelf: toy.shelf, file, looks, fail_at }, toy.names, 2)
+            if (try w.put(1, [2u8], [2u8])).is_err() { failed += 1 }
+            let p = w.put_down()
+            assert p.pages() == in_memory(p) && in_memory(p) == 0
+        }
+        assert failed == 3
+        // The page could be read, but it's newer than the write. The last time, it was meant to go where a page was emptied.
+        for spare in [false, true] {
+            let toy = Toy.new()
+            let old = toy.place(20, leaf(5, [1]))
+            let new = toy.place(21, leaf(9, [5]))
+            toy.name_it(31, Root { at: toy.place(30, branch(1, 5, [(1, old), (5, new)])), level: 1, entries: 2 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            if spare { assert w.delete(1, [1u8])? && w.spare.len() > 0 }
+            assert (try w.put(1, [6u8], [6u8])) == .Err(damaged(21))
+            let p = w.put_down()
+            assert p.pages() == in_memory(p)
+        }
+    }
+}
