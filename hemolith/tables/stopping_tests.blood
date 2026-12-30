@@ -471,8 +471,12 @@ priv fn sort_all_sizes(w: Watch) {
             right.sort_by { a, b => if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }
             let (sorted, said) = sort_them(w, rows, 0, false)
             assert said == "worked" && sorted == right
+            // It looks before it sorts each piece, and once for each piece's worth of rows each time it puts pieces together.
             let looks = count_in(w.looks)
-            assert looks >= count / 16_385
+            let pieces = (count + 16_383) / 16_384
+            let rounds: u64 = 0
+            while 1 << rounds < pieces { rounds += 1 }
+            assert looks == (if pieces < 2 { 0 } else { pieces * (1 + rounds) })
             for by_time in [false, true] {
                 for nth in 1..=looks { assert sort_them(w, rows, nth, by_time).1 == (if by_time { "out of time" } else { "stopped" }) }
             }
@@ -632,9 +636,10 @@ priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.
             hemolith.run.Rows.structure(mut known)?
             cut_at_look(w, 2, by_time)
             assert outcome(try hemolith.run.Changes.begin(known.id, cutoff_of(w))) == (if by_time { "out of time" } else { "stopped" })
+            // If the turn were still taken, this would run out of time after a second.
+            cut_at_look(w, 20, true)
+            assert run_it(db, .Looks, .None, cutoff_of(w))? == "worked"
             cut_at_look(w, 0, false)
-            // This would wait for ever if the turn were still taken.
-            assert run_it(db, .Looks, .None, hemolith.run.Cutoff {})? == "worked"
             hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})?
             hemolith.run.Changes.undo()
         }
@@ -730,6 +735,7 @@ priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.s
     let stop = std.sync.Atomic.new(false)
     let raised = std.sync.Atomic.new<u64>(0)
     let heard = ("nothing", 0u64)
+    let has_answered = false
     scope {
         let waiter = fork { wait_on_a_real_clock(db, stop, raised, answered, if by_time { 120 } else { 0 }) ?? ("it didn't get as far as asking", 0u64) }
         if !by_time {
@@ -737,10 +743,11 @@ priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.s
             raised.store(std.sys.Clock.now(), .SeqCst)
             stop.store(true, .SeqCst)
         }
-        if !wait_for(answered) { hemolith.run.Changes.undo() }
+        has_answered = wait_for(answered)
+        if !has_answered { hemolith.run.Changes.undo() }
         heard = std.tasks.Task.join_ok(move waiter)
     }
-    heard
+    if has_answered { heard } else { ("nothing for half a minute", 0u64) }
 }
 
 test "stopping: whoever waits for a turn hears about it within 100 ms or so" {
@@ -762,6 +769,7 @@ priv fn wait_and_see() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.ta
             let quickest: u64 = 1_000_000
             for _ in 0..5u64 {
                 let (said, ms) = time_to_give_up(db, by_time)
+                if said is "nothing for half a minute" { let _ = dbg("by time: $by_time, it heard $said") }
                 assert said == (if by_time { "out of time" } else { "stopped" })
                 quickest = std.num.min(quickest, ms)
             }

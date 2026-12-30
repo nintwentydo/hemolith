@@ -150,7 +150,7 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
             if (try eval_keys(p, mut r, order, mut row)) is .Err(_) {
                 why = .Some(hold_back(mut r, sorting)?)
                 refused = .Order
-            } else if is_wanted(k, p, r, order, row) {
+            } else if is_wanted(k, p, mut r, order, row)? {
                 keep_row(mut k, p, mut r, order, row, .Short, from)?
                 continue
             }

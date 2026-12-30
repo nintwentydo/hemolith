@@ -11,7 +11,7 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         .Compare { op, left, right } => {
             let a = eval(p, mut r, left)?
             let b = eval(p, mut r, right)?
-            compare_cells(p, r, op, a, b)
+            compare_cells(p, mut r, op, a, b)?
         },
         .Every { first, count } => logic(p, mut r, first, count, true)?,
         .Either { first, count } => logic(p, mut r, first, count, false)?,
@@ -105,9 +105,11 @@ priv fn logic(p: Plan, mut r: Runner, first: u32, count: u32, wants: bool) -> Ce
 }
 
 @inline
-priv fn compare_cells(p: Plan, r: Runner, op: hemolith.query.CompareOp, a: Cell, b: Cell) -> Cell {
+priv fn compare_cells(p: Plan, mut r: Runner, op: hemolith.query.CompareOp, a: Cell, b: Cell) -> Cell needs { std.sys.Clock } fails { Stop } {
     if a is .Missing || b is .Missing { return .Missing }
-    let o = order_cells(a, bytes_of(p, r, a), b, bytes_of(p, r, b))
+    let compared: u64 = 0
+    let o = order_long(p, r, a, b, mut compared)
+    pay_for_bytes(mut r, compared)?
     .Bool(match op {
         .Equal => o is .Equal,
         .NotEqual => !(o is .Equal),

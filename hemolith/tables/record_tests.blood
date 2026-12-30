@@ -129,3 +129,84 @@ test "log: a damaged record never makes it trap, wherever the damage is" {
         assert states[0] == states[1]
     }
 }
+
+priv fn whole_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move f)
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(f, 0, std.sys.Fs.size(f)?, mut b)?
+    b.view_of().to_vec()
+}
+
+priv fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.truncate(f, 0)?
+    let _ = std.sys.Fs.write_at(f, 0, bytes)?
+}
+
+/// What a database went through before it was closed.
+@derive(Copy, Eq, Show)
+priv enum Before { JustMade, OnlyInTheLog, OnlyInTheData, InBoth }
+
+priv fn live_before(before: Before) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    create("/db", small())?
+    if before == .JustMade { return }
+    let db = open("/db", small())?
+    defer db.close()
+    fill_the_log(db)?
+    if before == .OnlyInTheLog { return }
+    let s = db.open_session()?
+    defer s.close()
+    s.tidy()?
+    if before == .OnlyInTheData { return }
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let _ = put_row(m.schema(), "P", 7, [("name", .Text("last"))])?
+        save_it()?
+    }
+}
+
+priv fn what_it_has() -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.pages.Error } {
+    let db = open("/db", small())?
+    defer db.close()
+    check_database(db)?
+    let s = db.open_session()?
+    defer s.close()
+    fingerprint(mut s)?
+}
+
+/// A wiped log looks just like a new one, so only the data file can tell. If it couldn't, the last rows would vanish without an error.
+/// And `create` would think that nobody had finished making this database, and make a new one over it.
+test "log: when a log file is wiped, opening says so or nothing is missing" {
+    let (refused_ones, whole_ones) = (0u64, 0u64)
+    for before in [Before.JustMade, .OnlyInTheLog, .OnlyInTheData, .InBoth] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            live_before(before)?
+            let good = [whole_file("/db/$name")? for name in ["data", "log0", "log1"]]
+            let all = what_it_has()?
+            // The first log file, the second, and both.
+            for (first, second) in [(true, false), (false, true), (true, true)] {
+                for filler in [0u8, 255, 90] {
+                    let wiped = [Vec.filled<u8>(good[i].len(), filler) for i in 1u64..3]
+                    replace_file("/db/data", good[0])?
+                    replace_file("/db/log0", if first { wiped[0].view_of() } else { good[1].view_of() })?
+                    replace_file("/db/log1", if second { wiped[1].view_of() } else { good[2].view_of() })?
+                    // `create` never makes a new one, and it leaves this one as it is.
+                    let made = try create("/db", small())
+                    assert made is .Err(e) && (e.code() == "log_damaged" || e.code() == "database_exists")
+                    let is_open = match move (try open("/db", small())) {
+                        .Ok(db) => { db.close(); true },
+                        .Err(e) => { assert e.code() == "log_damaged"; false },
+                    }
+                    // With both gone, so is everything that only they had.
+                    assert !is_open || !(first && second) || before == .OnlyInTheData
+                    if is_open { assert what_it_has()? == all; whole_ones += 1 } else { refused_ones += 1 }
+                }
+            }
+        }
+    }
+    assert refused_ones > 0 && whole_ones > 0
+}

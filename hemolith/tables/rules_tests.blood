@@ -413,8 +413,12 @@ test "rules: a reference can come before the row it points at, or point at its o
             let gone = put_row(schema, "P", 3, [])?
             let _ = remove(schema, "P", [gone], 5)?
             assert whole_links(index_of(schema, "Link", "start"), p, gone)? == Vec.new<(u64, u64)>()
+            // Each is one row, however many times it changes. They're named by number, lowest first.
+            let late = put_row(schema, "Link", 14, [("start", ref_to(p, 3)), ("end", ref_to(p, 2))])?
+            let _ = put_row(schema, "Link", 13, [("start", ref_to(p, 3)), ("end", ref_to(p, 2))])?
+            for n in 0..3u64 { change_it(schema, "Link", late, [("start", ref_to(p, 3)), ("end", ref_to(p, 1 + n % 2))])? }
             let done = try save_it()
-            assert done is .Err(.DeleteBlocked(b)) && b.len() == 1 && b[0].count == 1 && b[0].first == [uid(12)]
+            assert done is .Err(.DeleteBlocked(b)) && b.len() == 1 && b[0].count == 3 && b[0].first == [uid(12), uid(14), uid(13)]
         }
         check_database(db)?
     }

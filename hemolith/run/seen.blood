@@ -49,7 +49,7 @@ priv fn grow_seen(mut s: Seen) {
 }
 
 /// Puts some cells in as one thing.
-priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64, bool) fails { Stop } {
+priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64, bool) needs { std.sys.Clock } fails { Stop } {
     // Taken out while it's filled, because the bytes come from elsewhere in the runner.
     let identity = std.mem.replace(mut r.identity, [])
     identity.clear()
@@ -59,6 +59,7 @@ priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64,
     let (number, is_new) = place(mut s, r.hash_key, identity)
     let size = identity.len()
     r.identity = move identity
+    pay_for_bytes(mut r, size)?
     if is_new { hold_other(mut r, size + SEEN_EXTRA)? }
     (number, is_new)
 }

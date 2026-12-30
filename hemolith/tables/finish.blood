@@ -2,9 +2,17 @@
 /// references to rows that were never there.
 namespace hemolith.tables
 
-fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+/// Checks everything the request did, saves it with its reply if it has one, and waits until it's safe.
+fn finish_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    // One time for all of it, so a reply can't be new enough to check and too old to keep.
+    let now = std.sys.Clock.wall().ns
+    check_all(m, plan, mut d, reply, now, cutoff)?
+    save_request(m, plan, mut d, reply, now, cutoff)?
+}
+
+priv fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, now: i64, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     cutoff.check()?
-    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r)? }
+    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }
     check_unique(m, plan, mut d, cutoff)?
     check_references(m, plan, mut d, cutoff)?
 }
@@ -149,6 +157,8 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.
         }
     }
     let missing: Option<(Waiting, hemolith.value.RowRef)> = .None
+    // Rows that were pointed at something after it was deleted, for each index.
+    let late: Vec<Vec<RowKey>> = [[] for _ in plan.indexes]
     let targets = d.work.pending.keys()
     for target in targets {
         let to = hemolith.value.RowRef { table: target.table, id: target.id }
@@ -157,12 +167,18 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.
             cutoff.check()?
             if still_waiting(m, plan, mut d, each, to)?.is_none() { continue }
             if was_deleted {
-                if plan.index_at(each.index) is .Some(i) { in_the_way[i].add(each.row.number) }
+                if plan.index_at(each.index) is .Some(i) { late[i].push(each.row) }
                 continue
             }
             let is_first = if missing is .Some((other, _)) { is_before(each, other) } else { true }
             if is_first { missing = .Some((each, to)) }
         }
+    }
+    for i in 0..late.len() {
+        // A row that changed twice waits twice, and it's only in the way once.
+        sort_rows(mut late[i], cutoff)?
+        late[i].dedup()
+        for row in late[i] { in_the_way[i].add(row.number) }
     }
     refuse_blocked(m, plan, mut d, in_the_way)?
     if missing is .Some((each, to)) {
@@ -194,15 +210,13 @@ priv fn refuse_blocked(m: Here, plan: Plan, mut d: Desk, in_the_way: Vec<InTheWa
     if !blockers.is_empty() { fail .DeleteBlocked(blockers) }
 }
 
-/// Saves everything the request did, with its reply if it has one, and waits until it's safe.
-fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+priv fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, now: i64, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if reply is .None && d.work.changed.is_empty() && d.work.record.is_empty() {
         // Nothing to save, but what it read still has to be safe before anyone hears about it.
         end_early(m, mut d)
         settle_all(m, mut d)?
         return
     }
-    let now = std.sys.Clock.wall().ns
     let r = start_record()
     if reply is .Some(saved) {
         let floor = keep_reply(m, mut d, saved, now)?

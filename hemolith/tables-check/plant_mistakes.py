@@ -134,8 +134,10 @@ class Workshop:
             return {}, f"the tests didn't run: {(done.stdout + done.stderr)[:600]}"
         if report["refused"]:
             return {}, "the tests don't compile: " + json.dumps(report["refusals"])[:600]
-        ends = {c["name"].removeprefix("hemolith.tables."): c["observation"]["stop"] for c in report["choices"]}
-        return {name: end for name, end in ends.items() if end not in ("Complete", "Skipped")}, ""
+        seen = {c["name"].removeprefix("hemolith.tables."): c["observation"] for c in report["choices"]}
+        # A test can fail for a reason that has nothing to do with the mistake, so this keeps what it said.
+        return {name: x["stop"] if x["stop"] == "Timeout" else " ".join(f"{x['stop']}: {x['stderr']} {x['detail']}".split())[:300]
+                for name, x in seen.items() if x["stop"] not in ("Complete", "Skipped")}, ""
 
 
 POWER, ALL = "hemolith/tables/power_tests.blood", "hemolith.tables"
@@ -217,7 +219,7 @@ def main():
             for done in as_completed(jobs):
                 noticed, problem = done.result()
                 by[noticed.partition(":")[0] if noticed else "nobody"] += 1
-                print(f"{'PROBLEM' if problem else 'noticed'} {jobs[done]}\n        {(problem or noticed)[:400]}", flush=True)
+                print(f"{'PROBLEM' if problem else 'noticed'} {jobs[done]}\n        {(problem or noticed)[:1500]}", flush=True)
     who = ", ".join(f"{n} by {name}" for name, n in sorted(by.items()))
     print(f"\n{len(chosen)} mistakes in {time.monotonic() - started:.0f} seconds, first noticed: {who}.")
     return bool(by["nobody"] or not chosen)

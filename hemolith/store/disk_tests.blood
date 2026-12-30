@@ -32,8 +32,12 @@ priv struct Faults {
     priv quota: bool = false,
     /// This flush stops partway until `Drive.let_go`.
     priv hold: u64 = 0,
+    /// This flush does its work, and then waits for `Drive.let_go` before it says so.
+    priv hold_done: u64 = 0,
     /// This write waits for `Drive.let_go` before it does anything.
     priv hold_write: u64 = 0,
+    /// This read waits for `Drive.let_go` before it does anything.
+    priv hold_read: u64 = 0,
     /// Every flush takes a while, as real ones do, so that callers pile up behind it.
     priv slow: bool = false,
 }
@@ -45,6 +49,8 @@ priv struct Counts {
     priv flushes: u64 = 0,
     /// How many of those flushes were `.Stable`.
     priv stable: u64 = 0,
+    /// How many were of the data file.
+    priv data: u64 = 0,
     priv reads: u64 = 0,
 }
 
@@ -93,7 +99,7 @@ priv shareable service Drive {
     fn bytes(file: u64, flushed: bool) -> Vec<u8>
     /// What's flushed in every file at the same moment.
     fn flushed() -> Vec<Vec<u8>>
-    /// Waits until the held flush or write has begun, then lets it finish. A test can only hold one.
+    /// Waits until the held flush, write or read has begun, then lets it finish. A test can only hold one.
     fn wait_for_hold()
     fn let_go()
     fn replace(file: u64, bytes: [u8])
@@ -260,6 +266,8 @@ priv layer DriveState(): Drive {
     fn unlock(fd: u64) { std.sync.Shared.with_mutex(disk) { mut d => if d.files[fd % MOST_FILES].locked == fd { d.files[fd % MOST_FILES].locked = 0 } } }
     fn size(file: u64) -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].now.len() } }
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let held = std.sync.Shared.with_mutex(disk) { mut d => let held = d.counts.reads + 1 == d.faults.hold_read; if held { d.faults.hold_read = 0 }; held }
+        if held { begun.count_down(); gone.wait() }
         let part: Option<Vec<u8>> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.reads += 1
             let size = d.files[file].now.len()
@@ -311,11 +319,13 @@ priv layer DriveState(): Drive {
         }
     }
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
-        let (held, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
+        let (held, held_after, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
             // It isn't counted until it's done, and only one can be held.
             let held = d.counts.flushes + 1 == d.faults.hold
             if held { d.faults.hold = 0 }
-            (held, d.faults.slow)
+            let held_after = d.counts.flushes + 1 == d.faults.hold_done
+            if held_after { d.faults.hold_done = 0 }
+            (held, held_after, d.faults.slow)
         }
         if held { begun.count_down(); gone.wait() }
         if slow { for i in 0u64..40_000 { let _ = i.black_box() } }
@@ -323,6 +333,7 @@ priv layer DriveState(): Drive {
             d.counts.edges += 1
             d.counts.flushes += 1
             if how is .Stable { d.counts.stable += 1 }
+            if file == 1 { d.counts.data += 1 }
             let f = d.faults
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush || dying(d, file) {
@@ -341,6 +352,7 @@ priv layer DriveState(): Drive {
                 .None
             }
         }
+        if held_after { begun.count_down(); gone.wait() }
         if failed is .Some(e) { fail e.clone() }
     }
     fn set_faults(f: Faults) { std.sync.Shared.with_mutex(disk) { mut d => d.faults = f; d.counts = Counts {} } }

@@ -13,10 +13,10 @@ const FINGERPRINT: u64 = 32
 
 fn clock_ms(ns: i64) -> u64 { if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() } }
 
-/// What became of an earlier write with this ID.
-fn look_earlier(m: Here, mut w: hemolith.store.Write, write: hemolith.run.WriteKey) -> hemolith.run.Earlier needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
-    let now = clock_ms(std.sys.Clock.wall().ns)
-    if !hemolith.value.is_v7(write.id) || time_of(write.id) > now + MOST_AHEAD { fail .BadWriteId }
+/// What became of an earlier write with this ID. `now` is the time of day.
+fn look_earlier(m: Here, mut w: hemolith.store.Write, write: hemolith.run.WriteKey, now: i64) -> hemolith.run.Earlier needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    let ms = clock_ms(now)
+    if !hemolith.value.is_v7(write.id) || time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }
     let saved: Vec<u8> = []
     let key = id_key(write.id)
     let found = w.get(m.s.inner, REPLIES, key, mut saved) catch { e => fail page_refusal(e) }
@@ -24,18 +24,20 @@ fn look_earlier(m: Here, mut w: hemolith.store.Write, write: hemolith.run.WriteK
         if saved.len() < FINGERPRINT { fail refused("damaged_reply", 0) }
         return if saved.view_of()[..FINGERPRINT] == write.fingerprint { .Same(saved.view_of()[FINGERPRINT..].to_vec()) } else { .Different }
     }
-    if time_of(write.id) + m.s.db.keep_ms < now { return .Expired }
+    if time_of(write.id) + m.s.db.keep_ms < ms { return .Expired }
     let floor: Vec<u8> = []
     let has_floor = w.get(m.s.inner, META, b"floor", mut floor) catch { e => fail page_refusal(e) }
-    if has_floor && !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }
+    if !has_floor { return .New }
+    if floor.len() != 16 { fail read_refusal(bad_meta(7)) }
+    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }
     .New
 }
 
 /// Refuses a reply that `earlier` would have had something to say about. If it was never asked, keeping either reply would hide that
 /// the write happened twice.
-fn check_reply(m: Here, mut w: hemolith.store.Write, r: hemolith.run.SavedReply) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+fn check_reply(m: Here, mut w: hemolith.store.Write, r: hemolith.run.SavedReply, now: i64) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     if r.reply.len() > hemolith.run.MAX_REPLY_BYTES { fail refused("reply_too_long", r.reply.len()) }
-    match look_earlier(m, mut w, r.write)? {
+    match look_earlier(m, mut w, r.write, now)? {
         .New => {},
         .Same(_) | .Different => fail refused("write_id_used", 0),
         .Expired => fail refused("write_id_expired", 0),
@@ -82,7 +84,8 @@ fn keep_reply(m: Here, mut d: Desk, r: hemolith.run.SavedReply, now: i64) -> Opt
     .Some(floor)
 }
 
-/// What a write remembered may be wrong now, so the next one has to look.
+/// What a write remembered may be wrong now, so the next one has to look. If this were missed, old replies would stay for up to a day
+/// longer, and nobody would get a wrong answer.
 fn forget_oldest(m: Here) { m.s.db.common.with { mut c => if c.len() > 0 { c[0].oldest = .None } } }
 
 /// Saves the reply to a write that was refused, in a write of its own. If another copy got there first, this gives what it left.
@@ -95,8 +98,10 @@ fn save_refusal(m: Here, mut d: Desk, r: hemolith.run.SavedReply) -> hemolith.ru
     d.common = m.s.db.common.with { mut c => std.mem.take(mut c) }
     d.trees.write.push_linear(move w)
     let saved = try {
-        let earlier = look_earlier(m, mut d.trees.write[0], r.write)?
-        if earlier is .New { save_one_reply(m, mut d, r)? }
+        // It can take a while to get a turn, so this is the time to go by.
+        let now = std.sys.Clock.wall().ns
+        let earlier = look_earlier(m, mut d.trees.write[0], r.write, now)?
+        if earlier is .New { save_one_reply(m, mut d, r, now)? }
         earlier
     }
     // Both of these end the write. If it was saved, everything it read is safe. If nobody knows, waiting won't tell.
@@ -106,8 +111,7 @@ fn save_refusal(m: Here, mut d: Desk, r: hemolith.run.SavedReply) -> hemolith.ru
     saved?
 }
 
-priv fn save_one_reply(m: Here, mut d: Desk, r: hemolith.run.SavedReply) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
-    let now = std.sys.Clock.wall().ns
+priv fn save_one_reply(m: Here, mut d: Desk, r: hemolith.run.SavedReply, now: i64) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let floor = keep_reply(m, mut d, r, now)?
     // The refusal can name an ID that the undone request made, so that has to be below the limit from now on.
     if !d.common.is_empty() { if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? } }

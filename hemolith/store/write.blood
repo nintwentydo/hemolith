@@ -202,9 +202,7 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
     if time == NO_TIME { s.drop_pages(move inner); s.store.turn.release(1); fail Error.NotATime }
     let done = try hand_in(s, move inner, base, time, record, room)
     if done is .Err(e) { s.count_refusal(e) }
-    let Handed { logged, grew } = done?
-    s.wait_for(logged)?
-    if grew is .Some(sizes) { s.save_sizes(sizes)? }
+    s.wait_for(done?)?
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
     s.tidy_if_due() ?? {}
 }
@@ -260,7 +258,9 @@ fn Session.wait_for(s: Session, logged: u64) needs { std.sys.Fs } fails { Error 
     let seen = s.store.shown.with { mut v => v.state.logged >= logged }
     if seen { return }
     let .Some(log) = s.log else { fail Error.Stopped }
+    if s.store.is_stopped() { fail Error.Stopped }
     if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }
+    s.tell_root(logged)?
     s.store.publish(logged)
 }
 
@@ -274,11 +274,8 @@ fn Session.ready_for(s: Session, pages: u64, room: Room) needs { std.sys.Fs } fa
     s.room_for(pages + FEW, room)?
 }
 
-/// A write that's in the log: the number of its record, and how long the log's files are if the newest root doesn't know.
-struct Handed { logged: u64, grew: Option<(u64, u64)> }
-
-/// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it.
-fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> Handed needs { std.sys.Fs } fails { Error } {
+/// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it. Gives the number of its record.
+fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
     let store = s.store
     defer store.turn.release(1)
     if (try s.ready_for(inner.pages(), room)) is .Err(e) { s.drop_pages(move inner); fail e }
@@ -290,9 +287,10 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
         append(s, log, time, record, room)?
     } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
     // Nobody can move the log on to its other file while this write has the turn, so this looks at the right one.
-    let grew = try store.new_sizes(log.used())
+    let looked = try store.look_at_sizes(log.used())
     store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
-    match grew { .Ok(grew) => Handed { logged, grew }, .Err(_) => { store.stop(); fail Error.Stopped } }
+    if looked.is_err() { store.stop(); fail Error.Stopped }
+    logged
 }
 
 /// If the log's file is full and can't grow, a tidy-up moves on to the other one.
@@ -330,9 +328,16 @@ fn seal<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move pa
 }
 
 /// Puts new pages in memory, where they stay until a tidy-up has written them to the data file.
-fn put_pages(s: Session, sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } {
+fn put_pages(s: Session, sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } { put_pages_with(s, sealed, { => })? }
+
+/// `put_pages`, for a test that does something at the worst moment: a page is in memory, and nothing says yet that it has to be written.
+fn put_pages_with(s: Session, sealed: hemolith.pages.Sealed, between: () -> ()) needs { std.sys.Fs } fails { Error } {
+    // An older page with the same number may still be waiting to be written, though nobody needs it. It has to go first. Otherwise a
+    // tidy-up could look for it just after the new one took its place.
+    s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }
     for p in sealed.pages {
         let ticket = put_page(s, p)?
+        between()
         s.store.with_desk { mut d => d.unwritten.insert(p.at.page, Unwritten { at: p.at, ticket }) }
     }
 }

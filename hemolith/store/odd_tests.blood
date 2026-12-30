@@ -190,3 +190,40 @@ test "odd: the smallest and biggest limits still open" {
         }
     }
 }
+
+/// It's refused before anything else happens, so the file doesn't grow, and a full disk doesn't matter either.
+test "odd: a load refuses a key or value that's too long, and carries on" {
+    for (full, long_key) in [(true, true), (true, false), (false, true), (false, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "a", "b")?
+            let w = s.begin()?
+            let l = w.start_load(s, 100)
+            // It comes first the one time, before the load has any room, and second the other.
+            let first: Result<(), Error> = if full { try l.add(s, [1], [1]) } else { .Ok(()) }
+            let size = used()
+            Drive.set_faults(Faults { room: if full { size } else { 0 } })
+            let max = if long_key { hemolith.pages.MAX_KEY } else { hemolith.pages.MAX_VALUE }
+            let long = Vec.filled<u8>(max + 1, 2)
+            let refused = if long_key { try l.add(s, long.view_of(), [1]) } else { try l.add(s, [2], long.view_of()) }
+            let same = used() == size && Drive.counts().writes == 0
+            Drive.set_faults(Faults {})
+            let second = try l.add(s, [2], [2])
+            let took = try w.take_load(s, move l, 5)
+            if took is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+            // It has nothing set aside for it any more.
+            let promised = s.store.with_desk { mut d => d.promised }
+            w.finish_without_log(s)?
+            assert promised == 0
+            let why: hemolith.pages.Error = if long_key { .KeyTooLong { len: max + 1 } } else { .ValueTooLong { len: max + 1 } }
+            if !first.is_ok() || refused != .Err(Error.Page { error: why }) || !same { let _ = dbg("full $full, long key $long_key: $first, then $refused. Nothing changed: $same") }
+            assert first.is_ok() && refused == .Err(Error.Page { error: why }) && same && second.is_ok()
+            assert value_of(s, 5, "\u{2}")? == .Some("\u{2}")
+            is_healthy(s)?
+        }
+    }
+}

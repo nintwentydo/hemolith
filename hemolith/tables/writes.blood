@@ -48,7 +48,8 @@ struct Work {
     /// Rows this request deleted, by number and by ID.
     gone: std.SecureMap<RowKey, std.Uuid>,
     gone_ids: std.SecureMap<IdKeyIn, u64>,
-    /// References whose target isn't there, by target. One can be out of date: the row may have changed or gone since.
+    /// References whose target isn't there, by target. One can be out of date, because the row may have changed or gone since. One can
+    /// also be there more than once, if its row changed more than once.
     pending: std.SecureMap<IdKeyIn, Vec<Waiting>>,
     /// The first number that isn't set aside in each table, as this write has it now, and whether this write moved it.
     reserves: std.SecureMap<u32, Reserve>,
@@ -242,9 +243,10 @@ priv fn is_same_target(old: [u8], part: Part, to: hemolith.value.RowRef) -> bool
     match row.reference(part.slot.to_u64(), targets) { .Here(r) => r == to, _ => false }
 }
 
+/// A million rows can wait for one target, so this doesn't look for the same one twice.
 fn Work.wait_for(mut w: Work, target: IdKeyIn, waiting: Waiting) {
     let list = w.pending.remove(target) ?? []
-    if !list.any({ x => x.row == waiting.row && x.index == waiting.index }) { list.push(waiting) }
+    list.push(waiting)
     w.pending.insert(target, list)
 }
 

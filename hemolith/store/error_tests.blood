@@ -251,7 +251,6 @@ test "errors: it gives up before it writes over the last root that it's sure of"
 @derive(Copy, Eq, Show)
 priv enum End { Save, SaveWithoutLog, GiveUp }
 
-/// The data file goes wrong under a load, so the database stops. Whoever has the write may not notice, and tries to save it anyway.
 /// Whether `begin_within` says that the database has stopped.
 priv fn is_refused(s: Session) -> bool needs { std.sys.Fs } {
     match (try s.begin_within(std.time.millis(1))) {
@@ -261,6 +260,7 @@ priv fn is_refused(s: Session) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// The data file goes wrong under a load, so the database stops. Whoever has the write may not notice, and tries to save it anyway.
 test "errors: nothing can be saved, read or started once the database has stopped" {
     for f in [Faults { write: 1 }, Faults { flush: 1, shows_lost: true }, Faults { flush: 1 }] {
         for end in [End.Save, .SaveWithoutLog, .GiveUp] {
@@ -306,5 +306,217 @@ test "errors: nothing can be saved, read or started once the database has stoppe
                 is_healthy(s)?
             }
         }
+    }
+}
+
+/// The program finds out that it has to stop while a load, a write that's running out of memory, and a save are all under way.
+test "errors: whatever was under way when the database stopped writes nothing more" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..20 { save(s, 1, "k$i", "v$i")? }
+        let logged = s.store.with_desk { mut d => d.newest.logged }
+        let w = s.begin()?
+        let l = w.start_load(s, 100)
+        let row = "loaded ".repeat(100)
+        let added = try { for i in 1000u64..1036 { l.add(s, number_key(i).view_of(), std.bytes.of_str(row).view_of())? } }
+        assert added.is_ok() && l.out.len() > 0
+        s.store.stop()
+        Drive.set_faults(Faults {})
+        let size = used()
+        let more: Result<(), Error> = .Ok(())
+        for i in 1036u64..1400 { if more.is_ok() { more = try l.add(s, number_key(i).view_of(), std.bytes.of_str(row).view_of()) } }
+        let taken = try w.take_load(s, move l, 5)
+        w.give_up(s, ()).wait(s) ?? {}
+        assert more == .Err(Error.Stopped) && taken == .Err(Error.Stopped)
+        // Pages that are only in memory stay there.
+        assert db.stats().unwritten > 0
+        assert (try s.write_out()) == .Err(Error.Stopped)
+        // Somebody was about to tell the root that a log file had grown.
+        s.store.with_desk { mut d => d.log_sizes = (d.log_sizes.0 + 4096, d.log_sizes.1 + 4096) }
+        assert (try s.tell_root(logged)) == .Err(Error.Stopped)
+        // And somebody else needed more room than there is.
+        assert (try s.store.make_room(0, 10_000)) == .Err(Error.Stopped)
+        assert Drive.counts().writes == 0 && Drive.counts().flushes == 0 && used() == size
+    }
+}
+
+test "errors: a tidy-up says that the database has stopped, even with nothing to do" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "k", "v")?
+        s.tidy()?
+        assert (try s.tidy()).is_ok()
+        s.store.stop()
+        assert (try s.tidy()) == .Err(Error.Stopped)
+    }
+}
+
+/// Opens and closes with this flush failing each time, while Linux goes on showing what it lost. Gives the last error.
+priv fn fail_to_open(flush: u64, times: u64) -> Option<Error> needs { std.sys.Fs, Drive } {
+    let last: Option<Error> = .None
+    for _ in 0u64..times {
+        Drive.set_faults(Faults { flush, shows_lost: true })
+        last = refused(try open<Error>("/db", small(), again))
+        Drive.set_faults(Faults {})
+        Drive.all_let_go()
+    }
+    last
+}
+
+/// It only gives up after several failures in a row. One new root that's safe makes it start counting again.
+test "errors: failures from before the last safe root don't count" {
+    provide { std.sys.MemFs } {
+        let counted: u64 = 0
+        for flush in 1u64..4 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let _ = fail_to_open(flush, 4)
+                {
+                    let db = open<Error>("/db", small(), again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    let .Some((_, unsure, _)) = read_extra(root_now()?.extra) else { assert false; return }
+                    if unsure >= 4 { counted += 1 }
+                    save(s, 1, "k", "v")?
+                    s.tidy()?
+                    let .Some((_, unsure, _)) = read_extra(root_now()?.extra) else { assert false; return }
+                    assert unsure == 0
+                    // Nothing in the log says that this root is safe.
+                    Drive.set_faults(Faults { write: 1, dies: 1 })
+                }
+                Drive.cut(0)
+                assert fail_to_open(flush, 4) != .Some(Error.DiskKeepsFailing)
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert value_of(s, 1, "k")? == .Some("v")
+            }
+        }
+        assert counted > 0
+    }
+}
+
+/// The flush that should have saved a longer log file fails, and Linux goes on showing the longer file. So the next run can't take that
+/// for granted when it puts something there. Only one save goes in the part that isn't certain, because the next makes the file longer
+/// again. So the power goes after each number of saves.
+test "errors: a log file that only looks longer is made longer before anything goes there" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let options = Options { log_limit: 1 << 40, ..small() }
+        let grew: u64 = 0
+        for flush in 1u64..10 {
+            for saves in 1u64..6 {
+                provide { std.sys.MemFs, DriveState, DiskFs } {
+                    create("/db", options)?
+                    let saved: Vec<str> = []
+                    for life in 0u64..2 {
+                        {
+                            let db = open<Error>("/db", options, again)?
+                            defer db.close()
+                            let s = db.open_session()?
+                            defer s.close()
+                            let size = Drive.size(2) + Drive.size(3)
+                            if life == 0 { Drive.set_faults(Faults { flush, shows_lost: true }) }
+                            for i in 0u64..(if life == 0 { 6 } else { saves }) {
+                                let key = "life $life, $i"
+                                if (try save(s, 1, key, "x".repeat(12_000))).is_err() { assert life == 0; break }
+                                saved.push(key)
+                            }
+                            if s.store.is_stopped() && Drive.size(2) + Drive.size(3) > size { grew += 1 }
+                            // It dies, so nothing happens on closing.
+                            Drive.set_faults(Faults { write: 1, dies: 1 })
+                        }
+                        Drive.set_faults(Faults {})
+                        Drive.all_let_go()
+                    }
+                    Drive.cut(seed + flush + saves)
+                    let db = open<Error>("/db", options, again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    for key in saved { assert value_of(s, 1, key)?.is_some() }
+                    is_healthy(s)?
+                }
+            }
+        }
+        assert grew > 0
+    }
+}
+
+/// A flush of the data file fails, maybe while a save is in the log and not flushed. After that nobody may write anything: not whoever
+/// waits for that save, and not closing, which has a note for the log and something to tell the root.
+test "errors: a save that was waiting, and closing, write nothing after a failed flush" {
+    for (hands_in, waits) in [(true, true), (true, false), (false, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let options = Options { burst: 8192, ..small() }
+            create("/db", options)?
+            {
+                let db = open<Error>("/db", options, long_again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                save_long(s, 1, 100)?
+                save_long(s, 2, 100)?
+                let logged = if hands_in { hand_in_long(s, 3, 100)? } else { 0 }
+                Drive.set_faults(Faults { flush: 1, shows_lost: true })
+                assert (try s.write_out()) == .Err(Error.Stopped)
+                Drive.set_faults(Faults {})
+                if waits { assert (try s.wait_for(logged)) == .Err(Error.Stopped) }
+                assert Drive.counts().writes == 0
+            }
+            assert Drive.counts().writes == 0 && Drive.counts().flushes == 0
+        }
+    }
+}
+
+/// After a tidy-up or a load there's a note in the log, which only helps to find damage. But a log that couldn't write it takes nothing
+/// more, so the database has to say that it stopped. What came before the note is safe.
+test "errors: a note that can't be written stops the database" {
+    for loads in [false, true] {
+        let (stopped, write) = (0u64, 1u64)
+        while write > 0 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let done = false
+                {
+                    let db = open<Error>("/db", small(), again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    save(s, 1, "k", "v")?
+                    let .Some(log) = s.log else { assert false; return }
+                    Drive.set_faults(Faults { write })
+                    done = if loads { (try save_by_loading(s, "loaded ".repeat(300))).is_ok() } else { (try s.tidy()).is_ok() }
+                    let over = Drive.counts().writes < write
+                    Drive.set_faults(Faults {})
+                    assert log.why_stopped().is_none() || s.store.is_stopped()
+                    if log.why_stopped().is_some() { stopped += 1 }
+                    write = if over { 0 } else { write + 1 }
+                }
+                Drive.all_let_go()
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert value_of(s, 1, "k")? == .Some("v")
+                if loads && done {
+                    let n = s.read()?
+                    defer n.close()
+                    let out: Vec<u8> = []
+                    assert n.tree(9)?.get(number_key(1).view_of(), mut out)?
+                }
+                is_healthy(s)?
+            }
+        }
+        assert stopped > 0
     }
 }

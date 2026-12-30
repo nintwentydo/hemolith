@@ -121,24 +121,73 @@ MISTAKES = [
      "    if !d.work.pending.is_empty() { settle_pending(m, plan, mut d, table, own, number)? }\n", ""),
     ("a row that has moved on is still waiting", "writes.blood",
      "    if !is_here || !is_same_target(d.old, plan.indexes[i].parts[0], target) { return .None }", "    if !is_here { return .None }"),
+    ("a row that waited twice is in the way twice", "finish.blood",
+     "        late[i].dedup()\n", ""),
+    ("rows that wait for something that was deleted aren't in the way", "finish.blood",
+     "        for row in late[i] { in_the_way[i].add(row.number) }\n", ""),
     # Writes that carry an ID
     ("another write with the same ID gets the first one's reply", "replies.blood",
      "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.view_of()[..FINGERPRINT] == write.fingerprint || true {"),
     ("an old write ID with no record can run", "replies.blood",
-     "    if time_of(write.id) + m.s.db.keep_ms < now { return .Expired }\n", ""),
+     "    if time_of(write.id) + m.s.db.keep_ms < ms { return .Expired }\n", ""),
     ("a write ID below the floor can run", "replies.blood",
-     "    if has_floor && !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "    let _ = has_floor\n"),
+     "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", ""),
+    ("a damaged floor is used as it is", "replies.blood",
+     "    if floor.len() != 16 { fail read_refusal(bad_meta(7)) }\n", ""),
+    ("a reply is saved by a later time than it was checked by", "finish.blood",
+     "    save_request(m, plan, mut d, reply, now, cutoff)?\n", "    save_request(m, plan, mut d, reply, std.sys.Clock.wall().ns, cutoff)?\n"),
+    ("a refusal is saved by a later time than it was checked by", "replies.blood",
+     "save_one_reply(m, mut d, r, now)? }", "save_one_reply(m, mut d, r, std.sys.Clock.wall().ns)? }"),
     ("a write ID can be from next week", "replies.blood",
-     " || time_of(write.id) > now + MOST_AHEAD", ""),
+     " || time_of(write.id) > ms + MOST_AHEAD", ""),
     ("a reply is cleared too soon", "replies.blood",
      "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {"),
     ("saving a reply doesn't look for one that's there", "replies.blood",
-     "    match look_earlier(m, mut w, r.write)? {\n", "    if true { return }\n    match look_earlier(m, mut w, r.write)? {\n"),
+     "    match look_earlier(m, mut w, r.write, now)? {\n", "    if true { return }\n    match look_earlier(m, mut w, r.write, now)? {\n"),
     ("a refusal replaces a reply that's there", "replies.blood",
-     "        if earlier is .New { save_one_reply(m, mut d, r)? }", "        save_one_reply(m, mut d, r)?"),
+     "        if earlier is .New { save_one_reply(m, mut d, r, now)? }", "        save_one_reply(m, mut d, r, now)?"),
     ("a reply isn't in the log", "finish.blood",
      "        push_reply(mut r, saved, floor)\n", "        let _ = floor\n"),
+    # The full check of what the database remembers about itself
+    ("the full check doesn't look at the format", "check.blood",
+     "value.len() == 4 && std.bytes.load_u32_be(value, 0) == FORMAT", "true"),
+    ("the full check doesn't look at the database's ID", "check.blood",
+     "value.view_of() == id_key(c.id)", "true"),
+    ("the full check only looks at whether the keys can be read", "check.blood",
+     "if read_keys(value) is .Some(keys) { are_same_keys(keys, c.keys) } else { false }", "read_keys(value).is_some()"),
+    ("the full check only counts the keys", "check.blood",
+     "    for i in 0..a.len { if a[i].stopped != b[i].stopped ||", "    for i in 0..0u64 { if a[i].stopped != b[i].stopped ||"),
+    ("the full check doesn't look at the floor", "check.blood",
+     "value.len() == 16 && hemolith.value.is_v7(id_at(value, 0))", "true"),
+    ("the full check takes any floor that's long enough", "check.blood",
+     "value.len() == 16 && hemolith.value.is_v7(id_at(value, 0))", "value.len() == 16"),
+    ("the full check takes a limit on IDs that can't be opened", "check.blood",
+     "c.limit != 0 && (try Maker.starting_after(c.limit)).is_ok()", "c.limit != 0"),
+    ("the full check takes a limit on IDs of 0", "check.blood",
+     "c.limit != 0 && (try Maker.starting_after(c.limit)).is_ok()", "(try Maker.starting_after(c.limit)).is_ok()"),
+    ("the full check doesn't miss a setting", "check.blood",
+     "{ c.report(\"missing_setting\", 0, 0, 0, name) }", "{}"),
+    ("the full check doesn't miss a piece of the structure", "check.blood",
+     "{ c.report(\"missing_setting\", 0, 0, 0, \"piece $i\"); return pieces }", "{ return pieces }"),
+    ("the full check doesn't look at a piece that's left over", "check.blood",
+     "            is_known = i < pieces\n", "            is_known = i < pieces || true\n"),
+    ("the full check doesn't look at the structure's size", "check.blood",
+     "std.bytes.load_u64_be(head, 8) != all.len() || !is_same", "!is_same"),
+    ("the full check doesn't compare the structures", "check.blood",
+     "std.bytes.load_u64_be(head, 8) != all.len() || !is_same", "std.bytes.load_u64_be(head, 8) != all.len()"),
+    ("the full check takes any structure that can be read", "check.blood",
+     "(try hemolith.schema.save(saved)) is .Ok(again) && again == own", "(try hemolith.schema.save(saved)).is_ok() && own.len() > 0"),
+    ("the full check takes any next row number", "check.blood",
+     "            is_right = first_free != 0 && first_free <= MOST_ROWS + 1\n", "            is_right = value.len() == 8\n"),
+    ("the full check gives one problem too many", "check.blood",
+     "    if c.problems.len() < c.most {", "    if c.problems.len() <= c.most {"),
     # How requests end
+    ("after a save that was refused, nobody waits for what the request read", "finish.blood",
+     "        d.is_unsettled = true\n", ""),
+    ("`settle` says yes between a save that was refused and its undo", "layer.blood",
+     "if !(d[0].phase is .Idle) { fail refused(\"must_undo\", 0) }; settle_all", "if d[0].trees.is_writing() { fail refused(\"must_undo\", 0) }; settle_all"),
+    ("the structure can be read between a save that was refused and its undo", "layer.blood",
+     "            check_undone(d[0])?\n            let plan", "            if false { check_undone(d[0])? }\n            let plan"),
     ("an undo forgets that something was saved", "layer.blood",
      "    d.phase = .Idle\n}\n", "    d.phase = .Idle\n    d.is_over = false\n}\n"),
     ("an undone structure change goes in the next record", "writes.blood",
@@ -159,6 +208,8 @@ MISTAKES = [
      "        if e == hemolith.store.Error.Stopped { fail maybe_saved(e) }\n", ""),
     ("a full disk says that nobody knows", "finish.blood",
      "        if e == hemolith.store.Error.Stopped { fail maybe_saved(e) }\n", "        fail maybe_saved(e)\n"),
+    ("every save tidies up", "finish.blood",
+     "    forget_waits(m, mut d)\n}", "    m.s.inner.tidy() ?? {}\n    forget_waits(m, mut d)\n}"),
     ("a saved write is reported as an error", "finish.blood",
      "    forget_waits(m, mut d)\n}", "    settle_all(m, mut d)?\n}"),
     ("nobody waits for what an undone request read", "layer.blood",
@@ -276,6 +327,13 @@ def test(folder, names):
         return {"passed": 0, "failed": 0, "refused": 1, "choices": [], "refusals": [{"why": run.stdout + run.stderr}]}
 
 
+def why(choice):
+    """What a failed test said, on one line. A test can fail for a reason that has nothing to do with the mistake, and this shows it."""
+    seen = choice["observation"]
+    said = " ".join((seen["stderr"] + " " + seen["detail"]).split())
+    return said.replace(f"assert failed in hemolith.tables:{choice['name']} ", "assert failed ")[:300]
+
+
 def copy_workspace(base, name):
     folder = Path(base) / name
     folder.mkdir()
@@ -301,7 +359,7 @@ def plant(folders, mistake, everything):
                 whys = [r["why"] for r in report["refusals"]] + [c["refusal"] for c in report["choices"] if c["refusal"]]
                 return "the broken code doesn't compile: " + whys[0][:600], []
             stops = [(c["name"].removeprefix("hemolith.tables."), c["observation"]["stop"]) for c in report["choices"]]
-            noticed = [name for name, stop in stops if stop == "Failed"]
+            noticed = [f"{name}\n            {why(c)}" for (name, stop), c in zip(stops, report["choices"]) if stop == "Failed"]
             if noticed:
                 return "", noticed
             # Running out of time isn't noticing: a busy machine could do that to any test.

@@ -119,8 +119,8 @@ priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { 
     defer s.close()
     for i in 0u64..saves { app_saves(mut a, s, 10 * stir(seed + i) + 3, false)? }
     if rests { ok(try s.upkeep())? }
-    // Closing leaves a note too, so that has to fail.
-    Drive.set_faults(Faults { write: 1 })
+    // Closing leaves a note too, and saves the root again, so both of those have to fail.
+    Drive.set_faults(Faults { write: 1, dies: 1 })
 }
 
 /// Harms the log in one way at a time, and gives how many opened with everything there, refused, and lost something.
@@ -172,19 +172,21 @@ test "damage: a log file that's been cut short is noticed" (seed: u64) {
     }
 }
 
-/// Where every whole copy of the newest root is.
+/// Where every whole root of the newest state is, newest first. A root is saved again when there's more to say about the log, so they don't
+/// all have the same generation.
 priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
     let best: u64 = 0
-    let places: Vec<u64> = []
+    let found: Vec<(u64, u64)> = []
     for slot in 1u64..FIRST {
         let start = slot * hemolith.pages.PAGE
         let end = start + hemolith.pages.PAGE - 4
         if std.hash.crc32(b.view_of()[start..end]) != std.bytes.load_u32_le(b, end) { continue }
-        let generation = std.bytes.load_u64_le(b, start + 8)
-        if generation > best { best = generation; places.clear() }
-        if generation == best { places.push(start) }
+        let number = std.bytes.load_u64_le(b, start + 16)
+        if number > best { best = number; found.clear() }
+        if number == best { found.push((std.bytes.load_u64_le(b, start + 8), start)) }
     }
-    places
+    found.sort_by { x, y => y.0.cmp(x.0) }
+    [start for (_, start) in found]
 }
 
 /// The power goes at every step from a structure change to the end of the write after it, if there is one. Then the newest root is
@@ -235,6 +237,50 @@ test "damage: to the newest root, after a power cut around a structure change" (
                 assert !(o == .Lost || o == .WrongAnswer || o == .CheckMissedIt)
                 // With one copy left, all of it is still there. With none, it has to refuse.
                 if done { finished += 1; assert o == (if all { Outcome.WontOpen } else { Outcome.Right }) }
+            }
+        }
+    }
+}
+
+/// What comes next after the newest root has been damaged.
+@derive(Copy, Eq, Show)
+priv enum Next { Save, Tidy, Load, Close }
+
+/// The newest root goes bad while the database is in use. Nothing needs it until a root is saved again, and that must not start from an
+/// older one: its pages have been used for other things since.
+test "damage: to the newest root, while the database is in use" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for next in [Next.Save, .Tidy, .Load, .Close] {
+            for how in 0u64..8 {
+                provide { std.sys.MemFs, DriveState, DiskFs } {
+                    let a = new_app()
+                    new_folder()?
+                    let ended = false
+                    {
+                        let .Some(db) = come_back(mut a, small())? else { assert false; return }
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        for i in 0u64..12 { app_saves(mut a, s, 10 * stir(seed * 50 + i) + 3, false)?; if i % 3 == 2 { s.tidy()? } }
+                        if next == .Tidy { app_saves(mut a, s, 10 * stir(seed * 50 + 20) + 3, false)? }
+                        let data = Drive.find("data")
+                        let b = Drive.bytes(data, false)
+                        harm(mut b, newest_roots(b)[0], hemolith.pages.PAGE, how)
+                        Drive.replace(data, b.view_of())
+                        ended = match next {
+                            // The first save after a tidy-up has something to tell the root.
+                            .Save => (try app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, false)).is_err(),
+                            .Tidy => (try s.tidy()).is_err(),
+                            .Load => (try app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, true)).is_err(),
+                            .Close => true,
+                        }
+                        if ended != s.store.is_stopped() && next != .Close { let _ = dbg("$next, harm $how: ended $ended"); assert false }
+                    }
+                    Drive.all_let_go()
+                    let o = outcome(a)
+                    if !ended || (o != .Right && o != .WontOpen) { let _ = dbg("$next, harm $how: ended $ended, then $o") }
+                    assert ended && (o == .Right || o == .WontOpen)
+                }
             }
         }
     }
@@ -292,13 +338,13 @@ priv fn grow_then_cut(during: bool) -> Option<u64> needs { std.sys.Fs, std.tasks
 }
 
 /// Puts these bytes in the three files, as if the program had died, and opens the database. Says how many big records are there, or
-/// nothing if it won't open.
+/// nothing if it won't open because of its log.
 priv fn count_big(files: Vec<Vec<u8>>, options: Options) -> Option<u64> needs { std.sys.Fs, Drive } fails { Error, Wrong } {
     for i in 0u64..3 { Drive.replace(Drive.find(NAMES[i]), files[i].view_of()) }
     Drive.all_let_go()
     let opened = try open<Error>("/db", options, again)
     match move opened {
-        .Err(e) => { if !(e is .Log { .. }) { fail e }; .None },
+        .Err(e) => { if e.code() != "log_damaged" { fail e }; .None },
         .Ok(db) => {
             defer db.close()
             let s = db.open_session()?
@@ -327,57 +373,60 @@ test "damage: a log file that has just grown is noticed when it's cut short, eve
 }
 
 test "damage: a log file that grows doesn't have to wait for the tidy-up that's running" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
-        create("/db", small())?
-        let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
-        let (during, again_later): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
-        let (second, was) = (0u64, 0u64)
-        {
-            let db = open<Error>("/db", options, again)?
-            defer db.close()
-            let s = db.open_session()?
-            defer s.close()
-            let .Some(log) = s.log else { fail Wrong.Unhealthy }
-            assert saves_big(db, 0, 12)
-            second = 2 - s.store.with_desk { mut d => d.log_file }
-            was = Drive.size(Drive.find(NAMES[second]))
-            // The tidy-up has written its pages, and is about to write the list of what's in use.
-            Drive.set_faults(Faults { hold_write: 2 })
-            let answered = std.sync.Atomic.new<u64>(0)
-            let (early, saved, tidied) = (false, false, false)
-            scope {
-                let tidier = fork { tidies(db) }
-                Drive.wait_for_hold()
-                let saver = fork { let ok = saves_big(db, 12, 4); answered.store(1, .Release); ok }
-                for _ in 0u64..500 { if answered.load(.Acquire) == 0 { a_moment() } }
-                early = answered.load(.Acquire) == 1
-                during = flushed_files()
-                Drive.let_go()
-                tidied = std.tasks.Task.join_ok(move tidier)
-                saved = std.tasks.Task.join_ok(move saver)
+    // Each save makes the log's file longer, and so saves the last root again. This tries the next root in the places before and after.
+    for first in 10u64..13 {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+            let (during, again_later): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+            let (second, was) = (0u64, 0u64)
+            {
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let .Some(log) = s.log else { fail Wrong.Unhealthy }
+                assert saves_big(db, 0, first)
+                second = 2 - s.store.with_desk { mut d => d.log_file }
+                was = Drive.size(Drive.find(NAMES[second]))
+                // The tidy-up has written some of its pages, and is about to write more.
+                Drive.set_faults(Faults { hold_write: 2 })
+                let answered = std.sync.Atomic.new<u64>(0)
+                let (early, saved, tidied) = (false, false, false)
+                scope {
+                    let tidier = fork { tidies(db) }
+                    Drive.wait_for_hold()
+                    let saver = fork { let ok = saves_big(db, first, 4); answered.store(1, .Release); ok }
+                    for _ in 0u64..500 { if answered.load(.Acquire) == 0 { a_moment() } }
+                    early = answered.load(.Acquire) == 1
+                    during = flushed_files()
+                    Drive.let_go()
+                    tidied = std.tasks.Task.join_ok(move tidier)
+                    saved = std.tasks.Task.join_ok(move saver)
+                }
+                assert early && saved && tidied
+                assert Drive.size(Drive.find(NAMES[second])) > was
+                // The next tidy-up starts on the log's other file again, and the power goes before it has a root.
+                s.store.turn.acquire(1)
+                let started = try start_tidy(s, log)
+                s.store.turn.release(1)
+                let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+                let .Some(t) = move begun else { fail Wrong.Unhealthy }
+                let more = saves_big(db, first + 4, 4)
+                again_later = flushed_files()
+                finish_tidy(s, log, move t)?
+                assert more
             }
-            assert early && saved && tidied
-            assert Drive.size(Drive.find(NAMES[second])) > was
-            // The next tidy-up starts on the log's other file again, and the power goes before it has a root.
-            s.store.turn.acquire(1)
-            let started = try start_tidy(s, log)
-            s.store.turn.release(1)
-            let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
-            let .Some(t) = move begun else { fail Wrong.Unhealthy }
-            let more = saves_big(db, 16, 4)
-            again_later = flushed_files()
-            finish_tidy(s, log, move t)?
-            assert more
+            assert count_big(again_later, options)? == .Some(first + 8)
+            assert count_big(during, options)? == .Some(first + 4)
+            // The root that was saved in the middle knows how long the file is.
+            during[second].truncate(was)
+            assert count_big(during, options)?.is_none()
         }
-        assert count_big(again_later, options)? == .Some(20)
-        assert count_big(during, options)? == .Some(16)
-        // The root that was saved in the middle knows how long the file is.
-        during[second].truncate(was)
-        assert count_big(during, options)?.is_none()
     }
 }
 
-/// A tidy-up has written its pages and not flushed them. Then a write makes the log's file longer, and this flush fails. Says how many
+/// A tidy-up has written some of its pages and not flushed them. Then a write makes the log's file longer, and this flush fails. Says how many
 /// writes were saved, and how many are there after the power goes too.
 priv fn grow_then_fail(flush: u64, mix: u64) -> (u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
@@ -415,5 +464,114 @@ test "damage: a flush that fails while a log file grows doesn't let the tidy-up 
             }
         }
         assert refused > 0
+    }
+}
+
+/// Saves one big record, as `Write.finish` does. If that made the log's file longer, stops before the root knows, and gives the record's
+/// number.
+priv fn save_and_grow(s: Session, i: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let record = change(1, "big$i", "g".repeat(8500))
+    let w = s.begin()?
+    let made = try make(mut w, s, record.view_of())
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    let Write { inner, base, .. } = move w
+    let logged = hand_in(s, move inner, base, 0, record.view_of(), .Ordinary)?
+    if s.log is .Some(log) { log.wait(logged) catch { e => fail log_error(e) } }
+    if s.store.with_desk({ mut d => d.log_sizes != d.known.sizes }) { return .Some(logged) }
+    s.wait_for(logged)?
+    .None
+}
+
+test "damage: a log file that is still growing isn't as long as it looks" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+        let files: Vec<Vec<u8>> = []
+        let count: u64 = 0
+        {
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let grew: Option<u64> = .None
+            while grew.is_none() { grew = save_and_grow(s, count)?; count += 1 }
+            let .Some(logged) = grew else { fail Wrong.Unhealthy }
+            // Every save makes the file longer from here. The next one has written the new part, and is about to flush it.
+            Drive.set_faults(Faults { hold: 1 })
+            let (kept, more) = (false, false)
+            scope {
+                let other = fork { saves_big(db, 50, 1) }
+                Drive.wait_for_hold()
+                kept = (try s.wait_for(logged)).is_ok()
+                files = flushed_files()
+                Drive.let_go()
+                more = std.tasks.Task.join_ok(move other)
+            }
+            assert kept && more
+        }
+        assert count_big(files, options)? == .Some(count)
+    }
+}
+
+/// A write that fails halfway can leave a log file that ends partway through a block. If the disk is full when that file has to grow, the
+/// log cuts the odd bytes off. Nothing was ever in them, so nothing's missing.
+test "damage: a log file that loses part of a block that it never used still opens" {
+    let odd: u64 = 0
+    for mix in 0u64..16 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                s.store.make_room(0, 100)?
+                save(s, 1, "safe", "yes")?
+                Drive.set_faults(Faults { short: 1 })
+                assert (try save(s, 1, "failed", "z".repeat(16_000))) == .Err(Error.Stopped)
+            }
+            Drive.cut(mix)
+            if Drive.size(2) % 4096 != 0 || Drive.size(3) % 4096 != 0 { odd += 1 }
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert value_of(s, 1, "safe")? == .Some("yes")
+                Drive.set_faults(Faults { room: used() })
+                assert (try save(s, 1, "too much", "z".repeat(24_000))) == .Err(Error.DiskFull)
+                assert Drive.size(2) % 4096 == 0 || Drive.size(3) % 4096 == 0
+                Drive.set_faults(Faults {})
+            }
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            assert value_of(s, 1, "safe")? == .Some("yes")
+            is_healthy(s)?
+        }
+    }
+    assert odd > 0
+}
+
+/// A tidy-up measures both files before it knows that either has grown. Whatever a root says about them, the next one can't say less.
+test "damage: no root ever says that a log file is shorter than an earlier one did" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (most, grew) = ((0u64, 0u64), 0u64)
+        for i in 0u64..60 {
+            let r = stir(seed * 100 + i)
+            if r % 5 == 0 { s.tidy()? } else { save(s, 1, "k${r % 7}", "a".repeat(1 + r % 9000))? }
+            let .Some((_, _, known)) = read_extra(root_now()?.extra) else { assert false; return }
+            if known.sizes.0 < most.0 || known.sizes.1 < most.1 { let _ = dbg("step $i: from $most to ${known.sizes}") }
+            assert known.sizes.0 >= most.0 && known.sizes.1 >= most.1
+            if known.sizes != most { grew += 1 }
+            most = known.sizes
+        }
+        assert grew > 1
     }
 }

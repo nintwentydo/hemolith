@@ -26,7 +26,7 @@ pub struct Problem {
 /// It reads everything, so it takes a while. Writes carry on, because it only looks at the moment. It doesn't look for damage in the
 /// files, beyond what it reads. [[Session.check_files]] does that.
 pub fn check(m: Moment, most: u64) -> Vec<Problem> needs { std.sys.Fs } fails { Error } {
-    let c = Checker { schema: m.s.plan.schema.clone(), keys: m.s.db.keys.clone(), hashes: two_keys(m.s.db.map_key), most, problems: [], limit: 0, wanted: Wanted {}, row: [] }
+    let c = Checker { id: m.s.db.id, schema: m.s.plan.schema.clone(), keys: m.s.db.keys.clone(), hashes: two_keys(m.s.db.map_key), most, problems: [], limit: 0, wanted: Wanted {}, row: [] }
     let done = try c.look(m.snapshot)
     if done is .Err(e) { fail read_error(page_fault(e)) }
     c.problems
@@ -37,6 +37,7 @@ pub fn check(m: Moment, most: u64) -> Vec<Problem> needs { std.sys.Fs } fails { 
 pub fn Session.check_files(s: Session) -> Vec<hemolith.pages.Problem> needs { std.sys.Fs } fails { Error } { s.inner.check() catch { e => fail store_error(e) } }
 
 priv struct Checker {
+    id: std.Uuid,
     schema: hemolith.schema.Schema,
     keys: Vec<IdKey>,
     hashes: (std.crypto.SipKey, std.crypto.SipKey),
@@ -125,31 +126,84 @@ priv fn Checker.look(mut c: Checker, n: hemolith.store.Snapshot) needs { std.sys
 
 /// Checks what the database remembers about itself, and gives the first number that isn't set aside in each table.
 priv fn Checker.look_at_settings(mut c: Checker, n: hemolith.store.Snapshot) -> Vec<(u32, u64)> needs { std.sys.Fs } fails { hemolith.pages.Error } {
-    let reserves: Vec<(u32, u64)> = []
     let t = n.tree(META)?
-    let head: Vec<u8> = []
-    let pieces: u64 = if t.get(b"schema", mut head)? && head.len() == 20 { std.bytes.load_u32_be(head, 16).to_u64() } else { 0 }
-    let all = t.cursor([], .None, .Forwards)
     let value: Vec<u8> = []
+    for name in ["format", "database", "keys", "schema"] { if !t.get(text_key(name), mut value)? { c.report("missing_setting", 0, 0, 0, name) } }
+    let pieces = c.look_at_structure(t)?
+    let reserves: Vec<(u32, u64)> = []
+    let all = t.cursor([], .None, .Forwards)
     while all.next()? {
         take_value(t, all.value(), mut value)?
         let key = all.key()
-        if key == b"format" || key == b"database" || key == b"schema" || key == b"keys" || key == b"floor" { continue }
-        if key == b"ids" && value.len() == 8 { c.limit = std.bytes.load_u64_be(value, 0); continue }
-        if key.len() == 9 && key[..5] == b"piece" && std.bytes.load_u32_be(key, 5).to_u64() < pieces { continue }
-        if key.len() == 8 && key[..4] == b"next" && value.len() == 8 {
-            let table = std.bytes.load_u32_be(key, 4)
-            reserves.push((table, std.bytes.load_u64_be(value, 0)))
-            if c.schema.table(table).is_some() { continue }
+        let name = std.text.from_utf8_lossy(key)
+        let is_known = true
+        let is_right = match name {
+            "format" => value.len() == 4 && std.bytes.load_u32_be(value, 0) == FORMAT,
+            "database" => value.view_of() == id_key(c.id),
+            "keys" => if read_keys(value) is .Some(keys) { are_same_keys(keys, c.keys) } else { false },
+            "floor" => value.len() == 16 && hemolith.value.is_v7(id_at(value, 0)),
+            "ids" => {
+                c.limit = if value.len() == 8 { std.bytes.load_u64_be(value, 0) } else { 0 }
+                c.limit != 0 && (try Maker.starting_after(c.limit)).is_ok()
+            },
+            // This has been looked at already.
+            "schema" => true,
+            _ => {
+                is_known = false
+                true
+            },
         }
-        c.report("extra_setting", 0, 0, 0, std.text.from_utf8_lossy(key))
+        if key.len() == 9 && key[..5] == b"piece" {
+            let i = std.bytes.load_u32_be(key, 5).to_u64()
+            name = "piece $i"
+            is_known = i < pieces
+        }
+        if key.len() == 8 && key[..4] == b"next" {
+            let table = std.bytes.load_u32_be(key, 4)
+            name = "next $table"
+            is_known = c.schema.table(table).is_some()
+            let first_free = if value.len() == 8 { std.bytes.load_u64_be(value, 0) } else { 0 }
+            is_right = first_free != 0 && first_free <= MOST_ROWS + 1
+            reserves.push((table, first_free))
+        }
+        if !is_known { c.report("extra_setting", 0, 0, 0, name) } else if !is_right { c.report("bad_setting", 0, 0, 0, name) }
     }
     reserves
 }
 
+/// Whether both have the same keys, in the same order. A key won't show what's in it, but it marks IDs the same way as its twin.
+priv fn are_same_keys(a: [IdKey], b: [IdKey]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i].stopped != b[i].stopped || a[i].key.hash24(b"same") != b[i].key.hash24(b"same") { return false } }
+    true
+}
+
+/// Puts the saved structure together from its pieces, and compares it with the one that everything else is checked against. Gives how
+/// many pieces there should be.
+priv fn Checker.look_at_structure(mut c: Checker, t: hemolith.store.Tree) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let head: Vec<u8> = []
+    if !t.get(text_key("schema"), mut head)? { return 0 }
+    if head.len() != 20 { c.report("bad_setting", 0, 0, 0, "schema"); return 0 }
+    // The moment has this number itself, because that's how it knows which structure it has. So there's nothing to compare it with.
+    let pieces = std.bytes.load_u32_be(head, 16).to_u64()
+    let all: Vec<u8> = []
+    let piece: Vec<u8> = []
+    for i in 0..pieces {
+        // A damaged count could be in the billions, so this stops at the first one that isn't there.
+        if !t.get(piece_key(i), mut piece)? { c.report("missing_setting", 0, 0, 0, "piece $i"); return pieces }
+        all.push_bytes(piece)
+    }
+    let is_same = match (try hemolith.schema.load(all), try hemolith.schema.save(c.schema)) {
+        (.Ok(saved), .Ok(own)) => (try hemolith.schema.save(saved)) is .Ok(again) && again == own,
+        _ => false,
+    }
+    if std.bytes.load_u64_be(head, 8) != all.len() || !is_same { c.report("bad_setting", 0, 0, 0, "schema") }
+    pieces
+}
+
 priv fn Checker.look_at_replies(mut c: Checker, n: hemolith.store.Snapshot) needs { std.sys.Fs } fails { hemolith.pages.Error } {
     let floor: Vec<u8> = []
-    let has_floor = n.tree(META)?.get(b"floor", mut floor)?
+    let has_floor = n.tree(META)?.get(b"floor", mut floor)? && floor.len() == 16
     let t = n.tree(REPLIES)?
     let all = t.cursor([], .None, .Forwards)
     let value: Vec<u8> = []
@@ -304,7 +358,7 @@ priv fn Checker.want_entries(mut c: Checker, t: hemolith.schema.Table, shapes: [
                 for each in fields {
                     let part: Vec<u8> = []
                     let v = value_in(row, each.field) ?? .Missing
-                    if (try hemolith.value.push_key(mut part, v, each.field.kind, each.descending)).is_err() { c.problems.push(Problem { code: "damaged_row", table: t.number, index: shapes[i].index, number }) }
+                    if (try hemolith.value.push_key(mut part, v, each.field.kind, each.descending)).is_err() { c.report("damaged_row", t.number, shapes[i].index, number, each.field.name) }
                     parts.push(part)
                 }
                 if pair is .Some((a, b)) { if std.bytes.cmp(parts[a], parts[b]) is .Greater { parts.swap(a, b) } }
