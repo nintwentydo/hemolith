@@ -152,7 +152,7 @@ not_supported	select ‹B'0101'› from T
 not_supported	select ‹X'zzzz'› from T	
 not_supported	select ‹X'a''b'› from T	
 expected	select a‹'b'› from T	
-not_supported	select ‹X'00ff'› from T	bytes '\x00ff'
+not_supported	select ‹X'00ff'› from T	bytes '00ff'
 not_supported	select ‹$$›a$$ from T	
 not_supported	select ‹$a$› from T	
 
@@ -415,8 +415,13 @@ bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T
 bad_timestamp	select timestamp ‹'2026-12-31T99:99Z'› from T	
 bad_timestamp	select timestamp ‹'0001-01-01T00:00:00+11'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31'› from T	
-bad_bytes	select bytes ‹'00ff'› from T	'\x00ff'
-bad_bytes	select bytes ‹'\x0'› from T		odd number
+bad_bytes	select bytes ‹'\x00ff'› from T	'00ff'	no \x
+bad_bytes	select bytes ‹'\x'› from T	''
+bad_bytes	select bytes ‹'\X00'› from T	'00'
+bad_bytes	select bytes ‹'0x00ff'› from T	'00ff'
+bad_bytes	select bytes ‹'0x'› from T	''
+bad_bytes	select bytes ‹'\x0'› from T	
+bad_bytes	select bytes ‹'00 ff'› from T	
 bad_bytes	select bytes ‹'0'› from T		odd number
 bad_bytes	select bytes ‹'\xzz'› from T	
 bad_bytes	select bytes ‹'hello'› from T	
@@ -433,6 +438,12 @@ undeclared_field	create table T (a int, unique (‹b›))
 undeclared_field	create table T (a int, from a to ‹b›)	
 undeclared_field	create table T (a int, from ‹b› to a)	
 undeclared_field	create table T (a int, between ‹b› and a)	
+expected	create table T (a references T, b references T, between a and b inverse‹)›	
+expected	create table T (a references T, b references T, from a to b ‹inverse› c)	
+reserved_word	create table T (a references T, b references T, between a and b inverse ‹is›)	
+expected	alter table T drop between a and b ‹inverse› friends	
+expected	alter table T set ‹optional›	
+expected	alter table T set ‹inverse›	
 duplicate_name	create table T (a int, b int, from a to ‹a›)	
 duplicate_name	create table T (a int, b int, from a to b, ‹between› a and b)	
 duplicate_name	create table T (a int, unique (a, ‹a›))	
@@ -528,8 +539,13 @@ not_supported	create index on T (a) ‹where› b
 not_supported	create index on T (‹lower›(a))	
 not_supported	create index on on ‹using btree› (a)	(take it out)
 not_supported	create index on T ‹using gin› (a)	
-not_supported	create table T (a int, ‹index› (a))	
-not_supported	create table T (a int, ‹key› by_a (a))	
+not_supported	create table T (a int, ‹index› (a))		After this command, write create index on T (a).
+not_supported	drop index x; create table Order (a int, ‹index› by_a (a, b desc))		create index by_a on Order (a, b desc).
+not_supported	create table T (create table optional, ‹index› (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (lower(a)))		create index on T (...).
+not_supported	create table T (a int, ‹index› (a), b int, index (b))		create index on T (a).
+not_supported	alter table T add column ‹index› (a)		create index on T (a).
+not_supported	create table T (a int, ‹key› by_a (a))		create index by_a on T (a).
 not_supported	create index x on T ‹using btree› (a)	(take it out)
 not_supported	create table T ‹as› select a from U	
 not_supported	drop table T ‹cascade›	

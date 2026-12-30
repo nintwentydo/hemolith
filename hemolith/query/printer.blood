@@ -415,7 +415,7 @@ priv fn put_literal(mut out: str, literal: Literal) {
             out.push("'")
         },
         .Bytes(bytes) => {
-            out.push("bytes '\\x")
+            out.push("bytes '")
             for b in bytes { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
             out.push("'")
         },

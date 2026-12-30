@@ -119,7 +119,7 @@ test "hostile: one thing over and over" {
         ("select ", "a", " from T", "bad_name"),
         ("select a from T where a ", "b ", "", "expected"),
         ("select json '[", "[],", "[]]' from T", "ok"),
-        ("select bytes '\\x", "00", "' from T", "ok"),
+        ("select bytes '", "00", "' from T", "ok"),
         ("select a from ", "[", "", "unexpected_character"),
         ("", "drop index on T (a);", "", "ok"),
         ("alter table T ", "drop check (a), ", "drop check (a)", "ok"),

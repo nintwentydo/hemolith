@@ -452,17 +452,19 @@ class Maker:
         some = self.r.sample(fields, self.r.choice([1, min(2, len(fields))]))
         return [*start, *k('unique'), '(', *commas([f] for f in some), ')'], f'(unique {name} ({" ".join(some)}))'
 
-    def ends(self, fields):
-        a, b = self.r.sample(fields, 2)
+    def ends(self, fields, named=True):
+        r = self.r
+        a, b = r.sample(fields, 2)
         if self.r.random() < .5:
             return [*k('from'), a, *k('to'), b], f'(from {a} {b})'
-        return [*k('between'), a, *k('and'), b], f'(between {a} {b})'
+        own = r.choice(MORE_NAMES) if named and r.random() < .5 else ''
+        return [*k('between'), a, *k('and'), b, *(k('inverse') + [own] if own else [])], f'(between {a} {b}{" " + own if own else ""})'
 
     def change(self):
         r = self.r
         a, b = r.sample(MORE_NAMES, 2)
         column = [*k('alter column'), a]
-        how = r.randrange(23)
+        how = r.randrange(25)
         if how in (0, 1):
             tokens, tree = self.field(a)
             return [*k('add column'), *tokens], f'(add {tree})'
@@ -499,7 +501,7 @@ class Maker:
         if how == 14:
             return [*k('drop constraint'), a], f'(unrule {a})'
         if how in (15, 16):
-            tokens, tree = self.ends(MORE_NAMES)
+            tokens, tree = self.ends(MORE_NAMES, named=how == 15)
             return [*k('add' if how == 15 else 'drop'), *tokens], f'({"ends" if how == 15 else "unends"} {tree})'
         if how in (17, 18):
             tokens, tree = self.value_change()
@@ -510,6 +512,10 @@ class Maker:
         if how == 20:
             tokens, node = self.slot(OR, r.choice([1, 2]))
             return [*k('drop check'), '(', *tokens, ')'], f'(unrule (check {node[1]}))'
+        if how == 23:
+            return [*k('set inverse'), a], f'(pair_inverse {a})'
+        if how == 24:
+            return k('drop inverse'), '(pair_inverse)'
         return [*k('add named by' if how == 21 else 'drop named by'), a], f'({"named" if how == 21 else "unnamed"} {a})'
 
     def structure(self):
@@ -839,9 +845,9 @@ def one_json(r):
 
 
 def one_bytes(r):
-    body = r.choice(['\\x', '\\x', '\\x', '', 'x', '\\X']) + ''.join(r.choice('0123456789abcdefABCDEF') for _ in range(r.randrange(9)))
+    body = r.choice(['', '', '', '\\x', 'x', '0x']) + ''.join(r.choice('0123456789abcdefABCDEF') for _ in range(r.randrange(9)))
     body = spoil(r, body) if body else body
-    good = re.fullmatch(r'\\x((?:[0-9a-fA-F]{2})*)', body)
+    good = re.fullmatch(r'((?:[0-9a-fA-F]{2})*)', body)
     return body, 'x' + good[1].lower() if good else '!'
 
 

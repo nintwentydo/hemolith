@@ -463,9 +463,9 @@ priv fn bad_typed_literal(mut p: Parser) -> Stop {
         let inside = unquote(p, quoted)
         if text == "x" {
             let is_hex = inside.len() % 2 == 0 && is_hex(inside)
-            return stop(mut p, .NotSupported, span, "Write bytes in hex after \\x, like bytes '\\x00ff'.", if is_hex { .Some("bytes '\\x$inside'") } else { .None })
+            return stop(mut p, .NotSupported, span, "Write bytes in hex, like bytes '00ff'.", if is_hex { .Some("bytes '$inside'") } else { .None })
         }
-        if text == "b" { return stop(mut p, .NotSupported, span, "Hemolith has no texts made of bits. Write bytes in hex, like bytes '\\x00ff'.", .None) }
+        if text == "b" { return stop(mut p, .NotSupported, span, "Hemolith has no texts made of bits. Write bytes in hex, like bytes '00ff'.", .None) }
         if text == "e" || text == "n" || text == "r" {
             // `E'...'` gives a backslash a meaning, so without one it's the same text.
             let plain: Option<str> = if text != "e" || !inside.contains("\\") { written(p, span_of(quoted)) } else { .None }
@@ -474,7 +474,7 @@ priv fn bad_typed_literal(mut p: Parser) -> Stop {
     }
     if text == "timestamptz" || text == "datetime" { return stop(mut p, .UnknownType, span_of(token), "Write a timestamp as timestamp '2026-12-31T09:30:00+11:00'.", .Some("timestamp")) }
     if text == "jsonb" { return stop(mut p, .UnknownType, span_of(token), "Write JSON as json '...'.", .Some("json")) }
-    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '\\x00ff'.", .Some("bytes")) }
+    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '00ff'.", .Some("bytes")) }
     // `name like '...'` has the operator where a type would be.
     if foreign(mut p) is .Some(found) { return found }
     let word = shown(p, token)

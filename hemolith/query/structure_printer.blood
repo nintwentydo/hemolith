@@ -166,11 +166,12 @@ priv fn put_ends(mut out: str, ends: Ends) {
             out.push(" to ")
             out.push(end.text)
         },
-        .Between { a, b } => {
+        .Between { a, b, inverse } => {
             out.push("between ")
             out.push(a.text)
             out.push(" and ")
             out.push(b.text)
+            if inverse is .Some(own) { put_words(mut out, " inverse ", own) }
         },
     }
 }
@@ -269,6 +270,8 @@ priv fn put_change(mut out: str, r: Request, change: Change) {
             out.push("drop ")
             put_ends(mut out, ends)
         },
+        .SetPairInverse(name) => put_words(mut out, "set inverse ", name),
+        .DropPairInverse => out.push("drop inverse"),
         .AddNamedBy(field) => put_words(mut out, "add named by ", field),
         .DropNamedBy(field) => put_words(mut out, "drop named by ", field),
     }

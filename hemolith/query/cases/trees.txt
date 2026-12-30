@@ -115,8 +115,8 @@ timestamp '1970-01-01T00:00:00Z'	#0
 timestamp '1970-01-01 11:00:00+11:00'	#0
 timestamp '1969-12-31T19:00:00-05:00'	#0
 timestamp '1970-01-01T01:00:00.000001Z'	#3600000001
-bytes '\x00fF'	#x00ff
-bytes '\x'	#x
+bytes '00fF'	#x00ff
+bytes ''	#x
 json '{"a": [1, null]}'	#json'{"a": [1, null]}'
 uuid '01912D68-783e-7a03-8467-5661c1243ad4'	#01912d68783e7a0384675661c1243ad4
 a -- a comment to the end of the line	a
@@ -184,6 +184,9 @@ a -- a comment to the end of the line	a
 !alter table T alter column c set inverse inverse, alter column c drop inverse	(alter T (inverse c inverse) (inverse c))
 !alter table T add unique (a), add constraint n check (a), drop constraint n	(alter T (rule (unique _ (a))) (rule (check n a)) (unrule n))
 !alter table T add from a to b, drop between a and b	(alter T (ends (from a b)) (unends (between a b)))
+!create table T (a references A, b references A, between a and b inverse friends)	(table T ((a (ref (A) _ restrict)) (b (ref (A) _ restrict))) () (between a b friends))
+!create table T (inverse references A, b references A, BETWEEN inverse AND b INVERSE inverse, c int)	(table T ((inverse (ref (A) _ restrict)) (b (ref (A) _ restrict)) (c int)) () (between inverse b inverse))
+!alter table T add between a and b inverse friends, set inverse inverse, drop inverse	(alter T (ends (between a b friends)) (pair_inverse inverse) (pair_inverse))
 
 -- Types, the name a row goes by, and dropping what has no name
 !create index on T (a asc, b desc)	(index _ T (a (desc b)))

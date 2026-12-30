@@ -341,10 +341,39 @@ priv fn no_type(mut p: Parser) -> Stop {
     stop(mut p, .UnknownType, span_of(last), "$name needs a type, as in $name text.", .Some("$name ..."))
 }
 
-/// `index (a)` or `index by_a (a)` in `create table`, from another database. `word` is the first word.
+/// `index (a)` or `index by_a (a)` in `create table`, from another database. `word` is the first word,
+/// and the bracket comes next. The message has the whole command to write instead. It isn't a
+/// correction, because it doesn't go where the `index` is.
 @cold
 priv fn index_apart(mut p: Parser, word: Token) -> Stop {
-    stop(mut p, .NotSupported, span_of(word), "An index is made on its own. Write create index on the table, after this command.", .None)
+    let fields: Option<str> = .None
+    if index_ends(p) is .Some(end) { fields = written(p, Span { start: peek(p).start, end }) }
+    let own: str = if previous(p).start == word.start { "" } else { "${shown(p, previous(p))} " }
+    let command = "create index ${own}on ${altered_table(p)} ${fields ?? "(...)"}"
+    stop(mut p, .NotSupported, span_of(word), "An index is made on its own. After this command, write $command.", .None)
+}
+
+/// Where a list of plain fields for an index ends, from its bracket.
+@cold
+priv fn index_ends(p: Parser) -> Option<u32> {
+    let i: u64 = 1
+    while is_plain_name(look(p, i)) {
+        i += 1
+        if look(p, i).word is .Asc | .Desc { i += 1 }
+        let token = look(p, i)
+        if token.kind == .Close { return .Some(token.end) }
+        if token.kind != .Comma { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// The table that this `create table` or `alter table` is about, once its name has been read.
+@cold
+priv fn altered_table(p: Parser) -> str {
+    let start = p.at
+    while start > 0 && p.tokens[start - 1].kind != .Semicolon { start -= 1 }
+    shown(p, p.tokens[std.num.min(start + 2, p.at)])
 }
 
 /// A bracket after a word that would have been the name of a type.
@@ -592,7 +621,7 @@ priv fn after_change(mut p: Parser) -> Stop {
 @cold
 priv fn bad_change(mut p: Parser) -> Stop {
     if trailing_comma(mut p) is .Some(found) { return found }
-    if at_end(p) { return stopped_early(mut p, "Write add, drop, rename or alter next.") }
+    if at_end(p) { return stopped_early(mut p, "Write add, drop, rename, alter or set next.") }
     let token = peek(p)
     let text = lower(p, token)
     if text == "modify" || text == "change" {
@@ -601,7 +630,7 @@ priv fn bad_change(mut p: Parser) -> Stop {
         let span = if next.word == .Column && is_plain_name(look(p, 2)) { joined(span_of(token), span_of(next)) } else { span_of(token) }
         return stop(mut p, .NotSupported, span, "Write alter column, the field's name, and then type and the new type.", if text == "modify" { .Some("alter column") } else { .None })
     }
-    unexpected(mut p, "add, drop, rename or alter", [.Add, .Drop, .Rename, .Alter])
+    unexpected(mut p, "add, drop, rename, alter or set", [.Add, .Drop, .Rename, .Alter, .Set])
 }
 
 @cold
