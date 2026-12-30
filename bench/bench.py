@@ -842,7 +842,7 @@ def do_all(args, sizes):
 # `settle` is for one workload in the slowest database. Nothing has been timed on this large data yet, so its last three are guesses.
 STEP_SECONDS = {
     "tiny": {"gen": 1, "answers": 1, "load": 100, "check": 50, "safety": 60, "plant": 1070, "start": 30, "settle": 40, "finish": 10},
-    "small": {"gen": 2, "answers": 44, "load": 160, "check": 370, "safety": 120, "start": 45, "settle": 120, "finish": 60},
+    "small": {"gen": 2, "answers": 44, "load": 160, "check": 370, "safety": 60, "start": 45, "settle": 120, "finish": 60},
     "large": {"gen": 190, "answers": 200, "load": 3640, "check": 1000, "safety": 240, "start": 90, "settle": 240, "finish": 240},
 }
 
