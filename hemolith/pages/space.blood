@@ -180,6 +180,10 @@ pub fn Space.publish(mut sp: Space, s: Sealed) {
         let _ = sp.live.add(p.at.page.to_u64())
         mark_changed(mut sp, p.at.page)
     }
+    for n in pages_in(s.loaded, .None) {
+        let _ = sp.live.add(n)
+        mark_changed(mut sp, n.to_u32())
+    }
     for r in s.replaced {
         let _ = sp.live.remove(r.page.to_u64())
         mark_changed(mut sp, r.page)
@@ -191,4 +195,5 @@ pub fn Space.publish(mut sp: Space, s: Sealed) {
 /// Forgets a sealed write that was never published. Its pages can be used again.
 pub fn Space.forget(mut sp: Space, s: Sealed) {
     for p in s.pages { free_page(mut sp, p.at.page) }
+    for n in pages_in(s.loaded, .None) { free_page(mut sp, n.to_u32()) }
 }

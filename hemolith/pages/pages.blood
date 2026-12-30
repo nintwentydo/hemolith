@@ -50,6 +50,8 @@ pub enum Error {
     OtherPageSize { found: u32 },
     /// The store's own bytes in a root slot can be at most `SLOT_EXTRA`.
     ExtraTooLong { len: u64 },
+    /// A write was given a tree that was loaded for another one.
+    OtherWritesLoad,
 }
 
 /// A short name for each error that never changes, for programs to look at.
@@ -66,6 +68,7 @@ pub fn Error.code(e: Error) -> str {
         .OtherFormat { .. } => "other_format_version",
         .OtherPageSize { .. } => "other_page_size",
         .ExtraTooLong { .. } => "root_extra_too_long",
+        .OtherWritesLoad => "loaded_for_another_write",
     }
 }
 
@@ -87,6 +90,7 @@ impl Show for Error {
             .OtherFormat { found } => s.push("this file is in format $found, and this version of Hemolith reads format $FORMAT"),
             .OtherPageSize { found } => s.push("this file has pages of $found bytes, and this version of Hemolith uses $PAGE"),
             .ExtraTooLong { len } => s.push("a root slot was given $len extra bytes, and has room for $SLOT_EXTRA"),
+            .OtherWritesLoad => s.push("this tree was loaded for another write"),
         }
     }
 }

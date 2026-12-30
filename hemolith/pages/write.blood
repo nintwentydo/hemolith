@@ -22,6 +22,8 @@ pub struct Write<S> {
     priv stopped: bool,
     /// Whether any long values are still in drafts.
     priv made_long: bool,
+    /// The pages of trees that were loaded for this write.
+    priv loaded: Bits,
     // What's below only matters during one call. It's kept so that calls don't have to allocate.
     priv path: Vec<Step>,
     priv run: Run,
@@ -52,6 +54,8 @@ pub struct Sealed {
     /// Every new page, with its final number and checksum. Pages come before the ones that point at them.
     pub pages: Vec<NewPage>,
     pub replaced: Vec<Replaced>,
+    /// The pages of loaded trees. Those aren't in `pages`, because the loader already gave them out.
+    priv loaded: Bits,
 }
 
 pub struct NewPage { pub at: PageRef, pub words: PageWords }
@@ -60,7 +64,7 @@ pub struct NewPage { pub at: PageRef, pub words: PageWords }
 pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> Write<S> {
     Write {
         s, number, drafts: [], spare: [], replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
-        stopped: false, made_long: false, path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
+        stopped: false, made_long: false, loaded: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
     }
 }
 
@@ -171,7 +175,7 @@ priv fn copy_page<S: PageReader + std.Copy>(mut w: Write<S>, at: PageRef, level:
     let p = Plain { bytes }
     let born = p.u64(8) ?? std.u64.MAX
     let right = if head_of(p) is .Some(h) { h.level == level } else { false }
-    if !ok || !right || born >= w.number { fail damaged(at.page) }
+    if !ok || !right || born > w.number { fail damaged(at.page) }
     bytes.put_u64_le(8, w.number)
     w.drafts[d.to_u64()].bytes = bytes
     let_go(mut w, at, born)
@@ -420,6 +424,10 @@ priv fn let_go_long<S: PageReader + std.Copy>(mut w: Write<S>, d: u32, i: u64) n
     let .Some(e) = entry_of(p, h, i) else { fail damaged(w.drafts[d.to_u64()].was) }
     if !e.long { return }
     let .Some(v) = long_at(p, e.val) else { fail damaged(w.drafts[d.to_u64()].was) }
+    let_go_value(mut w, v)?
+}
+
+priv fn let_go_value<S: PageReader + std.Copy>(mut w: Write<S>, v: LongValue) needs { std.sys.Fs } fails { Error } {
     if v.len > PER_PIECE {
         let pieces: Vec<u8> = []
         list_pieces(source_of(w), v, mut pieces)?
@@ -489,7 +497,7 @@ priv fn join<S: PageReader + std.Copy>(mut w: Write<S>, k: u64, level: u8) -> Op
             .Bad => fail damaged(source_of(w).name(at)),
             .TooBig => continue,
             .Took { born } => {
-                if at.page != 0 && born >= w.number { fail damaged(at.page) }
+                if at.page != 0 && born > w.number { fail damaged(at.page) }
                 let run = std.mem.replace(mut w.run, Run.new())
                 run.clear()
                 if !right { run.append(w.other) }
@@ -557,19 +565,23 @@ priv fn only_child<P: Raw>(p: P, level: u8) -> Option<Only> {
 
 /// Finishes the write: its pages get numbers from `space` and their checksums, and nothing about them changes after this.
 ///
-/// If it fails, `space` is as it was and the write is gone. Afterwards, call `space.publish` when readers may see it, or
+/// If it fails, `space` is as it was, the write is gone, and so are any trees that were loaded for it. Afterwards, call `space.publish` when readers may see it, or
 /// `space.forget` if they never will.
 pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
-    if w.stopped { fail Error.WriteStopped }
+    if w.stopped { w.abandon(mut space); fail Error.WriteStopped }
     let done = Vec.filled<PageRef>(w.drafts.len(), private(0))
     let pages: Vec<NewPage> = []
     let names = try {
         finish_drafts(mut w, mut space, mut done, mut pages)?
         name_trees(mut w, mut space, mut done, mut pages)?
     } catch {
-        e => { for p in pages { free_page(mut space, p.at.page) }; fail e },
+        e => {
+            for p in pages { free_page(mut space, p.at.page) }
+            w.abandon(mut space)
+            fail e
+        },
     }
-    Sealed { number: w.number, names, pages, replaced: std.mem.take(mut w.replaced) }
+    Sealed { number: w.number, names, pages, replaced: std.mem.take(mut w.replaced), loaded: std.mem.replace(mut w.loaded, Bits.new()) }
 }
 
 /// Puts the new roots in the tree of names, and finishes that too.
