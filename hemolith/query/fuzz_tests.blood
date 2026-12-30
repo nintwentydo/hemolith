@@ -38,7 +38,7 @@ priv fn probe(source: [u8]) -> bool {
     }
 }
 
-priv const PIECES: [str; 128] = [
+priv const PIECES: [str; 144] = [
     "select", "from", "where", "having", "and", "or", "is", "not", "null", "true", "false", "as", "distinct", "all", "between", "unique",
     "check", "constraint", "references", "group", "by", "order", "limit", "offset", "asc", "desc", "insert", "into", "set", "update", "delete", "one",
     "create", "alter", "drop", "table", "index", "on", "add", "column", "rename", "to", "type", "with", "data", "inverse", "optional", "default",
@@ -46,13 +46,14 @@ priv const PIECES: [str; 128] = [
     "min", "max", "avg", "list", "exists", "now", "paths", "reachable", "shortest", "cheapest", "join", "in", "like", "union", "case", "values",
     "a", "b", "c", "T", "U", "name", "cost", "_x", "a", "b", "(", ")", "(", ")", "(", ")", ",", ",", ",", ".",
     ".", "*", "*", "+", "-", "-", "/", "=", "=", "!=", "<", "<=", ">", ">=", ";", "|", "$$p", "$$", "0", "1",
-    "2.50", "1e3", "007", "'x'", "''", "'\\x00'", "'2026-12-31'", "é",
+    "named by", "named", "value", "type", "drop", "asc", "desc", "unique (a, b)", "check (a > 0)", "enum ('a')", "add value 'x'", "Status", "optional", "key", "primary", "rename value",
+    "2.50", "1e3", "007", "'x'", "''", "'00'", "'2026-12-31'", "é",
 ]
 
 priv fn random_pieces(mut rng: std.rand.Rng, most: u64) -> str {
     let out: str = ""
     for _ in 0..rng.below(most) + 1 {
-        out.push(PIECES[rng.below(128)])
+        out.push(PIECES[rng.below(PIECES.len())])
         if rng.below(8) > 0 { out.push(" ") }
     }
     out
@@ -79,7 +80,7 @@ test "fuzz: random words and signs" (seed: u64) {
     let accepted: u64 = 0
     for _ in 0..15_000 {
         let some = random_pieces(mut rng, 6)
-        let text = match rng.below(8) {
+        let text = match rng.below(14) {
             0 => some,
             1 => "select a from T where $some",
             2 => "select a from T $some",
@@ -87,6 +88,12 @@ test "fuzz: random words and signs" (seed: u64) {
             4 => "alter table T $some",
             5 => "update $some where true",
             6 => "select list(a $some) from T",
+            7 => "create type $some",
+            8 => "alter type T $some",
+            9 => "drop $some",
+            10 => "create table T (a $some)",
+            11 => "create index on T ($some)",
+            12 => "alter table T alter column a $some",
             _ => "select $some from T",
         }
         if probe(text) { accepted += 1 }
@@ -121,12 +128,12 @@ priv fn damaged(mut rng: std.rand.Rng, text: [u8], other: [u8]) -> Vec<u8> {
             },
             3 => {
                 next.push(' ')
-                next.push_bytes(PIECES[rng.below(128)])
+                next.push_bytes(PIECES[rng.below(PIECES.len())])
                 next.push(' ')
             },
             4 => {
                 next.push(' ')
-                next.push_bytes(PIECES[rng.below(128)])
+                next.push_bytes(PIECES[rng.below(PIECES.len())])
                 next.push(' ')
                 end = at
             },

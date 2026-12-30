@@ -27,13 +27,15 @@ pub struct InTheWay {
 @derive(Eq, Show)
 pub enum Error.Kind {
     // Names.
-    UnknownTable, UnknownField, UnknownParam, UnknownConstraint, UnknownIndex, DuplicateName, ReservedName,
+    UnknownTable, UnknownField, UnknownParam, DuplicateName,
     // What goes with what.
-    TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported,
+    TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported, TooDeep,
     // Totals, groups and order.
-    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, BadSort, BadCount,
+    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, MisplacedOrder, BadSort, BadCount,
     // Links and structure.
-    BadEnds, BadCost, BadRule, BadChange, LosesData,
+    BadEnds, BadCost, BadRule, LosesData,
+    /// The structure can't change like that. This is the code from `hemolith.schema`.
+    Structure(str),
     // Only once it runs.
     NeedsValue, IdTaken, IdFixed, NotOne, CheckFailed, UniqueClash, MissingRow, DeleteBlocked, KeyTooLong,
     NumberOverflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
@@ -52,29 +54,28 @@ pub fn Error.code(e: Error) -> str {
         .UnknownTable => "unknown_table",
         .UnknownField => "unknown_field",
         .UnknownParam => "unknown_param",
-        .UnknownConstraint => "unknown_constraint",
-        .UnknownIndex => "unknown_index",
         .DuplicateName => "duplicate_name",
-        .ReservedName => "reserved_name",
         .TypeMismatch => "type_mismatch",
         .BadValue => "bad_value",
         .ManyRows => "many_rows",
         .WholeRow => "whole_row",
         .SameBothSides => "same_both_sides",
         .Unsupported => "unsupported",
+        .TooDeep => "too_deep",
         .MisplacedTotal => "misplaced_total",
         .NotFixed => "not_fixed",
         .HavingNeedsGroup => "having_needs_group",
         .Repeats => "repeats",
         .CountRow => "count_row",
         .DistinctOrder => "distinct_order",
+        .MisplacedOrder => "misplaced_order",
         .BadSort => "bad_sort",
         .BadCount => "bad_count",
         .BadEnds => "bad_ends",
         .BadCost => "bad_cost",
         .BadRule => "bad_rule",
-        .BadChange => "bad_change",
         .LosesData => "loses_data",
+        .Structure(code) => code.clone(),
         .NeedsValue => "needs_value",
         .IdTaken => "id_taken",
         .IdFixed => "id_fixed",

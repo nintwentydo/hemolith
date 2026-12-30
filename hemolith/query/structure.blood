@@ -1,9 +1,10 @@
 namespace hemolith.query
 
-/// `create table` or `create index`.
+/// `create table`, `create index` or `create type`.
 priv fn create(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
     if eat_word(mut p, .Index) { return create_index(mut p)? }
+    if eat_word(mut p, .Type) { return create_type(mut p)? }
     if !at_word(p, .Table) { fail bad_create(mut p) }
     p.at += 1
     if starts_if_exists(p) { fail no_if_exists(mut p) }
@@ -13,14 +14,24 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     let start = begin_structure(mut p)
     let fields: Vec<Field> = Vec.with_capacity(8)
     let rules: Vec<Rule> = []
+    let checks: Vec<Rule> = []
     let ends: Option<Ends> = .None
+    let named_by: Option<Name> = .None
     if at_kind(p, .Close) { fail no_fields(mut p, own_name) }
     while true {
         match peek(p).word {
-            .Unique | .Check | .Constraint => rules.push(table_rule(mut p)?),
+            .Unique | .Check | .Constraint => {
+                let rule = table_rule(mut p)?
+                if rule is .Unique { .. } { rules.push(move rule) } else { checks.push(move rule) }
+            },
             .From | .Between => {
                 if ends.is_some() { fail second_ends(mut p) }
-                ends = .Some(table_ends(mut p)?)
+                ends = .Some(named_ends(mut p)?)
+            },
+            // A field can still be called `named`, because no type can be called `by`.
+            .Named if look(p, 1).word == .By => {
+                if named_by.is_some() { fail second_named_by(mut p) }
+                named_by = .Some(named_by_field(mut p)?)
             },
             _ => {
                 if starts_key(p) { fail no_key(mut p) }
@@ -32,19 +43,19 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     if !at_kind(p, .Close) { fail after_line(mut p) }
     close_bracket(mut p, "a comma or )")?
     if fields.is_empty() { fail no_fields(mut p, own_name) }
+    for check in move checks { rules.push(move check) }
     settle(mut p, start, mut fields, mut rules)?
-    let table = CreateTable { name: own_name, fields, rules, ends }
+    let table = CreateTable { name: own_name, fields, rules, ends, named_by }
     check_declared(mut p, table)?
     .CreateTable(table)
 }
 
-/// Refuses a field declared twice, and a rule or an end that names a field this command doesn't
-/// declare. Both sort the names, so a table with thousands of fields isn't slow to check.
+/// Refuses a field declared twice, and any line that names a field this command doesn't declare. Both sort the names, so a table with thousands of fields isn't slow to check.
 priv fn check_declared(mut p: Parser, table: CreateTable) -> () fails { Stop } {
     let labels = labels_for(table.fields.len())
     for i in 0..table.fields.len() { add_label(mut labels, table.fields[i].name.text) }
     if first_repeat(labels) is .Some(at) { fail field_twice(mut p, table.fields[at].name) }
-    if table.rules.is_empty() && table.ends.is_none() { return }
+    if table.rules.is_empty() && table.ends.is_none() && table.named_by.is_none() { return }
     let order = sorted_labels(labels)
     for i in 0..table.rules.len() {
         if table.rules[i] is .Unique { fields, .. } {
@@ -58,12 +69,15 @@ priv fn check_declared(mut p: Parser, table: CreateTable) -> () fails { Stop } {
         if !has_label(labels, order, a.text) { fail undeclared(mut p, table.name, a) }
         if !has_label(labels, order, b.text) { fail undeclared(mut p, table.name, b) }
     }
+    if table.named_by is .Some(field) {
+        if !has_label(labels, order, field.text) { fail undeclared(mut p, table.name, field) }
+    }
 }
 
 priv fn end_names(ends: Ends) -> (Name, Name) {
     match ends {
         .From { start, end } => (start.clone(), end.clone()),
-        .Between { a, b } => (a.clone(), b.clone()),
+        .Between { a, b, .. } => (a.clone(), b.clone()),
     }
 }
 
@@ -126,7 +140,9 @@ priv fn field_line(mut p: Parser) -> Field fails { Stop } {
             _ => fail bad_option(mut p, is_reference),
         }
     }
-    if rule is .Some(.SetNull) && !field.optional { fail clear_needs_optional(mut p, rule_span) }
+    // If the request stops inside the brackets, `optional` could still have been coming.
+    let is_whole = !at_end(p) || p.brackets.is_empty()
+    if rule is .Some(.SetNull) && !field.optional && is_whole { fail clear_needs_optional(mut p, rule_span) }
     field.kind = if value is .Some(_) { .Value(move value ?? .Int) } else { .Reference { tables, inverse, on_delete: rule ?? .Restrict } }
     field
 }
@@ -163,7 +179,7 @@ priv fn check_after(mut p: Parser, move constraint: Option<Name>) -> Check fails
     Check { name: constraint, condition }
 }
 
-/// Any type but a reference.
+/// Any type but a reference. A word that isn't one of our types is the name of somebody else's.
 priv fn value_type(mut p: Parser) -> ValueType fails { Stop } {
     let token = peek(p)
     let found: ValueType = match token.word {
@@ -184,11 +200,27 @@ priv fn value_type(mut p: Parser) -> ValueType fails { Stop } {
             p.at += 1
             return .Enum(enum_values(mut p)?)
         },
-        _ => fail bad_type(mut p),
+        _ => {
+            if !at_name(p) || !can_name_type(p, token) { fail bad_type(mut p) }
+            let own = table_name(mut p, "a type")?
+            if at_kind(p, .Open) { fail named_type_takes_nothing(mut p) }
+            return .Named(own)
+        },
     }
     p.at += 1
     if at_kind(p, .Open) { fail type_takes_no_size(mut p, token) }
     found
+}
+
+/// Whether this can be the name of a type somebody makes. See [[is_type_word]].
+priv fn can_name_type(p: Parser, token: Token) -> bool {
+    !is_type_word(token.word) && !is_other_type(token_text(p, token))
+}
+
+/// The name of a type that's about to be made, or a new name for one.
+priv fn new_type_name(mut p: Parser, what: str) -> Name fails { Stop } {
+    if at_name(p) && !can_name_type(p, peek(p)) { fail bad_type_name(mut p) }
+    table_name(mut p, what)?
 }
 
 /// `(n)`, after `decimal`.
@@ -213,17 +245,21 @@ priv fn enum_values(mut p: Parser) -> Vec<EnumValue> fails { Stop } {
     let values: Vec<EnumValue> = Vec.with_capacity(4)
     let labels = labels_for(4)
     while true {
-        let token = peek(p)
-        if token.kind != .Text { fail bad_enum_value(mut p) }
-        p.at += 1
-        let text = unquote(p, token)
-        add_label(mut labels, text)
-        values.push(EnumValue { text, span: span_of(token) })
+        let value = enum_value(mut p)?
+        add_label(mut labels, value.text)
+        values.push(move value)
         if !eat(mut p, .Comma) { break }
     }
     close_bracket(mut p, "a comma or )")?
     if first_repeat(labels) is .Some(at) { fail value_twice(mut p, values[at].span) }
     values
+}
+
+priv fn enum_value(mut p: Parser) -> EnumValue fails { Stop } {
+    let token = peek(p)
+    if token.kind != .Text { fail bad_enum_value(mut p) }
+    p.at += 1
+    EnumValue { text: unquote(p, token), span: span_of(token) }
 }
 
 /// `[constraint name] unique (a, b)` or `[constraint name] check (condition)`, on its own line.
@@ -232,23 +268,21 @@ priv fn table_rule(mut p: Parser) -> Rule fails { Stop } {
     if at_word(p, .Check) { return .Check(check_after(mut p, move constraint)?) }
     if starts_key(p) { fail no_key(mut p) }
     need_unique(mut p)?
-    let fields = name_list(mut p, false)?
-    .Unique { name: constraint, fields }
+    .Unique { name: constraint, fields: name_list(mut p)? }
 }
 
 priv fn need_unique(mut p: Parser) -> () fails { Stop } {
     if !eat_word(mut p, .Unique) { fail unexpected(mut p, "unique or check", [.Unique, .Check]) }
 }
 
-/// `(a, b)`, with no name twice. It belongs to an index or to a `unique` rule.
-priv fn name_list(mut p: Parser, is_index: bool) -> Vec<Name> fails { Stop } {
-    open_bracket(mut p, if is_index { "the table" } else { "unique" })?
+/// `(a, b)` after `unique`, with no name twice.
+priv fn name_list(mut p: Parser) -> Vec<Name> fails { Stop } {
+    open_bracket(mut p, "unique")?
     let names: Vec<Name> = Vec.with_capacity(2)
     while true {
         names.push(name(mut p, "the name of a field")?)
         if !eat(mut p, .Comma) { break }
     }
-    if is_index && !at_kind(p, .Close) { fail bad_index_field(mut p) }
     close_bracket(mut p, "a comma or )")?
     if repeated_name(names) is .Some(at) { fail name_twice(mut p, names[at], "This list already has") }
     names
@@ -261,17 +295,60 @@ priv fn repeated_name(names: Vec<Name>) -> Option<u64> {
     first_repeat(labels)
 }
 
-/// `from a to b` or `between a and b`.
+/// `from a to b` or `between a and b`. What the pair is called comes after, in [[pair_inverse]].
 priv fn table_ends(mut p: Parser) -> Ends fails { Stop } {
     let one_way = advance(mut p).word == .From
     let first = name(mut p, "the name of the field at one end")?
     if one_way { need_word(mut p, .To)? } else { need_word(mut p, .And)? }
     let second = name(mut p, "the name of the field at the other end")?
     if first == second { fail same_ends(mut p, second) }
-    if one_way { .From { start: first, end: second } } else { .Between { a: first, b: second } }
+    if one_way { .From { start: first, end: second } } else { .Between { a: first, b: second, inverse: .None } }
 }
 
-/// `[name] on Table (a, b)`, after `create index`. The index can't be called `concurrently`.
+/// `from a to b`, or `between a and b` and perhaps `inverse friends`.
+priv fn named_ends(mut p: Parser) -> Ends fails { Stop } {
+    let ends = table_ends(mut p)?
+    if ends is .Between { a, b, .. } {
+        if at_word(p, .Inverse) { return .Between { a: a.clone(), b: b.clone(), inverse: .Some(pair_inverse(mut p)?) } }
+    }
+    ends
+}
+
+/// `inverse friends`, from the `inverse`.
+priv fn pair_inverse(mut p: Parser) -> Name fails { Stop } {
+    p.at += 1
+    name(mut p, "a name for the other end")?
+}
+
+/// `named by f`, from the `named`.
+priv fn named_by_field(mut p: Parser) -> Name fails { Stop } {
+    p.at += 1
+    need_word(mut p, .By)?
+    name(mut p, "the name of a field")?
+}
+
+/// `Table (a, b desc)`, after `on`. No field twice, even if it runs the other way.
+priv fn indexed(mut p: Parser) -> (Name, Vec<IndexField>) fails { Stop } {
+    let table = table_name(mut p, "the name of a table")?
+    if !at_kind(p, .Open) { fail index_needs_fields(mut p, table) }
+    open_bracket(mut p, "")?
+    let fields: Vec<IndexField> = Vec.with_capacity(2)
+    while true {
+        let field = name(mut p, "the name of a field")?
+        let descending = eat_word(mut p, .Desc)
+        if !descending { let _ = eat_word(mut p, .Asc) }
+        fields.push(IndexField { name: field, descending })
+        if !eat(mut p, .Comma) { break }
+    }
+    if !at_kind(p, .Close) { fail bad_index_field(mut p) }
+    close_bracket(mut p, "a comma or )")?
+    let labels = labels_for(fields.len())
+    for i in 0..fields.len() { add_label(mut labels, fields[i].name.text) }
+    if first_repeat(labels) is .Some(at) { fail name_twice(mut p, fields[at].name, "This index already has") }
+    (table, fields)
+}
+
+/// `[name] on Table (a, b desc)`, after `create index`. The index can't be called `concurrently`.
 priv fn create_index(mut p: Parser) -> Statement fails { Stop } {
     if starts_if_exists(p) { fail no_if_exists(mut p) }
     // The one word that isn't reserved and still can't be a name here. Someone who knows Postgres
@@ -282,24 +359,45 @@ priv fn create_index(mut p: Parser) -> Statement fails { Stop } {
     let unnamed = at_word(p, .On) && !(look(p, 1).word == .On && look(p, 2).kind != .Open)
     let own_name: Option<Name> = if unnamed { .None } else { .Some(name(mut p, "the name of the index")?) }
     need_word(mut p, .On)?
-    let table = table_name(mut p, "the name of a table")?
-    if !at_kind(p, .Open) { fail index_needs_fields(mut p, table) }
-    let fields = name_list(mut p, true)?
+    let (table, fields) = indexed(mut p)?
     if !at_end(p) { fail after_index(mut p) }
     .CreateIndex { name: own_name, table, fields }
 }
 
-/// `drop table` or `drop index`.
+/// `Name as enum ('a', 'b')`, after `create type`.
+priv fn create_type(mut p: Parser) -> Statement fails { Stop } {
+    if starts_if_exists(p) { fail no_if_exists(mut p) }
+    let own_name = new_type_name(mut p, "the name of the new type")?
+    need_word(mut p, .As)?
+    need_word(mut p, .Enum)?
+    let values = enum_values(mut p)?
+    if !at_end(p) { fail unexpected(mut p, "; or the end of the request", []) }
+    .CreateType { name: own_name, values }
+}
+
+/// `drop table`, `drop index` or `drop type`.
 priv fn drop_statement(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
-    let is_table = at_word(p, .Table)
-    if !is_table && !at_word(p, .Index) { fail bad_drop(mut p) }
+    let kind = peek(p).word
+    if !(kind is .Table | .Index | .Type) { fail bad_drop(mut p) }
     p.at += 1
     if starts_if_exists(p) { fail no_if_exists(mut p) }
-    let old = if is_table { table_name(mut p, "the name of the table")? } else { name(mut p, "the name of the index")? }
-    let with_data = is_table && with_data_next(mut p)?
+    let gone: Statement = match kind {
+        .Table => {
+            let table = table_name(mut p, "the name of the table")?
+            .DropTable { table, with_data: with_data_next(mut p)? }
+        },
+        .Type => .DropType { name: table_name(mut p, "the name of the type")? },
+        // An index can be called `on`. Then nothing comes after its name.
+        _ if at_word(p, .On) && !(look(p, 1).kind is .End | .Semicolon) => {
+            p.at += 1
+            let (table, fields) = indexed(mut p)?
+            .DropIndex(.On { table, fields })
+        },
+        _ => .DropIndex(.Named(name(mut p, "the name of the index")?)),
+    }
     if !at_end(p) { fail after_drop(mut p) }
-    if is_table { .DropTable { table: old, with_data } } else { .DropIndex { name: old } }
+    gone
 }
 
 /// `[with data]`.
@@ -309,10 +407,40 @@ priv fn with_data_next(mut p: Parser) -> bool fails { Stop } {
     true
 }
 
-/// `alter table T change, change`.
+/// `alter type T change`.
+priv fn alter_type(mut p: Parser) -> Statement fails { Stop } {
+    if starts_if_exists(p) { fail no_if_exists(mut p) }
+    let own_name = table_name(mut p, "the name of a type")?
+    let change: TypeChange = match peek(p).word {
+        .Rename if look(p, 1).word == .To => {
+            p.at += 2
+            .Rename(new_type_name(mut p, "the new name of the type")?)
+        },
+        .Add | .Rename | .Drop => .Value(value_change(mut p, "to or value")?),
+        _ => fail unexpected(mut p, "add value, rename or drop value", [.Add, .Rename, .Drop]),
+    }
+    if !at_end(p) { fail after_type_change(mut p) }
+    .AlterType { name: own_name, change }
+}
+
+/// `add value 'c'`, `rename value 'a' to 'b'` or `drop value 'c'`, from the first word. `renames`
+/// says what can come after `rename`.
+priv fn value_change(mut p: Parser, renames: str) -> ValueChange fails { Stop } {
+    let verb = advance(mut p).word
+    if !eat_word(mut p, .Value) { fail unexpected(mut p, if verb == .Rename { renames } else { "value" }, [.Value]) }
+    if starts_if_exists(p) { fail no_if_exists(mut p) }
+    let value = enum_value(mut p)?
+    if verb == .Add { return .Add(value) }
+    if verb == .Drop { return .Drop(value) }
+    need_word(mut p, .To)?
+    .Rename { from: value, to: enum_value(mut p)? }
+}
+
+/// `alter table T change, change`, or `alter type`.
 priv fn alter(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
-    if !eat_word(mut p, .Table) { fail unexpected(mut p, "table", [.Table]) }
+    if eat_word(mut p, .Type) { return alter_type(mut p)? }
+    if !eat_word(mut p, .Table) { fail unexpected(mut p, "table or type", [.Table, .Type]) }
     if starts_if_exists(p) { fail no_if_exists(mut p) }
     let table = table_name(mut p, "the name of a table")?
     let changes: Vec<Change> = Vec.with_capacity(1)
@@ -349,6 +477,11 @@ priv fn change(mut p: Parser) -> Change fails { Stop } {
             let column = name(mut p, "the name of a field")?
             column_change(mut p, move column)?
         },
+        .Set => {
+            p.at += 1
+            if !at_word(p, .Inverse) { fail unexpected(mut p, "inverse", [.Inverse]) }
+            .SetPairInverse(pair_inverse(mut p)?)
+        },
         _ => fail bad_change(mut p),
     }
 }
@@ -357,7 +490,8 @@ priv fn add_change(mut p: Parser) -> Change fails { Stop } {
     match peek(p).word {
         .Column => {
             p.at += 1
-            if starts_if_exists(p) { fail no_if_exists(mut p) }
+            // Only `if not exists`, because `if exists` could be a field and its type.
+            if starts_if_exists(p) && look(p, 1).word == .Not { fail no_if_exists(mut p) }
             let start = begin_structure(mut p)
             let fields: Vec<Field> = [field_line(mut p)?]
             settle(mut p, start, mut fields, mut [])?
@@ -365,7 +499,8 @@ priv fn add_change(mut p: Parser) -> Change fails { Stop } {
             .AddColumn(fields.remove(0) catch { std.NotFound => fail Stop.Refused })
         },
         .Unique | .Check | .Constraint => .AddRule(table_rule(mut p)?),
-        .From | .Between => .AddEnds(table_ends(mut p)?),
+        .From | .Between => .AddEnds(named_ends(mut p)?),
+        .Named => .AddNamedBy(named_by_field(mut p)?),
         _ => {
             if starts_key(p) { fail no_key(mut p) }
             fail bad_add(mut p)
@@ -386,8 +521,18 @@ priv fn drop_change(mut p: Parser) -> Change fails { Stop } {
             p.at += 1
             .DropConstraint(name(mut p, "the name of the constraint")?)
         },
+        .Unique => {
+            p.at += 1
+            .DropUnique(name_list(mut p)?)
+        },
+        .Check => .DropCheck(check_after(mut p, .None)?.condition),
         .From | .Between => .DropEnds(table_ends(mut p)?),
-        _ => fail unexpected(mut p, "column, constraint, from or between", [.Column, .Constraint, .From, .Between]),
+        .Named => .DropNamedBy(named_by_field(mut p)?),
+        .Inverse => {
+            p.at += 1
+            .DropPairInverse
+        },
+        _ => fail unexpected(mut p, "column, constraint, unique, check, from, between, inverse or named by", [.Column, .Constraint, .Unique, .Check, .From, .Between, .Inverse, .Named]),
     }
 }
 
@@ -418,13 +563,19 @@ priv fn column_change(mut p: Parser, move column: Name) -> Change fails { Stop }
                 _ => fail bad_column_set(mut p),
             }
         },
+        .Add => .ChangeValue { column, change: value_change(mut p, "value")? },
+        .Rename => {
+            if look(p, 1).word == .To { fail not_a_rename(mut p) }
+            .ChangeValue { column, change: value_change(mut p, "value")? }
+        },
         .Drop => {
+            if look(p, 1).word == .Value { return .ChangeValue { column, change: value_change(mut p, "value")? } }
             p.at += 1
             if eat_word(mut p, .Default) { return .DropDefault(column) }
             if eat_word(mut p, .Optional) { return .DropOptional(column) }
             if eat_word(mut p, .Inverse) { return .DropInverse(column) }
             fail bad_column_drop(mut p)
         },
-        _ => fail unexpected(mut p, "type, set or drop", [.Type, .Set, .Drop]),
+        _ => fail unexpected(mut p, "type, set, drop, add value or rename value", [.Type, .Set, .Drop, .Add, .Rename]),
     }
 }

@@ -4,6 +4,8 @@ namespace hemolith.query
 /// records what's wrong and fails. After a failure nothing in it is used except the report.
 priv struct Parser {
     source: view str,
+    /// Whether only `create`, `alter` and `drop` can be here, as in [[parse_structure]].
+    structure_only: bool,
     tokens: Vec<Token>,
     /// The next token. It never goes past the last one, which is `End`.
     at: u64,
@@ -89,7 +91,7 @@ priv fn name(mut p: Parser, what: str) -> Name fails { Stop } {
     Name { text: token_text(p, token).to_owned(), span: span_of(token) }
 }
 
-/// Reads the name of a table. There are no schemas, so it never has a dot.
+/// Reads the name of a table or a type. There are no schemas, so it never has a dot.
 priv fn table_name(mut p: Parser, what: str) -> Name fails { Stop } {
     let found = name(mut p, what)?
     if at_kind(p, .Dot) { fail no_schema(mut p, found) }
@@ -145,7 +147,7 @@ priv fn leave(mut p: Parser) { p.nesting -= 1 }
 
 /// Reads every statement up to the end of the request.
 priv fn statements(mut p: Parser) -> () fails { Stop } {
-    if at_kind(p, .End) {
+    if at_kind(p, .End) && !p.structure_only {
         fail stop(mut p, .EmptyRequest, Span { start: 0, end: 0 }, "There's nothing here. Write a statement, such as select name from Warehouse.", .None)
     }
     while !at_kind(p, .End) {
@@ -160,13 +162,20 @@ priv fn statements(mut p: Parser) -> () fails { Stop } {
 
 priv fn statement(mut p: Parser) -> Statement fails { Stop } {
     match peek(p).word {
+        .Create | .Alter | .Drop => structure_statement(mut p)?,
+        _ if p.structure_only => fail not_structure(mut p),
         .Select => .Select(select(mut p)?),
         .Insert => insert(mut p)?,
         .Update => update(mut p)?,
         .Delete => delete(mut p)?,
+        _ => fail bad_start(mut p),
+    }
+}
+
+priv fn structure_statement(mut p: Parser) -> Statement fails { Stop } {
+    match peek(p).word {
         .Create => create(mut p)?,
         .Alter => alter(mut p)?,
-        .Drop => drop_statement(mut p)?,
-        _ => fail bad_start(mut p),
+        _ => drop_statement(mut p)?,
     }
 }

@@ -152,7 +152,7 @@ not_supported	select ‹B'0101'› from T
 not_supported	select ‹X'zzzz'› from T	
 not_supported	select ‹X'a''b'› from T	
 expected	select a‹'b'› from T	
-not_supported	select ‹X'00ff'› from T	bytes '\x00ff'
+not_supported	select ‹X'00ff'› from T	bytes '00ff'
 not_supported	select ‹$$›a$$ from T	
 not_supported	select ‹$a$› from T	
 
@@ -415,8 +415,13 @@ bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T
 bad_timestamp	select timestamp ‹'2026-12-31T99:99Z'› from T	
 bad_timestamp	select timestamp ‹'0001-01-01T00:00:00+11'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31'› from T	
-bad_bytes	select bytes ‹'00ff'› from T	'\x00ff'
-bad_bytes	select bytes ‹'\x0'› from T		odd number
+bad_bytes	select bytes ‹'\x00ff'› from T	'00ff'	no \x
+bad_bytes	select bytes ‹'\x'› from T	''
+bad_bytes	select bytes ‹'\X00'› from T	'00'
+bad_bytes	select bytes ‹'0x00ff'› from T	'00ff'
+bad_bytes	select bytes ‹'0x'› from T	''
+bad_bytes	select bytes ‹'\x0'› from T	
+bad_bytes	select bytes ‹'00 ff'› from T	
 bad_bytes	select bytes ‹'0'› from T		odd number
 bad_bytes	select bytes ‹'\xzz'› from T	
 bad_bytes	select bytes ‹'hello'› from T	
@@ -433,6 +438,12 @@ undeclared_field	create table T (a int, unique (‹b›))
 undeclared_field	create table T (a int, from a to ‹b›)	
 undeclared_field	create table T (a int, from ‹b› to a)	
 undeclared_field	create table T (a int, between ‹b› and a)	
+expected	create table T (a references T, b references T, between a and b inverse‹)›	
+expected	create table T (a references T, b references T, from a to b ‹inverse› c)	
+reserved_word	create table T (a references T, b references T, between a and b inverse ‹is›)	
+expected	alter table T drop between a and b ‹inverse› friends	
+expected	alter table T set ‹optional›	
+expected	alter table T set ‹inverse›	
 duplicate_name	create table T (a int, b int, from a to ‹a›)	
 duplicate_name	create table T (a int, b int, from a to b, ‹between› a and b)	
 duplicate_name	create table T (a int, unique (a, ‹a›))	
@@ -479,10 +490,6 @@ unknown_type	create table T (a ‹jsonb›)	json
 unknown_type	create table T (a ‹timestamptz›)	timestamp
 unknown_type	create table T (a ‹uuid›)	references ...
 unknown_type	create table T (a ‹string›)	text
-unknown_type	create table T (a ‹boolaen›)	boolean
-unknown_type	create table T (a ‹Customer›)	references Customer
-unknown_type	create table T (a ‹frobnitz›)	
-unknown_type	create table T (a ‹FROBNITZ›)	
 unknown_type	create table T (‹a›, b int)	a ...
 unknown_type	create table T (a ‹decimal›)	decimal(...)
 unknown_type	create table T (a decimal(‹29›))	
@@ -512,6 +519,7 @@ not_supported	drop table ‹if exists› T
 not_supported	alter table ‹if exists› T drop column a	
 not_supported	create index ‹if not exists› x on T (a)	
 not_supported	alter table T add column ‹if not exists› a int	
+not_supported	alter table T add column ‹if exists› a int	
 not_supported	alter table T add ‹if not exists› a int	
 not_supported	alter table T drop column ‹if exists› a	
 expected	alter ‹view› T add column a int	
@@ -527,14 +535,17 @@ expected	alter table T alter ‹a› type int
 not_supported	create ‹unique index› x on T (a)	alter table ... add unique (...)
 not_supported	create index ‹concurrently› x on T (a)	
 not_supported	create index ‹concurrently› on T (a)	
-not_supported	create index on T (a ‹desc›)	
-not_supported	create index on T (a ‹asc›, b)	(take it out)
 not_supported	create index on T (a) ‹where› b	
 not_supported	create index on T (‹lower›(a))	
 not_supported	create index on on ‹using btree› (a)	(take it out)
 not_supported	create index on T ‹using gin› (a)	
-not_supported	create table T (a int, ‹index› (a))	
-not_supported	create table T (a int, ‹key› by_a (a))	
+not_supported	create table T (a int, ‹index› (a))		After this command, write create index on T (a).
+not_supported	drop index x; create table Order (a int, ‹index› by_a (a, b desc))		create index by_a on Order (a, b desc).
+not_supported	create table T (create table optional, ‹index› (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (lower(a)))		create index on T (...).
+not_supported	create table T (a int, ‹index› (a), b int, index (b))		create index on T (a).
+not_supported	alter table T add column ‹index› (a)		create index on T (a).
+not_supported	create table T (a int, ‹key› by_a (a))		create index by_a on T (a).
 not_supported	create index x on T ‹using btree› (a)	(take it out)
 not_supported	create table T ‹as› select a from U	
 not_supported	drop table T ‹cascade›	
@@ -551,3 +562,92 @@ not_supported	alter table T ‹modify› a type text	alter column
 not_supported	alter table T ‹change› a b text	
 not_supported	alter table T alter column a ‹set data type› text	type
 misspelt_keyword	create table T (a int ‹optinal›)	optional
+
+-- Types and the names they can have
+unknown_type	create table T (‹a› optional)	a ...	needs a type
+unknown_type	create table T (‹a› default 1)	a ...	needs a type
+unknown_type	create table T (‹a› unique)	a ...	needs a type
+unknown_type	create table T (‹a› constraint c unique)	a ...	needs a type
+unknown_type	create table T (‹a› check (a > 1))	a ...	needs a type
+unknown_type	create table T (‹a› not null)	a ...	needs a type
+unknown_type	create table T (‹a› null)	a ...	needs a type
+unknown_type	create table T (‹a› inverse b)	a ...	needs a type
+unknown_type	create table T (‹a› on delete cascade)	a ...	needs a type
+unknown_type	create table T (b int, ‹a› by)	a ...	needs a type
+unknown_type	alter table T add column ‹a›, drop column b	a ...	needs a type
+unknown_type	alter table T alter column a ‹type›, drop column b	type ...	new type for a
+unknown_type	alter table T alter column a ‹type› optional	type ...	new type for a
+not_supported	create table T (a ‹primary key›)	unique
+not_supported	create table T (‹primary key›)	
+not_supported	alter table T add column ‹primary key›	
+unknown_type	create table T (a ‹decimall›(2))	decimal
+unknown_type	create table T (a ‹enm› ('a', 'b'))	enum
+unknown_type	create table T (a Status‹(5)›)		has nothing in brackets
+not_supported	create table T (a ‹public.Status›)	Status
+not_supported	create table T (a ‹sales.Status›)	
+wrong_quotes	create table T (a ‹"Status"›)	Status
+unknown_type	create table T (a ‹'Status'›)	
+unknown_type	create table T (a ‹$b›)	
+unknown_type	alter table T alter column a type ‹integer›	int
+reserved_word	create type ‹text› as enum ('a')		already has a type
+reserved_word	create type ‹TIMESTAMP› as enum ('a')		already has a type
+reserved_word	create type ‹uuid› as enum ('a')		other databases
+reserved_word	create type ‹VarChar› as enum ('a')		other databases
+reserved_word	create type ‹optional› as enum ('a')		create table
+reserved_word	create type ‹by› as enum ('a')		create table
+reserved_word	create type ‹key› as enum ('a')		create table
+reserved_word	create type ‹select› as enum ('a')		keyword
+reserved_word	alter type Status rename to ‹text›		already has a type
+reserved_word	alter type Status rename to ‹serial›		other databases
+reserved_word	alter type Status rename to ‹default›		create table
+expected	create type Status ‹enum› ('a')	
+expected	create type Status as ‹(›a int)	
+misspelt_keyword	create type Status as ‹enmu› ('a')	enum
+expected	create type Status as enum ‹()›	(...)
+duplicate_name	create type Status as enum ('a', ‹'a'›)	
+expected	create type Status as enum (‹a›)	'a'
+not_supported	create type ‹public.Status› as enum ('a')	Status
+not_supported	create type ‹if not exists› Status as enum ('a')	
+not_supported	drop type ‹if exists› Status	
+not_supported	drop type Status ‹cascade›	
+not_supported	drop type Status‹,› State	
+not_supported	alter type ‹if exists› Status add value 'a'	
+not_supported	alter type Status add value ‹if not exists› 'a'	
+not_supported	alter type Status add value 'a' ‹before 'b'›		at the end
+not_supported	alter type Status add value 'a' ‹after 'b'›		at the end
+not_supported	alter table T alter column c add value 'a' ‹after 'b'›		at the end
+not_supported	alter type Status add value 'a'‹,› add value 'b'		one change
+expected	alter type Status add ‹'a'›	
+expected	alter type Status add value ‹a›	'a'
+wrong_quotes	alter type Status add value ‹"a"›	'a'
+expected	alter type Status rename value ‹to› 'b'	
+expected	alter type Status rename ‹'a'› to 'b'	
+expected	alter type Status rename value 'a' ‹'b'›	
+expected	alter type Status rename value 'a' to ‹b›	'b'
+expected	alter type Status ‹set› value 'a'	
+expected	alter table T alter column c ‹value› 'a'	
+expected	alter table T alter column c add ‹'a'›	
+expected	alter table T ‹alter column c rename to› d	rename column c to
+expected	alter table T alter column c drop ‹'a'›	
+
+-- What a row goes by, and dropping what has no name
+duplicate_name	create table T (a int, named by a, ‹named by› a)	
+undeclared_field	create table T (a int, named by ‹b›)	
+expected	create table T (a int ‹named› by a)	, named
+reserved_word	create table T (a int, named by ‹select›)	
+expected	create table T (a int, named by a ‹b›)	
+expected	alter table T add named ‹a›	
+expected	alter table T drop named ‹a›	
+expected	alter table T drop unique ‹a›	
+duplicate_name	alter table T drop unique (a, ‹a›)	
+expected	alter table T drop check ‹a› > 0	
+expected	alter table T drop ‹a›	
+expected	drop index on ‹T›; drop table T	
+duplicate_name	drop index on T (a, ‹a› desc)	
+duplicate_name	create index on T (a, ‹a› desc)	
+expected	create index on T (a desc ‹asc›)	
+expected	create index on T (desc ‹a›)	
+not_supported	create index on T (a desc ‹nulls› last)	
+not_supported	drop index x ‹on T›	(take it out)
+not_supported	drop index on ‹public.T› (a)	T
+not_supported	drop index on T (a) ‹cascade›	

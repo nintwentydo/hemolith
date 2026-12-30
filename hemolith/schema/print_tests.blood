@@ -47,7 +47,7 @@ priv fn everything() -> Schema fails { Error } {
             with_default("l", .Int, .Int(-9_223_372_036_854_775_808)),
         ]),
         table("Knows", [field("a", .Reference(["Warehouse"])), field("b", .Reference(["Warehouse"]))]),
-        .SetEnds { table: "Knows", ends: .Some(.Between { a: "a", b: "b" }) },
+        .SetEnds { table: "Knows", ends: .Some(.Between { a: "a", b: "b", inverse: .Some("friends") }) },
         .CreateIndex { table: "Shipment", index: NewIndex { name: .Some("latest"), fields: columns.to_vec() } },
         .CreateIndex { table: "Shipment", index: index(["cost"]) },
     ], 0)?.schema
@@ -76,7 +76,7 @@ create table Note (
   a text default 'it''s
 ',
   b boolean default false,
-  c bytes default bytes '\\x00ff',
+  c bytes default bytes '00ff',
   d json default json '{\"it''s\": 1}',
   e float default 0.1e0,
   f float default 5e0,
@@ -90,7 +90,7 @@ create table Note (
 create table Knows (
   a references Warehouse,
   b references Warehouse,
-  between a and b
+  between a and b inverse friends
 );
 create index latest on Shipment (status, made desc);
 create index on Shipment (cost);

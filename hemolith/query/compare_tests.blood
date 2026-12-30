@@ -43,7 +43,7 @@ priv fn unescape(text: str) -> str {
 priv fn holds_up(request: Request) -> bool {
     if real_depth(request) > MAX_DEPTH { return false }
     let report = Report { problem: .None }
-    match try parse_text(print(request), mut report) {
+    match try parse_text(print(request), false, mut report) {
         .Ok(back) => back == request,
         .Err(_) => false,
     }
