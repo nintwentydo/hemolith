@@ -244,8 +244,18 @@ pub fn AnswerWriter.id_in(mut w: AnswerWriter, table: str, id: std.Uuid) fails {
     w.count()?
 }
 
+/// The same, for a row in a table that this login can't see. It says that there's a table, and not which.
+pub fn AnswerWriter.id_in_hidden(mut w: AnswerWriter, id: std.Uuid) fails { Error } {
+    w.check(.Reference)?
+    w.comma()
+    w.out.push_str("{\"table\":null,\"id\":\"")
+    push_uuid(mut w.out, id)
+    w.out.push_str("\"}")
+    w.count()?
+}
+
 /// Any value but an enum's choice or a reference, which need names. Use [[AnswerWriter.choice]],
-/// [[AnswerWriter.id]] or [[AnswerWriter.id_in]] for those.
+/// [[AnswerWriter.id]], [[AnswerWriter.id_in]] or [[AnswerWriter.id_in_hidden]] for those.
 pub fn AnswerWriter.value(mut w: AnswerWriter, v: hemolith.value.Value) fails { Error } {
     match v {
         .Missing => w.missing()?,

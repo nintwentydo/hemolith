@@ -39,6 +39,8 @@ UNSAFE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e
 NASTY = ["", " ", "null", 'a"b', "a,b", "a\nb", "a\r\nb", "\x1b[2J\x1b]0;title\x07", "\x9b31m", "\x7f\x00\x08", "\u202eabc\u202c", "\u2066x\u2069\u200f\u061c",
          "\\", "\\n", "'", "é", "日本語", "👩‍👩‍👧", "\u2028", " both ", "=1+1", "a\tb", "\ufeff"]
 MARKS = b',"settled":false,"maybe_done":false}}'
+ROW_ID = "019b7e00-0000-7000-8000-000000000001"
+
 CHECKS = []
 
 
@@ -145,11 +147,12 @@ def nasty_parameters():
 
 @check
 def json_is_what_the_server_sent(b):
-    for query, parameters in [("rows 3", {}), ("rows 5000", {}), ("lists", {}), ("echo", {"a": {"float": 0.1}, "b": {"decimal": "1.10"}, "c": 2**63 - 1, "d": {"json": {"x": [1, 1.10]}}})]:
+    for query, parameters in [("rows 3", {}), ("rows 5000", {}), ("lists", {}), (f"references {ROW_ID}", {}), ("echo", {"a": {"float": 0.1}, "b": {"decimal": "1.10"}, "c": 2**63 - 1, "d": {"json": {"x": [1, 1.10]}}})]:
         status, body = b.server.client().send(json.dumps({"database": "shop", "query": query, "parameters": parameters}))
         assert status == 200
         code, out, said = b.run("run", f"select {query}", "--format", "json", *[a for k, v in parameters.items() for a in ("--param-json", f"{k}={json.dumps(v)}")])
         assert (code, said) == (0, "") and out == body.decode() + "\n", f"{query} came out differently"
+    assert json.loads(b.run("run", "change 3", "--format", "json")[1]) == {"changed": 3, "complete": True}
     code, out, _ = b.run("run", "select echo", *nasty_parameters(), "--format", "json")
     assert code == 0 and not UNSAFE.search(out) and out.count("\n") == 1
     assert json.loads(out)["rows"] == [NASTY], "text changed on the way"
@@ -193,6 +196,10 @@ def csv_writes_every_type(b):
     code, out, _ = b.run("run", "select lists", "--format", "csv")
     names, values = csv.reader(io.StringIO(out, newline=""))
     assert [json.loads(v) for v in values] == b.server.client().ask("lists")["rows"][0]
+    # The second row is in a table that this login can't see, and that isn't the same as no table.
+    code, out, _ = b.run("run", f"select references {ROW_ID}", "--format", "csv")
+    values = [row[0] for row in csv.reader(io.StringIO(out, newline=""))][1:]
+    assert values == [f'{{"table":"Post","id":"{ROW_ID}"}}', f'{{"table":null,"id":"{ROW_ID}"}}'], f"{values}"
 
 
 @check
@@ -240,15 +247,21 @@ COLUMNS_WITH_ESCAPES = b'{"columns":[{"name":"\\u001b[1mbold\\n","type":"text"}]
 @check
 def a_big_answer_streams(b):
     n = 300_000
-    with open(b.folder / "big.csv", "wb") as out:
-        process = subprocess.Popen([b.tool, "run", f"select rows {n}", "--format", "csv", "--password-file", b.file], env=b.env(), stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-        _, status, used = os.wait4(process.pid, 0)
-        process.returncode = os.waitstatus_to_exitcode(status)
-        process.stderr.close()
-    assert process.returncode == 0
-    with open(b.folder / "big.csv", "rb") as f:
-        assert sum(1 for _ in f) == n + 1
-    assert used.ru_maxrss < 60 * 1024, f"it took {used.ru_maxrss // 1024} MB"
+
+    def one(form):
+        with open(b.folder / f"big.{form}", "wb") as out:
+            process = subprocess.Popen([b.tool, "run", f"select rows {n}", "--format", form, "--password-file", b.file], env=b.env(), stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            _, status, used = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            process.stderr.close()
+        assert process.returncode == 0
+        got = (b.folder / f"big.{form}").read_bytes()
+        # A table has two lines above its rows and one below. JSON is all on one line.
+        assert len(json.loads(got)["rows"]) == n if form == "json" else got.count(b"\n") == n + (3 if form == "table" else 1), f"the {form} has the wrong number of rows"
+        assert used.ru_maxrss < 60 * 1024, f"the {form} took {used.ru_maxrss // 1024} MB"
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(one, ("table", "json", "csv")))
 
 
 # --- How it ends ----------------------------------------------------------------------------------------

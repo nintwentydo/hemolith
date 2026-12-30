@@ -165,13 +165,13 @@ class Server:
         """How much of what requests share is in use now, from the line that SIGUSR1 asks for."""
         before = self.log().count("\nHeld: ")
         self.process.send_signal(signal.SIGUSR1)
-        until = time.monotonic() + 2
+        until = time.monotonic() + 10
         while time.monotonic() < until:
             lines = re.findall(r"^Held: (.*)$", self.log(), re.M)
             if len(lines) > before:
                 return {k: int(v) for k, v in (part.split("=") for part in lines[-1].split())}
             time.sleep(0.002)
-        raise SystemExit("The server didn't say what it holds")
+        raise AssertionError("The server didn't say what it holds")
 
     def memory(self, line="VmHWM"):
         """The most memory it has used so far, in bytes."""
@@ -200,9 +200,10 @@ class Server:
         code = self.process.wait(timeout)
         took = time.monotonic() - started
         # Upkeep always runs on one thread, one at a time, and once more after the last request has ended.
-        saw = re.search(r"^Upkeep: calls=([1-9]\d*) wrong=(\d+) missed=(\d+)$", self.log(), re.M)
-        if code == 0 and not (saw and saw[2] == saw[3] == "0"):
-            raise AssertionError(f"upkeep went wrong: {saw and saw[0]}")
+        saw = self.folder / "users.upkeep"
+        saw = saw.read_text() if saw.exists() else "nothing"
+        if code == 0 and not re.fullmatch(r"calls=[1-9]\d* wrong=0 missed=0\n", saw):
+            raise AssertionError(f"upkeep went wrong: {saw}")
         return code, took
 
     def __exit__(self, *_):

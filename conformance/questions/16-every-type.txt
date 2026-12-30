@@ -1,0 +1,985 @@
+# The same questions about every type that sorts. The rows in data/every-type.rows follow one pattern in every column:
+# row 3 is least, then rows 2 and 4, which are equal, then row 1, then row 6. Row 5 has nothing. So the row numbers in
+# every answer follow from that, and only the values change.
+data: every-type
+reading: sortable
+
+=== Whole numbers sort, compare and group by value
+why: As text, 10 would come before 2. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by whole, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- sql
+select n from sample order by whole nulls last, n
+--- ask
+select n from Sample order by whole desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- sql
+select n from sample order by whole desc nulls last, n
+--- ask
+select n from Sample where whole < 2 order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where whole >= $v order by n
+--- params
+{"v": 2}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where whole > -9 order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where whole <= $v order by n
+--- params
+{"v": -9}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where whole = $v order by n
+--- params
+{"v": -9}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where whole != -9 order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(whole) as least, max(whole) as most, count(whole) as known, count(distinct whole) as different from Sample
+--- answer
+{"least": "int", "most": "int", "known": "int", "different": "int"}
+[-10, 10, 5, 4]
+--- sql
+select min(whole), max(whole), count(whole), count(distinct whole) from sample
+--- ask
+select whole as v, count(*) as rows from Sample group by whole order by whole
+--- answer
+{"v": "int", "rows": "int"}
+[-10, 1]
+[-9, 2]
+[2, 1]
+[10, 1]
+[null, 1]
+--- sql
+select whole, count(*) from sample group by whole order by whole nulls last
+--- ask
+select distinct whole as v from Sample order by v desc
+--- answer
+{"v": "int"}
+[10]
+[2]
+[-9]
+[-10]
+[null]
+--- ask
+select list(n from Sample order by whole, n) as sorted, list(distinct whole from Sample order by whole desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(int)"}
+[[3, 2, 4, 1, 6, 5], [10, 2, -9, -10, null]]
+--- ask
+create table Once (v int unique);
+insert into Once set v = -10;
+insert into Once set v = -9;
+insert into Once set v = -9
+--- refuse unique_clash
+
+=== Decimals sort, compare and group by value
+why: As text, 10.00 would come before 2.00. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by price, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- postgres
+select n from sample order by price nulls last, n
+--- ask
+select n from Sample order by price desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- postgres
+select n from sample order by price desc nulls last, n
+--- ask
+select n from Sample where price < 2.00 order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where price >= $v order by n
+--- params
+{"v": "2.00"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where price > -9.50 order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where price <= $v order by n
+--- params
+{"v": "-9.50"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where price = $v order by n
+--- params
+{"v": "-9.50"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where price != -9.50 order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(price) as least, max(price) as most, count(price) as known, count(distinct price) as different from Sample
+--- answer
+{"least": "decimal(2)", "most": "decimal(2)", "known": "int", "different": "int"}
+["-10.00", "10.00", 5, 4]
+--- postgres
+select min(price), max(price), count(price), count(distinct price) from sample
+--- ask
+select price as v, count(*) as rows from Sample group by price order by price
+--- answer
+{"v": "decimal(2)", "rows": "int"}
+["-10.00", 1]
+["-9.50", 2]
+["2.00", 1]
+["10.00", 1]
+[null, 1]
+--- postgres
+select price, count(*) from sample group by price order by price nulls last
+--- ask
+select distinct price as v from Sample order by v desc
+--- answer
+{"v": "decimal(2)"}
+["10.00"]
+["2.00"]
+["-9.50"]
+["-10.00"]
+[null]
+--- ask
+select list(n from Sample order by price, n) as sorted, list(distinct price from Sample order by price desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(decimal(2))"}
+[[3, 2, 4, 1, 6, 5], ["10.00", "2.00", "-9.50", "-10.00", null]]
+--- ask
+create table Once (v decimal(2) unique);
+insert into Once set v = -10.00;
+insert into Once set v = -9.50;
+insert into Once set v = -9.50
+--- refuse unique_clash
+
+=== Floats sort, compare and group by value
+why: As text, 10.5 would come before 2.5. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by rate, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- sql
+select n from sample order by rate nulls last, n
+--- ask
+select n from Sample order by rate desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- sql
+select n from sample order by rate desc nulls last, n
+--- ask
+select n from Sample where rate < 2.5 order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where rate >= $v order by n
+--- params
+{"v": 2.5}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where rate > -9.5 order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where rate <= $v order by n
+--- params
+{"v": -9.5}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where rate = $v order by n
+--- params
+{"v": -9.5}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where rate != -9.5 order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(rate) as least, max(rate) as most, count(rate) as known, count(distinct rate) as different from Sample
+--- answer
+{"least": "float", "most": "float", "known": "int", "different": "int"}
+[-10.5, 10.5, 5, 4]
+--- sql
+select min(rate), max(rate), count(rate), count(distinct rate) from sample
+--- ask
+select rate as v, count(*) as rows from Sample group by rate order by rate
+--- answer
+{"v": "float", "rows": "int"}
+[-10.5, 1]
+[-9.5, 2]
+[2.5, 1]
+[10.5, 1]
+[null, 1]
+--- sql
+select rate, count(*) from sample group by rate order by rate nulls last
+--- ask
+select distinct rate as v from Sample order by v desc
+--- answer
+{"v": "float"}
+[10.5]
+[2.5]
+[-9.5]
+[-10.5]
+[null]
+--- ask
+select list(n from Sample order by rate, n) as sorted, list(distinct rate from Sample order by rate desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(float)"}
+[[3, 2, 4, 1, 6, 5], [10.5, 2.5, -9.5, -10.5, null]]
+--- ask
+create table Once (v float unique);
+insert into Once set v = -10.5;
+insert into Once set v = -9.5;
+insert into Once set v = -9.5
+--- refuse unique_clash
+
+=== Text sort, compare and group by value
+why: Capitals come before small letters, and accents after both. In a dictionary, a comes before Z. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by word, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- sql
+select n from sample order by word nulls last, n
+--- ask
+select n from Sample order by word desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- sql
+select n from sample order by word desc nulls last, n
+--- ask
+select n from Sample where word < 'a' order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where word >= $v order by n
+--- params
+{"v": "a"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where word > 'Z' order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where word <= $v order by n
+--- params
+{"v": "Z"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where word = $v order by n
+--- params
+{"v": "Z"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where word != 'Z' order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(word) as least, max(word) as most, count(word) as known, count(distinct word) as different from Sample
+--- answer
+{"least": "text", "most": "text", "known": "int", "different": "int"}
+["", "é", 5, 4]
+--- sql
+select min(word), max(word), count(word), count(distinct word) from sample
+--- ask
+select word as v, count(*) as rows from Sample group by word order by word
+--- answer
+{"v": "text", "rows": "int"}
+["", 1]
+["Z", 2]
+["a", 1]
+["é", 1]
+[null, 1]
+--- sql
+select word, count(*) from sample group by word order by word nulls last
+--- ask
+select distinct word as v from Sample order by v desc
+--- answer
+{"v": "text"}
+["é"]
+["a"]
+["Z"]
+[""]
+[null]
+--- ask
+select list(n from Sample order by word, n) as sorted, list(distinct word from Sample order by word desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(text)"}
+[[3, 2, 4, 1, 6, 5], ["é", "a", "Z", "", null]]
+--- ask
+create table Once (v text unique);
+insert into Once set v = '';
+insert into Once set v = 'Z';
+insert into Once set v = 'Z'
+--- refuse unique_clash
+
+=== Bytes sort, compare and group by value
+why: Bytes compare from the left. By length, 01 would come before 00ff. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by raw, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- postgres
+select n from sample order by raw nulls last, n
+--- ask
+select n from Sample order by raw desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- postgres
+select n from sample order by raw desc nulls last, n
+--- ask
+select n from Sample where raw < '01' order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where raw >= $v order by n
+--- params
+{"v": "01"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where raw > '00ff' order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where raw <= $v order by n
+--- params
+{"v": "00ff"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where raw = $v order by n
+--- params
+{"v": "00ff"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where raw != '00ff' order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(raw) as least, max(raw) as most, count(raw) as known, count(distinct raw) as different from Sample
+--- answer
+{"least": "bytes", "most": "bytes", "known": "int", "different": "int"}
+["", "ff", 5, 4]
+--- ask
+select raw as v, count(*) as rows from Sample group by raw order by raw
+--- answer
+{"v": "bytes", "rows": "int"}
+["", 1]
+["00ff", 2]
+["01", 1]
+["ff", 1]
+[null, 1]
+--- postgres
+select raw, count(*) from sample group by raw order by raw nulls last
+--- ask
+select distinct raw as v from Sample order by v desc
+--- answer
+{"v": "bytes"}
+["ff"]
+["01"]
+["00ff"]
+[""]
+[null]
+--- ask
+select list(n from Sample order by raw, n) as sorted, list(distinct raw from Sample order by raw desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(bytes)"}
+[[3, 2, 4, 1, 6, 5], ["ff", "01", "00ff", "", null]]
+--- ask
+create table Once (v bytes unique);
+insert into Once set v = '';
+insert into Once set v = '00ff';
+insert into Once set v = '00ff'
+--- refuse unique_clash
+
+=== Choices sort, compare and group by value
+why: In the order declared. As text, high would come first. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by step, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- ask
+select n from Sample order by step desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- ask
+select n from Sample where step < 'high' order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where step >= $v order by n
+--- params
+{"v": "high"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where step > 'mid' order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where step <= $v order by n
+--- params
+{"v": "mid"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where step = $v order by n
+--- params
+{"v": "mid"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where step != 'mid' order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(step) as least, max(step) as most, count(step) as known, count(distinct step) as different from Sample
+--- answer
+{"least": "enum", "most": "enum", "known": "int", "different": "int"}
+["low", "top", 5, 4]
+--- ask
+select step as v, count(*) as rows from Sample group by step order by step
+--- answer
+{"v": "enum", "rows": "int"}
+["low", 1]
+["mid", 2]
+["high", 1]
+["top", 1]
+[null, 1]
+--- ask
+select distinct step as v from Sample order by v desc
+--- answer
+{"v": "enum"}
+["top"]
+["high"]
+["mid"]
+["low"]
+[null]
+--- ask
+select list(n from Sample order by step, n) as sorted, list(distinct step from Sample order by step desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(enum)"}
+[[3, 2, 4, 1, 6, 5], ["top", "high", "mid", "low", null]]
+--- ask
+create table Once (v enum('low', 'mid', 'high', 'top') unique);
+insert into Once set v = 'low';
+insert into Once set v = 'mid';
+insert into Once set v = 'mid'
+--- refuse unique_clash
+
+=== Dates sort, compare and group by value
+why: The years run from 999 to 9999. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by day, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- sql
+select n from sample order by day nulls last, n
+--- ask
+select n from Sample order by day desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- sql
+select n from sample order by day desc nulls last, n
+--- ask
+select n from Sample where day < '2026-10-01' order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where day >= $v order by n
+--- params
+{"v": "2026-10-01"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where day > '2026-09-30' order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where day <= $v order by n
+--- params
+{"v": "2026-09-30"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where day = $v order by n
+--- params
+{"v": "2026-09-30"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where day != '2026-09-30' order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(day) as least, max(day) as most, count(day) as known, count(distinct day) as different from Sample
+--- answer
+{"least": "date", "most": "date", "known": "int", "different": "int"}
+["0999-12-31", "9999-12-31", 5, 4]
+--- sql
+select min(day), max(day), count(day), count(distinct day) from sample
+--- ask
+select day as v, count(*) as rows from Sample group by day order by day
+--- answer
+{"v": "date", "rows": "int"}
+["0999-12-31", 1]
+["2026-09-30", 2]
+["2026-10-01", 1]
+["9999-12-31", 1]
+[null, 1]
+--- sql
+select day, count(*) from sample group by day order by day nulls last
+--- ask
+select distinct day as v from Sample order by v desc
+--- answer
+{"v": "date"}
+["9999-12-31"]
+["2026-10-01"]
+["2026-09-30"]
+["0999-12-31"]
+[null]
+--- ask
+select list(n from Sample order by day, n) as sorted, list(distinct day from Sample order by day desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(date)"}
+[[3, 2, 4, 1, 6, 5], ["9999-12-31", "2026-10-01", "2026-09-30", "0999-12-31", null]]
+--- ask
+create table Once (v date unique);
+insert into Once set v = '0999-12-31';
+insert into Once set v = '2026-09-30';
+insert into Once set v = '2026-09-30'
+--- refuse unique_clash
+
+=== Times sort, compare and group by value
+why: Half a second past 9:30 is later than 9:30. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by clock, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- sql
+select n from sample order by clock nulls last, n
+--- ask
+select n from Sample order by clock desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- sql
+select n from sample order by clock desc nulls last, n
+--- ask
+select n from Sample where clock < '09:30:00.5' order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where clock >= $v order by n
+--- params
+{"v": "09:30:00.5"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where clock > '09:30:00' order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where clock <= $v order by n
+--- params
+{"v": "09:30:00"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where clock = $v order by n
+--- params
+{"v": "09:30:00"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where clock != '09:30:00' order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(clock) as least, max(clock) as most, count(clock) as known, count(distinct clock) as different from Sample
+--- answer
+{"least": "time", "most": "time", "known": "int", "different": "int"}
+["00:00:00", "23:59:59.999999", 5, 4]
+--- sql
+select min(clock), max(clock), count(clock), count(distinct clock) from sample
+--- ask
+select clock as v, count(*) as rows from Sample group by clock order by clock
+--- answer
+{"v": "time", "rows": "int"}
+["00:00:00", 1]
+["09:30:00", 2]
+["09:30:00.5", 1]
+["23:59:59.999999", 1]
+[null, 1]
+--- sql
+select clock, count(*) from sample group by clock order by clock nulls last
+--- ask
+select distinct clock as v from Sample order by v desc
+--- answer
+{"v": "time"}
+["23:59:59.999999"]
+["09:30:00.5"]
+["09:30:00"]
+["00:00:00"]
+[null]
+--- ask
+select list(n from Sample order by clock, n) as sorted, list(distinct clock from Sample order by clock desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(time)"}
+[[3, 2, 4, 1, 6, 5], ["23:59:59.999999", "09:30:00.5", "09:30:00", "00:00:00", null]]
+--- ask
+create table Once (v time unique);
+insert into Once set v = '00:00:00';
+insert into Once set v = '09:30:00';
+insert into Once set v = '09:30:00'
+--- refuse unique_clash
+
+=== Timestamps sort, compare and group by value
+why: One is before 1970, where many clocks start from 0. As text, 09:30:00.5Z would come before 09:30:00Z. The rest follows from the pattern at the top.
+--- ask
+select n from Sample order by moment, n
+--- answer
+{"n": "int"}
+[3]
+[2]
+[4]
+[1]
+[6]
+[5]
+--- postgres
+select n from sample order by moment nulls last, n
+--- ask
+select n from Sample order by moment desc, n
+--- answer
+{"n": "int"}
+[6]
+[1]
+[2]
+[4]
+[3]
+[5]
+--- postgres
+select n from sample order by moment desc nulls last, n
+--- ask
+select n from Sample where moment < '2026-12-31T09:30:00.5Z' order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where moment >= $v order by n
+--- params
+{"v": "2026-12-31T09:30:00.5Z"}
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where moment > '2026-12-31T09:30:00Z' order by n
+--- answer
+{"n": "int"}
+[1]
+[6]
+--- ask
+select n from Sample where moment <= $v order by n
+--- params
+{"v": "2026-12-31T09:30:00Z"}
+--- answer
+{"n": "int"}
+[2]
+[3]
+[4]
+--- ask
+select n from Sample where moment = $v order by n
+--- params
+{"v": "2026-12-31T09:30:00Z"}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Sample where moment != '2026-12-31T09:30:00Z' order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+[6]
+--- ask
+select min(moment) as least, max(moment) as most, count(moment) as known, count(distinct moment) as different from Sample
+--- answer
+{"least": "timestamp", "most": "timestamp", "known": "int", "different": "int"}
+["1969-12-31T23:59:59Z", "9999-12-31T23:59:59Z", 5, 4]
+--- postgres
+select min(moment), max(moment), count(moment), count(distinct moment) from sample
+--- ask
+select moment as v, count(*) as rows from Sample group by moment order by moment
+--- answer
+{"v": "timestamp", "rows": "int"}
+["1969-12-31T23:59:59Z", 1]
+["2026-12-31T09:30:00Z", 2]
+["2026-12-31T09:30:00.5Z", 1]
+["9999-12-31T23:59:59Z", 1]
+[null, 1]
+--- postgres
+select moment, count(*) from sample group by moment order by moment nulls last
+--- ask
+select distinct moment as v from Sample order by v desc
+--- answer
+{"v": "timestamp"}
+["9999-12-31T23:59:59Z"]
+["2026-12-31T09:30:00.5Z"]
+["2026-12-31T09:30:00Z"]
+["1969-12-31T23:59:59Z"]
+[null]
+--- ask
+select list(n from Sample order by moment, n) as sorted, list(distinct moment from Sample order by moment desc) as least_last from Sample where n = 1
+--- answer
+{"sorted": "list(int)", "least_last": "list(timestamp)"}
+[[3, 2, 4, 1, 6, 5], ["9999-12-31T23:59:59Z", "2026-12-31T09:30:00.5Z", "2026-12-31T09:30:00Z", "1969-12-31T23:59:59Z", null]]
+--- ask
+create table Once (v timestamp unique);
+insert into Once set v = '1969-12-31T23:59:59Z';
+insert into Once set v = '2026-12-31T09:30:00Z';
+insert into Once set v = '2026-12-31T09:30:00Z'
+--- refuse unique_clash

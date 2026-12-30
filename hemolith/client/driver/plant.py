@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Plants one mistake at a time in the client and the command-line tool, and makes sure that a check notices each one.
+
+It works in scratch copies of the workspace. Every check has to pass there before anything is planted.
+
+Usage: plant.py [--only WORDS|WORDS] [--at-once N]
+"""
+
+import argparse
+import os
+import queue
+import re
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
+from plant_mistakes import copy_workspace, run  # noqa: E402
+
+L, C = "hemolith/client/", "hemolith/cli/"
+
+
+def test(words):
+    """A test in the client's package."""
+    return "test", words
+
+
+def reply(words):
+    """A case in hostile.py, where a made-up server answers badly."""
+    return "reply", words
+
+
+def tool(words):
+    """A check of the real command-line tool."""
+    return "tool", words
+
+
+PAGE = ("page", "")
+
+# What's planted, the file, the code to look for, what goes in its place, and the check that has to notice.
+# Some need more than one change, and those have a list of (file, code, instead).
+MISTAKES = [
+    # --- What to do after each try
+    ("a try that nobody knows about is forgotten", L + "decide.blood",
+     ".Unsure => s.maybe_happened = s.is_write,", ".Unsure => (),", test("every order")),
+    ("a write that's asked about again starts as if it never went", L + "decide.blood",
+     "maybe_happened: is_write && id_was_given,", "maybe_happened: is_write && id_was_given && false,", reply("a bad login for an earlier write")),
+    ("every refusal is worth another try", L + "decide.blood",
+     '(status == 408 || status == 503) && code != "broken_answer"', 'status > 0 && code != ""', reply("a bad login")),
+    ("maybe_done isn't looked at", L + "decide.blood",
+     "certain: !e.maybe_done() && ", "certain: ", reply("an error that says maybe_done")),
+    ("every refusal counts for the earlier tries too", L + "decide.blood",
+     "settled: e.settled()", "settled: true", reply("busy after nobody knows")),
+    ("a settled refusal isn't believed", L + "decide.blood",
+     "settled: e.settled()", "settled: false", reply("settled after nobody knows")),
+    ("a used write ID counts as nothing happened", L + "decide.blood",
+     ' && e.code != "write_id_reused"', "", test("what an error's marks mean")),
+    ("waits don't get longer", L + "decide.blood",
+     "std.num.min(wait.saturating_mul(2), longest_ms)", "std.num.min(wait, longest_ms)", test("each wait doubles")),
+    ("Retry-After is ignored", L + "decide.blood",
+     ".Some(least) => std.num.max(backoff, least.saturating_add(random % (first_ms.saturating_add(1)))),", ".Some(_) => backoff,", reply("busy for a second")),
+    ("a dead connection means a wait", L + "client.blood",
+     "if came.was_stale && tries == 1 { 0 }", "if came.was_stale && tries == 0 { 0 }", reply("a kept connection that dies")),
+    ("the total time doesn't count", L + "client.blood",
+     "let until = std.sys.Clock.now() + total_ms * MS", "let until = std.sys.Clock.now() + total_ms * MS * 1000", reply("nothing ever comes")),
+    ("every try has the same name", L + "client.blood",
+     '"${c.prefix}-${c.sent.fetch_add(1, .Relaxed)}"', '"${c.prefix}-1"', reply("a proxy's error page")),
+    # --- One try
+    ("a reply to another request is taken", L + "attempt.blood",
+     "reply.request is .Some(other) && other != id {", 'reply.request is .Some(other) && other == "" {', reply("a reply to another request")),
+    ("an answer that names no request is taken", L + "attempt.blood",
+     "reply.request.is_none() && reply.status == 200 {", "reply.request.is_none() && reply.status == 0 {", reply("a reply with no name")),
+    ("a late refusal that names no request is taken", L + "attempt.blood",
+     "if reply.request.is_none() && line.reused && ", "if reply.request.is_none() && line.reused && reply.status == 0 && ", reply("a refusal with no name on a used")),
+    ("a connection with bytes left over is kept", [
+        (L + "attempt.blood", "clean = body.done && line.rx.is_empty() && reply.keep", "clean = body.done && reply.keep"),
+        (L + "socket.blood", "    if !line.rx.is_empty() { return false }\n", "")], reply("bytes left after a reply")),
+    ("a kept connection isn't looked at first", L + "socket.blood",
+     "    got is .Err(e) && e.kind is .WouldBlock\n", "    got.is_ok() || got.is_err()\n", reply("a late reply that nobody asked for")),
+    ("Connection: close is ignored", L + "reply.blood",
+     "if names_close(value) { head.keep = false }", "if names_close(value) { head.keep = true }", reply("a server that closes")),
+    ("a cut answer counts if its text is whole", L + "attempt.blood",
+     "            if ended is .Err(short) { return cut(short) }\n", "", reply("chunks without the last one")),
+    ("a 502 is believed", L + "attempt.blood",
+     "status >= 400 && status != 502 && status != 504 {", "status >= 400 && status != 504 {", reply("a 502 that looks like a refusal")),
+    ("half a request counts as one that may have happened", L + "attempt.blood",
+     "if !all_sent && !(came.outcome is .Refused { .. }) {", "if !all_sent && until == 0 {", reply("a cut before the whole request went")),
+    ("a whole request counts as one that never went", L + "attempt.blood",
+     "let all_sent = sent is .All", "let all_sent = sent is .All && until == 0", reply("a 504 every time")),
+    ("a refusal that comes early is lost", L + "socket.blood",
+     "else if line.rx.len() > MAX_HEAD_BYTES || has_final_head(line.rx.view_of()) { return .Part(.More) },", "else { line.rx.clear() },", reply("a refusal before the whole request went")),
+    ("each byte gets its own time limit", L + "attempt.blood",
+     "match receive(fd, mut line, until) { .More => (), .Closed => fail Short.Closed,",
+     "match receive(fd, mut line, std.num.max(until, std.sys.Clock.now() + 5000 * MS)) { .More => (), .Closed => fail Short.Closed,", reply("one byte at a time")),
+    # The limits go up to about 200 MB, so that a planted mistake can't fill the machine.
+    ("heads can be any length", L + "reply.blood",
+     "MAX_HEAD_BYTES: u64 = 65_536", "MAX_HEAD_BYTES: u64 = 200_000_000", reply("a head that never ends")),
+    ("interim replies can go on for ever", L + "attempt.blood",
+     "MAX_INTERIM: u64 = 8", "MAX_INTERIM: u64 = 8_000_000_000", reply("interim replies that never end")),
+    ("errors can be any length", L + "attempt.blood",
+     "MAX_ERROR_BYTES: u64 = 4_194_304", "MAX_ERROR_BYTES: u64 = 200_000_000", reply("an error that never ends")),
+    ("answers can be any length", L + "attempt.blood",
+     "if out.len() > most { fail", "if out.len() > most * 60 { fail", reply("an answer that never ends")),
+    ("rows can be any length", L + "rows.blood",
+     "MAX_HELD_BYTES: u64 = 2 * ", "MAX_HELD_BYTES: u64 = 200 * ", reply("a row that never ends")),
+    # --- Reads
+    ("a read starts again after it gave some rows", L + "attempt.blood",
+     "{ came.outcome = .Hopeless }", "{ came.outcome = .Unsure }", reply("a cut after some rows")),
+    ("the end of a read isn't checked", L + "attempt.blood",
+     "                if !(judged.outcome is .Worked) { break judged }\n", "", reply("a cut after some rows")),
+    ("two rows need no comma", L + "rows.blood",
+     "if b == '[' && !(s.wants is .CommaOrEnd) {", "if b == '[' {", test("damaged answers")),
+    ("a comment only ends at a line feed", L + "statements.blood",
+     "bytes[at] != '\\n' && bytes[at] != '\\r'", "bytes[at] != '\\n'", test("it never calls a write a read")),
+    ("only the first statement has to be a read", L + "statements.blood",
+     "        found = true\n", "        found = true\n        if at > 0 { return true }\n", test("what only reads")),
+    ("a request ends inside a quote", L + "statements.blood",
+     "        if t.kind is .Unclosed { return .InQuotes }\n", "", test("where a request ends")),
+    ("the server isn't told that a read only reads", L + "client.blood",
+     "read_only: write_id.is_none(),", "read_only: false,", tool("requests go as they are")),
+    # --- The password, and where it goes
+    ("any address will do", L + "settings.blood",
+     "if !is_this_machine(ip) && !s.allow_unprotected {", 'if !is_this_machine(ip) && given == "" {', test("only this machine")),
+    ("any host name will do", L + "settings.blood",
+     "if !s.allow_unprotected { fail unprotected(\"A host", "if given == \"\" { fail unprotected(\"A host", test("only this machine")),
+    ("a colon in a name moves into the password", L + "reply.blood",
+     '.replace(":", "%3A")', "", test("the login header")),
+    ("a password can be printed", L + "settings.blood",
+     "pub struct Password {", "@derive(Show)\npub struct Password {", PAGE),
+    ("settings can be nonsense", L + "settings.blood",
+     "if value < least || value > most {", "if value > most {", test("settings that make no sense")),
+    # --- The tool: what an ending looks like
+    ("part of an answer gets its last line", C + "run.blood",
+     "        .Err(e) => return say_failure(e, p.shown, source),", "        .Err(e) => { finish(mut p, .None, 0); return say_failure(e, p.shown, source) },", tool("part of an answer")),
+    ("not knowing looks like a refusal", C + "messages.blood",
+     ".Unknown => UNKNOWN }", ".Unknown => REFUSED }", tool("a lost write can be asked about")),
+    ("an answer to a write that can't be written out is no trouble", C + "run.blood",
+     "return WORKED_UNSEEN", "return WORKED", tool("an answer that cannot be written")),
+    ("an answer to a read that can't be written out is no trouble", C + "run.blood",
+     "so don't use it.\")\n    NO_ANSWER", "so don't use it.\")\n    WORKED", tool("an answer that cannot be written")),
+    ("a reader that's gone ends the program after a write", C + "print.blood",
+     "let wrote = if p.is_write {", "let wrote = if p.is_write && p.shown {", tool("an answer that cannot be written")),
+    ("a lost write's ID isn't used", C + "run.blood",
+     "write_id: read_write_id(o.write_id)? }", "write_id: .None }", tool("a lost write can be asked about")),
+    ("a lost write's ID isn't given", C + "messages.blood",
+     "and add: --write-id ${id.text()}", "and add: --write-id", tool("a lost write can be asked about")),
+    ("the text of a request is trimmed", C + "run.blood",
+     'fail usage("The request is empty.") }\n    text\n', 'fail usage("The request is empty.") }\n    text.trim().clone()\n', tool("requests go as they are")),
+    # --- The tool: what an answer looks like
+    ("a table shows control characters as they are", C + "print.blood",
+     'texts.push(escaped(cell_text(columns[i].kind, cells[i])? ?? "null"))', 'texts.push(cell_text(columns[i].kind, cells[i])? ?? "null")', tool("a terminal is safe")),
+    ("C1 control characters get through", C + "cells.blood",
+     "(c >= 0x7f && c <= 0x9f)", "c == 0x7f", tool("a terminal is safe")),
+    ("characters that reorder text get through", C + "cells.blood",
+     "(c >= 0x202a && c <= 0x202e)", "c == 0x202a", tool("a terminal is safe")),
+    ("CSV on a terminal shows control characters", C + "print.blood",
+     "if to_terminal { escaped(given) }", 'if to_terminal && given == "" { escaped(given) }', tool("a terminal is safe")),
+    ("CSV in a file has escapes in it", C + "print.blood",
+     "if to_terminal { escaped(given) }", 'if to_terminal || given != "" { escaped(given) }', tool("csv reads back")),
+    ("JSON shows control characters", C + "print.blood",
+     "escaped_json(p.json.ready())", "std.text.from_utf8_lossy(p.json.ready())", tool("a terminal is safe")),
+    ("errors show control characters", C + "messages.blood",
+     "[escaped(line) for line in", '["$line" for line in', tool("a terminal is safe")),
+    ("empty text and a missing value look the same in CSV", C + "print.blood",
+     "let plain = !shown.is_empty() && ", "let plain = ", tool("csv")),
+    ("a table counts bytes", C + "table.blood",
+     "t.widths[i].saturating_sub(std.text.str_width(texts[i]))", "t.widths[i].saturating_sub(texts[i].len())", tool("tables line up")),
+    ("JSON always says that nothing changed", C + "print.blood",
+     "p.json.changed(changed)", "p.json.changed(0)", tool("json is what the server sent")),
+    ("a table that's hidden looks like no table", L + "write_again.blood",
+     "w.id_in_hidden(id)?", "w.id(id)?", tool("every type")),
+    ("a table is held until its end", C + "table.blood",
+     "if t.held.len() >= LOOK_ROWS || t.held_bytes >= LOOK_BYTES {", "if t.held.len() >= LOOK_ROWS * 1_000_000 {", tool("a big answer streams")),
+    # --- The tool: passwords
+    ("a password can be an option", C + "main.blood",
+     "    refuse_a_password(std.os.args())?\n", "", tool("a password is never an option")),
+    ("Blood explains wrong options itself, and repeats what was typed", C + "main.blood",
+     "fail usage(explain(u, std.os.args()))", "let _ = explain(u, std.os.args())\n            return cli.report(move u)", tool("a password is never an option")),
+    ("a password file that others can read is fine", C + "connect.blood",
+     "OTHERS_CAN_READ: u16 = 0o044", "OTHERS_CAN_READ: u16 = 0", tool("the password comes from")),
+    ("spaces at the end of a password are lost", C + "connect.blood",
+     "    password.clone()\n", "    password.trim().clone()\n", tool("the password comes from")),
+    ("the tool allows any address", C + "connect.blood",
+     "allow_unprotected: c.allow_unprotected,", "allow_unprotected: true,", tool("other machines")),
+    # --- The tool: the shell
+    ("prompts go to a pipe too", C + "shell.blood",
+     "if typing { ask_for_more(", "if typing || request.is_empty() { ask_for_more(", tool("the shell from a pipe")),
+    ("asking again makes a new write", C + "shell.blood",
+     "write_id: .Some(u.id) }", "write_id: if worst == WORKED { .Some(u.id) } else { .None } }", tool("the shell asks again")),
+    ("a shell that fails half way ends well", C + "shell.blood",
+     "        worst = worse(worst, code)\n        request = \"\"", "        worst = code\n        request = \"\"", tool("the shell from a pipe")),
+    ("a request with no end isn't mentioned", C + "shell.blood",
+     "so it wasn't sent.\")\n        worst = worse(worst, WRONG_USAGE)", "so it wasn't sent.\")", tool("the shell from a pipe")),
+]
+
+
+def names_of_failed(said):
+    return re.findall(r"^hemolith\.client\.(.+?) \(depth.*\n  fail", said, re.M)
+
+
+def program(folder, built, package, name):
+    """Builds a program, once for each mistake. Gives back what Blood said if it couldn't."""
+    if name not in built:
+        _, said, code = run(["blood", "--db", "cache", "build", package, "-o", name], folder)
+        built[name] = f"it doesn't compile: {said[-1200:]}" if code else ""
+    return built[name]
+
+
+def check(folder, stand_in, built, which):
+    """Whether the check passed, what noticed if it didn't, and why it couldn't run."""
+    kind, words = which
+    if kind == "test":
+        _, said, code = run(["blood", "--db", "cache", "test", "hemolith/client", "-k", words], folder)
+        if "rejected" in said or not re.search(r"picked=[1-9]", said):
+            return False, [], "it doesn't compile: " + said[-1200:]
+        return code == 0, [f"test: {name}" for name in names_of_failed(said)], ""
+    if kind == "page":
+        command = [L + "driver/readme.py", "--stand-in", stand_in]
+    elif kind == "reply":
+        if trouble := program(folder, built, L + "driver", "driver"):
+            return False, [], trouble
+        command = [L + "driver/hostile.py", "--driver", "driver", "--only", words]
+    else:
+        if trouble := program(folder, built, "hemolith/cli", "hemolith-cli"):
+            return False, [], trouble
+        command = [C + "checks/checks.py", "--tool", "hemolith-cli", "--stand-in", stand_in, "--only", words]
+    _, said, code = run([sys.executable, *command], folder)
+    if kind != "page" and code == 0 and "fine " not in said:
+        return False, [], f"nothing is called '{words}'"
+    noticed = [f"{Path(command[0]).name}: {line[9:170]}" for line in said.splitlines() if line.startswith("PROBLEM")]
+    return code == 0, noticed, "" if code == 0 or noticed else f"{command[0]} broke: {said[-1200:]}"
+
+
+def plant(folder, stand_in, mistake):
+    what, *changes, which = mistake
+    changes = changes[0] if len(changes) == 1 else [tuple(changes)]
+    before = {}
+    try:
+        for file, old, new in changes:
+            path = folder / file
+            code = path.read_text()
+            before.setdefault(path, code)
+            if code.count(old) != 1:
+                return f"this code is in {file} {code.count(old)} times: {old.strip()}", []
+            path.write_text(code.replace(old, new))
+        passed, noticed, trouble = check(folder, stand_in, {}, which)
+        if trouble:
+            return trouble, []
+        return ("", noticed) if not passed and noticed else (f"{which} didn't notice", [])
+    finally:
+        for path, code in before.items():
+            path.write_text(code)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, with | between choices")
+    parser.add_argument("--at-once", type=int, default=10, help="how many to run at the same time")
+    a = parser.parse_args()
+    chosen = [m for m in MISTAKES if any(words in m[0] for words in a.only.split("|"))]
+    if not chosen:
+        sys.exit("No mistake has those words.")
+    started = time.monotonic()
+    problems = 0
+    with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(a.at_once) as pool:
+        # Each copy is used for many mistakes, so that Blood only builds again what each one touches.
+        copies = [copy_workspace(base, f"copy-{i}") for i in range(min(a.at_once, len(chosen)))]
+        _, said, code = run(["blood", "--db", "cache", "build", "hemolith/server/stand_in", "-o", "stand_in"], copies[0])
+        if code:
+            sys.exit(said[-3000:])
+        stand_in = str(copies[0] / "stand_in")
+        free = queue.Queue()
+        for folder in copies:
+            free.put(folder)
+
+        def in_a_copy(job):
+            folder = free.get()
+            try:
+                return job(folder)
+            finally:
+                free.put(folder)
+
+        untouched, built = sorted({m[-1] for m in chosen}), {folder: {} for folder in copies}
+        for which, (passed, noticed, trouble) in zip(untouched, pool.map(lambda w: in_a_copy(lambda f: check(f, stand_in, built[f], w)), untouched)):
+            if not passed:
+                sys.exit(f"{which} has to pass before planting anything: {trouble or noticed}")
+        print(f"All {len(untouched)} checks pass with nothing planted, after {time.monotonic() - started:.0f} seconds.\n", flush=True)
+        for mistake, (problem, noticed) in zip(chosen, pool.map(lambda m: in_a_copy(lambda f: plant(f, stand_in, m)), chosen)):
+            print(("PROBLEM " if problem else "noticed ") + mistake[0])
+            if problem:
+                problems += 1
+                print("        " + problem)
+            for line in noticed[:2]:
+                print("        by " + line)
+            sys.stdout.flush()
+    print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

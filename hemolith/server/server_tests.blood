@@ -6,7 +6,7 @@ test "settings that make no sense are refused by name" {
         (Settings { connections: 0 }, "connections"),
         // Each of these has to have room for the biggest request, copies included.
         (Settings { max_bodies_bytes: 3 * 16_777_216 - 1 }, "max_bodies_bytes"),
-        (Settings { max_reading_bytes: 2_147_483_647 }, "max_reading_bytes"),
+        (Settings { max_reading_bytes: 251_658_239 }, "max_reading_bytes"),
         (Settings { max_reading_bytes: 1000, structure_reading_bytes: 1000 }, "max_reading_bytes"),
         (Settings { max_body_bytes: std.u64.MAX }, "max_body_bytes"),
         (Settings { structures_running: 0 }, "structures_running"),

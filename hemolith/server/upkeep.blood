@@ -9,14 +9,14 @@ pub struct UpkeepError { pub message: str }
 priv const UPKEEP_PAUSE_MS: i64 = 100
 
 /// Calls [[Database.upkeep]] until `over` has something to give, and then once more.
-priv fn keep_up(shared: Shared) needs { Database, std.sys.Clock, std.sys.Stdio } {
+priv fn keep_up(shared: Shared) needs { Database, std.sys.Clock } {
     shared.started.fetch_add(1, .AcqRel)
     let trouble = Trouble {}
     let last = false
     loop {
         let done = try Database.upkeep()
         let failed: Option<str> = match move done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
-        if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { std.sys.Stdio.eprintln(line) }
+        if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }
         if last { return }
         last = shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS))
     }

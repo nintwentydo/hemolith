@@ -1,0 +1,347 @@
+# Adding, changing and deleting rows, and undoing everything on failure.
+data: shipments
+
+=== An update changes every match and says how many
+why: Shipments 1, 2 and 3 leave A. Each gains 1.
+--- ask
+update Shipment set cost = cost + 1 where origin.name = 'A'
+--- changed 3
+--- after
+~ s1 {"cost": 501}
+~ s2 {"cost": 501}
+~ s3 {"cost": 701}
+
+=== No match is fine without one
+why: The design says an ordinary update or delete can match nothing.
+--- ask
+update Shipment set cost = 0 where number = 999
+--- changed 0
+--- after
+--- ask
+delete from Shipment where number = 999
+--- changed 0
+--- after
+
+=== Setting the same value still counts
+why: One row matched, and it already costs 500.
+reading: count-changed
+--- ask
+update Shipment set cost = 500 where number = 1
+--- changed 1
+--- after
+
+=== Where is required
+why: The design says to require where, and to write "where true" for every row.
+--- ask
+update Shipment set cost = 0
+--- refuse needs_where
+mentions where true
+--- ask
+delete from Inspection
+--- refuse needs_where
+mentions where true
+--- ask
+delete from Inspection where true
+--- changed 3
+--- after
+- i10
+- i11
+- i12
+
+=== Every right-hand side sees the old row
+why: The two ends swap. Working from the left and reusing the new origin would make both B.
+--- ask
+update one Shipment set origin = destination, destination = origin where number = 1
+--- changed 1
+--- after
+~ s1 {"origin": "@B", "destination": "@A"}
+
+=== Every row is matched before any row changes
+why: Each cost becomes the dearest cost there was, 1,700, plus 1. If rows changed one at a time, the second would see 1,701.
+--- ask
+update Shipment set cost = max(cost from Shipment) + 1 where number < 4
+--- changed 3
+--- after
+~ s1 {"cost": 1701}
+~ s2 {"cost": 1701}
+~ s3 {"cost": 1701}
+
+=== Matching uses the rows as they were
+why: Shipments 1 and 2 share a warehouse to go to with 7, so three arrive at B. Moving one away would leave two if rows were matched one at a time, and the third wouldn't match. All three match the state before the statement.
+--- ask
+update Shipment set destination = one(Warehouse where name = 'E') where count(destination.arrivals) = 3
+--- changed 3
+--- after
+~ s1 {"destination": "@E"}
+~ s2 {"destination": "@E"}
+~ s7 {"destination": "@E"}
+
+=== A missing match is not a match
+why: Only shipment 2 has a weight. "weight != 5" is unknown for the rest.
+--- ask
+update Shipment set cost = 1 where weight != 5
+--- changed 1
+--- after
+~ s2 {"cost": 1}
+
+=== Each statement sees the ones before it
+why: 500 becomes 600, then 1,200. The second statement only matches because of the first.
+--- ask
+update one Shipment set cost = 600 where number = 1;
+update one Shipment set cost = cost * 2 where cost = 600;
+select cost from Shipment where number = 1
+--- answer
+{"cost": "int"}
+[1200]
+--- changed 2
+--- after
+~ s1 {"cost": 1200}
+
+=== A row added in one statement can be used in the next
+why: F is made first, then looked up twice.
+--- ask
+insert into Warehouse set name = 'F';
+insert into Shipment set number = 8, origin = one(Warehouse where name = 'F'), destination = one(Warehouse where name = 'F'), cost = 0;
+select origin.name, exists(origin.arrivals) as back from Shipment where number = 8
+--- answer
+{"name": "text", "back": "boolean"}
+["F", true]
+--- changed 2
+--- after
++ Warehouse F {"name": "F"}
++ Shipment {"number": 8, "origin": "@F", "destination": "@F", "cost": 0, "weight": null}
+
+=== Only the last statement gives rows
+why: The first select is worked out and dropped. The last one is a change, so there are no rows.
+--- ask
+select number from Shipment;
+update one Shipment set cost = 1 where number = 7
+--- changed 1
+--- after
+~ s7 {"cost": 1}
+
+=== A failing select undoes the changes before it
+why: Shipment 7 costs nothing, so the division fails. The whole request goes.
+--- ask
+update one Shipment set cost = 800 where number = 1;
+select 1 / cost as x from Shipment where number = 7;
+select sum(cost) from Shipment
+--- refuse divide_by_zero
+
+=== Everything is undone, in every table
+why: The last lookup finds nothing. The new warehouse, the change and the delete all go back.
+--- ask
+insert into Warehouse set name = 'F';
+update Shipment set cost = 0 where true;
+delete from Inspection where true;
+update one Shipment set origin = one(Warehouse where name = 'Nowhere') where number = 1
+--- refuse not_one
+--- ask
+insert into Warehouse set name = 'F'
+--- changed 1
+--- after
++ Warehouse {"name": "F"}
+
+=== A failed check on one row undoes the others
+why: 500 - 600 is below zero for 1 and 2, but 700 - 600 is fine for 3. None of them changes.
+--- ask
+update Shipment set cost = cost - 600 where origin.name = 'A'
+--- refuse check_failed
+
+=== A check applies as each statement runs
+why: The cost is -1 for a moment. A row always has to obey its own rules.
+reading: row-rules-now
+--- ask
+update one Shipment set cost = -1 where number = 1;
+update one Shipment set cost = 1 where number = 1
+--- refuse check_failed
+
+=== A unique value that's taken
+why: Shipment 2 already has the number 2, and A is already a warehouse.
+--- ask
+update one Shipment set number = 2 where number = 1
+--- refuse unique_clash
+mentions number
+--- ask
+insert into Warehouse set name = 'A'
+--- refuse unique_clash
+
+=== Unique is checked once the whole statement is done
+why: 1 to 7 become 2 to 8. One row at a time, 1 would clash with 2 straight away.
+--- ask
+update Shipment set number = number + 1 where true
+--- changed 7
+--- after
+~ s1 {"number": 2}
+~ s2 {"number": 3}
+~ s3 {"number": 4}
+~ s4 {"number": 5}
+~ s5 {"number": 6}
+~ s6 {"number": 7}
+~ s7 {"number": 8}
+
+=== Two rows can swap a unique value in one request
+why: For a moment both are 2. The planning sketch checked after each statement, and the design says not to.
+reading: row-rules-now
+--- ask
+update one Shipment set number = 2 where cost = 700;
+update one Shipment set number = 3 where cost = 500 and weight = 2
+--- changed 2
+--- after
+~ s3 {"number": 2}
+~ s2 {"number": 3}
+
+=== Two new rows can't share a unique value
+why: Both are F, and neither was there before.
+--- ask
+insert into Warehouse set name = 'F';
+insert into Warehouse set name = 'F'
+--- refuse unique_clash
+
+=== Delete a row and add another with the same unique value
+why: The old E is gone by the time the rule is checked. The new one is a different row.
+--- ask
+delete one from Warehouse where name = 'E';
+insert into Warehouse set name = 'E'
+--- changed 2
+--- after
+- E
++ Warehouse {"name": "E"}
+
+=== Add a row first, then delete the one it replaces
+why: Unique rules are looked at when the request ends, and by then there's one row called E. Checking the insert straight away would refuse it.
+reading: row-rules-now
+--- ask
+insert into Warehouse set name = 'E';
+delete from Warehouse where id = $old
+--- params
+{"old": "@E"}
+--- changed 2
+--- after
++ Warehouse {"name": "E"}
+- E
+
+=== A required field that's left out
+why: Shipment needs a cost. This shows in the text, before any row is read.
+--- ask
+insert into Shipment set number = 8, origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'B')
+--- refuse needs_value
+mentions cost
+--- ask
+update Shipment set cost = null where number = 1
+--- refuse needs_value
+--- ask
+update Shipment set cost = $c where number = 1
+--- params
+{"c": null}
+--- refuse needs_value
+--- ask
+update Shipment set cost = weight where true
+--- refuse needs_value
+
+=== A missing value from a row that has none
+why: Shipment 2 weighs 2, so its cost can be its weight.
+--- ask
+update Shipment set cost = weight where weight is not null
+--- changed 1
+--- after
+~ s2 {"cost": 2}
+
+=== An optional field can be cleared
+why: weight is optional.
+--- ask
+update Shipment set weight = null, cost = weight where number = 2
+--- changed 1
+--- after
+~ s2 {"cost": 2, "weight": null}
+
+=== A field set twice
+why: One of the two would be ignored.
+--- ask
+update Shipment set cost = 1, cost = 2 where number = 1
+--- refuse duplicate_name
+
+=== A field that isn't there, and a way back
+why: departures is worked out from the shipments and can't be set.
+--- ask
+update Shipment set cosst = 1 where number = 1
+--- refuse unknown_field
+mentions cost
+--- ask
+update Warehouse set departures = 1 where name = 'A'
+--- refuse unknown_field
+
+=== An insert has no row to read
+why: The new row isn't there yet, so there's no number to add to.
+--- ask
+insert into Shipment set number = number + 1, origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'B'), cost = 1
+--- refuse unknown_field
+
+=== The next number, from what's there
+why: The largest number is 7, so the next is 8. 1 + 1 inspections on shipments 1 and 3 make 3 inspections in all.
+--- ask
+insert into Shipment set number = max(number from Shipment) + 1, origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'E'), cost = count(Inspection)
+--- changed 1
+--- after
++ Shipment {"number": 8, "origin": "@A", "destination": "@E", "cost": 3, "weight": null}
+
+=== The wrong type
+why: cost is an int, and origin is a Warehouse.
+--- ask
+update Shipment set cost = '800' where number = 1
+--- refuse type_mismatch
+--- ask
+update Shipment set cost = true where number = 1
+--- refuse type_mismatch
+--- ask
+update Shipment set origin = one(Inspector where name = 'Lin') where number = 1
+--- refuse type_mismatch
+
+=== One needs exactly one
+why: Shipments 1 and 2 cost 500, none has number 9, and no int lies between 6 and 7.
+--- ask
+delete one from Shipment where cost = 500
+--- refuse not_one
+--- ask
+update one Shipment set cost = 0 where number > 6 and number < 7
+--- refuse not_one
+--- ask
+insert into Inspection set number = 13, inspector = one(Inspector where true), shipment = one(Shipment where number = 1)
+--- refuse not_one
+mentions Inspector
+
+=== One can't be cut short
+why: "limit 1" would hide a second match.
+reading: list-only-tail
+--- ask
+update Shipment set origin = one(Warehouse where name != 'A' limit 1) where number = 1
+--- refuse syntax
+
+=== Placing an order takes the stock and adds the line together
+data: shop
+why: 12 mugs less 2 is 10. The line is new.
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email),
+  product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "line": 55, "order": 102, "email": "ana", "price": 8}
+--- changed 2
+--- after
+~ mug {"stock": 10}
++ Line {"number": 55, "order": "@p102", "product": "@mug", "qty": 2, "price": 8}
+--- ask
+update one Product set stock = stock - $qty where name = $item and $qty > 0 and stock >= $qty;
+insert into Line set number = $line, order = one(Purchase where number = $order and status = 'open' and customer.email = $email),
+  product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Mug", "qty": 2, "line": 56, "order": 101, "email": "ana", "price": 8}
+--- refuse not_one
+mentions Purchase
+--- ask
+update one Product set stock = stock - $qty where name = $item;
+insert into Line set number = $line, order = one(Purchase where number = $order), product = one(Product where name = $item), qty = $qty, price = $price
+--- params
+{"item": "Plate", "qty": 1, "line": 56, "order": 102, "email": "ana", "price": 8}
+--- refuse check_failed
+mentions stock

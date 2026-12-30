@@ -44,7 +44,7 @@ priv fn whole(body: [u8]) -> Option<str> {
     match move read { .Ok(answer) => .Some(std.text.from_utf8_lossy(write_answer(answer) ?? [])), .Err(_) => .None }
 }
 
-priv const GOOD: [str; 9] = [
+priv const GOOD: [str; 10] = [
     r#"{"columns":[{"name":"n","type":"int"},{"name":"t","type":"text"}],"rows":[[1,"a"],[2,"b"],[3,null]],"changed":0,"complete":true}"#,
     r#"{"columns":[{"name":"n","type":"int"}],"rows":[],"changed":0,"complete":true}"#,
     r#"{"changed":4,"complete":true}"#,
@@ -53,13 +53,15 @@ priv const GOOD: [str; 9] = [
     r#"{"new":{"rows":[[9]],"x":"\"rows\":["},"columns":[{"name":"rows","type":"json"}],"rows":[[{"rows":[1,{"a":"]"}]}],[[]]],"changed":0,"later":[1],"complete":true}"#,
     r#"{"\u0063olumns":[{"name":"é","type":"text"}],"\u0072ows":[["日本"],["\ud83d\ude00"]],"changed":0,"complete":true}"#,
     r#"{"columns":[{"name":"a","type":"list(int, text)"}],"rows":[[[[1,"x"],[2,"y"]]],[[]]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"r","type":"id"}],"rows":[[{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"}],[{"table":null,"id":"019b7e00-0000-7000-8000-000000000001"}],["019b7e00-0000-7000-8000-000000000001"]],"changed":0,"complete":true}"#,
     r#"{"columns":[{"name":"n","type":"int"}],"rows":[[1],[2]],"error":{"code":"out_of_time","message":"Too slow."}}"#,
 ]
 
 test "an answer in pieces reads the same as the whole" {
     for i in 0..GOOD.len() {
         let want = whole(GOOD[i])
-        assert want.is_some() == (i < 8)
+        // The last one ends in an error.
+        assert want.is_some() == (i + 1 < GOOD.len())
         for seed in 0..200u64 {
             let t = std.tape.fresh(seed)
             assert in_pieces(GOOD[i], mut t, 1 + seed % 40) == want
