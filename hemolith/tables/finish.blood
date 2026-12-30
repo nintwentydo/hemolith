@@ -94,8 +94,10 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk) needs { std.sys.Fs } 
     // One for each index, though only references get any.
     let in_the_way: Vec<InTheWay> = [InTheWay { count: 0, lowest: [] } for _ in plan.indexes]
     for i in 0..plan.indexes.len() {
-        // Rows with any other rule were dealt with when the row they point at went. One that points at it since is waiting.
-        if !has_rule(plan, i, .Restrict) { continue }
+        let .Points(points) = plan.indexes[i].job else { continue }
+        // Rows with any other rule were dealt with when the row they point at went. One that points at it since is waiting. But if the
+        // structure has changed, this may not have been the rule then.
+        if points.on_delete != .Restrict && !d.work.is_restructured { continue }
         let entries = d.trees.entries(m, plan.indexes[i].tree, plan.index_spot(i)) catch { e => fail .Failed(e) }
         if entries == 0 { continue }
         for at in 0..d.work.gone.len() {
@@ -171,16 +173,19 @@ fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.Sav
 }
 
 /// Hands the write to the store. After this there's nothing left to undo, whether or not it worked.
+///
+/// Once the store has saved it, nothing can turn that into an error. If the store stopped, nobody knows. After any other error, it isn't
+/// saved and never will be.
 fn hand_over(m: Here, mut d: Desk, now: i64, record: [u8], room: hemolith.store.Room) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let w = d.trees.write.pop_linear() catch { std.NotFound => fail refused("not_begun", 2) }
     give_common(m, mut d)
     let done = try w.finish(m.s.inner, now, record, room)
     d.work.clear()
     if done is .Err(e) {
-        d.is_unsettled = true
         forget_oldest(m)
+        if e == hemolith.store.Error.Stopped { fail maybe_saved(e) }
+        d.is_unsettled = true
         fail store_refusal(e)
     }
-    // It started from everything that came before it, so that's safe now too.
-    settle_all(m, mut d)?
+    forget_waits(m, mut d)
 }

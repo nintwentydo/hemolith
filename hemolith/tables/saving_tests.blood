@@ -1,0 +1,174 @@
+/// Saving when the disk fails: what an app is told has to match what's there when the database is next opened.
+namespace hemolith.tables
+
+/// What the pretend disk does next. `wrote` has what was there before each write since the last flush that worked.
+priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool }
+priv struct Wrote { fd: i32, at: u64, was: Vec<u8> }
+
+/// Which flush fails, and what becomes of what it should have saved.
+priv shareable service Shaker {
+    /// Counts flushes from 0 again. The flush that fails is `fails_at`, and `keeps` says whether what was written stays. 0 is never.
+    fn plan(fails_at: u64, keeps: bool)
+    /// On a full disk no file can grow.
+    fn fill(is_full: bool)
+    /// The flush that fails waits for [[Shaker.let_go]] first.
+    fn hold()
+    fn wait_for_hold()
+    fn let_go()
+    fn is_full() -> bool
+    fn note(fd: i32, at: u64, was: Vec<u8>)
+    /// `.None` if the flush works. If it fails, this has what to put back.
+    fn flush(fd: i32) -> Option<Vec<Wrote>>
+    fn flushes() -> u64
+}
+
+priv layer Shaking: Shaker {
+    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false })
+    let begun: std.sync.Latch = std.sync.Latch.new(1)
+    let gone: std.sync.Latch = std.sync.Latch.new(1)
+
+    fn plan(fails_at: u64, keeps: bool) { std.sync.Shared.with_mutex(state) { mut s => s.flushes = 0; s.fails_at = fails_at; s.keeps = keeps } }
+    fn fill(is_full: bool) { std.sync.Shared.with_mutex(state) { mut s => s.is_full = is_full } }
+    fn hold() { std.sync.Shared.with_mutex(state) { mut s => s.holds = true } }
+    fn wait_for_hold() { begun.wait() }
+    fn let_go() { gone.count_down() }
+    fn is_full() -> bool { std.sync.Shared.with_mutex(state) { mut s => s.is_full } }
+    fn note(fd: i32, at: u64, was: Vec<u8>) { std.sync.Shared.with_mutex(state) { mut s => s.wrote.push(Wrote { fd, at, was: was.clone() }) } }
+    fn flush(fd: i32) -> Option<Vec<Wrote>> {
+        let waits = std.sync.Shared.with_mutex(state) { mut s => s.holds && s.flushes + 1 == s.fails_at }
+        if waits { begun.count_down(); gone.wait() }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.flushes += 1
+            let own: Vec<Wrote> = []
+            let rest: Vec<Wrote> = []
+            for w in move std.mem.take(mut s.wrote) { if w.fd == fd { own.push(move w) } else { rest.push(move w) } }
+            s.wrote = rest
+            if s.flushes != s.fails_at { Option<Vec<Wrote>>.None } else if s.keeps { .Some([]) } else { .Some(own) }
+        }
+    }
+    fn flushes() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.flushes } }
+}
+
+/// Files in memory whose flushes can fail.
+priv layer ShakyFs: std.sys.Fs needs { std.sys.Fs, Shaker } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if Shaker.is_full() && at + bytes.len > std.sys.Fs.size(fd)? { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
+        let was = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, at, bytes.len, mut was)?
+        let old = was.view_of().to_vec()
+        if old.len() < bytes.len { old.append_move(Vec.filled<u8>(bytes.len - old.len(), 0)) }
+        Shaker.note(fd.borrow().raw_fd(), at, old)
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let .Some(back) = Shaker.flush(fd.borrow().raw_fd()) else {
+            std.sys.Fs.sync(fd, how)?
+            return
+        }
+        for i in 0..back.len() {
+            let w = back[back.len() - 1 - i]
+            let _ = std.sys.Fs.write_at(fd, w.at, w.was)?
+        }
+        fail std.sys.io(.Other { code: 5 }, "flush")
+    }
+    ..
+}
+
+/// What an app was told about one request.
+@derive(Copy, Eq, Show)
+priv enum Told { Saved, NotSaved, Maybe }
+
+priv fn told<T>(r: Result<T, hemolith.run.ChangeError>) -> Told { match r { .Ok(_) => .Saved, .Err(.MaybeSaved(_)) => .Maybe, .Err(_) => .NotSaved } }
+
+/// Requests that a small log can't all hold, so it has to be tidied on the way.
+priv const REQUESTS: u64 = 14
+
+/// Runs them all in one layer. Each keeps a reply. Every fourth one is refused, and keeps nothing else.
+///
+/// Before that, each one tries to save something big while the disk is full. That leaves its wait to the save that comes next, and the
+/// tidy-up after that save can fail.
+priv fn run_them(schema: hemolith.schema.Schema) -> Vec<Told> needs { hemolith.run.Rows, hemolith.run.Changes, Shaker } fails { hemolith.run.ChangeError } {
+    let all: Vec<Told> = []
+    for n in 1..=REQUESTS {
+        let reply = hemolith.run.SavedReply { write: write_key(0, n, 1), reply: [7] }
+        // Once the disk has failed, nothing is begun.
+        if (try begin_now()) is .Err(e) {
+            assert e is .Failed(_)
+            all.push(.NotSaved)
+            continue
+        }
+        let _ = put_row(schema, "T", n, [("body", .Text("x".repeat(400_000)))])?
+        Shaker.fill(true)
+        let big = try hemolith.run.Changes.finish(.Some(reply.clone()))
+        Shaker.fill(false)
+        // Nobody calls `undo` after `MaybeSaved`.
+        if big is .Err(.MaybeSaved(_)) { all.push(.Maybe); continue }
+        assert big is .Err(.Failed(e)) && e.code == "disk_full"
+        hemolith.run.Changes.undo()
+        if n % 4 == 0 { all.push(told(try hemolith.run.Changes.keep_refusal(reply))); continue }
+        if (try begin_now()).is_err() { all.push(.NotSaved); continue }
+        // Some are more than the log's limit by themselves, so that a tidy-up is due as soon as they're saved.
+        let _ = put_row(schema, "T", n, [("body", .Text("y".repeat(if n % 3 == 0 { 300_000 } else { 40_000 })))])?
+        let answer = told(try hemolith.run.Changes.finish(.Some(reply)))
+        if answer == .NotSaved { hemolith.run.Changes.undo() }
+        all.push(answer)
+    }
+    all
+}
+
+test "saving: what an app is told is what's there after the disk fails, whichever flush it was" {
+    let trouble: u64 = 0
+    let maybe: u64 = 0
+    let saved: u64 = 0
+    for keeps in [false, true] {
+        let at: u64 = 1
+        while true {
+            let ran_out = false
+            provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let all: Vec<Told> = []
+                {
+                    let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    let m = s.start()?
+                    defer m.close()
+                    Shaker.plan(at, keeps)
+                    all = provide { Tables.Stored(m) } { run_them(m.schema())? }
+                    ran_out = Shaker.flushes() < at
+                }
+                Shaker.plan(0, false)
+                if !ran_out { trouble += 1 }
+                let db = open("/db", small())?
+                defer db.close()
+                check_database(db)?
+                let s = db.open_session()?
+                defer s.close()
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    for n in 1..=REQUESTS {
+                        let has_row = hemolith.run.Rows.number_of(number_of_table(m.schema(), "T"), uid(n))?.is_some()
+                        let has_reply = hemolith.run.Changes.earlier(write_key(0, n, 1))? == .Same([7])
+                        assert has_row == (has_reply && n % 4 != 0)
+                        if all[n - 1] == .Saved { saved += 1 }
+                        match all[n - 1] {
+                            .Saved => { assert has_reply },
+                            .NotSaved => { assert !has_reply },
+                            .Maybe => {
+                                maybe += 1
+                                // This disk forgets everything that the failed flush was for. So if it's there, it was safe before
+                                // that, and the answer should have been yes.
+                                assert keeps || !has_reply
+                            },
+                        }
+                    }
+                }
+            }
+            if ran_out { break }
+            at += 1
+        }
+    }
+    assert trouble > 20 && maybe > 10 && saved > 100
+}

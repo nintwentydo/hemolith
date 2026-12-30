@@ -134,6 +134,9 @@ fn refused(code: str, at: u64) -> hemolith.run.ChangeError { .Failed(fault(code,
 
 fn page_refusal(e: hemolith.pages.Error) -> hemolith.run.ChangeError { .Failed(page_fault(e)) }
 fn store_refusal(e: hemolith.store.Error) -> hemolith.run.ChangeError { .Failed(store_fault(e)) }
+/// Nobody knows whether something was saved. Every other error promises that nothing was.
+@cold
+fn maybe_saved(e: hemolith.store.Error) -> hemolith.run.ChangeError { .MaybeSaved(hemolith.run.ReadError { code: "maybe_saved", at: 0, detail: "$e" }) }
 fn read_refusal(e: hemolith.run.ReadError) -> hemolith.run.ChangeError { .Failed(e.clone()) }
 fn store_error(e: hemolith.store.Error) -> Error { Error.Store { error: e } }
 fn read_error(e: hemolith.run.ReadError) -> Error { Error.Failed { error: e.clone() } }
