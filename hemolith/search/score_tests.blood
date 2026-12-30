@@ -1,0 +1,48 @@
+namespace hemolith.search
+
+test "scores worked out by hand" {
+    // Two of the four rows have the word, so ln(1 + 2.5/2.5). This row is exactly average.
+    let t = Totals { rows: 4, words: 40 }
+    let rarity = t.rarity(2)?
+    assert (rarity - std.f64.ln(2.0)).abs() < 1e-15
+    assert (t.gain(rarity, 1, 10)? - rarity).abs() < 1e-15
+    // Three times, in a row twice as long: 3 * 2.2 / (3 + 1.2 * 1.5).
+    assert (t.gain(rarity, 3, 20)? - rarity * 6.6 / 4.8).abs() < 1e-15
+}
+
+test "every match scores above zero, and no more than the most" {
+    let sizes = [1u64, 2, 3, 10, 1_000, 1_000_000_007, std.u64.MAX - 1, std.u64.MAX]
+    for rows in sizes { for all in sizes { for with in sizes {
+        let t = Totals { rows, words: all }
+        let rarity = match try t.rarity(with) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert with > rows || with > all
+                continue
+            },
+        }
+        assert with <= rows && with <= all
+        assert rarity > 0.0 && rarity.is_finite()
+        for times in sizes { for length in sizes {
+            if (try t.gain(rarity, times, length)) is .Ok(gain) {
+                assert times <= length && length <= all
+                assert gain > 0.0 && gain <= most_gain(rarity) * (1.0 + 1e-14)
+            } else {
+                assert times > length || length > all
+            }
+        } }
+    } } }
+}
+
+test "counts that can't be right are errors" {
+    let wrong = Error { kind: .DamagedIndex }
+    assert (try Totals { rows: 0, words: 0 }.rarity(1)) == .Err(wrong)
+    assert (try Totals { rows: 5, words: 50 }.rarity(0)) == .Err(wrong)
+    assert (try Totals { rows: 5, words: 50 }.rarity(6)) == .Err(wrong)
+    assert (try Totals { rows: 5, words: 3 }.rarity(4)) == .Err(wrong)
+    let t = Totals { rows: 5, words: 50 }
+    assert (try t.gain(1.0, 0, 10)) == .Err(wrong)
+    assert (try t.gain(1.0, 11, 10)) == .Err(wrong)
+    assert (try t.gain(1.0, 1, 51)) == .Err(wrong)
+    assert (try Totals { rows: 5, words: 0 }.gain(1.0, 0, 0)) == .Err(wrong)
+}
