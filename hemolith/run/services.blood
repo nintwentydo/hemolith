@@ -1,0 +1,291 @@
+/// Checks a request against a schema, chooses how to run it, and runs it.
+///
+/// Rows come and go through two services, [[Rows]] and [[Changes]], so this package never touches a
+/// file. Each kind of storage gives them a layer. `Tables.InMemory` is one, for tests.
+namespace hemolith.run
+
+/// Where a row is. Row numbers belong to Hemolith and never reach a user.
+@derive(Copy, Eq, Show)
+pub struct RowAt { pub table: u32, pub number: u64 }
+
+/// How a query reads. Every answer comes from one moment, plus whatever this request has changed so
+/// far through [[Changes]].
+///
+/// **Who owns the bytes.** The caller does. It hands over a batch, and the layer copies each row into
+/// it once. Nothing is lent out of a layer, so a shared page is only looked at while the call runs.
+/// The caller then reads single fields straight out of the batch with `value.Row`, without another
+/// copy, and uses the same batch again for the next call.
+///
+/// **Batches.** A layer adds items while `has_room()` is true, then stops. It always adds at least one
+/// if there is one, so a row that's bigger than the batch still gets through. Ops that return a bool
+/// say whether there are more. That can only be true if the call added something.
+///
+/// **Numbers.** `table` and `index` are the numbers in the schema. A unique rule and a reference field
+/// each have an index too: `Unique.number` and `Field.index`. The caller only asks for ones that exist.
+///
+/// A row that's older than the table's newest field is given as it was saved. The caller fills in
+/// `Field.before`.
+pub service Rows {
+    /// A table's rows, in ascending row number, starting with the first one above `after`.
+    fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError }
+
+    /// The rows with these numbers, in this order. A number with no row gets `add_absent`, so item `i`
+    /// always answers `numbers[i]`. If the batch fills up first, the caller asks again for the rest.
+    fn get(table: u32, numbers: [u64], mut batch: RowBatch) fails { ReadError }
+
+    /// The rows with these IDs, under the same rules as [[Rows.get]].
+    fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError }
+
+    /// The number of the row with this ID, without reading the row.
+    fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError }
+
+    /// The rows in a stretch of an index or a unique rule, in key order. Backwards starts at the end of
+    /// the range. Rows with equal keys come in row number order, or the reverse when going backwards.
+    ///
+    /// A key is `value.push_key` for each field of the index, in its order and direction. **Every row
+    /// has an entry**, even one with missing values, or a query that sorts by the index would lose it.
+    /// The range can be longer than any key that fits in a tree.
+    ///
+    /// `place` is new for the first call. The layer leaves a note in it to carry on from.
+    fn range(index: u32, keys: KeyRange, backwards: bool, mut place: Place, mut batch: NumberBatch) -> bool fails { ReadError }
+
+    /// The rows that point at `target` through one reference field, in ascending row number, starting
+    /// with the first one above `after`.
+    ///
+    /// If the field is one of its table's two ends, each comes with the number of the row at the other
+    /// end, through `add_link`. If the table's link goes both ways, the index of either end gives the
+    /// links on both sides, and a link from a row to itself comes once.
+    fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError }
+
+    /// The rows of `table` that something points at through this reference field, each one once, in
+    /// ascending row number. Links that go both ways follow the same rule as in [[Rows.links]].
+    fn targets(index: u32, table: u32, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError }
+
+    /// The highest row number in the table, if that's quick to find. It only makes big walks faster.
+    fn highest(_table: u32) -> Option<u64> { .None }
+}
+
+/// How a request changes things. One layer gives both this and [[Rows]], so each statement reads what
+/// the ones before it did.
+///
+/// The caller works out which rows change and what goes in them. It makes sure every value fits its
+/// field, every required field has one, and every `check` passes. The layer looks after everything that
+/// takes an index: IDs, unique rules, references and delete rules.
+///
+/// If any call fails, the caller calls [[Changes.undo]]. A layer that ends without [[Changes.finish]]
+/// having worked leaves everything as it was, too.
+pub service Changes {
+    /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works.
+    fn begin() fails { ChangeError }
+
+    /// Adds a row and gives its ID and number. `row` is in row form, written for the table's current
+    /// version. With no `id`, the layer makes one. An `id` is already known to be a UUIDv7. One that has
+    /// ever been used in this table is refused at once, even if its row is gone.
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError }
+
+    /// Puts new contents in a row that's there. Its ID and number stay.
+    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError }
+
+    /// Removes rows, and does what the delete rules say straight away: rows with `on delete cascade` go
+    /// too, and references with `on delete set null` are cleared. Rows with `on delete restrict` are
+    /// left for [[Changes.finish]] to look at. A number that's already gone is skipped.
+    ///
+    /// Each row that had a reference cleared and is still there goes in `cleared` once, so that the
+    /// caller can check it again. If more than `most` rows would be removed or cleared, it fails with
+    /// `TooManyRows`.
+    fn delete(table: u32, numbers: [u64], most: u64, mut cleared: Vec<RowAt>) fails { ChangeError }
+
+    /// Moves the database to a new schema, doing every step in `steps`, which come from `schema.apply`.
+    ///
+    /// For `CheckRows` the layer looks at required fields, choices and the tables a reference can point
+    /// to. It can't read a `check`, so the caller reads those rows again afterwards and does that part.
+    /// For `LosesData` the caller has already asked the user.
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError }
+
+    /// Looks at unique rules and references, then makes the whole request real. References come first
+    /// and are refused in this order: rows in the way of a delete, then references to rows that were
+    /// never there.
+    fn finish() fails { ChangeError }
+
+    /// Forgets everything since [[Changes.begin]]. It's fine to call it twice.
+    fn undo()
+}
+
+/// Why a layer couldn't read. The codes are the layer's own, such as `damaged_page`, and shouldn't
+/// change between versions.
+@derive(Eq, Show)
+pub struct ReadError {
+    pub code: str,
+    /// Where it went wrong, such as the number of the page.
+    pub at: u64,
+    /// More for a person to read. Can be empty.
+    pub detail: str = "",
+}
+
+/// Why a layer refused a change.
+@derive(Eq, Show)
+pub enum ChangeError {
+    IdTaken { table: u32, id: std.Uuid },
+    /// Two rows have the same values in a unique rule. `ids` has both, the older row first.
+    UniqueClash { table: u32, index: u32, ids: (std.Uuid, std.Uuid) },
+    /// A row points at a row that isn't there and wasn't deleted by this request.
+    MissingRow { table: u32, slot: u16, id: std.Uuid, target: hemolith.value.RowRef },
+    /// Rows still point at something this request deleted. One entry for each reference field.
+    DeleteBlocked(Vec<Blocker>),
+    /// A delete reached more rows than it was allowed to.
+    TooManyRows,
+    /// What's in an indexed field is too long for a key.
+    KeyTooLong { table: u32, index: u32, id: std.Uuid },
+    /// Step `step` of a structure change needs the table to be empty, and it isn't.
+    NotEmpty { step: u64 },
+    /// A saved row doesn't fit step `step` of a structure change.
+    DoesNotFit { step: u64, slot: Option<u16>, id: std.Uuid },
+    /// The layer couldn't read, write or save. It may also refuse every change, with its own code.
+    Failed(ReadError),
+}
+
+@derive(Eq, Show)
+pub struct Blocker {
+    pub table: u32,
+    pub slot: u16,
+    pub count: u64,
+    /// The first few rows in the way, up to [[MOST_BLOCKERS_SHOWN]], in ascending row number.
+    pub first: Vec<std.Uuid>,
+}
+
+/// How many rows a [[Blocker]] names. The rest are only counted.
+pub const MOST_BLOCKERS_SHOWN: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub struct NewRow { pub id: std.Uuid, pub number: u64 }
+
+/// A stretch of an index: from `from`, up to but not including `to`. An empty `from` is the start, and
+/// no `to` is the end.
+@derive(Eq, Show)
+pub struct KeyRange { pub from: Vec<u8>, pub to: Option<Vec<u8>> }
+
+/// Where [[Rows.range]] is up to. What's in it is up to the layer. It's empty before the first call.
+pub struct Place { pub bytes: Vec<u8> = [] }
+
+/// Rows copied out of a layer, one after the other in one buffer.
+pub struct RowBatch {
+    /// A layer adds a row's bytes here itself if that saves a copy: call [[RowBatch.start_row]], add the
+    /// bytes, then [[RowBatch.end_row]]. Otherwise use [[RowBatch.add]].
+    pub bytes: Vec<u8>,
+    priv heads: Vec<RowHead>,
+    priv most_rows: u64,
+    priv most_bytes: u64,
+}
+
+@derive(Copy)
+priv struct RowHead { priv id: std.Uuid, priv number: u64, priv start: u64, priv end: u64 }
+
+/// Marks an item that has no row. No row's bytes start here.
+priv const ABSENT: u64 = std.u64.MAX
+
+pub fn RowBatch.new() -> RowBatch { RowBatch { bytes: [], heads: [], most_rows: 0, most_bytes: 0 } }
+
+/// Empties the batch for another call, and sets how much it takes. It keeps its memory.
+pub fn RowBatch.reset(mut b: RowBatch, most_rows: u64, most_bytes: u64) {
+    b.bytes.clear()
+    b.heads.clear()
+    b.most_rows = most_rows
+    b.most_bytes = most_bytes
+}
+
+/// Whether a layer should add another item.
+@inline
+pub fn RowBatch.has_room(b: RowBatch) -> bool {
+    b.heads.is_empty() || b.heads.len() < b.most_rows && b.bytes.len() < b.most_bytes
+}
+
+/// Drops any bytes that don't belong to a finished row, so a read that had to start again is clean.
+@inline
+pub fn RowBatch.start_row(mut b: RowBatch) { b.bytes.truncate(b.end_of_last()) }
+
+/// Makes everything added to `bytes` since the last item into a row.
+@inline
+pub fn RowBatch.end_row(mut b: RowBatch, number: u64, id: std.Uuid) {
+    let start = b.end_of_last()
+    b.heads.push(RowHead { id, number, start, end: b.bytes.len() })
+}
+
+/// Adds a row by copying it.
+@inline
+pub fn RowBatch.add(mut b: RowBatch, number: u64, id: std.Uuid, row: [u8]) {
+    b.start_row()
+    b.bytes.push_bytes(row)
+    b.end_row(number, id)
+}
+
+/// Says that there's no row for this item.
+pub fn RowBatch.add_absent(mut b: RowBatch) {
+    b.start_row()
+    let end = b.bytes.len()
+    b.heads.push(RowHead { id: std.Uuid.nil(), number: 0, start: ABSENT, end })
+}
+
+@inline
+priv fn RowBatch.end_of_last(b: RowBatch) -> u64 {
+    let n = b.heads.len()
+    if n == 0 { 0 } else { b.heads[n - 1].end }
+}
+
+/// How many items there are, counting absent ones.
+@inline
+pub fn RowBatch.len(b: RowBatch) -> u64 { b.heads.len() }
+
+/// Whether item `i` has a row.
+@inline
+pub fn RowBatch.is_here(b: RowBatch, i: u64) -> bool { b.heads[i].start != ABSENT }
+
+@inline
+pub fn RowBatch.number(b: RowBatch, i: u64) -> u64 { b.heads[i].number }
+
+@inline
+pub fn RowBatch.id(b: RowBatch, i: u64) -> std.Uuid { b.heads[i].id }
+
+/// The bytes of item `i`, in row form. Empty if it's absent, and no real row is empty.
+@inline
+pub fn RowBatch.row(b: RowBatch, i: u64) -> [u8] from { b } {
+    let head = b.heads[i]
+    if head.start == ABSENT { b.bytes[0..0] } else { b.bytes[head.start..head.end] }
+}
+
+/// Row numbers from a layer, and for links the row at the other end of each.
+pub struct NumberBatch {
+    priv numbers: Vec<u64>,
+    /// As long as `numbers`, or empty if these aren't links.
+    priv others: Vec<u64>,
+    priv most: u64,
+}
+
+pub fn NumberBatch.new() -> NumberBatch { NumberBatch { numbers: [], others: [], most: 0 } }
+
+/// Empties the batch for another call, and sets how much it takes. It keeps its memory.
+pub fn NumberBatch.reset(mut b: NumberBatch, most: u64) {
+    b.numbers.clear()
+    b.others.clear()
+    b.most = most
+}
+
+@inline
+pub fn NumberBatch.has_room(b: NumberBatch) -> bool { b.numbers.is_empty() || b.numbers.len() < b.most }
+
+@inline
+pub fn NumberBatch.add(mut b: NumberBatch, number: u64) { b.numbers.push(number) }
+
+/// Adds a row that links two others, and the number of the row at its other end.
+@inline
+pub fn NumberBatch.add_link(mut b: NumberBatch, number: u64, other: u64) {
+    b.numbers.push(number)
+    b.others.push(other)
+}
+
+@inline
+pub fn NumberBatch.len(b: NumberBatch) -> u64 { b.numbers.len() }
+
+pub fn NumberBatch.numbers(b: NumberBatch) -> [u64] from { b } { b.numbers }
+
+/// The other end of each link, or nothing if the layer didn't give them.
+pub fn NumberBatch.others(b: NumberBatch) -> [u64] from { b } { b.others }
