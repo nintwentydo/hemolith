@@ -576,7 +576,7 @@ priv fn quiet_day(day: u64) -> Quiet needs { std.sys.Fs } fails { Error, hemolit
             defer s.close()
             for i in 0..DAY_REQUESTS {
                 q.heard.push(send_at(mut s, day, i))
-                tidy_now_and_then(s, i)?
+                look_after(s, day, i)?
             }
         }
         q.done = Disk.done()
@@ -596,7 +596,7 @@ priv fn quiet_day(day: u64) -> Quiet needs { std.sys.Fs } fails { Error, hemolit
             q.prints.push(fingerprint(mut looker)?)
             let again = send_at(mut s, day, i)
             assert again == q.heard[i]
-            tidy_now_and_then(s, i)?
+            look_after(s, day, i)?
         }
         q.pictures.push(provide { At(MORNING) } { picture(mut looker)? })
         q.prints.push(fingerprint(mut looker)?)
@@ -604,8 +604,11 @@ priv fn quiet_day(day: u64) -> Quiet needs { std.sys.Fs } fails { Error, hemolit
     q
 }
 
-/// The log also moves into the data file by itself when it's full, but not at the same places.
-priv fn tidy_now_and_then(s: Session, i: u64) needs { std.sys.Fs } fails { Error } { if i % 9 == 8 { s.tidy()? } }
+/// The log also moves into the data file by itself when it's full, but not at the same places. Every other day has upkeep, as a server
+/// would. After that, writes leave more of the tidying to it.
+priv fn look_after(s: Session, day: u64, i: u64) needs { std.sys.Fs } fails { Error } {
+    if i % 9 == 8 { s.tidy()? } else if day % 2 == 1 && i % 3 == 1 { s.upkeep()? }
+}
 
 /// What went wrong with a check, in words.
 priv struct Wrong { why: str }
@@ -631,7 +634,7 @@ priv fn until_trouble(day: u64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Random
     for i in 0..DAY_REQUESTS {
         heard.push(send_at(mut s, day, i))
         if heard[i] is .Failed(_) | .MaybeSaved(_) { break }
-        if (try tidy_now_and_then(s, i)) is .Err(_) { break }
+        if (try look_after(s, day, i)) is .Err(_) { break }
     }
     heard
 }
@@ -807,7 +810,7 @@ priv fn send_through_trouble(q: Quiet, t: Trouble, mut replies: Vec<str>, mut fa
         replies.push(match heard { .Yes(x) | .No(x) => x.clone(), _ => "" })
         tries = 0
         // Whether this works isn't what's being tested.
-        if (try tidy_now_and_then(s, i)) is .Err(_) { continue }
+        if (try look_after(s, q.day, i)) is .Err(_) { continue }
     }
     false
 }
