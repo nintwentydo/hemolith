@@ -1,0 +1,139 @@
+namespace hemolith.value
+
+/// The answer to a comparison. When either side is missing, nobody knows.
+@derive(Copy, Eq, Show)
+pub enum Truth { True, False, Unknown }
+
+pub fn Truth.of(known: bool) -> Truth { if known { .True } else { .False } }
+
+/// False if either side is false, even when the other is unknown.
+pub fn Truth.and(a: Truth, b: Truth) -> Truth {
+    match (a, b) {
+        (.False, _) => .False,
+        (_, .False) => .False,
+        (.True, .True) => .True,
+        _ => .Unknown,
+    }
+}
+
+/// True if either side is true, even when the other is unknown.
+pub fn Truth.or(a: Truth, b: Truth) -> Truth {
+    match (a, b) {
+        (.True, _) => .True,
+        (_, .True) => .True,
+        (.False, .False) => .False,
+        _ => .Unknown,
+    }
+}
+
+pub fn Truth.not(a: Truth) -> Truth {
+    match a {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+/// Whether a `where` keeps the row. Only a definite yes does.
+pub fn Truth.matches(a: Truth) -> bool { a is .True }
+
+/// Whether a check on a row passes. Only a definite no fails it.
+pub fn Truth.passes_check(a: Truth) -> bool { !(a is .False) }
+
+/// Refuses two kinds that can't be compared. A query should ask this before it reads any rows, so
+/// that a mistake is refused even when every value turns out to be missing.
+pub fn check_comparable(a: Kind, b: Kind) fails { Error } {
+    if a is .Json || b is .Json { fail bad(.NotComparable) }
+    if a == b { return }
+    match (a, b) {
+        (.Int, .Decimal) | (.Decimal, .Int) | (.Int, .Float) | (.Float, .Int) => {},
+        _ => fail bad(.WrongType),
+    }
+}
+
+/// Compares two values by their exact worth. `.None` means at least one is missing.
+///
+/// Numbers of different types compare as numbers, without turning one into the other and losing
+/// digits. Text goes by code point, which is also the order of its UTF-8 bytes. An enum goes by the
+/// order its choices were declared.
+pub fn compare(a: Value, b: Value) -> Option<Ordering> fails { Error } {
+    if a is .Json(_) || b is .Json(_) { fail bad(.NotComparable) }
+    if a.is_missing() || b.is_missing() { return .None }
+    .Some(compare_known(a, b)?)
+}
+
+priv fn compare_known(a: Value, b: Value) -> Ordering fails { Error } {
+    match (a, b) {
+        (.Text(x), .Text(y)) => std.bytes.cmp(x, y),
+        (.Bool(x), .Bool(y)) => x.cmp(y),
+        (.Bytes(x), .Bytes(y)) => std.bytes.cmp(x, y),
+        (.Enum(x), .Enum(y)) => {
+            if x.enum_type != y.enum_type { fail bad(.WrongType) }
+            x.choice.cmp(y.choice)
+        },
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Decimal(x), .Decimal(y)) => x.cmp(y),
+        (.Int(x), .Decimal(y)) => decimal.Decimal.from_i64(x).cmp(y),
+        (.Decimal(x), .Int(y)) => x.cmp(decimal.Decimal.from_i64(y)),
+        (.Float(x), .Float(y)) => compare_floats(x, y)?,
+        (.Int(x), .Float(y)) => compare_int_float(x, y)?,
+        (.Float(x), .Int(y)) => compare_int_float(y, x)?.reverse(),
+        (.Date(x), .Date(y)) => x.cmp(y),
+        (.Time(x), .Time(y)) => x.cmp(y),
+        (.Timestamp(x), .Timestamp(y)) => x.cmp(y),
+        (.Reference(x), .Reference(y)) => {
+            let by_table = x.table.cmp(y.table)
+            if by_table is .Equal { x.id.cmp(y.id) } else { by_table }
+        },
+        _ => fail bad(.WrongType),
+    }
+}
+
+pub fn equal(a: Value, b: Value) -> Truth fails { Error } { truth_of(compare(a, b)?) { o => o is .Equal } }
+pub fn not_equal(a: Value, b: Value) -> Truth fails { Error } { truth_of(compare(a, b)?) { o => !(o is .Equal) } }
+pub fn less(a: Value, b: Value) -> Truth fails { Error } { truth_of(compare(a, b)?) { o => o is .Less } }
+pub fn less_or_equal(a: Value, b: Value) -> Truth fails { Error } { truth_of(compare(a, b)?) { o => !(o is .Greater) } }
+pub fn greater(a: Value, b: Value) -> Truth fails { Error } { truth_of(compare(a, b)?) { o => o is .Greater } }
+pub fn greater_or_equal(a: Value, b: Value) -> Truth fails { Error } { truth_of(compare(a, b)?) { o => !(o is .Less) } }
+
+priv fn truth_of(found: Option<Ordering>, holds: Ordering -> bool) -> Truth {
+    match found {
+        .Some(o) => Truth.of(holds(o)),
+        .None => .Unknown,
+    }
+}
+
+/// The order for `order by`. Missing values come last whichever way it sorts.
+pub fn sort_order(a: Value, b: Value, descending: bool) -> Ordering fails { Error } {
+    if a is .Json(_) || b is .Json(_) { fail bad(.NotComparable) }
+    match (a.is_missing(), b.is_missing()) {
+        (true, true) => .Equal,
+        (true, false) => .Greater,
+        (false, true) => .Less,
+        (false, false) => {
+            let o = compare_known(a, b)?
+            if descending { o.reverse() } else { o }
+        },
+    }
+}
+
+
+priv fn compare_floats(x: f64, y: f64) -> Ordering fails { Error } {
+    if !x.is_finite() || !y.is_finite() { fail bad(.NotFinite) }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// Compares an int with a float as exact numbers. Turning a big int into a float would lose digits
+/// and call two different numbers equal.
+priv fn compare_int_float(x: i64, y: f64) -> Ordering fails { Error } {
+    if !y.is_finite() { fail bad(.NotFinite) }
+    // 2^63. Every int is below it, and the lowest int is exactly minus it.
+    let edge: f64 = 9223372036854775808.0f64
+    if y >= edge { return .Less }
+    if y < -edge { return .Greater }
+    // Cuts off anything after the point, and what's left is an exact int.
+    let whole: i64 = y.to_i64()
+    if x != whole { return x.cmp(whole) }
+    let rest = y - whole.to_f64()
+    if rest > 0.0f64 { .Less } else if rest < 0.0f64 { .Greater } else { .Equal }
+}

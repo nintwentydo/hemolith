@@ -1,2 +1,201 @@
 /// Field types, values, comparison, exact sums, and how values are written as bytes.
+///
+/// Every value a row can hold is one `Value`. A missing value is its own case, never a zero or an
+/// empty text. Anything that can't be done exactly is refused with an [[Error]], and nothing in
+/// this package traps on bytes or values that came from outside.
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `value.blood` | the types, and turning a value into a field's type |
+/// | `error.blood` | every way this package refuses, each with a short code |
+/// | `compare.blood` | true, false and unknown, and the order for sorting |
+/// | `exact.blood`, `arithmetic.blood` | `+ - * /` that never round without saying so |
+/// | `total.blood` | count, sum, min, max and average |
+/// | `dates.blood`, `text.blood`, `json.blood`, `uuid.blood` | reading and printing |
+/// | `key.blood` | key form: bytes that sort the way the values do |
+/// | `row.blood` | row form: a compact row that can lend one field |
 namespace hemolith.value
+
+/// The longest text, bytes or JSON one field can hold: 1 MiB.
+pub const MAX_VALUE_BYTES: u64 = 1_048_576
+
+/// The most decimal places a field or a result can have.
+pub const MAX_PLACES: u8 = 28u8
+
+/// What a field can hold.
+@derive(Eq, Show)
+pub enum FieldType {
+    Text,
+    Bool,
+    Bytes,
+    Json,
+    /// The number of the enum type. Its choices and their names live in the schema.
+    Enum(u32),
+    Int,
+    /// How many decimal places, 0 to 28.
+    Decimal(u8),
+    Float,
+    Date,
+    Time,
+    Timestamp,
+    /// The numbers of the tables it can point to. One or more.
+    Reference(Vec<u32>),
+}
+
+/// A field type without its details. Expressions have a kind too, so a query can be checked
+/// before it reads any rows.
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Bool, Bytes, Json, Enum, Int, Decimal, Float, Date, Time, Timestamp, Reference }
+
+/// Points at one row. The ID alone says which row, but the table says where to look.
+@derive(Copy, Eq, Show)
+pub struct RowRef {
+    pub table: u32,
+    pub id: std.Uuid,
+}
+
+/// One choice of one enum type. It carries the type's number so that the first choice of one enum
+/// never passes for the first choice of another.
+@derive(Copy, Eq, Show)
+pub struct EnumChoice {
+    pub enum_type: u32,
+    pub choice: u16,
+}
+
+/// A value, or the lack of one.
+///
+/// There is no `==` on purpose. Two missing values aren't equal and aren't different, so use
+/// [[equal]] to compare the way a query does, or [[Value.is_same]] to ask whether two values are
+/// identical in every detail.
+@derive(Show)
+pub enum Value {
+    Missing,
+    Text(str),
+    Bool(bool),
+    Bytes(Vec<u8>),
+    /// Make one with [[read_json]], which checks it.
+    Json(Json),
+    Enum(EnumChoice),
+    Int(i64),
+    /// Use this package's arithmetic on it. The `checked_*` methods of `decimal.Decimal` round
+    /// when they run out of room, and don't say so.
+    Decimal(decimal.Decimal),
+    /// Never NaN or infinite. Make one with [[finite]].
+    Float(f64),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Microseconds since midnight.
+    Time(i64),
+    /// Microseconds since 1970-01-01T00:00:00Z.
+    Timestamp(i64),
+    Reference(RowRef),
+}
+
+pub fn FieldType.kind(t: FieldType) -> Kind {
+    match t {
+        .Text => .Text,
+        .Bool => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Enum(_) => .Enum,
+        .Int => .Int,
+        .Decimal(_) => .Decimal,
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        .Reference(_) => .Reference,
+    }
+}
+
+/// The kind of a value, or `.None` for a missing one, which could have been any kind.
+pub fn Value.kind(v: Value) -> Option<Kind> {
+    match v {
+        .Missing => .None,
+        .Text(_) => .Some(.Text),
+        .Bool(_) => .Some(.Bool),
+        .Bytes(_) => .Some(.Bytes),
+        .Json(_) => .Some(.Json),
+        .Enum(_) => .Some(.Enum),
+        .Int(_) => .Some(.Int),
+        .Decimal(_) => .Some(.Decimal),
+        .Float(_) => .Some(.Float),
+        .Date(_) => .Some(.Date),
+        .Time(_) => .Some(.Time),
+        .Timestamp(_) => .Some(.Timestamp),
+        .Reference(_) => .Some(.Reference),
+    }
+}
+
+pub fn Value.is_missing(v: Value) -> bool { v is .Missing }
+
+/// Whether two values are identical, down to the decimal places. `1.2` and `1.20` are equal but not
+/// the same, and missing is the same as missing. It's for tests and for telling whether an update
+/// changed anything, not for queries.
+pub fn Value.is_same(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Missing, .Missing) => true,
+        (.Text(x), .Text(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Bytes(x), .Bytes(y)) => x == y,
+        (.Json(x), .Json(y)) => x == y,
+        (.Enum(x), .Enum(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Decimal(x), .Decimal(y)) => x.exact_eq(y),
+        (.Float(x), .Float(y)) => std.f64.to_bits(x) == std.f64.to_bits(y),
+        (.Date(x), .Date(y)) => x == y,
+        (.Time(x), .Time(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.Reference(x), .Reference(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// A float as Hemolith keeps it: NaN and infinity are refused, and `-0.0` becomes `0.0`.
+pub fn finite(x: f64) -> f64 fails { Error } {
+    if !x.is_finite() { fail bad(.NotFinite) }
+    if x == 0.0f64 { 0.0f64 } else { x }
+}
+
+/// Turns a value into the type of the field it's going into, exactly or not at all.
+///
+/// `5` goes into a `decimal(2)` as `5.00`, `3.0` goes into an `int` as `3`, and an `int` goes into a
+/// `float` if the float can hold it exactly. A decimal and a float never mix by themselves: use
+/// [[nearest_float]] to say that rounding is fine. Missing always passes, because whether a field
+/// is required is up to the schema.
+pub fn fit(v: Value, t: FieldType) -> Value fails { Error } {
+    match (v, t) {
+        (.Missing, _) => .Missing,
+        (.Text(x), .Text) => {
+            if x.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
+            .Text(x.clone())
+        },
+        (.Bytes(x), .Bytes) => {
+            if x.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
+            .Bytes(x.clone())
+        },
+        (.Json(x), .Json) => {
+            // Its size was checked when it was made.
+            .Json(x.clone())
+        },
+        (.Bool(x), .Bool) => .Bool(x),
+        (.Enum(x), .Enum(want)) => {
+            if x.enum_type != want { fail bad(.WrongType) }
+            .Enum(x)
+        },
+        (.Int(x), .Int) => .Int(x),
+        (.Decimal(x), .Int) => .Int(decimal_to_int(x)?),
+        (.Int(x), .Decimal(places)) => .Decimal(to_places(decimal.Decimal.from_i64(x), places)?),
+        (.Decimal(x), .Decimal(places)) => .Decimal(to_places(x, places)?),
+        (.Int(x), .Float) => .Float(int_to_float(x)?),
+        (.Float(x), .Float) => .Float(finite(x)?),
+        (.Date(x), .Date) => .Date(check_date(x)?),
+        (.Time(x), .Time) => .Time(check_time(x)?),
+        (.Timestamp(x), .Timestamp) => .Timestamp(check_timestamp(x)?),
+        (.Reference(x), .Reference(targets)) => {
+            if !targets.contains(x.table) { fail bad(.WrongTable) }
+            .Reference(x)
+        },
+        _ => fail bad(.WrongType),
+    }
+}

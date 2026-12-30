@@ -1,0 +1,278 @@
+// Every limit, at the limit and one past it, and the answers that only just don't fit.
+namespace hemolith.value
+
+priv fn refused(r: Result<Value, Error>) -> str {
+    match r {
+        .Ok(v) => "ok ${to_text(v) ?? "?"}",
+        .Err(e) => e.code(),
+    }
+}
+
+priv fn number(s: str) -> Value { .Decimal(read_decimal(s) ?? decimal.Decimal.ZERO) }
+
+/// `n` letters.
+priv fn letters(n: u64) -> str { std.text.from_utf8_lossy(Vec.filled<u8>(n, 'a')) }
+
+test "a rounded answer has the places asked for, or is refused" {
+    let most = number("79228162514264337593543950335")
+    assert refused(try divide_rounded(most, .Int(1), 0u8)) == "ok 79228162514264337593543950335"
+    // Dropping the places to make it fit would give an answer nobody asked for.
+    assert refused(try divide_rounded(most, .Int(1), 2u8)) == "overflow"
+    assert refused(try divide_rounded(number("79228162514264337593543950334"), .Int(3), 2u8)) == "overflow"
+    assert refused(try divide_rounded(number("79228162514264337593543950334"), .Int(3), 0u8)) == "ok 26409387504754779197847983445"
+    // The biggest that fits in 2 places, and the first that doesn't.
+    assert refused(try divide_rounded(number("792281625142643375935439503.35"), .Int(1), 2u8)) == "ok 792281625142643375935439503.35"
+    assert refused(try divide_rounded(number("7922816251426433759354395034"), .Int(10), 2u8)) == "overflow"
+    // This one only passes the limit because it's rounded up: 335.7 becomes 336.
+    assert refused(try divide_rounded(number("55459713759985036315480765234"), number("0.7"), 0u8)) == "ok 79228162514264337593543950334"
+    assert refused(try divide_rounded(number("55459713759985036315480765235"), number("0.7"), 0u8)) == "overflow"
+    assert refused(try divide_rounded(.Int(3), .Int(1), 4u8)) == "ok 3.0000"
+    assert refused(try divide_rounded(.Int(0), .Int(-1), 2u8)) == "ok 0.00"
+
+    let total = Total.new(.Average, .Decimal(0u8))?
+    total.add(most)?
+    assert refused(try total.finish_rounded(0u8)) == "ok 79228162514264337593543950335"
+    assert refused(try total.finish_rounded(2u8)) == "overflow"
+}
+
+test "totals of floats refuse what a float can't be here" {
+    for what in [Aggregate.Min, .Max, .Sum, .Average] {
+        for odd in [std.f64.NAN, 1.0f64 / 0.0f64, -1.0f64 / 0.0f64] {
+            let first = Total.new(what, .Float)?
+            assert (try first.add(.Float(odd))) is .Err(e) && e.kind is .NotFinite
+            // It still hasn't seen a row, so a sum is 0 and not missing.
+            assert refused(try first.finish()) == if what is .Sum { "ok 0.0" } else { "ok ?" }
+            let second = Total.new(what, .Float)?
+            second.add(.Float(1.0f64))?
+            assert (try second.add(.Float(odd))) is .Err(f) && f.kind is .NotFinite
+            // The refused row isn't counted.
+            assert refused(try second.finish()) == "ok 1.0"
+        }
+        let zero = Total.new(what, .Float)?
+        zero.add(.Float(-0.0f64))?
+        assert zero.finish()?.is_same(.Float(0.0f64))
+    }
+}
+
+test "an average that would vanish is refused" {
+    let total = Total.new(.Average, .Float)?
+    total.add(.Float(5e-324f64))?
+    assert refused(try total.finish()) == "ok 5e-324"
+    total.add(.Float(0.0f64))?
+    total.add(.Float(0.0f64))?
+    assert refused(try total.finish()) == "underflow"
+    let nothing = Total.new(.Average, .Float)?
+    for x in [1.5f64, -1.5f64, 0.0f64] { nothing.add(.Float(x))? }
+    assert refused(try nothing.finish()) == "ok 0.0"
+}
+
+/// A total that has seen 2^64 - 1 rows, all of them 1.
+priv fn full_total(what: Aggregate) -> Total fails { Error } {
+    let total = Total.new(what, .Int)?
+    total.add(.Int(1))?
+    for _ in 0..63 {
+        let same = total.clone()
+        total.combine(same)?
+        total.add(.Int(1))?
+    }
+    total
+}
+
+test "a total can't count past 2^64 rows" {
+    for v in [Value.Int(5), .Missing] {
+        let total = full_total(.Average)?
+        assert (try total.add(v)) is .Err(e) && e.kind is .Overflow
+        let one = Total.new(.Average, .Int)?
+        one.add(v)?
+        assert (try total.combine(one)) is .Err(f) && f.kind is .Overflow
+        // What was refused left nothing behind.
+        assert refused(try total.finish()) == "ok 1"
+        total.combine(Total.new(.Average, .Int)?)?
+    }
+    let rows = full_total(.CountRows)?
+    assert (try rows.add(.Missing)) is .Err(e) && e.kind is .Overflow
+}
+
+test "a value can be a mebibyte and no more" {
+    let most = letters(MAX_VALUE_BYTES)
+    let more = letters(MAX_VALUE_BYTES + 1)
+    assert (try read_text(most, .Text)).is_ok()
+    assert (try read_text(more, .Text)) is .Err(a) && a.kind is .TooLong
+    assert (try fit(.Text(most.clone()), .Text)).is_ok()
+    assert (try fit(.Text(more.clone()), .Text)) is .Err(b) && b.kind is .TooLong
+
+    // Nobody writes a number this long, and working it out would be slow.
+    let zeros = std.text.from_utf8_lossy(Vec.filled<u8>(MAX_VALUE_BYTES, '0'))
+    assert read_decimal(zeros)?.is_zero() && read_float(zeros)? == 0.0f64
+    zeros.push("0")
+    assert (try read_decimal(zeros)) is .Err(i) && i.kind is .TooLong
+    assert (try read_float(zeros)) is .Err(j) && j.kind is .TooLong
+
+    let hex = std.enc.hex_str(Vec.filled<u8>(MAX_VALUE_BYTES, 7u8))
+    assert read_bytes(hex)?.len() == MAX_VALUE_BYTES
+    hex.push("07")
+    assert (try read_bytes(hex)) is .Err(c) && c.kind is .TooLong
+    assert (try fit(.Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 7u8)), .Bytes)).is_ok()
+    assert (try fit(.Bytes(Vec.filled<u8>(MAX_VALUE_BYTES + 1, 7u8)), .Bytes)) is .Err(d) && d.kind is .TooLong
+
+    let quoted = "\"${letters(MAX_VALUE_BYTES - 2)}\""
+    assert quoted.len() == MAX_VALUE_BYTES
+    check_json(quoted)?
+    let json = read_text(quoted, .Json)?
+    assert (try fit(json, .Json)).is_ok()
+    quoted.push(" ")
+    assert (try check_json(quoted)) is .Err(e) && e.kind is .TooLong
+    assert (try read_json(quoted)) is .Err(f) && f.kind is .TooLong
+
+    // A row takes each of them at the limit, and not one byte more.
+    let out: Vec<u8> = []
+    push_row(mut out, 1, [.Some(.Text)], [.Text(most)])?
+    push_row(mut out, 1, [.Some(.Bytes)], [.Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 7u8))])?
+    push_row(mut out, 1, [.Some(.Json)], [json])?
+    assert (try push_row(mut out, 1, [.Some(.Text)], [.Text(more)])) is .Err(g) && g.kind is .TooLong
+    assert (try push_row(mut out, 1, [.Some(.Bytes)], [.Bytes(Vec.filled<u8>(MAX_VALUE_BYTES + 1, 7u8))])) is .Err(h) && h.kind is .TooLong
+}
+
+/// A row with two fields of bytes, made by hand so it can break the rules.
+priv fn two_fields(first: u64, second: u64) -> Vec<u8> {
+    // Version 1, offsets of four bytes each, two slots.
+    let out: Vec<u8> = [1, 2, 2]
+    out.push_u32_le(first.to_u32())
+    out.push_u32_le((first + second).to_u32())
+    out.push_bytes(Vec.filled<u8>(first + second, 9u8))
+    out
+}
+
+test "a row can be 1,114,112 bytes and no more" {
+    let types: [Option<FieldType>; 2] = [.Some(.Bytes), .Some(.Bytes)]
+    // The head and the offsets take 11.
+    let rest = MAX_ROW_BYTES - MAX_VALUE_BYTES - 11
+    let out: Vec<u8> = []
+    push_row(mut out, 1, types, [.Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 9u8)), .Bytes(Vec.filled<u8>(rest, 9u8))])?
+    assert out.len() == MAX_ROW_BYTES && out == two_fields(MAX_VALUE_BYTES, rest)
+    let .Some(row) = Row.open(out) else { assert false; return }
+    row.check(types)?
+    let more = try push_row(mut out, 1, types, [.Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 9u8)), .Bytes(Vec.filled<u8>(rest + 1, 9u8))])
+    assert more is .Err(e) && e.kind is .TooLong
+    assert out.len() == MAX_ROW_BYTES
+    let long = two_fields(MAX_VALUE_BYTES, rest + 1)
+    let .Some(over) = Row.open(long) else { assert false; return }
+    assert (try over.check(types)) is .Err(f) && f.kind is .Damaged
+    // The field is fine and the row isn't, then the other way round.
+    let wide = two_fields(MAX_VALUE_BYTES + 1, 0)
+    let .Some(odd) = Row.open(wide) else { assert false; return }
+    assert (try odd.check(types)) is .Err(g) && g.kind is .Damaged
+}
+
+test "the size of a row counts every part of its head" {
+    // The version takes two bytes. So does the number of slots, from 128 up.
+    for (slots, before_bitmap) in [(9u64, 4u64), (127, 4), (128, 5), (300, 5)] {
+        let types: Vec<Option<FieldType>> = [.Some(.Bytes) for _ in 0..slots]
+        // One is missing, so there's a bitmap.
+        let ends_at = before_bitmap + (slots + 7) / 8
+        let head = ends_at + slots * 4
+        let values: Vec<Value> = [.Bytes([]) for _ in 0..slots]
+        values[slots - 1] = .Missing
+        values[0] = .Bytes(Vec.filled<u8>(MAX_VALUE_BYTES, 9u8))
+        values[1] = .Bytes(Vec.filled<u8>(MAX_ROW_BYTES - MAX_VALUE_BYTES - head, 9u8))
+        let out: Vec<u8> = []
+        push_row(mut out, 300, types, values)?
+        assert out.len() == MAX_ROW_BYTES
+        let .Some(row) = Row.open(out) else { assert false; return }
+        row.check(types)?
+        // The same row with one more byte in its second field, so every end after the first is one later.
+        for slot in 1..slots {
+            let at = ends_at + slot * 4
+            let end = std.bytes.load_u32_le(out, at) + 1
+            for i in 0..4u64 { out[at + i] = ((end >> (i * 8).to_u32()) & 0xff).to_u8() }
+        }
+        out.push(9u8)
+        let .Some(over) = Row.open(out) else { assert false; return }
+        assert (try over.check(types)) is .Err(e) && e.kind is .Damaged
+    }
+}
+
+test "a row can have 4,096 slots and no more" {
+    let types: Vec<Option<FieldType>> = [.Some(.Int) for _ in 0..MAX_SLOTS + 1]
+    let values: Vec<Value> = [.Int(0) for _ in 0..MAX_SLOTS + 1]
+    let out: Vec<u8> = []
+    push_row(mut out, 1, types.view_of()[..MAX_SLOTS], values.view_of()[..MAX_SLOTS])?
+    assert Row.open(out) is .Some(row) && row.slots == MAX_SLOTS
+    assert (try push_row(mut out, 1, types, values)) is .Err(e) && e.kind is .TooManyFields
+    // Offsets of one byte each, and nothing after them.
+    let most: Vec<u8> = [1, 0, 0x80, 0x20]
+    most.push_bytes(Vec.filled<u8>(MAX_SLOTS, 0u8))
+    assert Row.open(most).is_some()
+    let more: Vec<u8> = [1, 0, 0x81, 0x20]
+    more.push_bytes(Vec.filled<u8>(MAX_SLOTS + 1, 0u8))
+    assert Row.open(more).is_none()
+}
+
+/// Everything a row says about itself, to compare two ways of opening one.
+priv fn described(r: Option<Row>) -> str {
+    let .Some(row) = r else { return "damaged" }
+    let out = "${row.version} ${row.slots}"
+    for slot in 0..row.slots + 1 { if row.bytes(slot) is .Here(b) { out.push(" ${std.enc.hex_str(b)}") } else { out.push(" -") } }
+    out
+}
+
+test "the short way to open a row agrees with the long way" (seed: u64) {
+    let rng = std.rand.Rng { state: seed }
+    let edges = [0u8, 1u8, 2u8, 3u8, 4u8, 8u8, 0x7fu8, 0x80u8, 0x81u8, 0xffu8]
+    let opened: u64 = 0
+    for _ in 0..40_000 {
+        let bytes: Vec<u8> = []
+        // Mostly bytes that a head really has, so that plenty of these open.
+        for i in 0..rng.below(12) { bytes.push(if rng.below(4) == 0 { edges[rng.below(10)] } else if i == 1 { rng.below(5).to_u8() } else { rng.below(4).to_u8() }) }
+        let found = described(Row.open(bytes))
+        assert found == described(open_long(bytes))
+        if found != "damaged" { opened += 1 }
+    }
+    assert opened > 200
+}
+
+/// How an int was read before: work it out, then see how many bytes it should have taken.
+priv fn read_and_measure(b: [u8]) -> Option<i64> {
+    let n = b.len()
+    if n == 0 { return .Some(0) }
+    if n > 8 { return .None }
+    let x: u64 = if b[n - 1] >= 0x80 { std.u64.MAX } else { 0 }
+    for i in 0..n { x = (x << 8) | b[n - 1 - i].to_u64() }
+    let value = x.to_i64()
+    if signed_width(value) != n { return .None }
+    .Some(value)
+}
+
+test "an int that was padded is refused, however short" {
+    let good: u64 = 0
+    for a in 0..256u64 {
+        let one = [a.to_u8()]
+        assert read_signed(one) == read_and_measure(one)
+        for b in 0..256u64 {
+            let two = [a.to_u8(), b.to_u8()]
+            assert read_signed(two) == read_and_measure(two)
+            for c in 0..256u64 {
+                let three = [a.to_u8(), b.to_u8(), c.to_u8()]
+                let found = read_signed(three)
+                if found != read_and_measure(three) { assert false }
+                if found.is_some() { good += 1 }
+            }
+        }
+    }
+    // Everything from -2^23 to 2^23 - 1, less what fits in two bytes.
+    assert good == 16_777_216 - 65_536
+}
+
+test "longer ints are read the same as before" (seed: u64) {
+    let rng = std.rand.Rng { state: seed }
+    let edges = [0u8, 1u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+    let refused_some = false
+    for _ in 0..20_000 {
+        let bytes: Vec<u8> = []
+        for _ in 0..4 + rng.below(6) { bytes.push(if rng.below(3) == 0 { rng.below(256).to_u8() } else { edges[rng.below(6)] }) }
+        let found = read_signed(bytes)
+        assert found == read_and_measure(bytes)
+        if found.is_none() && bytes.len() <= 8 { refused_some = true }
+    }
+    assert refused_some
+}

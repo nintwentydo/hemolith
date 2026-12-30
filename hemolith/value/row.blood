@@ -1,0 +1,564 @@
+// Row form: a compact row that can lend one field without reading the others.
+//
+//   varint    the version of the table the row was written for
+//   1 byte    bits 0-1: how wide the offsets are (0, 1 or 2 for 1, 2 or 4 bytes)
+//             bit 2: whether there's a bitmap. The other bits are 0
+//   varint    how many slots
+//   bitmap    one bit a slot, lowest first, set when it's missing. Only if something is
+//   offsets   where each slot's bytes end, counted from the start of the data
+//   data      each slot's bytes, one after the other
+//
+// A field's slot is its place in the order fields were added to the table. A removed field keeps its
+// slot, and new rows write it as missing. A row with fewer slots than the table was saved before the
+// rest were added.
+//
+// Slots don't say their type, and the schema does. A number takes as few bytes as it needs, so 0 takes
+// none:
+//
+//   int, date, time, timestamp   two's complement, lowest byte first
+//   decimal                      the same, for the number without its point. The type has the places
+//   bool                         nothing for false, 01 for true
+//   enum                         the choice number, lowest byte first
+//   float                        8 bytes, lowest first
+//   text, bytes, JSON            as they are
+//   reference                    16 bytes, then the table's number if there's more than one it could be
+namespace hemolith.value
+
+/// The most slots a table can use up, counting removed fields.
+pub const MAX_SLOTS: u64 = 4096
+/// The most bytes a whole row can take: one value of the longest kind, and 64 KiB for the rest.
+pub const MAX_ROW_BYTES: u64 = 1_114_112
+
+/// Adds a row to `out`. `types` has one entry for each slot, and `.None` for a removed field, which
+/// has to be missing. Values are turned into their field's type exactly, as [[fit]] does.
+///
+/// If it's refused, `out` is left as it was, and the error's `at` is the slot.
+pub fn push_row(mut out: Vec<u8>, version: u32, types: [Option<FieldType>], values: [Value]) fails { Error } {
+    let slots = types.len()
+    if slots > MAX_SLOTS { fail bad(.TooManyFields) }
+    if values.len() != slots { fail bad(.WrongType) }
+    // The data goes first, in a buffer of its own, because the offsets can only be as wide as the
+    // data needs.
+    let data: Vec<u8> = []
+    let ends: Vec<u32> = Vec.with_capacity(slots)
+    let missing: u64 = 0
+    for slot in 0..slots {
+        if values[slot] is .Missing {
+            missing += 1
+        } else {
+            let .Some(known) = types[slot] else { fail bad_at(.WrongType, slot) }
+            push_slot(mut data, values[slot], known) catch { Error { kind, .. } => fail bad_at(kind, slot) }
+        }
+        if data.len() > MAX_ROW_BYTES { fail bad_at(.TooLong, slot) }
+        ends.push(data.len().to_u32())
+    }
+    let start = out.len()
+    errdefer out.truncate(start)
+    push_varint(mut out, version)
+    let width = offset_width(data.len())
+    out.push(width | (if missing > 0 { HAS_BITMAP } else { 0u8 }))
+    push_varint(mut out, slots.to_u32())
+    if missing > 0 {
+        let bitmap = out.len()
+        for _ in 0..(slots + 7) / 8 { out.push(0u8) }
+        for slot in 0..slots {
+            if values[slot] is .Missing { out[bitmap + slot / 8] = out[bitmap + slot / 8] | (1u8 << (slot % 8).to_u8()) }
+        }
+    }
+    for end in ends {
+        match width {
+            0 => out.push(end.to_u8()),
+            1 => out.push_u16_le(end.to_u16()),
+            _ => out.push_u32_le(end),
+        }
+    }
+    out.push_bytes(data)
+    if out.len() - start > MAX_ROW_BYTES { fail bad(.TooLong) }
+}
+
+priv const HAS_BITMAP: u8 = 4u8
+
+priv fn offset_width(size: u64) -> u8 {
+    if size <= 0xff { 0 } else if size <= 0xffff { 1 } else { 2 }
+}
+
+priv fn push_slot(mut out: Vec<u8>, v: Value, t: FieldType) fails { Error } {
+    match (v, t) {
+        // The three that own memory go straight in, because fitting them would copy them first.
+        (.Text(x), .Text) => push_long(mut out, x)?,
+        (.Bytes(x), .Bytes) => push_long(mut out, x)?,
+        (.Json(x), .Json) => push_long(mut out, x.text)?,
+        _ => push_fitted(mut out, fit(v, t)?, t)?,
+    }
+}
+
+priv fn push_long(mut out: Vec<u8>, data: [u8]) fails { Error } {
+    if data.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
+    out.push_bytes(data)
+}
+
+priv fn push_fitted(mut out: Vec<u8>, v: Value, t: FieldType) fails { Error } {
+    match v {
+        .Bool(x) => {
+            if x { out.push(1u8) }
+        },
+        .Enum(x) => push_unsigned(mut out, x.choice.to_u64()),
+        .Int(x) | .Time(x) | .Timestamp(x) => push_signed(mut out, x),
+        .Date(x) => push_signed(mut out, x.to_i64()),
+        .Float(x) => out.push_u64_le(std.f64.to_bits(x)),
+        .Decimal(x) => push_signed_wide(mut out, x),
+        .Reference(x) => {
+            out.push_u64_be(x.id.hi)
+            out.push_u64_be(x.id.lo)
+            if t is .Reference(targets) && targets.len() > 1 { push_unsigned(mut out, x.table.to_u64()) }
+        },
+        _ => fail bad(.WrongType),
+    }
+}
+
+/// As few bytes as an int needs. The top bit of the last byte is the sign.
+priv fn push_signed(mut out: Vec<u8>, x: i64) {
+    let bytes = signed_width(x)
+    let rest = x
+    for _ in 0..bytes {
+        out.push((rest & 0xff).to_u8())
+        rest = rest >> 8
+    }
+}
+
+@inline
+priv fn signed_width(x: i64) -> u64 {
+    if x == 0 { return 0 }
+    // Flipping a negative leaves the same number of bits that matter, and one more is for the sign.
+    let size = if x < 0 { (~x).to_u64() } else { x.to_u64() }
+    (64 - size.leading_zeros()) / 8 + 1
+}
+
+priv fn push_unsigned(mut out: Vec<u8>, x: u64) {
+    let rest = x
+    while rest > 0 {
+        out.push((rest & 0xff).to_u8())
+        rest = rest >> 8
+    }
+}
+
+/// A decimal's digits, as few bytes as they need, up to 13.
+priv fn push_signed_wide(mut out: Vec<u8>, d: decimal.Decimal) {
+    let low = d.mantissa_lo()
+    let high = d.mantissa_hi().to_u64()
+    if d.is_negative() {
+        let (l, borrow) = std.u64.borrowing_sub(0u64, low, false)
+        let (h, _) = std.u64.borrowing_sub(0u64, high, borrow)
+        low = l
+        high = h
+    }
+    for _ in 0..wide_width(low, high) {
+        out.push((low & 0xff).to_u8())
+        low = (low >> 8) | (high << 56)
+        // Keeps the sign, so the bytes that run out are all sign.
+        high = (high.to_i64() >> 8).to_u64()
+    }
+}
+
+/// [[signed_width]] for 128 bits in two halves.
+priv fn wide_width(low: u64, high: u64) -> u64 {
+    let sign: u64 = if high >> 63 == 1 { std.u64.MAX } else { 0 }
+    let l = low ^ sign
+    let h = high ^ sign
+    if h != 0 { return (128 - h.leading_zeros()) / 8 + 1 }
+    if l != 0 { return (64 - l.leading_zeros()) / 8 + 1 }
+    if sign == 0 { 0 } else { 1 }
+}
+
+priv fn push_varint(mut out: Vec<u8>, x: u32) {
+    let rest = x
+    while rest >= 0x80 {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn varint_width(x: u32) -> u64 { if x == 0 { 1 } else { (38 - x.leading_zeros().to_u64()) / 7 } }
+
+/// Reads a varint of up to 32 bits, written the shortest way. `.None` means the bytes are damaged.
+@inline
+priv fn take_varint(bytes: [u8], mut at: u64) -> Option<u32> {
+    let n: u64 = 0
+    for i in 0..5u64 {
+        if at >= bytes.len() { return .None }
+        let b = bytes[at]
+        at += 1
+        n = n | ((b & 0x7f).to_u64() << (i * 7))
+        if b < 0x80 {
+            if b == 0 && i > 0 || n > std.u32.MAX.to_u64() { return .None }
+            return .Some(n.to_u32())
+        }
+    }
+    .None
+}
+
+/// A row that has been opened, which only means its head makes sense. Each read checks its own slot.
+///
+/// It lends the bytes it was given, so it costs nothing to make and nothing here allocates except
+/// [[Row.value]]. No bytes can make it trap.
+@derive(Copy)
+pub struct Row {
+    /// The version of the table the row was written for.
+    pub version: u32,
+    /// How many slots the row has. A field with a higher slot was added later.
+    pub slots: u64,
+    /// `.None` when nothing is missing.
+    priv has_bitmap: bool,
+    priv width: u8,
+    priv bitmap: [u8],
+    priv offsets: [u8],
+    priv data: [u8],
+}
+
+/// Opens a row without reading its fields. `.None` means the bytes are damaged.
+@inline
+pub fn Row.open(bytes: [u8]) -> Option<Row> {
+    // Nearly every row has a version and a slot count below 128, which take a byte each.
+    if bytes.len() >= 3 && (bytes[0] | bytes[2]) < 0x80 { return open_after(bytes, bytes[0].to_u32(), bytes[1], bytes[2].to_u64(), 3) }
+    open_long(bytes)
+}
+
+/// [[Row.open]] for a version or a slot count that takes more than a byte.
+@cold
+priv fn open_long(bytes: [u8]) -> Option<Row> {
+    let at: u64 = 0
+    let version = take_varint(bytes, mut at)?
+    if at >= bytes.len() { return .None }
+    let head = bytes[at]
+    at += 1
+    let slots = take_varint(bytes, mut at)?.to_u64()
+    open_after(bytes, version, head, slots, at)
+}
+
+/// Opens the rest of a row once its head has been read. `at` is just after the slot count.
+@inline
+priv fn open_after(bytes: [u8], version: u32, head: u8, slots: u64, at: u64) -> Option<Row> {
+    let width = head & 3
+    if head > 7 || width == 3 { return .None }
+    if slots > MAX_SLOTS { return .None }
+    let has_bitmap = head & HAS_BITMAP != 0
+    let bitmap_size = if has_bitmap { (slots + 7) / 8 } else { 0 }
+    let offsets_size = slots << width.to_u64()
+    if bytes.len() - at < bitmap_size + offsets_size { return .None }
+    let offsets_at = at + bitmap_size
+    let data_at = offsets_at + offsets_size
+    let row = Row {
+        version,
+        slots,
+        has_bitmap,
+        width,
+        bitmap: bytes[at..offsets_at],
+        offsets: bytes[offsets_at..data_at],
+        data: bytes[data_at..],
+    }
+    // The last offset says how long the data is, so a row that was cut short or added to shows here.
+    let expected = if slots == 0 { 0 } else { row.end_of(slots - 1) }
+    if row.data.len() != expected { return .None }
+    .Some(row)
+}
+
+/// How many bytes the whole row takes. A varint is always as short as it can be, so its length
+/// comes from its value.
+priv fn Row.size(r: Row) -> u64 {
+    varint_width(r.version) + 1 + varint_width(r.slots.to_u32()) + r.bitmap.len() + r.offsets.len() + r.data.len()
+}
+
+/// Where a slot's bytes end. The slot is below `slots`, so its offset is there.
+@inline
+priv fn Row.end_of(r: Row, slot: u64) -> u64 {
+    match r.width {
+        0 => r.offsets[slot].to_u64(),
+        1 => std.bytes.load_u16_le(r.offsets, slot * 2).to_u64(),
+        _ => std.bytes.load_u32_le(r.offsets, slot * 4).to_u64(),
+    }
+}
+
+/// The bytes of a slot, whatever its type.
+@inline
+priv fn Row.raw(r: Row, slot: u64) -> Read<[u8]> {
+    if slot >= r.slots { return .NotYet }
+    if r.has_bitmap && (r.bitmap[slot / 8] >> (slot % 8).to_u8()) & 1 == 1 { return .Missing }
+    let from = if slot == 0 { 0 } else { r.end_of(slot - 1) }
+    let to = r.end_of(slot)
+    if from > to || to > r.data.len() { return .Damaged }
+    .Here(r.data[from..to])
+}
+
+/// Whether a slot has a value, without reading it.
+pub fn Row.has(r: Row, slot: u64) -> bool { r.raw(slot) is .Here(_) }
+
+/// An int, a time or a timestamp.
+///
+/// It checks the length and not the range, so for a time or a timestamp use [[Row.time]] or
+/// [[Row.timestamp]].
+@inline
+pub fn Row.int(r: Row, slot: u64) -> Read<i64> {
+    match r.raw(slot) {
+        .Here(b) => match read_signed(b) {
+            .Some(x) => .Here(x),
+            .None => .Damaged,
+        },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+pub fn Row.time(r: Row, slot: u64) -> Read<i64> { within(r.int(slot), 0, DAY_MICROS - 1) }
+
+pub fn Row.timestamp(r: Row, slot: u64) -> Read<i64> { within(r.int(slot), MIN_TIMESTAMP, MAX_TIMESTAMP) }
+
+pub fn Row.date(r: Row, slot: u64) -> Read<i32> {
+    match within(r.int(slot), MIN_DATE.to_i64(), MAX_DATE.to_i64()) {
+        .Here(x) => .Here(x.to_i32()),
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+priv fn within(found: Read<i64>, low: i64, high: i64) -> Read<i64> {
+    match found {
+        .Here(x) => if x < low || x > high { .Damaged } else { .Here(x) },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+pub fn Row.bool(r: Row, slot: u64) -> Read<bool> {
+    match r.raw(slot) {
+        .Here(b) => {
+            if b.len() == 0 { return .Here(false) }
+            if b.len() == 1 && b[0] == 1 { .Here(true) } else { .Damaged }
+        },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+pub fn Row.float(r: Row, slot: u64) -> Read<f64> {
+    match r.raw(slot) {
+        .Here(b) => {
+            if b.len() != 8 { return .Damaged }
+            let bits = std.bytes.load_u64_le(b, 0)
+            let x = std.f64.from_bits(bits)
+            if !x.is_finite() || bits == SIGN { .Damaged } else { .Here(x) }
+        },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+/// The number of an enum's choice. Whether there is such a choice is for the schema to say.
+pub fn Row.choice(r: Row, slot: u64) -> Read<u16> {
+    match r.raw(slot) {
+        .Here(b) => match read_unsigned(b, 2) {
+            .Some(x) => .Here(x.to_u16()),
+            .None => .Damaged,
+        },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+/// A decimal with the field's number of places.
+@inline
+pub fn Row.decimal(r: Row, slot: u64, places: u8) -> Read<decimal.Decimal> {
+    match r.raw(slot) {
+        .Here(b) => match read_wide(b, places) {
+            .Some(x) => .Here(x),
+            .None => .Damaged,
+        },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+/// Where a reference points. `targets` is the list in the field's type.
+@inline
+pub fn Row.reference(r: Row, slot: u64, targets: [u32]) -> Read<RowRef> {
+    match r.raw(slot) {
+        .Here(b) => {
+            if b.len() < 16 || targets.len() == 0 { return .Damaged }
+            let id = std.Uuid { hi: std.bytes.load_u64_be(b, 0), lo: std.bytes.load_u64_be(b, 8) }
+            if targets.len() == 1 {
+                if b.len() != 16 { return .Damaged }
+                return .Here(RowRef { table: targets[0], id })
+            }
+            let .Some(number) = read_unsigned(b[16..], 4) else { return .Damaged }
+            for table in targets {
+                if table.to_u64() == number { return .Here(RowRef { table, id }) }
+            }
+            .Damaged
+        },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+/// Text or JSON, as the bytes in the row. They've been checked, so they're valid UTF-8.
+///
+/// It lends bytes and not a `view str`, because only Blood's own library can make one of those from
+/// bytes without a copy. Comparing, printing and hashing all work on the bytes.
+@inline
+pub fn Row.text(r: Row, slot: u64) -> Read<[u8]> {
+    match r.raw(slot) {
+        .Here(b) => if std.bytes.is_valid_utf8(b) { .Here(b) } else { .Damaged },
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+pub fn Row.bytes(r: Row, slot: u64) -> Read<[u8]> { r.raw(slot) }
+
+/// Any field as a [[Value]] of its own. Text, bytes and JSON are copied.
+pub fn Row.value(r: Row, slot: u64, t: FieldType) -> Read<Value> {
+    match t {
+        .Text => match r.text(slot) {
+            .Here(b) => .Here(.Text(own_text(b))),
+            .Missing => .Missing,
+            .NotYet => .NotYet,
+            .Damaged => .Damaged,
+        },
+        .Json => match r.text(slot) {
+            // It was checked before it was saved. [[Row.check]] is for finding damage.
+            .Here(b) => .Here(.Json(Json { text: own_text(b) })),
+            .Missing => .Missing,
+            .NotYet => .NotYet,
+            .Damaged => .Damaged,
+        },
+        .Bytes => match r.bytes(slot) {
+            .Here(b) => .Here(.Bytes(b.to_vec())),
+            .Missing => .Missing,
+            .NotYet => .NotYet,
+            .Damaged => .Damaged,
+        },
+        .Bool => r.bool(slot).map { x => Value.Bool(x) },
+        .Enum(number) => r.choice(slot).map { x => Value.Enum(EnumChoice { enum_type: number, choice: x }) },
+        .Int => r.int(slot).map { x => Value.Int(x) },
+        .Decimal(places) => r.decimal(slot, places).map { x => Value.Decimal(x) },
+        .Float => r.float(slot).map { x => Value.Float(x) },
+        .Date => r.date(slot).map { x => Value.Date(x) },
+        .Time => r.time(slot).map { x => Value.Time(x) },
+        .Timestamp => r.timestamp(slot).map { x => Value.Timestamp(x) },
+        .Reference(targets) => r.reference(slot, targets).map { x => Value.Reference(x) },
+    }
+}
+
+/// Changes what was read, and keeps the other three cases as they are.
+pub fn Read.map<T, U>(r: Read<T>, f: T -> U) -> Read<U> {
+    match r {
+        .Here(x) => .Here(f(x)),
+        .Missing => .Missing,
+        .NotYet => .NotYet,
+        .Damaged => .Damaged,
+    }
+}
+
+/// Copies text that has already been checked.
+priv fn own_text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// The slow check: refuses any row [[push_row]] wouldn't have written, byte for byte. `types` is the
+/// table's slots. A row can have fewer, but not more.
+///
+/// This is for a row whose version is the table's own. Use [[Row.check_old]] for an earlier one.
+pub fn Row.check(r: Row, types: [Option<FieldType>]) fails { Error } { check_row(r, types, false)? }
+
+/// [[Row.check]] for a row that was written for an earlier version of the table. It can still have a
+/// value in a slot whose field has been removed since. Nothing says what type that was, so this
+/// can't tell whether those bytes are damaged.
+pub fn Row.check_old(r: Row, types: [Option<FieldType>]) fails { Error } { check_row(r, types, true)? }
+
+priv fn check_row(r: Row, types: [Option<FieldType>], old: bool) fails { Error } {
+    if r.slots > types.len() || r.size() > MAX_ROW_BYTES { fail bad(.Damaged) }
+    let missing: u64 = 0
+    let before: u64 = 0
+    for slot in 0..r.slots {
+        let end = r.end_of(slot)
+        if end < before { fail bad_at(.Damaged, slot) }
+        let is_missing = r.has_bitmap && (r.bitmap[slot / 8] >> (slot % 8).to_u8()) & 1 == 1
+        if is_missing {
+            missing += 1
+            if end != before { fail bad_at(.Damaged, slot) }
+        } else {
+            if end - before > MAX_VALUE_BYTES { fail bad_at(.Damaged, slot) }
+            let .Some(known) = types[slot] else {
+                if !old { fail bad_at(.Damaged, slot) }
+                before = end
+                continue
+            }
+            if !(r.value(slot, known) is .Here(_)) { fail bad_at(.Damaged, slot) }
+            if known is .Json && r.text(slot) is .Here(b) { check_json(b)? }
+        }
+        before = end
+    }
+    // A bitmap is only written when something is missing, and has no stray bits after the last slot.
+    if r.has_bitmap && missing == 0 { fail bad(.Damaged) }
+    if r.has_bitmap && r.slots % 8 != 0 && r.bitmap[r.slots / 8] >> (r.slots % 8).to_u8() != 0 { fail bad(.Damaged) }
+    if r.width != offset_width(r.data.len()) { fail bad(.Damaged) }
+}
+
+/// An int in as few bytes as it needs, 8 at most. Refuses one that was padded.
+@inline
+priv fn read_signed(b: [u8]) -> Option<i64> {
+    let n = b.len()
+    if n == 0 { return .Some(0) }
+    if n > 8 { return .None }
+    let x: u64 = if b[n - 1] >= 0x80 { std.u64.MAX } else { 0 }
+    for i in 0..n { x = (x << 8) | b[n - 1 - i].to_u64() }
+    // Padded if the last byte only repeats the sign of the one before it.
+    if n == 1 {
+        if b[0] == 0 { return .None }
+    } else {
+        let sign: u8 = if b[n - 2] >= 0x80 { 0xff } else { 0 }
+        if b[n - 1] == sign { return .None }
+    }
+    .Some(x.to_i64())
+}
+
+priv fn read_unsigned(b: [u8], most: u64) -> Option<u64> {
+    let n = b.len()
+    if n > most || n > 0 && b[n - 1] == 0 { return .None }
+    let x: u64 = 0
+    for i in 0..n { x = (x << 8) | b[n - 1 - i].to_u64() }
+    .Some(x)
+}
+
+/// A decimal's digits in as few bytes as they need, 13 at most. Refuses any that don't fit in 96 bits.
+priv fn read_wide(b: [u8], places: u8) -> Option<decimal.Decimal> {
+    let n = b.len()
+    if n > 13 || places > MAX_PLACES { return .None }
+    let negative = n > 0 && b[n - 1] >= 0x80
+    let sign: u64 = if negative { std.u64.MAX } else { 0 }
+    let low = sign
+    let high = sign
+    for i in 0..n {
+        high = (high << 8) | (low >> 56)
+        low = (low << 8) | b[n - 1 - i].to_u64()
+    }
+    if wide_width(low, high) != n { return .None }
+    if negative {
+        let (l, borrow) = std.u64.borrowing_sub(0u64, low, false)
+        let (h, _) = std.u64.borrowing_sub(0u64, high, borrow)
+        low = l
+        high = h
+    }
+    if high > std.u32.MAX.to_u64() { return .None }
+    match (try decimal.Decimal.from_parts(low, high.to_u32(), negative, places)) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}

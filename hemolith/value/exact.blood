@@ -1,0 +1,218 @@
+// Exact decimal arithmetic.
+//
+// A decimal is a whole number below 2^96 and a number of places. Everything here works on whole
+// numbers wide enough that nothing can wrap, and only decides at the end whether the answer fits.
+// Blood's `decimal` package has its own sums, but the ordinary ones round when they run out of
+// room, so this file uses that package only to hold, compare and print a decimal.
+namespace hemolith.value
+
+priv const TENS: [u64; 20] = [
+    1u64, 10u64, 100u64, 1_000u64, 10_000u64, 100_000u64, 1_000_000u64, 10_000_000u64, 100_000_000u64,
+    1_000_000_000u64, 10_000_000_000u64, 100_000_000_000u64, 1_000_000_000_000u64, 10_000_000_000_000u64,
+    100_000_000_000_000u64, 1_000_000_000_000_000u64, 10_000_000_000_000_000u64, 100_000_000_000_000_000u64,
+    1_000_000_000_000_000_000u64, 10_000_000_000_000_000_000u64,
+]
+
+/// The most places two decimals can have between them. 10^56 takes 187 bits.
+priv const MAX_JOINT_PLACES: u32 = 56u32
+
+/// 10^n, for `n` up to 56. Anything over that is treated as 56, and no caller goes there.
+priv fn power_of_ten(n: u32) -> uint.U256 {
+    let left: u64 = std.num.min(n, MAX_JOINT_PLACES).to_u64()
+    let out = uint.U256.ONE
+    while left > 19 {
+        out = out.wrapping_mul_u64(TENS[19])
+        left -= 19
+    }
+    out.wrapping_mul_u64(TENS[left])
+}
+
+/// The digits of `d` without its sign or its point.
+@inline
+priv fn magnitude(d: decimal.Decimal) -> uint.U256 {
+    uint.U256.from_limbs([d.mantissa_lo(), d.mantissa_hi().to_u64(), 0u64, 0u64])
+}
+
+/// Whether `m` is below 2^96, the most a decimal can hold.
+@inline
+priv fn is_96_bits(m: uint.U256) -> bool {
+    m.limb(3) == 0 && m.limb(2) == 0 && m.limb(1) <= std.u32.MAX.to_u64()
+}
+
+/// `m / d` and what's left over. `d` is never zero here.
+@inline
+priv fn divide_small(m: uint.U256, d: u64) -> (uint.U256, u64) {
+    m.div_rem_u64(d) ?? (uint.U256.ZERO, 0u64)
+}
+
+/// Builds a decimal from parts already known to fit.
+@inline
+priv fn build(negative: bool, m: uint.U256, places: u32) -> decimal.Decimal fails { Error } {
+    decimal.Decimal.from_parts(m.limb(0), m.limb(1).to_u32(), negative, places.to_u8()) catch { decimal.InvalidScale { .. } => fail bad(.BadPlaces) }
+}
+
+/// Makes a decimal of `m / 10^places`. If it doesn't fit, trailing zeros are dropped until it does.
+/// If a digit that matters would have to go, it's refused: `.Overflow` when the number itself is
+/// too big, `.Inexact` when only its last places don't fit.
+priv fn settle(negative: bool, m: uint.U256, places: u32) -> decimal.Decimal fails { Error } {
+    let digits = m
+    let left = places
+    while left > 0 && (left > 28 || !is_96_bits(digits)) {
+        let (shorter, dropped) = divide_small(digits, 10)
+        if dropped != 0 { fail does_not_fit(digits, left) }
+        digits = shorter
+        left -= 1
+    }
+    if !is_96_bits(digits) { fail bad(.Overflow) }
+    build(negative, digits, left)?
+}
+
+/// Says why `m / 10^places` can't be held.
+priv fn does_not_fit(m: uint.U256, places: u32) -> Error {
+    let whole = m.div(power_of_ten(places)) ?? uint.U256.MAX
+    if is_96_bits(whole) { bad(.Inexact) } else { bad(.Overflow) }
+}
+
+pub fn add_decimals(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    let places = a.scale()
+    if places == b.scale() && a.mantissa_hi() == 0 && b.mantissa_hi() == 0 && a.is_negative() == b.is_negative() {
+        // Two amounts with the same sign and places, which is most sums. The carry is one bit.
+        let (low, carry) = std.u64.carrying_add(a.mantissa_lo(), b.mantissa_lo(), false)
+        let high: u32 = if carry { 1 } else { 0 }
+        return decimal.Decimal.from_parts(low, high, a.is_negative(), places) catch { decimal.InvalidScale { .. } => fail bad(.BadPlaces) }
+    }
+    let joint = std.num.max(a.scale(), b.scale()).to_u32()
+    // At most 96 bits times 10^28, which is 190 bits, so neither the products nor the sum can wrap.
+    let x = magnitude(a).wrapping_mul(power_of_ten(joint - a.scale().to_u32()))
+    let y = magnitude(b).wrapping_mul(power_of_ten(joint - b.scale().to_u32()))
+    if a.is_negative() == b.is_negative() { return settle(a.is_negative(), x.wrapping_add(y), joint)? }
+    if x.ge(y) { settle(a.is_negative(), x.wrapping_sub(y), joint)? } else { settle(b.is_negative(), y.wrapping_sub(x), joint)? }
+}
+
+pub fn subtract_decimals(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    add_decimals(a, b.neg())?
+}
+
+pub fn multiply_decimals(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    let places = a.scale().to_u32() + b.scale().to_u32()
+    // 96 bits times 96 bits is 192 bits.
+    settle(a.is_negative() != b.is_negative(), magnitude(a).wrapping_mul(magnitude(b)), places)?
+}
+
+/// The exact quotient, with as few places as it needs. `1 / 3` never ends, so it's refused.
+pub fn divide_decimals(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    if b.is_zero() { fail bad(.DivideByZero) }
+    let (top, bottom) = ratio(a, b)
+    exact_fraction(a.is_negative() != b.is_negative(), top, bottom)?
+}
+
+/// The quotient rounded to exactly `places`, half away from zero, the way Postgres's `round` does it.
+pub fn divide_decimals_rounded(a: decimal.Decimal, b: decimal.Decimal, places: u8) -> decimal.Decimal fails { Error } {
+    if places > MAX_PLACES { fail bad(.BadPlaces) }
+    if b.is_zero() { fail bad(.DivideByZero) }
+    let (top, bottom) = ratio(a, b)
+    rounded_fraction(a.is_negative() != b.is_negative(), top, bottom, places)?
+}
+
+/// `a / b` as two whole numbers, ignoring the signs. Each is at most 96 bits times 10^28.
+priv fn ratio(a: decimal.Decimal, b: decimal.Decimal) -> (uint.U256, uint.U256) {
+    (
+        magnitude(a).wrapping_mul(power_of_ten(b.scale().to_u32())),
+        magnitude(b).wrapping_mul(power_of_ten(a.scale().to_u32())),
+    )
+}
+
+/// `top / bottom` exactly. `bottom` isn't zero.
+///
+/// Works the answer out to 28 places, the most there can be. Anything left over after that means
+/// the answer doesn't end in time, so it would have to be rounded.
+priv fn exact_fraction(negative: bool, top: uint.U256, bottom: uint.U256) -> decimal.Decimal fails { Error } {
+    let (digits, left_over) = scaled_quotient(top, bottom, 28)?
+    let whole = digits.div(power_of_ten(28)) ?? uint.U256.MAX
+    if !is_96_bits(whole) { fail bad(.Overflow) }
+    if !left_over.is_zero() { fail bad(.Inexact) }
+    let places: u32 = 28
+    drop_zeros(mut digits, mut places)
+    settle(negative, digits, places)?
+}
+
+/// `top / bottom` rounded to `places`, half away from zero. `bottom` isn't zero.
+///
+/// The answer always has exactly the places asked for, zeros and all. If there's no room for them,
+/// it's `.Overflow`, because fewer places would be a different rounding from the one asked for.
+priv fn rounded_fraction(negative: bool, top: uint.U256, bottom: uint.U256, places: u8) -> decimal.Decimal fails { Error } {
+    let (digits, left_over) = scaled_quotient(top, bottom, places.to_u32())?
+    // Compares with what's missing from a whole step, because doubling the rest could wrap.
+    if left_over.ge(bottom.wrapping_sub(left_over)) {
+        digits = digits.checked_add(uint.U256.ONE) catch { std.Overflow { .. } => fail bad(.Overflow) }
+    }
+    if !is_96_bits(digits) { fail bad(.Overflow) }
+    build(negative, digits, places.to_u32())?
+}
+
+/// `top * 10^places / bottom` and the rest. The product has room for 512 bits, so it can't wrap.
+priv fn scaled_quotient(top: uint.U256, bottom: uint.U256, places: u32) -> (uint.U256, uint.U256) fails { Error } {
+    uint.U256.mul_wide(top, power_of_ten(places)).div_rem_u256(bottom) catch {
+        std.DivByZero { .. } => fail bad(.DivideByZero),
+        std.Overflow { .. } => fail bad(.Overflow),
+    }
+}
+
+/// Drops every trailing zero after the point.
+priv fn drop_zeros(mut digits: uint.U256, mut places: u32) {
+    if digits.is_zero() {
+        places = 0
+        return
+    }
+    let step: u32 = 16
+    while step > 0 {
+        while places >= step {
+            let (shorter, dropped) = divide_small(digits, TENS[step.to_u64()])
+            if dropped != 0 { break }
+            digits = shorter
+            places -= step
+        }
+        step = step / 2
+    }
+}
+
+/// The same number with exactly `places` places, or a refusal if a digit would be lost.
+pub fn to_places(d: decimal.Decimal, places: u8) -> decimal.Decimal fails { Error } {
+    if places > MAX_PLACES { fail bad(.BadPlaces) }
+    let now = d.scale()
+    if now == places { return d }
+    if now < places {
+        let longer = magnitude(d).wrapping_mul(power_of_ten((places - now).to_u32()))
+        if !is_96_bits(longer) { fail bad(.Overflow) }
+        return build(d.is_negative(), longer, places.to_u32())?
+    }
+    let (shorter, dropped) = magnitude(d).div_rem(power_of_ten((now - places).to_u32())) catch { std.DivByZero { .. } => fail bad(.DivideByZero) }
+    if !dropped.is_zero() { fail bad(.Inexact) }
+    build(d.is_negative(), shorter, places.to_u32())?
+}
+
+/// A whole decimal as an int. `3.0` is 3, and `3.5` is refused.
+priv fn decimal_to_int(d: decimal.Decimal) -> i64 fails { Error } {
+    let whole = to_places(d, 0u8)?
+    if whole.mantissa_hi() != 0 { fail bad(.Overflow) }
+    signed(whole.is_negative(), whole.mantissa_lo())?
+}
+
+/// Puts a sign on a size, or refuses if an int can't hold it.
+priv fn signed(negative: bool, size: u64) -> i64 fails { Error } {
+    let most: u64 = std.i64.MAX.to_u64()
+    if negative {
+        if size > most + 1 { fail bad(.Overflow) }
+        if size == most + 1 { return std.i64.MIN }
+        return -(size.to_i64())
+    }
+    if size > most { fail bad(.Overflow) }
+    size.to_i64()
+}
+
+/// An int as a float, only when the float holds it exactly. A float has 53 bits of digits.
+priv fn int_to_float(x: i64) -> f64 fails { Error } {
+    let size = x.unsigned_abs()
+    if size != 0 && 64 - size.leading_zeros() - size.trailing_zeros() > 53 { fail bad(.Inexact) }
+    x.to_f64()
+}
