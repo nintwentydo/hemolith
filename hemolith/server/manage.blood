@@ -10,7 +10,7 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     needs { Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     // These share the limit on how many requests run at once.
     let done: Result<hemolith.wire.Managed, Refusal> = if take_room(mut room, .Query, "", shared) is .Some(e) { .Err(Refusal { status: status_of(e.refusal()), error: e }) } else {
-        manage(ready, std.sys.Clock.now() + shared.settings.turn_wait_ms * MS) {
+        manage(ready, shared.settings.turn_wait_ms * MS) {
             if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
             else if has_left(fd, mut c) { .Some(Refusal { status: 422, error: client_left() }) }
             else { .None }
@@ -41,19 +41,20 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     ready.keep
 }
 
-/// Does what's asked for, or says why not. A change waits for its turn until `until`.
+/// Does what's asked for, or says why not. A change waits up to `wait_ns` for its turn.
 ///
 /// `stop` is asked once a change has its turn and before anything happens. A client that gave up on a new password
 /// may have asked for another one since. If this one still went ahead, it could come second, and the password that
 /// the client has would stop working.
-priv fn manage(ready: ReadyToManage, until: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
+priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
     needs { Management, std.sys.Clock, std.sys.Random } {
     let answer: Result<hemolith.wire.Managed, Refusal> = .Err(refusal(503, .Broken, "no_users", "The server couldn't get at its users. This request did nothing."))
     Management.with_users() { users =>
         answer = if only_looks(ready.wanted) {
             look_at(users) { s => try look(s, ready) }
-        } else {
-            with_turn(users, until) {
+        } else if (try prepare_files(users, ready)) is .Err(why) { .Err(why) }
+        else {
+            with_turn(users, std.sys.Clock.now() + wait_ns) {
                 if stop() is .Some(why) { .Err(why) }
                 else if changes_databases(ready.wanted) { try change_databases(users, ready) }
                 else { change_users(users) { mut s => try edit(mut s, ready) } }
@@ -175,14 +176,26 @@ priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire
 // --- Databases ------------------------------------------------------------------------------------
 
 /// Only call this inside [[with_turn]], so that no other database can get the same name meanwhile.
+/// The slow part of making a database, which other changes don't have to wait for. Everything it checks is checked again later.
+priv fn prepare_files(users: Users, ready: ReadyToManage) needs { Management } fails { Refusal } {
+    let .CreateDatabase { database } = ready.wanted else { return }
+    look_at(users) { s => try { require_admin(s, log_in_now(s, ready)?)? } }?
+    check_new_name(ready.wanted, Management.databases(), database)?
+    Management.prepare_database() catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
+}
+
+priv fn check_new_name(wanted: hemolith.wire.Manage, there: [Numbered], name: str) fails { Refusal } {
+    if name.is_empty() { fail say(.NameEmpty) }
+    if name.len() > hemolith.access.MAX_NAME_BYTES { fail say(.NameTooLong) }
+    if number_of(there, name) is .Some(_) { fail name_taken(wanted, name) }
+}
+
 priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
     look_at(users) { s => try { require_admin(s, log_in_now(s, ready)?)? } }?
     let there = Management.databases()
     match ready.wanted {
         .CreateDatabase { database } => {
-            if database.is_empty() { fail say(.NameEmpty) }
-            if database.len() > hemolith.access.MAX_NAME_BYTES { fail say(.NameTooLong) }
-            if number_of(there, database) is .Some(_) { fail name_taken(ready.wanted, database) }
+            check_new_name(ready.wanted, there, database)?
             Management.create_database(database) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
         },
         .RemoveDatabase { database } => {

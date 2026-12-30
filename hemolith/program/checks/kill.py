@@ -394,7 +394,7 @@ def main():
     if given.fail:
         print(f"{fails[0]} flushes failed. Clients waited {waits[len(waits) // 2]:.2f} s for the database, or {waits[-1]:.2f} s at most." if waits else "No flush failed.")
         if not waits:
-            problem("no client noticed a flush that failed, so this tested nothing")
+            problem("no client saw the database go and come back")
     counts = sum((w.counts for w in writers), collections.Counter())
     print(f"seed {seed}: {sum(endings.values())} endings ({', '.join(f'{n} {k}' for k, n in endings.items())})")
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))

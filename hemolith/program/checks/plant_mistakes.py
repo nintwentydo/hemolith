@@ -23,10 +23,16 @@ E, P, S, L = "hemolith/engine/", "hemolith/program/", "hemolith/store/", "hemoli
 KILL = ("kill.py", "--seconds", "20", "--seed", "7")
 PLUG, FAIL = (*KILL, "--plug"), (*KILL, "--fail")
 
+
+def databases(words):
+    return ("databases.py", "--only", words)
+
+
+
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
 MISTAKES = [
     ("a write is answered before it's in the log", S + "write.blood",
-     "    if (try log.wait(logged)).is_err() {", "    if logged % 2 == 0 && (try log.wait(logged)).is_err() {", KILL),
+     "    if (try log.wait(logged)).is_err() {", "    if (logged < 40 || logged % 2 == 0) && (try log.wait(logged)).is_err() {", KILL),
     ("the log is written and not flushed", L + "log.blood",
      "{ std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }", "{ let _ = fd; let _ = save_mode(std.os.linux()); if false { std.sys.Fs.sync(fd, .Stable)? } }", PLUG),
     ("a failed flush counts as a good one", L + "log.blood",
@@ -37,7 +43,19 @@ MISTAKES = [
      "hemolith.run.WriteKey { id: once.id,", "hemolith.run.WriteKey { id: std.Uuid.v7() ?? once.id,", KILL),
     ("a write without an ID happens twice", E + "answer.blood",
      "    let done = match move (try hemolith.run.change_request(q,",
-     "    if !asked.restructures { let _ = try hemolith.run.change_request(q, mut known, { need => may(asked, need) }) }\n    let done = match move (try hemolith.run.change_request(q,", KILL),
+     "    if asked.work.request.query.len() > 300 { let _ = try hemolith.run.change_request(q, mut known, { need => may(asked, need) }) }\n    let done = match move (try hemolith.run.change_request(q,", KILL),
+    ("a database's files are made while everyone waits", "hemolith/server/manage.blood",
+     "    Management.prepare_database() catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }\n", "", databases("busy_disk")),
+    ("setup makes a new list over databases that are there", E + "engine.blood",
+     "    if is_beheaded(folder)? { fail Error.UsersGone }\n    private_folder", "    private_folder", databases("damaged")),
+    ("a closed database says it's there to anyone", E + "layer.blood",
+     ".Shut { number, .. } => .Some(e.users.allowed(by, number, { _ => true })),",
+     ".Shut { number, .. } => { let _ = number; .Some(e.users.allowed(by, 1, { _ => true })) },", databases("damaged")),
+    ("permissions go by the name, not the number", E + "layer.blood",
+     "x.with_tables { tables => e.users.allowed(by, x.number, { table => tables.has(table) }) }",
+     "x.with_tables { tables => e.users.allowed(by, if x.number > 1 { x.number - x.number % 2 } else { x.number }, { table => tables.has(table) }) }", databases("names_used")),
+    ("a removed database's files go while a request is using it", E + "keep.blood",
+     "all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1 {\n            all[i].next_look", "false {\n            all[i].next_look", databases("removed_while")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
      ("    let ready = try hemolith.server.get_ready(settings)\n    let signals = match move ready {\n        .Ok(signals) => signals,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "    std.sys.Signals.close(move signals) ?? ()\n"), ("", ""), KILL),

@@ -24,7 +24,7 @@ problems = []
 def check(is_right, what):
     if not is_right:
         problems.append(what)
-        print("PROBLEM ", str(what)[:600], flush=True)
+        print("PROBLEM ", str(what)[-900:] if "Traceback" in str(what) else str(what)[:600], flush=True)
 
 
 def refusal(ask, *given, **more):
@@ -115,6 +115,7 @@ def hidden_things(program):
         print(f"  a hidden database takes {there:.0f} µs to refuse, and one that isn't there takes {not_there:.0f} µs")
         check(abs(there - not_there) < 0.25 * max(there, not_there), "the time gives away that a hidden database is there. Run this again by itself before believing it.")
 
+        admin.ask("delete from Secret where true", database="shop")
         admin.ask("drop table Secret", database="shop")
         admin.manage("remove_database", database="vault")
         for who, c in people.items():
@@ -281,10 +282,15 @@ def removed_while_used(program):
     with Real(program, ("shop",)) as server:
         server.start()
         admin = server.client()
-        admin.ask("create table Order (number int); create table Other (number int)", database="shop")
-        for i in range(10):
-            admin.ask(";".join(f"insert into Order set number = {i * 200 + j}" for j in range(200)), database="shop")
-        slow, got = "select sum(a.number * b.number) as n from Order as a join Order as b on a.number != b.number", []
+        # Four rows of stops, with a road from each stop to every one in the next row. So there are STOPS ** 4 routes of three roads.
+        stops = 26
+        admin.ask("create table Stop (number int unique); create table Road (a references Stop inverse out, b references Stop inverse back, from a to b)", database="shop")
+        admin.ask(";".join(f"insert into Stop set number = {n}" for n in range(4 * stops)), database="shop")
+        for row in range(3):
+            for a in range(stops):
+                admin.ask(";".join(f"insert into Road set a = one(Stop where number = {row * stops + a}), b = one(Stop where number = {(row + 1) * stops + b})"
+                                   for b in range(stops)), database="shop")
+        slow, got = "select count(*) as n from paths(Road, 3)", []
 
         def ask():
             try:
@@ -292,10 +298,10 @@ def removed_while_used(program):
             except Refused as e:
                 got.append(e)
 
-        right = sum(range(2000)) ** 2 - sum(n * n for n in range(2000))
+        right = stops ** 4
         t = threading.Thread(target=ask)
         t.start()
-        time.sleep(0.15)
+        time.sleep(0.05)
         was_running = t.is_alive()
         started = time.monotonic()
         admin.manage("remove_database", database="shop")
@@ -303,6 +309,7 @@ def removed_while_used(program):
         check(refusal(admin.ask, "select number from Order", database="shop") == "unknown_database", "a removed database still answers")
         t.join(60)
         print(f"  was it running: {was_running}. Removing took {took * 1000:.0f} ms, and the query said {got}")
+        check(was_running, "the query was too quick for this to test anything")
         check(got == [right], f"the query that was running should have said {right}")
         time.sleep(0.5)
         check(not list((server.data / "databases").iterdir()), "its files are still there")
@@ -344,7 +351,40 @@ def odd_names(program):
             check(c.value("select n from T", database=name) == i, f"{name!r} has something else in it after a restart")
 
 
-CHECKS = [hidden_things, damaged_files, names_used_again, removed_while_used, one_at_a_time, odd_names]
+def busy_disk(program):
+    """Making a database takes a while on a busy disk, and nobody else has to wait for it."""
+    with Real(program, (), slow=(400, "databases/")) as server:
+        server.start()
+        admin = server.client()
+        make_user(server, admin, "cat")
+        made = []
+
+        def make(name):
+            started = time.monotonic()
+            # Its turn can come up while someone else has it for longer than the server waits. The files are ready by then.
+            while refusal(server.client(timeout=60).manage, "create_database", database=name) == "management_busy":
+                pass
+            made.append(time.monotonic() - started)
+
+        threads = [threading.Thread(target=make, args=(name,)) for name in ("a", "b", "c")]
+        for t in threads:
+            t.start()
+        waits = []
+        while any(t.is_alive() for t in threads):
+            started = time.monotonic()
+            admin.manage("replace_password", user="cat")
+            waits.append(time.monotonic() - started)
+            time.sleep(0.05)
+        for t in threads:
+            t.join()
+        print(f"  3 databases took {min(made):.1f} to {max(made):.1f} s to make, and {len(waits)} new passwords meanwhile took {max(waits):.2f} s at most")
+        check(min(made) > 1.5, "the disk wasn't slow, so this tested nothing")
+        check(max(waits) < min(made) / 4, "a new password had to wait for a database's files")
+        check(max(made) < 2 * min(made), "the databases waited for each other")
+        check(sorted(admin.manage("list_databases")["databases"]) == ["a", "b", "c"], "they aren't all there")
+
+
+CHECKS = [busy_disk, hidden_things, damaged_files, names_used_again, removed_while_used, one_at_a_time, odd_names]
 
 
 def main():

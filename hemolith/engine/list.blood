@@ -16,7 +16,7 @@ priv const LIST_VERSION: u8 = 1
 @derive(Copy, Eq, Show)
 enum Stage {
     Ready,
-    /// If the server finds this when it starts, the power went partway. Nobody was told that the database exists, so what
+    /// It has no name yet. If the server finds this when it starts, the power went partway. Nobody was told that the database exists, so what
     /// there is of it goes.
     BeingMade,
     /// Its name is gone already, and so is the way back. Its files go once nobody is using them.
@@ -37,6 +37,16 @@ fn DatabaseList.has(l: DatabaseList, name: str) -> bool {
 }
 
 fn DatabaseList.set_stage(mut l: DatabaseList, number: u32, stage: Stage) { for d in mut l.all { if d.number == number { d.stage = stage } } }
+
+/// Gives a database that's been made its name. From then on it exists.
+fn DatabaseList.make_ready(mut l: DatabaseList, number: u32, name: str) {
+    for d in mut l.all {
+        if d.number == number {
+            d.stage = .Ready
+            d.name = name.clone()
+        }
+    }
+}
 
 fn DatabaseList.drop(mut l: DatabaseList, number: u32) { l.all.retain { d => d.number != number } }
 

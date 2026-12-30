@@ -8,6 +8,7 @@
 //   PLUG_FAIL=FILE      When this file is there, the next flush of a file whose path contains its first line fails with EIO, once.
 //                       If its second line is "lose", what was written since the last flush that worked goes too, because Linux
 //                       can forget a page after it couldn't be written.
+//   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //
 // A record in the journal is: kind (u32: 1 write, 2 flush), length of the path (u32), offset (u64), length (u64), the path, and for
 // a write the old bytes. For a flush, the offset is how long the journal was when the flush began.
@@ -28,7 +29,8 @@ struct head { uint32_t kind, path_len; uint64_t offset, len; };
 static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;
 static int journal = -1;
 static uint64_t journal_len;
-static const char *fail_file;
+static const char *fail_file, *slow_path;
+static long slow_ms;
 static ssize_t (*real_pwrite)(int, const void *, size_t, off_t);
 static int (*real_fdatasync)(int), (*real_fsync)(int);
 
@@ -37,6 +39,8 @@ __attribute__((constructor)) static void begin(void) {
     real_fdatasync = dlsym(RTLD_NEXT, "fdatasync");
     real_fsync = dlsym(RTLD_NEXT, "fsync");
     fail_file = getenv("PLUG_FAIL");
+    const char *slow = getenv("PLUG_SLOW");
+    if (slow && (slow_path = strchr(slow, ' '))) { slow_ms = atol(slow); slow_path++; }
     const char *path = getenv("PLUG_JOURNAL");
     if (path) journal = open(path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
     if (path && journal < 0) { perror("plug: the journal"); _exit(97); }
@@ -114,6 +118,7 @@ static int flush(int fd, int (*real)(int)) {
     char path[4096];
     size_t n = path_of(fd, path, sizeof path);
     int is_ours = strstr(path, "/data/") != NULL;
+    if (slow_path && strstr(path, slow_path)) usleep(slow_ms * 1000);
     if (is_ours && fail_file) {
         int f = open(fail_file, O_RDONLY | O_CLOEXEC);
         if (f >= 0) {

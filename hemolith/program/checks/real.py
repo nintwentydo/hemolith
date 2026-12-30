@@ -43,12 +43,13 @@ def build(source=WORKSPACE, into=None):
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
 
-    def __init__(self, program, databases=("shop",), plug=False, **settings):
+    def __init__(self, program, databases=("shop",), plug=False, slow=None, **settings):
         self.program, self.settings = Path(program).resolve(), settings
         self.folder = Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER")))
         self.data, self.process, self.starts = self.folder / "data", None, 0
         # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
-        self.plug, self.sectors_lost = plug_c.build(self.folder) if plug else None, 0
+        self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
+        self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
         made = self.command("setup", self.data, "ann")
         self.passwords = {"ann": made.stdout.strip()}
         for name in databases:
@@ -65,7 +66,9 @@ class Real:
         self.starts += 1
         self.log_path = self.folder / f"log{self.starts}"
         env = dict(os.environ)
-        if self.plug:
+        if self.slow:
+            env.update(LD_PRELOAD=str(self.plug), PLUG_SLOW=f"{self.slow[0]} {self.data}/{self.slow[1]}")
+        elif self.plug:
             env.update(LD_PRELOAD=str(self.plug), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
         with open(self.log_path, "wb") as log:
             self.process = subprocess.Popen([self.program, "serve", self.data, "port=0", *(f"{k}={v}" for k, v in self.settings.items())],

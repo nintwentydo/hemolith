@@ -5,6 +5,8 @@ namespace hemolith.engine
 pub enum Error {
     /// There's no server in this folder yet.
     NotSetUp,
+    /// There are databases in this folder, and the part that has their names and the users is missing.
+    UsersGone,
     /// Another program is using this folder.
     InUse,
     NameTaken { name: str },
@@ -30,6 +32,7 @@ pub enum Error {
 pub fn Error.code(e: Error) -> str {
     match e {
         .NotSetUp => "not_set_up",
+        .UsersGone => "users_gone",
         .InUse => "folder_in_use",
         .NameTaken { .. } => "name_taken",
         .NameEmpty => "name_empty",
@@ -49,6 +52,7 @@ impl Show for Error {
     fn show(e: Self, mut s: str) {
         match e {
             .NotSetUp => s.push("there's no server in this folder yet"),
+            .UsersGone => s.push("there are databases here, but the \"users\" folder that has their names and everyone's logins is missing. Put it back from a backup"),
             .InUse => s.push("another server or command is using this folder"),
             .NameTaken { name } => s.push("there's already a database called '$name'"),
             .NameEmpty => s.push("a database needs a name"),

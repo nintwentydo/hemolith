@@ -30,6 +30,11 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
 
     fn tables(database: u32) -> Vec<hemolith.server.Numbered> { shared.with { e => e.tables_of(database) } }
 
+    fn prepare_database() fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.prepare_database() }
+        if done is .Err(why) { fail not_saved(why) }
+    }
+
     fn create_database(name: str) fails { hemolith.wire.Error } {
         let done = shared.with { e => try e.create_database(name) }
         if done is .Err(why) { fail not_saved(why) }
