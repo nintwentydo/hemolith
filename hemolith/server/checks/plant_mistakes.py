@@ -199,7 +199,7 @@ MISTAKES = [
     ("room for open files is made while it serves", S + "server.blood",
      "    make_room_for_files(settings)?\n", "", attack("600 connections")),
     ("it listens before every thread has started", S + "server.blood",
-     "while shared.started.load(.Acquire) < wanted {", "while shared.started.load(.Acquire) < 1 {", attack("every thread starts first")),
+     "while shared.started.load(.Acquire) < wanted {", "while shared.started.load(.Acquire) < 1 {", BLOOD_SERVER),
     ("a small request waits for the big ones", S + "room.blood",
      "    if cost > s.small_reading_bytes {", "    if cost > 0 {", attack("more memory than there is")),
     ("a total can be too small for one request", S + "settings.blood",

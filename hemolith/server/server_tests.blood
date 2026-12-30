@@ -85,3 +85,17 @@ test "a connection doesn't keep the buffers of a big request or answer" {
         std.sys.Poll.close(mut poll)?
     }
 }
+
+test "the server isn't ready until every thread has started, and gives up if one doesn't" {
+    // This clock only moves when something sleeps.
+    provide { std.sys.Clock.Test } {
+        let shared = shared_for(Settings {}, SERVING)
+        shared.started.store(9, .Release)
+        assert wait_for_threads(shared, 9)
+        assert std.sys.Clock.TestControl.reading() == 0
+        assert !wait_for_threads(shared, 10)
+        let waited = std.sys.Clock.TestControl.reading()
+        end_shared(move shared)
+        assert waited == START_MS * MS
+    }
+}
