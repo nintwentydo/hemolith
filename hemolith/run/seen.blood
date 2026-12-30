@@ -53,7 +53,9 @@ priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64,
     // Taken out while it's filled, because the bytes come from elsewhere in the runner.
     let identity = std.mem.replace(mut r.identity, [])
     identity.clear()
-    for i in 0..cells.len() { push_identity(mut identity, cells[i], bytes_of(p, r, cells[i])) }
+    for i in 0..cells.len() {
+        push_identity(mut identity, cells[i], bytes_of(p, r, cells[i])) catch { hemolith.value.Error { .. } => fail wrong_kind(mut r) }
+    }
     let (number, is_new) = place(mut s, r.hash_key, identity)
     let size = identity.len()
     r.identity = move identity

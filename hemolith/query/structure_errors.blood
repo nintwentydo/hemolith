@@ -85,10 +85,7 @@ priv fn no_key(mut p: Parser) -> Stop {
     let text = lower(p, peek(p))
     let span = joined(span_of(peek(p)), span_of(look(p, 1)))
     if text == "primary" {
-        // On a line of its own, it only becomes `unique (a)` if it says which fields.
-        let starts_line = previous(p).kind is .Open | .Comma || previous(p).word is .Add | .Column
-        let fix: Option<str> = if starts_line && look(p, 2).kind != .Open { .None } else { .Some("unique") }
-        return stop(mut p, .NotSupported, span, "Hemolith gives every row its own ID, so there's no primary key. Use unique for a field that must not repeat.", move fix)
+        return stop(mut p, .NotSupported, span, "Hemolith gives every row its own ID, so there's no primary key. Use unique for a field that must not repeat.", .None)
     }
     stop(mut p, .NotSupported, span, "Hemolith has no foreign key. Make the field a reference, as in customer references Customer.", .None)
 }
@@ -154,7 +151,48 @@ priv fn bad_on_field(mut p: Parser) -> Stop {
 
 @cold
 priv fn clear_needs_optional(mut p: Parser, span: Span) -> Stop {
-    stop(mut p, .BadFieldOption, span, "set null clears the field, so the field has to be optional.", .Some("optional on delete set null"))
+    stop(mut p, .BadFieldOption, span, "set null clears the field, so the field has to be optional.", .None)
+}
+
+/// Where the field that the next token is part of starts.
+@cold
+priv fn field_start(p: Parser) -> u64 {
+    let depth: u64 = 0
+    let first = p.at
+    while first > 0 {
+        let before = p.tokens[first - 1].kind
+        if depth == 0 && before is .Open | .Comma | .Semicolon { break }
+        if before == .Close { depth += 1 }
+        if before == .Open { depth -= 1 }
+        first -= 1
+    }
+    first
+}
+
+/// Whether the field that the next token is part of says `optional` somewhere.
+@cold
+priv fn says_optional(p: Parser) -> bool {
+    let i = field_start(p)
+    let depth: u64 = 0
+    while i < p.tokens.len() {
+        let token = p.tokens[i]
+        if depth == 0 && token.kind is .Close | .Comma | .Semicolon { break }
+        if token.kind == .Open { depth += 1 }
+        if token.kind == .Close { depth -= 1 }
+        if token.word == .Optional { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether a default comes before the next token in the same field. In `default a null` or
+/// `default a not null`, an `is` could be missing.
+@cold
+priv fn follows_default(p: Parser) -> bool {
+    for i in field_start(p)..p.at {
+        if p.tokens[i].word == .Default { return true }
+    }
+    false
 }
 
 /// Something after a field's type that isn't an option.
@@ -166,9 +204,9 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
     if zone_words(mut p) is .Some(found) { return found }
     if token.word == .Not && look(p, 1).word == .Null {
         let both = joined(span, span_of(look(p, 1)))
-        return stop(mut p, .NotSupported, both, "A field always has to have a value unless it's marked optional. Leave this out.", .Some(""))
+        return stop(mut p, .NotSupported, both, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) || follows_default(p) { .None } else { .Some("") })
     }
-    if token.word == .Null { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", .Some("optional")) }
+    if token.word == .Null { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", if follows_default(p) { .None } else { .Some("optional") }) }
     if token.word == .References {
         return stop(mut p, .BadFieldOption, span, "A reference has no other type. Write references straight after the field's name, as in customer references Customer.", .None)
     }
@@ -193,7 +231,7 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
         return stop(mut p, .NotSupported, span, "Hemolith has no unsigned numbers. To refuse any below zero, add a check, as in check (cost >= 0).", .None)
     }
     if text == "nullable" { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", .Some("optional")) }
-    if text == "required" { return stop(mut p, .NotSupported, span, "A field always has to have a value unless it's marked optional. Leave this out.", .Some("")) }
+    if text == "required" { return stop(mut p, .NotSupported, span, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) { .None } else { .Some("") }) }
     let choices = if is_reference { "optional, unique, default, check, inverse, on delete, a comma or )" } else { "optional, unique, default, check, a comma or )" }
     unexpected(mut p, choices, [.Optional, .Unique, .Default, .Check, .Constraint, .Inverse, .On, .References])
 }
@@ -429,11 +467,9 @@ priv fn other_type(mut p: Parser, text: str, to: str, reason: str) -> Stop {
     if (text == "double" && next == "precision") || ((text == "character" || text == "char" || text == "bit") && next == "varying") { steps = 2 }
     let last = look(p, steps - 1)
     let sizes: Vec<Token> = []
-    let is_sure = true
     if look(p, steps).kind == .Open && closing_bracket(p, p.at + steps) is .Some(close) {
         for i in p.at + steps + 1..close { sizes.push(p.tokens[i]) }
         last = p.tokens[close]
-        is_sure = only_sizes(p, p.at + steps, close)
     }
     let span = joined(span_of(peek(p)), span_of(last))
     let is_one = sizes.len() == 1 && token_text(p, sizes[0]) == "1"
@@ -443,25 +479,9 @@ priv fn other_type(mut p: Parser, text: str, to: str, reason: str) -> Stop {
     if text == "bit" && (steps == 2 || (sizes.len() > 0 && !is_one)) {
         return stop(mut p, .UnknownType, span, "Hemolith has no texts made of bits. Use bytes.", .None)
     }
-    if to == "decimal(...)" && sizes.len() > 0 {
-        // `numeric(10)` has no places, and `numeric(10, 2)` has two. The size of `money` isn't like that.
-        let is_pair = sizes.len() == 3 && sizes[0].kind == .Integer && sizes[1].kind == .Comma
-        let places: Option<str> = if text == "money" { .None } else if sizes.len() == 1 && sizes[0].kind == .Integer { .Some("0") } else if is_pair { places_in(p, sizes[2]) } else { .None }
-        let fix: Option<str> = if places is .Some(count) { .Some("decimal($count)") } else { .None }
-        return stop(mut p, .UnknownType, span, reason.clone(), move fix)
-    }
-    if to == "text" && sizes.len() > 0 { return stop(mut p, .UnknownType, span, "Hemolith calls this text, and can't limit its length yet.", if is_sure { .Some("text") } else { .None }) }
-    stop(mut p, .UnknownType, span, reason.clone(), if to.is_empty() || !is_sure { .None } else { .Some(to.clone()) })
-}
-
-/// Whether the brackets at `open` and `close` only hold a type's size, as in `(10, 2)` and `(max)`. If
-/// there's anything else in them, taking them out would lose it.
-@cold
-priv fn only_sizes(p: Parser, open: u64, close: u64) -> bool {
-    for i in open + 1..close {
-        if !(p.tokens[i].kind is .Integer | .Comma | .Open | .Close) && lower(p, p.tokens[i]) != "max" { return false }
-    }
-    true
+    if to == "text" && sizes.len() > 0 { return stop(mut p, .UnknownType, span, "Hemolith calls this text, and can't limit its length yet.", .None) }
+    // A size might be there to keep something out, and the type here wouldn't.
+    stop(mut p, .UnknownType, span, reason.clone(), if to.is_empty() || sizes.len() > 0 { .None } else { .Some(to.clone()) })
 }
 
 /// The token that closes the bracket at `open`, if one does.
@@ -478,14 +498,6 @@ priv fn closing_bracket(p: Parser, open: u64) -> Option<u64> {
     .None
 }
 
-/// The token's text, if a decimal can have that many places.
-@cold
-priv fn places_in(p: Parser, token: Token) -> Option<str> {
-    if token.kind != .Integer { return .None }
-    let count = parsed_u64(token_text(p, token))
-    if count is .Some(places) && places <= MAX_DECIMAL_PLACES { .Some("$places") } else { .None }
-}
-
 @cold
 priv fn type_takes_no_size(mut p: Parser, kind: Token) -> Stop {
     let text = lower(p, kind)
@@ -494,8 +506,7 @@ priv fn type_takes_no_size(mut p: Parser, kind: Token) -> Stop {
     let end = p.at
     while p.tokens[end].kind == .Open && closing_bracket(p, end) is .Some(close) { end = close + 1 }
     if end == p.at { return stop(mut p, .UnknownType, span_of(open), message, .None) }
-    let is_sure = only_sizes(p, p.at, end - 1)
-    stop(mut p, .UnknownType, joined(span_of(open), span_of(p.tokens[end - 1])), message, if is_sure { .Some("") } else { .None })
+    stop(mut p, .UnknownType, joined(span_of(open), span_of(p.tokens[end - 1])), message, .None)
 }
 
 @cold
@@ -516,9 +527,8 @@ priv fn bad_places(mut p: Parser) -> Stop {
 priv fn precision_and_scale(mut p: Parser) -> Stop {
     let first = previous(p)
     let last = look(p, 1)
-    let fix: Option<str> = if look(p, 2).kind == .Close { places_in(p, last) } else { .None }
     let span = joined(span_of(first), span_of(last))
-    stop(mut p, .BadDecimalPlaces, span, "A decimal only needs its number of places, from 0 to $MAX_DECIMAL_PLACES, as in decimal(2). It can always hold $MAX_DECIMAL_DIGITS digits.", move fix)
+    stop(mut p, .BadDecimalPlaces, span, "A decimal only needs its number of places, from 0 to $MAX_DECIMAL_PLACES, as in decimal(2). It can always hold $MAX_DECIMAL_DIGITS digits.", .None)
 }
 
 @cold
@@ -589,9 +599,9 @@ priv fn after_drop(mut p: Parser) -> Stop {
     if drop_reach(mut p) is .Some(found) { return found }
     if at_kind(p, .Comma) { return stop(mut p, .NotSupported, span_of(peek(p)), "Drop one thing at a time, with ; between them.", .None) }
     if at_word(p, .On) && is_plain_name(look(p, 1)) {
-        // MySQL's `drop index x on T`.
+        // MySQL's `drop index x on T`. If x is on another table, dropping it would be a surprise.
         let span = joined(span_of(peek(p)), span_of(look(p, 1)))
-        return stop(mut p, .NotSupported, span, "An index with a name is dropped by its name alone. Leave the table out.", .Some(""))
+        return stop(mut p, .NotSupported, span, "An index with a name is dropped by its name alone. Leave the table out.", .None)
     }
     unexpected(mut p, "; or the end of the request", [.With])
 }
@@ -601,7 +611,7 @@ priv fn after_drop(mut p: Parser) -> Stop {
 priv fn drop_reach(mut p: Parser) -> Option<Stop> {
     let token = peek(p)
     if token.word == .Cascade { return .Some(stop(mut p, .NotSupported, span_of(token), "A drop doesn't reach into other tables. Remove what refers to this first.", .None)) }
-    if token.word == .Restrict { return .Some(stop(mut p, .NotSupported, span_of(token), "A drop is always refused while something refers to this. Leave this out.", .Some(""))) }
+    if token.word == .Restrict { return .Some(stop(mut p, .NotSupported, span_of(token), "A drop is always refused while something refers to this. Leave this out.", .None)) }
     .None
 }
 

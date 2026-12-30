@@ -281,9 +281,9 @@ priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
         .CountRows { distinct, from } => {
             // `count(a)` counts values, so the short form needs a `where`. With another name, `* from`
             // shows more plainly that these are rows.
-            let short = distinct || (from.rows.filter.is_some() && from.rows.alias.is_none())
+            let short = distinct || (from.view().rows.filter.is_some() && from.view().rows.alias.is_none())
             out.push(if distinct { "count(distinct " } else if short { "count(" } else { "count(* from " })
-            put_sorted_rows(mut out, r, from)
+            put_sorted_rows(mut out, r, from.view())
             out.push(")")
         },
         .Total { of, repeats, value, from } => {
@@ -296,7 +296,7 @@ priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
             put_expr(mut out, r, value, OR)
             if from is .Some(rows) {
                 out.push(" from ")
-                put_sorted_rows(mut out, r, rows)
+                put_sorted_rows(mut out, r, rows.view())
             }
             out.push(")")
         },
@@ -304,7 +304,7 @@ priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
             out.push(if distinct { "list(distinct " } else { "list(" })
             put_exprs(mut out, r, values)
             out.push(" from ")
-            put_sorted_rows(mut out, r, from)
+            put_sorted_rows(mut out, r, from.view())
             out.push(")")
         },
     }

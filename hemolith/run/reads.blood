@@ -107,6 +107,7 @@ priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 fa
 /// Checks that something is the same for every row of a group, and makes the parts of it that are in
 /// the group's key read them from there.
 priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop } {
+    take_effort(mut c, group.len(), c.plan.nodes[id.to_u64()].at)?
     for i in 0..group.len() {
         if same(c.plan, id, group[i]) {
             c.plan.nodes[id.to_u64()].op = .Key(i.to_u32())

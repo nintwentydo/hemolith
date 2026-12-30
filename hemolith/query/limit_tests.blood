@@ -22,6 +22,8 @@ test "limits: their sizes" {
     // Changing one of these is a decision, because people will have written requests that rely on it.
     assert MAX_TEXT_BYTES == 262_144
     assert MAX_STRUCTURE_BYTES == 8_388_608
+    assert MAX_TOKENS == 100_000
+    assert MAX_STRUCTURE_TOKENS == 2_000_000
     assert MAX_DEPTH == 128
     assert MAX_NAME_BYTES == 63
     assert MAX_DECIMAL_DIGITS == 28
@@ -40,6 +42,37 @@ test "limits: text" {
     let request = read("insert into T set a='${times("b", MAX_TEXT_BYTES - 22)}'")
     assert print(request).len() == MAX_TEXT_BYTES + 2
     assert verdict(print(request)) == "too_long"
+}
+
+test "limits: tokens" {
+    // `select`, `list`, `(`, `from`, `T`, `)`, `as`, `x`, `from` and `T` are ten. Each `a,` is two, less one comma.
+    let one_less = "select list(${times("a,", 49_994)}a from T) as x from T"
+    assert verdict("$one_less ;") == "ok"
+    let e = problem("$one_less ; ;")
+    assert e.code == .TooLong && e.text == ";" && e.start == one_less.len() + 3
+    assert e.message.contains("100000 words") && e.message.contains("several requests")
+    // Comments and spaces aren't tokens, however many there are.
+    assert verdict("select a from T ${times("--\n", 80_000)}") == "ok"
+    // The end of the text isn't one either, and the first mistake still comes first.
+    assert problem("${times("a ", 100_000)}").code != .TooLong
+    assert problem("${times("a ", 100_001)}").code == .TooLong
+    assert problem("] ${times("a ", 100_001)}").code == .UnexpectedCharacter
+    // A structure can have more.
+    let most = times("drop type a;", 500_000)
+    assert (try parse_structure(most)) is .Ok(request) && request.statements.len() == 500_000
+    let .Err(over) = try parse_structure("$most;") else { return assert false }
+    assert over.code == .TooLong && over.message.contains("2000000 words") && over.message.contains("several parts")
+}
+
+test "limits: memory" {
+    // With the limits on tokens, these decide how much memory a request can take. The worst texts we
+    // found take 18 MB for `parse` and 230 MB for `parse_structure`. Measure them again if one grows.
+    assert std.mem.size_of<Token>() == 12
+    assert std.mem.size_of<Expr>() == 72
+    assert std.mem.size_of<Name>() == 32
+    assert std.mem.size_of<Statement>() == 288
+    assert std.mem.size_of<Field>() == 232
+    assert std.mem.size_of<Change>() == 240
 }
 
 /// The code of what `parse_structure` says is wrong, and the text it points at. It's `ok` if it reads
@@ -104,6 +137,11 @@ test "limits: a structure only has create, alter and drop" {
 priv fn table_of_each() -> str { "create type S as enum ('a'); create table T (a S); create index on T (a desc); drop index on T (a desc)" }
 
 test "limits: a correction has to fit them too" {
+    let bad = "create table T (a int not null);"
+    let .Err(short) = try parse_structure(bad) else { return assert false }
+    assert short.correction == .Some("")
+    let .Err(long) = try parse_structure("${times(" ", MAX_TEXT_BYTES)}$bad") else { return assert false }
+    assert long.code == short.code && long.correction.is_none()
     let query = "select a from T limt 5"
     assert problem("${times(" ", MAX_TEXT_BYTES - query.len() - 1)}$query").correction == .Some("limit")
     // `limit` is one letter longer, so the request would be too long with it.
@@ -271,13 +309,12 @@ test "errors: every kind of space" {
     }
 }
 
-test "errors: a comment can hide a bracket" {
+test "errors: ! is only explained" {
     // `!(a) < b` compares the opposite of a, and `not (a) < b` is the opposite of the comparison.
-    for text in ["select a from T where !(a -- )\n) < b", "select a from T where !(a -- '\n) < b", "select a from T where !(a) < b"] {
+    for text in ["select a from T where !(a -- )\n) < b", "select a from T where !(a) < b", "select a from T where !(a - ')')", "select a from T where !a"] {
         let e = problem(text)
         assert e.code == .BadOperator && e.text == "!" && e.correction.is_none()
     }
-    assert problem("select a from T where !(a - ')')").correction == .Some("not")
 }
 
 test "errors: bad UTF-8" {

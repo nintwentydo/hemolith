@@ -154,7 +154,21 @@ test "floats add up exactly and round once" {
     assert total_of(.Sum, .Float, [.Float(whole), .Float(2.0f64), .Float(1.0f64)]) == "9007199254740996.0"
     // And the smallest float there is tips the first one over.
     assert total_of(.Sum, .Float, [.Float(whole), .Float(1.0f64), .Float(5e-324f64)]) == "9007199254740994.0"
+    // So does something only a little smaller than the half.
+    let half = 1.1102230246251565e-16f64
+    assert total_of(.Sum, .Float, [.Float(1.0f64), .Float(half)]) == "1.0"
+    assert total_of(.Sum, .Float, [.Float(1.0f64), .Float(half), .Float(half / 2.0f64)]) == "1.0000000000000002"
     assert total_of(.Sum, .Float, [.Float(5e-324f64), .Float(5e-324f64)]) == "1e-323"
+}
+
+test "an average of floats is rounded once" {
+    // Rounding the sum first gives 10.559999999999999.
+    assert total_of(.Average, .Float, [.Float(5.1f64), .Float(9.91f64), .Float(8.99f64), .Float(13.03f64), .Float(15.77f64)]) == "10.56"
+    // The sum is too big for a float, and the average isn't.
+    let most = std.f64.MAX
+    assert total_of(.Sum, .Float, [.Float(most), .Float(most)]) == "overflow"
+    assert total_of(.Average, .Float, [.Float(most), .Float(most)]) == "1.7976931348623157e308"
+    assert total_of(.Average, .Float, [.Float(most), .Float(-most), .Float(-0.0f64)]) == "0.0"
 }
 
 test "an average is exact, or rounded when asked" {
@@ -207,7 +221,7 @@ test "errors say where the problem is" {
 }
 
 test "JSON is kept as it was written, and hostile JSON is refused" {
-    let odd = " {\"n\": 12345678901234567890.00, \"n\": 1e2} "
+    let odd = " {\"n\": 1234567890.1200, \"N\": 1e2,\n\t\"a\": -0.0} "
     assert read_as(odd, .Json) == odd
     assert read_as("\"\\ud800\"", .Json) == "bad_json"
     assert read_as("\"\\ud83d\\ude00\"", .Json) == "\"\\ud83d\\ude00\""

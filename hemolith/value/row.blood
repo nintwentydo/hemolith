@@ -501,7 +501,7 @@ priv fn check_row(r: Row, types: [Option<FieldType>], old: bool) fails { Error }
                 continue
             }
             if !(r.value(slot, known) is .Here(_)) { fail bad_at(.Damaged, slot) }
-            if known is .Json && r.text(slot) is .Here(b) { check_json(b)? }
+            if known is .Json && r.text(slot) is .Here(b) { check_json_keeps(b)? }
         }
         before = end
     }

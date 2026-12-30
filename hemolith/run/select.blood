@@ -32,7 +32,13 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
             if turn >= groups { break }
             r.group = turn
             turn += 1
-            if s.having is .Some(wish) { if !(eval(p, mut r, wish)? is .Bool(true)) { continue } }
+            if s.having is .Some(wish) {
+                match eval(p, mut r, wish)? {
+                    .Bool(true) => {},
+                    .Bool(false) | .Missing => continue,
+                    _ => fail wrong_kind(mut r),
+                }
+            }
         } else if !next(p, mut r, s.body)? { break }
         if refused is .Values { continue }
         row.clear()
@@ -131,9 +137,6 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
     r.first_total = s.first_total
     r.total_width = (s.end_total - s.first_total).to_u64()
     r.key_width = s.group.len()
-    r.keys.items.clear()
-    r.keys.bytes.clear()
-    r.adders.clear()
     let count: u64 = 0
     if s.group.is_empty() {
         // With no groups to make, there's one, and it's there even if no row is.

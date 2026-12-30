@@ -2,10 +2,13 @@
 import json
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from conformance.reference.serve import Server  # noqa: E402
+
+sys.setrecursionlimit(50_000)
 
 
 def change_rows(change):
@@ -88,13 +91,20 @@ def without_points(value):
         return {k: without_points(v) for k, v in value.items()}
     if isinstance(value, list):
         return [without_points(v) for v in value]
-    return int(value) if isinstance(value, float) and value.is_integer() else value
+    return int(Decimal(repr(value))) if isinstance(value, float) and value.is_integer() else value
 
 
 TRUE = {
     "nothing": lambda line, reply: reply,
     "no-points": lambda line, reply: without_points(reply),
 }
+def deep(levels):
+    value = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
 LIES = {
     "backwards": change_rows(lambda rows: rows[::-1]),
     "drop-a-repeat": change_rows(drop_repeats),
@@ -110,6 +120,8 @@ LIES = {
     "rename-a-column": columns(lambda name, kind: [name.upper(), kind]),
     "wrong-type": columns(lambda name, kind: [name, "text"]),
     "wrong-code": edit("error", lambda e: {**e, "code": "syntax"}),
+    "unknown-code": edit("error", lambda e: {**e, "code": " "}),
+    "message-in-pieces": edit("error", lambda e: {**e, "message": {"cost": False}}),
     "vague-message": edit("error", lambda e: {**e, "message": "No."}),
     "wrong-blockers": edit("error", lambda e: {**e, "blockers": []}),
     "wrong-count": edit("changed", lambda n: n + 1),
@@ -127,6 +139,8 @@ LIES = {
     "hang": when_asked(hang),
     "skip-a-line": when_asked(lambda reply: None),
     "say-it-twice": when_asked(say_twice),
+    "one-line-too-many": lambda line, reply: say_twice(reply) if "dump" in line else reply,
+    "nested-too-deep": when_asked(lambda reply: {**reply, "columns": deep(7000)}),
     "not-json": when_asked(lambda reply: "sorry"),
     "not-built": when_asked(lambda reply: {"error": {"code": "not_built"}}),
     "says-more": when_asked(lambda reply: {**reply, "partial": True}),

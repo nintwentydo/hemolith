@@ -8,6 +8,8 @@ priv struct Runner {
     priv unseen: Vec<u32>,
     /// One for each of `Plan.loops`.
     priv states: Vec<LoopState>,
+    /// The loops whose buffers the memory limit has been told about.
+    priv counted: Vec<u32>,
     priv followed: Followed,
     /// Values that only have to last until the row they were worked out for is done.
     priv short: Held,
@@ -77,6 +79,7 @@ priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } 
         spots: Vec.filled(r.levels, EMPTY_SPOT),
         unseen: r.unseen.clone(),
         states,
+        counted: [],
         followed: new_followed(),
         short: new_held(SHORT_LIVED),
         known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
@@ -129,6 +132,13 @@ priv fn storage_error(e: ReadError) -> Error {
 @cold
 priv fn damaged(mut r: Runner) -> Stop {
     stop(mut r, .Damaged, NOWHERE, "A saved row makes no sense, so there's no safe answer. The data is damaged.")
+}
+
+/// For a value of a type that the checker should never have let through. Treating it as missing would give
+/// a wrong answer that looks right.
+@cold
+priv fn wrong_kind(mut r: Runner) -> Stop {
+    stop(mut r, .Damaged, NOWHERE, "A value turned up that isn't of the type it should be, so there's no safe answer.")
 }
 
 /// Turns down a sum. `fixed` says whether the answer's places come from its type.
@@ -193,10 +203,11 @@ priv fn check_time(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Sto
         return
     }
     r.next_look = ROWS_PER_LOOK
-    if std.sys.Clock.now() >= until {
-        fail stop(mut r, .TimeLimit, NOWHERE, "This request took too long. Nothing was changed or returned.")
-    }
+    if std.sys.Clock.now() >= until { fail out_of_time(mut r) }
 }
+
+@cold
+priv fn out_of_time(mut r: Runner) -> Stop { stop(mut r, .TimeLimit, NOWHERE, "This request took too long. Nothing was changed or returned.") }
 
 @inline
 priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of<Cell>() }
@@ -204,7 +215,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes
 }
 
 @inline
@@ -503,6 +514,24 @@ priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> need
 @cold
 priv fn broken_storage(mut r: Runner) -> Stop {
     stop(mut r, .Storage("broken_storage"), NOWHERE, "The storage gave back something other than what it was asked for.")
+}
+
+/// Lets go of what a statement needed, once it's done. No other statement has the same loops.
+priv fn end_step(mut r: Runner) {
+    while r.counted.try_pop() is .Some(n) {
+        let_go(mut r, r.states[n.to_u64()].counted)
+        r.states[n.to_u64()] = new_state()
+    }
+    end_walk(mut r.routes)
+    drop_adders(mut r)
+    for i in 0..r.known.len() { r.known[i] = .None }
+    empty_held(mut r.known_values)
+    empty_held(mut r.keys)
+}
+
+priv fn empty_held(mut h: Held) {
+    h.items.clear()
+    h.bytes.clear()
 }
 
 /// Forgets everything that was read, because a statement has changed the rows.

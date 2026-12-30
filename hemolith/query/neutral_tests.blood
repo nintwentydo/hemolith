@@ -469,7 +469,7 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
         .CountAll => out.push("(count *)"),
         .CountRows { distinct, from } => {
             out.push(if distinct { "(count distinct * " } else { "(count * " })
-            neutral_sorted(mut out, r, from)
+            neutral_sorted(mut out, r, from.view())
             out.push(")")
         },
         .Total { of, repeats, value, from } => {
@@ -488,7 +488,7 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
             neutral_expr(mut out, r, value)
             if from is .Some(rows) {
                 out.push(" ")
-                neutral_sorted(mut out, r, rows)
+                neutral_sorted(mut out, r, rows.view())
             }
             out.push(")")
         },
@@ -496,7 +496,7 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
             out.push(if distinct { "(list distinct (" } else { "(list (" })
             neutral_list(mut out, r, values)
             out.push(") ")
-            neutral_sorted(mut out, r, from)
+            neutral_sorted(mut out, r, from.view())
             out.push(")")
         },
     }

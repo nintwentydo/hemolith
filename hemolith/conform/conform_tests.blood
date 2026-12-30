@@ -10,14 +10,23 @@ priv fn replies(lines: Vec<str>, shortcuts: bool) -> Vec<str> needs { std.sys.Cl
     all
 }
 
-priv const OPEN: str = "{\"open\":{\"schema\":\"create table T (n int, j json optional, to references T optional)\",\"rows\":{\"T\":[{\"id\":\"019b0000-0000-7000-8000-000000000001\",\"n\":\"9007199254740993\",\"j\":{\"a\":1.10,\"b\":123456789012345678901234567890}},{\"id\":\"019b0000-0000-7000-8000-000000000002\",\"n\":2,\"to\":\"019b0000-0000-7000-8000-000000000001\"}]}}}"
-priv const ROWS: str = "{\"tables\":{\"T\":[{\"id\":\"019b0000-0000-7000-8000-000000000001\",\"n\":\"9007199254740993\",\"j\":{\"a\":1.10,\"b\":123456789012345678901234567890},\"to\":null},{\"id\":\"019b0000-0000-7000-8000-000000000002\",\"n\":2,\"j\":null,\"to\":\"019b0000-0000-7000-8000-000000000001\"}]}}"
+priv const OPEN: str = "{\"open\":{\"schema\":\"create table T (n int, j json optional, to references T optional)\",\"rows\":{\"T\":[{\"id\":\"019b0000-0000-7000-8000-000000000001\",\"n\":\"9007199254740993\",\"j\":{\"a\":1.10,\"b\":1234567890123456789}},{\"id\":\"019b0000-0000-7000-8000-000000000002\",\"n\":2,\"to\":\"019b0000-0000-7000-8000-000000000001\"}]}}}"
+priv const ROWS: str = "{\"tables\":{\"T\":[{\"id\":\"019b0000-0000-7000-8000-000000000001\",\"n\":\"9007199254740993\",\"j\":{\"a\":1.10,\"b\":1234567890123456789},\"to\":null},{\"id\":\"019b0000-0000-7000-8000-000000000002\",\"n\":2,\"j\":null,\"to\":\"019b0000-0000-7000-8000-000000000001\"}]}}"
 
 test "what goes in comes back, down to each digit" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         assert replies([OPEN, "{\"dump\": true}"], true)? == ["{\"ok\":true}", ROWS]
         // A new database has nothing of the old one, its used IDs included.
         assert replies([OPEN, "{\"open\":{}}", "{\"dump\":true}", OPEN, "{\"dump\":true}"], true)? == ["{\"ok\":true}", "{\"ok\":true}", "{\"tables\":{}}", "{\"ok\":true}", ROWS]
+    }
+}
+
+test "a new database has its own structure, even if the old one was used" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let other = "{\"open\":{\"schema\":\"create table T (m int)\",\"rows\":{\"T\":[{\"id\":\"019b0000-0000-7000-8000-000000000001\",\"m\":5}]}}}"
+        let got = replies([OPEN, "{\"ask\":\"select n from T limit 1\"}", other, "{\"ask\":\"select m from T\"}", "{\"ask\":\"select n from T\"}"], true)?
+        assert got[1].starts_with("{\"columns\"") && got[3].starts_with("{\"columns\":[[\"m\"")
+        assert got[4].starts_with("{\"error\":{\"code\":\"unknown_field\"")
     }
 }
 
@@ -41,6 +50,9 @@ test "a database that can't be opened leaves the old one alone, and says why" {
         (table.clone(), "{\"U\":[{$row,\"n\":1,\"t\":{\"table\":\"V\",\"id\":\"019b0000-0000-7000-8000-000000000001\"}}]}", "missing_row"),
         (table.clone(), "{\"U\":[{$row,\"n\":1},{$row,\"n\":2}]}", "id_taken"),
         (table.clone(), "{\"U\":[{$row,\"n\":1},{\"id\":\"019b0000-0000-7000-8000-000000000002\",\"n\":1}]}", "unique_clash"),
+        // JSON that a reader could give back as something else.
+        ("create table U (j json)", "{\"U\":[{$row,\"j\":123456789012345678901234567890}]}", "bad_value"),
+        ("create table U (j json)", "{\"U\":[{$row,\"j\":{\"a\":1,\"a\":2}}]}", "bad_value"),
         (table.clone(), "[]", "syntax"),
     ]
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

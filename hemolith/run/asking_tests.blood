@@ -1,0 +1,59 @@
+/// Requests that make no sense, whatever's in the tables.
+namespace hemolith.run
+
+test "a total only takes the words that mean something to it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (x int); insert into T set x = 1")?
+        defer MemoryStore.release(move store)
+        for inside in ["x", "x from T"] {
+            for (call, wanted) in [("count(all", "unsupported"), ("min(all", "unsupported"), ("max(all", "unsupported"), ("min(distinct", "unsupported"), ("max(distinct", "unsupported"),
+                ("count(distinct", "changed 0 n | 1"), ("sum(all", "changed 0 n | 1"), ("count(", "changed 0 n | 1"), ("max(", "changed 0 n | 1")] {
+                let said = both_say(store, "select $call $inside) as n from T", Params.new())
+                if !said.starts_with(wanted) { dbg("$call $inside): $said") }
+                assert said.starts_with(wanted)
+            }
+        }
+    }
+}
+
+test "an ID has to be a version 7 UUID, however it's written" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (x int, up references T optional); insert into T set x = 1")?
+        defer MemoryStore.release(move store)
+        for id in ["019b0000-0000-4000-8000-000000000001", "00000000-0000-0000-0000-000000000000", "019b0000-0000-7000-0000-000000000001"] {
+            for written in ["uuid '$id'", "'$id'"] {
+                for text in ["insert into T set id = $written, x = 2", "insert into T set x = 2, up = $written", "select x from T where id = $written", "select x from T where up = $written", "update T set up = $written where true"] {
+                    let said = both_say(store, text, Params.new())
+                    if !said.starts_with("bad_value ") { dbg("$text: $said") }
+                    assert said.starts_with("bad_value ")
+                }
+            }
+        }
+        assert say(store, "insert into T set id = uuid '${uid(3).text()}', x = 3; select x from T where id = uuid '${uid(3).text()}'", Params.new(), anything) == "changed 1 x | 3"
+    }
+}
+
+/// JSON that's saved but makes no sense, as damage or an older version could leave it.
+test "JSON that can't be saved again is refused, and never turns into a missing value" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a json, b json optional, n int)")?
+        defer MemoryStore.release(move store)
+        let row: Vec<u8> = []
+        hemolith.value.push_row(mut row, 1, [.Some(.Text), .Some(.Text), .Some(.Int)], [.Text("{\"x\": "), .Missing, .Int(1)])?
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            Changes.begin(known.id)?
+            let _ = Changes.insert(number_of_table(known.schema, "T"), .None, row)?
+            Changes.finish(.None)?
+        }
+        let before = saved_rows(store, ["T"])?
+        for text in ["update T set b = a where true", "insert into T set a = one(T).a, n = 2", "insert into T set a = '1', b = one(T).a, n = 2"] {
+            let said = say(store, text, Params.new(), anything)
+            if !said.starts_with("bad_value ") { dbg("$text: $said") }
+            assert said.starts_with("bad_value ") && said.contains("JSON")
+            assert saved_rows(store, ["T"])? == before
+        }
+        assert say(store, "select count(*) as n from T where b is null", Params.new(), anything) == "changed 0 n | 1"
+    }
+}

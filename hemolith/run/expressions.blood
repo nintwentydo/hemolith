@@ -120,7 +120,11 @@ priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolit
             constant(mut c, v, .Json, .No, at)
         },
         // It doesn't know its table until it meets one.
-        .Uuid { high, low } => constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id: std.Uuid { hi: high, lo: low } }), .Id([]), .Quoted, at),
+        .Uuid { high, low } => {
+            let id = std.Uuid { hi: high, lo: low }
+            if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
+            constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)
+        },
     }
 }
 
@@ -150,16 +154,13 @@ priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.
     }
 }
 
+priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
+
 /// A missing field and a JSON null would look the same in an answer, so JSON can't be only a null.
-fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) fails { Stop } {
-    if text.trim() == "null" {
+priv fn no_bare_null(mut c: Checker, text: str, at: hemolith.query.Span) fails { Stop } {
+    if is_bare_null(text) {
         fail refuse(mut c, .BadValue, at, "JSON can't be a bare null here. Leave the field out if it's missing, or write null without quotes.")
     }
-}
-
-priv fn find_param(p: Params, name: str) -> Option<view Param> from { p } {
-    for i in 0..p.names.len() { if p.names[i] == name { return p.values.get_view(i) } }
-    .None
 }
 
 /// The text a constant holds, if it's still text.

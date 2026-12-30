@@ -41,6 +41,10 @@ class Program:
         lines.put(None)
 
     def send(self, message):
+        return self.read(self.exchange(message))
+
+    def exchange(self, message):
+        """Writes one line and gives the line that comes back, as it is."""
         if self.process is None:
             self.start()
         if not self.lines.empty() and self.lines.queue[0] is not None:
@@ -55,7 +59,15 @@ class Program:
         except queue.Empty:
             self.fail(f"The program didn't reply within {self.timeout:g} seconds.")
         if line is None:
-            self.fail(f"The program stopped, with exit code {self.process.wait()}.")
+            try:
+                code = self.process.wait(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                self.fail("The program closed its output and kept running.")
+            self.fail(f"The program stopped, with exit code {code}.")
+        return line
+
+    def read(self, line):
+        """A reply that format.md allows. Anything else stops the program."""
         try:
             reply = read_json(line.decode())
         except (ValueError, RecursionError) as error:
@@ -64,8 +76,10 @@ class Program:
             self.fail(f"The reply isn't a JSON object: {line[:200]!r}.")
         if "error" in reply:
             error = reply["error"]
-            if len(reply) > 1 or not isinstance(error, dict) or not isinstance(error.get("code"), str):
-                self.fail(f"A refusal is an error with a code, and nothing beside it. This isn't: {line[:200]!r}.")
+            if (len(reply) > 1 or not isinstance(error, dict) or not isinstance(error.get("code"), str)
+                    or not isinstance(error.get("message", ""), str)):
+                self.fail("A refusal is an error with a code, perhaps a message in words, and nothing beside it. "
+                          f"This isn't: {line[:200]!r}.")
         return reply
 
     def fail(self, why):
