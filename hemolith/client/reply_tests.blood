@@ -1,0 +1,49 @@
+namespace hemolith.client
+
+priv fn head_of(text: str) -> Option<Head> { let (_, head) = read_head(text); head }
+
+test "the head of a reply" {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nHemolith-Request: abc-1\r\n\r\nhello"
+    let .Some(h) = head_of(ok) else { std.test.fail_msg("it should read") ; return }
+    assert h.status == 200 && h.framing == .Sized { len: 5 } && h.keep && h.request == .Some("abc-1") && h.end == ok.len() - 5
+    // Nothing to go on until all of it is here.
+    for n in 0..ok.len() - 5 { assert read_head(ok[0..n]).0 == .More }
+    let .Some(busy) = head_of("HTTP/1.1 503 Busy\r\ntransfer-encoding: chunked\r\nRETRY-AFTER: 7\r\nconnection: Keep-Alive, Close\r\n\r\n") else { return }
+    assert busy.framing == .Chunked && !busy.keep && busy.retry_after_ms == .Some(7000) && busy.request.is_none()
+    // Longer than any wait could be.
+    let .Some(never) = head_of("HTTP/1.1 503 Busy\r\nRetry-After: 18446744073709551615\r\n\r\n") else { return }
+    assert never.retry_after_ms == .Some(std.u64.MAX)
+    let .Some(old) = head_of("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n") else { return }
+    assert !old.keep
+}
+
+test "heads that can't be from Hemolith" {
+    let bad = ["HTTP/1.1 101 Switching Protocols\r\n\r\n", "SMTP ready\r\n\r\n", "HTTP/2 200\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        // Two that differ can't both be this request's.
+        "HTTP/1.1 200 OK\r\nHemolith-Request: a\r\nHemolith-Request: b\r\n\r\n"]
+    for text in bad { assert read_head(text).0 == .Bad }
+    assert read_head("HTTP/1.1 100 Continue\r\n\r\nHTTP").0 == .Interim { end: 25 }
+    // One that never ends.
+    let long = "HTTP/1.1 200 OK\r\nX: ${std.text.repeat("x", MAX_HEAD_BYTES)}"
+    assert read_head(long).0 == .Bad && read_head(long[0..1000]).0 == .More
+}
+
+test "random bytes are never a trap" {
+    let pieces: [str; 16] = ["HTTP/1.1 200 OK\r\n", "HTTP/1.1 100 x\r\n", "\r\n", "\r\n\r\n", "Content-Length: ", "18446744073709551615", "Hemolith-Request:", " a\r\n", "Connection:", ",", "close",
+        "Retry-After: 1\r\n", "\u{0}", "é", ":", "Transfer-Encoding: chunked\r\n"]
+    for seed in 0..50_000u64 {
+        let t = std.tape.fresh(seed)
+        let rx = std.bytes.Bytes.new()
+        for _ in 0..t.pick(12) { if t.pick(8) == 0 { rx.push_byte(t.pick(256).to_u8()) } else { rx.push_str(pieces[t.pick(16)]) } }
+        let _ = has_final_head(rx.view_of())
+        let _ = read_head(rx.view_of())
+    }
+}
+
+test "the login header" {
+    // As in the README of the format: only the name is changed, and only % and :.
+    assert basic("a:b%", Password.new("c:d%")) == "Basic ${std.enc.base64_str("a%3Ab%25:c:d%", .Standard)}"
+    assert basic("ann", Password.new("pässwort")) == "Basic YW5uOnDDpHNzd29ydA=="
+}

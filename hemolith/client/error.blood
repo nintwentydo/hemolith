@@ -21,7 +21,7 @@ pub struct Error {
 }
 
 /// What an error means for the data.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Ending {
     /// The server said no, or the library did before it sent anything. Nothing changed.
     Refused,

@@ -2,7 +2,7 @@
 namespace hemolith.client
 
 /// What one try came to.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv enum Outcome {
     /// A whole answer to this request.
     Worked,
@@ -18,7 +18,7 @@ priv enum Outcome {
 }
 
 /// What a request has been through, over all its tries.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv struct Story {
     priv is_write: bool,
     /// Whether an earlier copy of a write might have happened. **It never goes back to false.**
@@ -28,7 +28,7 @@ priv struct Story {
     priv tries_left: u64,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv enum Step {
     Worked,
     Stop(Ending),

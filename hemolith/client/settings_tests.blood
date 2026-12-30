@@ -1,0 +1,35 @@
+namespace hemolith.client
+
+priv fn ours() -> Settings { Settings { user: "ann", password: Password.new("secret"), database: "shop" } }
+
+priv fn code_of(s: Settings) -> str {
+    let checked = try { check_settings(s)?; find_place(s)? }
+    match checked { .Ok(_) => "ok", .Err(e) => { assert e.ending is .Refused && !e.message.contains("secret") && e.tries == 0; e.code.clone() } }
+}
+
+test "only this machine, unless the settings allow more" {
+    for address in ["127.0.0.1", "127.9.9.9", "::1", "localhost", "LocalHost"] { assert code_of(Settings { address: address.clone(), ..ours() }) == "ok" }
+    let elsewhere = ["10.0.0.5", "192.168.1.1", "0.0.0.0", "::", "fe80::1", "::ffff:127.0.0.1", "db.example.com", "localhost.example.com", "https://127.0.0.1", "HTTPS://db.example.com"]
+    for address in elsewhere {
+        assert code_of(Settings { address: address.clone(), ..ours() }) == "unprotected_address"
+        let allowed = code_of(Settings { address: address.clone(), allow_unprotected: true, ..ours() })
+        // There's still no https.
+        assert allowed == (if std.text.ascii_lower_str(address).starts_with("https") { "unprotected_address" } else { "ok" })
+    }
+    for address in ["", "http://127.0.0.1", "127.0.0.1/x", "ann@127.0.0.1", "[::1]", "a b", "a\r\nX: y"] {
+        assert code_of(Settings { address: address.clone(), allow_unprotected: true, ..ours() }) == "bad_address"
+    }
+}
+
+test "settings that make no sense are refused by name" {
+    let cases = [
+        (Settings { port: 0, ..ours() }, "port"), (Settings { tries: 0, ..ours() }, "tries"), (Settings { total_ms: 0, ..ours() }, "total_ms"),
+        (Settings { time_limit_ms: std.u64.MAX, ..ours() }, "time_limit_ms"), (Settings { most_answer_bytes: 1000, ..ours() }, "most_answer_bytes"),
+        (Settings { idle_ms: std.u64.MAX, ..ours() }, "idle_ms"), (Settings { user: "", ..ours() }, "user"), (Settings { database: "", ..ours() }, "database"),
+    ]
+    for (s, name) in cases {
+        let checked = try check_settings(s)
+        assert checked is .Err(e) && e.code == "bad_settings" && e.message.contains(name)
+    }
+    check_settings(ours())?
+}

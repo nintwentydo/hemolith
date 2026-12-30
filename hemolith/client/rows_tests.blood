@@ -1,0 +1,118 @@
+// The rows of an answer that arrives in pieces have to be the ones `hemolith.wire` finds in the whole.
+namespace hemolith.client
+
+/// Reads `body` in pieces of these sizes, the way `try_rows` does, and writes the answer again. `.None` if
+/// anything about it was refused.
+priv fn in_pieces(body: [u8], mut t: std.Tape, longest: u64) -> Option<str> {
+    let s = new_splitter()
+    let w = hemolith.wire.AnswerWriter.new()
+    let begun = false
+    let from: u64 = 0
+    loop {
+        let to = std.num.min(from + 1 + t.pick(longest), body.len())
+        s.held.push_bytes(body[from..to])
+        from = to
+        if (try look(mut s)) is .Err(_) { return .None }
+        let end: Option<hemolith.wire.Answer> = .None
+        if from == body.len() {
+            let read = try read_end(s)
+            match move read { .Ok(answer) => end = .Some(answer), .Err(_) => return .None }
+        } else if t.pick(3) == 0 { continue }
+        match try take_rows(mut s) {
+            .Err(_) => return .None,
+            .Ok(.None) => (),
+            .Ok(.Some(table)) => {
+                if !begun { begun = true; if (try w.columns(table.columns())) is .Err(_) { return .None } }
+                let i: u64 = 0
+                while table.row(i) is .Some(cells) { i += 1; if (try write_row(mut w, table.columns(), cells)) is .Err(_) { return .None } }
+            },
+        }
+        if end is .Some(answer) {
+            if answer.table is .Some(table) {
+                assert table.row_count() == 0
+                if !begun && (try w.columns(table.columns())) is .Err(_) { return .None }
+            }
+            w.changed(answer.changed)
+            if (try w.finish()) is .Err(_) { return .None }
+            return .Some(std.text.from_utf8_lossy(w.ready()))
+        }
+    }
+}
+
+priv fn whole(body: [u8]) -> Option<str> {
+    let read = try hemolith.wire.read_answer(body)
+    match move read { .Ok(answer) => .Some(std.text.from_utf8_lossy(write_answer(answer) ?? [])), .Err(_) => .None }
+}
+
+priv const GOOD: [str; 9] = [
+    r#"{"columns":[{"name":"n","type":"int"},{"name":"t","type":"text"}],"rows":[[1,"a"],[2,"b"],[3,null]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"n","type":"int"}],"rows":[],"changed":0,"complete":true}"#,
+    r#"{"changed":4,"complete":true}"#,
+    r#" { "columns" : [ { "name" : "n" , "type" : "int" } ] , "rows" : [ [ 1 ] , [ 2 ] ] , "changed" : 0 , "complete" : true } "#,
+    r#"{"columns":[{"name":"]","type":"text"}],"rows":[["]"],["[\"],["],["\\"],["\\\""],["{,}"]],"changed":0,"complete":true}"#,
+    r#"{"new":{"rows":[[9]],"x":"\"rows\":["},"columns":[{"name":"rows","type":"json"}],"rows":[[{"rows":[1,{"a":"]"}]}],[[]]],"changed":0,"later":[1],"complete":true}"#,
+    r#"{"\u0063olumns":[{"name":"é","type":"text"}],"\u0072ows":[["日本"],["\ud83d\ude00"]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"a","type":"list(int, text)"}],"rows":[[[[1,"x"],[2,"y"]]],[[]]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"n","type":"int"}],"rows":[[1],[2]],"error":{"code":"out_of_time","message":"Too slow."}}"#,
+]
+
+test "an answer in pieces reads the same as the whole" {
+    for i in 0..GOOD.len() {
+        let want = whole(GOOD[i])
+        assert want.is_some() == (i < 8)
+        for seed in 0..200u64 {
+            let t = std.tape.fresh(seed)
+            assert in_pieces(GOOD[i], mut t, 1 + seed % 40) == want
+        }
+    }
+}
+
+test "no cut answer passes for a whole one" {
+    for text in GOOD {
+        let body: [u8] = text
+        let t = std.tape.fresh(1)
+        let end = text.trim().len() + (if text.starts_with(" ") { 1 } else { 0 })
+        for n in 0..end { assert in_pieces(body[..n], mut t, 16).is_none() }
+    }
+}
+
+test "damaged answers are refused in pieces just when they're refused whole" {
+    let bytes: [u8] = b"[]{},:\"\\ 01an\n"
+    let taken: u64 = 0
+    let refused: u64 = 0
+    for seed in 0..60_000u64 {
+        let t = std.tape.fresh(seed)
+        let body = std.bytes.of_str(GOOD[t.pick(9)])
+        for _ in 0..1 + t.pick(3) {
+            let at = t.pick(body.len())
+            let b = bytes[t.pick(bytes.len())]
+            match t.pick(3) {
+                0 => body[at] = b,
+                1 => body.insert(at, b)?,
+                _ => { let _ = body.remove(at)? },
+            }
+        }
+        let want = whole(body)
+        if want.is_some() { taken += 1 } else { refused += 1 }
+        if in_pieces(body, mut t, 30) != want { std.test.fail_msg("not the same for ${std.text.from_utf8_lossy(body)}") }
+    }
+    assert taken > 1000 && refused > 1000
+}
+
+test "a row with no end, or a gap with no end, doesn't take all the memory" {
+    let starts: [str; 4] = [r#"{"columns":[{"name":"t","type":"text"}],"rows":[["a"],["b"#, r#"{"columns":[{"name":"t","type":"text"}],"rows":[["a"]"#, r#"{"columns":""#, r#"{"columns":[{"name":"t","type":"text"}],"rows":[]"#]
+    for start in starts {
+        let s = new_splitter()
+        s.held.push_str(start)
+        look(mut s)?
+        let _ = take_rows(mut s)?
+        let piece: [u8; 65_536] = [32; 65_536]
+        let pushed: u64 = 0
+        loop {
+            s.held.push_bytes(piece)
+            pushed += piece.len()
+            if (try look(mut s)) is .Err(why) { assert why == .TooLong; break }
+            assert pushed < 2 * MAX_HELD_BYTES
+        }
+    }
+}
