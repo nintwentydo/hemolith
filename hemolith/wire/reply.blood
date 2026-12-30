@@ -1,0 +1,122 @@
+// Replies that are saved, so that a write that's sent again gets the first one back.
+//
+// For the thing that runs a request, a write with an ID goes like this:
+//
+// - **New:** write the answer, then `finish_to_save`, and save those bytes in the same step as the work.
+//   If that fails, give the error as usual. It takes the place of the finished answer.
+// - **Refused:** save `Error.to_saved`, then `send_again` with the same bytes. Never give the error itself.
+//   It would go out without `settled`, and so differ from every reply after it.
+// - **Seen before:** `send_again` with the saved bytes, and return as if it had worked. It can also take
+//   the place of an answer or a refusal that was on its way.
+namespace hemolith.wire
+
+/// The longest a saved reply can be, all of it.
+pub const MAX_SAVED_BYTES: u64 = 1_048_576
+
+/// The first byte. Another version would have another number.
+priv const SAVED_VERSION: u8 = 1
+/// The version, the kind, how many rows, and a checksum of everything else. Then comes the reply, as it's sent.
+priv const SAVED_HEAD_BYTES: u64 = 14
+priv const CHECKSUM_AT: u64 = 10
+
+/// Ends the answer and gives it in the form it's saved in. It fails with `reply_too_big` if that's over
+/// [[MAX_SAVED_BYTES]], so call it **before** saving anything.
+pub fn AnswerWriter.finish_to_save(mut w: AnswerWriter) -> Vec<u8> fails { Error } {
+    if w.started { fail broken("part of an answer that has to be saved was already sent") }
+    w.finish()?
+    to_saved(0, w.rows, w.out.view_of())?
+}
+
+/// An error in the form it's saved in, with its kind, so that it gets the same HTTP status again. It
+/// fails with `reply_too_big` if the error is over [[MAX_SAVED_BYTES]].
+///
+/// **This is what makes an error [[Error.settled]].** Once a refusal is saved, every copy of that write gets it,
+/// so the write can never happen. An error with `maybe_done` never is, and neither are the ones about the ID
+/// itself: with those, the write that first came with the ID can still have happened.
+pub fn Error.to_saved(e: Error) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    push_error(mut out, Error { says: says(!is_about_the_id(e.code), e.maybe_done()), ..e.clone() })
+    to_saved(kind_number(e.kind), 0, out.view_of())?
+}
+
+priv fn is_about_the_id(code: str) -> bool {
+    code == "bad_write_id" || code == "write_id_too_new" || code == "write_id_too_old" || code == "write_id_reused"
+}
+
+/// Puts a saved reply in place of everything the answer holds, finished or not. Afterwards the answer has
+/// ended, and is a refusal if the first reply was one.
+///
+/// It fails with `damaged_reply` if the bytes aren't a saved reply, and leaves the answer as it was.
+pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error } {
+    if w.started { fail broken("part of another answer was already sent") }
+    let (kind, rows) = read_saved(saved) catch { Damaged {} => fail damaged() }
+    let reply = saved[SAVED_HEAD_BYTES..]
+    let refusal: Option<Refusal> = .None
+    if kind is .Some(kind) {
+        let answer = try read_answer(reply)
+        match answer {
+            .Err(.Refused(e)) => refusal = .Some(Refusal { kind, ..e.refusal() }),
+            _ => fail damaged(),
+        }
+    }
+    w.out.clear()
+    w.out.push_bytes(reply)
+    w.open.clear()
+    w.stage = .Ended
+    w.ending = 0
+    w.rows = rows
+    w.refusal = refusal
+}
+
+/// Refuses an answer that would be too long to save. The server asks this as the answer grows, so a big
+/// one stops early.
+pub fn AnswerWriter.check_can_save(w: AnswerWriter) fails { Error } {
+    if w.out.len() > MAX_SAVED_BYTES - SAVED_HEAD_BYTES { fail reply_too_big() }
+}
+
+@derive(Copy)
+priv struct Damaged {}
+
+priv fn to_saved(kind: u8, rows: u64, reply: [u8]) -> Vec<u8> fails { Error } {
+    if reply.len() > MAX_SAVED_BYTES - SAVED_HEAD_BYTES { fail reply_too_big() }
+    let out = std.bytes.Bytes.with_capacity(SAVED_HEAD_BYTES + reply.len())
+    out.push_byte(SAVED_VERSION)
+    out.push_byte(kind)
+    out.push_u64_le(rows)
+    out.push_u32_le(checksum(out.view_of(), reply))
+    out.push_bytes(reply)
+    out.into_vec()
+}
+
+priv fn checksum(head: [u8], reply: [u8]) -> u32 { std.hash.crc32c_from(std.hash.crc32c(head), reply) }
+
+/// The kind of error, or `.None` for an answer, and how many rows it has.
+priv fn read_saved(saved: [u8]) -> (Option<Error.Kind>, u64) fails { Damaged } {
+    if saved.len() < SAVED_HEAD_BYTES || saved.len() > MAX_SAVED_BYTES || saved[0] != SAVED_VERSION { fail Damaged {} }
+    let found: u64 = 0
+    for i in 0..4u64 { found = found | saved[CHECKSUM_AT + i].to_u64() << (8 * i) }
+    if found != checksum(saved[0..CHECKSUM_AT], saved[SAVED_HEAD_BYTES..]).to_u64() { fail Damaged {} }
+    let rows: u64 = 0
+    for i in 0..8u64 { rows = rows | saved[2 + i].to_u64() << (8 * i) }
+    if saved[1] == 0 { return (.None, rows) }
+    for kind in KINDS { if kind_number(kind) == saved[1] { return (.Some(kind), rows) } }
+    fail Damaged {}
+}
+
+priv const KINDS: [Error.Kind; 9] = [.BadRequest, .NotAllowed, .NotFound, .Conflict, .Limit, .Busy, .Broken, .NotSent, .Full]
+
+/// These numbers are on disk, so they never change. 0 is an answer that worked.
+priv fn kind_number(kind: Error.Kind) -> u8 {
+    match kind { .BadRequest => 1, .NotAllowed => 2, .NotFound => 3, .Conflict => 4, .Limit => 5, .Busy => 6, .Broken => 7, .NotSent => 8, .Full => 9 }
+}
+
+/// The answer to a write that has an ID is too long to save, so the write can't happen.
+pub fn reply_too_big() -> Error {
+    Error.new(.Limit, "reply_too_big",
+        "The answer to a write with a write_id can have up to ${MAX_SAVED_BYTES - SAVED_HEAD_BYTES} bytes, because it's saved with the write. Nothing was changed. Select less at the end of it.")
+}
+
+priv fn damaged() -> Error {
+    Error.new(.Broken, "damaged_reply",
+        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id.").with_maybe_done()
+}

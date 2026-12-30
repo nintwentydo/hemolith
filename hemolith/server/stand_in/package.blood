@@ -1,0 +1,12 @@
+Package {
+    name: "stand_in"
+    entry: "stand_in.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "hemolith.access", caps: [.Random] },
+        Dep { name: "hemolith.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "hemolith.value", caps: [] },
+        Dep { name: "hemolith.wire", caps: [] },
+        Dep { name: "decimal", source: .Blood, caps: [] },
+    ]
+}

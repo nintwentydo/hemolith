@@ -1,0 +1,145 @@
+/// [[Allowed]] against [[State.check]] over random states.
+namespace hemolith.access
+
+priv const DATABASES: u32 = 3
+/// Table numbers that permissions name. Some of them aren't tables any more.
+priv const TABLES: u32 = 6
+
+priv fn some_permission(mut t: std.Tape) -> Permission {
+    let database = t.pick(DATABASES.to_u64()).to_u32()
+    let actions: [Action; 4] = [.Read, .Add, .Change, .Delete]
+    match t.pick(12) {
+        0 => .Structure { database },
+        1 => .Export { databases: .One(database) },
+        2 => .Export { databases: .Every },
+        3 => .Rows { action: actions[t.pick(4)], database, tables: .All },
+        _ => .Rows { action: actions[t.pick(4)], database, tables: .One(t.pick(TABLES.to_u64()).to_u32()) },
+    }
+}
+
+/// An admin, a manager with roles of its own, users with up to three roles, and one who's been removed.
+priv fn some_state(mut t: std.Tape) -> (State, Vec<Login>) needs { std.sys.Random } fails { Error } {
+    let (s, root) = with_admin()?
+    let roles = ["a", "b", "c", "d"]
+    for role in roles {
+        s.create_role(root, role)?
+        for _ in 0..t.pick(5) { s.grant(root, role, some_permission(mut t))? }
+    }
+    let logins: Vec<Login> = [root]
+    for i in 0u64..5 {
+        let mine = [r.clone() for r in roles if t.pick(3) == 0]
+        let name = "user-$i"
+        let _ = taken(s.create_user(root, name, if i == 0 { .Manager } else { .Ordinary }, mine, .Some(a_password(name)))?)
+        logins.push(s.log_in(name, a_password(name))?)
+    }
+    let _ = s.remove_user(root, "user-4")?;
+    (s, logins)
+}
+
+priv fn every_need(database: u32) -> Vec<Need> {
+    let needs: Vec<Need> = [.Structure { database }, .Export { database }]
+    for table in 0u32..TABLES + 1 {
+        for action in [Action.Read, Action.Add, Action.Change, Action.Delete] { needs.push(.Rows { action, database, table }) }
+    }
+    needs
+}
+
+/// How often the random states had what they're there for.
+@derive(Copy)
+priv struct Met {
+    priv yes: u64 = 0,
+    priv no: u64 = 0,
+    priv dropped_would_have_counted: u64 = 0,
+    priv hidden_by_a_drop: u64 = 0,
+    priv only_reads: u64 = 0,
+    priv no_permission: u64 = 0,
+}
+
+priv fn is_there(there: u32, table: u32) -> bool { table <= TABLES && (there & (1u32 << table)) != 0 }
+
+priv fn same_answers(mut t: std.Tape, mut met: Met) -> bool needs { std.sys.Random } {
+    let .Ok(both) = try some_state(mut t) else { return false }
+    let (s, logins) = both
+    // Bit by bit, which tables are still there. A table that's there can have no permissions on it.
+    let there = t.pick(1u64 << (TABLES + 1).to_u64()).to_u32()
+    for login in logins {
+        for database in 0u32..DATABASES {
+            let a = s.allowed(login, database, { table: u32 => is_there(there, table) })
+            let any = false
+            let changes = false
+            for other in 0u32..DATABASES {
+                for need in every_need(other) {
+                    let real = (try s.check(login, [need])) is .Ok(_)
+                    let may = a.may(need)
+                    if other != database {
+                        if may { return false }
+                        continue
+                    }
+                    let gone = need is .Rows { table, .. } && !is_there(there, table)
+                    if gone {
+                        // Only a permission on the whole database can still say yes.
+                        if may && !real { return false }
+                        if real && !may { met.dropped_would_have_counted += 1 }
+                    } else if may != real { return false }
+                    if may {
+                        met.yes += 1
+                        any = true
+                        if need is .Structure { .. } || need is .Rows { action: .Add, .. } || need is .Rows { action: .Change, .. } || need is .Rows { action: .Delete, .. } { changes = true }
+                    } else { met.no += 1 }
+                }
+            }
+            if a.can_change_structure() != a.may(.Structure { database }) { return false }
+            if a.has_any() != any || a.can_change_any() != changes { return false }
+            if any && !changes { met.only_reads += 1 }
+            if !any {
+                met.no_permission += 1
+                if s.allowed(login, database, { _: u32 => true }).has_any() { met.hidden_by_a_drop += 1 }
+            }
+        }
+    }
+    true
+}
+
+test "one look at the permissions says what a check says, for every need in random states" {
+    let met = Met {}
+    provide { std.sys.Random.Fixed } {
+        verify.property(.{ name: "allowed", seed: 20261230, trials: 400 }) { mut t => same_answers(mut t, mut met) }
+    }
+    assert met.yes > 10_000
+    assert met.no > 10_000
+    assert met.dropped_would_have_counted > 500
+    assert met.hidden_by_a_drop > 50
+    assert met.only_reads > 100
+    assert met.no_permission > 500
+}
+
+test "a permission on one table stops counting once the table is dropped" {
+    provide { std.sys.Random.Fixed } {
+        let (s, root) = with_admin()?
+        s.create_role(root, "orders")?
+        s.grant(root, "orders", .Rows { action: .Change, database: 1, tables: .One(7) })?
+        let _ = taken(s.create_user(root, "ann", .Ordinary, ["orders"], .Some(a_password("ann")))?)
+        let ann = s.log_in("ann", a_password("ann"))?
+        let before = s.allowed(ann, 1, { t: u32 => t == 7 })
+        assert before.may(.Rows { action: .Read, database: 1, table: 7 }) && before.may(.Rows { action: .Change, database: 1, table: 7 })
+        assert !before.may(.Rows { action: .Add, database: 1, table: 7 }) && !before.may(.Rows { action: .Read, database: 1, table: 8 })
+        assert before.has_any() && before.can_change_any()
+        let after = s.allowed(ann, 1, { t: u32 => t == 8 })
+        assert !after.has_any() && !after.can_change_any() && !after.may(.Rows { action: .Read, database: 1, table: 7 })
+        // The copy stays as it was when the permission goes.
+        let _ = s.revoke(root, "orders", .Rows { action: .Change, database: 1, tables: .One(7) })?
+        assert before.can_change_any() && !s.allowed(ann, 1, { _: u32 => true }).has_any()
+    }
+}
+
+test "a login's number goes with the user and not the name" {
+    provide { std.sys.Random.Fixed } {
+        let (s, root) = with_admin()?
+        let _ = taken(s.create_user(root, "ann", .Ordinary, [], .Some(a_password("ann")))?)
+        let first = s.log_in("ann", a_password("ann"))?
+        assert first.number() == s.log_in("ann", a_password("ann"))?.number() && first.number() != root.number()
+        let _ = s.remove_user(root, "ann")?
+        let _ = taken(s.create_user(root, "ann", .Ordinary, [], .Some(a_password("ann")))?)
+        assert s.log_in("ann", a_password("ann"))?.number() != first.number()
+    }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "hemolith.server"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "hemolith.access", caps: [.Random] },
+        Dep { name: "hemolith.value", caps: [] },
+        Dep { name: "hemolith.wire", caps: [] },
+        // Only its functions on bytes are used. Blood wants everything the whole package can reach.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
