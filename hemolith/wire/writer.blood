@@ -2,8 +2,9 @@
 namespace hemolith.wire
 
 /// The most bytes one row of an answer can take. A row leaves whole or not at all, so all of it has to
-/// be held.
-pub const MAX_ROW_BYTES: u64 = 67_108_864
+/// be held, by every request that's running. A value can be 1 MiB, and escapes can make that 6 times
+/// longer, so there's always room for one.
+pub const MAX_ROW_BYTES: u64 = 8_388_608
 
 /// Writes one answer. The calls go in this order:
 ///

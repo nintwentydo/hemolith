@@ -21,9 +21,27 @@ pub struct Settings {
     /// The request line and headers.
     pub max_head_bytes: u64 = 16_384
     pub max_headers: u64 = 64
+    /// To `/query`.
     pub max_body_bytes: u64 = 8_388_608
-    /// Bodies of all requests together.
+    /// To `/structure`. Text gets longer when it's put in JSON.
+    pub max_structure_body_bytes: u64 = 16_777_216
+    /// Memory for the bodies of all requests together. One of 8 MiB counts as 27 MB, because the text and
+    /// the parameters read out of it count too.
     pub max_bodies_bytes: u64 = 268_435_456
+    /// Structure requests at once.
+    pub structures_running: u64 = 1
+    /// Memory for reading the text of all requests together. Reading takes far more than the text itself,
+    /// so each one's worst case is set aside before it runs.
+    pub max_reading_bytes: u64 = 2_147_483_648
+    /// What's set aside for each byte of text.
+    pub reading_bytes_per_byte: u64 = 225
+    /// The most to set aside for one query. The parser has to refuse one that would take more.
+    pub query_reading_bytes: u64 = 67_108_864
+    /// The same for one structure.
+    pub structure_reading_bytes: u64 = 2_147_483_648
+    /// A request that needs no more than this doesn't have to wait for the others. That can add up to
+    /// this times `running`, on top of `max_reading_bytes`.
+    pub small_reading_bytes: u64 = 1_048_576
     pub head_time_ms: u64 = 10_000
     /// All of a request, from its first byte.
     pub request_time_ms: u64 = 30_000
@@ -48,10 +66,18 @@ priv const LARGEST_BYTES: u64 = 1_099_511_627_776
 
 /// The address to listen on, once every setting makes sense.
 priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
+    // The two body limits come first, because others are worked out from them.
     let ranges: [(str, u64, u64, u64)] = [
         ("connections", s.connections, 1, 10_000), ("running", s.running, 1, 10_000), ("turn_wait_ms", s.turn_wait_ms, 0, LONGEST_MS),
         ("max_head_bytes", s.max_head_bytes, 256, 1_048_576), ("max_headers", s.max_headers, 4, 1_000),
-        ("max_body_bytes", s.max_body_bytes, 1, 1_073_741_824), ("max_bodies_bytes", s.max_bodies_bytes, s.max_body_bytes, LARGEST_BYTES),
+        ("max_body_bytes", s.max_body_bytes, 1, 1_073_741_824), ("max_structure_body_bytes", s.max_structure_body_bytes, 1, 1_073_741_824),
+        // Every request that's within its own limit has to fit in what they share. Otherwise it would be
+        // told to try again for ever.
+        ("max_bodies_bytes", s.max_bodies_bytes, body_cost(largest_body(s)), LARGEST_BYTES),
+        ("structures_running", s.structures_running, 1, 1_000), ("reading_bytes_per_byte", s.reading_bytes_per_byte, 1, 1_000_000),
+        ("max_reading_bytes", s.max_reading_bytes, std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST_BYTES),
+        ("query_reading_bytes", s.query_reading_bytes, 1, LARGEST_BYTES), ("structure_reading_bytes", s.structure_reading_bytes, 1, LARGEST_BYTES),
+        ("small_reading_bytes", s.small_reading_bytes, 0, 1_073_741_824),
         ("head_time_ms", s.head_time_ms, 1, LONGEST_MS), ("request_time_ms", s.request_time_ms, 1, LONGEST_MS),
         ("idle_time_ms", s.idle_time_ms, 1, LONGEST_MS), ("time_limit_ms", s.time_limit_ms, 1, s.max_time_limit_ms),
         ("max_time_limit_ms", s.max_time_limit_ms, 1, LONGEST_MS), ("first_piece_bytes", s.first_piece_bytes, 1, 1_073_741_824),
@@ -67,6 +93,11 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
     let text = s.unprotected_address ?? "127.0.0.1"
     std.sys.SocketAddr.parse_ip(text, s.port) catch { _ => fail StartError { message: "'${escaped(text)}' isn't an IP address to listen on." } }
 }
+
+/// The limit on one body.
+priv fn body_limit(s: Settings, kind: RequestKind) -> u64 { match kind { .Query => s.max_body_bytes, .Structure => s.max_structure_body_bytes } }
+
+priv fn largest_body(s: Settings) -> u64 { std.num.max(s.max_body_bytes, s.max_structure_body_bytes) }
 
 priv fn is_host_name(name: [u8]) -> bool {
     if name.is_empty() || name.len() > 253 { return false }

@@ -17,6 +17,7 @@ import random
 import re
 import signal
 import socket
+import subprocess
 import struct
 import sys
 import threading
@@ -273,7 +274,7 @@ def one_shot_attacks(ann):
         ("just enough rows", post(ann, b'{"database":"shop","query":"rows 20","row_limit":20}'), ok),
         ("out of time while busy", post(ann, b'{"database":"shop","query":"work 3000","time_limit_ms":100}'), "out_of_time"),
         ("out of time while waiting", post(ann, b'{"database":"shop","query":"wait 3000","time_limit_ms":100}'), "out_of_time"),
-        ("saved just past the time limit", post(ann, b'{"database":"shop","query":"late 300","time_limit_ms":100}'), ok),
+        ("saved just past the time limit", post(ann, b'{"database":"shop","query":"late 300 1","time_limit_ms":100}'), ok),
         ("a big answer that fails", post(ann, b'{"database":"shop","query":"fail after 100"}'), "made_to_fail"),
         # Several at once
         ("two at once", post(ann) + post(ann), (ok, ok)),
@@ -423,6 +424,14 @@ def refusal_reaches_a_sender(server, ann):
         got, end = read_all(s)
         expect(b"not_logged_in" in got, f"got {got[-200:]!r}, {end}")
         s.close()
+        # Python's own client only reads the answer if it could send everything.
+        c = Client(server.port, "ann", "wrong")
+        try:
+            status, _ = c.send(b"x" * (7 * MB))
+        except OSError as e:
+            raise Wrong(f"the client couldn't finish sending: {e!r}") from None
+        expect(status == 401, f"got {status}")
+        c.close()
 
 
 def expect_continue(server, ann):
@@ -443,6 +452,7 @@ def expect_continue(server, ann):
 def dropped(server, ann):
     """Hundreds of connections, opened and dropped in every way."""
     data = post(ann)
+    room = server.longest_file_table()
     for i in range(600):
         s = connect(server.port)
         if i % 4 == 1:
@@ -454,6 +464,8 @@ def dropped(server, ann):
             reset(s)
         else:
             s.close()
+    # Making room for more open files can stop every thread for seconds, on a busy machine.
+    expect(server.longest_file_table() == room >= 512, f"room for {room} open files became {server.longest_file_table()}")
 
 
 def half_then_reset(server, ann):
@@ -476,6 +488,12 @@ def slow_reader(server, ann):
     expect(not got.endswith(b"0\r\n\r\n"), "a cut answer had HTTP's ending")
     s.close()
     wait_for_log(server, "code=out_of_time")
+
+
+def saved_too_late(server, ann):
+    """Work that's saved just after its time is up still gets its whole answer, however big."""
+    got = server.client().ask("late 300 200000", time_limit_ms=100)
+    expect(len(got["rows"]) == 200_000, "the answer came back wrong")
 
 
 def reader_leaves(server, ann):
@@ -598,6 +616,116 @@ def too_many_bodies(server, ann):
     expect(server.client().value("who", {"a": "x" * 900_000}) == "ann", "the room wasn't given back")
 
 
+def query(text, **more):
+    return json.dumps({"database": "shop", "query": text, **more}).encode()
+
+
+def more_memory_than_there_is(server, ann):
+    """12 requests that each set aside 16 MB, where 64 MB is all there is. Four run at a time, some never get
+    a place, small ones carry on beside them, and the server never uses more than it said it would."""
+    before = server.memory()
+    results = []
+
+    def big():
+        try:
+            results.append(server.client(timeout=30).value("read 700 " + "x" * 16_000))
+        except Refused as e:
+            results.append((e.status, e.code))
+
+    threads = [threading.Thread(target=big) for _ in range(12)]
+    for t in threads:
+        t.start()
+    slowest = small = 0
+    while any(t.is_alive() for t in threads):
+        started = time.monotonic()
+        still_right(server)
+        slowest = max(slowest, took_since(started))
+        small += 1
+        time.sleep(0.005)
+    for t in threads:
+        t.join()
+    worked = [r for r in results if isinstance(r, str)]
+    expect(len(results) == 12 and all(r in ("query 16777216", (503, "memory_busy")) for r in results), f"got {results}")
+    expect(len(worked) < 12, "all 12 found a place, so none had to wait too long")
+    expect(len(worked) >= 4 and small > 20 and slowest < 0.5, f"{len(worked)} big ones worked, beside {small} small ones, the slowest in {slowest:.2f} s")
+    grew = server.memory() - before
+    expect(grew < 90 * MB, f"it used {grew / MB:.0f} MB more, where 64 MB was set aside")
+    print(f"      {len(worked)} of 12 big ones ran beside {small} small ones (slowest {slowest * 1000:.0f} ms), in {grew / MB:.0f} MB")
+
+
+def two_structures_at_once(server, ann):
+    """One structure at a time, with its own limits, and queries carry on beside it."""
+    c = server.client(timeout=30)
+    got = []
+
+    def structure():
+        status, body = c.post("/structure", query("read 1200 " + "x" * 5_000))
+        got.append((status, json.loads(body).get("rows")))
+
+    t = threading.Thread(target=structure)
+    t.start()
+    time.sleep(0.3)
+    held = server.held()
+    expect(held["structures"] == 1 and held["reading"] == 16 * MB, f"while a structure was read, {held}")
+    status, body = server.client().post("/structure", query("who"))
+    expect(status == 503 and code_of(body) == "structure_busy", f"a second structure got {status} {body[:200]}")
+    still_right(server)
+    t.join()
+    expect(got == [(200, [["structure 16777216"]])], f"got {got}")
+    status, body = server.client().post("/structure", query("who"))
+    expect(status == 200, f"a structure after that got {status} {body[:200]}")
+    # The two paths have limits of their own.
+    long = query("who", parameters={"a": "x" * (MB + MB // 2)})
+    expect(server.client().send(long)[0] == 413, "a query was let past its own limit")
+    expect(server.client().post("/structure", long)[0] == 200, "a structure had a query's limit")
+
+
+def bodies_cost_what_is_counted(server, ann):
+    """What bodies really take has to stay within what's counted for them, whatever is in them."""
+    shapes = {
+        "one long text": {"a": "x" * (15 * MB // 2)},
+        "10,000 small numbers": {str(i): 1 for i in range(10_000)},
+        "small lists of JSON": {"a": {"json": [[1]] * 200_000}},
+    }
+    for name, parameters in shapes.items():
+        body = query("wait 1200", parameters=parameters)
+        clients = [server.client(timeout=30) for _ in range(8)]
+        for c in clients:
+            c.value("who")
+        before, got = server.memory_now(), []
+        threads = [threading.Thread(target=lambda c=c: got.append(c.send(body))) for c in clients]
+        for t in threads:
+            t.start()
+        most = counted = 0
+        while any(t.is_alive() for t in threads):
+            counted = max(counted, server.held()["bodies"])
+            most = max(most, server.memory_now() - before)
+            time.sleep(0.05)
+        for t in threads:
+            t.join()
+        codes = [code_of(b) for _, b in got]
+        expect(set(codes) <= {"ok", "too_many_bodies"} and codes.count("ok") >= 3, f"{name}: got {codes}")
+        expect(most <= counted, f"{name}: used {most / MB:.1f} MB, and only {counted / MB:.1f} MB was counted")
+        print(f"      {codes.count('ok')} of 8 bodies with {name} were let in, counted as {counted / MB:.0f} MB, and used {most / MB:.0f} MB")
+
+
+def leaving_gives_memory_back(server, ann):
+    """Every way out: a client that leaves, one that resets, time that runs out, and an error."""
+    big = "x" * 16_000
+    for text, limit in ((f"read 60000 {big}", 60_000), (f"read 60000 {big}", 200), (f"fail after 3 {big}", 5000), (f"nonsense {big}", 5000)):
+        for path in (b"/query", b"/structure"):
+            s = connect(server.port)
+            s.sendall(post(ann, query(text, time_limit_ms=limit), line=b"POST " + path + b" HTTP/1.1"))
+            time.sleep(0.15)
+            if limit == 60_000:
+                expect(server.held()["reading"] > 0, "nothing was set aside")
+                (reset if path == b"/query" else socket.socket.close)(s)
+            else:
+                expect(b'"error"' in s.recv(65536), "no error")
+                s.close()
+            all_room_is_free(server)
+
+
 def idle_ends(server, ann):
     s = connect(server.port)
     started = time.monotonic()
@@ -613,11 +741,18 @@ def healthy(server):
     got, _ = read_all(s)
     s.close()
     expect(b'{"status":"up"}' in got, f"health said {got!r}")
-    return time.monotonic() - started
+    return took_since(started)
 
 
 def few_files(server, ann):
-    """A server that runs out of open files keeps accepting once some are free."""
+    """A server that isn't allowed enough open files says so and doesn't start. One that runs out later,
+    because the database has too many open, keeps accepting once some are free."""
+    try:
+        with Server(server.program, before=["prlimit", "--nofile=64"]):
+            expect(False, "it started with room for 64 open files")
+    except SystemExit as e:
+        expect("200 connections need 656 open files" in str(e), f"it said {e}")
+    subprocess.run(["prlimit", "--nofile=64", "--pid", str(server.process.pid)], check=True)
     held = []
     try:
         for _ in range(120):
@@ -638,9 +773,24 @@ def few_files(server, ann):
             time.sleep(0.05)
 
 
+def every_thread_starts_first(server, ann):
+    """Blood starts a thread once a processor is free. If busy queries came before the threads for other
+    connections had started, those connections would wait until the queries end."""
+    found = server.threads()
+    expect(found >= 205, f"it said it was listening with {found} threads, and 200 connections need 205")
+
+
 def busy_processors(server, ann):
     """On two processors, 32 busy queries mustn't stop others from being answered."""
-    busy = [threading.Thread(target=lambda: server.client(timeout=60).ask("work 3000")) for _ in range(32)]
+    got = []
+
+    def work():
+        try:
+            got.append(server.client(timeout=60).value("work 3000"))
+        except (Refused, OSError) as e:
+            got.append(repr(e))
+
+    busy = [threading.Thread(target=work) for _ in range(32)]
     for t in busy:
         t.start()
     time.sleep(0.5)
@@ -650,6 +800,7 @@ def busy_processors(server, ann):
     for t in busy:
         t.join()
     expect(slowest < 1, f"health took {slowest:.2f} s")
+    expect(len(got) == 32 and set(got) <= {"0", "1"}, f"got {set(got)}")
     print(f"      health took {slowest * 1000:.0f} ms at worst, beside 32 busy queries on 2 processors")
 
 
@@ -712,7 +863,8 @@ def stop_quietly(server):
 # --- Running them ---------------------------------------------------------------------------------------------
 
 # What, the attack, the settings it needs, and whether the server is stopped by it.
-SMALL = {"connections": 20, "running": 2, "turn_wait_ms": 300, "max_body_bytes": MB, "max_bodies_bytes": 2 * MB, **TIMES}
+# 16 MB for each big request, and 64 MB between them.
+MEMORY = {"reading_bytes_per_byte": 4096, "query_reading_bytes": 16 * MB, "max_reading_bytes": 64 * MB, "small_reading_bytes": MB}
 SLOW_ATTACKS = [
     ("a head at one byte a time", slow_head, {}, 0),
     ("a body at one byte a time", slow_body, {}, 0),
@@ -725,14 +877,20 @@ SLOW_ATTACKS = [
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
     ("a slow reader", slow_reader, {}, 0),
+    ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
-    ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_bodies_bytes": 2 * MB}, 0),
-    ("too many open files", few_files, {"before": ["prlimit", "--nofile=64"]}, 0),
+    ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
+    ("more memory than there is", more_memory_than_there_is, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
+    ("two structures at once", two_structures_at_once, {**MEMORY, "structure_reading_bytes": 16 * MB, "max_body_bytes": MB, "turn_wait_ms": 200}, 0),
+    ("bodies cost what is counted", bodies_cost_what_is_counted, {"max_structure_body_bytes": 8 * MB, "max_bodies_bytes": 80 * MB, "request_time_ms": 20_000}, 0),
+    ("every way out gives memory back", leaving_gives_memory_back, {**MEMORY, "structure_reading_bytes": 16 * MB}, 0),
+    ("too many open files", few_files, {}, 0),
+    ("every thread starts first", every_thread_starts_first, {"before": ["taskset", "-c", "2,3"]}, 0),
     ("busy processors", busy_processors, {"before": ["taskset", "-c", "2,3"]}, 0),
     ("stopping while idle", stop_when_idle, {"idle_time_ms": 60_000}, 1),
     ("stopping lets a request finish", stop_lets_a_request_finish, {}, 1),
@@ -741,14 +899,58 @@ SLOW_ATTACKS = [
 ]
 
 
+class Freezes:
+    """When this script itself was stopped, because the machine gave its processors to something else.
+
+    A server that hangs doesn't stop this script, so taking these off a time doesn't hide a hang."""
+
+    def __init__(self):
+        self.found = []
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        before = time.monotonic()
+        while True:
+            time.sleep(0.01)
+            now = time.monotonic()
+            if now - before > 0.2:
+                self.found.append((before, now))
+            before = now
+
+    def between(self, start, end):
+        return sum(max(0, min(b, end) - max(a, start)) for a, b in list(self.found))
+
+
+FREEZES = Freezes()
+
+
+def took_since(started):
+    """Seconds since then, without those when this script was stopped too."""
+    now = time.monotonic()
+    time.sleep(0.02)  # so that a freeze which has just ended is on the list
+    return now - started - FREEZES.between(started, now)
+
+
 def still_right(server, rng=random.Random()):
     """A normal request, on a connection of its own, answered correctly within a second."""
     n = rng.randrange(2**63)
     started = time.monotonic()
-    got = server.client(timeout=5).value("echo", {"n": n})
-    took = time.monotonic() - started
+    got = server.client(timeout=20).value("echo", {"n": n})
+    took = took_since(started)
     expect(int(got) == n, f"a normal request got {got} for {n}")
     expect(took < 1, f"a normal request took {took:.2f} s")
+
+
+def all_room_is_free(server):
+    """Once an attack is over, nothing it took can still be held. It can take a moment for a query to notice
+    that its client has gone."""
+    until = time.monotonic() + 3
+    while True:
+        held = server.held()
+        if not any(held[k] for k in ("bodies", "structures", "reading", "running")):
+            return
+        expect(time.monotonic() < until, f"still held afterwards: {held}")
+        time.sleep(0.02)
 
 
 def attempt(what, server, attack, ends=False):
@@ -759,6 +961,7 @@ def attempt(what, server, attack, ends=False):
         if not ends:
             expect(server.alive(), "the server stopped")
             still_right(server)
+            all_room_is_free(server)
     except Exception as e:
         why = str(e) if isinstance(e, Wrong) else "".join(traceback.format_exception(e)[-2:])
         print(f"PROBLEM  {what}: {why}")
@@ -846,7 +1049,13 @@ def random_other(server, ann):
         s.close()
 
 
+def one_line(args):
+    """A thread whose client is cut off is often part of the attack, and what it got is checked anyway."""
+    print(f"      a client in a thread stopped: {args.exc_type.__name__}: {args.exc_value}")
+
+
 def main():
+    threading.excepthook = one_line
     parser = argparse.ArgumentParser()
     parser.add_argument("--program")
     parser.add_argument("--only", default="")
@@ -862,11 +1071,11 @@ def main():
     program = a.program or build()
     slow = [x for x in SLOW_ATTACKS if a.only in x[0]]
     jobs = [lambda: run_one_shots(program, a.only)] + [lambda x=x: run_slow(program, x) for x in slow]
+    started = time.monotonic()
     failed = sum(side_by_side(jobs, 8))
-    print(f"{failed} problems")
+    print(f"{failed} problems. The machine stopped this script for {FREEZES.between(started, time.monotonic()):.1f} of {time.monotonic() - started:.0f} seconds.")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    os.setpgrp()
     sys.exit(main())

@@ -1,11 +1,14 @@
-/// Hemolith over HTTP: `POST /query` runs a request and `GET /health` says the server is up.
+/// Hemolith over HTTP. `POST /query` runs a request, `POST /structure` runs one that can have far more
+/// text, and `GET /health` says the server is up.
 ///
 /// | File | What it has |
 /// | --- | --- |
 /// | `server.blood` | the service that runs requests, accepting connections, and stopping |
 /// | `settings.blood` | every limit, with what it starts at |
 /// | `head.blood` | who may ask: the checks made before a body is read |
+/// | `room.blood` | what requests share: memory, and how many run at once |
 /// | `connection.blood` | one connection, on one thread, from start to end |
+/// | `run.blood` | running a request and sending its answer |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | one line for each request |
@@ -70,7 +73,14 @@ pub shareable service Database {
     ///
     /// Rows can leave before the work is saved, unless there's a `write_id`. That's safe, because the client can't use any of them
     /// until it sees that the answer is complete. Even so, what they were based on has to be saved first.
-    fn run(by: hemolith.access.Login, request: hemolith.wire.Request, mut answer: hemolith.wire.AnswerWriter,
+    ///
+    /// **`kind` says how long the text can be.** Read a `Query` with the parser's ordinary limit, and a
+    /// `Structure` with its limit for structures. Check that the login may change the structure **before**
+    /// reading the text of a `Structure`, because reading it can take gigabytes.
+    ///
+    /// The memory for reading the text is set aside before this is called and given back when it returns.
+    /// Memory for anything else, such as sorting and grouping, isn't counted here.
+    fn run(by: hemolith.access.Login, kind: RequestKind, request: hemolith.wire.Request, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error }
 }
 
@@ -87,11 +97,10 @@ priv struct Shared {
     priv phase: std.sync.Atomic<u32>,
     /// Connections that have a thread, or are about to.
     priv open: std.sync.Atomic<u64>,
-    /// Bytes of request bodies held, or promised room.
-    priv bodies: std.sync.Atomic<u64>,
     priv requests: std.sync.Atomic<u64>,
-    /// One for each request that may run at once.
-    priv turns: std.sync.Semaphore,
+    /// Threads that have started.
+    priv started: std.sync.Atomic<u64>,
+    priv free: Free,
 }
 
 // The phases, in order.
@@ -104,7 +113,7 @@ priv const STOPPING: u32 = 2
 priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 
 /// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
-/// them straight away.
+/// them straight away. SIGUSR1 writes a line to the log that says how much of each limit is in use.
 ///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
 pub fn serve(settings: Settings)
@@ -118,27 +127,32 @@ pub fn serve(settings: Settings)
     if !Database.has_admin() {
         fail StartError { message: "There's no admin yet, so nobody could log in. Make one first: ${settings.setup_command}" }
     }
+    make_room_for_files(settings)?
     // Before any threads start, so that they all leave these signals to this one.
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { e => fail cannot("watch for signals", e) }
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
     defer { std.sys.Signals.close(move signals) ?? () }
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail cannot("listen on ${address.text()}", e) }
     let port = std.sys.Net.local_port(listener) ?? address.port()
-    std.sys.Stdio.eprintln("Listening on ${address.with_port(port).text()}")
-    if settings.unprotected_address is .Some(_) {
-        std.sys.Stdio.eprintln("Warning: passwords and data travel unprotected to this address. Only use it on a network you trust, or behind something that encrypts, such as Caddy.")
-    }
     let shared = Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
-        bodies: std.sync.Atomic.new(0u64), requests: std.sync.Atomic.new(0u64), turns: std.sync.Semaphore.new(settings.running),
+        requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
+        free: all_free(settings),
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    let all_started = false
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
-        let accepting = try accept_until_told(listener, signals, waiting, extra, shared)
-        if accepting is .Err(e) { std.sys.Stdio.eprintln("Can't accept connections: ${e.kind.message()}") }
+        // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
+        // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
+        all_started = wait_for_threads(shared, settings.connections + TURNING_AWAY)
+        if all_started {
+            say_listening(settings, address.with_port(port))
+            let accepting = try accept_until_told(listener, signals, waiting, extra, shared)
+            if accepting is .Err(e) { std.sys.Stdio.eprintln("Can't accept connections: ${e.kind.message()}") }
+        }
         shared.phase.store(FINISHING, .Release)
         // New clients get a refusal from the machine rather than a wait.
         std.sys.Net.close_quiet(move listener)
@@ -147,7 +161,7 @@ pub fn serve(settings: Settings)
         std.sys.Stdio.eprintln("Stopping")
         let until = std.sys.Clock.now() + settings.stop_time_ms * MS
         while shared.open.load(.Acquire) > 0 && std.sys.Clock.now() < until {
-            if (std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None).is_some() { break }
+            if must_stop(std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None, shared) { break }
         }
         shared.phase.store(STOPPING, .Release)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
@@ -155,6 +169,57 @@ pub fn serve(settings: Settings)
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sys.Stdio.eprintln("Stopped")
+    if !all_started {
+        fail StartError { message: "This machine didn't start the ${settings.connections + TURNING_AWAY} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
+    }
+}
+
+/// Files the server can have open besides those of its connections: ones it's turning away, and what the
+/// database itself needs.
+priv const OTHER_FILES: u64 = 256
+
+/// Opens as many files as the server could ever need, then closes them all.
+///
+/// Linux keeps a table of a program's open files, and makes it longer when it's full. With threads running,
+/// that waits until every processor has done something else, and so does everything that opens a file
+/// meanwhile, accepting connections included. That took up to 9 seconds on a busy machine. The table never
+/// gets shorter, so this makes it long enough before there's anyone to keep waiting.
+priv fn make_room_for_files(settings: Settings) needs { std.sys.Poll } fails { StartError } {
+    // Each connection has the connection itself, and what watches it.
+    let wanted = 2 * settings.connections + OTHER_FILES
+    let open: Vec<std.sys.Poller> = []
+    let stopped: Option<std.sys.IoError> = .None
+    while open.len() < wanted && stopped.is_none() {
+        match try std.sys.Poll.open() {
+            .Ok(p) => open.push(p),
+            .Err(e) => stopped = .Some(e),
+        }
+    }
+    let got = open.len()
+    for p in mut open { std.sys.Poll.close(mut p) ?? () }
+    if stopped is .Some(e) {
+        fail StartError { message: "${settings.connections} connections need $wanted open files, and this machine stopped at $got: ${e.kind.message()}. Raise the limit on open files, or lower the number of connections." }
+    }
+}
+
+/// How long all the threads together get to start.
+priv const START_MS: u64 = 20_000
+
+/// Whether `wanted` threads have all started in time.
+priv fn wait_for_threads(shared: Shared, wanted: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + START_MS * MS
+    while shared.started.load(.Acquire) < wanted {
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+priv fn say_listening(settings: Settings, address: std.sys.SocketAddr) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Listening on ${address.text()}")
+    if settings.unprotected_address is .Some(_) {
+        std.sys.Stdio.eprintln("Warning: passwords and data travel unprotected to this address. Only use it on a network you trust, or behind something that encrypts, such as Caddy.")
+    }
 }
 
 priv const MS: u64 = 1_000_000
@@ -165,7 +230,7 @@ priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { messa
 /// connection, or with accepting, ends this.
 priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -183,7 +248,16 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
         // Too many files are open, or a client left before it was accepted. A new connection would wake
         // the poller straight away, so this waits on the signals alone.
         if pause == 0 { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(LOOK_NS)) ?? 0 }
-        if (std.sys.Signals.wait(signals, .Some(pause)) ?? .None).is_some() { return }
+        if must_stop(std.sys.Signals.wait(signals, .Some(pause)) ?? .None, shared) { return }
+    }
+}
+
+/// Whether a signal means stop. The other one asks how much is in use.
+priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool needs { std.sys.Stdio } {
+    match signal {
+        .Some(.Usr1) => { std.sys.Stdio.eprintln(held_line(shared)); false },
+        .Some(_) => true,
+        .None => false,
     }
 }
 

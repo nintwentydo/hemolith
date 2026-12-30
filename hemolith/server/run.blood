@@ -21,21 +21,22 @@ priv struct Sending {
 priv const CLIENT_LOOK_NS: u64 = 50_000_000
 
 /// Runs a request and sends the answer. Says whether the connection can take another request.
-priv fn run_request(fd: std.os.Fd, mut c: Conn, ready: Ready, mut outcome: Outcome, shared: Shared) -> bool
+priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !shared.turns.acquire_timeout(1, std.time.millis(shared.settings.turn_wait_ms.to_i64())) {
-        let e = hemolith.wire.Error.new(.Busy, "too_busy",
-            "This server runs ${shared.settings.running} requests at once, and none finished in time for this one. Try again soon.")
-        outcome.status = 503
+    let may_keep = ready.keep
+    if take_room(mut room, ready.kind, ready.request.query, shared) is .Some(e) {
+        give_back(mut room, shared)
+        outcome.status = status_of(e.kind)
         outcome.code = e.code.clone()
-        outcome.bytes = put_error(mut c, 503, e, "", ready.keep)
-        return finish_reply(fd, mut c, ready.keep, shared)
+        outcome.bytes = put_error(mut c, outcome.status, e, "", may_keep)
+        return finish_reply(fd, mut c, may_keep, shared)
     }
     let s = Sending { deadline: ready.deadline, row_limit: ready.request.row_limit, held: ready.request.write_id.is_some() }
     let answer = hemolith.wire.AnswerWriter.new()
-    let ran = try Database.run(ready.login, ready.request, mut answer) { mut a => step(fd, mut c, mut s, mut a, shared) }
-    // A small answer goes out after this, so a slow reader of one doesn't keep others waiting.
-    shared.turns.release(1)
+    let ran = run_it(fd, mut c, move ready, mut s, mut answer, shared)
+    // The request itself has gone now. A small answer goes out after this, so a slow reader of one doesn't
+    // keep others waiting.
+    give_back(mut room, shared)
     match move ran {
         .Err(e) => answer.finish_with_error(e),
         // A write that can be sent again has ended its own answer, or put an earlier reply in its place.
@@ -59,7 +60,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, ready: Ready, mut outcome: Outco
     }
     let length = answer.ready_len()
     outcome.bytes = s.bytes + length
-    let keep = ready.keep && (worked || !s.begun)
+    let keep = may_keep && (worked || !s.begun)
     if s.begun {
         http.encode_chunk(mut c.tx, answer.ready())
         // Without the last chunk, any HTTP library sees that an answer with an error is cut short.
@@ -75,6 +76,11 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, ready: Ready, mut outcome: Outco
     }
     if !keep { linger(fd, mut c, LINGER_MS, shared) }
     keep
+}
+
+priv fn run_it(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut s: Sending, mut answer: hemolith.wire.AnswerWriter, shared: Shared)
+    -> Result<(), hemolith.wire.Error> needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try Database.run(ready.login, ready.kind, ready.request, mut answer) { mut a => step(fd, mut c, mut s, mut a, shared) }
 }
 
 /// What `run` calls after each batch. It gives back an error once the request has to stop, and the same

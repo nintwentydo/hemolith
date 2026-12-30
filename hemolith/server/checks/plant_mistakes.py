@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Plants one mistake at a time in hemolith.server or hemolith.wire and checks that something notices.
+
+Each mistake goes into its own copy of the workspace, so nothing here changes your files. Next to each is
+the check that has to notice: Blood's own tests, attack.py or answers.py. It fails if:
+
+  - that check doesn't pass before anything is planted
+  - a mistake's code isn't there any more, or is there more than once
+  - the broken code doesn't compile
+  - the check doesn't notice
+
+Usage: plant_mistakes.py [--only WORDS] [--at-once N]
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORKSPACE = HERE.parents[2]
+S, W = "hemolith/server/", "hemolith/wire/"
+BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
+
+
+def attack(words):
+    return ("attack.py", words)
+
+
+def answers(words):
+    return ("answers.py", words)
+
+
+# What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
+MISTAKES = [
+    # 1. A client can cause a trap or a hang
+    ("a piece of a request can go past its end", S + "head.blood",
+     "    let end = std.num.min(to, bytes.len())\n", "    let end = to\n", BLOOD_SERVER),
+    ("a client can take as long as it likes", S + "socket.blood",
+     "if now >= until { return .Late }", "if now >= until && false { return .Late }", attack("a body that never comes")),
+    ("each byte gets its own time limit", S + "connection.blood",
+     "match receive(fd, mut c, until, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     "match receive(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
+     attack("a head at one byte a time")),
+    ("a body in chunks can be any size", S + "connection.blood",
+     "mut body, shared.settings.max_body_bytes) catch", "mut body, 1_000_000_000_000) catch", attack("a chunk over the limit")),
+    ("the first error ends accepting", S + "server.blood",
+     ".Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },", ".Err(e) => { if !is_early(e) { return }; 0u64 },", attack("too many open files")),
+    ("a body's room is never given back", S + "room.blood",
+     "    shared.free.bodies.release(room.bodies)\n", "", attack("too many bodies")),
+    ("a connection's place is never given back", S + "connection.blood",
+     "shared.open.fetch_sub(1, .AcqRel)", "shared.open.fetch_sub(0, .AcqRel)", attack("too many connections")),
+    ("a request's turn is never given back", S + "room.blood",
+     "    shared.free.turns.release(if room.turn { 1 } else { 0 })\n", "", attack("too many requests")),
+    ("a query goes on after its client has left", S + "run.blood",
+     "if has_left(fd, mut c) {", "if false && has_left(fd, mut c) {", attack("a reader that leaves")),
+    ("the time limit isn't looked at", S + "run.blood",
+     "if now >= s.deadline {", "if false && now >= s.deadline {", attack("out of time while busy")),
+    ("a slow reader has no time limit", S + "socket.blood",
+     "if now >= until { break Sent.Late }", "if false && now >= until { break Sent.Late }", attack("a slow reader")),
+    ("a body is read before the login", S + "connection.blood",
+     "    let login = Database.log_in(", "    while c.rx.len() < end + head.content_length { more_body(fd, mut c, started + settings.request_time_ms * MS, shared)? }\n    let login = Database.log_in(",
+     attack("a big body before a login")),
+    ("a refusal is cut off by closing too soon", S + "connection.blood",
+     "    if !keep { linger(fd, mut c, LINGER_MS, shared) }\n    keep", "    keep", attack("a refusal to someone still sending")),
+    ("JSON can be as deep as it likes", W + "scan.blood",
+     "else if is_too_deep(s.src, start) { .TooDeep }", "else if false && is_too_deep(s.src, start) { .TooDeep }", BLOOD_WIRE),
+    # 2. A partial answer looks whole
+    ("an answer that fails part way ends like a whole one", S + "run.blood",
+     "if worked { http.encode_final_chunk(mut c.tx) }", "http.encode_final_chunk(mut c.tx)", attack("a failure part way")),
+    ("a reader takes an answer that never said it's complete", W + "answer.blood",
+     "    if !complete { fail AnswerError.Incomplete }\n", "", BLOOD_WIRE),
+    ("half a row is sent", W + "writer.blood",
+     "{ if w.open.is_empty() { w.out.len() } else { w.row_start } }", "{ w.out.len() }", BLOOD_WIRE),
+    # 3. A number changes on the way
+    ("a big whole number goes as a number", W + "error.blood",
+     "let plain = x >= -LARGEST_PLAIN_INT && x <= LARGEST_PLAIN_INT", "let plain = true", answers("whole numbers")),
+    ("an int as text is cut to 32 bits", W + "request.blood",
+     '.Int(hemolith.value.read_int(text)?) }', '.Int(hemolith.value.read_int(text)? % 4_294_967_296) }', answers("whole numbers")),
+    # 4. One login's answer reaches another
+    ("the end of one answer is left for the next", S + "socket.blood",
+     "    c.tx.clear()\n    end\n", "    end\n", attack("two at once")),
+    ("the end of one request is left for the next", S + "connection.blood",
+     "    c.rx.consume(length)\n", "", attack("two at once")),
+    # 5. A request runs without a valid login
+    ("a second login is let through", S + "head.blood",
+     "if before is .Some(_) { fail", "if false && before is .Some(_) { fail", BLOOD_SERVER),
+    ("any host will do", S + "head.blood",
+     "    if !host_allowed(host, settings.host_names) {", "    if false && !host_allowed(host, settings.host_names) {", BLOOD_SERVER),
+    ("a web page can ask", S + "head.blood",
+     "    if from_page {", "    if false && from_page {", BLOOD_SERVER),
+    ("a form can ask", S + "head.blood",
+     '    if !is_json(h.content_type ?? b"") {', '    if false && !is_json(h.content_type ?? b"") {', BLOOD_SERVER),
+    ("a password is changed on the way", S + "head.blood",
+     "password: text_of(password)? }", "password: text_of(plain_name(password)?.view_of())? }", BLOOD_SERVER),
+    # 6. A secret ends up in a log
+    ("the log has an error's message", S + "connection.blood",
+     "outcome.code = r.error.code.clone()", "outcome.code = r.error.message.clone()", answers("logs keep secrets")),
+    ("the log has a name that didn't log in", S + "connection.blood",
+     "    let login = Database.log_in(", "    outcome.user = .Some(name.clone())\n    let login = Database.log_in(", answers("logs keep secrets")),
+    ("a name can add a line to the log", S + "log.blood",
+     "Some(name) => \" user=\\\"${escaped(name)}\\\"\"", "Some(name) => \" user=\\\"$name\\\"\"", BLOOD_SERVER),
+    # Saving, and sending again
+    ("a saved write can still run out of time", S + "run.blood",
+     "let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)", "let until = s.deadline", attack("saved after its time was up")),
+    ("an answer that couldn't be saved is sent", W + "writer.blood",
+     "    if ended && w.started && w.out.is_empty() { return }", "    if ended { return }", answers("writes sent again")),
+    ("a refusal hides an earlier success", W + "reply.blood",
+     "    if w.started { fail broken(\"part of another answer was already sent\") }", "    if w.started { fail broken(\"part of another answer was already sent\") }\n    if w.refusal is .Some(_) { return }",
+     answers("writes sent again")),
+    ("a saved refusal comes back as a 200", W + "reply.blood",
+     "    w.refusal = refusal\n", "    w.refusal = .None\n", answers("writes sent again")),
+    ("a saved error forgets its kind", W + "reply.blood",
+     "    to_saved(kind_number(e.kind), 0, out.view_of())?", "    to_saved(kind_number(.BadRequest), 0, out.view_of())?", BLOOD_WIRE),
+    ("an answer gets two endings", W + "writer.blood",
+     "        .Ended => fail broken(\"the answer had already ended\"),", "        .Ended => w.out.push_byte(','),", BLOOD_WIRE),
+    ("the server ends an answer that has ended", S + "run.blood",
+     "if !answer.has_ended() && (try answer.finish())", "if (try answer.finish())", answers("writes sent again")),
+    ("part of an answer goes before an earlier one can replace it", S + "run.blood",
+     "    if s.held {", "    if false && s.held {", answers("writes sent again")),
+    ("damage to a saved reply isn't noticed", W + "reply.blood",
+     "    if found != checksum(", "    if false && found != checksum(", BLOOD_WIRE),
+    ("any UUID will do for a write", W + "request.blood",
+     "    if !hemolith.value.is_v7(id) { fail bad_write_id() }\n    id\n", "    id\n", BLOOD_WIRE),
+    # Memory that requests share
+    ("memory isn't given back after an error", S + "run.blood",
+     "    give_back(mut room, shared)\n    match move ran {", "    if ran is .Ok(_) { give_back(mut room, shared) } else { room.reading = 0 }\n    match move ran {", attack("every way out gives memory back")),
+    ("memory is taken after the request has started", S + "run.blood",
+     "    let ran = run_it(fd, mut c, move ready, mut s, mut answer, shared)\n",
+     "    let cost = room.reading\n    shared.free.reading.release(cost)\n    room.reading = 0\n    let ran = run_it(fd, mut c, move ready, mut s, mut answer, shared)\n    if shared.free.reading.try_acquire(cost) { room.reading = cost }\n",
+     attack("more memory than there is")),
+    ("a structure counts as an ordinary request", S + "room.blood",
+     "    if kind == .Structure {\n", "    if false && kind == .Structure {\n", attack("two structures at once")),
+    ("a structure is read like a query", S + "head.blood",
+     '{ .Structure } else { .Query }\n', '{ .Query } else { .Query }\n', attack("two structures at once")),
+    ("a body's copies aren't counted", S + "room.blood",
+     "bytes.saturating_mul(3).", "(bytes / 2).", attack("bodies cost what is counted")),
+    ("small parameters count for nothing", S + "room.blood",
+     "priv const PARAMETER_COST: u64 = 160", "priv const PARAMETER_COST: u64 = 0", attack("bodies cost what is counted")),
+    ("room for open files is made while it serves", S + "server.blood",
+     "    make_room_for_files(settings)?\n", "", attack("600 connections")),
+    ("it listens before every thread has started", S + "server.blood",
+     "while shared.started.load(.Acquire) < wanted {", "while shared.started.load(.Acquire) < 1 {", attack("every thread starts first")),
+    ("a small request waits for the big ones", S + "room.blood",
+     "    if cost > s.small_reading_bytes {", "    if cost > 0 {", attack("more memory than there is")),
+    ("a total can be too small for one request", S + "settings.blood",
+     "std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST", "1, LARGEST", BLOOD_SERVER),
+    # Stopping
+    ("stopping doesn't wait for requests", S + "server.blood",
+     "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
+    ("stopping never ends a long request", S + "server.blood",
+     "        shared.phase.store(STOPPING, .Release)\n", "", attack("stopping ends a long request")),
+]
+
+
+def copy_workspace(base, name):
+    folder = Path(base) / name
+    folder.mkdir()
+    for f in ("workspace.blood", "package.lock"):
+        shutil.copy(WORKSPACE / f, folder)
+    shutil.copytree(WORKSPACE / "hemolith", folder / "hemolith", ignore=shutil.ignore_patterns("__pycache__"))
+    return folder
+
+
+def run(command, folder):
+    env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"), CHECK_FOLDER=str(folder))
+    # A mistake can leave a server that never stops, so the whole group goes when the time is up.
+    process = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        return process.returncode, process.communicate(timeout=100)[0], process.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, 9)
+        return None, "ran out of time", None
+
+
+def check(folder, which):
+    """Gives back whether the check passed, what noticed if it didn't, and why it couldn't run."""
+    kind, words = which
+    if kind == "blood":
+        _, said, code = run(["blood", "--db", "cache", "test", words], folder)
+        if "rejected" in said or not re.search(r"picked=[1-9]", said):
+            return False, [], "it doesn't compile: " + said[-900:]
+        return code == 0, [f"test: {name}" for name in re.findall(r"assert failed in [\w.]+:hemolith\.\w+\.(.+?) \(", said)] or re.findall(r"^(.+) \(depth.*\n  fail", said, re.M), ""
+    if not (folder / "stand_in").exists():
+        _, said, code = run(["blood", "--db", "cache", "build", "hemolith/server/stand_in", "-o", "stand_in"], folder)
+        if code:
+            return False, [], "it doesn't compile: " + said[-900:]
+    _, said, code = run([sys.executable, str(HERE / kind), "--program", str(folder / "stand_in"), "--only", words], folder)
+    if code == 0 and "fine " not in said:
+        return False, [], f"{kind} has nothing called '{words}'"
+    noticed = [f"{kind}: {line[9:170]}" for line in said.splitlines() if line.startswith("PROBLEM")]
+    return code == 0, noticed, "" if code == 0 or noticed else f"{kind} broke: {said[-900:]}"
+
+
+def plant(base, number, mistake):
+    what, file, old, new, which = mistake
+    folder = copy_workspace(base, f"mistake-{number}")
+    try:
+        path = folder / file
+        code = path.read_text()
+        if code.count(old) != 1:
+            return f"this code is there {code.count(old)} times", []
+        path.write_text(code.replace(old, new))
+        passed, noticed, trouble = check(folder, which)
+        if trouble:
+            return trouble, []
+        return ("", noticed) if not passed and noticed else (f"{which} didn't notice", [])
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, with | between choices")
+    parser.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
+    a = parser.parse_args()
+    chosen = [m for m in MISTAKES if any(words in m[0] for words in a.only.split("|"))]
+    started = time.monotonic()
+    problems = 0
+    with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(a.at_once) as pool:
+        untouched = copy_workspace(base, "untouched")
+        for which in sorted({m[4] for m in chosen}):
+            passed, noticed, trouble = check(untouched, which)
+            if not passed:
+                sys.exit(f"{which} has to pass before planting anything: {trouble or noticed}")
+        print(f"Everything passes with nothing planted, after {time.monotonic() - started:.0f} seconds.\n", flush=True)
+        for mistake, (problem, noticed) in zip(chosen, pool.map(lambda job: plant(base, *job), enumerate(chosen))):
+            print(("PROBLEM " if problem else "noticed ") + mistake[0])
+            if problem:
+                problems += 1
+                print("        " + problem)
+            for line in noticed[:3]:
+                print("        by " + line)
+            sys.stdout.flush()
+    print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
+    return 1 if problems or not chosen else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

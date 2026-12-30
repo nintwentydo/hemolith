@@ -318,7 +318,7 @@ def logs_keep_secrets(server):
     log = server.log()
     for hidden in [secret, "wr0ng-password", "mallory", "nonsense", "fail after", "always fails", "made-up", *server.passwords.values(), c.login[6:]]:
         expect(hidden not in log, f"the log has {hidden!r}")
-    lines = [line for line in log.splitlines() if not line.startswith("Listening on ")]
+    lines = [line for line in log.splitlines() if not line.startswith(("Listening on ", "Held: "))]
     shape = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z request=\d+ status=(\d{3}|-) code=[a-z_]+ ms=\d+\.\d{3} rows=\d+ bytes=\d+( user="[^"]*")?'
     for line in lines:
         expect(re.fullmatch(shape, line), f"an odd line in the log: {line!r}")
@@ -462,5 +462,4 @@ def main():
 
 
 if __name__ == "__main__":
-    os.setpgrp()
     sys.exit(main())

@@ -47,9 +47,12 @@ class Client:
 
     def send(self, body, **headers):
         """The status and the body, as they came."""
+        return self.post("/query", body, **headers)
+
+    def post(self, path, body, **headers):
         sent = {"Authorization": self.login, "Content-Type": "application/json"}
         sent.update({k.replace("_", "-"): v for k, v in headers.items()})
-        self.http.request("POST", "/query", body, sent)
+        self.http.request("POST", path, body, sent)
         answer = self.http.getresponse()
         return answer.status, answer.read()
 
@@ -121,6 +124,34 @@ class Server:
     def client(self, name=None, timeout=15):
         name = name or self.names[0]
         return Client(self.port, name, self.passwords[name], timeout)
+
+    def held(self):
+        """How much of what requests share is in use now, from the line that SIGUSR1 asks for."""
+        before = self.log().count("\nHeld: ")
+        self.process.send_signal(signal.SIGUSR1)
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            lines = re.findall(r"^Held: (.*)$", self.log(), re.M)
+            if len(lines) > before:
+                return {k: int(v) for k, v in (part.split("=") for part in lines[-1].split())}
+            time.sleep(0.002)
+        raise SystemExit("The server didn't say what it holds")
+
+    def memory(self, line="VmHWM"):
+        """The most memory it has used so far, in bytes."""
+        status = Path(f"/proc/{self.process.pid}/status").read_text()
+        return int(re.search(line + r":\s+(\d+) kB", status)[1]) * 1024
+
+    def longest_file_table(self):
+        """How many open files Linux has made room for. It never gets smaller."""
+        status = Path(f"/proc/{self.process.pid}/status").read_text()
+        return int(re.search(r"FDSize:\s+(\d+)", status)[1])
+
+    def memory_now(self):
+        return self.memory("VmRSS")
+
+    def threads(self):
+        return len(os.listdir(f"/proc/{self.process.pid}/task"))
 
     def alive(self):
         return self.process.poll() is None

@@ -4,7 +4,13 @@ test "settings that make no sense are refused by name" {
     assert (try check_settings(Settings {})).is_ok()
     let cases = [
         (Settings { connections: 0 }, "connections"),
-        (Settings { max_bodies_bytes: 1000 }, "max_bodies_bytes"),
+        // Each of these has to have room for the biggest request, copies included.
+        (Settings { max_bodies_bytes: 3 * 16_777_216 - 1 }, "max_bodies_bytes"),
+        (Settings { max_reading_bytes: 2_147_483_647 }, "max_reading_bytes"),
+        (Settings { max_reading_bytes: 1000, structure_reading_bytes: 1000 }, "max_reading_bytes"),
+        (Settings { max_body_bytes: std.u64.MAX }, "max_body_bytes"),
+        (Settings { structures_running: 0 }, "structures_running"),
+        (Settings { reading_bytes_per_byte: 0 }, "reading_bytes_per_byte"),
         (Settings { time_limit_ms: 700_000 }, "time_limit_ms"),
         (Settings { idle_time_ms: 0 }, "idle_time_ms"),
         (Settings { stop_time_ms: 100_000_000_000 }, "stop_time_ms"),
