@@ -1,5 +1,5 @@
 """Random tables, and long random histories over them. Values come from small sets, so that rows clash and meet often."""
-from runner import key_length
+from runner import DAY, key_length
 from truth import LONGEST_KEY
 
 TABLES = ["Red", "Blue", "Green", "Amber", "Violet", "Teal"]
@@ -63,7 +63,7 @@ class Histories:
             seen = []
             for _ in range(rng.choice([0, 1, 2])):
                 index = self.new_index(fields)
-                if index not in seen:
+                if index and index not in seen:
                     seen.append(index)
                     changes.append({"CreateIndex": {"table": name, "fields": index}})
         return changes
@@ -154,6 +154,13 @@ class Histories:
         room = LONGEST_KEY - key_length(t, rule, plain)
         full[name] = "x" * (room + self.rng.choice([0, 0, 0, 1, -1]))
 
+    def bulk(self, t, full):
+        """Makes a row that takes a page or more."""
+        ruled = {n for u in t.uniques for n in u} | {n for x in t.indexes for n, _ in x}
+        texts = [f.name for f in t.fields if f.kind == "text" and f.name not in ruled]
+        if texts:
+            full[self.rng.choice(texts)] = "long " * self.rng.choice([700, 3200, 4000, 20_000])
+
     # Requests
 
     def request(self):
@@ -164,6 +171,8 @@ class Histories:
             said = {"key": f"w{self.write}", "print": 1}
         elif self.write and self.chance(0.15):
             said = {"key": f"w{rng.randint(1, self.write)}", "print": rng.choice([1, 1, 2])}
+        if said and self.chance(0.06):
+            said["at"] = rng.choice([-2 * DAY, -DAY - 1, -DAY, -DAY + 1, -1, 1, DAY, DAY + 1, 2 * DAY])
         runner.do(["begin", said])
         self.promised = []
         for _ in range(rng.choice([1, 1, 2, 3, 4, 6, 9])):
@@ -206,6 +215,8 @@ class Histories:
         said = {"row": label, "table": t.name, "values": {f.name: self.value(t, f, label) for f in t.fields}}
         if self.chance(0.06):
             self.stretch(t, said["values"])
+        if self.chance(0.02):
+            self.bulk(t, said["values"])
         said["own"] = label in runner.ids or self.chance(0.5)
         if any(isinstance(v, dict) and v["row"] == label for v in said["values"].values()):
             said["own"] = True
@@ -253,17 +264,20 @@ class Histories:
     # Structure
 
     def restructure(self):
-        changes, shape = [], self.shape
+        changes, shape, typed = [], self.shape, set()
         for _ in range(self.rng.choice([1, 1, 2, 3])):
-            made = [c for c in self.possible_changes(shape) if c]
-            if made:
-                changes.append(self.rng.choice(made))
-                shape = shape.changed(changes[-1:])
-        if changes:
-            self.runner.do(["restructure", {"changes": changes}])
+            made = list(self.possible_changes(shape, typed))
+            (what, said), = (change := self.rng.choice(made)).items()
+            if what in ("SetType", "DropChoice"):
+                t = shape.table(said["table"])
+                typed.add((t.number, t.field(said["field"]).slot))
+            changes.append(change)
+            shape = shape.changed([change])
+        self.runner.do(["restructure", {"changes": changes}])
 
-    def possible_changes(self, shape):
-        """One change of each sort, wherever the schema's rules allow one. A type changes at most once in a list."""
+    def possible_changes(self, shape, typed):
+        """One change of each sort, wherever the schema's rules allow one. A field in `typed` has changed its type already, and
+        that can only happen once in a list."""
         rng, t = self.rng, self.rng.choice(shape.tables)
         name, f = t.name, rng.choice(t.fields)
         ends = {t.ends["first"], t.ends["second"]} if t.ends else set()
@@ -281,10 +295,11 @@ class Histories:
             yield {"DropField": {"table": name, "field": f.name}}
         if f.name not in ends and f.on_delete != "set null":
             yield {"SetOptional": {"table": name, "field": f.name, "optional": not f.optional}}
+        fixed = f.slot < 0 or (t.number, f.slot) in typed
         if f.points:
             rules = ["restrict", "cascade"] + ["set null"] * f.optional
             yield {"SetOnDelete": {"table": name, "field": f.name, "rule": rng.choice(rules)}}
-            if f.name not in ends:
+            if f.name not in ends and not fixed:
                 others = [x.name for x in shape.tables]
                 yield {"SetType": {"table": name, "field": f.name, "kind": {"name": "references", "list": rng.sample(others, rng.randint(1, len(others)))}}}
         yield {"RenameField": {"table": name, "field": f.name, "to": new}}
@@ -316,11 +331,11 @@ class Histories:
             if len(usable) > 1:
                 first, second = rng.sample(usable, 2)
                 yield {"SetEnds": {"table": name, "ends": {"first": first, "second": second, "both_ways": False}}}
-        if f.kind == "int" and not f.default:
+        if f.kind == "int" and not f.default and not fixed:
             yield {"SetType": {"table": name, "field": f.name, "kind": {"name": "decimal", "places": rng.choice([0, 2])}}}
-        if f.kind == "decimal" and f.slot >= 0:
+        if f.kind == "decimal" and not fixed:
             yield {"SetType": {"table": name, "field": f.name, "kind": {"name": "int"}}}
-        if f.kind == "enum" and len(f.list) > 1:
+        if f.kind == "enum" and len(f.list) > 1 and not fixed:
             yield {"DropChoice": {"table": name, "field": f.name, "choice": rng.choice(f.list)}}
 
     def run(self, requests):

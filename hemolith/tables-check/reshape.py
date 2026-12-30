@@ -44,6 +44,7 @@ def reshape(truth, changes):
             case "DropField":
                 rows[name] = [(n, id, {k: x for k, x in v.items() if k != said["field"]}) for n, id, v in rows[name]]
             case "RenameField":
+                added = {(t, said["to"] if (t, f) == (name, said["field"]) else f) for t, f in added}
                 rows[name] = [(n, id, {said["to"] if k == said["field"] else k: x for k, x in v.items()}) for n, id, v in rows[name]]
             case "SetType":
                 was, f = shape.table(name).field(said["field"]), after.table(name).field(said["field"])

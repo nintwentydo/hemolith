@@ -19,12 +19,15 @@ import random
 import re
 import sys
 import tempfile
+import traceback
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from histories import Histories
-from runner import Runner, Wrong
+from language import Language
+from runner import INSIDE, Runner, Wrong
+from stories import STORIES
 from talk import Crashed, Program
 
 # What each layer promises beyond the services.
@@ -34,21 +37,31 @@ LAYERS = {
 }
 
 
+# What has to come up at least once in every run, on top of what each story raises by itself.
+REQUIRED = {"answered by the reference too", "looks in the middle of a request", "a delete that cleared something", "opened again", "tidied",
+            "the clock went back", "requests left open", *(f"refused: {code}" for code in (
+                "delete_blocked", "does_not_fit", "id_taken", "missing_row", "not_empty", "too_many_rows", "unique_clash"))}
+
+
 def attempt(options, seed, events=None, requests=0, shrinking=False):
     """Runs one history. Gives the counts, the events, and what went wrong if anything did."""
     folder = tempfile.mkdtemp(prefix=f"history-{seed}-", dir=options.folder)
-    program = Program(options.program, options.layer, seed)
+    program = Program(options.program, options.layer, seed, patience=options.patience)
     runner = None
     try:
-        runner = Runner(program, folder + "/db", LAYERS[options.layer] | {"shrinking": shrinking}, seed)
+        runner = Runner(program, folder + "/db", LAYERS[options.layer] | {"shrinking": shrinking}, seed, Language())
         if events is None:
             Histories(random.Random(seed), runner).run(requests)
         else:
             for event in events:
-                runner.do(event)
+                if not runner.do(event) and not shrinking and (runner.request or event[0] not in INSIDE):
+                    raise Wrong(f"this can't happen here, so the history is wrong: {event}")
         return runner.counts, runner.events, None
     except (Wrong, Crashed) as error:
         return runner.counts if runner else Counter(), runner.events if runner else [], str(error)
+    except Exception as error:      # a mistake in the driver, which still has to fail the check
+        where = " < ".join(f"{f.name}:{f.lineno}" for f in reversed(traceback.extract_tb(error.__traceback__)[-4:]))
+        return runner.counts if runner else Counter(), runner.events if runner else [], f"the driver itself broke with {error!r} at {where}"
     finally:
         program.close()
         for path in Path(folder).rglob("*"):
@@ -82,14 +95,16 @@ def shrink(options, seed, events, problem):
 
 
 def one(job):
+    """A random history if the job is a number, or a story if it's a name."""
     options, seed = job
-    counts, events, problem = attempt(options, seed, requests=options.requests)
-    if problem:
-        first = problem
-        try:
-            events, problem = shrink(options, seed, events, problem)
-        except Exception as error:      # the long history is still worth having
-            problem = f"{first} (it couldn't be cut down: {error!r})"
+    events = STORIES[seed][2]() if seed in STORIES else None
+    counts, events, problem = attempt(options, seed, events, options.requests)
+    if not problem and seed in STORIES:
+        never = [name for name in STORIES[seed][0] if not counts[name]]
+        if never:
+            return seed, counts, events, f"the story was fine, and {' and '.join(never)} never came up in it"
+    if problem and not options.first:
+        events, problem = shrink(options, seed, events, problem)
     return seed, counts, events, problem
 
 
@@ -111,15 +126,26 @@ def main():
     parser.add_argument("--first-seed", type=int, default=1)
     parser.add_argument("--requests", type=int, default=60, help="how many in each history")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--first", action="store_true", help="stop at the first difference, and don't cut it down")
+    parser.add_argument("--patience", type=int, default=120, help="how many seconds to wait for one answer")
+    parser.add_argument("--stories", nargs="*", help="only these, or none if there's nothing after it")
     parser.add_argument("--replay")
     options = parser.parse_args()
     if options.replay:
         return replay(options)
     counts, faults = Counter(), 0
-    seeds = range(options.first_seed, options.first_seed + options.seeds)
+    layer = LAYERS[options.layer]
+    stories = [name for name, (_, needs, _) in STORIES.items() if needs is None or layer[needs]]
+    if options.stories is not None:
+        stories = options.stories
+    seeds = [*stories, *range(options.first_seed, options.first_seed + options.seeds)]
     with ProcessPoolExecutor(options.jobs) as pool:
         for seed, found, events, problem in pool.map(one, [(options, s) for s in seeds]):
             counts += found
+            if problem and options.first:
+                print(f"{seed}: {problem}")
+                pool.shutdown(cancel_futures=True)
+                return True
             if problem:
                 faults += 1
                 path = Path(options.folder) / f"fault-{seed}.json"
@@ -127,8 +153,11 @@ def main():
                 print(f"seed {seed}: {problem}\n  {len(events)} events, saved in {path}")
     for name, n in sorted(counts.items()):
         print(f"{n:8} {name}")
-    print(f"{options.seeds} histories, {faults} with a difference")
-    return bool(faults)
+    print(f"{len(seeds)} histories, {faults} with a difference")
+    never = sorted(REQUIRED - {name for name, n in counts.items() if n}) if options.stories is None else []
+    if never:
+        print("These never came up, so nothing was learned about them: " + ", ".join(never))
+    return bool(faults or never)
 
 
 if __name__ == "__main__":
