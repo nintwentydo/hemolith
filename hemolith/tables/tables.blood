@@ -74,6 +74,8 @@ impl Show for Error {
 pub linear struct Database {
     priv store: hemolith.store.Store,
     priv id: std.Uuid,
+    /// Made afresh by each `open`, so that nothing mixes up two copies of a database. See `StructureId`.
+    priv opened: std.Uuid,
     /// The first one is in use.
     priv keys: Vec<IdKey>,
     priv keep_ms: u64,
@@ -83,14 +85,16 @@ pub linear struct Database {
     priv common: std.sync.Mutex<Vec<Common>>,
 }
 
-/// What writes remember between them, so that they don't have to look it up. Nothing here has to be right: each write checks it
-/// against what it reads.
+/// What writes remember between them, so that they don't have to look it up. Each write checks it against what it reads.
 struct Common {
     maker: Maker,
     /// The next row number of each table.
     next: std.SecureMap<u32, u64>,
     /// No saved reply is older than this, in milliseconds since 1970. `.None` if nobody has looked.
     oldest: Option<u64>,
+    /// The highest number that a structure has had since the database was opened, even if it was undone or its save failed. Someone
+    /// could have read that one, so no other can have its number. This is the one thing here that nothing else can check.
+    structures: u64,
 }
 
 /// One thread's place at the database. It serves one request after another, and keeps its buffers between them.
@@ -167,14 +171,15 @@ priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.sto
 /// Opens the database in `folder`. Everything that was ever said to be saved is there.
 pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
+    let opened = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
     let store = open_store(folder, options.store)?
     errdefer store.close()
     let known = read_known(store)?
     let maker = Maker.starting_after(known.ids) catch { e => fail read_error(e) }
     Database {
-        store: move store, id: known.id, keys: known.keys, map_key,
+        store: move store, id: known.id, opened, keys: known.keys, map_key,
         keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS,
-        common: std.sync.Mutex.new([Common { maker, next: std.SecureMap.with_key(map_key), oldest: .None }]),
+        common: std.sync.Mutex.new([Common { maker, next: std.SecureMap.with_key(map_key), oldest: .None, structures: 0 }]),
     }
 }
 
@@ -244,8 +249,8 @@ priv fn newer_plan(n: hemolith.store.Snapshot, known: u64) -> Option<Plan> needs
 /// The structure that this moment's rows have.
 pub fn Moment.schema(m: Moment) -> view hemolith.schema.Schema from { m } { m.s.plan.schema }
 
-/// The number of that structure. It starts at 1 and goes up with each change.
-pub fn Moment.structure(m: Moment) -> u64 { m.s.plan.number }
+/// Which structure that is.
+pub fn Moment.structure(m: Moment) -> hemolith.run.StructureId { hemolith.run.StructureId { opened: m.s.db.opened, number: m.s.plan.number } }
 
 pub fn Moment.close(move m: Moment) {
     let Moment { snapshot, .. } = move m

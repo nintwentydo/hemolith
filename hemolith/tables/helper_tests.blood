@@ -62,7 +62,7 @@ priv fn point_at(table: u32, id: std.Uuid) -> hemolith.value.Value { .Reference(
 priv fn begin_now() needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let known = hemolith.run.Structure.unknown()
     hemolith.run.Rows.structure(mut known) catch { e => fail .Failed(e) }
-    hemolith.run.Changes.begin(known.number)?
+    hemolith.run.Changes.begin(known.id)?
 }
 
 /// Changes the structure in a request of its own.
