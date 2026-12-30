@@ -87,23 +87,33 @@ priv fn number_now(kept: std.sync.Shared<Kept>, name: str) -> u32 fails { hemoli
 /// | Letter | What happens |
 /// | --- | --- |
 /// | `y` | It works. |
-/// | `s` | It works, but takes 400 ms. |
+/// | `h` | It waits until there's another letter, and then does what that one says. |
 /// | `n` | It fails, and what was there before still is. |
 /// | `f` | The same, because the disk is full. |
 /// | `o` | It fails without knowing. The old bytes are there. |
 /// | `w` | It fails without knowing. The new bytes are there. |
 priv fn save_file(kept: std.sync.Shared<Kept>, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.wire.Error } {
-    let how = kept.with() { k => k.fates.with() { mut f => next_fate(mut f) } }
+    let how = next_fate(kept)
     let failed = hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk failed.")
     if how == 'f' { fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
     if how == 'n' { fail failed }
     if how == 'o' { fail failed.with_maybe_done() }
-    if how == 's' { std.sys.Clock.sleep(std.time.millis(400)) }
     std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => fail failed.with_maybe_done() }
     if how == 'w' { fail failed.with_maybe_done() }
 }
 
-priv fn next_fate(mut fates: str) -> u8 {
+priv fn next_fate(kept: std.sync.Shared<Kept>) -> u8 needs { std.sys.Clock } {
+    let how = kept.with() { k => k.fates.with() { mut f => take_letter(mut f) } }
+    // A check that broke mustn't leave this here for ever.
+    for _ in 0..6_000 {
+        if how != 'h' { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+        how = kept.with() { k => k.fates.with() { mut f => if f.is_empty() { 'h' } else { take_letter(mut f) } } }
+    }
+    how
+}
+
+priv fn take_letter(mut fates: str) -> u8 {
     if fates.is_empty() { return 'y' }
     let how = fates.byte(0)
     fates = fates[1..fates.len()].clone()

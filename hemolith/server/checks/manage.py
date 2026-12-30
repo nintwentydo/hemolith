@@ -398,6 +398,26 @@ def confirmed_means_saved(server):
             expect(works(server, fields["user"], password), f"the password from {action} doesn't work after a crash")
 
 
+class Saving:
+    """A change that's stuck in the middle of being saved, until `finish`."""
+
+    def __init__(self, server, action, **fields):
+        self.server, self.root, self.answers = server, server.client(), []
+        self.root.ask("disk h")
+        self.thread = threading.Thread(target=lambda: self.answers.append(server.client().manage(action, **fields)))
+        self.thread.start()
+        until = time.monotonic() + 20
+        while self.root.value("letters"):
+            expect(time.monotonic() < until and self.thread.is_alive(), f"{action} never got to saving")
+            time.sleep(0.002)
+
+    def finish(self):
+        expect(not self.answers, "it was confirmed before it was saved")
+        self.root.ask("disk y")
+        self.thread.join()
+        expect(self.answers, "it failed")
+
+
 def nothing_early(server):
     """While a change is being saved, everyone still sees the old state. Once it's confirmed, nobody does."""
     root = server.client()
@@ -412,16 +432,10 @@ def nothing_early(server):
         ("replace_password", {"user": "other", "password": good + "!"}, "other", good, False), ("give_role", {"user": "new", "role": "r"}, None, None, None),
         ("create_database", {"database": "third"}, None, None, None), ("remove_database", {"database": "vault"}, None, None, None),
     ]:
-        root.ask("disk s")
-        done = []
-        t = threading.Thread(target=lambda: done.append(server.client().manage(action, **fields)))
-        t.start()
-        time.sleep(0.15)
+        saving = Saving(server, action, **fields)
         during = everything(root)
         could = works(server, name, password) if name else None
-        early = not done
-        t.join()
-        expect(early, "saving wasn't slow enough to see anything")
+        saving.finish()
         expect(during == before, f"{action} showed before it was saved")
         expect(could is None or could != then, f"{action} worked before it was saved")
         after = everything(root)
@@ -587,19 +601,23 @@ def given_up(server):
     root = server.client()
     root.manage("create_user", user="u")
     for go in range(6):
-        root.ask("disk s")
-        busy = threading.Thread(target=lambda: server.client().manage("create_role", role=f"slow{go}"))
-        busy.start()
-        time.sleep(0.1)
+        busy = Saving(server, "create_role", role=f"slow{go}")
         body = b'{"action":"replace_password","user":"u"}'
         s = socket.create_connection(server.address, 10)
         s.sendall(f"POST /manage HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic('root', server.passwords['root'])}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
         time.sleep(0.1)
         s.close()
-        mine = server.client().manage("replace_password", user="u")["password"]
-        busy.join()
+        mine = []
+        second = threading.Thread(target=lambda: mine.append(server.client().manage("replace_password", user="u")["password"]))
+        second.start()
         time.sleep(0.1)
-        expect(works(server, "u", mine), "the password that was given out stopped working")
+        busy.finish()
+        second.join()
+        until = time.monotonic() + 10
+        while server.log().count("action=replace_password") < 2 * (go + 1):
+            expect(time.monotonic() < until, "one of the two was never answered")
+            time.sleep(0.01)
+        expect(works(server, "u", mine[0]), "the password that was given out stopped working")
     expect(server.log().count("code=client_left") == 6, "the server didn't notice that the client had left")
 
 
@@ -607,10 +625,7 @@ def waiting_ends(server):
     """A change that can't get its turn is told so, and does nothing."""
     root = server.client()
     server.passwords["ann"] = root.manage("create_user", user="ann")["password"]
-    root.ask("disk s")
-    slow = threading.Thread(target=lambda: server.client().manage("create_role", role="slow"))
-    slow.start()
-    time.sleep(0.1)
+    slow = Saving(server, "create_role", role="slow")
     try:
         server.client().manage("create_role", role="quick")
         raise Wrong("it didn't have to wait")
@@ -618,12 +633,13 @@ def waiting_ends(server):
         expect((e.status, e.code, e.maybe_done) == (503, "management_busy", False), str(e))
     # Someone who can't change anything doesn't wait, and so can't make others wait either.
     got = tried(server.client("ann"), "create_role", role="quick")
-    expect(got == "not_allowed" and slow.is_alive(), f"an ordinary login got {got}")
-    # Looking doesn't wait.
-    started = time.monotonic()
-    everything(root)
-    expect(time.monotonic() - started < 0.15 and slow.is_alive(), "looking had to wait for a change")
-    slow.join()
+    expect(got == "not_allowed", f"an ordinary login got {got}")
+    # Looking doesn't wait, or this would never come back.
+    try:
+        everything(root)
+    except Refused as e:
+        raise Wrong(f"looking had to wait for a change: {e}") from None
+    slow.finish()
     expect([r["name"] for r in root.manage("list_roles")["roles"]] == ["slow"], "it still happened")
 
 
@@ -927,7 +943,7 @@ ONE_AT_A_TIME = {"reading_bytes_per_byte": 4096, "query_reading_bytes": 16 * MB,
 PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
-    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], {}), (waiting_ends, ["root"], {"turn_wait_ms": 50}),
+    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}),
     (databases_come_and_go, ["root"], {}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
