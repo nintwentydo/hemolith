@@ -19,7 +19,9 @@ import random
 import re
 import sys
 import tempfile
+import time
 import traceback
+import zlib
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -32,8 +34,8 @@ from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": False, "key_limit": False, "reads_after_undo": True},
-    "stored": {"tags": True, "expiry": True, "key_limit": True, "reads_after_undo": True},
+    "memory": {"tags": False, "expiry": False, "key_limit": False, "reads_after_undo": True, "files": False},
+    "stored": {"tags": True, "expiry": True, "key_limit": True, "reads_after_undo": True, "files": True},
 }
 
 
@@ -45,16 +47,20 @@ REQUIRED = {"answered by the reference too", "looks in the middle of a request",
 
 def attempt(options, seed, events=None, requests=0, shrinking=False):
     """Runs one history. Gives the counts, the events, and what went wrong if anything did."""
+    also = STORIES[seed][3] if seed in STORIES else ()
     folder = tempfile.mkdtemp(prefix=f"history-{seed}-", dir=options.folder)
-    program = Program(options.program, options.layer, seed, patience=options.patience)
+    # A story's name has to be a number for the program.
+    program = Program(options.program, options.layer, zlib.crc32(str(seed).encode()), patience=options.patience)
     runner = None
     try:
-        runner = Runner(program, folder + "/db", LAYERS[options.layer] | {"shrinking": shrinking}, seed, Language())
+        runner = Runner(program, folder + "/db", LAYERS[options.layer] | dict.fromkeys(also, True) | {"shrinking": shrinking}, seed,
+                        Language())
         if events is None:
             Histories(random.Random(seed), runner).run(requests)
         else:
             for event in events:
-                if not runner.do(event) and not shrinking and (runner.request or event[0] not in INSIDE):
+                built = not any(name.startswith("not built yet") for name in runner.counts)
+                if not runner.do(event) and not shrinking and built and (runner.request or event[0] not in INSIDE | {"kill"}):
                     raise Wrong(f"this can't happen here, so the history is wrong: {event}")
         return runner.counts, runner.events, None
     except (Wrong, Crashed) as error:
@@ -78,11 +84,13 @@ def kind(problem):
 
 
 def shrink(options, seed, events, problem):
-    """Leaves out events for as long as the same difference is still there."""
-    want, size = kind(problem), max(len(events) // 2, 1)
+    """Leaves out events for as long as the same difference is still there, or until time's up."""
+    want, size, stop = kind(problem), max(len(events) // 2, 1), time.monotonic() + options.shrink_seconds
     while True:
         at, shorter = 0, False
         while at < len(events):
+            if time.monotonic() > stop:
+                return events, problem
             trial = events[:at] + events[at + size:]
             _, done, found = attempt(options, seed, trial, shrinking=True)
             if found and kind(found) == want:
@@ -104,8 +112,19 @@ def one(job):
         if never:
             return seed, counts, events, f"the story was fine, and {' and '.join(never)} never came up in it"
     if problem and not options.first:
+        save(options, seed, events, problem)
         events, problem = shrink(options, seed, events, problem)
+        save(options, seed, events, problem)
     return seed, counts, events, problem
+
+
+def save(options, seed, events, problem):
+    path = fault_path(options, seed)
+    path.write_text(json.dumps({"seed": seed, "problem": problem, "events": events}, indent=1))
+
+
+def fault_path(options, seed):
+    return Path(options.folder) / f"fault-{seed}.json"
 
 
 def replay(options):
@@ -126,7 +145,9 @@ def main():
     parser.add_argument("--first-seed", type=int, default=1)
     parser.add_argument("--requests", type=int, default=60, help="how many in each history")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--allow-not-built", action="store_true", help="pass even if the layer says it can't do something yet")
     parser.add_argument("--first", action="store_true", help="stop at the first difference, and don't cut it down")
+    parser.add_argument("--shrink-seconds", type=int, default=30, help="how long to spend on cutting down each fault")
     parser.add_argument("--patience", type=int, default=120, help="how many seconds to wait for one answer")
     parser.add_argument("--stories", nargs="*", help="only these, or none if there's nothing after it")
     parser.add_argument("--replay")
@@ -135,7 +156,7 @@ def main():
         return replay(options)
     counts, faults = Counter(), 0
     layer = LAYERS[options.layer]
-    stories = [name for name, (_, needs, _) in STORIES.items() if needs is None or layer[needs]]
+    stories = [name for name, (_, needs, _, _) in STORIES.items() if needs is None or layer[needs]]
     if options.stories is not None:
         stories = options.stories
     seeds = [*stories, *range(options.first_seed, options.first_seed + options.seeds)]
@@ -148,16 +169,17 @@ def main():
                 return True
             if problem:
                 faults += 1
-                path = Path(options.folder) / f"fault-{seed}.json"
-                path.write_text(json.dumps({"seed": seed, "problem": problem, "events": events}, indent=1))
-                print(f"seed {seed}: {problem}\n  {len(events)} events, saved in {path}")
+                print(f"seed {seed}: {problem}\n  {len(events)} events, saved in {fault_path(options, seed)}", flush=True)
     for name, n in sorted(counts.items()):
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
     never = sorted(REQUIRED - {name for name, n in counts.items() if n}) if options.stories is None else []
     if never:
         print("These never came up, so nothing was learned about them: " + ", ".join(never))
-    return bool(faults or never)
+    unbuilt = any(name.startswith("not built yet") for name in counts) and not options.allow_not_built
+    if unbuilt:
+        print("Some of the layer isn't built yet, so this doesn't pass.")
+    return bool(faults or never or unbuilt)
 
 
 if __name__ == "__main__":

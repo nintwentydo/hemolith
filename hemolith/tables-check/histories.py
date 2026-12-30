@@ -184,7 +184,7 @@ class Histories:
             if label not in runner.spots and self.chance(0.93) and self.shape.table(name):
                 self.insert(self.shape.table(name), label)
         if runner.request:
-            runner.do([rng.choices(["finish", "undo", "leave"], [90, 7, 3])[0]])
+            runner.do([rng.choices(["finish", "undo", "leave", "kill"], [90, 6, 3, 1])[0]])
 
     def one_step(self):
         rng, tables = self.rng, self.shape.tables
@@ -347,7 +347,7 @@ class Histories:
         for _ in range(requests):
             what = self.rng.random()
             if what < 0.05:
-                runner.do(["reopen"])
+                runner.do([self.rng.choice(["reopen", "kill"])])
             elif what < 0.08:
                 runner.do(["tidy"])
             elif what < 0.12:

@@ -6,5 +6,7 @@ Package {
         Dep { name: "hemolith.value", caps: [] },
         Dep { name: "hemolith.schema", caps: [] },
         Dep { name: "hemolith.run", caps: [] },
+        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },
+        Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler] },
     ]
 }

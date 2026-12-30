@@ -4,10 +4,10 @@ DAY = 86_400_000
 STORIES = {}
 
 
-def story(*raises, needs=None):
-    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`."""
+def story(*raises, needs=None, also=()):
+    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`. `also` is what to expect on top."""
     def add(make):
-        STORIES[make.__name__] = raises, needs, make
+        STORIES[make.__name__] = raises, needs, make, also
         return make
     return add
 
@@ -230,6 +230,13 @@ def many_made_ids():
     return events + [["clock", {"ms": 400 * DAY}]] + request(*some("h", 5)) + [["reopen"]] + request(*some("i", 5))
 
 
+@story("an ID that Hemolith made, on a clock that went back", needs="tags", also=["remembers_undone_ids"])
+def ids_from_a_request_that_was_undone():
+    """The limit that IDs start after when a database opens has to be above these too, though none of the request was saved."""
+    events = restructure(table("A", field("n", "int"))) + request(put("a", "A", own=False), end="undo")
+    return events + [["reopen"], ["clock", {"ms": -3_600_000}]] + request(put("b", "A", own=False)) + request(put("c", "A", own=False))
+
+
 # Keys
 
 @story("a key of the longest length", "a key one byte too long", needs="key_limit")
@@ -268,6 +275,32 @@ def later_fields():
     events += request(["restructure", {"changes": [table("B", ref("a", "A"))]}], put("b1", "B", a=to("r1", "A"))) + request(delete("r1"))
     events += restructure({"DropTable": {"table": "B"}}) + request(delete("r1")) + [["reopen"]]
     return events + restructure({"DropTable": {"table": "A"}}) + restructure(table("A", field("n"))) + [["reopen"]]
+
+
+@story("stopped dead", needs="files")
+def a_structure_after_one_that_was_undone():
+    """The log only has the second one, and opening has to end up with that."""
+    first, second = table("B", field("x"), ref("a", "A")), table("C", field("y", "int"), ref("a", "A"), unique=[("y",)])
+    events = restructure(table("A", field("n", "int"))) + [["tidy"]] + request(["restructure", {"changes": [first]}], end="undo")
+    events += request(["restructure", {"changes": [second, index("A", "n")]}], put("a1", "A", n="1"), put("c1", "C", y="1", a=to("a1", "A"))) + [["kill"]]
+    events += request(put("c2", "C", y="1")) + request(["restructure", {"changes": [first]}], put("b1", "B", x="x", a=to("a1", "A")), ["kill"])
+    return events + request(put("c3", "C", y="3")) + restructure(first) + request(put("b2", "B", x="x", a=to("a1", "A"))) + [["kill"]] + request(delete("a1"))
+
+
+@story("stopped dead in the middle of a request", needs="files")
+def everything_from_the_log():
+    """Every sort of change, with nothing closed, so that opening has to do all of them again."""
+    events = restructure(table("Top", field("n", "int")), table("Mid", ref("top", "Top", delete="cascade"), field("n")),
+                         table("Low", ref("a", "Mid", delete="cascade", optional=False), ref("b", "Mid", delete="cascade", optional=False),
+                               ref("c", "Top", "Mid", delete="set null"), ends=pair(True), unique=[("a", "b")]), index("Mid", "-n", "top"))
+    events += request(*[put(f"t{i}", "Top", own=i % 2 == 0, n=str(i)) for i in range(4)], key="k1", print=1) + [["kill"]]
+    events += request(*[put(f"m{i}", "Mid", own=i % 2 == 0, top=to(f"t{i % 4}", "Top"), n=f"n{i % 3}") for i in range(12)])
+    events += request(*[put(f"l{i}", "Low", a=to(f"m{i}", "Mid"), b=to(f"m{(i * 5 + 1) % 12}", "Mid"), c=to(f"t{i % 4}", "Top") if i % 2 else to(f"m{i}", "Mid"))
+                        for i in range(12)]) + [["kill"]]
+    events += request(delete("t1"), key="k2", print=1) + request(put("t1b", "Top", n="1"), delete("t1b")) + request(change("m2", n=None))
+    events += request(put("dup", "Low", a=to("m2", "Mid"), b=to("m0", "Mid")), put("dup2", "Low", a=to("m0", "Mid"), b=to("m2", "Mid")), key="k3", print=1)
+    events += [["kill"]] + [e for k in ("k1", "k2", "k3") for e in request(key=k, print=1)] + request(put("t9", "Top", n="9"), delete("t2"), ["kill"])
+    return events + request(delete("t2")) + [["kill"], ["kill"], ["reopen"], ["kill"]] + request(put("t10", "Top", own=False, n="1"))
 
 
 # Writes with an ID
