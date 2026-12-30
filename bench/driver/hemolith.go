@@ -20,7 +20,6 @@ import (
 	"time"
 )
 
-// Below 32768, because Linux hands out higher ones to any program that doesn't mind which it gets.
 var hemolithPort = port(17654)
 
 const hemolithDatabase = "bench"
