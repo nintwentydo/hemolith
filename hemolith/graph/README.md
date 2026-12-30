@@ -141,23 +141,28 @@ A few rows have most of the links. The busiest has about one link in 50.
 
 | Question | Median | Slowest 1% start at | Answers | Work | Per unit of work |
 | --- | --- | --- | --- | --- | --- |
-| Friends of friends, all | 7.0 µs | 0.81 ms | 2,887 | 2,902 | 23 ns |
-| Friends of friends, first 10 | 1.2 µs | 2.4 µs | 9 | 24 | 56 ns |
-| Reachable, all | 80 ms | 123 ms | 150,000 | 1,314,251 | 62 ns |
-| Reachable, first 10 | 0.9 µs | 1.5 µs | 10 | 17 | 56 ns |
-| Reachable, one pair | 12 µs | 0.69 ms | 1 | 793 | 38 ns |
-| Shortest for one pair, from both ends | 64 µs | 1.5 ms | 63 | 5,092 | 41 ns |
-| Shortest for one pair, from one end | 32 ms | 96 ms | 72 | 583,980 | 63 ns |
-| Cheapest for one pair, from both ends | 2.7 ms | 5.1 ms | 1 | 35,514 | 76 ns |
-| Cheapest for one pair, from one end | 110 ms | 196 ms | 1 | 841,264 | 129 ns |
+| Friends of friends, all | 8.5 µs | 1.0 ms | 2,887 | 2,902 | 30 ns |
+| Friends of friends, first 10 | 1.4 µs | 2.3 µs | 9 | 24 | 62 ns |
+| Reachable, all | 91 ms | 129 ms | 150,000 | 1,314,251 | 69 ns |
+| Reachable, all, rows numbered close together | 65 ms | 97 ms | 150,000 | 1,302,839 | 50 ns |
+| Reachable, first 10 | 1.5 µs | 2.6 µs | 10 | 17 | 91 ns |
+| Reachable, one pair | 18 µs | 0.98 ms | 1 | 793 | 56 ns |
+| Shortest for one pair, from both ends | 74 µs | 1.7 ms | 63 | 5,092 | 47 ns |
+| Shortest for one pair, from one end | 36 ms | 263 ms | 72 | 583,980 | 76 ns |
+| Cheapest for one pair, from both ends | 2.1 ms | 12 ms | 1 | 35,514 | 101 ns |
+| Cheapest for one pair, from one end | 142 ms | 1,080 ms | 1 | 841,264 | 183 ns |
+
+The machine was overloaded at the time, so expect better on a quiet one. The
+slowest 1% are especially rough.
 
 Answers and work are averages for one question. One or two busy rows can push
-them well above what the median question needs. The questions from one end used
-fewer pairs than the ones from both ends, so their answers differ a little.
+them well above what the median question needs. "From one end" shows what searching
+from both ends saves. Those lines used fewer pairs, so their answers differ a
+little.
 
-"From one end" shows what searching from both ends saves. The machine was busy
-with other builds, so the slowest 1% are rough. The in-memory source finds a row
-almost at once. Real tables will be slower.
+The in-memory source finds a row almost at once. Real tables will be slower. In a
+whole-table walk here, most of the time goes on waiting for memory: the lists of
+links, and the table of visited rows.
 
 To run it again:
 
