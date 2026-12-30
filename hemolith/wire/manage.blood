@@ -109,7 +109,6 @@ priv fn bad_manage_body(at: u64, kind: TroubleKind) -> Error {
 
 priv fn read_manage_fields(mut s: Scan) -> Fields fails { Trouble, Error } {
     let f = Fields {}
-    if peek(mut s)? != '{' { fail wrong(s.at) }
     take_byte(mut s, '{')?
     let first = true
     while next_key(mut s, mut first)? is .Some(key) {

@@ -88,16 +88,20 @@ priv fn number_now(kept: std.sync.Shared<Kept>, name: str) -> u32 fails { hemoli
 /// | --- | --- |
 /// | `y` | It works. |
 /// | `h` | It waits until there's another letter, and then does what that one says. |
+/// | `s` | It works, but takes a second and a half. |
 /// | `n` | It fails, and what was there before still is. |
 /// | `f` | The same, because the disk is full. |
 /// | `o` | It fails without knowing. The old bytes are there. |
 /// | `w` | It fails without knowing. The new bytes are there. |
+///
+/// A capital letter does the same for every save, until there are new letters.
 priv fn save_file(kept: std.sync.Shared<Kept>, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.wire.Error } {
     let how = next_fate(kept)
     let failed = hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk failed.")
     if how == 'f' { fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
     if how == 'n' { fail failed }
     if how == 'o' { fail failed.with_maybe_done() }
+    if how == 's' { std.sys.Clock.sleep(std.time.millis(1_500)) }
     std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => fail failed.with_maybe_done() }
     if how == 'w' { fail failed.with_maybe_done() }
 }
@@ -116,6 +120,7 @@ priv fn next_fate(kept: std.sync.Shared<Kept>) -> u8 needs { std.sys.Clock } {
 priv fn take_letter(mut fates: str) -> u8 {
     if fates.is_empty() { return 'y' }
     let how = fates.byte(0)
+    if how >= 'A' && how <= 'Z' { return how + 32 }
     fates = fates[1..fates.len()].clone()
     how
 }
@@ -127,7 +132,8 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
         save_file(kept, path, state)?
     }
     fn databases() -> Vec<hemolith.server.Numbered> {
-        kept.with() { k => k.registry.with() { mut r => [table(d.number, d.name) for d in r.list] } }
+        // Newest first, because a layer can give them in any order.
+        kept.with() { k => k.registry.with() { mut r => [table(r.list[r.list.len() - 1 - i].number, r.list[r.list.len() - 1 - i].name) for i in 0..r.list.len()] } }
     }
     fn tables(database: u32) -> Vec<hemolith.server.Numbered> {
         kept.with() { k => k.registry.with() { mut r => tables_of(r, database) } }

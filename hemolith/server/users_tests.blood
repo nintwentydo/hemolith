@@ -77,64 +77,98 @@ priv fn let_go(move held: std.sync.Shared<Held>) {
     }
 }
 
-/// Makes a role, the way a request does. "ok", or how it was refused.
-priv fn add_role(users: Users, name: str) -> str needs { Management, std.sys.Clock } {
-    let went = with_turn(users, 0) { change_users(users) { mut s =>
-        let root = s.log_in("root", ROOT) catch { _ => return .Err(other_changes()) }
-        (try s.create_role(root, name)).map_err({ move _ => other_changes() })
-    } }
-    match move went { .Ok(_) => "ok", .Err(r) => "${r.status} ${r.error.code}${if r.error.maybe_done() { " maybe" } else { "" }}" }
+/// Makes or removes a role, the way a request does. "ok", or how it was refused.
+priv fn change_role(users: Users, name: str, make: bool) -> str needs { Management, std.sys.Clock } {
+    let went = with_turn(users, 0) {
+        if (try settle(users)) is .Err(why) { .Err(why) } else { change_users(users) { mut s =>
+            let root = s.log_in("root", ROOT) catch { _ => return .Err(other_changes()) }
+            let done = if make { try s.create_role(root, name) } else { try s.remove_role(root, name) }
+            done.map_err({ move e => refusal(404, .NotFound, e.code(), "") })
+        } }
+    }
+    match move went { .Ok(_) => "ok", .Err(r) => how_refused(r) }
 }
 
-/// Three changes, each with a disk that can fail in every way, both when it saves and when the old state goes back.
-@timeout(ms: 60000)
-test "however the disk fails, what's in use was saved, and every answer is true" {
+priv fn how_refused(r: Refusal) -> str { "${r.status} ${r.error.code}${if r.error.maybe_done() { " maybe" } else { "" }}" }
+
+/// What a pretend disk should end up with, worked out from its letters alone.
+priv struct Expected { priv letters: str, priv live: str = "old", priv disk: str = "old", priv unsure: bool = false }
+
+/// Tries to save `new`. Gives back the letter.
+priv fn Expected.save(mut x: Expected, new: str) -> u8 {
+    let how: u8 = if x.letters.is_empty() { 'y' } else { x.letters.byte(0) }
+    if !x.letters.is_empty() { x.letters = x.letters[1..x.letters.len()].clone() }
+    if how == 'y' || how == 'w' { x.disk = new.clone() }
+    how
+}
+
+/// `new` is `.None` for a change that's refused, because the role isn't there, or already is.
+priv fn Expected.change(mut x: Expected, new: Option<str>, refusal: str) -> str {
+    let live = x.live.clone()
+    if x.unsure && x.save(live) != 'y' { return "503 not_saved" }
+    x.unsure = false
+    let .Some(new) = new else { return refusal.clone() }
+    match x.save(new) {
+        'y' => { x.live = new.clone(); "ok" },
+        'n' => "503 not_saved",
+        _ => {
+            x.unsure = x.save(live) != 'y'
+            if x.unsure { "500 not_saved maybe" } else { "503 not_saved" }
+        },
+    }
+}
+
+/// Four changes, each with a disk that can fail in every way: when it saves, when the old state goes back, and when
+/// that's tried again. One adds, one removes, and what comes after tries to undo whatever happened.
+@timeout(ms: 120000)
+test "however the disk fails, what's in use and what's saved are as they should be, and every answer is true" {
     let fates = ["y", "n", "o", "w"]
     let unsure = 0u64
+    let refused = 0u64
     provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         for word in 0u64..4096 {
             let letters = ""
             for i in 0u64..6 { letters.push(fates[(word >> (2 * i)) % 4]) }
             let held = held()?
-            held.with() { h => h.disk.with() { mut d => d.next = letters.clone() } }
-            let confirmed: Vec<str> = []
-            let unknown: Vec<str> = []
             provide { Kept(held) } {
-                for i in 0u64..3 {
-                    let was = std.text.join(confirmed, " ")
-                    let left = held.with() { h => h.disk.with() { mut d => d.next.clone() } }
-                    let told = ""
-                    Management.with_users() { users => told = add_role(users, "r$i") }
-                    // What the answer has to be, from the letters alone.
-                    let one = if left.is_empty() { "y" } else { left[0..1] }
-                    let two = if left.len() < 2 { "y" } else { left[1..2] }
-                    let want = if one == "y" { "ok" } else if one == "n" { "503 not_saved" } else if two == "y" { "503 not_saved" } else { "500 not_saved maybe" }
-                    if told != want { std.test.fail_msg("$letters: change $i got $told, not $want") }
-                    if told == "ok" { confirmed.push("r$i") }
-                    if want.ends_with("maybe") { unknown.push("r$i"); unsure += 1 }
+                Management.with_users() { users => assert change_role(users, "old", true) == "ok" }
+                held.with() { h => h.disk.with() { mut d => d.next = letters.clone(); d.saves = 0 } }
+                let x = Expected { letters: letters.clone() }
+                for (name, make) in [("new", true), ("old", false), ("new", false), ("old", true)] {
+                    let was = x.live.clone()
+                    held.with() { h => h.disk.with() { mut d => d.seen = "no save" } }
+                    let there = " $was ".contains(" $name ")
+                    // `old` always comes first in the list if it was there from the start, and last if it's made again.
+                    let left = std.text.join([r.clone() for r in was.split(" ") if r != name && r != ""], " ")
+                    let after: Option<str> = if there == make { .None } else if !make { .Some(left) } else if left.is_empty() { .Some(name.clone()) } else { .Some("$left $name") }
+                    let want = x.change(after, if make { "404 name_taken" } else { "404 unknown_role" })
+                    let got = ""
+                    let sure = false
+                    Management.with_users() { users => got = change_role(users, name, make); sure = is_sure(users) }
+                    if got != want || sure == x.unsure { std.test.fail_msg("$letters: $name gave $got, not $want, and the server ${if sure { "is" } else { "isn't" }} sure") }
                     let (live, seen, crowded, disk) = held.with() { h => h.disk.with() { mut d => (roles_in_use(h.users), d.seen.clone(), d.crowded, d.users.clone()) } }
+                    if live != x.live { std.test.fail_msg("$letters: after $name there's '$live', not '${x.live}'") }
+                    if roles_saved(disk) != x.disk { std.test.fail_msg("$letters: after $name '${roles_saved(disk)}' is saved, not '${x.disk}'") }
                     // Nobody saw the change while it was being saved, and no other could begin.
-                    if seen != was || crowded > 0 { std.test.fail_msg("$letters: during change $i there was '$seen', not '$was', and $crowded others") }
-                    if live != std.text.join(confirmed, " ") { std.test.fail_msg("$letters: after change $i there's '$live', not '${std.text.join(confirmed, " ")}'") }
-                    // What a crash at this moment would leave.
-                    let after = roles_saved(disk)
-                    if told == "ok" || (one != "n" && two == "y") { if after != live { std.test.fail_msg("$letters: after change $i '$after' is saved, and '$live' is in use") } }
-                    for r in confirmed { if !" $after ".contains(" $r ") { std.test.fail_msg("$letters: $r was confirmed, and only '$after' is saved") } }
-                    for r in after.split(" ") { if r != "" && !confirmed.contains(r) && !unknown.contains(r) { std.test.fail_msg("$letters: $r is saved, and its client heard that it did nothing") } }
+                    if (seen != was && seen != "no save") || crowded > 0 { std.test.fail_msg("$letters: during $name there was '$seen', not '$was', and $crowded others") }
+                    // Whenever the server is sure, a crash changes nothing.
+                    if sure { assert live == roles_saved(disk) }
+                    if !sure { unsure += 1 }
+                    if want.starts_with("404") { refused += 1 }
                 }
             }
             let_go(move held)
         }
     }
-    assert unsure > 1000
+    assert unsure > 1000 && refused > 1000
 }
 
 test "a change that's refused isn't saved at all" {
     provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let held = held()?
         provide { Kept(held) } { Management.with_users() { users =>
-            assert add_role(users, "r") == "ok"
-            assert add_role(users, "r") == "503 management_busy"
+            assert change_role(users, "r", true) == "ok"
+            assert change_role(users, "r", true) == "404 name_taken"
             assert roles_in_use(users) == "r"
         } }
         assert held.with() { h => h.disk.with() { mut d => d.saves } } == 1

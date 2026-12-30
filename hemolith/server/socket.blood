@@ -85,6 +85,17 @@ priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
     match got { .Ok(n) => n == 0, .Err(e) => !is_early(e) }
 }
 
+/// Whether the client is surely still there. A goodbye comes after everything the client sent before it, so this reads
+/// all of that first. A client that has sent too much to read gets a no, because there's no telling.
+priv fn still_waits(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
+    while c.rx.len() < READ_BYTES {
+        let before = c.rx.len()
+        if has_left(fd, mut c) { return false }
+        if c.rx.len() == before { return true }
+    }
+    false
+}
+
 /// Says there's nothing more to come, then drops what the client is still sending for up to `ms`. Closing
 /// straight away while bytes are arriving can make the client lose the answer.
 priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

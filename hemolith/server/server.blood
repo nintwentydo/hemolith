@@ -160,7 +160,7 @@ pub fn serve(settings: Settings)
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
-    let threads = settings.connections + TURNING_AWAY + 2
+    let threads = settings.connections + TURNING_AWAY + 3
     if threads > std.tasks.Tasks.carrier_limit() {
         fail StartError { message: "This machine allows ${std.tasks.Tasks.carrier_limit()} threads, and ${settings.connections} connections need $threads. Lower the number of connections." }
     }
@@ -185,9 +185,10 @@ pub fn serve(settings: Settings)
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
+        tasks.push_linear(fork { keep_users_sure(shared) })
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
         // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
-        all_started = wait_for_threads(shared, settings.connections + TURNING_AWAY)
+        all_started = wait_for_threads(shared, settings.connections + TURNING_AWAY + 1)
         if all_started {
             say_listening(settings, address.with_port(port))
             let accepting = try accept_until_told(listener, signals, waiting, extra, shared)
@@ -206,11 +207,13 @@ pub fn serve(settings: Settings)
         shared.phase.store(STOPPING, .Release)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
     }
+    // The last chance before a restart goes by what's on the disk.
+    settle_users()
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sys.Stdio.eprintln("Stopped")
     if !all_started {
-        fail StartError { message: "This machine didn't start the ${settings.connections + TURNING_AWAY} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
+        fail StartError { message: "This machine didn't start the ${settings.connections + TURNING_AWAY + 1} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
 }
 
