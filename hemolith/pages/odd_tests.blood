@@ -84,13 +84,15 @@ priv fn Mix.val(_m: Mix, i: u64, len: u64, below: [PageRef]) -> Vec<u8> {
 priv fn some_mix(mut t: std.rand.Rng, mark: u8, level: u64) -> Mix {
     let prefix = [0u64, 0, 1, 7, 8, 9, 100, 1000, 1023, 1024][t.below(10)]
     let kw = std.num.min([0u64, 1, 1, 2, 7, 8, 9, 30, 200, 1024][t.below(10)], MAX_KEY - prefix)
+    let fixed = t.below(2) == 0
+    let gap = t.below(5)
     let vw = if level > 0 && t.below(8) > 0 { 8 } else {
-        // Up to the most a leaf holds, one more than that, and far more.
-        [0u64, 1, 7, 8, 9, 100, 600, 2032 - std.num.min(prefix + kw, 1024), 2033 - prefix - kw, 2500, 4000, 7000][t.below(12)]
+        // Up to the most a leaf holds, one more than that, and far more, up to filling the page to its last byte.
+        [0u64, 1, 7, 8, 9, 100, 600, 2032 - std.num.min(prefix + kw, 1024), 2033 - prefix - kw, 2500, 7000, PAGE, PAGE][t.below(13)]
     }
     // At least one entry has to fit.
-    let vw = std.num.min(vw, PAGE - 64 - pad8(prefix) - kw)
-    Mix { mark, prefix, kw, vw, count: [1u64, 1, 2, 3, 1 + t.below(40), 30_000][t.below(6)], fixed: t.below(2) == 0, uneven: t.below(2) == 0 && level == 0, gap: t.below(5) }
+    let vw = std.num.min(vw, PAGE - START - pad8(prefix) - kw - (if fixed { 0 } else { 10 + gap }))
+    Mix { mark, prefix, kw, vw, count: [1u64, 1, 2, 3, 1 + t.below(40), 30_000][t.below(6)], fixed, uneven: t.below(2) == 0 && level == 0, gap }
 }
 
 /// A tree made of odd pages, and what's in it. Its keys are only in order if nothing about it is wrong.
