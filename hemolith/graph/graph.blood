@@ -100,6 +100,9 @@ priv struct Plan {
 }
 
 /// Starts a question. It reads nothing until the first [[Walk.next]].
+///
+/// Sorting the pinned rows counts towards the limits, so this can fail with `WorkLimit` or
+/// `MemoryLimit`.
 pub fn Walk.new(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> Walk fails { Error } {
     if ask is .Paths { steps: 0 } { fail .NoSteps }
     new_walk(ask, move starts, move ends, limits) catch { stop => fail error_from(stop, .None) }
@@ -149,7 +152,8 @@ priv fn new_walk(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> 
     }
 }
 
-/// Sorts a pinned list and drops repeats. Returns whether any row will do, and the list.
+/// Sorts a pinned list and drops repeats, for one unit of work a row. Returns whether any row will
+/// do, and the list.
 priv fn tidy_pin(move pin: Pin, mut meter: Meter) -> (bool, Vec<u64>) fails { Stop } {
     match move pin {
         .Any => (true, []),
@@ -157,6 +161,7 @@ priv fn tidy_pin(move pin: Pin, mut meter: Meter) -> (bool, Vec<u64>) fails { St
             let bytes = std.num.max(rows.cap(), rows.len()).saturating_mul(8)
             if bytes > meter.memory_left || rows.len() > MOST_ITEMS { fail .MemoryLimit }
             count_bytes(mut meter, bytes)
+            spend(mut meter, rows.len())?
             rows.sort_unstable()
             rows.dedup()
             (false, move rows)

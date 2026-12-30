@@ -154,6 +154,7 @@ priv fn has_enough_links(mut l: Layers, mut kit: Kit, plan: Plan, steps: u64) ->
             for i in 0..kit.batch.rows.len() { let _ = add_to_layer(mut l, kit.batch.rows[i], mut kit.meter)? }
             if !more { break }
             after = .Some(kit.batch.links[kit.batch.links.len() - 1])
+            kit.room = std.num.min(kit.room * 4, MOST_ROOM)
         }
     }
     false

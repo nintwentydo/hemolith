@@ -71,6 +71,9 @@ page, and any detail for a person to read. `error.code()` then gives the source'
 code. To tell the two kinds of error apart, look for `SourceFailed`, because a
 source could use the same code as a walk.
 
+`Walk.new` can fail too. It pays for sorting the pinned rows, so a long list can hit
+`work_limit` or `memory_limit` before the walk begins.
+
 ## Order
 
 The order is fixed. Callers can rely on it.
@@ -120,16 +123,20 @@ The limits cover the whole walk, not each answer.
 **Work** is one unit for each link or row read, each row opened, and each step
 taken to put a route together or check for a dead end. Unusually long searches
 in the table of visited rows cost work too, so awkward row numbers can't slow a
-walk down for free. Sorting costs only one unit for each item sorted.
+walk down for free. Sorting costs only one unit for each item sorted. A pinned row
+costs one, and one more if it's on the far side.
 
 **Memory** is every byte held in the walk's buffers. The walk checks before a
 buffer grows, and counts the old and new copies together. Once the buffers are
 big enough, a walk allocates nothing.
 
-Two cases can use a lot of work for few answers:
+Three cases can use a lot of work for few answers:
 
 - `Paths` with both sides pinned can try many routes that fail because they'd
   use a link twice. Only the work limit stops this.
+- `Paths` with both sides pinned finds the rows for every step before it can tell
+  that no route fits. One example is an odd number of steps between two rows that
+  only even routes join.
 - `Cheapest` checks for a way out each time it follows a link that costs
   nothing. In a large group of rows joined by free links, each check can read
   the whole group.

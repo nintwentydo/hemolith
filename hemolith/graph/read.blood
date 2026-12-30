@@ -67,6 +67,7 @@ priv fn read_rows(mut kit: Kit, mut batch: RowBatch, way: Way, after: Option<u64
     }
     if batch.fault is .Some(stop) { fail stop }
     if more && batch.rows.len() == 0 { fail .BrokenSource }
+    spend(mut kit.meter, batch.rows.len())?
     more
 }
 

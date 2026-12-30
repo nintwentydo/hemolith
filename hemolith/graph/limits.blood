@@ -4,8 +4,9 @@ namespace hemolith.graph
 /// The most a walk may use, over all its answers together.
 @derive(Copy, Eq, Show)
 pub struct Limits {
-    /// One unit for each link read, each row opened, and each step taken while putting routes
-    /// together or checking for dead ends.
+    /// One unit for each link or row read, each row opened, and each step taken while putting
+    /// routes together or checking for dead ends. Each pinned row costs one to sort, and one more
+    /// if it's on the far side.
     pub work: u64,
     /// Bytes held in the walk's buffers.
     pub memory: u64,
