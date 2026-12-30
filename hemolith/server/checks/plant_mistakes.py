@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plants one mistake at a time in hemolith.server or hemolith.wire and checks that something notices.
+"""Plants one mistake at a time in hemolith.server, hemolith.wire or hemolith.access and checks that something notices.
 
 Each mistake goes into its own copy of the workspace, so nothing here changes your files. Next to each is
 the check that has to notice: Blood's own tests, attack.py or answers.py. It fails if:
@@ -25,8 +25,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
-S, W = "hemolith/server/", "hemolith/wire/"
+S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
 BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
+BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 
 
 def attack(words):
@@ -152,6 +153,16 @@ MISTAKES = [
     ("a total can be too small for one request", S + "settings.blood",
      "std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST", "1, LARGEST", BLOOD_SERVER),
     # Stopping
+    # Who may do what, looked at once
+    ("a dropped table's permissions still count", A,
+     "        if !is_table(table) { continue }\n", "", BLOOD_ALLOWED),
+    ("only one role counts for each table", A,
+     "            allowed = allowed | t.allowed\n", "", BLOOD_ALLOWED),
+    ("a permission in another database counts", A,
+     ".Table { database, table } if database == a.database =>", ".Table { table, .. } =>", BLOOD_ALLOWED),
+    ("being able to change rows isn't being able to change anything", A,
+     "let changes = ADD | CHANGE | DELETE | STRUCTURE", "let changes = STRUCTURE", BLOOD_ALLOWED),
+
     ("stopping doesn't wait for requests", S + "server.blood",
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
     ("stopping never ends a long request", S + "server.blood",
