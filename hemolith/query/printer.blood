@@ -60,14 +60,26 @@ priv fn put_statement(mut out: str, r: Request, statement: Statement) {
                 out.push(" ")
             }
             out.push("on ")
-            out.push(table.text)
-            out.push(" ")
-            put_names(mut out, fields)
+            put_indexed(mut out, table, fields)
         },
-        .DropIndex { name } => {
-            out.push("drop index ")
-            out.push(name.text)
+        .DropIndex(.Named(name)) => put_words(mut out, "drop index ", name),
+        .DropIndex(.On { table, fields }) => {
+            out.push("drop index on ")
+            put_indexed(mut out, table, fields)
         },
+        .CreateType { name, values } => {
+            put_words(mut out, "create type ", name)
+            out.push(" as ")
+            put_enum(mut out, values)
+        },
+        .AlterType { name, change } => {
+            put_words(mut out, "alter type ", name)
+            match change {
+                .Rename(to) => put_words(mut out, " rename to ", to),
+                .Value(value) => put_value_change(mut out, value),
+            }
+        },
+        .DropType { name } => put_words(mut out, "drop type ", name),
     }
 }
 

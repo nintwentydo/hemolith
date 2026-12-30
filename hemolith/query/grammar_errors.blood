@@ -649,7 +649,7 @@ priv fn no_schema(mut p: Parser, before: Name) -> Stop {
     let is_usual = (text == "public" || text == "dbo" || text == "main") && is_plain_name(last) && look(p, 2).kind != .Dot
     let end = if last.kind == .Word { last.end } else { peek(p).end }
     let fix: Option<str> = if is_usual { .Some(token_text(p, last).to_owned()) } else { .None }
-    stop(mut p, .NotSupported, Span { start: before.span.start, end }, "Hemolith has no schemas. Write the table's name by itself.", move fix)
+    stop(mut p, .NotSupported, Span { start: before.span.start, end }, "Hemolith has no schemas. Write the name by itself.", move fix)
 }
 
 /// A semicolon with nothing before it. Any more of them straight after it go too.
@@ -660,6 +660,16 @@ priv fn empty_statement(mut p: Parser) -> Stop {
     let span = joined(span_of(peek(p)), span_of(look(p, steps)))
     let message = if steps == 0 { "There's no statement before this semicolon. Take it out." } else { "There's no statement before these semicolons. Take them out." }
     stop(mut p, .EmptyStatement, span, message, .Some(""))
+}
+
+/// Something that doesn't change the structure, where only that can go.
+@cold
+priv fn not_structure(mut p: Parser) -> Stop {
+    let token = peek(p)
+    if token.kind == .Close { return extra_bracket(mut p) }
+    if misspelt(p, [.Create, .Alter, .Drop]) is .Some(word) { return misspelling(mut p, word) }
+    let text = shown(p, token)
+    stop(mut p, .NotStructure, span_of(token), "A structure only has create, alter and drop in it, not $text.", .None)
 }
 
 /// Something that isn't the start of a statement.

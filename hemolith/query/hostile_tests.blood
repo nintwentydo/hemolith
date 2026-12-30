@@ -81,7 +81,7 @@ test "hostile: one thing over and over" {
     let right = "${times("a + (", MAX_DEPTH - 1)}a${times(")", MAX_DEPTH - 1)}, "
     let runs = "${times("(a and b or ", MAX_DEPTH / 2 - 1)}a${times(")", MAX_DEPTH / 2 - 1)}, "
     let calls = "${times("list(a, b, ", MAX_DEPTH - 1)}a${times(" from T)", MAX_DEPTH - 1)}, "
-    let cases: [(str, str, str, str); 39] = [
+    let cases: [(str, str, str, str); 49] = [
         ("select a from T order by ", right, "a", "ok"),
         ("select a from T order by ", runs, "a", "ok"),
         ("select a from T order by ", calls, "a", "ok"),
@@ -121,6 +121,16 @@ test "hostile: one thing over and over" {
         ("select json '[", "[],", "[]]' from T", "ok"),
         ("select bytes '\\x", "00", "' from T", "ok"),
         ("select a from ", "[", "", "unexpected_character"),
+        ("", "drop index on T (a);", "", "ok"),
+        ("alter table T ", "drop check (a), ", "drop check (a)", "ok"),
+        ("alter table T ", "alter column a add value '', ", "add named by a", "ok"),
+        ("create table T (a S, ", "named by a, ", "b S)", "duplicate_name"),
+        ("create table T (a S", "(", "", "unknown_type"),
+        ("create table T (a S", "()", ")", "unknown_type"),
+        ("create table T (a ", "S ", ")", "expected"),
+        ("create index on T (", "a desc, ", "a)", "duplicate_name"),
+        ("create type S as enum (", "'a', ", "'a')", "duplicate_name"),
+        ("drop ", "type ", "", "expected"),
     ]
     for i in 0..cases.len() {
         let (start, unit, end, want) = cases[i]
@@ -130,7 +140,7 @@ test "hostile: one thing over and over" {
 
 test "hostile: thousands of different things" {
     // The names share a long front and differ at the end, which is the slowest to compare.
-    let cases: [(str, str, str, str, str); 13] = [
+    let cases: [(str, str, str, str, str); 20] = [
         ("select ", "c#", ", ", " from T", "ok"),
         ("select a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a from T", "duplicate_heading"),
         ("select ", "a + b * c + #", ", ", " from T", "ok"),
@@ -144,6 +154,13 @@ test "hostile: thousands of different things" {
         ("create table T (a references ", "T#", " | ", ")", "ok"),
         ("create table T (", "c# int check (a = #) default #", ", ", ")", "ok"),
         ("alter table T ", "add column c# int check (a = #) default #", ", ", "", "ok"),
+        ("create table T (", "c# S#", ", ", ", named by c0)", "ok"),
+        ("create table T (a S, ", "check (a = #), unique (a)", ", ", ")", "ok"),
+        ("create index on T (", "c# desc", ", ", ")", "ok"),
+        ("create index on T (a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a desc)", "duplicate_name"),
+        ("create type S as enum (", "'v#'", ", ", ")", "ok"),
+        ("alter table T drop unique (a, ", "c#", ", ", ")", "ok"),
+        ("", "alter type S# rename value 'a' to '#'", ";", "", "ok"),
     ]
     for i in 0..cases.len() {
         let (start, unit, between, end, want) = cases[i]

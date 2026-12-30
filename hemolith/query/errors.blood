@@ -57,6 +57,7 @@ pub enum Code {
     MissingWhere,
     NoFields,
     NotNeedsBrackets,
+    NotStructure,
     NotSupported,
     NullComparison,
     NumberOutOfRange,
@@ -106,6 +107,7 @@ pub fn Code.name(code: Code) -> str {
         .MissingWhere => "missing_where",
         .NoFields => "no_fields",
         .NotNeedsBrackets => "not_needs_brackets",
+        .NotStructure => "not_structure",
         .NotSupported => "not_supported",
         .NullComparison => "null_comparison",
         .NumberOutOfRange => "number_out_of_range",
@@ -216,10 +218,11 @@ priv fn shorten(source: str, from: u64, to: u64) -> str {
 }
 
 @cold
-priv fn too_long(source: [u8]) -> Error {
+priv fn too_long(source: [u8], most: u64) -> Error {
+    let advice = if most == MAX_TEXT_BYTES { "Pass values as $$parameters, or send several requests." } else { "Load it in several parts." }
     Error {
         code: .TooLong, start: 0, end: 0, line: 1, column: 1, text: "",
-        message: "This request is ${source.len()} bytes, and the most is ${MAX_TEXT_BYTES}. Pass values as $$parameters, or send several requests.",
+        message: "This request is ${source.len()} bytes, and the most is $most. $advice",
         correction: .None,
     }
 }
