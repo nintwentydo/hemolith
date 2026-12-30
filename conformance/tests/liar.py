@@ -88,7 +88,7 @@ LIES = {
     "text-for-numbers": cells(lambda v: str(v) if type(v) is int else v),
     "fractions-for-ints": cells(lambda v: float(v) if type(v) is int else v),
     "lose-decimal-places": cells(lambda v: v.rstrip("0").rstrip(".") if isinstance(v, str) and "." in v else v),
-    "bare-value-for-a-list": change_rows(lambda rows: [[c[0] if isinstance(c, list) else c for c in r] for r in rows]),
+    "bare-value-for-a-list": change_rows(lambda rows: [[c[0] if isinstance(c, list) and c else c for c in r] for r in rows]),
     "rename-a-column": columns(lambda name, kind: [name.upper(), kind]),
     "wrong-type": columns(lambda name, kind: [name, "text"]),
     "wrong-code": edit("error", lambda e: {**e, "code": "syntax"}),

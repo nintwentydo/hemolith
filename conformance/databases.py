@@ -109,7 +109,7 @@ class SQLite:
             for table in tables.values():
                 columns = [("id", "text")] + [c for n, k in table.fields.items() for c in columns_of(n, k)]
                 db.execute(f"create table {quoted(table.name)} ("
-                           + ", ".join(f'"{n}" {self.types.get(k, "text")}' for n, k in columns) + ")")
+                           + ", ".join(f'"{n}" {self.types.get(k, "text")}' for n, k in columns) + ', primary key ("id"))')
                 for row in rows.get(table.name, ()):
                     values = [row["id"]] + [v for n, k in table.fields.items() for v in self.saved(row.get(n), k)]
                     db.execute(f"insert into {quoted(table.name)} values ({', '.join('?' * len(values))})", values)
@@ -177,7 +177,7 @@ class Postgres:
         if docker("inspect", CONTAINER).returncode:
             made = docker("run", "-d", "--rm", "--name", CONTAINER, "--network", "none", "--memory", "1g",
                           "-e", f"POSTGRES_PASSWORD={secrets.token_hex(16)}", IMAGE, "-c", "fsync=off")
-            if made.returncode:
+            if made.returncode and docker("inspect", CONTAINER).returncode:     # Another run might have just started it.
                 raise SqlError(f"Postgres didn't start. {made.stderr.strip()}")
         for _ in range(300):
             # The first server only sets things up, and it listens on a socket. The real one listens on TCP.
@@ -209,9 +209,12 @@ class Postgres:
         if failed == "true":
             raise SqlError(why)
         rows = list(csv.reader(io.StringIO("".join(found)[:-1])))
-        return [[None if v == self.null else v for v in row] for row in rows[1:]] if rows else None
+        # psql writes a lone empty text as a blank line.
+        return [[None if v == self.null else v for v in row or [""]] for row in rows[1:]] if rows else None
 
     def load(self, key, tables, rows):
+        if any("\0" in v for table in rows.values() for row in table for v in row.values() if isinstance(v, str)):
+            raise SqlError("Postgres can't hold text with a NUL in it.")
         if key not in self.loaded:
             self.loaded[key] = f"d{len(self.loaded) + 1}_{secrets.token_hex(3)}"
             self.send(f"create schema {self.loaded[key]}")
@@ -219,7 +222,8 @@ class Postgres:
             for table in tables.values():
                 columns = [("id", "text")] + [c for n, k in table.fields.items() for c in columns_of(n, k)]
                 self.send(f"create table {quoted(table.name)} ("
-                          + ", ".join(f'"{n}" {self.types.get(k, self.types["text"])}' for n, k in columns) + ")")
+                          + ", ".join(f'"{n}" {self.types.get(k, self.types["text"])}' for n, k in columns)
+                          + ', primary key ("id"))')
                 values = [", ".join([self.literal(row["id"])] + [self.literal(v) for n, k in table.fields.items()
                                                                  for v in self.saved(row.get(n), k)])
                           for row in rows.get(table.name, ())]
@@ -238,8 +242,6 @@ class Postgres:
         if value is None:
             return "null"
         if isinstance(value, str):
-            if "\0" in value:
-                raise SqlError("Postgres can't hold text with a NUL in it.")
             return "'" + value.replace("'", "''") + "'"
         return f"'{value!r}'" if isinstance(value, float) else str(value).lower()
 
@@ -273,6 +275,19 @@ class Number(str):
     """A JSON number with a point, kept as text so nothing rounds it."""
 
 
+def plain(value):
+    """JSON that was inside a list, with its numbers back to normal."""
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    return float(value) if isinstance(value, Number) else value
+
+
+def decode_item(type, raw):
+    return plain(raw) if type == "json" else decode(type, raw)
+
+
 def decode(type, raw):
     name, items = split_type(type)
     if raw is None:
@@ -285,8 +300,8 @@ def decode(type, raw):
         if not isinstance(raw, list):
             return raw
         if len(items) == 1:
-            return [decode(items[0], v) for v in raw]
-        return [[decode(k, v) for k, v in zip(items, r)] if isinstance(r, list) and len(r) == len(items) else r
+            return [decode_item(items[0], v) for v in raw]
+        return [[decode_item(k, v) for k, v in zip(items, r)] if isinstance(r, list) and len(r) == len(items) else r
                 for r in raw]
     if name == "int":
         if isinstance(raw, str) and re.fullmatch(r"-?\d+", raw):
