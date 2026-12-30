@@ -97,6 +97,7 @@ priv fn sort_backs(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut kit: Kit
     scratch.clear()
     let at = head
     while at != NONE {
+        keep_going(mut kit)?
         let back = n.backs[at.to_u64()]
         make_room(mut kit.meter, mut scratch, 1)?
         scratch.push(back)
@@ -109,6 +110,7 @@ priv fn sort_backs(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut kit: Kit
     }?
     at = head
     for i in 0..scratch.len() {
+        keep_going(mut kit)?
         n.backs[at.to_u64()].link = scratch[i].link
         n.backs[at.to_u64()].toward = scratch[i].toward
         at = n.backs[at.to_u64()].next
