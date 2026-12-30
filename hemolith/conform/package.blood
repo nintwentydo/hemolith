@@ -1,0 +1,12 @@
+Package {
+    name: "hemolith.conform"
+    entry: "hemolith.conform.main"
+    caps: [.Stdio, .Env, .Clock, .Random]
+    deps: [
+        Dep { name: "hemolith.value", caps: [] },
+        Dep { name: "hemolith.schema", caps: [] },
+        Dep { name: "hemolith.query", caps: [] },
+        Dep { name: "hemolith.run", caps: [] },
+        Dep { name: "decimal", source: .Blood, caps: [] },
+    ]
+}

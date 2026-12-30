@@ -39,35 +39,14 @@ test "cases: trees" {
     }
 }
 
-/// Puts a correction in, if it says exactly what to write, and says what's wrong with it. The result
-/// has to be a request Hemolith reads, or one with a different problem or one further on.
+/// Puts a correction in, if it says exactly what to write, and says what's wrong if the request still
+/// can't be read.
 priv fn misleads(text: str, e: Error) -> Option<str> {
-    let .Some(next) = after_fix(text, e) else { return .None }
-    // In `a < b = c = d`, the bracket that goes around `a < b` is the start of the next mistake too.
-    let is_next_chain = e.code == .ComparisonChain && next.end > e.start + (e.correction ?? "").len()
-    // A mistake in the letters and signs is found before one in the grammar that comes earlier, and
-    // these two codes cover many unlike things.
-    let is_another = next.message != e.message && (next.end <= e.start || e.code is .NotSupported | .BadFunctionUse)
-    if next.code == e.code && next.start <= e.start && !is_next_chain && !is_another { .Some("still has ${next.code.name()} at ${next.start}: $next") } else { .None }
-}
-
-/// The same, for a request that makes sense apart from the one mistake. What was put in has to be
-/// right for where it is, so the next problem can't be in the middle of it.
-priv fn still_wrong(text: str, e: Error) -> Option<str> {
-    if misleads(text, e) is .Some(why) { return .Some(why) }
-    let .Some(next) = after_fix(text, e) else { return .None }
-    let inside = next.start >= e.start && next.start < e.start + (e.correction ?? "").len()
-    if inside { .Some("has ${next.code.name()} at ${next.start}: $next") } else { .None }
-}
-
-/// What's wrong once the correction is in, if anything is and it isn't just that more has to follow.
-priv fn after_fix(text: str, e: Error) -> Option<Error> {
     let .Some(fix) = e.correction else { return .None }
     if fix.contains("...") { return .None }
     let mended = "${text[..e.start]}$fix${text[e.end..]}"
     assert mended != text
-    let .Err(next) = try hemolith.query.parse(mended) else { return .None }
-    if next.message.contains("stops after") { .None } else { .Some(next) }
+    if (try hemolith.query.parse(mended)) is .Err(next) { .Some("still has ${next.code.name()} at ${next.start}: $next") } else { .None }
 }
 
 test "cases: errors" {
@@ -90,7 +69,7 @@ test "cases: errors" {
                 got = "${e.code.name()} at ${e.start} to ${e.end}, column ${e.column}, «${e.text}», fix «$fix»"
                 // A row can also give some of the message, where that's all that tells two mistakes apart.
                 if line.len() > 3 && !e.message.contains(line[3]) { wrong.push("\n$text\n  the message has no «${line[3]}»: ${e.message}") }
-                if still_wrong(text, e) is .Some(why) { wrong.push("\n$text\n  the correction is wrong: $why") }
+                if misleads(text, e) is .Some(why) { wrong.push("\n$text\n  the correction is wrong: $why") }
             }
             if got != want { wrong.push("\n$text\n  want $want\n  got  $got") }
             checked += 1

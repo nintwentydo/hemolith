@@ -155,6 +155,60 @@ test "a bad list of rows is an error" {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum Edge {
+    /// Gives the largest number twice in one batch.
+    TopTwice,
+    /// Says there's more after the largest number, and starts again from the first one.
+    GoesRound,
+    /// Gives a negative cost, then a missing one, then a link out of order.
+    ManyFaults,
+}
+
+/// Goes wrong around the largest number, or in several ways at once.
+priv layer Links.OnEdge(edge: Edge, in_rows: bool): Links {
+    fn both_ways() -> bool { false }
+
+    fn links(_row: u64, _way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { SourceError } {
+        if edge == .ManyFaults {
+            batch.add_cost(3, 1, .Some(1))
+            batch.add_cost(41, 1, .Some(-1))
+            batch.add_cost(42, 1, .None)
+            batch.add_cost(2, 1, .Some(1))
+            return false
+        }
+        if in_rows { return false }
+        let is_start = after is .None || after == Option.Some(std.u64.MAX)
+        if is_start { batch.add_cost(3, 1, .Some(1)) }
+        if batch.room() > 0 { batch.add_cost(std.u64.MAX, 2, .Some(1)) }
+        if edge == .TopTwice { batch.add_cost(std.u64.MAX, 2, .Some(1)) }
+        edge == .GoesRound
+    }
+
+    fn rows(_way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { SourceError } {
+        let is_start = after is .None || after == Option.Some(std.u64.MAX)
+        if is_start { batch.add(1) }
+        if batch.room() > 0 && in_rows { batch.add(std.u64.MAX) }
+        if edge == .TopTwice && in_rows { batch.add(std.u64.MAX) }
+        edge == .GoesRound && in_rows
+    }
+}
+
+test "nothing can come after the largest number, and the first fault is the one reported" {
+    let modest = Limits { work: 50_000, memory: 10_000_000 }
+    for ask in RANDOM_KINDS {
+        for edge in [Edge.TopTwice, .GoesRound] {
+            for in_rows in [false, true] {
+                let run = provide { Links.OnEdge(edge, in_rows) } { walk_within(ask, [], [], modest, MOST_ROOM) }
+                assert run.error == Option.Some(Error.BrokenSource)
+            }
+        }
+        let run = provide { Links.OnEdge(.ManyFaults, false) } { walk_within(ask, [], [], modest, MOST_ROOM) }
+        // Only `Cheapest` looks at costs. To the others, the first fault is the link out of order.
+        assert run.error == Option.Some(if ask == .Cheapest { Error.NegativeCost { link: 41 } } else { .BrokenSource })
+    }
+}
+
 /// Gives a different answer every time it's asked, without breaking the rules for one batch.
 priv layer Links.Fickle(seed: u64, two_way: bool): Links {
     fn both_ways() -> bool { two_way }

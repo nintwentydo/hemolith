@@ -96,6 +96,25 @@ test "power: Blood's own simulator agrees" (seed: u64) {
     }
 }
 
+test "power: making a log either works or leaves no root" {
+    for power in 1u64..12 {
+        for mix in 0u64..32 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let a = new_app(1)
+                blank_root()?
+                Drive.set_faults(Faults { power })
+                let made: Option<()> = try create("/db", small()) { m => app_root(a, m)? }
+                Drive.cut(mix)
+                // Two files, each with a write and a flush, then the root's write and flush.
+                assert made.is_some() == (power > 6)
+                let there: Option<Root> = try newest_root()
+                if there.is_some() { comes_back(mut a)? }
+                assert there.is_some() || made.is_none()
+            }
+        }
+    }
+}
+
 /// Two notes in a row, because the root became safe after the first. Neither is flushed, so the next block can't say they're safe.
 test "power: a note that was never flushed can go missing" {
     for mix in 0u64..64 {

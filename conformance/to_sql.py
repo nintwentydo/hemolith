@@ -88,6 +88,11 @@ def shape(tree):
     return tuple(map(shape, tree)) if isinstance(tree, tuple) else tree
 
 
+def without_zeros(digits):
+    """Python can't read more than 4,300 digits, and it counts the zeros in front."""
+    return re.sub(r"^(-?)0+(?=\d)", r"\1", digits)
+
+
 class Translator:
     def __init__(self, tables, params, dialect, even_floats=False, big_costs=False):
         """`even_floats` says every float adds up exactly, so the order can't matter. `big_costs` says a route's
@@ -140,7 +145,9 @@ class Translator:
 
     def number(self, digits):
         """A number written in the request, or one that travelled as text."""
-        digits = re.sub(r"^(-?)0+(?=\d)", r"\1", digits)       # Python counts leading zeros as digits, and it has a limit.
+        if "e" in digits.lower():
+            return self.float(float(digits))
+        digits = without_zeros(digits)
         whole, _, part = digits.partition(".")
         if not part:
             return self.literal(int(digits))
@@ -296,6 +303,12 @@ class Translator:
                 return key
         match tree:
             case t.Literal():
+                if tree.kind in t.TYPED:
+                    if tree.kind == "json":
+                        return Sql(self.text(json.dumps(json.loads(tree.value))) + self.pick("", "::json"), "json")
+                    if tree.kind == "uuid":     # It takes the type of the ID or reference it meets, like plain text.
+                        return self.literal(tree.value, soft="quoted")
+                    return self.typed_text(tree.value, Sql("", tree.kind))
                 return self.number(tree.value) if tree.kind == "number" else self.literal(tree.value, soft="quoted")
             case t.Param():
                 return self.param(tree.name)
@@ -608,7 +621,7 @@ class Translator:
 
     def count_of(self, tree):
         value = tree.value if isinstance(tree, t.Literal) else self.params[tree.name]
-        return int(value.lstrip("0") or 0) if isinstance(value, str) else value
+        return int(without_zeros(value)) if isinstance(value, str) else value
 
     # Graph sources, as a recursive query that carries each route as text
 

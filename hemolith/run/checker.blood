@@ -9,7 +9,11 @@ priv struct Asked {
     priv request: view hemolith.query.Request,
     /// What was parsed, for repeating someone's own words back to them.
     priv text: [u8],
-    priv schema: view hemolith.schema.Schema,
+    /// The whole structure. Only `sight.blood` looks for tables in it, because of what's hidden.
+    priv everything: view hemolith.schema.Schema,
+    /// The tables that the login behind the request can't use at all. Usually there are none.
+    priv hidden: [u32],
+    priv may_restructure: bool,
     priv params: view Params,
     /// The moment of the request, in microseconds.
     priv now: i64,
@@ -30,6 +34,8 @@ priv struct Checker {
     /// row that's gone, or that isn't there yet.
     priv changed: bool,
     priv needs: Vec<Need>,
+    /// Tables that a refusal could be about once it runs.
+    priv named: Vec<u32>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
@@ -94,6 +100,7 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         in_rule: false,
         changed: false,
         needs: [],
+        named: [],
         problem: .None,
         shortcuts,
     }
@@ -126,6 +133,9 @@ priv fn need(mut c: Checker, action: Action, table: u32) {
     for i in 0..c.needs.len() { if c.needs[i].action == action && c.needs[i].table == table { return } }
     c.needs.push(Need { action, table })
 }
+
+/// Notes that a refusal could name this table, or a row of it, once the request runs.
+priv fn might_name(mut c: Checker, table: u32) { if !c.named.contains(table) { c.named.push(table) } }
 
 // --- Building the plan ---
 
@@ -195,7 +205,9 @@ priv fn hold_bytes(mut h: Held, bytes: [u8]) -> Stretch {
 /// The field of a table as the plan knows it.
 priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 {
     for i in 0..c.plan.fields.len() {
-        if c.plan.fields[i].slot == f.slot && c.plan.fields[i].table == table { return i.to_u32() }
+        let known: view PlanField = c.plan.fields[i]
+        // An earlier step of the request could have changed its type.
+        if known.slot == f.slot && known.table == table && known.kind == f.kind { return i.to_u32() }
     }
     let before = add_constant(mut c, f.before)
     c.plan.fields.push(PlanField { table, slot: f.slot, kind: f.kind.clone(), before })
@@ -242,7 +254,7 @@ priv fn a_kind(q: Asked, t: Type) -> str {
 }
 
 priv fn table_list(q: Asked, tables: [u32]) -> str {
-    let names: Vec<str> = [table_name(q.schema, t) for t in tables]
+    let names: Vec<str> = [seen_name(q, t) for t in tables]
     std.text.join(names, " or ")
 }
 

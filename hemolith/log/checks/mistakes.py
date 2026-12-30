@@ -26,6 +26,7 @@ JOBS = 3
 TIMEOUT = 25
 
 LOG, OPEN, BLOCK, RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
+LETS_GO = '    open_gate(log.state.with { mut s => result(mut s); s.busy = false; s.now.share() })\n'
 FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 WRITE = 'if note || !t.records.is_empty() { put(fd, t.header.index * BLOCK, build_blocks(t.header, t.records.view_of()).view_of())? }'
 GROWN = '        std.sys.Fs.sync(fd, .Stable)?\n        Option<std.sys.IoError>.None\n    } catch { e => .Some(e) }'
@@ -69,8 +70,13 @@ MISTAKES = [
     ('a waiter is told by the flush before its own', 'threads', [(LOG, 's.safe = t.last', 's.safe = s.last')]),
     ("doesn't check for a stop after a flush", 'ordinary', [
         (LOG, 'let step = log.state.with { mut s => if s.stopped {', 'let step = log.state.with { mut s => if s.stopped && s.safe < s.last {')]),
-    ('counts a failed flush as saved', 'errors', [(LOG, 'if failed.is_some() { stop(log, failed) }\n    log.state.with { mut s =>\n        // If', 'log.state.with { mut s =>\n        // If')]),
-    ("the next leader isn't woken", 'threads', [(LOG, 'open_gate(log.state.with { mut s => s.busy = false; s.now.share() })', 'std.sync.Shared.release(log.state.with { mut s => s.busy = false; s.now.share() })')]),
+    ('counts a failed flush as saved', 'errors', [(LOG, '    if failed.is_some() { stop(log, failed) }\n', '')]),
+    ('lets somebody else have a turn before it stops', 'threads', [
+        (LOG, '    if failed.is_some() { stop(log, failed) }\n', ''),
+        (LOG, LETS_GO, LETS_GO + '    if failed.is_some() { stop(log, failed) }\n')]),
+    ("lets somebody else have a turn before it says what its own did", 'threads', [
+        (LOG, LETS_GO, '    open_gate(log.state.with { mut s => s.busy = false; s.now.share() })\n    log.state.with { mut s => result(mut s) }\n')]),
+    ("the next leader isn't woken", 'threads', [(LOG, LETS_GO, LETS_GO.replace('open_gate(', 'std.sync.Shared.release('))]),
     ('nobody leads after the first turn', 'threads', [(LOG, '    s.busy = true\n    s.led = false\n', '    s.busy = true\n')]),
     ('a stop wakes only some of the callers', 'threads', [(LOG, '    open_gate(move now)\n    open_gate(move next)\n', '    open_gate(move now)\n    std.sync.Shared.release(move next)\n')]),
     ("a leader who doesn't need the turn says nothing", 'threads', [(LOG, '    defer { if first { pass_on(log) } }\n', '')]),
@@ -94,7 +100,7 @@ MISTAKES = [
     ("growing a file isn't flushed", 'errors', [(LOG, GROWN, '        if full { std.sys.Fs.sync(fd, .Stable)? }\n' + GROWN.split('\n', 1)[1])]),
     ("growing a file doesn't flush its size", 'errors', [(LOG, GROWN, GROWN.replace('.Stable', '.Ordered'))]),
     ("getting a file's old size back isn't flushed", 'errors', [(LOG, GROWN, '        if !full { std.sys.Fs.sync(fd, .Stable)? }\n' + GROWN.split('\n', 1)[1])]),
-    ("carries on when it can't get a file's old size back", 'errors', [(LOG, '    !full || failed.is_some()\n', '    !full\n')]),
+    ("says the disk is full when the log has stopped", 'errors', [(LOG, '&& !is_stopped(log) { fail Error.DiskFull }', '{ fail Error.DiskFull }')]),
     ("opening doesn't flush the size of the root's file", 'errors', [(OPEN, 'std.sys.Fs.sync(files.log1, .Stable)?', 'std.sys.Fs.sync(files.log1, .Ordered)?')]),
     ("opening doesn't flush the size of the other file", 'errors', [(OPEN, 'std.sys.Fs.sync(files.log0, .Stable)?', 'std.sys.Fs.sync(files.log0, .Ordered)?')]),
     ('flushes the Linux way everywhere', 'ordinary', [(LOG, '{ if linux { .Ordered } else { .Stable } }', '{ if linux { .Ordered } else { .Ordered } }')]),
@@ -119,6 +125,10 @@ MISTAKES = [
     # What opening checks.
     ('always says the newest root is proven', 'ordinary', [(OPEN, '-> bool { o.root_proven }', '-> bool { true }')]),
     ('never says the newest root is proven', 'ordinary', [(OPEN, '-> bool { o.root_proven }', '-> bool { false }')]),
+    ("only looks for the newest root in one of the files", 'damage', [(OPEN, 'mark.generation + 1, mark.generation, mut after, mut root_proven)?', 'mark.generation + 1, mark.generation, mut after, mut ignored)?'), (OPEN, '    let after = new_joiner(joiner.last, false)\n', '    let after = new_joiner(joiner.last, false)\n    let ignored = false\n')]),
+    ('makes the first root before the files', 'power', [
+        (OPEN, '    make_safe(Mark { generation: 1, number: 0 })?\n', ''),
+        (OPEN, '    for name in ["log0", "log1"] {\n', '    make_safe(Mark { generation: 1, number: 0 })?\n    for name in ["log0", "log1"] {\n')]),
     ("doesn't check the magic number", 'damage', [(BLOCK, '    if std.bytes.load_u32_le(block, 4) != MAGIC { return .NotWhole }\n', '')]),
     ("doesn't check a block's place", 'damage', [(OPEN, 'h.index == index && ', '')]),
     ("takes a generation that can't have begun", 'damage', [(OPEN, ' && h.generation <= newest_root + 1', '')]),

@@ -12,15 +12,13 @@ priv fn many_shapes() -> Vec<hemolith.schema.Change> {
     [
         new_table("A", [int_field("n"), text_field("t"), ref_field("up", ["A"], .Cascade), text_field("body")], [["n"]], .None),
         new_table("B", [int_field("k"), ref_field("a", ["A"], .Restrict)], [["k", "a"]], .None),
-        new_table("Pair", [need(ref_field("a", ["A"], .Cascade)), need(ref_field("b", ["A"], .Restrict)), int_field("w")], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
-        new_table("Arrow", [need(ref_field("start", ["B"], .Cascade)), need(ref_field("end", ["A"], .Cascade))], [], .Some(.From { start: "start", end: "end" })),
+        new_table("Pair", [end_field("a", "A", .Cascade), end_field("b", "A", .Restrict), int_field("w")], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+        new_table("Arrow", [end_field("start", "B", .Cascade), end_field("end", "A", .Cascade)], [], .Some(.From { start: "start", end: "end" })),
         new_table("Mixed", [ref_field("x", ["A", "B"], .SetNull), ref_field("y", ["B"], .SetNull), text_field("t"), int_field("k")], [["t", "k"]], .None),
         new_index("Mixed", ["k", "-t"]),
         new_index("A", ["-t", "n"]),
     ]
 }
-
-priv fn need(move f: hemolith.schema.NewField) -> hemolith.schema.NewField { hemolith.schema.NewField { optional: false, ..f } }
 
 /// A row that this test put in, whether or not it's still there.
 @derive(Copy)

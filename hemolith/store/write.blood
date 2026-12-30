@@ -185,6 +185,7 @@ priv fn check_size(w: Write, s: Session) fails { Error } {
 pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Room) needs { std.sys.Fs } fails { Error } {
     let Write { store, inner, base, .. } = move w
     if store != s.store.id { fail Error.OtherDatabase }
+    if time == NO_TIME { s.store.turn.release(1); fail Error.NotATime }
     let done = try hand_in(s, move inner, base, time, record, room)
     s.wait_for(done?)?
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.

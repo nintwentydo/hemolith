@@ -27,7 +27,7 @@ priv layer ToyTables: Rows, Changes {
     fn links(_index: u32, _target: RowAt, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
     fn targets(_index: u32, _table: u32, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { false }
 
-    fn begin(_structure: u64) fails { ChangeError } { }
+    fn begin(_structure: StructureId) fails { ChangeError } { }
     fn insert(_table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
         let number: u64 = 0
         std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t =>
@@ -64,7 +64,7 @@ priv fn count_rows(room: u64) -> (u64, u64) needs { Rows } fails { ReadError } {
 
 test "one layer gives both services, and reads see changes" {
     provide { ToyTables } {
-        Changes.begin(1)?
+        Changes.begin(Structure.unknown().id)?
         for i in 0u8..5 { let _ = Changes.insert(1, .None, [i, i])? }
         assert count_rows(2)? == (5u64, 3u64)
         assert count_rows(5)? == (5u64, 1u64)

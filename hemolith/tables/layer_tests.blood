@@ -1,0 +1,237 @@
+/// How requests begin and end, and what the structure they were checked against has to do with it.
+namespace hemolith.tables
+
+/// Restructures in a request that's open, and gives the structure that the request has then.
+priv fn restructure_here(changes: [hemolith.schema.Change]) -> hemolith.run.Structure needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let known = hemolith.run.Structure.unknown()
+    hemolith.run.Rows.structure(mut known)?
+    let applied = hemolith.schema.apply(known.schema, changes, 777)?
+    hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+    hemolith.run.Rows.structure(mut known)?
+    known
+}
+
+test "layer: a structure number is never used twice, and a database with a gap in them opens again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let before: Vec<(u64, u64, u64)> = []
+        for round in 0u64..2 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            // This only comes from the log if nothing was tidied away. It's the same bytes either way.
+            if round > 0 { assert fingerprint(mut s)? == before }
+            let undone = hemolith.run.Structure.unknown()
+            {
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    undone = restructure_here([new_table("Undone$round", [int_field("n")], [], .None)])?
+                    assert undone.id.number == m.structure().number + 1
+                    hemolith.run.Changes.undo()
+                }
+            }
+            restructure_now(mut s, [new_table("Kept$round", [int_field("n")], [], .None)])?
+            let m = s.start()?
+            defer m.close()
+            assert m.structure().number == undone.id.number + 1
+            assert m.schema().table_named("Kept$round").is_some() && m.schema().table_named("Undone$round").is_none()
+            provide { Tables.Stored(m) } {
+                assert (try hemolith.run.Changes.begin(undone.id)) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
+                begin_now()?
+                let _ = put_row(m.schema(), "Kept$round", 1, [])?
+                save_it()?
+            }
+            {
+                let again = db.open_session()?
+                defer again.close()
+                check_all_is_well(mut again)?
+                before = fingerprint(mut again)?
+            }
+        }
+    }
+}
+
+test "layer: a request has to be checked against the newest structure of the same database" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let (s, other) = (db.open_session()?, db.open_session()?)
+        defer s.close()
+        defer other.close()
+        let known = hemolith.run.Structure.unknown()
+        {
+            let m = s.start()?
+            defer m.close()
+            // Somebody else changes the structure while this moment is open.
+            restructure_now(mut other, [new_table("U", [int_field("n")], [], .None)])?
+            let newer = other.start()?
+            defer newer.close()
+            provide { Tables.Stored(m) } {
+                hemolith.run.Rows.structure(mut known)?
+                assert known.schema.table_named("U").is_none()
+                assert (try hemolith.run.Changes.begin(known.id)) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
+                // Nothing was begun, so nothing else works.
+                assert (try put_row(known.schema, "T", 1, [])) == Result<u64, hemolith.run.ChangeError>.Err(refused("not_begun", 0))
+                // The same number from another database, or from another time that this one was open.
+                let id = newer.structure()
+                assert (try hemolith.run.Changes.begin(hemolith.run.StructureId { opened: uid(1), number: id.number })) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged)
+                // A request that was checked against the newest one works, even though this moment is older.
+                hemolith.run.Changes.begin(id)?
+                hemolith.run.Rows.structure(mut known)?
+                assert known.id == id && known.schema.table_named("U").is_some()
+                let _ = put_row(known.schema, "U", 1, [("n", .Int(3))])?
+                assert rows_text(known.schema, "U")? == ["1 n=3"]
+                save_it()?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
+
+test "layer: calls in the wrong order are refused, and a request that's left open is undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let not_begun = Result<(), hemolith.run.ChangeError>.Err(refused("not_begun", 0))
+            provide { Tables.Stored(m) } {
+                assert (try save_it()) == not_begun
+                assert (try change_it(schema, "T", 1, [])) == not_begun
+                hemolith.run.Changes.undo()
+                begin_now()?
+                assert (try begin_now()) == Result<(), hemolith.run.ChangeError>.Err(refused("already_begun", 0))
+                let _ = put_row(schema, "T", 1, [])?
+                // That's a session with a request open, so another layer over it has to wait its turn.
+                let second = provide { Tables.Stored(m) } { (try begin_now(), try hemolith.run.Rows.scan(1, .None, mut hemolith.run.RowBatch.new())) }
+                assert second.0 is .Err(.Failed(e)) && e.code == "busy"
+                assert second.1 is .Err(f) && f.code == "busy"
+                // It never had its turn, so it can't have ended this one.
+                save_it()?
+                assert (try save_it()) == not_begun
+                assert (try rows_text(schema, "T")) == Result<Vec<str>, hemolith.run.ReadError>.Err(fault("request_over", 0))
+                hemolith.run.Changes.undo()
+                assert (try rows_text(schema, "T")).is_err()
+                begin_now()?
+                // Its own row is there, although the moment is older than that.
+                assert rows_text(schema, "T")? == ["1 n=-"]
+                let _ = put_row(schema, "T", 2, [])?
+                // Left open.
+            }
+        }
+        {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                assert rows_text(m.schema(), "T")? == ["1 n=-"]
+                begin_now()?
+                // A request that changes nothing saves nothing.
+                let logged = m.snapshot.logged()
+                save_it()?
+                let n = m.s.inner.read()?
+                defer n.close()
+                assert n.logged() == logged
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
+
+test "layer: nothing a caller passes in makes it trap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [["n"]], .None),
+            new_table("Knows", [end_field("a", "P", .Cascade), end_field("b", "P", .Restrict)], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+            new_table("Any", [ref_field("to", ["P", "Any"], .SetNull)], [], .None),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            let index = schema.tables()[0].uniques[0].number
+            let row = row_of(schema, "P", [])?
+            let rows = hemolith.run.RowBatch.new()
+            let numbers = hemolith.run.NumberBatch.new()
+            let place = hemolith.run.Place {}
+            let cleared: Vec<hemolith.run.RowAt> = []
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(schema, "P", 1, [])?
+                for link in [index_of(schema, "Knows", "a"), index_of(schema, "Any", "to")] {
+                    for n in [0u64, 1, 2, MOST_ROWS, MOST_ROWS + 1, std.u64.MAX - 1, std.u64.MAX] {
+                        rows.reset(5, 5)
+                        numbers.reset(5)
+                        hemolith.run.Rows.get(p, [n], mut rows)?
+                        let _ = hemolith.run.Rows.scan(p, .Some(n), mut rows)?
+                        let _ = hemolith.run.Rows.links(link, hemolith.run.RowAt { table: p, number: n }, .Some(n), mut numbers)?
+                        let _ = hemolith.run.Rows.targets(link, p, .Some(n), mut numbers)?
+                        place.bytes = [1, 2, 3]
+                        assert (try hemolith.run.Rows.range(index, everything(), true, mut place, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(fault("bad_place", 0))
+                        for backwards in [false, true] {
+                            place.bytes = Vec.filled<u8>(n % 40 + 8, 0xff)
+                            let _ = hemolith.run.Rows.range(index, hemolith.run.KeyRange { from: [0xff, 0xff], to: .Some([0]) }, backwards, mut place, mut numbers)?
+                        }
+                    }
+                    for t in [0u32, 99, std.u32.MAX, index, link] {
+                        assert (try hemolith.run.Rows.scan(t, .None, mut rows)).is_err()
+                        assert (try hemolith.run.Rows.get(t, [1], mut rows)).is_err()
+                        assert (try hemolith.run.Rows.find(t, [uid(1)], mut rows)).is_err()
+                        assert (try hemolith.run.Rows.number_of(t, uid(1))).is_err()
+                        assert (try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: t, number: 1 }, .None, mut numbers)).is_err()
+                        assert (try hemolith.run.Rows.targets(link, t, .None, mut numbers)).is_err()
+                        assert hemolith.run.Rows.highest(t).is_none()
+                    }
+                }
+                for i in [0u32, 99, std.u32.MAX, p] {
+                    assert (try hemolith.run.Rows.range(i, everything(), false, mut place, mut numbers)).is_err()
+                    assert (try hemolith.run.Rows.links(i, hemolith.run.RowAt { table: p, number: 1 }, .None, mut numbers)).is_err()
+                    assert (try hemolith.run.Rows.targets(i, p, .None, mut numbers)).is_err()
+                }
+                save_it()?
+                // The number of a row there never was, or of one that's gone, is skipped.
+                begin_now()?
+                hemolith.run.Changes.delete(p, [0, 5, std.u64.MAX, 1, 1], 1, mut cleared)?
+                hemolith.run.Changes.undo()
+                for t in [0u32, 99, index] {
+                    for way in 0..3u64 {
+                        begin_now()?
+                        let worked = match way { 0 => (try hemolith.run.Changes.insert(t, .None, row)).is_ok(), 1 => (try hemolith.run.Changes.update(t, 1, row)).is_ok(), _ => (try hemolith.run.Changes.delete(t, [1], 9, mut cleared)).is_ok() }
+                        assert !worked
+                        hemolith.run.Changes.undo()
+                    }
+                }
+                let junk: Vec<Vec<u8>> = [[], [0], [1, 2, 3], [255, 255, 255, 255, 255, 255]]
+                for bytes in junk {
+                    for way in 0..2u64 {
+                        begin_now()?
+                        let worked = if way == 0 { (try hemolith.run.Changes.insert(p, .None, bytes)).is_ok() } else { (try hemolith.run.Changes.update(p, 1, bytes)).is_ok() }
+                        assert !worked
+                        hemolith.run.Changes.undo()
+                    }
+                }
+                for id in [std.Uuid.nil(), std.Uuid { hi: std.u64.MAX, lo: std.u64.MAX }] {
+                    begin_now()?
+                    assert (try hemolith.run.Changes.insert(p, .Some(id), row)).is_err()
+                    hemolith.run.Changes.undo()
+                }
+                for n in [0u64, 2, std.u64.MAX] {
+                    begin_now()?
+                    assert (try hemolith.run.Changes.update(p, n, row)) == Result<(), hemolith.run.ChangeError>.Err(refused("no_such_row", n))
+                    hemolith.run.Changes.undo()
+                }
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}

@@ -133,7 +133,8 @@ fn check_open(d: Desk) fails { hemolith.run.ChangeError } {
 /// It reads the moment it was given. From `begin` on it reads through its own write, so it sees its own changes. Where the two
 /// services leave something open:
 ///
-/// - Reads after `finish` are refused with `request_over`, because the moment is older than the change. Another `begin` is fine.
+/// - Reads after `finish` are refused with `request_over`, because the moment is older than the change. `structure` and another `begin`
+///   are fine.
 /// - **If `begin` fails with `StructureChanged`, start again from a new [[Moment]].** This one will never have the new structure.
 /// - In the middle of a request, the other end of a link is 0 if there's no row there. That's never a row.
 /// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`.
@@ -144,14 +145,14 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
     defer leave(here, is_ours)
 
     fn structure(mut known: hemolith.run.Structure) fails { hemolith.run.ReadError } {
+        if !is_ours { fail busy() }
         let d = here.take_desk()
-        let done = try {
-            check_reading(is_ours, d[0])?
-            let plan = pick(d[0].plan, here.s.plan)
-            if known.number != plan.number { known = hemolith.run.Structure { number: plan.number, schema: plan.schema.clone() } }
-        }
+        let own = std.mem.take(mut d[0].plan)
+        let plan = pick(own, here.s.plan)
+        let id = hemolith.run.StructureId { opened: here.s.db.opened, number: plan.number }
+        if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }
+        d[0].plan = own
         here.give_desk(move d)
-        done?
     }
 
     fn scan(table: u32, after: Option<u64>, mut batch: hemolith.run.RowBatch) -> bool fails { hemolith.run.ReadError } {
@@ -226,7 +227,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         match done { .Ok(last) => last, .Err(_) => .None }
     }
 
-    fn begin(structure: u64) fails { hemolith.run.ChangeError } {
+    fn begin(structure: hemolith.run.StructureId) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let done = try begin_request(here, mut d[0], structure)
@@ -337,7 +338,7 @@ priv fn start_change(mut d: Desk) fails { hemolith.run.ChangeError } {
     d.phase = .Failed
 }
 
-priv fn begin_request(m: Here, mut d: Desk, structure: u64) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn begin_request(m: Here, mut d: Desk, structure: hemolith.run.StructureId) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     if d.phase is .Open | .Failed { fail refused("already_begun", 0) }
     let w = m.s.inner.begin() catch { e => fail store_refusal(e) }
     match move (try check_structure(m, mut w, structure)) {
@@ -358,9 +359,9 @@ priv fn begin_request(m: Here, mut d: Desk, structure: u64) needs { std.sys.Fs }
 }
 
 /// The request's own plan if it was checked against a structure that the moment doesn't have, and nothing if it has it.
-priv fn check_structure(m: Here, mut w: hemolith.store.Write, structure: u64) -> Vec<Plan> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn check_structure(m: Here, mut w: hemolith.store.Write, structure: hemolith.run.StructureId) -> Vec<Plan> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let number = structure_number({ key, mut out => try w.get(m.s.inner, META, key, mut out) }) catch { e => fail read_refusal(e) }
-    if number != structure { fail .StructureChanged }
+    if structure.opened != m.s.db.opened || structure.number != number { fail .StructureChanged }
     if number == m.s.plan.number { return [] }
     let plan = load_plan({ key, mut out => try w.get(m.s.inner, META, key, mut out) }) catch { e => fail read_refusal(e) }
     [plan]

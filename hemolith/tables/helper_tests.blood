@@ -17,6 +17,11 @@ priv fn ref_field(name: str, targets: [str], rule: hemolith.schema.OnDelete) -> 
     hemolith.schema.NewField { name: name.clone(), kind: .Reference([t.clone() for t in targets]), optional: true, on_delete: rule }
 }
 
+/// One end of a link, which always points at something.
+priv fn end_field(name: str, target: str, rule: hemolith.schema.OnDelete) -> hemolith.schema.NewField {
+    hemolith.schema.NewField { name: name.clone(), kind: .Reference([target.clone()]), on_delete: rule }
+}
+
 priv fn new_table(name: str, move fields: Vec<hemolith.schema.NewField>, uniques: Vec<Vec<str>>, move ends: Option<hemolith.schema.NewEnds>) -> hemolith.schema.Change {
     .CreateTable(hemolith.schema.NewTable { name: name.clone(), fields, uniques: [hemolith.schema.NewUnique { fields: u.clone() } for u in uniques], ends })
 }
@@ -57,7 +62,7 @@ priv fn point_at(table: u32, id: std.Uuid) -> hemolith.value.Value { .Reference(
 priv fn begin_now() needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let known = hemolith.run.Structure.unknown()
     hemolith.run.Rows.structure(mut known) catch { e => fail .Failed(e) }
-    hemolith.run.Changes.begin(known.number)?
+    hemolith.run.Changes.begin(known.id)?
 }
 
 /// Changes the structure in a request of its own.
@@ -148,6 +153,13 @@ priv fn check_all_is_well(mut s: Session) needs { std.sys.Fs } fails { Error } {
     assert problems.is_empty()
 }
 
+/// The same, in a session of its own, for when the test still has a moment open.
+priv fn check_database(db: Database) needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    check_all_is_well(mut s)?
+}
+
 /// A hash of everything in every tree, so that two states can be compared.
 priv fn fingerprint(mut s: Session) -> Vec<(u64, u64, u64)> needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
     let m = s.start()?
@@ -189,3 +201,36 @@ fn Dice.pick(mut d: Dice, n: u64) -> u64 {
 }
 
 fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.pick(100) < percent }
+
+/// A new database with these tables in it. It has to be closed.
+priv fn database_of(changes: [hemolith.schema.Change]) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    create("/db", small())?
+    let db = open("/db", small())?
+    errdefer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        restructure_now(mut s, changes)?
+    }
+    db
+}
+
+/// Adds a row in a request that's open, with an ID that an app made.
+priv fn put_row(schema: hemolith.schema.Schema, table: str, id: u64, given: [(str, hemolith.value.Value)]) -> u64 needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let row = row_of(schema, table, given) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+    hemolith.run.Changes.insert(number_of_table(schema, table), .Some(uid(id)), row)?.number
+}
+
+priv fn change_it(schema: hemolith.schema.Schema, table: str, number: u64, given: [(str, hemolith.value.Value)]) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let row = row_of(schema, table, given) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+    hemolith.run.Changes.update(number_of_table(schema, table), number, row)?
+}
+
+/// Deletes rows, and gives the numbers of those that had a reference cleared.
+priv fn remove(schema: hemolith.schema.Schema, table: str, numbers: [u64], most: u64) -> Vec<u64> needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let cleared: Vec<hemolith.run.RowAt> = []
+    hemolith.run.Changes.delete(number_of_table(schema, table), numbers, most, mut cleared)?
+    [x.number for x in cleared]
+}
+
+priv fn save_it() needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.finish(.None)? }

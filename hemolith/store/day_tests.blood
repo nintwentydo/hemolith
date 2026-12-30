@@ -135,7 +135,9 @@ priv fn compare(a: App, n: Snapshot) -> u64 needs { std.sys.Fs } fails { Wrong }
 priv fn compare_all(a: App, n: Snapshot) -> u64 needs { std.sys.Fs } fails { Wrong, hemolith.pages.Error } {
     let count = steps_in(n)?
     if count > a.steps.len() { fail Wrong.NeverMade }
-    if n.logged() != (if count == 0 { 0 } else { a.steps[count - 1].logged }) { fail Wrong.WrongNumber }
+    let logged = if count == 0 { 0 } else { a.steps[count - 1].logged }
+    // If the power went between a load's root and its mark in the log, only the mark is missing.
+    if n.logged() != logged && !(count > 0 && a.steps[count - 1].loads && n.logged() + 1 == logged) { fail Wrong.WrongNumber }
     let e = expected(a, count)
     let out: Vec<u8> = []
     for tree in 1u64..TREES + 1 {
@@ -169,6 +171,8 @@ priv fn come_back(mut a: App, options: Options) -> Option<Store> needs { std.sys
         .Ok(count) => {
             if count < a.said { fail Wrong.Lost { said: a.said, there: count } }
             a.steps.truncate(count)
+            // The next record's number follows from the one that's really there.
+            if count > 0 { a.steps[count - 1].logged = db.core.shown.with { mut v => v.state.logged } }
             // Opening made a new root, so now all of it has to stay.
             a.said = count
         },
@@ -199,7 +203,8 @@ priv fn begin_step(a: App, s: Session, st: Step) -> Write needs { std.sys.Fs } f
 
 priv fn next_step(a: App, seed: u64, loads: bool) -> Step {
     let last = if a.steps.len() == 0 { 0 } else { a.steps[a.steps.len() - 1].logged }
-    Step { seed, salt: a.salt, logged: if loads { last } else { last + 1 }, loads }
+    // A load isn't in the log, but it leaves a mark there.
+    Step { seed, salt: a.salt, logged: last + 1, loads }
 }
 
 /// Puts a step in the log without waiting for it.

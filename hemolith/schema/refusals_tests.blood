@@ -249,7 +249,7 @@ test "a link that goes both ways has one inverse for the pair" {
     let was: Change = .AddField { table: "Warehouse", field: optional("neighbours", .Int) }
     let list: Vec<Change> = [.SetPairInverse { table: "Near", inverse: .Some("close") }, was.clone()]
     let renamed = apply(s, list, 0)?
-    assert renamed.steps.is_empty() && renamed.schema.inverse(warehouse.number, "close").is_some()
+    assert renamed.steps.is_empty() && renamed.schema.inverse(warehouse.number, "close") == .Some(.Pair { table: link.number, a: 0, b: 1 })
     list = [.SetPairInverse { table: "Near", inverse: .None }, was.clone()]
     assert apply(s, list, 0)?.schema.inverse(warehouse.number, "neighbours").is_none()
     list = [.SetEnds { table: "Near", ends: .None }, was.clone()]

@@ -1,0 +1,515 @@
+// What a request holds while it runs: the row at each level, values it has to keep, and its limits.
+namespace hemolith.run
+
+priv struct Runner {
+    /// The row at each level.
+    priv spots: Vec<Spot>,
+    /// Tables whose rows this login can't read, for what a refusal says.
+    priv unseen: Vec<u32>,
+    /// One for each of `Plan.loops`.
+    priv states: Vec<LoopState>,
+    priv followed: Followed,
+    /// Values that only have to last until the row they were worked out for is done.
+    priv short: Held,
+    /// Answers of small tables that are the same for every row: one place for each of `Plan.smalls`.
+    priv known: Vec<Option<Cell>>,
+    priv known_values: Held,
+    /// The keys of every group, one group after the other.
+    priv keys: Held,
+    priv key_width: u64,
+    /// The totals of every group, one group after the other.
+    priv adders: Vec<Adder>,
+    priv first_total: u32,
+    priv total_width: u64,
+    /// The group being read.
+    priv group: u64,
+    /// The columns of the row being worked out, for `order by`.
+    priv columns: Vec<Cell>,
+    /// Long values and lists of the answer.
+    priv out: Held,
+    /// A row that's about to be written.
+    priv new_row: Vec<u8>,
+    /// The bytes that stand for some cells in a set.
+    priv identity: Vec<u8>,
+    priv routes: RouteBatch,
+    /// The statement's own loop, if it goes through routes.
+    priv route_loop: u32,
+    /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
+    priv problem: Option<Error>,
+    priv work_left: u64,
+    /// The most bytes it may hold.
+    priv memory: u64,
+    /// Bytes held by things that don't count their own.
+    priv other_bytes: u64,
+    priv until: Option<u64>,
+    /// Rows until the clock is looked at again.
+    priv next_look: u64,
+    /// Off for tests.
+    priv shortcuts: bool,
+    /// Whether this request has changed any rows. If so, a reference can point at a row that's gone.
+    priv changed: bool,
+    /// Keeps anyone from choosing values that make a set slow.
+    priv hash_key: std.crypto.SipKey,
+}
+
+/// The row at a level: which one it is, and where its bytes are.
+@derive(Copy)
+priv struct Spot {
+    priv table: u32,
+    priv number: u64,
+    priv id: std.Uuid,
+    /// [[NOTHING]] if its bytes haven't been read.
+    priv buffer: u32,
+    priv item: u32,
+}
+
+priv const EMPTY_SPOT: Spot = Spot { table: 0, number: 0, id: std.Uuid { hi: 0, lo: 0 }, buffer: NOTHING, item: 0 }
+
+priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } fails { Error } {
+    let zero: [u8; 16] = [0u8; 16]
+    let hash_key = std.crypto.SipKey.from_bytes(zero)
+    if r.has_sets {
+        hash_key = std.crypto.SipKey.random() catch { _ => fail refusal(.Storage("no_randomness"), .None, "The system didn't give any randomness.") }
+    }
+    let states: Vec<LoopState> = Vec.with_capacity(r.plan.loops.len())
+    for _ in 0..r.plan.loops.len() { states.push(new_state()) }
+    Runner {
+        spots: Vec.filled(r.levels, EMPTY_SPOT),
+        unseen: r.unseen.clone(),
+        states,
+        followed: new_followed(),
+        short: new_held(SHORT_LIVED),
+        known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
+        known_values: new_held(KNOWN),
+        keys: new_held(GROUP_KEYS),
+        key_width: 0,
+        adders: [],
+        first_total: 0,
+        total_width: 0,
+        group: 0,
+        columns: [],
+        out: new_held(OUTPUT),
+        new_row: [],
+        identity: [],
+        routes: new_route_batch(),
+        route_loop: NOTHING,
+        problem: .None,
+        work_left: limits.work,
+        memory: limits.memory,
+        other_bytes: 0,
+        until: limits.until,
+        next_look: 0,
+        shortcuts: r.shortcuts,
+        changed: false,
+        hash_key,
+    }
+}
+
+// --- Refusing ---
+
+/// Keeps the reason, and gives back the short version to fail with.
+@cold
+priv fn stop(mut r: Runner, kind: Error.Kind, at: hemolith.query.Span, move message: str) -> Stop {
+    r.problem = .Some(refusal(kind, if at == NOWHERE { .None } else { .Some(at) }, message))
+    .Refused
+}
+
+@cold
+priv fn read_failed(mut r: Runner, e: ReadError) -> Stop {
+    r.problem = .Some(storage_error(e))
+    .Refused
+}
+
+@cold
+priv fn storage_error(e: ReadError) -> Error {
+    let more = if e.detail.is_empty() { "" } else { " ${e.detail}" }
+    refusal(.Storage(e.code.clone()), .None, "The storage couldn't do it: ${e.code} at ${e.at}.$more")
+}
+
+@cold
+priv fn damaged(mut r: Runner) -> Stop {
+    stop(mut r, .Damaged, NOWHERE, "A saved row makes no sense, so there's no safe answer. The data is damaged.")
+}
+
+/// Turns down a sum. `fixed` says whether the answer's places come from its type.
+@cold
+priv fn sum_refused(mut r: Runner, e: hemolith.value.Error, fixed: bool, at: hemolith.query.Span) -> Stop {
+    match e.kind {
+        .DivideByZero => stop(mut r, .DivideByZero, at, "This divides by zero."),
+        .Inexact if !fixed => stop(mut r, .Inexact, at, "The exact result needs more digits than a decimal has, and Hemolith doesn't round."),
+        .Damaged => damaged(mut r),
+        .Underflow => stop(mut r, .NumberOverflow, at, e.message()),
+        _ => stop(mut r, .NumberOverflow, at, "The result is too big."),
+    }
+}
+
+/// Whether carrying on can't make sense of anything, so this beats every other reason.
+priv fn is_final(kind: Error.Kind) -> bool {
+    kind is .WorkLimit | .MemoryLimit | .TimeLimit | .RowLimit | .Damaged | .Storage(_)
+}
+
+/// Takes the reason something was refused, to keep it until the steps before it are done for every row.
+/// Steps are refused in the order the request reads, not the order they happen to run in: `where`
+/// first, then groups, `having`, columns and `order by`.
+priv fn hold_back(mut r: Runner) -> Error fails { Stop } {
+    let found = std.mem.replace(mut r.problem, .None)
+    let .Some(e) = move found else { fail .Refused }
+    if is_final(e.kind) {
+        r.problem = .Some(move e)
+        fail .Refused
+    }
+    e
+}
+
+priv fn raise(mut r: Runner, move held: Option<Error>) fails { Stop } {
+    if held.is_some() {
+        r.problem = move held
+        fail .Refused
+    }
+}
+
+// --- Limits ---
+
+@inline
+priv fn spend(mut r: Runner, units: u64) fails { Stop } {
+    if units > r.work_left { fail out_of_work(mut r) }
+    r.work_left -= units
+}
+
+@cold
+priv fn out_of_work(mut r: Runner) -> Stop {
+    r.work_left = 0
+    stop(mut r, .WorkLimit, NOWHERE, "This request needs too much work. Nothing was changed or returned. Narrow it down with where, or add an index.")
+}
+
+/// How many rows go by before the clock is looked at.
+priv const ROWS_PER_LOOK: u64 = 1_024
+
+/// Looks at the clock now and then. `rows` is how many have gone by since the last call.
+priv fn check_time(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Stop } {
+    let .Some(until) = r.until else { return }
+    if rows < r.next_look {
+        r.next_look -= rows
+        return
+    }
+    r.next_look = ROWS_PER_LOOK
+    if std.sys.Clock.now() >= until {
+        fail stop(mut r, .TimeLimit, NOWHERE, "This request took too long. Nothing was changed or returned.")
+    }
+}
+
+@inline
+priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of<Cell>() }
+
+/// Bytes held by everything that can grow with the number of rows.
+priv fn bytes_held(r: Runner) -> u64 {
+    weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
+        + r.followed.batch.bytes.len() + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes
+}
+
+@inline
+priv fn check_memory(mut r: Runner) fails { Stop } {
+    if bytes_held(r) > r.memory { fail out_of_memory(mut r) }
+}
+
+@cold
+priv fn out_of_memory(mut r: Runner) -> Stop {
+    stop(mut r, .MemoryLimit, NOWHERE, "This request needs too much memory. Nothing was changed or returned. Ask for fewer rows at once.")
+}
+
+/// Counts bytes that something else holds, such as a list of rows being sorted.
+priv fn hold_other(mut r: Runner, bytes: u64) fails { Stop } {
+    r.other_bytes += bytes
+    check_memory(mut r)?
+}
+
+priv fn let_go(mut r: Runner, bytes: u64) { r.other_bytes = r.other_bytes.saturating_sub(bytes) }
+
+// --- Bytes ---
+
+/// The bytes of a long value, or none for a short one.
+@inline
+priv fn bytes_of(p: Plan, r: Runner, cell: Cell) -> [u8] from { p, r } {
+    match cell {
+        .Text(at) => stretch(p, r, at),
+        .Bytes(at) => stretch(p, r, at),
+        .Json(at) => stretch(p, r, at),
+        _ => r.identity[0..0],
+    }
+}
+
+priv fn stretch(p: Plan, r: Runner, at: Stretch) -> [u8] from { p, r } {
+    if at.buffer < CONSTANTS || at.buffer == FOLLOWED || at.buffer == NEW_ROW {
+        // In a row, a stretch is an item and a slot.
+        return field_bytes(row_at(r, at.buffer, at.start), at.end.to_u64())
+    }
+    if at.buffer == CONSTANTS { return lend(p.constants, at) }
+    if at.buffer == BEST { return r.adders[at.start.to_u64()].best_bytes }
+    lend(held_of(r, at.buffer), at)
+}
+
+priv fn held_of(r: Runner, buffer: u32) -> view Held from { r } {
+    if buffer == OUTPUT { return r.out }
+    if buffer == GROUP_KEYS { return r.keys }
+    if buffer == KNOWN { return r.known_values }
+    r.short
+}
+
+@inline
+priv fn row_at(r: Runner, buffer: u32, item: u32) -> [u8] from { r } {
+    if buffer < CONSTANTS { return r.states[buffer.to_u64()].batch.row(item.to_u64()) }
+    if buffer == NEW_ROW { return r.new_row }
+    r.followed.batch.row(item.to_u64())
+}
+
+/// A field that has already been read once, so it's there and makes sense.
+@inline
+priv fn field_bytes(row: [u8], slot: u64) -> [u8] from { row } {
+    let .Some(opened) = hemolith.value.Row.open(row) else { return row[0..0] }
+    match opened.bytes(slot) {
+        .Here(b) => b,
+        _ => row[0..0],
+    }
+}
+
+// --- Reading fields ---
+
+/// Reads a field of a row. A row that's older than the field has what the field's `before` says.
+@inline
+priv fn read_field(p: Plan, mut r: Runner, buffer: u32, item: u32, field: u32) -> Cell fails { Stop } {
+    let f: view PlanField = p.fields[field.to_u64()]
+    let slot = f.slot.to_u64()
+    let found = cell_in(row_at(r, buffer, item), f, slot, Stretch { buffer, start: item, end: slot.to_u32() })
+    match found {
+        .Here(cell) => cell,
+        .Missing => .Missing,
+        .NotYet => p.constants.items[f.before.to_u64()],
+        .Damaged => fail damaged(mut r),
+    }
+}
+
+@inline
+priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch) -> hemolith.value.Read<Cell> {
+    let .Some(row) = hemolith.value.Row.open(bytes) else { return .Damaged }
+    match f.kind {
+        .Int => row.int(slot).map { x => Cell.Int(x) },
+        .Text => row.text(slot).map { _ => Cell.Text(at) },
+        .Reference(targets) => row.reference(slot, targets).map { x => Cell.Ref(x) },
+        .Bool => row.bool(slot).map { x => Cell.Bool(x) },
+        .Enum(number) => row.choice(slot).map { x => Cell.Enum(hemolith.value.EnumChoice { enum_type: number, choice: x }) },
+        .Decimal(places) => row.decimal(slot, places).map { x => Cell.Decimal(x) },
+        .Timestamp => row.timestamp(slot).map { x => Cell.Timestamp(x) },
+        .Date => row.date(slot).map { x => Cell.Date(x) },
+        .Time => row.time(slot).map { x => Cell.Time(x) },
+        .Float => row.float(slot).map { x => Cell.Float(x) },
+        .Bytes => row.bytes(slot).map { _ => Cell.Bytes(at) },
+        .Json => row.text(slot).map { _ => Cell.Json(at) },
+    }
+}
+
+// --- Keeping values ---
+
+@derive(Copy)
+priv enum Keep { Short, Known, Keys, Out }
+
+/// Copies a value so that it outlives the row it came from. A list takes its items with it.
+priv fn keep(p: Plan, mut r: Runner, cell: Cell, place: Keep) -> Cell fails { Stop } {
+    match cell {
+        .Text(at) => .Text(keep_bytes(p, mut r, at, place)?),
+        .Bytes(at) => .Bytes(keep_bytes(p, mut r, at, place)?),
+        .Json(at) => .Json(keep_bytes(p, mut r, at, place)?),
+        .List(at) => .List(keep_list(p, mut r, at, place)?),
+        _ => cell,
+    }
+}
+
+priv fn take_held(mut r: Runner, place: Keep) -> Held {
+    match place {
+        .Short => std.mem.replace(mut r.short, new_held(SHORT_LIVED)),
+        .Known => std.mem.replace(mut r.known_values, new_held(KNOWN)),
+        .Keys => std.mem.replace(mut r.keys, new_held(GROUP_KEYS)),
+        .Out => std.mem.replace(mut r.out, new_held(OUTPUT)),
+    }
+}
+
+priv fn put_held(mut r: Runner, place: Keep, move h: Held) {
+    match place {
+        .Short => r.short = move h,
+        .Known => r.known_values = move h,
+        .Keys => r.keys = move h,
+        .Out => r.out = move h,
+    }
+}
+
+priv fn number_of_held(place: Keep) -> u32 {
+    match place {
+        .Short => SHORT_LIVED,
+        .Known => KNOWN,
+        .Keys => GROUP_KEYS,
+        .Out => OUTPUT,
+    }
+}
+
+priv fn keep_bytes(p: Plan, mut r: Runner, at: Stretch, place: Keep) -> Stretch fails { Stop } {
+    if at.buffer == number_of_held(place) { return at }
+    // Taken out while it's written, because the bytes come from somewhere else in the runner.
+    let h = take_held(mut r, place)
+    let bytes = stretch(p, r, at)
+    // Places in a buffer are 32 bits.
+    let fits = h.bytes.len() + bytes.len() < MOST_HELD_BYTES
+    let kept = at
+    if fits { kept = hold_bytes(mut h, bytes) }
+    put_held(mut r, place, move h)
+    if !fits { fail out_of_memory(mut r) }
+    check_memory(mut r)?
+    kept
+}
+
+priv const MOST_HELD_BYTES: u64 = 0xffff_0000
+
+priv fn keep_list(p: Plan, mut r: Runner, at: ListPlace, place: Keep) -> ListPlace fails { Stop } {
+    if at.buffer == number_of_held(place) { return at }
+    let count = at.count * at.width
+    let cells: Vec<Cell> = Vec.with_capacity(count)
+    for i in 0..count { cells.push(keep(p, mut r, held_of(r, at.buffer).items[at.first + i], place)?) }
+    let h = take_held(mut r, place)
+    let first = h.items.len()
+    h.items.append_cloned(cells)
+    put_held(mut r, place, move h)
+    check_memory(mut r)?
+    ListPlace { first, count: at.count, width: at.width, buffer: number_of_held(place) }
+}
+
+/// Where the short-lived values are up to, so that whatever comes after can be dropped.
+@derive(Copy)
+priv struct Mark { priv items: u64, priv bytes: u64 }
+
+@inline
+priv fn mark(r: Runner) -> Mark { Mark { items: r.short.items.len(), bytes: r.short.bytes.len() } }
+
+@inline
+priv fn release(mut r: Runner, to: Mark) {
+    if r.short.bytes.len() > to.bytes { r.short.bytes.truncate(to.bytes) }
+    if r.short.items.len() > to.items { r.short.items.truncate(to.items) }
+}
+
+// --- Rows reached by following a reference ---
+
+/// Rows that were reached through a reference, kept because the next row often points at the same one.
+priv struct Followed {
+    priv batch: RowBatch,
+    priv rows: Vec<hemolith.value.RowRef>,
+    /// Where a row could be, by a few bits of its ID and of its number. An entry can be out of date, so
+    /// it's always checked. Empty until there are enough rows to need it.
+    priv by_id: Vec<u32>,
+    priv by_number: Vec<u32>,
+}
+
+priv const PLACES: u64 = 1_024
+/// With this many rows or fewer, it's faster to look at them all.
+priv const FEW_FOLLOWED: u64 = 8
+priv const MOST_FOLLOWED: u64 = 4_096
+priv const MOST_FOLLOWED_BYTES: u64 = 1_048_576
+
+priv fn new_followed() -> Followed { Followed { batch: RowBatch.new(), rows: [], by_id: [], by_number: [] } }
+
+@inline
+priv fn id_place(to: hemolith.value.RowRef) -> u64 { (to.id.lo ^ (to.id.lo >> 32)) & (PLACES - 1) }
+
+priv fn find_followed(f: Followed, to: hemolith.value.RowRef) -> Option<u32> {
+    let n = f.rows.len()
+    if f.by_id.is_empty() {
+        for i in 0..n { if f.rows[i] == to { return .Some(i.to_u32()) } }
+        return .None
+    }
+    let i = f.by_id[id_place(to)]
+    if i.to_u64() < n && f.rows[i.to_u64()] == to { return .Some(i) }
+    .None
+}
+
+priv fn find_numbered(f: Followed, table: u32, number: u64) -> Option<u32> {
+    let n = f.rows.len()
+    if f.by_number.is_empty() {
+        for i in 0..n { if f.rows[i].table == table && f.batch.number(i) == number { return .Some(i.to_u32()) } }
+        return .None
+    }
+    let i = f.by_number[number & (PLACES - 1)].to_u64()
+    if i < n && f.rows[i].table == table && f.batch.number(i) == number { return .Some(i.to_u32()) }
+    .None
+}
+
+/// Notes a row that was just added to the batch.
+priv fn note_followed(mut f: Followed, table: u32) -> u32 {
+    let i = f.rows.len()
+    f.rows.push(hemolith.value.RowRef { table, id: f.batch.id(i) })
+    if i == FEW_FOLLOWED && f.by_id.is_empty() {
+        f.by_id = Vec.filled(PLACES, NOTHING)
+        f.by_number = Vec.filled(PLACES, NOTHING)
+        for j in 0..i { f.place(j) }
+    }
+    if !f.by_id.is_empty() { f.place(i) }
+    i.to_u32()
+}
+
+priv fn Followed.place(mut f: Followed, i: u64) {
+    f.by_id[id_place(f.rows[i])] = i.to_u32()
+    f.by_number[f.batch.number(i) & (PLACES - 1)] = i.to_u32()
+}
+
+/// Drops the rows after the first `len`, if there are too many to keep.
+@inline
+priv fn trim_followed(mut f: Followed, len: u64) {
+    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > MOST_FOLLOWED_BYTES {
+        f.rows.truncate(len)
+        cut(mut f.batch, len)
+    }
+}
+
+priv fn empty_followed(mut f: Followed) {
+    f.rows.clear()
+    cut(mut f.batch, 0)
+}
+
+/// The row a reference points at, as an item of `followed`.
+priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.Span) -> u32 needs { Rows } fails { Stop } {
+    if find_followed(r.followed, to) is .Some(i) { return i }
+    spend(mut r, 1)?
+    let before = r.followed.batch.len()
+    make_room(mut r.followed.batch, 1)
+    Rows.find(to.table, [to.id], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
+    if r.followed.batch.len() != before + 1 { fail broken_storage(mut r) }
+    if !r.followed.batch.is_here(before) {
+        cut(mut r.followed.batch, before)
+        fail stop(mut r, .MissingRow, at, "This reads a row that isn't there. An earlier step may have deleted it, or a later one may still have to add it.")
+    }
+    note_followed(mut r.followed, to.table)
+}
+
+/// The row with a number, as an item of `followed`. `.None` if there isn't one.
+priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> needs { Rows } fails { Stop } {
+    if find_numbered(r.followed, table, number) is .Some(i) { return .Some(i) }
+    spend(mut r, 1)?
+    let before = r.followed.batch.len()
+    make_room(mut r.followed.batch, 1)
+    Rows.get(table, [number], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
+    if r.followed.batch.len() != before + 1 { fail broken_storage(mut r) }
+    if !r.followed.batch.is_here(before) {
+        cut(mut r.followed.batch, before)
+        return .None
+    }
+    .Some(note_followed(mut r.followed, table))
+}
+
+@cold
+priv fn broken_storage(mut r: Runner) -> Stop {
+    stop(mut r, .Storage("broken_storage"), NOWHERE, "The storage gave back something other than what it was asked for.")
+}
+
+/// Forgets everything that was read, because a statement has changed the rows.
+priv fn forget(mut r: Runner) {
+    empty_followed(mut r.followed)
+    for i in 0..r.known.len() { r.known[i] = .None }
+    r.known_values.items.clear()
+    r.known_values.bytes.clear()
+    release(mut r, Mark { items: 0, bytes: 0 })
+}

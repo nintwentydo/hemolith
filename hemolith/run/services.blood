@@ -4,7 +4,8 @@
 /// file. Each kind of storage gives them a layer. `Tables.InMemory` is one, for tests.
 namespace hemolith.run
 
-/// Where a row is. Row numbers belong to Hemolith and never reach a user.
+/// Where a row is. Row numbers start at 1, so 0 can mean that there's no row. They belong to Hemolith and
+/// never reach a user.
 @derive(Copy, Eq, Show)
 pub struct RowAt { pub table: u32, pub number: u64 }
 
@@ -26,7 +27,7 @@ pub struct RowAt { pub table: u32, pub number: u64 }
 /// A row that's older than the table's newest field is given as it was saved. The caller fills in
 /// `Field.before`.
 pub service Rows {
-    /// Brings `known` up to date with the structure that this moment's rows have. If its number is right
+    /// Brings `known` up to date with the structure that this moment's rows have. If its ID is right
     /// already, that costs nothing. A request has to be checked against this and no other.
     fn structure(mut known: Structure) fails { ReadError }
 
@@ -95,10 +96,9 @@ pub service Changes {
     /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works. Requests that change
     /// things run one at a time, so this may wait for another one to end.
     ///
-    /// `structure` is the number of the [[Structure]] that the request was checked against. If that's no
-    /// longer the latest, it fails with `StructureChanged`. Nothing has happened by then, and there's
-    /// nothing to undo.
-    fn begin(structure: u64) fails { ChangeError }
+    /// `structure` is the one that the request was checked against. If that isn't this database's latest,
+    /// it fails with `StructureChanged`. Nothing has happened by then, and there's nothing to undo.
+    fn begin(structure: StructureId) fails { ChangeError }
 
     /// What became of an earlier write with this ID. Refusals count too. It fails with `BadWriteId` if the
     /// ID isn't a UUIDv7, or its time is more than a day ahead of the server's clock.
@@ -156,12 +156,24 @@ pub service Changes {
     fn settle() fails { ChangeError }
 }
 
-/// The structure that a request is checked against, and its number. A layer's numbers start at 1 and go up
-/// each time the structure changes, so two structures with one number are the same.
-pub struct Structure { pub number: u64, pub schema: hemolith.schema.Schema }
+/// The structure that a request is checked against. Two with the same ID are the same.
+pub struct Structure { pub id: StructureId, pub schema: hemolith.schema.Schema }
 
-/// One that no layer has, for [[Rows.structure]] to fill in.
-pub fn Structure.unknown() -> Structure { Structure { number: 0, schema: hemolith.schema.Schema.new() } }
+/// Which database a structure belongs to, and which of that database's structures it is.
+@derive(Copy, Eq, Show)
+pub struct StructureId {
+    /// A layer makes a new random one each time it opens a database, so that nothing can mix up two
+    /// databases, or two copies of one.
+    pub opened: std.Uuid,
+    /// It starts at 1, and goes up each time the structure changes. **A number is never used twice, even
+    /// if the change was undone.** Someone could have read that structure before it went.
+    pub number: u64,
+}
+
+/// One that no database has, for [[Rows.structure]] to fill in.
+pub fn Structure.unknown() -> Structure {
+    Structure { id: StructureId { opened: std.Uuid.nil(), number: 0 }, schema: hemolith.schema.Schema.new() }
+}
 
 /// The ID that an app gave a write, and a fingerprint of what the write says. The fingerprint is how a
 /// repeat is told from a different write that has the same ID by mistake. Whoever takes the request in
@@ -201,7 +213,8 @@ pub struct ReadError {
     pub code: str,
     /// Where it went wrong, such as the number of the page.
     pub at: u64,
-    /// More for a person to read. Can be empty.
+    /// More for a person to read. Can be empty. It reaches whoever sent the request, so it can't name a
+    /// table or show a row: that login might not be allowed to see it.
     pub detail: str = "",
 }
 
@@ -314,13 +327,13 @@ pub fn RowBatch.add_absent(mut b: RowBatch) {
 }
 
 /// Makes room for just `more` rows after the ones it has.
-priv fn RowBatch.make_room(mut b: RowBatch, more: u64) {
+priv fn make_room(mut b: RowBatch, more: u64) {
     b.most_rows = b.heads.len() + more
     b.most_bytes = std.u64.MAX
 }
 
 /// Drops every item after the first `len`.
-priv fn RowBatch.cut(mut b: RowBatch, len: u64) {
+priv fn cut(mut b: RowBatch, len: u64) {
     b.heads.truncate(len)
     b.bytes.truncate(b.end_of_last())
 }

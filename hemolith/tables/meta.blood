@@ -18,7 +18,7 @@ priv const PIECE: u64 = 524_288
 /// No structure is anywhere near this. It stops a damaged size from taking all the memory.
 priv const MOST_PIECES: u64 = 4096
 /// Nobody will ever change a structure this many times, so a bigger number is damage.
-priv const MOST_STRUCTURES: u64 = 1 << 62
+const MOST_STRUCTURES: u64 = 1 << 62
 
 fn text_key(text: str) -> Vec<u8> { std.bytes.of_str(text) }
 
@@ -68,12 +68,14 @@ fn load_plan(get: ([u8], mut Vec<u8>) -> Result<bool, hemolith.pages.Error>) -> 
     Plan.of(number, read_schema(all)?)
 }
 
-fn read_schema(b: [u8]) -> hemolith.schema.Schema fails { hemolith.run.ReadError } {
-    match (try hemolith.schema.load(b)) {
-        .Ok(s) => s,
-        .Err(.OtherFormat(found)) => fail hemolith.run.ReadError { code: "other_schema_format", at: found.to_u64() },
-        .Err(.Damaged { at }) => fail fault("damaged_schema", at),
-        .Err(.Refused(e)) => fail hemolith.run.ReadError { code: "damaged_schema", at: 0, detail: "$e" },
+fn read_schema(b: [u8]) -> hemolith.schema.Schema fails { hemolith.run.ReadError } { hemolith.schema.load(b) catch { e => fail schema_fault(e) } }
+
+priv fn schema_fault(e: hemolith.schema.LoadError) -> hemolith.run.ReadError {
+    match e {
+        .OtherFormat(found) => fault("other_schema_format", found.to_u64()),
+        .Damaged { at } => fault("damaged_schema", at),
+        // Why isn't said, because the message can name tables and this can reach whoever sent a request.
+        .Refused(_) => fault("damaged_schema", 0),
     }
 }
 

@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import threading
 
+from conformance.compare import read_json
+
 
 class Trouble(Exception):
     """The program didn't reply properly."""
@@ -55,16 +57,16 @@ class Program:
         if line is None:
             self.fail(f"The program stopped, with exit code {self.process.wait()}.")
         try:
-            reply = json.loads(line, parse_constant=self.not_json)
-        except (ValueError, RecursionError):
-            self.fail(f"The reply isn't JSON: {line[:200]!r}.")
+            reply = read_json(line.decode())
+        except (ValueError, RecursionError) as error:
+            self.fail(f"Can't read the reply as JSON in UTF-8, because {error}. It was {line[:200]!r}.")
         if not isinstance(reply, dict):
             self.fail(f"The reply isn't a JSON object: {line[:200]!r}.")
+        if "error" in reply:
+            error = reply["error"]
+            if len(reply) > 1 or not isinstance(error, dict) or not isinstance(error.get("code"), str):
+                self.fail(f"A refusal is an error with a code, and nothing beside it. This isn't: {line[:200]!r}.")
         return reply
-
-    @staticmethod
-    def not_json(word):
-        raise ValueError(word)
 
     def fail(self, why):
         """Stops the program, so the next question starts a fresh one."""
@@ -93,17 +95,25 @@ class Program:
 
     def open(self, schema, rows):
         reply = self.send({"open": {"schema": schema, "rows": rows}})
-        if reply != {"ok": True}:
+        if set(reply) != {"ok"} or reply["ok"] is not True:
             return reply if "error" in reply else {"error": {"code": "bad_reply", "message": json.dumps(reply)[:300]}}
         return None
 
     def ask(self, text, params):
-        return self.send({"ask": text, "params": params})
+        reply = self.send({"ask": text, "params": params})
+        self.only(reply, "columns", "rows", "changed", "error")
+        return reply
+
+    def only(self, reply, *names):
+        extra = sorted(set(reply) - set(names))
+        if extra:
+            self.fail(f"The reply has something format.md doesn't mention: {', '.join(extra)}.")
 
     def dump(self):
         reply = self.send({"dump": True})
         if not isinstance(reply.get("tables"), dict):
             self.fail(f"The dump has no tables: {json.dumps(reply)[:300]}.")
+        self.only(reply, "tables")
         return reply["tables"]
 
     def close(self):

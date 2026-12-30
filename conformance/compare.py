@@ -3,6 +3,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,39 @@ class Loose:
     @staticmethod
     def in_order(members):
         return Loose(tuple(((m,), 1) for m in members))
+
+
+def read_json(text):
+    """Reads JSON, or raises ValueError if a value would change on the way in or can't be printed."""
+    def whole(digits):
+        if digits == "-0":
+            raise ValueError("-0 isn't how 0 is written")
+        return int(digits)
+
+    def fraction(digits):
+        try:
+            value = float(digits)
+            if Decimal(digits) == Decimal(repr(value)):
+                return value
+        except InvalidOperation:
+            pass
+        raise ValueError(f"{digits[:60]} isn't a number that a float keeps, so it would be rounded")
+
+    def once(pairs):
+        found = dict(pairs)
+        if len(found) < len(pairs):
+            twice = next(name for name, n in Counter(name for name, _ in pairs).items() if n > 1)
+            raise ValueError(f"{twice!r} is there twice in one object")
+        return found
+
+    def refuse(word):
+        raise ValueError(f"{word} isn't JSON")
+    value = json.loads(text, parse_int=whole, parse_float=fraction, parse_constant=refuse, object_pairs_hook=once)
+    try:
+        json.dumps(value, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        raise ValueError("it holds half of a character pair") from None
+    return value
 
 
 def split_type(text):
