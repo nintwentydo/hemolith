@@ -185,11 +185,12 @@ priv fn check_size(w: Write, s: Session) fails { Error } {
 pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Room) needs { std.sys.Fs } fails { Error } {
     let Write { store, inner, base, .. } = move w
     if store != s.store.id { fail Error.OtherDatabase }
-    if time == NO_TIME { s.store.turn.release(1); fail Error.NotATime }
+    if time == NO_TIME { s.drop_pages(move inner); s.store.turn.release(1); fail Error.NotATime }
     let done = try hand_in(s, move inner, base, time, record, room)
     if done is .Err(e) { s.count_refusal(e) }
-    s.wait_for(done?)?
-    if s.log is .Some(log) && s.store.has_grown(log.used()) { s.save_sizes()? }
+    let Handed { logged, grew } = done?
+    s.wait_for(logged)?
+    if grew { s.save_sizes()? }
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
     s.tidy_if_due() ?? {}
 }
@@ -203,7 +204,7 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
     let Write { store: id, inner, base, .. } = move w
     if id != s.store.id { fail Error.OtherDatabase }
     defer s.store.turn.release(1)
-    if (try s.room_for(inner.pages() + FEW, .Ordinary)) is .Err(e) { s.count_refusal(e); fail e }
+    if (try s.ready_for(inner.pages(), .Ordinary)) is .Err(e) { s.drop_pages(move inner); s.count_refusal(e); fail e }
     let sealed = seal(s.store, s.reader(), move inner)?
     let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed)? }
     if placed is .Err(e) { undo(s.store, sealed); s.count_refusal(e); fail e }
@@ -217,14 +218,18 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
 pub fn Write.give_up<T>(move w: Write, s: Session, move answer: T) -> Unsure<T> {
     let Write { store, inner, base, .. } = move w
     if store == s.store.id {
-        // A write that has loaded a tree holds page numbers.
-        let going: Option<hemolith.pages.Parked> = .Some(move inner)
-        s.store.with_desk { mut d =>
-            if std.mem.take(mut going) is .Some(p) { p.pick_up(hemolith.pages.Uncached { file: s.store.data }).abandon(mut d.space) }
-        }
+        s.drop_pages(move inner)
         s.store.turn.release(1)
     }
     Unsure { store, answer, logged: base.logged }
+}
+
+/// Drops what a write has changed. If it has loaded a tree, that has page numbers already, and they go back.
+fn Session.drop_pages(s: Session, move inner: hemolith.pages.Parked) {
+    let going: Option<hemolith.pages.Parked> = .Some(move inner)
+    s.store.with_desk { mut d =>
+        if std.mem.take(mut going) is .Some(p) { p.pick_up(hemolith.pages.Uncached { file: s.store.data }).abandon(mut d.space) }
+    }
 }
 
 /// Waits until everything the answer was based on is safe, then gives it back. If that can't be made safe, this fails and nobody
@@ -249,20 +254,31 @@ fn Session.wait_for(s: Session, logged: u64) needs { std.sys.Fs } fails { Error 
 /// is only refused a little early on a full disk.
 priv const FEW: u64 = 8
 
+/// Whether a write can go ahead. The database may have stopped since the write began, and if so, nothing may be saved any more.
+fn Session.ready_for(s: Session, pages: u64, room: Room) needs { std.sys.Fs } fails { Error } {
+    if s.store.is_stopped() || s.log.is_none() { fail Error.Stopped }
+    s.room_for(pages + FEW, room)?
+}
+
+/// A write that's in the log: the number of its record, and whether that's past the end that the newest root has for the log's file.
+struct Handed { logged: u64, grew: bool }
+
 /// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it.
-fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> Handed needs { std.sys.Fs } fails { Error } {
     let store = s.store
     defer store.turn.release(1)
-    let .Some(log) = s.log else { fail Error.Stopped }
-    s.room_for(inner.pages() + FEW, room)?
+    if (try s.ready_for(inner.pages(), room)) is .Err(e) { s.drop_pages(move inner); fail e }
+    let .Some(log) = s.log else { s.drop_pages(move inner); fail Error.Stopped }
     let sealed = seal(store, s.reader(), move inner)?
     let logged = try {
         store.make_room(highest(sealed), store.spare_after(room))?
         put_pages(s, sealed)?
         append(s, log, time, record, room)?
     } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
+    // Nobody can move the log on to its other file while this write has the turn, so this looks at the right one.
+    let grew = store.has_grown(log.used())
     store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
-    logged
+    Handed { logged, grew }
 }
 
 /// If the log's file is full and can't grow, a tidy-up moves on to the other one.

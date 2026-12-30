@@ -53,6 +53,7 @@ priv const FIRST: u64 = 1 + hemolith.pages.ROOT_SLOTS
 ///
 /// If the log is damaged, this refuses. Nothing can use the database until this returns.
 pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> Store needs { std.sys.Fs } fails { Error, E } {
+    let options = within_reason(options)
     if memory_here() is .Some(most) && options.cache_bytes > most { fail Error.NotEnoughMemory { most } }
     let lock = take_lock(folder)?
     let (data, found, cache) = {
@@ -81,6 +82,17 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         replay<E>(core, move opening, move older, apply)?
     }
     Store { core: move core, log: move log }
+}
+
+/// More than any disk or program has, so that sums with these can't overflow.
+priv const VAST: u64 = 1 << 50
+priv const MANY_SESSIONS: u64 = 1 << 20
+
+priv fn within_reason(o: Options) -> Options {
+    Options {
+        sessions: std.num.min(o.sessions, MANY_SESSIONS), write_bytes: std.num.min(o.write_bytes, VAST), step: std.num.min(o.step, VAST), kept_back: std.num.min(o.kept_back, VAST),
+        log_limit: std.num.min(o.log_limit, VAST), burst: std.num.min(o.burst, VAST), ..o.clone()
+    }
 }
 
 /// How much memory this program can have, if the system says. A container can have less than the computer does.
@@ -250,7 +262,7 @@ priv fn apply_some<E>(s: Session, mut opening: hemolith.log.Opening, base: State
     let last: Option<u64> = .None
     let most = s.store.options.write_bytes / hemolith.pages.PAGE / 2
     for _ in 0u64..TOGETHER {
-        if w.inner.pages() >= most { break }
+        if last.is_some() && w.inner.pages() >= most { break }
         let next = opening.next() catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
         let .Some(record) = next else { break }
         last = .Some(record.number)

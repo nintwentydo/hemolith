@@ -204,3 +204,155 @@ test "full: a disk that fills up and empties many times" (seed: u64) {
         assert refusals > 8
     }
 }
+
+/// Adds to a load until something says no, then gives up. A tidy-up has the file, so none of it can be written, and it's thrown away.
+priv fn loads_until_full(s: Session) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let l = w.start_load(s, 100)
+    let heard: Option<Error> = .None
+    for i in 1000u64..1900 {
+        if l.out.len() + 1 >= s.store.batch() { l.out.clear() }
+        if (try l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("loaded ".repeat(30)).view_of())) is .Err(e) { heard = .Some(e); break }
+    }
+    l.give_up(s)
+    w.give_up(s, ()).wait(s)?
+    heard
+}
+
+/// A load takes page numbers long before it's saved. A tidy-up that's running needs a few pages as well, and nobody can take those.
+test "full: a load on a full disk doesn't stop a tidy-up that's running" {
+    for spare in 0u64..12 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..40 { save(s, 1, "k$i", long_value(i))? }
+            let .Some(log) = s.log else { assert false; return }
+            s.store.turn.acquire(1)
+            let started = try start_tidy(s, log)
+            s.store.turn.release(1)
+            let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+            let .Some(t) = move begun else { assert false; return }
+            Drive.set_faults(Faults { room: used() + spare * hemolith.pages.PAGE })
+            let loaded = try loads_until_full(s)
+            let tidied = try finish_tidy(s, log, move t)
+            let heard = loaded?
+            if tidied.is_err() || heard != .Some(Error.DiskFull) { let _ = dbg("$spare pages to spare: the load heard $heard, the tidy-up $tidied") }
+            assert tidied.is_ok() && heard == .Some(Error.DiskFull)
+            Drive.set_faults(Faults {})
+            save(s, 1, "after", "it")?
+            is_healthy(s)?
+        }
+    }
+}
+
+/// The root says how many pages the file has. If that's more than there are, something counted pages that were never written.
+test "full: the file is never shorter than its root says" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for rows in [3u64, 30, 100, 300, 1000] {
+            let w = s.begin()?
+            let l = w.start_load(s, 100)
+            // None of it gets as far as the file.
+            let added = try { for i in 1000u64..1000 + rows { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("loaded ".repeat(30)).view_of())?; l.out.clear() } }
+            l.give_up(s)
+            w.give_up(s, ()).wait(s)?
+            added?
+            save(s, 1, "k$rows", "v")?
+            s.tidy()?
+            assert db.stats().pages * hemolith.pages.PAGE <= Drive.size(1)
+        }
+    }
+}
+
+/// The log's file is full and can't grow, but the other one has room. So only a tidy-up is needed.
+test "full: a full disk still takes changes that fit in the space there is" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        // The data file has plenty of room, and a tidy-up is never due by itself.
+        let options = Options { log_limit: 1 << 40, step: 1_048_576, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 100u64..120 { save(s, 1, "k${i % 20}", "$i, ".repeat(300))? }
+        s.tidy()?
+        s.tidy()?
+        Drive.set_faults(Faults { room: used() })
+        for i in 200u64..600 { save(s, 1, "k${i % 20}", "$i, ".repeat(300))? }
+        for i in 580u64..600 { assert value_of(s, 1, "k${i % 20}")? == .Some("$i, ".repeat(300)) }
+        assert db.stats().tidied > 3
+    }
+}
+
+/// Growing the data file takes the last free space before it fails. That has to go back, or the log can't have it.
+test "full: a file that couldn't grow gives back what it took, or the database stops" {
+    for stuck in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "k", "v")?
+            let before = Drive.size(1)
+            Drive.set_faults(Faults { room: used() + 3 * hemolith.pages.PAGE, truncate: stuck })
+            let r = try save(s, 1, "big", "big".repeat(100_000))
+            Drive.set_faults(Faults {})
+            if stuck { assert r == .Err(Error.Stopped) && s.store.is_stopped() } else { assert r == .Err(Error.DiskFull) && Drive.size(1) == before }
+        }
+    }
+}
+
+/// So many trees that the list of them changes by more pages than a write allows for up front. Then it can find out that the disk is
+/// full after its pages have their numbers, and has to give those back.
+test "full: a write that touches a great many trees is saved or refused, and leaves nothing behind" {
+    let options = Options { step: hemolith.pages.PAGE, write_bytes: 67_108_864, cache_bytes: 67_108_864, log_limit: 1 << 40, burst: 8_388_608, ..small() }
+    for logged in [true, false] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            touch(s, 4000, 1, false, "first")?
+            s.tidy()?
+            s.tidy()?
+            let (full, late, went) = (0u64, 0u64, 0u64)
+            for extra in 30u64..110 {
+                let pages = db.stats().pages - db.stats().free
+                Drive.set_faults(Faults { room: used() + extra * hemolith.pages.PAGE })
+                let r = try touch(s, 4000, 97, logged, "round $extra")
+                Drive.set_faults(Faults {})
+                match r {
+                    .Ok(_) => went += 1,
+                    .Err(Error.DiskFull) => {
+                        full += 1
+                        let _ = late
+                        // Nothing that it took is still taken.
+                        if db.stats().pages - db.stats().free > pages { let _ = dbg("$extra pages to spare: ${db.stats()}, $pages before"); assert false }
+                    },
+                    .Err(e) => fail e,
+                }
+                s.look_for_room()
+            }
+            let _ = dbg("logged $logged: $full refused, $went saved, ${db.stats()}, ${used()}")
+            assert full > 0 && went > 0
+            is_healthy(s)?
+        }
+    }
+}
+
+/// Changes one key in every `every`th tree.
+priv fn touch(s: Session, trees: u64, every: u64, logged: bool, value: str) needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let made = try { let t = every; while t <= trees { w.put(s, t, std.bytes.of_str("k").view_of(), std.bytes.of_str(value).view_of())?; t += every } }
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    if logged { w.finish(s, 0, change(1, "k", value).view_of(), .Ordinary)? } else { w.finish_without_log(s)? }
+}

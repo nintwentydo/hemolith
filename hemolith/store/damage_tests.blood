@@ -225,7 +225,11 @@ test "damage: to the newest root, after a power cut around a structure change" (
     let (all, more) = (seed % 2 == 0, seed / 2 % 2 == 0)
     provide { std.sys.MemFs } {
         let finished: u64 = 0
-        for at in 1u64..60 {
+        let at: u64 = 0
+        // Every step there is, and then one cut after the end.
+        while finished == 0 {
+            at += 1
+            assert at < 1000
             for mix in 0u64..8 {
                 let (o, done) = cut_then_damage(1 + seed / 4, at, mix * 9 + at * 72, (mix + at) % 8, all, more)
                 if o == .Lost || o == .WrongAnswer || o == .CheckMissedIt { let _ = dbg("cut at $at, mix $mix, all copies $all, more after $more: $o") }
@@ -234,6 +238,80 @@ test "damage: to the newest root, after a power cut around a structure change" (
                 if done { finished += 1; assert o == (if all { Outcome.WontOpen } else { Outcome.Right }) }
             }
         }
-        assert finished > 0
+    }
+}
+
+/// Saves some big records, with a session of its own.
+priv fn saves_big(db: Store, from: u64, count: u64) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    for i in from..from + count { if (try save(s, 1, "big$i", "g".repeat(8500))).is_err() { return false } }
+    true
+}
+
+/// A log file grows, maybe while a tidy-up is making a root that still has its old size. As soon as the saves are done, the power goes,
+/// and the end of that file goes missing as well. Says how many of the saves are there afterwards, or nothing if it won't open.
+priv fn grow_then_cut(during: bool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 40, ..small() }
+        let names = ["data", "log0", "log1"]
+        let after: Vec<Vec<u8>> = []
+        {
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let .Some(log) = s.log else { fail Wrong.Unhealthy }
+            // The file in use grows first, so it's much bigger than the other one. Then they swap.
+            let first = 1 + s.store.with_desk { mut d => d.log_file }
+            if !saves_big(db, 0, 12) { fail Wrong.Unhealthy }
+            s.store.turn.acquire(1)
+            let started = try start_tidy(s, log)
+            s.store.turn.release(1)
+            let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+            let .Some(t) = move begun else { fail Wrong.Unhealthy }
+            let second = 3 - first
+            let was = Drive.size(Drive.find(names[second]))
+            let saved = false
+            if during {
+                scope {
+                    let saver = fork { saves_big(db, 12, 4) }
+                    a_moment()
+                    let done = try finish_tidy(s, log, move t)
+                    saved = std.tasks.Task.join_ok(move saver) && done.is_ok()
+                }
+            } else {
+                finish_tidy(s, log, move t)?
+                saved = saves_big(db, 12, 4)
+            }
+            if !saved || Drive.size(Drive.find(names[first])) <= was || Drive.size(Drive.find(names[second])) <= was { fail Wrong.Unhealthy }
+            for n in names { after.push(Drive.bytes(Drive.find(n), true)) }
+            after[second].truncate(was)
+        }
+        for i in 0u64..3 { Drive.replace(Drive.find(names[i]), after[i].view_of()) }
+        Drive.all_let_go()
+        let opened = try open<Error>("/db", options, again)
+        match move opened {
+            .Err(e) => { if !(e is .Log { .. }) { fail e }; .None },
+            .Ok(db) => {
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let count: u64 = 0
+                for i in 0u64..16 { if (value_of(s, 1, "big$i") ?? .None).is_some() { count += 1 } }
+                .Some(count)
+            },
+        }
+    }
+}
+
+test "damage: a log file that has just grown is noticed when it's cut short, even if a tidy-up was running" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for during in [false, true] {
+            let there = grow_then_cut(during)?
+            if there.is_some() { let _ = dbg("during a tidy-up $during: $there of 16 saves are there, and nobody noticed") }
+            assert there.is_none()
+        }
     }
 }

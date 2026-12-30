@@ -398,3 +398,75 @@ test "threads: writes that come faster than tidy-ups can save them" (seed: u64) 
         assert count_after(options, 300) == .Some(540)
     }
 }
+
+/// Loads a tree with a session of its own, and gives up in the end.
+priv fn loads_and_gives_up(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    let w = s.begin() ?? { return false }
+    let loaded = try load_rows(mut w, s, 5, 300, "loaded ".repeat(30))
+    let gave = try w.give_up(s, ()).wait(s)
+    loaded.is_ok() && gave.is_ok()
+}
+
+/// Only one thread at a time may flush the data file or write to it, or the wrong one could hear that a flush failed.
+test "threads: a load waits to write while a tidy-up is flushing" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        // The file has room to start with, because growing it doesn't have to wait.
+        let options = Options { step: 4_194_304, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, next_again)?
+        defer db.close()
+        assert by_itself(db, true) == .Some(1)
+        Drive.set_faults(Faults { hold: 1 })
+        let (tidied, loaded, early) = (false, false, 0u64)
+        scope {
+            let tidier = fork { tidies(db) }
+            Drive.wait_for_hold()
+            Drive.set_faults(Faults {})
+            let loader = fork { loads_and_gives_up(db) }
+            a_moment()
+            early = Drive.counts().writes
+            Drive.let_go()
+            tidied = std.tasks.Task.join_ok(move tidier)
+            loaded = std.tasks.Task.join_ok(move loader)
+        }
+        assert early == 0 && tidied && loaded
+        assert Drive.counts().writes > 0
+    }
+}
+
+/// Starts a write on top of one that isn't safe, and reads what it started from. That's the count, or nothing if it went wrong.
+priv fn settles(db: Store) -> Option<u64> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let w = s.begin() ?? { return .None }
+    let count = try { let n = w.settle(s)?; let c = try is_right(n, 40, 1); n.close(); match c { .Ok(.Some(count)) => count, _ => 1000 } }
+    w.give_up(s, ()).wait(s) ?? {}
+    match count { .Ok(c) => .Some(c), .Err(_) => .None }
+}
+
+test "threads: a snapshot of what a write started from waits until that's safe" {
+    for fails in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), next_again)?
+            defer db.close()
+            Drive.set_faults(Faults { hold: 1, flush: if fails { 1 } else { 0 } })
+            let answered = std.sync.Atomic.new<u64>(0)
+            let (saved, early) = (false, 0u64)
+            let seen: Option<u64> = .None
+            scope {
+                let saver = fork { by_itself(db, true) == .Some(1) }
+                Drive.wait_for_hold()
+                let settler = fork { let r = settles(db); answered.store(1, .Release); r }
+                a_moment()
+                early = answered.load(.Acquire)
+                Drive.let_go()
+                saved = std.tasks.Task.join_ok(move saver)
+                seen = std.tasks.Task.join_ok(move settler)
+            }
+            assert early == 0 && saved == !fails && seen == (if fails { .None } else { .Some(1) })
+        }
+    }
+}

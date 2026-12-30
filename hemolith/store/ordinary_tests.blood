@@ -166,28 +166,41 @@ test "ordinary: parts, lists of trees and values added to the end agree in a sna
     }
 }
 
-/// A write that changes or deletes most of what's there, and then doesn't get saved.
-priv fn goes_wrong(s: Session, way: u64) -> Result<(), Error> needs { std.sys.Fs, Drive } {
+/// Builds a tree of rows with long keys, for a write to take.
+priv fn load_rows(mut w: Write, s: Session, tree: u64, rows: u64, value: str) needs { std.sys.Fs } fails { Error } {
+    let l = w.start_load(s, 100)
+    let added = try { for i in 1000u64..1000 + rows { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(value).view_of())? } }
+    if added is .Err(e) { l.give_up(s); fail e }
+    w.take_load(s, move l, tree)?
+}
+
+/// How a write ends without being saved.
+@derive(Copy, Eq, Show)
+priv enum Miss { GaveUp, BadTime, NoRoom, NoRoomInLog, NoRoomForRoot, LoadGaveUp }
+
+/// A write that changes or deletes most of what's there, maybe loads a tree as well, and then doesn't get saved.
+priv fn goes_wrong(s: Session, how: Miss, loads: bool) -> Result<(), Error> needs { std.sys.Fs, Drive } {
     let w = (try s.begin())?
     let big = "big".repeat(25_000)
     let made = try {
         for i in 0u64..60 { make(mut w, s, change(1, "k$i", if i % 3 == 0 { "" } else { "wrong$i" }).view_of())? }
-        if way == 2 || way == 4 { make(mut w, s, change(1, "big", "big".repeat(60_000)).view_of())? }
-        if way == 5 {
+        if loads { load_rows(mut w, s, 5, 300, "loaded ".repeat(30))? }
+        if how == .NoRoom || how == .NoRoomForRoot { make(mut w, s, change(1, "big", "big".repeat(60_000)).view_of())? }
+        if how == .LoadGaveUp {
             let l = w.start_load(s, 100)
-            let added = try { for i in 100u64..400 { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("loaded").view_of())? } }
-            if added is .Err(e) { l.give_up(s); fail e }
-            w.take_load(s, move l, 1)?
+            let added = try { for i in 1000u64..1300 { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(big).view_of()[0..900])? } }
+            l.give_up(s)
+            if added is .Err(e) { fail e }
         }
     }
     if made is .Err(e) { w.give_up(s, ()).wait(s) ?? {}; return .Err(e) }
-    if way == 0 || way == 5 { return try w.give_up(s, ()).wait(s) }
+    if how == .GaveUp || how == .LoadGaveUp { return try w.give_up(s, ()).wait(s) }
     Drive.set_faults(Faults { room: Drive.size(1) + Drive.size(2) + Drive.size(3) })
-    let done = match way {
-        1 => try w.finish(s, NO_TIME, "r", .Ordinary),
-        // The data file has no room, or only the log has none, which it finds out after the pages have their numbers.
-        2 => try w.finish(s, 0, "r", .Ordinary),
-        3 => try w.finish(s, 0, std.bytes.of_str(big).view_of(), .Ordinary),
+    let done = match how {
+        .BadTime => try w.finish(s, NO_TIME, "r", .Ordinary),
+        .NoRoom => try w.finish(s, 0, "r", .Ordinary),
+        // The data file has room, and only the log has none. It finds that out after the pages have their numbers.
+        .NoRoomInLog => try w.finish(s, 0, std.bytes.of_str(big).view_of(), .Ordinary),
         _ => try w.finish_without_log(s),
     }
     Drive.set_faults(Faults {})
@@ -195,22 +208,26 @@ priv fn goes_wrong(s: Session, way: u64) -> Result<(), Error> needs { std.sys.Fs
 }
 
 test "ordinary: after a write that was dropped or refused, the next one can change the same pages" {
-    for way in 0u64..6 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
-            create("/db", small())?
-            let db = open<Error>("/db", small(), again)?
-            defer db.close()
-            let s = db.open_session()?
-            defer s.close()
-            for i in 0u64..60 { save(s, 1, "k$i", "first $i".repeat(20))? }
-            for round in 0u64..3 {
-                let went = goes_wrong(s, way)
-                assert went == (match way { 0 | 5 => .Ok(()), 1 => .Err(Error.NotATime), _ => .Err(Error.DiskFull) })
-                for i in 0u64..60 { assert value_of(s, 1, "k$i")? == .Some(if round == 0 { "first $i".repeat(20) } else { "${round - 1} for $i" }) }
-                for i in 0u64..60 { save(s, 1, "k$i", if i % 2 == 0 { "" } else { "x" })? }
-                for i in 0u64..60 { save(s, 1, "k$i", "$round for $i")? }
-                if round == 1 { s.tidy()? }
-                is_healthy(s)?
+    for loads in [false, true] {
+        for how in [Miss.GaveUp, .BadTime, .NoRoom, .NoRoomInLog, .NoRoomForRoot, .LoadGaveUp] {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..60 { save(s, 1, "k$i", "first $i".repeat(20))? }
+                for round in 0u64..3 {
+                    let went = goes_wrong(s, how, loads)
+                    if went != (match how { .GaveUp | .LoadGaveUp => .Ok(()), .BadTime => .Err(Error.NotATime), _ => .Err(Error.DiskFull) }) { let _ = dbg("$how, loads $loads: $went"); assert false }
+                    // Every page that it took is free again.
+                    is_healthy(s)?
+                    for i in 0u64..60 { assert value_of(s, 1, "k$i")? == .Some(if round == 0 { "first $i".repeat(20) } else { "${round - 1} for $i" }) }
+                    for i in 0u64..60 { save(s, 1, "k$i", if i % 2 == 0 { "" } else { "x" })? }
+                    for i in 0u64..60 { save(s, 1, "k$i", "$round for $i")? }
+                    if round == 1 { s.tidy()? }
+                    is_healthy(s)?
+                }
             }
         }
     }

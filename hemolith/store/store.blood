@@ -205,12 +205,13 @@ priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
 /// Whether a write ran out of room. Never ask this about a flush.
 fn is_full(k: std.sys.IoKind) -> bool { k is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) }
 
-/// Runs `body` with the desk, while nobody else can use it. It must not reach the disk.
+/// Runs `body` with the desk, while nobody else can use it. It must not reach the disk, and it can't fail: in Blood 0.0.27 that would
+/// skip giving the turn back.
 @inline
-fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body } fails E) -> R fails E {
+fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body }) -> R {
     s.desk_turn.acquire(1)
     defer s.desk_turn.release(1)
-    s.desk.with(body)?
+    s.desk.with(body)
 }
 
 /// Refuses everything new from here on.

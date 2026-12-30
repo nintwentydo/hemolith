@@ -170,6 +170,13 @@ fn Session.tidy_in_turn(s: Session) -> bool needs { std.sys.Fs } fails { Error }
 /// A tidy-up that's under way. New log records already go to the other file.
 priv linear struct Tidy { switched: hemolith.log.Switch, state: State, changes: hemolith.pages.MapChanges, log_sizes: (u64, u64) }
 
+/// New records go to the log's other file from here on. The caller has the turn, so no write can look at the wrong file's size.
+priv fn switch_log(store: Core, log: hemolith.log.Log) -> hemolith.log.Switch needs { std.sys.Fs } fails { Error } {
+    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    store.with_desk { mut d => d.log_file = 1 - d.log_file }
+    switched
+}
+
 /// Picks the state to save, while no write can start. If there's something to do, the caller then has the file's turn.
 priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { std.sys.Fs } fails { Error } {
     let store = s.store
@@ -179,7 +186,7 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     if store.is_stopped() { fail Error.Stopped }
     if state.number == saved { store.file_turn.release(1); return .None }
     let sizes = log_sizes(store.folder)?
-    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    let switched = switch_log(store, log)?
     // The switch flushed everything, and nobody could add to it since.
     store.publish(state.logged)
     let changes = store.with_desk { mut d =>
@@ -205,6 +212,8 @@ priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std
 fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChanges, mark: hemolith.log.Mark, log_sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let store = s.store
     if mark.number != state.logged { fail Error.BadRoot }
+    // After a flush has failed, some pages may be gone, and the next flush wouldn't say so.
+    if store.is_stopped() { fail Error.Stopped }
     store.with_desk { mut d => d.log_file = mark.generation % 2 }
     let _ = s.write_waiting()?
     let (saved, unsure) = store.with_desk { mut d => (d.saved, d.unsure) }
@@ -320,7 +329,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
     let .Some(log) = s.log else { undo(store, sealed); fail Error.Stopped }
     store.file_turn.acquire(1)
     defer store.file_turn.release(1)
-    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    let switched = switch_log(store, log)?
     store.publish(base.logged)
     let state = State { number: base.number + 1, logged: base.logged, names: sealed.names }
     // Readers keep the old state until the root is safe. It can't be in `coming`, or another thread could show it too early.
