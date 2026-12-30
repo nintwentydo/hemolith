@@ -75,6 +75,8 @@ priv fn explained(code: Code) -> Option<str> {
 priv fn only_hemolith(tree: str) -> Option<str> {
     if tree.starts_with("(table ") || tree.starts_with("(alter ") || tree.contains(" (table ") { return .Some("the trial had no structure commands") }
     if tree.contains("(now)") { return .Some("the trial had no now()") }
+    // The plain form writes every other kind of value with a `#`, and no text in these cases has one.
+    if tree.contains("#") { return .Some("the trial had no decimals or floats") }
     // The trial always took `one` as the keyword. An exact update has the table's name after it.
     if tree.ascii_lower_str().contains("(update one ((") { return .Some("update one set x = 1 changes a table called one") }
     .None

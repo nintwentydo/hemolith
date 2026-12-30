@@ -55,6 +55,7 @@ Hemolith reads these, and `grammar.py` refuses them:
 | --- | --- |
 | `create`, `alter` and `drop` | The trial left them out. |
 | `now()` | It was added later. |
+| `1.50`, `1e3` | The trial only had whole numbers. |
 | `update one set a = 1` | The table is called `one`. The trial always took `one` as the keyword. |
 
 `neutral.py` smooths over one more. Hemolith reads `(a).b` as `a.b`, and the trial left that to a later step.
