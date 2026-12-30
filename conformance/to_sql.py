@@ -167,7 +167,9 @@ class Translator:
         if a.soft == "uuid" and b.kind == "row":
             return self.typed_text(a.raw, b)
         if a.kind == "json" and a.soft == "param" and b.kind in ("row", "id", "table_and_id"):
-            table, id = a.raw["table"], a.raw["id"].lower()
+            if not isinstance(a.raw, dict) or set(a.raw) != {"table", "id"} or a.raw["table"] not in self.tables:
+                raise Disagree(f"The reference took {json.dumps(a.raw)} for a row.")
+            table, id = a.raw["table"], self.an_id(a.raw["id"])
             if b.kind == "row":
                 return Sql(self.text(id), "row", tables=(table,))
             return Sql(self.text(f"{table}/{id}"), "table_and_id", tables=(table,))
@@ -177,10 +179,18 @@ class Translator:
             return self.float(a.raw.numerator / a.raw.denominator)
         return a
 
+    @staticmethod
+    def an_id(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value, re.ASCII | re.I):
+            raise Disagree(f"The reference took {value!r} for an ID.")
+        return value.lower()
+
     def typed_text(self, value, like):
         kind = like.kind
         if kind in ("id", "row"):
-            return replace(like, code=self.text(value.lower()), raw=None, soft="", alias="")
+            if len(like.tables) > 1:
+                raise Disagree("The reference took an ID for a row, and there's no telling which table it's in.")
+            return replace(like, code=self.text(self.an_id(value)), raw=None, soft="", alias="")
         if kind == "bytes":
             return Sql(self.pick(f"x'{value}'", f"'\\x{value}'::bytea"), "bytes")
         if kind == "enum":

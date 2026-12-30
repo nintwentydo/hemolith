@@ -166,6 +166,20 @@ class Translating(unittest.TestCase):
             with self.subTest(text), self.assertRaises(Disagree):
                 sql(text)
 
+    def test_it_disagrees_with_an_id_that_should_have_been_refused(self):
+        schema = SCHEMA + "; create table Pin (what references Shop | Trip optional, shop references Shop optional)"
+        id = generate.row_id(1)
+        good = {"table": "Shop", "id": id}
+        for text, value in [("what = $x", good), ("$x = shop", good), ("what.id = $x", good), ("shop.id = $x", good), ("shop = $x", id),
+                            ("shop.id = $x", id.upper()), ("shop = $x", None)]:
+            sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
+        for text, value in [("what = $x", id), ("$x = what", id), (f"what = '{id}'", None), (f"what = uuid '{id}'", None), ("what.id = $x", id),
+                            ("what = $x", {**good, "n": 1}), ("shop = $x", {"id": id}), ("what.id = $x", {**good, "table": None}),
+                            ("shop.id = $x", {**good, "id": 1}), ("what = $x", {**good, "table": "shop"}), ("what = $x", ["Shop", id]),
+                            ("shop = $x", {**good, "id": id.replace("-7", "-4")}), ("shop = $x", "5"), ("shop.id = $x", id + "0")]:
+            with self.subTest(text, value=value), self.assertRaises(Disagree):
+                sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
+
 
 class Making(unittest.TestCase):
     @classmethod

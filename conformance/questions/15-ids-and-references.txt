@@ -96,6 +96,52 @@ delete from Post where true
 --- after
 - p
 
+=== Rules look at the table and the ID
+why: The post and the photo share an ID, so pins 1 and 2 are on two rows, and so are the two tags with n = 1. A third pin on the photo is one too many, and so is another tag with n = 1 on the post. Deleting the post clears only its own pin. The photo's pin and tag stay, and the tag on the photo isn't in the way.
+reading: several-tables, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Pin (n int, what references Post | Photo optional unique on delete set null);
+create table Tag (n int, what references Post | Photo, unique (n, what))
+--- rows
+table Post title
+--- ask
+insert into Post set id = $id, title = 'post';
+insert into Photo set id = $id, title = 'photo';
+insert into Pin set n = 1, what = one(Post);
+insert into Pin set n = 2, what = one(Photo);
+insert into Tag set n = 1, what = one(Post);
+insert into Tag set n = 1, what = one(Photo)
+--- params
+{"id": "019b0000-0000-7abc-8def-0123456789ab"}
+--- changed 6
+--- after
++ Post p {"title": "post"}
++ Photo h {"title": "photo"}
++ Pin i1 {"n": 1, "what": "@p"}
++ Pin i2 {"n": 2, "what": "@h"}
++ Tag t1 {"n": 1, "what": "@p"}
++ Tag t2 {"n": 1, "what": "@h"}
+--- ask
+insert into Pin set n = 3, what = one(Photo)
+--- refuse unique_clash
+--- ask
+insert into Tag set n = 1, what = one(Post)
+--- refuse unique_clash
+--- ask
+delete from Post where true
+--- refuse delete_blocked
+blocked by Tag.what 1
+--- ask
+delete from Tag where what = one(Post);
+delete from Post where true
+--- changed 2
+--- after
+- t1
+- p
+~ i1 {"what": null}
+
 === An ID in capitals is the same ID
 why: Capitals mean nothing in hex. IDs always come back in lower case, so apps can compare them as text.
 reading: own-id
@@ -590,6 +636,75 @@ select count(what.id from Comment) as n, count(distinct what.id from Comment) as
 select n from Comment group by what.id
 --- refuse not_fixed
 
+=== Two parameters with one table and ID are still two
+why: A parameter in a group's key is only the same as itself. All three comments are on post p1 or photo h1, and two of them are on p1. The second parameter holds the same table and ID, but it could hold another next time.
+reading: group-expression, reference-parameter, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+c2 [2, "@p1", null]
+c3 [3, "@h1", "@p1"]
+--- ask
+select what.id = $a as same, count(*) as c from Comment where post is not null or n = 2 group by what.id = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[false, 1]
+[true, 2]
+--- ask
+select what.id = $b as same, count(*) as c from Comment group by what.id = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+--- ask
+select what = $a as same, count(*) as c from Comment where post is not null or n = 2 group by what = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[false, 1]
+[true, 2]
+--- ask
+select what = $b as same, count(*) as c from Comment group by what = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+--- ask
+select post.id = $a as same, count(*) as c from Comment where post is not null or n = 2 group by post.id = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[null, 1]
+[true, 2]
+--- ask
+select post.id = $b as same, count(*) as c from Comment group by post.id = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+--- ask
+select post = $a as same, count(*) as c from Comment where post is not null or n = 2 group by post = $a order by c
+--- params
+{"a": {"table": "Post", "id": "@p1"}}
+--- answer
+{"same": "boolean", "c": "int"}
+[null, 1]
+[true, 2]
+--- ask
+select post = $b as same, count(*) as c from Comment group by post = $a
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse not_fixed
+
 === An ID with its table can't be sorted
 why: Nothing says whether a post comes before a photo. There's one comment, so there'd be nothing to put in order anyway.
 reading: several-tables, sortable
@@ -878,6 +993,31 @@ select title from Photo where id = $ref
 {"ref": {"table": "Video", "id": "@h1"}}
 --- refuse type_mismatch
 --- ask
+select title from Photo where $ref = id
+--- params
+{"ref": {"table": "Video", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select title from Post where $ref != id
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref = post
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref = post.id
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Video", "id": "@v1"}}
+--- refuse type_mismatch
+--- ask
 insert into Comment set n = 1, post = $ref
 --- params
 {"ref": {"table": "Photo", "id": "@h1"}}
@@ -1037,6 +1177,21 @@ select n from Comment where $ref < post.id
 --- params
 {"ref": {"table": "Post", "id": "@p1"}}
 --- refuse type_mismatch
+--- ask
+select n from Comment where $ref < what.id
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref >= what.id
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref <= what
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse whole_row
 --- ask
 select n from Comment where post > $ref
 --- params

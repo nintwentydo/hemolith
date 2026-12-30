@@ -288,6 +288,11 @@ select a.id from E;
 create table P (n int)
 --- refuse unknown_table
 --- ask
+create table E (a references Q | P);
+select a.id from E;
+create table P (n int)
+--- refuse unknown_table
+--- ask
 create table E (a references P | Q);
 select a.id from E;
 create table P (n int)
