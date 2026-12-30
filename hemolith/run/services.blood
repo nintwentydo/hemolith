@@ -74,9 +74,21 @@ pub service Rows {
 ///
 /// If any call fails, the caller calls [[Changes.undo]]. A layer that ends without [[Changes.finish]]
 /// having worked leaves everything as it was, too.
+///
+/// **Sending a write again.** A write can carry a [[WriteKey]], so that a repeat gets the first reply
+/// and doesn't happen twice. The steps, in order, are what the server's write path does:
+///
+/// 1. `begin`, then `earlier`. Two copies can arrive together, so it's only safe to ask once begun.
+/// 2. If it's new, do the work, make the reply, and pass both to `finish`.
+/// 3. If anything was refused, `finish` included, then `undo`, make the reply for the refusal, and pass
+///    that to `keep_refusal`.
 pub service Changes {
-    /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works.
+    /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works. Requests that change
+    /// things run one at a time, so this may wait for another one to end.
     fn begin() fails { ChangeError }
+
+    /// What became of an earlier write with this ID. Refusals count too.
+    fn earlier(write: WriteKey) -> Earlier fails { ChangeError }
 
     /// Adds a row and gives its ID and number. `row` is in row form, written for the table's current
     /// version. With no `id`, the layer makes one. An `id` is already known to be a UUIDv7. One that has
@@ -102,13 +114,47 @@ pub service Changes {
     /// For `LosesData` the caller has already asked the user.
     fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError }
 
-    /// Looks at unique rules and references, then makes the whole request real. References come first
-    /// and are refused in this order: rows in the way of a delete, then references to rows that were
-    /// never there.
-    fn finish() fails { ChangeError }
+    /// Looks at unique rules and references, then makes the whole request real. It refuses for the first
+    /// of these it finds: two rows that clash, rows in the way of a delete, and a reference to a row that
+    /// was never there.
+    ///
+    /// If the write has a key, `reply` is saved **in the same step** as the changes, so a power cut can't
+    /// keep one and lose the other. It's at most [[MAX_REPLY_BYTES]].
+    fn finish(reply: Option<SavedReply>) fails { ChangeError }
+
+    /// Saves the reply to a write that was refused, and nothing else. Call it after [[Changes.undo]]. It's
+    /// a whole request of its own, with no `begin` or `finish`.
+    ///
+    /// Another copy of the same write could have run since the undo. If there's a reply for this ID by
+    /// now, the layer keeps that one.
+    fn keep_refusal(reply: SavedReply) fails { ChangeError }
 
     /// Forgets everything since [[Changes.begin]]. It's fine to call it twice.
     fn undo()
+}
+
+/// The ID that an app gave a write, and a fingerprint of what the write says. The fingerprint is how a
+/// repeat is told from a different write that has the same ID by mistake. Whoever takes the request in
+/// works it out, from everything that affects what the request does.
+@derive(Copy, Eq, Show)
+pub struct WriteKey { pub id: std.Uuid, pub fingerprint: [u8; 32] }
+
+/// What a write was told, to be told again. The bytes mean nothing here or to a layer.
+@derive(Eq, Show)
+pub struct SavedReply { pub write: WriteKey, pub reply: Vec<u8> }
+
+/// The longest reply that can be saved: 1 MiB, the same as the longest value. A write with a key whose
+/// reply is longer is refused before it changes anything.
+pub const MAX_REPLY_BYTES: u64 = 1_048_576
+
+@derive(Eq, Show)
+pub enum Earlier {
+    /// This ID hasn't been seen, or its record is too old and has gone.
+    New,
+    /// The same write came before. This is what it was told.
+    Same(Vec<u8>),
+    /// A different write used this ID. That's a mistake in the app.
+    Different,
 }
 
 /// Why a layer couldn't read. The codes are the layer's own, such as `damaged_page`, and shouldn't

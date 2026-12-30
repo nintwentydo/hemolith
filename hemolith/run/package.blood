@@ -1,6 +1,7 @@
 Package {
     name: "hemolith.run"
     caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
         Dep { name: "hemolith.value", caps: [] },
         Dep { name: "hemolith.schema", caps: [] },
