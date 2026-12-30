@@ -1,2 +1,57 @@
 /// Sorted trees of bytes on 8 KB pages that are replaced, never changed in place.
 namespace hemolith.pages
+
+/// How many bytes a page holds.
+pub const PAGE: u64 = 8192
+/// How many 64-bit words that is.
+pub const WORDS: u64 = PAGE / 8
+
+/// Points at a page: where it is in the file, and the checksum its bytes must have.
+///
+/// Page numbers are used again once nobody needs the old page. So two pages are the same only if the whole
+/// `PageRef` matches, never just the number.
+@derive(Copy, Eq, Show, std.Hash)
+pub struct PageRef { pub page: u32, pub sum: u32 }
+
+/// What's wrong with a page we can't use.
+@derive(Copy, Eq, Show)
+pub enum Damage {
+    /// Its bytes don't match the checksum in the page that points to it.
+    Checksum,
+    /// The file ends before the page does.
+    Missing,
+    /// It matches its checksum, but what it holds makes no sense.
+    Contents,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Damaged { page: u32, what: Damage },
+    /// The disk refused to read or write this page.
+    Disk { page: u32, kind: std.sys.IoKind },
+}
+
+/// A short name for each error that never changes, for programs to look at.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Damaged { .. } => "damaged_page",
+        .Disk { .. } => "disk_error",
+    }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Damaged { page, what } => match what {
+                .Checksum => s.push("page $page is damaged: its contents don't match its checksum"),
+                .Missing => s.push("page $page is damaged: the file ends before it"),
+                .Contents => s.push("page $page is damaged: its contents don't make sense"),
+            },
+            .Disk { page, kind } => s.push("the disk couldn't read or write page $page: ${std.sys.IoKind.message(kind)}"),
+        }
+    }
+}
+
+/// The checksum of a page's bytes.
+@inline
+pub fn checksum(page: [u8]) -> u32 { std.hash.crc32(page) }
