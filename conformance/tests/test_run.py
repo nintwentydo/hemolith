@@ -1,9 +1,11 @@
 """The runner has to fail when a program is wrong. Each lie in liar.py is one way to be wrong."""
 import contextlib
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from conformance import run
@@ -20,8 +22,11 @@ def runner(*args, folder=SAMPLE):
     return code, out.getvalue()
 
 
-def liar(name, *args, folder=SAMPLE):
-    return runner("--target", f"{sys.executable} {HERE / 'liar.py'} {name}", "--timeout", "2", *args, folder=folder)
+def liar(name, *args):
+    done = subprocess.run([sys.executable, str(HERE.parent / "run.py"), "--folder", str(SAMPLE), "--timeout", "2",
+                           "--target", f"{sys.executable} {HERE / 'liar.py'} {name}", *args],
+                          capture_output=True, text=True)
+    return done.returncode, done.stdout + done.stderr
 
 
 class Honest(unittest.TestCase):
@@ -79,9 +84,11 @@ class Lies(unittest.TestCase):
         self.assertEqual(set(self.NOTICED) | {"nothing"}, set(LIES))
 
     def test_each_lie_is_noticed(self):
+        with ThreadPoolExecutor(8) as pool:
+            replies = {name: pool.submit(liar, name, "--only", question) for name, (question, _) in self.NOTICED.items()}
         for name, (question, word) in self.NOTICED.items():
             with self.subTest(lie=name):
-                code, out = liar(name, "--only", question)
+                code, out = replies[name].result()
                 self.assertEqual(code, 1, out)
                 if name == "not-built":
                     self.assertIn("1 not built", out)
