@@ -1,0 +1,39 @@
+/// Why a walk stopped without a full answer.
+namespace hemolith.graph
+
+/// Once a walk fails, it keeps failing the same way. The answers it gave before then are not
+/// the whole answer, so a caller must not treat them as one.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The walk needed more work than its limit allows.
+    WorkLimit,
+    /// The walk needed more memory than its limit allows.
+    MemoryLimit,
+    /// The cheapest total for a pair is 2^128 - 1 or more.
+    CostOverflow,
+    /// This link's cost is below zero.
+    NegativeCost { link: u64 },
+    /// This link has no cost.
+    MissingCost { link: u64 },
+    /// `paths(0)` asks for a route with no steps.
+    NoSteps,
+    /// The source gave links or rows out of order, gave too many, or said there were more and
+    /// gave none.
+    BrokenSource,
+    /// The source couldn't read. The code is the source's own.
+    SourceFailed { code: u64 },
+}
+
+/// A short name for the error that stays the same between versions.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .WorkLimit => "work_limit",
+        .MemoryLimit => "memory_limit",
+        .CostOverflow => "cost_overflow",
+        .NegativeCost { .. } => "negative_cost",
+        .MissingCost { .. } => "missing_cost",
+        .NoSteps => "no_steps",
+        .BrokenSource => "broken_source",
+        .SourceFailed { .. } => "source_failed",
+    }
+}

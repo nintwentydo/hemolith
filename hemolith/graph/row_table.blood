@@ -1,0 +1,156 @@
+// Kernel: RowTable finds a row's place by open addressing, and empties itself by changing one number.
+// Reference: hemolith/graph/row_table_tests.blood#Plain
+// Test: hemolith/graph/row_table_tests.blood#row table matches a plain list
+/// A table from row numbers to small places, for telling which rows a walk has met.
+namespace hemolith.graph
+
+/// A slot is in use only if its `turn` is the table's current one.
+@derive(Copy)
+priv struct Slot {
+    priv key: u64,
+    priv place: u32,
+    priv turn: u32,
+}
+
+/// The table never deletes. Emptying it starts a new turn, which makes every old slot stale at
+/// once, and goes back to using only the first few slots. So a small search after a big one
+/// doesn't pay for the big one's size.
+///
+/// The table doesn't keep the keys in order itself. Its owner keeps them in a list, where each
+/// key's place is its index, and passes that list in so the table can rebuild when it grows.
+priv struct RowTable {
+    priv slots: Vec<Slot>,
+    /// How many slots are in use this turn, always a power of two (or 0 before the first key).
+    priv size: u64,
+    priv shift: u64,
+    priv count: u64,
+    priv turn: u32,
+}
+
+priv const NO_PLACE: u32 = 0x7FFF_FFFF
+priv const FIRST_SLOTS: u64 = 64
+priv const FREE_PROBES: u64 = 8
+
+priv fn new_row_table() -> RowTable {
+    RowTable { slots: [], size: 0, shift: 58, count: 0, turn: 0 }
+}
+
+/// Spreads row numbers over the slots. Nearby numbers land far apart.
+@inline(always)
+@overflow(wrap)
+priv fn slot_of(t: RowTable, key: u64) -> u64 {
+    ((key ^ (key >> 32)) * 0x9E37_79B9_7F4A_7C15) >> t.shift
+}
+
+/// Forgets every key.
+priv fn clear_table(mut t: RowTable) {
+    t.count = 0
+    set_table_size(mut t, if t.slots.len() == 0 { 0 } else { FIRST_SLOTS })
+    start_turn(mut t)
+}
+
+priv fn set_table_size(mut t: RowTable, size: u64) {
+    t.size = size
+    t.shift = if size == 0 { 58 } else { 64 - size.trailing_zeros() }
+}
+
+priv fn start_turn(mut t: RowTable) {
+    if t.turn == std.u32.MAX {
+        for slot in mut t.slots { slot.turn = 0 }
+        t.turn = 0
+    }
+    t.turn = t.turn + 1
+}
+
+/// The place of `key`, or `NO_PLACE`.
+@inline
+priv fn find_place(t: RowTable, key: u64, mut meter: Meter) -> u32 fails { Error } {
+    if t.size == 0 { return NO_PLACE }
+    let at = slot_of(t, key)
+    let probes: u64 = 0
+    while true {
+        let slot = t.slots[at]
+        if slot.turn != t.turn { return NO_PLACE }
+        if slot.key == key { return slot.place }
+        at = (at + 1) & (t.size - 1)
+        probes = probes + 1
+        if probes > FREE_PROBES { spend(mut meter, 1)? }
+    }
+    NO_PLACE
+}
+
+/// The place of `key`, adding it at `keys.len()` if it's new. The caller then adds it to `keys`.
+/// The table holds `keys[from..]`.
+@inline
+priv fn find_or_add(mut t: RowTable, key: u64, keys: Vec<u64>, from: u64, mut meter: Meter) -> u32 fails { Error } {
+    if (t.count + 1) * 2 > t.size { grow_table(mut t, keys, from, mut meter)? }
+    probe_or_add(mut t, key, keys.len().to_u32(), mut meter)?
+}
+
+@inline(always)
+priv fn probe_or_add(mut t: RowTable, key: u64, place: u32, mut meter: Meter) -> u32 fails { Error } {
+    let at = slot_of(t, key)
+    let probes: u64 = 0
+    while true {
+        let slot = t.slots[at]
+        if slot.turn != t.turn {
+            t.slots[at] = Slot { key, place, turn: t.turn }
+            t.count = t.count + 1
+            return place
+        }
+        if slot.key == key { return slot.place }
+        at = (at + 1) & (t.size - 1)
+        probes = probes + 1
+        if probes > FREE_PROBES { spend(mut meter, 1)? }
+    }
+    place
+}
+
+/// Doubles the slots in use and puts the keys back. The keys are in the owner's list, so the old
+/// slots can go before the new ones come.
+@cold
+priv fn grow_table(mut t: RowTable, keys: Vec<u64>, from: u64, mut meter: Meter) fails { Error } {
+    let size = if t.size == 0 { FIRST_SLOTS } else { t.size * 2 }
+    if size > t.slots.len() {
+        let bytes = std.mem.size_of<Slot>()
+        uncount_bytes(mut meter, t.slots.cap() * bytes)
+        t.slots = []
+        if size > MOST_ITEMS || size * bytes > meter.memory_left { fail .MemoryLimit }
+        t.slots = Vec.filled(size, Slot { key: 0, place: 0, turn: 0 })
+        count_bytes(mut meter, t.slots.cap() * bytes)
+        t.turn = 0
+    }
+    set_table_size(mut t, size)
+    start_turn(mut t)
+    t.count = 0
+    for i in from..keys.len() {
+        let _ = probe_or_add(mut t, keys[i], i.to_u32(), mut meter)?
+    }
+}
+
+/// Takes out `key`, which must be the last one added. Nothing was placed after it, so its slot
+/// can be emptied without breaking any other key's run of probes.
+priv fn remove_last(mut t: RowTable, key: u64, mut meter: Meter) fails { Error } {
+    if t.size == 0 { return }
+    let at = slot_of(t, key)
+    let probes: u64 = 0
+    while t.slots[at].turn == t.turn {
+        if t.slots[at].key == key {
+            t.slots[at].turn = 0
+            t.count = t.count - 1
+            return
+        }
+        at = (at + 1) & (t.size - 1)
+        probes = probes + 1
+        if probes > FREE_PROBES { spend(mut meter, 1)? }
+    }
+}
+
+/// Fills an empty table with a list of different keys.
+priv fn load_table(mut t: RowTable, keys: Vec<u64>, mut meter: Meter) fails { Error } {
+    clear_table(mut t)
+    while keys.len() * 2 > t.size { grow_table(mut t, [], 0, mut meter)? }
+    for i in 0..keys.len() {
+        let _ = probe_or_add(mut t, keys[i], i.to_u32(), mut meter)?
+    }
+}

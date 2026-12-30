@@ -1,0 +1,169 @@
+/// What a walk reads: links from rows, a batch at a time.
+namespace hemolith.graph
+
+/// Which way to follow links.
+@derive(Copy, Eq, Show)
+pub enum Way {
+    /// From a link's start to its end.
+    Out,
+    /// From a link's end back to its start.
+    In,
+}
+
+priv fn reversed(way: Way) -> Way {
+    match way {
+        .Out => .In,
+        .In => .Out,
+    }
+}
+
+/// Where a walk's links come from. A table implements this.
+///
+/// A source must give the same answers for as long as one walk uses it. A walk that catches a
+/// source breaking its promises fails with `BrokenSource`. It never traps or runs forever.
+pub trait Links {
+    /// Whether each link can be followed from either side. If so, `Out` and `In` give the same
+    /// links, and a loop is still given once.
+    fn both_ways(s: Self) -> bool
+
+    /// Adds the links of `row` to the batch, in strictly ascending link number, starting with
+    /// the first one above `after`. Stops when `batch.room()` is 0. Returns whether there are
+    /// more, which can only be true if it added at least one.
+    ///
+    /// When `batch.wants_cost()` is true, every link needs its cost: use `add_cost` or
+    /// `add_wide_cost`. Otherwise `add` is enough, and the source needn't read the cost.
+    fn links(s: Self, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error }
+
+    /// Adds the rows that have at least one link that way, in strictly ascending row number,
+    /// under the same rules. A walk calls this when nothing is pinned on the side it starts from.
+    fn rows(s: Self, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error }
+}
+
+/// Where a source puts the links it reads.
+pub struct LinkBatch {
+    priv links: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv costs: Vec<Cost>,
+    /// The length at which this read is full.
+    priv full: u64,
+    /// The smallest link number the source may add next.
+    priv least: u64,
+    priv weighted: bool,
+    priv fault: Option<Error>,
+}
+
+priv fn new_link_batch(weighted: bool) -> LinkBatch {
+    LinkBatch { links: [], rows: [], costs: [], full: 0, least: 0, weighted, fault: .None }
+}
+
+/// How many more links fit.
+@inline
+pub fn LinkBatch.room(b: LinkBatch) -> u64 {
+    let used = b.links.len()
+    if used < b.full { b.full - used } else { 0 }
+}
+
+/// Whether each link needs its cost.
+@inline
+pub fn LinkBatch.wants_cost(b: LinkBatch) -> bool {
+    b.weighted
+}
+
+/// Adds a link and the row at its other end. If the walk wants costs, this is a missing cost.
+@inline
+pub fn LinkBatch.add(mut b: LinkBatch, link: u64, row: u64) {
+    if b.weighted {
+        b.refuse(.MissingCost { link })
+        return
+    }
+    let _ = b.put(link, row)
+}
+
+/// Adds a link with its cost, counted in the cost field's smallest unit. Pass `.None` when the
+/// row has no cost.
+@inline
+pub fn LinkBatch.add_cost(mut b: LinkBatch, link: u64, row: u64, cost: Option<i64>) {
+    let .Some(units) = cost else {
+        b.add_no_cost(link, row)
+        return
+    }
+    if units < 0 {
+        b.add_wide_cost(link, row, -1, 0)
+        return
+    }
+    if b.put(link, row) && b.weighted { b.costs.push(Cost.from_u64(units.to_u64())) }
+}
+
+/// Adds a link with a cost of `high * 2^64 + low`, for a field wider than 64 bits.
+pub fn LinkBatch.add_wide_cost(mut b: LinkBatch, link: u64, row: u64, high: i64, low: u64) {
+    if !b.weighted {
+        let _ = b.put(link, row)
+        return
+    }
+    if high < 0 {
+        b.refuse(.NegativeCost { link })
+        return
+    }
+    if b.put(link, row) { b.costs.push(Cost.from_halves(high.to_u64(), low)) }
+}
+
+priv fn LinkBatch.add_no_cost(mut b: LinkBatch, link: u64, row: u64) {
+    if b.weighted { b.refuse(.MissingCost { link }) } else { let _ = b.put(link, row) }
+}
+
+/// Adds a link if there's room and its number is higher than the last one's.
+@inline(always)
+priv fn LinkBatch.put(mut b: LinkBatch, link: u64, row: u64) -> bool {
+    if b.links.len() >= b.full || link < b.least {
+        b.refuse(.BrokenSource)
+        return false
+    }
+    b.links.push(link)
+    b.rows.push(row)
+    if link == std.u64.MAX { b.full = b.links.len() } else { b.least = link + 1 }
+    true
+}
+
+/// Keeps the first thing that went wrong. The walk fails with it once the source returns.
+@cold
+priv fn LinkBatch.refuse(mut b: LinkBatch, error: Error) {
+    if b.fault is .None { b.fault = .Some(error) }
+}
+
+/// Keeps the first `len` links and drops the rest.
+@inline(always)
+priv fn keep_links(mut b: LinkBatch, len: u64) {
+    b.links.truncate(len)
+    b.rows.truncate(len)
+    if b.weighted { b.costs.truncate(len) }
+}
+
+/// Where a source puts the rows it finds.
+pub struct RowBatch {
+    priv rows: Vec<u64>,
+    priv full: u64,
+    priv least: u64,
+    priv fault: Option<Error>,
+}
+
+priv fn new_row_batch() -> RowBatch {
+    RowBatch { rows: [], full: 0, least: 0, fault: .None }
+}
+
+/// How many more rows fit.
+@inline
+pub fn RowBatch.room(b: RowBatch) -> u64 {
+    let used = b.rows.len()
+    if used < b.full { b.full - used } else { 0 }
+}
+
+/// Adds a row that has at least one link.
+@inline
+pub fn RowBatch.add(mut b: RowBatch, row: u64) {
+    if b.rows.len() >= b.full || row < b.least {
+        if b.fault is .None { b.fault = .Some(.BrokenSource) }
+        return
+    }
+    b.rows.push(row)
+    if row == std.u64.MAX { b.full = b.rows.len() } else { b.least = row + 1 }
+}

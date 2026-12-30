@@ -1,0 +1,160 @@
+/// Every route of exactly n steps, when the far ends are pinned.
+namespace hemolith.graph
+
+/// Rows by how many steps away they are. A row is a new node at each number of steps, because
+/// a route may visit it again.
+priv struct Layers {
+    /// The rows of the last layer.
+    priv table: RowTable,
+    priv nodes: Nodes,
+    /// Where the last layer begins.
+    priv from: u64,
+}
+
+/// Works out which rows lie on a route before listing any. It grows layers from both ends, always
+/// the smaller side, until together they cover every step.
+priv struct Exact {
+    priv steps: u64,
+    priv near: Layers,
+    priv far: Layers,
+    priv unwind: Unwind,
+    priv places: Vec<u32>,
+    priv queue: Vec<u32>,
+}
+
+priv fn new_layers() -> Layers {
+    Layers { table: new_row_table(), nodes: new_nodes(), from: 0 }
+}
+
+priv fn new_exact(steps: u64) -> Exact {
+    Exact { steps, near: new_layers(), far: new_layers(), unwind: new_unwind(), places: [], queue: [] }
+}
+
+/// Goes back to one layer that holds only `row`, or to none.
+priv fn restart_layers(mut l: Layers, row: Option<u64>, mut meter: Meter) fails { Error } {
+    clear_table(mut l.table)
+    clear_nodes(mut l.nodes)
+    l.from = 0
+    if row is .Some(first) { let _ = add_to_layer(mut l, first, mut meter)? }
+}
+
+/// The node for `row` in the last layer, adding it if it's new.
+@inline
+priv fn add_to_layer(mut l: Layers, row: u64, mut meter: Meter) -> u32 fails { Error } {
+    let count = l.nodes.rows.len()
+    let node = find_or_add(mut l.table, row, l.nodes.rows, l.from, mut meter)?
+    if node.to_u64() == count { let _ = add_node(mut l.nodes, row, mut meter)? }
+    node
+}
+
+/// Adds a layer of every row one step past the last layer.
+priv fn grow_layer<S: Links>(mut l: Layers, mut kit: Kit, source: S, way: Way) fails { Error } {
+    let (from, end) = (l.from, l.nodes.rows.len())
+    clear_table(mut l.table)
+    l.from = end
+    for node in from..end {
+        spend(mut kit.meter, 1)?
+        let row = l.nodes.rows[node]
+        let after: Option<u64> = .None
+        while true {
+            keep_links(mut kit.batch, 0)
+            let more = read_links(mut kit, source, row, way, after, kit.room)?
+            for i in 0..kit.batch.links.len() {
+                let next = add_to_layer(mut l, kit.batch.rows[i], mut kit.meter)?
+                // A longer route can come back to any link, so every one needs checking.
+                add_back(mut l.nodes, next, kit.batch.links[i], node.to_u32() | FLAG, mut kit.meter)?
+            }
+            if !more { break }
+            after = .Some(kit.batch.links[kit.batch.links.len() - 1])
+            kit.room = std.num.min(kit.room * 4, MOST_ROOM)
+        }
+    }
+}
+
+priv fn start_exact<S: Links>(mut e: Exact, mut kit: Kit, source: S, plan: Plan, far: Far) fails { Error } {
+    e.unwind.frames.clear()
+    if e.steps > FEW_STEPS && !has_enough_links(mut e.near, mut kit, source, plan, e.steps)? { return }
+    restart_layers(mut e.near, .Some(plan.anchor), mut kit.meter)?
+    restart_layers(mut e.far, .None, mut kit.meter)?
+    let covered: u64 = 0
+    let has_far = false
+    while covered < e.steps {
+        let near_size = e.near.nodes.rows.len() - e.near.from
+        let far_size = if has_far { e.far.nodes.rows.len() - e.far.from } else { far.rows.len() }
+        if near_size == 0 || far_size == 0 { return }
+        if near_size <= far_size {
+            grow_layer(mut e.near, mut kit, source, plan.way)?
+        } else {
+            if !has_far {
+                for row in far.rows { let _ = add_to_layer(mut e.far, row, mut kit.meter)? }
+                has_far = true
+            }
+            grow_layer(mut e.far, mut kit, source, reversed(plan.way))?
+        }
+        covered = covered + 1
+    }
+    join_layers(mut e, mut kit, plan, far, has_far)?
+}
+
+/// Joins the last layers of both sides, and gets ready to list the routes from the anchor.
+priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: bool) fails { Error } {
+    clear_places(mut e.places, e.near.nodes.rows.len(), mut kit.meter)?
+    e.queue.clear()
+    for node in e.near.from..e.near.nodes.rows.len() {
+        spend(mut kit.meter, 1)?
+        let row = e.near.nodes.rows[node]
+        let place = NONE
+        if has_far {
+            place = find_place(e.far.table, row, mut kit.meter)?
+        } else if is_wanted(far, row, mut kit.meter)? {
+            place = add_node(mut e.far.nodes, row, mut kit.meter)?
+        }
+        if place == NONE { continue }
+        e.places[node] = place
+        make_room(mut kit.meter, mut e.queue, 1)?
+        e.queue.push(node.to_u32())
+    }
+    let goals = if has_far { far.rows.len() } else { e.far.nodes.rows.len() }
+    turn_round(mut e.far.nodes, e.near.nodes, mut e.places, mut e.queue, mut kit.meter)?
+    let start = e.places[0]
+    if start == NONE { return }
+    start_unwind(mut e.unwind, mut e.far.nodes, start, .Exact, goals.to_u32(), plan.from_end, mut kit)?
+}
+
+/// Finds the next route. Returns false when there are no more from this anchor.
+priv fn next_exact(mut e: Exact, mut kit: Kit, plan: Plan) -> bool fails { Error } {
+    if !next_route(mut e.unwind, mut e.far.nodes, mut kit)? { return false }
+    kit.found = Found { near: plan.anchor, far: last_row(kit.route), hops: e.steps, cost: .None, has_route: true }
+    true
+}
+
+/// Shorter routes than this aren't worth counting links for.
+priv const FEW_STEPS: u64 = 16
+
+/// Whether the anchor can reach at least `steps` different links. A route can't use a link twice,
+/// so without that many there's no answer, however many ways round there are.
+priv fn has_enough_links<S: Links>(mut l: Layers, mut kit: Kit, source: S, plan: Plan, steps: u64) -> bool fails { Error } {
+    restart_layers(mut l, .Some(plan.anchor), mut kit.meter)?
+    // A two-way link is read once from each side, and a loop only once.
+    let need = if plan.both_ways { steps.saturating_mul(2) } else { steps }
+    let seen: u64 = 0
+    let node: u64 = 0
+    while node < l.nodes.rows.len() {
+        spend(mut kit.meter, 1)?
+        let row = l.nodes.rows[node]
+        node = node + 1
+        let after: Option<u64> = .None
+        while true {
+            keep_links(mut kit.batch, 0)
+            let more = read_links(mut kit, source, row, plan.way, after, kit.room)?
+            for other in kit.batch.rows {
+                seen = seen + if plan.both_ways && other == row { 2 } else { 1 }
+            }
+            if seen >= need { return true }
+            for i in 0..kit.batch.rows.len() { let _ = add_to_layer(mut l, kit.batch.rows[i], mut kit.meter)? }
+            if !more { break }
+            after = .Some(kit.batch.links[kit.batch.links.len() - 1])
+        }
+    }
+    false
+}

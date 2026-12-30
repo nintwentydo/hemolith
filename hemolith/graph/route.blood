@@ -1,0 +1,139 @@
+/// The route a walk is putting together, and the links it has already used.
+namespace hemolith.graph
+
+/// A route that grows and shrinks at one end, stored so it always reads in travel order.
+/// If it grows from its end back towards its start, it fills its lists from the back.
+priv struct Route {
+    /// Both lists have the same length, and `rows` always has one more item in use.
+    priv links: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv steps: u64,
+    priv backwards: bool,
+}
+
+priv fn new_route() -> Route {
+    Route { links: [], rows: [], steps: 0, backwards: false }
+}
+
+/// Starts again from `row`, with no steps.
+priv fn start_route(mut r: Route, row: u64, backwards: bool, mut meter: Meter) fails { Error } {
+    r.steps = 0
+    r.backwards = backwards
+    if r.rows.len() == 0 { grow_route(mut r, mut meter)? }
+    let at = if backwards { r.rows.len() - 1 } else { 0 }
+    r.rows[at] = row
+}
+
+/// Adds a step along `link` to `row`.
+@inline
+priv fn push_step(mut r: Route, link: u64, row: u64, mut meter: Meter) fails { Error } {
+    if r.steps + 1 >= r.rows.len() { grow_route(mut r, mut meter)? }
+    let len = r.rows.len()
+    if r.backwards {
+        r.links[len - 1 - r.steps] = link
+        r.rows[len - 2 - r.steps] = row
+    } else {
+        r.links[r.steps] = link
+        r.rows[r.steps + 1] = row
+    }
+    r.steps = r.steps + 1
+}
+
+/// Takes back the last step added.
+@inline
+priv fn pop_step(mut r: Route) {
+    if r.steps > 0 { r.steps = r.steps - 1 }
+}
+
+priv fn route_links(r: Route) -> [u64] {
+    let len = r.links.len()
+    if r.backwards { r.links.view_of()[len - r.steps..len] } else { r.links.view_of()[0..r.steps] }
+}
+
+priv fn route_rows(r: Route) -> [u64] {
+    let len = r.rows.len()
+    if len == 0 { return r.rows.view_of() }
+    if r.backwards { r.rows.view_of()[len - 1 - r.steps..len] } else { r.rows.view_of()[0..r.steps + 1] }
+}
+
+@cold
+priv fn grow_route(mut r: Route, mut meter: Meter) fails { Error } {
+    let old = r.rows.len()
+    let len = if old == 0 { FEWEST_ITEMS } else { old * 2 }
+    make_room(mut meter, mut r.links, len - old)?
+    make_room(mut meter, mut r.rows, len - old)?
+    for _ in old..len {
+        r.links.push(0)
+        r.rows.push(0)
+    }
+    if r.backwards && old > 0 {
+        r.links.copy_within(len - old, 0, old)
+        r.rows.copy_within(len - old, 0, old)
+    }
+}
+
+/// The links a route has used, in the order it used them. Links leave in the reverse order.
+priv struct UsedLinks {
+    priv links: Vec<u64>,
+    priv table: RowTable,
+    /// The table holds the first `hashed` links. Short routes don't need it.
+    priv hashed: u64,
+}
+
+priv const FEW_LINKS: u64 = 8
+
+priv fn new_used_links() -> UsedLinks {
+    UsedLinks { links: [], table: new_row_table(), hashed: 0 }
+}
+
+priv fn clear_used(mut u: UsedLinks) {
+    u.links.clear()
+    if u.hashed > 0 { clear_table(mut u.table) }
+    u.hashed = 0
+}
+
+@inline
+priv fn is_used(u: UsedLinks, link: u64, mut meter: Meter) -> bool fails { Error } {
+    if u.links.len() <= FEW_LINKS {
+        for used in u.links {
+            if used == link { return true }
+        }
+        return false
+    }
+    find_place(u.table, link, mut meter)? != NO_PLACE
+}
+
+@inline
+priv fn push_used(mut u: UsedLinks, link: u64, mut meter: Meter) fails { Error } {
+    make_room(mut meter, mut u.links, 1)?
+    u.links.push(link)
+    if u.links.len() > FEW_LINKS { hash_used(mut u, mut meter)? }
+}
+
+/// Puts the links the table doesn't have yet into it, oldest first.
+priv fn hash_used(mut u: UsedLinks, mut meter: Meter) fails { Error } {
+    while u.hashed < u.links.len() {
+        if (u.table.count + 1) * 2 > u.table.size {
+            // Growing puts every link back, including the new ones.
+            grow_table(mut u.table, u.links, 0, mut meter)?
+            u.hashed = u.links.len()
+            return
+        }
+        let _ = probe_or_add(mut u.table, u.links[u.hashed], u.hashed.to_u32(), mut meter)?
+        u.hashed = u.hashed + 1
+    }
+}
+
+@inline
+priv fn pop_used(mut u: UsedLinks, mut meter: Meter) fails { Error } {
+    let .Some(link) = u.links.try_pop() else { return }
+    if u.hashed > u.links.len() {
+        remove_last(mut u.table, link, mut meter)?
+        u.hashed = u.links.len()
+    }
+}
+
+/// The row the route has reached so far.
+priv fn last_row(r: Route) -> u64 {
+    if r.backwards { r.rows[r.rows.len() - 1 - r.steps] } else { r.rows[r.steps] }
+}

@@ -1,0 +1,50 @@
+/// The rows a cheapest search has met and not followed yet, nearest first.
+namespace hemolith.graph
+
+@derive(Copy)
+priv struct Waiting<D> {
+    priv distance: D,
+    priv node: u32,
+}
+
+/// A heap with four children per item, which is shallower than two and keeps them together.
+priv struct Heap<D> {
+    priv items: Vec<Waiting<D>>,
+}
+
+priv fn push_waiting<D: Distance + Copy>(mut h: Heap<D>, distance: D, node: u32, mut meter: Meter) fails { Error } {
+    make_room(mut meter, mut h.items, 1)?
+    let at = h.items.len()
+    h.items.push(Waiting { distance, node })
+    while at > 0 {
+        let parent = (at - 1) / 4
+        let above: Waiting<D> = h.items[parent].clone()
+        if !Distance.less<D>(distance, above.distance) { break }
+        h.items[at] = above
+        at = parent
+    }
+    h.items[at] = Waiting { distance, node }
+}
+
+/// Takes out the nearest item. The caller has checked that there is one.
+priv fn drop_nearest<D: Distance + Copy>(mut h: Heap<D>) {
+    let count = h.items.len() - 1
+    let moved: Waiting<D> = h.items[count].clone()
+    h.items.truncate(count)
+    if count == 0 { return }
+    let at: u64 = 0
+    while true {
+        let first = at * 4 + 1
+        if first >= count { break }
+        let last = std.num.min(first + 4, count)
+        let best = first
+        for child in first + 1..last {
+            if Distance.less<D>(h.items[child].distance, h.items[best].distance) { best = child }
+        }
+        if !Distance.less<D>(h.items[best].distance, moved.distance) { break }
+        let nearer: Waiting<D> = h.items[best].clone()
+        h.items[at] = nearer
+        at = best
+    }
+    h.items[at] = moved
+}

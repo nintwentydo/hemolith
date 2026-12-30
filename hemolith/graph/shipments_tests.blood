@@ -1,0 +1,86 @@
+/// The shipments example, with every answer worked out by hand.
+///
+/// Rows: A is 1, B is 2, C is 3, D is 4.
+namespace hemolith.graph
+
+priv const PLENTY: Limits = Limits { work: 100_000_000, memory: 1_000_000_000 }
+
+priv fn shipments() -> Vec<Link> {
+    [
+        Link { link: 1, start: 1, end: 2, cost: 500 },
+        Link { link: 2, start: 1, end: 2, cost: 500 },
+        Link { link: 3, start: 1, end: 3, cost: 700 },
+        Link { link: 4, start: 2, end: 4, cost: 1_100 },
+        Link { link: 5, start: 3, end: 4, cost: 1_300 },
+        Link { link: 6, start: 4, end: 1, cost: 1_700 },
+        Link { link: 7, start: 2, end: 2, cost: 0 },
+    ]
+}
+
+/// The same, with shipment 8 straight from A to D.
+priv fn with_direct() -> Vec<Link> {
+    let links = shipments()
+    links.push(Link { link: 8, start: 1, end: 4, cost: 2_500 })
+    links
+}
+
+/// Writes an answer as `start>end hops links rows cost`, such as `1>4 2 1,4 1,2,4 1600`.
+priv fn text_of(a: Answer) -> str {
+    let s = "${a.start}>${a.end} ${a.hops}"
+    if a.links.len() > 0 { s.push(" ${listed(a.links)} ${listed(a.rows)}") }
+    if a.cost is .Some(cost) { s.push(" $cost") }
+    s
+}
+
+priv fn listed(items: [u64]) -> str {
+    let s = ""
+    for i in 0..items.len() {
+        if i > 0 { s.push(",") }
+        std.text.push_u64(mut s, items[i])
+    }
+    s
+}
+
+/// Every answer, in order.
+priv fn all_of<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<str> fails { Error } {
+    let walk = Walk.new(ask, move starts, move ends, PLENTY)?
+    let found: Vec<str> = []
+    while walk.next(source)? {
+        let .Some(answer) = walk.answer() else { break }
+        found.push(text_of(answer))
+    }
+    found
+}
+
+priv fn only(row: u64) -> Pin { .Rows([row]) }
+
+test "shipments: paths of two steps from A" {
+    let source = SortedLinks.new(shipments(), false)
+    let found = all_of(source, .Paths { steps: 2 }, only(1), .Any)?
+    assert found == ["1>4 2 1,4 1,2,4", "1>2 2 1,7 1,2,2", "1>4 2 2,4 1,2,4", "1>2 2 2,7 1,2,2", "1>4 2 3,5 1,3,4"]
+}
+
+test "shipments: reachable from A, with its way back last" {
+    let source = SortedLinks.new(shipments(), false)
+    let found = all_of(source, .Reachable, only(1), .Any)?
+    assert found == ["1>2 1", "1>3 1", "1>4 2", "1>1 3"]
+}
+
+test "shipments: shortest from A to D" {
+    let source = SortedLinks.new(shipments(), false)
+    let found = all_of(source, .Shortest, only(1), only(4))?
+    assert found == ["1>4 2 1,4 1,2,4", "1>4 2 2,4 1,2,4", "1>4 2 3,5 1,3,4"]
+}
+
+test "shipments: cheapest from A to D takes the free loop or leaves it" {
+    let source = SortedLinks.new(shipments(), false)
+    let found = all_of(source, .Cheapest, only(1), only(4))?
+    assert found == ["1>4 2 1,4 1,2,4 1600", "1>4 2 2,4 1,2,4 1600", "1>4 3 1,7,4 1,2,2,4 1600", "1>4 3 2,7,4 1,2,2,4 1600"]
+}
+
+test "shipments: the direct shipment is the one shortest and never the cheapest" {
+    let source = SortedLinks.new(with_direct(), false)
+    assert all_of(source, .Shortest, only(1), only(4))? == ["1>4 1 8 1,4"]
+    let before = all_of(SortedLinks.new(shipments(), false), .Cheapest, only(1), only(4))?
+    assert all_of(source, .Cheapest, only(1), only(4))? == before
+}

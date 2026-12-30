@@ -1,0 +1,62 @@
+/// What a walk may use, and the counting that holds it to that.
+namespace hemolith.graph
+
+/// The most a walk may use, over all its answers together.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// One unit for each link read, each row opened, and each step taken while putting routes
+    /// together or checking for dead ends.
+    pub work: u64,
+    /// Bytes held in the walk's buffers.
+    pub memory: u64,
+}
+
+/// No list holds more items than this, so an item's place always fits in 30 bits.
+priv const MOST_ITEMS: u64 = 0x4000_0000
+priv const FEWEST_ITEMS: u64 = 16
+
+/// Counts work and memory against the limits.
+@derive(Copy)
+priv struct Meter {
+    priv work_left: u64,
+    priv memory_left: u64,
+}
+
+@inline(always)
+priv fn spend(mut m: Meter, units: u64) fails { Error } {
+    if units > m.work_left {
+        m.work_left = 0
+        fail .WorkLimit
+    }
+    m.work_left = m.work_left - units
+}
+
+/// Makes room for `extra` more items, so pushing them won't allocate.
+@inline(always)
+priv fn make_room<T>(mut m: Meter, mut items: Vec<T>, extra: u64) fails { Error } {
+    if extra > items.cap() || items.len() > items.cap() - extra { grow_list(mut m, mut items, extra)? }
+}
+
+/// Doubles a list, or more if it needs it. The old and new copies exist together for a moment,
+/// so both have to fit in the limit.
+@cold
+priv fn grow_list<T>(mut m: Meter, mut items: Vec<T>, extra: u64) fails { Error } {
+    let size = std.mem.size_of<T>()
+    let old = items.cap()
+    let want = FEWEST_ITEMS
+    while want < MOST_ITEMS && (want <= old || want < items.len().saturating_add(extra)) { want = want * 2 }
+    if want <= old || want < items.len().saturating_add(extra) { fail .MemoryLimit }
+    if want * size > m.memory_left { fail .MemoryLimit }
+    items.reserve(want - items.len())
+    count_bytes(mut m, (items.cap() - old).saturating_mul(size))
+}
+
+/// Counts bytes the walk now holds.
+priv fn count_bytes(mut m: Meter, bytes: u64) {
+    m.memory_left = if bytes > m.memory_left { 0 } else { m.memory_left - bytes }
+}
+
+/// Counts bytes the walk has given back.
+priv fn uncount_bytes(mut m: Meter, bytes: u64) {
+    m.memory_left = m.memory_left.saturating_add(bytes)
+}

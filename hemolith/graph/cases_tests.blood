@@ -1,0 +1,215 @@
+/// Compares every kind of walk with answers worked out by `compare/compare.py`, which tries every
+/// route and shares no code with this package. The format is at the top of that file.
+///
+/// Set `HEMOLITH_GRAPH_CASES` to compare with a bigger file.
+namespace hemolith.graph
+
+/// An answer boiled down to what's needed to compare and filter it.
+@derive(Copy, Eq, Show)
+priv struct Brief {
+    start: u64,
+    end: u64,
+    /// Covers the hops, links, rows and cost.
+    sum: u64,
+}
+
+priv struct Listing {
+    briefs: Vec<Brief>,
+    /// The hash `compare.py` describes, continued over every listing it's passed through.
+    digest: u64,
+}
+
+priv struct Case {
+    links: Vec<Link>,
+    rows: Vec<u64>,
+    two_way: bool,
+    wanted: Vec<str>,
+}
+
+priv const FNV_START: u64 = 0xcbf2_9ce4_8422_2325
+
+@overflow(wrap)
+priv fn fnv(sum: u64, bytes: [u8]) -> u64 {
+    let h = sum
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+@overflow(wrap)
+priv fn mixed(sum: u64, n: u64) -> u64 {
+    let h = (sum ^ n) * 0x9E37_79B9_7F4A_7C15
+    h ^ (h >> 29)
+}
+
+priv fn brief_of(a: Answer) -> Brief {
+    let sum = mixed(1, a.hops)
+    for link in a.links { sum = mixed(sum, link) }
+    for row in a.rows { sum = mixed(sum, row) }
+    if a.cost is .Some(cost) { sum = mixed(mixed(sum, cost.high()), cost.low()) }
+    Brief { start: a.start, end: a.end, sum }
+}
+
+priv fn push_list(mut text: std.bytes.Bytes, items: [u64]) {
+    text.push_str("|")
+    for i in 0..items.len() {
+        if i > 0 { text.push_str(",") }
+        text.push_u64(items[i])
+    }
+}
+
+/// Collects a whole answer, adding it to `digest` in the text form `compare.py` uses.
+priv fn listing_of<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin, digest: u64) -> Listing fails { Error } {
+    let walk = Walk.new(ask, move starts, move ends, PLENTY)?
+    let found = Listing { briefs: [], digest }
+    let text = std.bytes.Bytes.new()
+    while walk.next(source)? {
+        let .Some(a) = walk.answer() else { break }
+        found.briefs.push(brief_of(a))
+        text.clear()
+        text.push_u64(a.start)
+        text.push_str(",")
+        text.push_u64(a.end)
+        text.push_str(",")
+        text.push_u64(a.hops)
+        if ask != .Reachable {
+            push_list(mut text, a.links)
+            push_list(mut text, a.rows)
+        }
+        if a.cost is .Some(cost) { text.push_str("|$cost") }
+        text.push_str(";")
+        found.digest = fnv(found.digest, text)
+    }
+    found
+}
+
+priv fn briefs_of<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<Brief> fails { Error } {
+    let walk = Walk.new(ask, move starts, move ends, PLENTY)?
+    let found: Vec<Brief> = []
+    while walk.next(source)? {
+        let .Some(a) = walk.answer() else { break }
+        found.push(brief_of(a))
+    }
+    found
+}
+
+priv fn parse_case(line: str) -> Case fails { std.Malformed, std.Overflow, std.NotFound } {
+    let parts = line.split(" ")
+    let links: Vec<Link> = []
+    let rows: Vec<u64> = []
+    for item in parts.get(1)?.split(",") {
+        let n = [std.num.parse_u64(x)? for x in item.split(":")]
+        links.push(Link { link: n[0], start: n[1], end: n[2], cost: n[3].to_i64() })
+        rows.push(n[1])
+        rows.push(n[2])
+    }
+    let lonely = parts.get(2)?
+    if lonely != "-" {
+        for item in lonely.split(",") { rows.push(std.num.parse_u64(item)?) }
+    }
+    rows.sort()
+    rows.dedup()
+    Case { links, rows, two_way: parts.get(0)? == "two", wanted: parts.slice(3, parts.len()) }
+}
+
+/// The answers whose start and end are both on the lists.
+priv fn matching(all: [Brief], starts: [u64], ends: [u64]) -> Vec<Brief> {
+    [b for b in all if is_listed(starts, b.start) && is_listed(ends, b.end)]
+}
+
+priv fn is_listed(rows: [u64], row: u64) -> bool {
+    for r in rows {
+        if r == row { return true }
+    }
+    false
+}
+
+priv const KINDS: [Ask; 7] = [
+    .Paths { steps: 1 }, .Paths { steps: 2 }, .Paths { steps: 3 }, .Paths { steps: 4 }, .Reachable, .Shortest, .Cheapest,
+]
+
+/// Checks one kind of question on one graph, however it's pinned. Returns what differed first.
+priv fn differences<S: Links>(source: S, ask: Ask, rows: Vec<u64>, wanted: str) -> Option<str> fails { Error } {
+    let from_starts = listing_of(source, ask, .Any, .Any, FNV_START)?
+    let from_ends: Vec<Brief> = []
+    let digest = FNV_START
+    for row in rows {
+        let part = listing_of(source, ask, .Any, only(row), digest)?
+        digest = part.digest
+        from_ends.append_move(move part.briefs)
+    }
+    let got = "${from_starts.briefs.len()}/${hex32(from_starts.digest)}/${hex32(digest)}"
+    if got != wanted { return .Some("got $got, wanted $wanted") }
+    differences_when_pinned(source, ask, rows, from_starts.briefs, from_ends)?
+}
+
+/// Checks that every way of pinning gives the matching part of the whole answer, in order.
+priv fn differences_when_pinned<S: Links>(source: S, ask: Ask, rows: Vec<u64>, from_starts: [Brief], from_ends: [Brief]) -> Option<str> fails { Error } {
+    let every_end = briefs_of(source, ask, .Any, .Rows(rows.clone()))?
+    if every_end != from_ends { return .Some("every end pinned at once") }
+    let every_start = briefs_of(source, ask, .Rows(rows.clone()), .Any)?
+    if every_start != from_starts { return .Some("every start pinned at once") }
+    let half: Vec<u64> = []
+    let mixed_up: Vec<u64> = []
+    for i in 0..rows.len() {
+        let row = rows[rows.len() - 1 - i]
+        if i % 2 == 0 { half.push(row) }
+        // Backwards, with a repeat, and with a row that isn't there.
+        if i % 3 != 1 {
+            mixed_up.push(row)
+            mixed_up.push(row)
+        }
+    }
+    mixed_up.push(77_777_777)
+    let lists: Vec<Vec<u64>> = [move half, move mixed_up, rows.clone(), []]
+    for row in rows { lists.push([row]) }
+    for starts in lists {
+        let found = briefs_of(source, ask, .Rows(starts.clone()), .Any)?
+        if found != matching(from_starts, starts, rows) { return .Some("starts pinned to ${listed(starts)}") }
+        let into = briefs_of(source, ask, .Any, .Rows(starts.clone()))?
+        if into != matching(from_ends, rows, starts) { return .Some("ends pinned to ${listed(starts)}") }
+        for ends in lists {
+            let both = briefs_of(source, ask, .Rows(starts.clone()), .Rows(ends.clone()))?
+            let whole: view [Brief] = if different(ends) < different(starts) { from_ends } else { from_starts }
+            if both != matching(whole, starts, ends) {
+                return .Some("starts pinned to ${listed(starts)} and ends to ${listed(ends)}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn different(rows: [u64]) -> u64 {
+    let sorted = rows.to_vec()
+    sorted.sort()
+    sorted.dedup()
+    sorted.len()
+}
+
+priv fn hex32(n: u64) -> str {
+    let digits: Vec<u8> = []
+    digits.push_hex(n & 0xFFFF_FFFF, 8, .Lower)
+    digits.to_str() ?? ""
+}
+
+/// Each seed takes every eighth graph, so the parts can run side by side.
+test "every kind of walk matches compare.py, however it's pinned" (seed: u64) {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("HEMOLITH_GRAPH_CASES") ?? "hemolith/graph/compare/cases.txt"
+        let only_kind = std.sys.Env.var("HEMOLITH_GRAPH_KIND") ?? ""
+        let checked: u64 = 0
+        let number: u64 = 0
+        for line in std.sys.Fs.read_text(path)?.lines() {
+            number = number + 1
+            if line.starts_with("#") || line.is_empty() || number % 8 != seed % 8 { continue }
+            let case = parse_case(line)?
+            let source = SortedLinks.new(case.links, case.two_way)
+            for k in 0..KINDS.len() {
+                if only_kind != "" && !only_kind.contains(std.text.show(k)) { continue }
+                let bad = differences(source, KINDS[k], case.rows, case.wanted[k])?
+                if bad is .Some(what) { std.r#test.fail_msg("line $number, ${KINDS[k]}: $what") }
+            }
+            checked = checked + 1
+        }
+        assert checked > 200
+    }
+}
