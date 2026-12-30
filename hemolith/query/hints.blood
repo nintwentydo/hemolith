@@ -163,10 +163,16 @@ priv fn case_before(p: Parser) -> Option<Token> {
 
 /// What could go where something is in the wrong quotes.
 @derive(Copy)
-priv enum QuotedAs { Name, Text, Either }
+priv enum QuotedAs {
+    Name,
+    Text,
+    /// Something to compare with, after `=` and the like.
+    Compared,
+    Either,
+}
 
-/// Something in double, curly or back quotes. In SQL, double quotes and backticks are for names.
-/// But many people write text in double quotes, so where both would fit it doesn't guess.
+/// Something in double, curly or back quotes. Backticks are always for names. In SQL double quotes are
+/// too, but many people write text in them, so where both would fit it doesn't guess.
 @cold
 priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
     let token = peek(p)
@@ -175,8 +181,9 @@ priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
     let mark = p.source.byte(token.start.to_u64())
     let is_text = mark == 0xe2 && curly_at(p.source, token.start.to_u64()) is .Some('\'')
     let one: QuotedAs = match fits {
-        .Either if mark == '`' => .Name,
-        .Either if is_text => .Text,
+        .Either | .Compared if mark == '`' => .Name,
+        .Either | .Compared if is_text => .Text,
+        .Compared => if is_legal_name(inside) { .Either } else { .Text },
         _ => fits,
     }
     match one {
@@ -187,9 +194,9 @@ priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
         .Text => {
             let fix: str = ""
             put_text(mut fix, inside)
-            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", .Some(fix))
+            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", if mark == '`' { .None } else { .Some(fix) })
         },
-        .Either => {
+        .Either | .Compared => {
             // `select cost "total" from ...` gives the column another name.
             if is_legal_name(inside) && ends_value(previous(p)) && current_clause(p) is .Select | .From {
                 return stop(mut p, .WrongQuotes, span, "Names don't need quotes. To give this another name, put as before it.", .Some("as $inside"))

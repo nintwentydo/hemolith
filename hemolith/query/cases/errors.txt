@@ -334,7 +334,7 @@ wrong_quotes	select a from ‹'T'›	T
 wrong_quotes	select a from ‹'select'›	
 wrong_quotes	select a from T where a = ‹‘b’›	'b'
 wrong_quotes	select ‹‘b’› from T	'b'
-wrong_quotes	select a from T where a = ‹“b”›	'b'
+wrong_quotes	select a from T where a = ‹“b”›	
 misspelt_keyword	‹selct› "a" from T	
 wrong_quotes	select ‹`a`› from T	a
 unclosed_text	select a from T where a = ‹'b›	
@@ -342,7 +342,7 @@ unclosed_bracket	select a from T where ‹(›a
 unclosed_bracket	select count‹(›a from T	
 extra_bracket	select a from T where (a)‹)›	(take it out)
 extra_bracket	select a from T where a‹))›	(take it out)
-not_supported	select a from T ‹#› b	--
+not_supported	select a from T ‹#› b	
 unexpected_character	select a from T where a ‹{› b	
 misspelt_keyword	‹selct› a from T	select
 misspelt_keyword	select a ‹form› T	from
@@ -652,3 +652,56 @@ expected	alter table T add ‹index› idx (a)
 expected	alter table T add ‹frum› a to b	
 expected	insert ‹ignore› into T set a = 1	
 expected	delete ‹t› from T t where a = 1	
+
+-- A correction would read, and could mean something else
+wrong_quotes	select a from T where a = ‹`b`›	b
+wrong_quotes	select a from T where a = ‹`x y`›	
+wrong_quotes	select a from T where a = ‹`select`›	
+wrong_quotes	select a from T where a = ‹"b"›	
+wrong_quotes	select a from T where a = ‹"x y"›	'x y'
+wrong_quotes	select a from T where a = ‹"9"›	'9'
+wrong_quotes	select a from T where a >= ‹“b”›	
+wrong_quotes	select a from T where a = ‹‘b’›	'b'
+wrong_quotes	create type S as enum (‹`a`›)	
+wrong_quotes	create table T (a text default ‹`b`›)	
+not_supported	select a from T where x = 1 ‹#› 2	
+not_supported	select a from T where x = 1 ‹#›	
+not_supported	‹truncate› table	
+not_supported	‹truncate› table; select a from T	
+not_supported	‹truncate table T›; select a from T	delete from T where true
+bad_operator	select a from T where ‹!›a is null	
+bad_operator	select a from T where ‹!›a + 1 = 2	
+bad_operator	select a from T where ‹!›(a) = b	
+bad_operator	select a from T where ‹!›a.b.c or b	not 
+bad_operator	select a from T where ‹!› (a = ')' or b)	not
+bad_operator	select a from T where (‹!›a) and b	not 
+bad_operator	select a from T where ‹!›exists(U where a) order by a	not 
+bad_operator	select a from T where ‹!›a limit 5	not 
+bad_operator	select a from T where ‹!›a limits	
+bad_operator	select a from T where ‹!›(a	
+bad_operator	select a from T where ‹!›5	
+bad_operator	select a from T where ‹!›	
+expected	select a from T where a ‹is $val›	
+expected	select a from T where a ‹is 5›	= 5
+expected	update T ‹as t› set a = 1 where t = 2	
+expected	update T ‹as t› set t = 1 where true	
+expected	update T ‹as t› set a = 1 where T.a = 2 and b = t.b	
+expected	update T ‹as t› set a = 1 where b = 2; select t from U	(take it out)
+unknown_type	create table T (a ‹datetime›)	
+unknown_type	create table T (a ‹datetime2›)	
+unknown_type	create table T (a ‹smalldatetime›)	
+unknown_type	create table T (a ‹datetimeoffset›)	timestamp
+unknown_type	create table T (a ‹numeric(10 + 2)›)	
+unknown_type	create table T (a ‹numeric(10, 2)›)	decimal(2)
+unknown_type	create table T (a ‹money(10, 2)›)	
+unknown_type	create table T (a int‹(50, check (a > 0))›)	
+unknown_type	create table T (a ‹varchar(50, check (a > 0))›)	
+unknown_type	create table T (a ‹bigint(20, b)›)	
+unknown_type	create table T (a ‹bigint(20)›)	int
+extra_bracket	select a + b‹)› * c from T	
+extra_bracket	select a from T where a or b‹)› and c	
+extra_bracket	select a from T where a or b‹)› order by a	(take it out)
+extra_bracket	select a, b‹)› from T	(take it out)
+extra_bracket	select a‹)›, b from T	(take it out)
+expected	alter table T add ‹index› idx	
+expected	alter table T add ‹key› idx	
