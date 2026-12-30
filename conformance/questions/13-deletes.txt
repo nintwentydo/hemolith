@@ -303,3 +303,670 @@ delete one from Shipment where number = 1
 - t20
 ~ i10 {"shipment": "@s2"}
 ~ i11 {"shipment": "@s2"}
+
+=== Reading through a reference to a row that's gone
+why: Comment 1 is on post p1, by both of its references. Once p1 is deleted there's no row left to read, for its ID or anything else. The references are still there, so the last request can find them and clear them, and then nothing blocks the delete.
+reading: row-gone, blocked-at-end, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional inverse comments)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+c2 [2, "@h1", null]
+--- ask
+delete from Post where title = 'first'; select n, post.title from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n, post.id from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n, what.id from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where what.id is null
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where post.id is null
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where what.id is not null
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where post.id is not null
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where what.id = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where $ref != what.id
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where post.id = $id
+--- params
+{"id": "@p1"}
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select count(what.id) as n from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select count(distinct post.id) as n from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select count(*) as n from Comment group by what.id
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment order by post.id
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n, count(post.comments) as replies from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n from Comment where exists(post.comments)
+--- refuse missing_row
+--- ask
+insert into Comment set n = 3, what = $ref; select n, what.id from Comment; insert into Post set id = $id, title = 'late'
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+insert into Comment set n = 3, post = $id; select n, count(post.comments) as replies from Comment; insert into Post set id = $id, title = 'late'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+insert into Comment set n = 3, post = $id; select n, post.id from Comment; insert into Post set id = $id, title = 'late'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; update Comment set what = what.id where n = 1
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; update Comment set post = post.id where n = 1
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; insert into Comment set n = 3, what = one(Comment where n = 1).what.id
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select list(what.id from Comment) as l from Photo
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select list(n from Comment order by post.id) as l from Photo
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select title from Photo where exists(Comment where what.id = $ref)
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first';
+update Comment set what = null, post = null where what = post
+--- changed 2
+--- after
+- p1
+~ c1 {"what": null, "post": null}
+
+=== A way back needs its row, even if nothing points at it
+why: The post has no comments and the person knows nobody, so counting them from a row that's there gives 0, and so does adding them up. Each note's row is gone, or isn't there yet, so there's nothing to count from.
+reading: row-gone, two-way, blocked-at-end
+--- schema
+create table Post (title text);
+create table Comment (n int, post references Post inverse comments);
+create table Person (name text, age int);
+create table Knows (a references Person, b references Person, between a and b inverse friends);
+create table Note (post references Post optional, author references Person optional)
+--- rows
+table Post title
+p1 ["first"]
+table Comment n post
+table Person name age
+A ["Ann", 40]
+table Knows a b
+table Note post author
+n1 ["@p1", "@A"]
+--- ask
+select count(post.comments) as c, count(author.friends) as f, sum(n from post.comments) as s, max(age from author.friends) as m from Note
+--- answer
+{"c": "int", "f": "int", "s": "int", "m": "int"}
+[0, 0, 0, null]
+--- ask
+delete from Post where true; select count(post.comments) as c from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select 1 as x from Note where exists(post.comments)
+--- refuse missing_row
+--- ask
+delete from Post where true; select list(id from post.comments) as c from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select count(author.friends) as f from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select 1 as x from Note where not exists(author.friends)
+--- refuse missing_row
+--- ask
+insert into Note set post = $new; select count(post.comments) as c from Note; insert into Post set id = $new, title = 'late'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+insert into Note set author = $new; select count(author.friends) as f from Note; insert into Person set id = $new, name = 'Di', age = 9
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+delete from Post where true; select sum(n from post.comments) as x from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select min(n from post.comments) as x from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select avg(n from post.comments) as x from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select one(post.comments).n as x from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select sum(age from author.friends) as x from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select max(age from author.friends) as x from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select list(name from author.friends) as x from Note
+--- refuse missing_row
+
+=== A walk leaves out a link that has lost an end
+why: The roads are A to B, B to C, A to C and C to D. Without B, only A to C and C to D have both ends, so every name on a route can be read. The answer in the middle isn't shown, so each request after the first divides by the number of routes less the right number, and only that number is refused. There are two routes of one step and one of two steps, A to C to D. A reaches C and D, and C reaches D, so that's three pairs, each with one shortest route. The cheapest way from A to C was through B, in two steps. Now it's the direct road, in one. All four roads are still rows of Road, and two of them start at A, so A's way back still has both.
+reading: row-gone, blocked-at-end, count-changed
+--- schema
+create table Stop (name text);
+create table Road (a references Stop inverse roads, b references Stop, cost int check (cost >= 0), from a to b)
+--- rows
+table Stop name
+A ["A"]
+B ["B"]
+C ["C"]
+D ["D"]
+table Road a b cost
+r1 ["@A", "@B", 1]
+r2 ["@B", "@C", 1]
+r3 ["@A", "@C", 9]
+r4 ["@C", "@D", 1]
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 2) as x from paths(Road, 1);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 1) as x from paths(Road, 2);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 3) as x from reachable(Road);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 3) as x from shortest(Road);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (hops - 1) as x from cheapest(Road, cost) where start.name = 'A' and end.name = 'C';
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 4) as x from Road;
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(roads) - 2) as x from Stop where name = 'A';
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select start.name, end.name as to from paths(Road, 1) order by start.name;
+select list(name from nodes) as names from paths(Road, 2);
+select end.id from reachable(Road) where start.name = 'A';
+select first.cost, last.b.name from shortest(Road);
+select list(b.name, cost from edges) as roads from cheapest(Road, cost);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- changed 3
+--- after
+- B
+- r1
+- r2
+--- ask
+select start.name, end.name as to from reachable(Road) order by start.name, end.name
+--- answer
+{"name": "text", "to": "text"}
+["A", "C"]
+["A", "D"]
+["C", "D"]
+
+=== No walk goes through a row that's gone
+why: The only roads are A to B and B to C. Without B nothing reaches anything, and 1 divided by no routes is refused. The road from B to C is still a row, and it still ends at C, so C has one arrival.
+reading: row-gone, blocked-at-end
+--- schema
+create table Stop (name text);
+create table Road (a references Stop inverse roads, b references Stop inverse arrivals, cost int check (cost >= 0), from a to b)
+--- rows
+table Stop name
+A ["A"]
+B ["B"]
+C ["C"]
+table Road a b cost
+r1 ["@A", "@B", 1]
+r2 ["@B", "@C", 1]
+--- ask
+delete one from Stop where name = 'B';
+select 1 / count(*) as x from paths(Road, 2);
+delete from Road where true
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / count(*) as x from reachable(Road);
+delete from Road where true
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / count(*) as x from shortest(Road);
+delete from Road where true
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / count(*) as x from cheapest(Road, cost);
+delete from Road where true
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(arrivals) - 1) as x from Stop where name = 'C';
+delete from Road where true
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (1 + count(*)) as x from reachable(Road);
+select name, count(roads) as leaving, count(arrivals) as arriving from Stop;
+delete from Road where true
+--- changed 3
+--- after
+- B
+- r1
+- r2
+
+=== A walk leaves out a link whose end isn't there yet
+why: There's one road, from A to B. The new ones go from B to a stop that's only added at the end, and from there to A. Until then every walk finds one route, A to B, and dividing by the number of routes less one is refused. With the stop there, the three roads make a ring, so the routes of one step end at A, B and C.
+reading: row-gone, own-id
+--- schema
+create table Stop (name text);
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), from a to b)
+--- rows
+table Stop name
+A ["A"]
+B ["B"]
+table Road a b cost
+r1 ["@A", "@B", 1]
+--- ask
+insert into Road set a = one(Stop where name = 'B'), b = $new, cost = 1;
+insert into Road set a = $new, b = one(Stop where name = 'A'), cost = 1;
+select 1 / (count(*) - 1) as x from paths(Road, 1);
+insert into Stop set id = $new, name = 'C'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Road set a = one(Stop where name = 'B'), b = $new, cost = 1;
+insert into Road set a = $new, b = one(Stop where name = 'A'), cost = 1;
+select 1 / (count(*) - 1) as x from reachable(Road);
+insert into Stop set id = $new, name = 'C'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Road set a = one(Stop where name = 'B'), b = $new, cost = 1;
+insert into Road set a = $new, b = one(Stop where name = 'A'), cost = 1;
+select 1 / (count(*) - 1) as x from shortest(Road);
+insert into Stop set id = $new, name = 'C'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Road set a = one(Stop where name = 'B'), b = $new, cost = 1;
+insert into Road set a = $new, b = one(Stop where name = 'A'), cost = 1;
+select 1 / (count(*) - 1) as x from cheapest(Road, cost);
+insert into Stop set id = $new, name = 'C'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Road set a = one(Stop where name = 'B'), b = $new, cost = 1;
+insert into Road set a = $new, b = one(Stop where name = 'A'), cost = 1;
+select start.name, end.name as to from paths(Road, 1);
+insert into Stop set id = $new, name = 'C';
+select end.name from paths(Road, 1) order by end.name
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- answer
+{"name": "text"}
+["A"]
+["B"]
+["C"]
+--- changed 3
+--- after
++ Road {"a": "@B", "b": "019b0000-0000-7000-8000-00000000000a", "cost": 1}
++ Road {"a": "019b0000-0000-7000-8000-00000000000a", "b": "@A", "cost": 1}
++ Stop {"id": "019b0000-0000-7000-8000-00000000000a", "name": "C"}
+
+=== A walk between two tables needs both rows
+why: There's one trip, and it needs its driver and its van. Without either there's no route, and 1 divided by no routes is refused. The new van and the new driver aren't there until the end, so before that there's still one route. Then a van gets Ann's own ID. Once that van is gone its trip isn't a route, although Ann is still there with the same ID. It's the same the other way round, when Ann goes and the van stays.
+reading: row-gone, blocked-at-end, own-id
+--- schema
+create table Driver (name text);
+create table Van (name text);
+create table Trip (driver references Driver, van references Van, from driver to van)
+--- rows
+table Driver name
+A ["Ann"]
+table Van name
+R ["Red"]
+table Trip driver van
+t1 ["@A", "@R"]
+--- ask
+delete from Van where true;
+select 1 / count(*) as x from paths(Trip, 1);
+delete from Trip where true
+--- refuse divide_by_zero
+--- ask
+delete from Driver where true;
+select 1 / count(*) as x from paths(Trip, 1);
+delete from Trip where true
+--- refuse divide_by_zero
+--- ask
+insert into Trip set driver = one(Driver), van = $new;
+select 1 / (count(*) - 1) as x from paths(Trip, 1);
+insert into Van set id = $new, name = 'Blue'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Trip set driver = $new, van = one(Van);
+select 1 / (count(*) - 1) as x from paths(Trip, 1);
+insert into Driver set id = $new, name = 'Bob'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Van set id = $ann, name = 'Blue';
+insert into Trip set driver = $ann, van = $ann;
+select start.name, end.name as to from paths(Trip, 1) order by end.name
+--- params
+{"ann": "@A"}
+--- answer
+{"name": "text", "to": "text"}
+["Ann", "Blue"]
+["Ann", "Red"]
+--- changed 2
+--- after
++ Van {"id": "@A", "name": "Blue"}
++ Trip {"driver": "@A", "van": "@A"}
+--- ask
+delete from Driver where true;
+select 1 / count(*) as x from paths(Trip, 1);
+delete from Trip where true
+--- refuse divide_by_zero
+--- ask
+delete one from Van where name = 'Blue';
+select 1 / (count(*) - 1) as x from paths(Trip, 1);
+delete from Trip where van = $ann
+--- params
+{"ann": "@A"}
+--- refuse divide_by_zero
+
+=== A walk before the table its links lead to
+why: Road is made before Stop, so for a while its link leads to rows of a table that isn't there. The walk finds nothing, and 1 divided by no routes is refused. Without that sum, the whole request works.
+reading: row-gone, later-tables
+--- schema
+create table Other (n int)
+--- ask
+create table Road (a references Stop, b references Stop, from a to b);
+insert into Road set a = $id, b = $id;
+select 1 / count(*) as x from paths(Road, 1);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), from a to b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from reachable(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), from a to b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from shortest(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), from a to b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from cheapest(Road, cost);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from paths(Road, 1);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from shortest(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from reachable(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from cheapest(Road, cost);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, from a to b);
+insert into Road set a = $id, b = $id;
+select count(*) as n from reachable(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A';
+select start.name, hops from paths(Road, 1)
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- answer
+{"name": "text", "hops": "int"}
+["A", 1]
+--- changed 2
+--- after
++ table Road
++ table Stop
++ Road {"a": "019b0000-0000-7000-8000-00000000000a", "b": "019b0000-0000-7000-8000-00000000000a"}
++ Stop {"id": "019b0000-0000-7000-8000-00000000000a", "name": "A"}
+
+=== A way back that goes both ways leaves out a row that's gone
+why: Ann knows Bo and Cy, and Bo knows Cy. Without Bo, Ann and Cy have one friend each, and it isn't Bo. The one link left can be walked from either end, so that's two routes of one step. Di is only added at the end of the next request, so until then Ann still has one friend, Cy, whichever end Di is. That makes n 10 + 1. The note is Cy's, so once Cy is deleted there's no row to read those friends from.
+reading: row-gone, two-way
+--- schema
+create table Person (name text, n int);
+create table Knows (a references Person, b references Person, between a and b inverse friends);
+create table Note (author references Person)
+--- rows
+table Person name n
+A ["Ann", 0]
+B ["Bo", 0]
+C ["Cy", 0]
+table Note author
+table Knows a b
+k1 ["@A", "@B"]
+k2 ["@C", "@A"]
+k3 ["@B", "@C"]
+--- ask
+delete one from Person where name = 'Bo';
+select 1 / (count(*) - 2) as x from paths(Knows, 1);
+delete from Knows where id = $k1 or id = $k3
+--- params
+{"k1": "@k1", "k3": "@k3"}
+--- refuse divide_by_zero
+--- ask
+delete one from Person where name = 'Bo';
+update Person set n = count(friends) where exists(friends) and not exists(friends where name = 'Bo');
+select start.name, end.name as to from paths(Knows, 1);
+delete from Knows where id = $k1 or id = $k3
+--- params
+{"k1": "@k1", "k3": "@k3"}
+--- changed 5
+--- after
+- B
+- k1
+- k3
+~ A {"n": 1}
+~ C {"n": 1}
+--- ask
+insert into Note set author = one(Person where name = 'Cy');
+insert into Knows set a = one(Person where name = 'Ann'), b = $new;
+insert into Knows set a = $new, b = one(Person where name = 'Ann');
+update one Person set n = 10 + count(friends) where name = 'Ann';
+insert into Person set id = $new, name = 'Di', n = 0
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 5
+--- after
++ Note {"author": "@C"}
++ Knows {"a": "@A", "b": "019b0000-0000-7000-8000-00000000000a"}
++ Knows {"a": "019b0000-0000-7000-8000-00000000000a", "b": "@A"}
+~ A {"n": 11}
++ Person {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Di", "n": 0}
+--- ask
+delete one from Person where name = 'Cy';
+select count(author.friends) as n from Note
+--- refuse missing_row
+
+=== A walk both ways doesn't go through a row that's gone
+why: Ann and Cy both know Bo, and that's the only way between them. Without Bo nobody reaches anybody, and 1 divided by no routes is refused. Eve knows nobody until a person who's only added at the end, so until then no route starts at Eve.
+reading: row-gone, two-way, blocked-at-end
+--- schema
+create table Person (name text);
+create table Knows (a references Person, b references Person, cost int check (cost >= 0), between a and b inverse friends)
+--- rows
+table Person name
+A ["Ann"]
+B ["Bo"]
+C ["Cy"]
+E ["Eve"]
+table Knows a b cost
+k1 ["@A", "@B", 1]
+k2 ["@C", "@B", 1]
+--- ask
+delete one from Person where name = 'Bo';
+select 1 / count(*) as x from paths(Knows, 2);
+delete from Knows where true
+--- refuse divide_by_zero
+--- ask
+delete one from Person where name = 'Bo';
+select 1 / count(*) as x from reachable(Knows);
+delete from Knows where true
+--- refuse divide_by_zero
+--- ask
+delete one from Person where name = 'Bo';
+select 1 / count(*) as x from shortest(Knows);
+delete from Knows where true
+--- refuse divide_by_zero
+--- ask
+delete one from Person where name = 'Bo';
+select 1 / count(*) as x from cheapest(Knows, cost);
+delete from Knows where true
+--- refuse divide_by_zero
+--- ask
+insert into Knows set a = one(Person where name = 'Eve'), b = $new, cost = 1;
+select 1 / count(*) as x from paths(Knows, 1) where start.name = 'Eve';
+insert into Person set id = $new, name = 'Di'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Knows set b = one(Person where name = 'Eve'), a = $new, cost = 1;
+select 1 / count(*) as x from reachable(Knows) where start.name = 'Eve';
+insert into Person set id = $new, name = 'Di'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Knows set a = one(Person where name = 'Eve'), b = $new, cost = 1;
+select 1 / count(*) as x from shortest(Knows) where start.name = 'Eve';
+insert into Person set id = $new, name = 'Di'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Knows set b = one(Person where name = 'Eve'), a = $new, cost = 1;
+select 1 / count(*) as x from cheapest(Knows, cost) where start.name = 'Eve';
+insert into Person set id = $new, name = 'Di'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
