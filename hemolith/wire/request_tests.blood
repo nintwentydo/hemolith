@@ -193,15 +193,26 @@ test "JSON can be 128 levels deep in a request, and no deeper" {
     }
 }
 
+/// How long this thread has had a processor, in nanoseconds. Time spent waiting for one isn't in it, so a busy
+/// machine makes no difference. Linux keeps count in the first number of this file. Anywhere else it's 0.
+priv fn ran() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    let numbers = text.split(" ")
+    let .Some(time) = numbers.get_view(0) else { return 0 }
+    std.num.parse_u64(time) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
+}
+
 test "a request full of names is still quick" {
     for n in [MAX_PARAMETERS, MAX_PARAMETERS + 1] {
         let body = std.bytes.Bytes.new()
         body.push_str(r#"{"database":"d","query":"q","parameters":{"#)
         for i in 0..n { body.push_str(if i == 0 { "\"p$i\":1" } else { ",\"p$i\":1" }) }
         body.push_str("}}")
-        let started = std.perf.now_ns()
+        let started = provide { std.sys.SystemFs } { ran() }
         assert code_of(body.view_of()) == (if n <= MAX_PARAMETERS { "ok" } else { "too_many_parameters" })
-        assert std.perf.now_ns() - started < 2_000_000_000
+        let took = provide { std.sys.SystemFs } { ran() } - started
+        // It takes up to 10 ms. Comparing each name with every other would take 240 ms or more.
+        assert took < 100_000_000
     }
 }
 

@@ -67,6 +67,8 @@ MISTAKES = [
     ("there are fewer threads than connections", S + "server.blood",
      ("for number in 0..settings.connections { tasks", "wait_for_threads(shared, settings.connections + OTHER_THREADS)"),
      ("for number in 0..32 { tasks", "wait_for_threads(shared, 32 + OTHER_THREADS)"), attack("busy processors")),
+    ("each name is compared with every other", W + "request.blood", "    let order = name_order(found)\n",
+     "    let order = name_order(found)\n    for i in 0..found.len() {\n        for j in 0..i {\n            if found[i].name == found[j].name { fail refuse(\"repeated_parameter\", \"'${shorten(found[i].name)}' is there twice.\").with_detail(\"parameter\", shorten(found[i].name)) }\n        }\n    }\n", BLOOD_WIRE),
     ("someone without a login can keep a connection as long as anyone", S + "connection.blood",
      "    c.logged_in = true\n", "", attack("an idle connection that never logged in")),
     ("a connection counts as logged in from the start", S + "socket.blood",
