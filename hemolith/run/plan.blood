@@ -244,6 +244,9 @@ priv struct InsertStep {
     priv id: Option<u32>,
     /// One for each slot of a row: a node, or [[NOTHING]] for a slot that no field has.
     priv values: Vec<u32>,
+    /// The slots in the order to work them out, which is the order they were written in. [[NOTHING]]
+    /// stands for the ID.
+    priv order: Vec<u32>,
     priv at: hemolith.query.Span,
 }
 
@@ -254,6 +257,8 @@ priv struct UpdateStep {
     priv body: u32,
     /// One for each slot of a row: a node, or [[NOTHING]] for a field that stays as it is.
     priv values: Vec<u32>,
+    /// The slots that change, in the order they were written.
+    priv order: Vec<u32>,
     priv at: hemolith.query.Span,
 }
 

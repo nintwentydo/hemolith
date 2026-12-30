@@ -25,6 +25,8 @@ priv enum Cell {
 }
 
 /// Some bytes in one of a request's buffers. Loops number theirs from 0, and the rest are below.
+///
+/// Where the buffer holds whole rows, `start` is which row it is and `end` is the slot.
 @derive(Copy, Eq, Show)
 priv struct Stretch { priv buffer: u32, priv start: u32, priv end: u32 }
 
@@ -43,6 +45,8 @@ priv const OUTPUT: u32 = 0xffff_fff4
 priv const NEW_ROW: u32 = 0xffff_fff5
 /// The best value so far of each `min` and `max` in a group.
 priv const BEST: u32 = 0xffff_fff6
+/// Answers of small tables that are the same for every row.
+priv const KNOWN: u32 = 0xffff_fff7
 
 priv fn new_held(number: u32) -> Held { Held { items: [], bytes: [], number } }
 

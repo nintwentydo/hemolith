@@ -195,7 +195,9 @@ priv fn hold_bytes(mut h: Held, bytes: [u8]) -> Stretch {
 /// The field of a table as the plan knows it.
 priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 {
     for i in 0..c.plan.fields.len() {
-        if c.plan.fields[i].slot == f.slot && c.plan.fields[i].table == table { return i.to_u32() }
+        let known: view PlanField = c.plan.fields[i]
+        // An earlier step of the request could have changed its type.
+        if known.slot == f.slot && known.table == table && known.kind == f.kind { return i.to_u32() }
     }
     let before = add_constant(mut c, f.before)
     c.plan.fields.push(PlanField { table, slot: f.slot, kind: f.kind.clone(), before })

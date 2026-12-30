@@ -324,13 +324,13 @@ pub fn RowBatch.add_absent(mut b: RowBatch) {
 }
 
 /// Makes room for just `more` rows after the ones it has.
-priv fn RowBatch.make_room(mut b: RowBatch, more: u64) {
+priv fn make_room(mut b: RowBatch, more: u64) {
     b.most_rows = b.heads.len() + more
     b.most_bytes = std.u64.MAX
 }
 
 /// Drops every item after the first `len`.
-priv fn RowBatch.cut(mut b: RowBatch, len: u64) {
+priv fn cut(mut b: RowBatch, len: u64) {
     b.heads.truncate(len)
     b.bytes.truncate(b.end_of_last())
 }
