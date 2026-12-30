@@ -511,6 +511,9 @@ class Checker:
         signs = [sign for sign, _ in tree.rest]
         for node, sign in zip(nodes, [signs[0], *signs]):
             self.number(node, f"{sign!r}")
+            if node.type == TEXT:       # Only a parameter gets this far, and only beside a float.
+                raise Refused("type_mismatch", f"{node.said} is text, and {sign!r} here works with floats. Send a JSON "
+                              "number, such as 1.5, with no quotes around it.", node.at)
         so_far, rest = nodes[0].type, []
         for sign, node in zip(signs, nodes[1:]):
             so_far = self.sum_type(sign, so_far, node.type, node.at)
@@ -907,7 +910,7 @@ class Checker:
         if type.name == "row":
             if node.type.name == "row" and set(node.type.tables) <= set(type.tables):
                 return node
-            if node.type.name == "id" and node.type.tables == type.tables:
+            if node.type.name == "id" and set(node.type.tables) <= set(type.tables):
                 return Turn(type, node.at, node.said, node)
         elif node.type.name == "row":
             self.plain(node, where)

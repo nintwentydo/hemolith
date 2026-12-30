@@ -376,7 +376,12 @@ class Parser:
 
     def dots(self):
         at, value = self.now.at, self.simple()
-        while self.eat("."):
+        links = 0
+        while self.now.word == ".":
+            links += 1
+            if links > MOST_LEVELS:
+                raise Refused("too_deep", f"This follows more than {MOST_LEVELS} dots in a row.", self.now.at)
+            self.take()
             value = Dot(at, self.now.end, value, self.name("a field name").text)
         return value
 
@@ -430,6 +435,8 @@ class Parser:
             if self.eat("from"):
                 small = self.small(function)
             elif function == "count" and self.now.word in ("where", "as"):
+                if isinstance(args[0], Star):
+                    self.fail("Say which rows to count, as in count(* from orders where …).")
                 small = self.small(function, args[0])
                 args = (Star(at, at + 1),)
             elif function == "list":
@@ -708,9 +715,12 @@ class Parser:
             self.take()
             self.need("(", ")")
             return Call(at, self.last_end, "now", "", (), None)
-        sign = self.now.word == "-" and self.ahead().kind == "number"
-        if sign or self.now.kind in ("number", "text") or self.now.word in ("true", "false", "null"):
-            return self.signed()
+        if self.now.word == "-" and self.ahead().kind == "number":
+            self.take()
+            number = self.take()
+            return Literal(at, number.end, "number", "-" + number.text)
+        if self.now.kind in ("number", "text") or self.now.word in ("true", "false", "null"):
+            return self.simple()
         self.fail("A starting value is a literal, or now() for a timestamp.")
 
 

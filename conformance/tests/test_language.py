@@ -177,6 +177,10 @@ class Values(Case):
         self.gives("select at, clock from Item where number = 1", [["2025-12-31T23:00:00.25Z", "09:30:00.5"]])
         self.refuses("bad_value", "update Item set at = $t where true", t="0001-01-01T00:00:00+01:00")
         self.refuses("bad_value", "update Item set at = '2026-01-01T00:00:00.1234567Z' where true")
+        for zone in ("+24:00", "-24:00", "+25:00", "+00:60", "+99:99"):
+            self.refuses("bad_value", "update Item set at = $t where true", t=f"2026-01-01T00:00:00{zone}")
+        self.assertEqual(self.ask("update Item set at = $t where number = 1", t="2026-01-01T00:00:00-23:59"), {"changed": 1})
+        self.gives("select at from Item where number = 1", [["2026-01-01T23:59:00Z"]])
 
     def test_enums_sort_as_declared_and_text_by_code_point(self):
         self.gives("select status from Item order by status desc", [["done"], ["paid"], ["open"]])
@@ -380,6 +384,34 @@ class SmallRules(Case):
         self.refuses("needs_where", "delete from Item", "update Item set qty = 1; select number from Item")
         self.gives("select -9223372036854775808 as x from Post", [["-9223372036854775808"]])
         self.refuses("bad_value", "update Item set data = 'null' where true")
+
+    def test_leading_zeros_never_matter(self):
+        # Python won't read more than 4,300 digits, so these used to crash.
+        zeros = "0" * 5000
+        self.gives(f"select {zeros}1 as a, -{zeros}1 as b, {zeros}1.50 as c, {zeros} as d from Post limit {zeros}1 offset {zeros}", [[1, -1, "1.50", 0]])
+        self.gives("select number from Item where number = $n and price = $p limit $n", [[1]], n=zeros + "1", p=zeros + "8.00")
+        self.gives(f"select count(*) as n from paths(Road, {zeros}1)", [[5]])
+        self.refuses("bad_value", f"select {'1' * 5000} as a from Post", f"select 0.{zeros} as a from Post")
+        self.refuses("bad_count", "select title from Post limit $n", n="1" * 5000)
+        self.assertEqual(self.ask(f"create table Z (n int default {zeros}2 check (n > {zeros}1), d decimal({zeros}1) default {zeros}0.5, t text)"), {"changed": 0})
+        self.gives("insert into Z set t = 'x'; select n, d from Z", [[2, "0.5"]])
+        self.assertEqual(self.send({"open": {"schema": "create table T (n int, d decimal(1))",
+                                             "rows": {"T": [{"id": row_id(1), "n": zeros + "7", "d": f"-{zeros}1.5"}]}}}), {"ok": True})
+        self.gives("select n, d from T", [[7, "-1.5"]])
+
+    def test_params_have_to_be_an_object(self):
+        for given, fine in [("{}", True), ("null", True), ("[]", False), ("false", False), ("0", False), ("0.0", False), ('""', False), ('"x"', False), ("[1]", False)]:
+            reply = self.server.answer(b'{"ask": "select title from Post", "params": %s}' % given.encode())
+            self.assertEqual(reply.get("error", {}).get("code"), None if fine else "syntax", given)
+        self.assertEqual(self.server.answer(b'{"ask": "select title from Post"}')["rows"], [["P"]])
+
+    def test_a_float_and_a_text_parameter(self):
+        for text in ("select rate + $n as a from Item", "select $n * rate as a from Item"):
+            error = self.ask(text, n="1")["error"]
+            self.assertEqual(error["code"], "type_mismatch")
+            self.assertIn("$n is text", error["message"])
+            self.assertIn("no quotes", error["message"])
+        self.refuses("bad_value", "select rate + $n as a from Item", n="ten")
 
     def test_uncertain_conditions(self):
         self.gives("select count(items where order != 1) as n from Customer where email = 'ana'", [[1]])

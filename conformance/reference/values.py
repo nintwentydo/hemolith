@@ -133,11 +133,11 @@ def decimal_text(value, places):
 # Reading text. Each of these gives a value, or None if the text doesn't fit.
 
 def read_int(text):
-    if not re.fullmatch(r"-?[0-9]+", text, re.ASCII):
+    found = re.fullmatch(r"(-?)0*([0-9]+)", text, re.ASCII)
+    # Python refuses to read more than 4,300 digits, and leading zeros count.
+    if not found or len(found[2]) > 19:
         return None
-    if len(text.lstrip("-").lstrip("0")) > 19:
-        return None
-    value = int(text)
+    value = int(found[1] + found[2])
     return value if INT_LEAST <= value <= INT_MOST else None
 
 

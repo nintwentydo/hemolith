@@ -221,7 +221,7 @@ class Evaluator:
         if node.type == FLOAT:
             return to_float(Fraction(value), node.at)
         if node.type.name == "row":
-            return Ref(node.type.tables[0], value)
+            return Ref(node.value.type.tables[0], value)     # The ID's own table. The field might allow several.
         if not fits_decimal(value, node.type.places):
             raise Refused("bad_value", f"The value of {node.said!r} doesn't fit a {node.type}. Hemolith doesn't round.",
                           node.at)

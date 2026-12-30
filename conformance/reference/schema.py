@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field, replace
 
 from .errors import Refused
-from .values import MOST_PLACES, SIMPLE, SORTABLE, Type, decimal
+from .values import MOST_PLACES, SIMPLE, SORTABLE, Type, decimal, read_int
 
 
 @dataclass(frozen=True)
@@ -102,9 +102,10 @@ class Declarer:
             return SIMPLE[f.type]
         if f.type == "decimal":
             digits, at = f.details
-            if len(digits) > 4 or int(digits) > MOST_PLACES:
+            places = read_int(digits)
+            if places is None or places > MOST_PLACES:
                 raise Refused("bad_rule", f"A decimal can have 0 to {MOST_PLACES} places.", at)
-            return decimal(int(digits))
+            return decimal(places)
         names = []
         for name, at in f.details:
             if name in names:

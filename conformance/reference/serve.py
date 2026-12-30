@@ -50,7 +50,7 @@ class Server:
         except (UnicodeDecodeError, ValueError) as error:
             raise Refused("syntax", f"This line isn't JSON in UTF-8: {error}") from None
         fits = isinstance(line, dict) and isinstance(line.get("ask", ""), str) and isinstance(
-            line.get("params") or {}, dict)
+            line.get("params"), dict | None)
         start = line.get("open", {}) if isinstance(line, dict) else None
         if not fits or not isinstance(start, dict) or not isinstance(start.get("schema", ""), str):
             raise Refused("syntax", "This line doesn't have the shape format.md describes.")
