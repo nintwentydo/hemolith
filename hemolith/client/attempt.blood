@@ -136,11 +136,16 @@ priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut
             came
         },
         .Ok(reply) => if reply.request is .Some(other) && other != id {
-            Came { outcome: .Unsure, trouble: trouble("wrong_reply", "The reply was to another request.") }
+            wrong_reply("The reply was to another request.")
+        } else if reply.request.is_none() && reply.status == 200 {
+            wrong_reply("The reply didn't say which request it was to. Hemolith always does, so something in between takes out the Hemolith-Request header.")
         } else {
             let body = Body { framing: reply.framing, left: match reply.framing { .Sized { len } => len, _ => 0 }, chunks: http.ChunkedDecoder.new(), done: false }
             let came = if reply.status == 200 { take(fd, mut line, mut body, reply_until) } else { read_refusal(fd, mut line, mut body, reply.status, reply.retry_after_ms, reply_until) }
             clean = body.done && line.rx.is_empty() && reply.keep
+            // Only a refusal from before the server had read the headers goes without the name. On a new
+            // connection it can't be about anything else. On another, it could be a late one.
+            if reply.request.is_none() && line.reused && came.outcome is .Refused { .. } { came = wrong_reply("A refusal came that didn't say which request it was to.") }
             came
         },
     }
@@ -242,6 +247,8 @@ priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option
     }
 }
 
+priv fn wrong_reply(why: str) -> Came { Came { outcome: .Unsure, trouble: trouble("wrong_reply", why) } }
+
 priv fn bad_answer(why: str) -> Came { Came { outcome: .Unsure, trouble: trouble("bad_answer", why) } }
 
 /// All of the request went, and the reply stopped before its body.
@@ -273,7 +280,7 @@ priv fn connect(c: Client, until: u64) -> Link needs { std.sys.Net, std.sys.Dns,
     }
     let last = trouble("no_connection", "The server's name has no address.")
     for ip in found {
-        let address = std.sys.SocketAddr.parse_ip(ip, c.settings.port) catch { _ => continue }
+        let address = std.sys.SocketAddr.parse_ip(ip, c.settings.port) catch { std.Malformed => continue }
         let opened = try open_link(address, until)
         match move opened { .Ok(link) => return move link, .Err(t) => last = t }
     }

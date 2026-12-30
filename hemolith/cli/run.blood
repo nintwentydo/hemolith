@@ -76,8 +76,8 @@ priv fn find_request(o: RunOptions) -> str needs { std.sys.Fs, std.sys.Stdio } f
     text
 }
 
-priv fn read_write_id(text: Option<str>) -> Option<std.Uuid> fails { Usage } {
-    let .Some(text) = text else { return .None }
+priv fn read_write_id(given: Option<str>) -> Option<std.Uuid> fails { Usage } {
+    let .Some(text) = given else { return .None }
     let id = std.Uuid.parse(text) catch { _ => fail usage("--write-id isn't an ID. Copy it from the message that gave it to you.") }
     if !hemolith.value.is_v7(id) { fail usage("--write-id isn't the ID of a write. Copy it from the message that gave it to you.") }
     .Some(id)

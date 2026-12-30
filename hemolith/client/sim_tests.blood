@@ -91,13 +91,15 @@ priv fn serve(mut far: Far) -> bool needs { std.sim.NetCtrl, std.sim.ClockCtrl, 
 /// The next whole request, and the value of its `Hemolith-Request`.
 priv fn take_request(mut rx: std.bytes.Bytes) -> Option<(str, hemolith.wire.Request)> {
     let text = std.text.from_utf8_lossy(rx.view_of())
-    let end = text.find("\r\n\r\n") catch { _ => return .None }
+    let end = text.find("\r\n\r\n") catch { std.NotFound => return .None }
     let head = "${text[0..end]}"
     let length = after_name(head, "Content-Length: ").parse_u64() ?? 0
     if rx.len() < end + 4 + length { return .None }
-    let request = hemolith.wire.read_request(rx.view_range(end + 4, end + 4 + length)) catch { _ => return .None }
+    let read = try hemolith.wire.read_request(rx.view_range(end + 4, end + 4 + length))
     rx.consume(end + 4 + length)
-    .Some((after_name(head, "Hemolith-Request: "), request))
+    // The client never sends anything else.
+    assert read is .Ok(_)
+    match move read { .Ok(request) => .Some((after_name(head, "Hemolith-Request: "), request)), .Err(_) => .None }
 }
 
 priv fn after_name(head: str, name: str) -> str {
@@ -119,7 +121,7 @@ priv fn rows_body() -> str {
 priv fn answer_one(mut far: Far, at: u64, try_id: str, request: hemolith.wire.Request, now: u64) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
     let trouble = if std.sim.TapeCtrl.pick(far.trouble_in) == 1 { 1 + std.sim.TapeCtrl.pick(8) } else { 0 }
     // These happen before the server looks at the ID.
-    if trouble == 1 { return drop_peer(mut far, at, now) }
+    if trouble == 1 { return drop_peer(mut far, at) }
     if trouble == 2 { return reply(mut far, at, now, try_id, 503, r#"{"error":{"code":"busy","message":"Too busy.","settled":false,"maybe_done":false}}"#, "") }
     if trouble == 3 { return reply(mut far, at, now, try_id, 401, r#"{"error":{"code":"bad_login","message":"Wrong password.","settled":false,"maybe_done":false}}"#, "") }
     let (status, body) = match request.write_id {
@@ -139,11 +141,11 @@ priv fn answer_one(mut far: Far, at: u64, try_id: str, request: hemolith.wire.Re
     }
     match trouble {
         // It's done, and the client doesn't hear.
-        4 => drop_peer(mut far, at, now),
+        4 => drop_peer(mut far, at),
         5 => (),
         6 => reply(mut far, at, now, try_id, 502, "<html>Bad gateway</html>", ""),
         7 => reply(mut far, at, now, "another-1", status, body, ""),
-        8 => { reply(mut far, at, now, try_id, status, body, "cut"); drop_peer(mut far, at, now) },
+        8 => { reply(mut far, at, now, try_id, status, body, "cut"); drop_peer(mut far, at) },
         _ => reply(mut far, at, now, try_id, status, body, ""),
     }
 }
@@ -153,7 +155,7 @@ priv fn hex_of(n: u64) -> str {
     "${hex_of(n / 16)}${hex_of(n % 16)}"
 }
 
-priv fn drop_peer(mut far: Far, at: u64, now: u64) needs { std.sim.NetCtrl } { far.peers[at].dead = true }
+priv fn drop_peer(mut far: Far, at: u64) { far.peers[at].dead = true }
 
 priv fn reply(mut far: Far, at: u64, now: u64, try_id: str, status: u64, body: str, how: str) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
     let whole = if std.sim.TapeCtrl.pick(2) == 0 {

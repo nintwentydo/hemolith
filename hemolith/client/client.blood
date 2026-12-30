@@ -71,6 +71,7 @@ pub struct Last {
 }
 
 /// One row, on loan. Copy what you want to keep.
+@derive(Copy)
 pub struct Row { priv columns: [hemolith.wire.Column], priv cells: [hemolith.wire.Cell] }
 
 pub fn Row.columns(r: Row) -> [hemolith.wire.Column] from { r } { r.columns }
@@ -248,7 +249,7 @@ priv struct Came {
 /// Calls `once` until the request is done, and gives back how many tries it took. `once` gets the time to
 /// stop at and an ID for the try.
 priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let s = c.settings
     // At least one whole try has to fit.
     let total_ms = std.num.max(s.total_ms, work.reply_ms)
