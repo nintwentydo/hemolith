@@ -128,8 +128,7 @@ fn Cache.settle<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, want: u64) -> 
             Hold { frame: f, mark: PINNED }
         } else {
             b.misses += 1
-            // If another page has this number, what's in the file can't be kept over it. So there's nothing to note.
-            if f == NONE { b.note(seat, page_of(want)) }
+            b.start_read(seat)
             NOTHING
         }
     }

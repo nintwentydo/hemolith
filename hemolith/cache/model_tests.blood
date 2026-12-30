@@ -1,0 +1,209 @@
+/// Both ways of sharing a frame, in a memory where stores arrive late and out of order.
+///
+/// One reader looks at one frame while the writer empties it and puts another page in. Each store waits in the thread
+/// that made it until it arrives, and it can only be held back by what its ordering promises. So this covers what
+/// `orders_tests.blood` can't: a wrong `Release`, `Relaxed` or missing fence. It's a model of the code in `look.blood`
+/// and `changes.blood`, not the code itself, and it doesn't cover the mutex, the chains or a second look.
+namespace hemolith.cache
+
+/// Places in memory. The frame starts with page 1 in it, and the writer puts page 2 there.
+priv const SEAT: u64 = 0
+priv const IDENTITY: u64 = 1
+priv const VERSION: u64 = 2
+priv const FIRST: u64 = 3
+priv const LAST: u64 = 4
+
+@derive(Copy, Eq, Show, Ord, Hash)
+priv enum Slip {
+    None,
+    /// The announcement is a `Release` store, so the look's next load can go before it.
+    AnnounceRelease,
+    /// Taking the page number out is a `Release` store, so reading the seats can go before it.
+    TakeOutRelease,
+    /// The word in the seat is cleared before the page has been read.
+    ClearRelaxed,
+    /// The new page number arrives before the new words.
+    PublishRelaxed,
+    /// The new words can arrive before the odd version.
+    NoReleaseFence,
+    /// The version is checked before the page has been read.
+    NoAcquireFence,
+    NoSecondLook,
+}
+
+/// Stores the writer makes, in order: `(place, value)`.
+priv const EMPTIED: u64 = 0
+priv const ODD: u64 = 1
+priv const FIRST_WORD: u64 = 2
+priv const LAST_WORD: u64 = 3
+priv const NAMED: u64 = 4
+priv const EVEN: u64 = 5
+priv const BACK: u64 = 6
+/// And the reader's two.
+priv const ANNOUNCED: u64 = 7
+priv const CLEARED: u64 = 8
+priv const STORES: u64 = 9
+
+@derive(Copy, Eq, Ord, Hash)
+struct Memory {
+    now: [u8; 5],
+    /// One bit for each store that has been made, and for each that has arrived.
+    made: u16,
+    arrived: u16,
+    writer: u8,
+    reader: u8,
+    /// Which words have been read, and what they were.
+    read: u8,
+    words: [u8; 2],
+    version: u8,
+    /// The page the reader is after.
+    want: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Move { Writer, Reader, ReadFirst, ReadLast, Arrive { store: u8 }, Rest }
+
+@derive(Copy)
+struct Sharing { announces: bool, slip: Slip }
+
+priv fn bit(i: u64) -> u16 { 1u16 << i.to_u16() }
+
+/// What a store does once it arrives.
+priv fn effect(store: u64) -> (u64, u8) {
+    match store {
+        EMPTIED => (IDENTITY, 0), ODD => (VERSION, 1), FIRST_WORD => (FIRST, 2), LAST_WORD => (LAST, 2), NAMED => (IDENTITY, 2),
+        EVEN => (VERSION, 2), BACK => (IDENTITY, 1), ANNOUNCED => (SEAT, 1), _ => (SEAT, 0),
+    }
+}
+
+/// The stores that have to arrive before this one can. Two stores to one place always arrive in order.
+fn Sharing.waits_for(m: Sharing, store: u64) -> u16 {
+    let words = bit(FIRST_WORD) | bit(LAST_WORD)
+    match store {
+        FIRST_WORD | LAST_WORD => if m.announces || m.slip == .NoReleaseFence { 0 } else { bit(EMPTIED) | bit(ODD) },
+        NAMED => bit(EMPTIED) | (if !m.announces { bit(ODD) } else if m.slip == .PublishRelaxed { 0 } else { words }),
+        EVEN => bit(EMPTIED) | bit(ODD) | bit(NAMED) | (if m.slip == .PublishRelaxed { 0 } else { words }),
+        BACK => bit(EMPTIED),
+        CLEARED => bit(ANNOUNCED),
+        _ => 0,
+    }
+}
+
+fn Memory.has(s: Memory, store: u64) -> bool { s.arrived & bit(store) != 0 }
+
+/// The writer's next step. A `SeqCst` store has to arrive before the next step.
+fn Sharing.write(m: Sharing, s: Memory) -> Option<Memory> {
+    let n = s
+    n.writer += 1
+    if m.announces {
+        match s.writer {
+            0 => n.made = s.made | bit(EMPTIED),
+            1 => {
+                if !s.has(EMPTIED) && m.slip != .TakeOutRelease { return .None }
+                if s.now[SEAT] == 1 { n.made = s.made | bit(BACK); n.writer = 5 }
+            },
+            2 => n.made = s.made | bit(FIRST_WORD),
+            3 => n.made = s.made | bit(LAST_WORD),
+            4 => n.made = s.made | bit(NAMED),
+            _ => return .None,
+        }
+        return .Some(n)
+    }
+    if s.writer > 5 { return .None }
+    n.made = s.made | bit(s.writer.to_u64())
+    .Some(n)
+}
+
+/// Reader steps: 0 announce or read the version, 1 check the page number, 2 read words, 3 check or clear, 4 the look
+/// counts, 5 it doesn't.
+fn Sharing.look(m: Sharing, s: Memory) -> Option<Memory> {
+    let n = s
+    let all_read = s.read == 3
+    match s.reader {
+        0 => {
+            if m.announces { n.made = s.made | bit(ANNOUNCED) } else { n.version = s.now[VERSION] }
+            n.reader = if !m.announces && n.version == 1 { 5 } else { 1 }
+        },
+        1 => {
+            if m.announces && !s.has(ANNOUNCED) && m.slip != .AnnounceRelease { return .None }
+            n.reader = if s.now[IDENTITY] == s.want { 2 } else { 5 }
+        },
+        2 => {
+            let early = m.slip == .ClearRelaxed || m.slip == .NoAcquireFence
+            if !all_read && !early { return .None }
+            if m.announces { n.made = s.made | bit(CLEARED) }
+            else if s.now[VERSION] != s.version && m.slip != .NoSecondLook { n.reader = 5; return .Some(n) }
+            n.reader = 3
+        },
+        3 => { if !all_read { return .None }; n.reader = 4 },
+        _ => return .None,
+    }
+    .Some(n)
+}
+
+impl verify.Model<Memory, Move> for Sharing {
+    fn init(_m: Self, mut out: Vec<Memory>) {
+        for want in [1u8, 2] {
+            out.push(Memory { now: [0, 1, 0, 1, 1], made: 0, arrived: 0, writer: 0, reader: 0, read: 0, words: [0, 0], version: 0, want })
+        }
+    }
+    fn actions(m: Self, s: Memory, mut out: Vec<Move>) {
+        for a in [Move.Writer, .Reader, .ReadFirst, .ReadLast, .Rest] { if m.step(s, a) is .Some(_) { out.push(a) } }
+        for i in 0u8..STORES.to_u8() { if m.step(s, .Arrive { store: i }) is .Some(_) { out.push(.Arrive { store: i }) } }
+    }
+    fn step(m: Self, s: Memory, a: Move) -> Option<Memory> {
+        let n = s
+        match a {
+            .Writer => return m.write(s),
+            .Reader => return m.look(s),
+            .ReadFirst | .ReadLast => {
+                let i: u64 = if a == .ReadFirst { 0 } else { 1 }
+                if s.reader < 2 || s.reader > 3 || (s.read >> i.to_u8()) & 1 == 1 { return .None }
+                n.read = s.read | (1u8 << i.to_u8())
+                n.words[i] = s.now[FIRST + i]
+            },
+            .Arrive { store } => {
+                let i = store.to_u64()
+                if s.made & bit(i) == 0 || s.has(i) || m.waits_for(i) & s.made & ~s.arrived != 0 { return .None }
+                let (place, value) = effect(i)
+                n.arrived = s.arrived | bit(i)
+                n.now[place] = value
+            },
+            // Only when both have finished and everything has arrived. Anywhere else, being unable to move is a hang.
+            .Rest => {
+                let writer_done = if m.announces { s.writer == 5 } else { s.writer == 6 }
+                if !writer_done || s.reader < 4 || s.made != s.arrived { return .None }
+            },
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Memory, mut broken: Vec<verify.FailureId>) {
+        if s.reader == 4 && (s.words[0] != s.want || s.words[1] != s.want) {
+            broken.push(verify.FailureId.invariant("look", verify.FailureKind.Custom("wrong words")))
+        }
+    }
+}
+
+priv fn explore(announces: bool, slip: Slip) -> verify.Proof<Move> {
+    let spec = verify.spec<Sharing, Memory, Move>(Sharing { announces, slip })
+    spec.try_explore(.{ name: "sharing", max_states: .Some(200_000), deadlock: true }).verdict
+}
+
+priv fn trips(announces: bool, slip: Slip) -> verify.BreakVerdict {
+    verify.breaks("$slip", explore(announces, slip), op: Option.Some("look"), kind: Option.Some(verify.FailureKind.Custom("wrong words")))
+}
+
+test "a look that counts saw one whole page, however late the stores arrive" {
+    for announces in [true, false] {
+        let proof = explore(announces, .None)
+        assert proof is .Proved { stats: .Graph { states, .. } } && states > 100
+        if proof is .Proved { stats: .Graph { states, edges, .. } } { let _ = dbg("${way(announces)}: proved over $states states and $edges steps") }
+    }
+}
+
+test "a weaker store, load or fence lets a look see the wrong page" {
+    verify.assert_all_break([
+        trips(true, .AnnounceRelease), trips(true, .TakeOutRelease), trips(true, .ClearRelaxed), trips(true, .PublishRelaxed),
+        trips(false, .NoReleaseFence), trips(false, .PublishRelaxed), trips(false, .NoAcquireFence), trips(false, .NoSecondLook),
+    ])
+}

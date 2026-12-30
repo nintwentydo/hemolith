@@ -39,30 +39,28 @@ struct Entry {
 @derive(Copy)
 struct List { priv first: u32, priv last: u32, priv len: u64 }
 
-/// How many reads each seat can have under way and still be able to keep the pages.
-priv const NOTES: u64 = 4
-
-/// A page that a seat missed and is probably reading from the file.
+/// The reads from the file that a seat has under way.
+///
+/// `keep` can't tell which read it's being offered, because the trait has nowhere to say. So a seat only remembers how
+/// many there are, and when the oldest one could have begun. If a page number was used again after that, what's offered
+/// may be the old page, and it isn't kept.
+///
+/// A read that fails never tells us it's over. From then on this seat won't keep a page that has changed since, until the
+/// seat is closed and another is opened. That's slower and never wrong.
 @derive(Copy)
-struct Note {
-    priv page: u32,
-    /// How many reads are under way. 0 is an unused note.
-    priv reads: u64,
-    /// The page number was used again since, so what's being read is out of date.
-    priv late: bool,
-}
+struct Reads { priv open: bool, priv under_way: u64, priv since: u64 }
 
 struct Books {
     priv frames: Vec<Entry>,
     priv lists: [List; 5],
     priv ghosts: Ghosts,
-    /// `NOTES` for each seat.
-    priv notes: Vec<Note>,
-    /// Which note each seat gives up next.
-    priv turns: Vec<u32>,
-    /// How many notes are in use, so that `put` can usually skip looking through them.
-    priv noted: u64,
-    priv open: Vec<bool>,
+    /// One for each seat.
+    priv reads: Vec<Reads>,
+    /// Counts every `put` and `forget`.
+    priv changes: u64,
+    /// When a page number was last used again, as a count of changes. Several page numbers share each one, which can only
+    /// make us refuse a page that we could have kept.
+    priv changed: Vec<u64>,
     /// Seats from here on have never been opened, so nobody needs to read them.
     priv ever_open: u64,
     /// Frames holding unwritten pages, or about to.
@@ -79,17 +77,16 @@ struct Books {
 
 fn Books.new(frames: u64, seats: u64) -> Books {
     let entries = Vec.with_capacity<Entry>(frames)
-    let notes = Vec.with_capacity<Note>(seats * NOTES)
-    let turns = Vec.with_capacity<u32>(seats)
-    let open = Vec.with_capacity<bool>(seats)
+    let reads = Vec.with_capacity<Reads>(seats)
+    let changed = Vec.with_capacity<u64>(chains_for(frames))
     for _ in 0u64..frames { entries.push(Entry { place: .Filling, before: NONE, after: NONE, pins: 0, ticket: 0 }) }
-    for _ in 0u64..seats * NOTES { notes.push(Note { page: 0, reads: 0, late: false }) }
-    for _ in 0u64..seats { turns.push(0); open.push(false) }
+    for _ in 0u64..seats { reads.push(Reads { open: false, under_way: 0, since: 0 }) }
+    for _ in 0u64..chains_for(frames) { changed.push(0) }
     let none = List { first: NONE, last: NONE, len: 0 }
     let quarter = std.num.max(frames / 4, 1)
     let b = Books {
-        frames: entries, lists: [none, none, none, none, none], ghosts: Ghosts.new(frames), notes, turns, noted: 0, open,
-        ever_open: 0, unwritten: 0, most_unwritten: frames - quarter, most_new: quarter, tickets: 0, misses: 0, kept: 0,
+        frames: entries, lists: [none, none, none, none, none], ghosts: Ghosts.new(frames), reads,
+        changes: 0, changed, ever_open: 0, unwritten: 0, most_unwritten: frames - quarter, most_new: quarter, tickets: 0, misses: 0, kept: 0,
         twice: 0, dropped: 0,
     }
     for f in 0u64..frames { b.place(f.to_u32(), .Free) }
@@ -128,47 +125,21 @@ fn Books.arrive(mut b: Books, f: u32, page: u32) {
     if b.ghosts.remove(page) { b.place(f, .Main) } else { b.place(f, .New) }
 }
 
-/// The note this seat has for a page, or `notes.len()`.
-fn Books.note_for(b: Books, seat: u64, page: u32) -> u64 {
-    for i in seat * NOTES..(seat + 1) * NOTES { if b.notes[i].reads > 0 && b.notes[i].page == page { return i } }
-    b.notes.len()
+/// This seat is off to read a page from the file.
+fn Books.start_read(mut b: Books, seat: u64) {
+    if b.reads[seat].under_way == 0 { b.reads[seat].since = b.changes }
+    b.reads[seat].under_way += 1
 }
 
-/// Remembers that this seat is off to read a page.
-///
-/// If the seat is already reading that page, the older note stays as it is. It may say the page is out of date, and
-/// `keep` can't tell which of the two reads it's being offered.
-fn Books.note(mut b: Books, seat: u64, page: u32) {
-    let i = b.note_for(seat, page)
-    if i < b.notes.len() { b.notes[i].reads += 1; return }
-    let into = seat * NOTES + b.turns[seat].to_u64()
-    for j in seat * NOTES..(seat + 1) * NOTES { if b.notes[j].reads == 0 { into = j; break } }
-    if b.notes[into].reads > 0 {
-        // A read that failed never tells us, so its note has to be given up in the end.
-        b.turns[seat] = (b.turns[seat] + 1) % NOTES.to_u32()
-    } else {
-        b.noted += 1
-    }
-    b.notes[into] = Note { page, reads: 1, late: false }
+/// Whether a page this seat has read is sure to be current. `chain` is the page's.
+fn Books.is_current(b: Books, seat: u64, chain: u64) -> bool {
+    b.reads[seat].under_way > 0 && b.changed[chain] <= b.reads[seat].since
 }
 
-/// One read is finished. Returns whether its page is still current.
-fn Books.finish_note(mut b: Books, seat: u64, page: u32) -> bool {
-    let i = b.note_for(seat, page)
-    if i == b.notes.len() { return false }
-    b.notes[i].reads -= 1
-    if b.notes[i].reads == 0 { b.noted -= 1 }
-    !b.notes[i].late
-}
+fn Books.finish_read(mut b: Books, seat: u64) { if b.reads[seat].under_way > 0 { b.reads[seat].under_way -= 1 } }
 
-/// Whether a page this seat has just read is still current.
-fn Books.is_current(b: Books, seat: u64, page: u32) -> bool {
-    let i = b.note_for(seat, page)
-    i < b.notes.len() && !b.notes[i].late
-}
-
-/// This page number is being used again, so every read of it under way is now out of date.
-fn Books.spoil_notes(mut b: Books, page: u32) {
-    if b.noted == 0 { return }
-    for i in 0u64..b.ever_open * NOTES { if b.notes[i].page == page { b.notes[i].late = true } }
+/// This page number is being used again, so any read of it under way is now out of date.
+fn Books.change(mut b: Books, chain: u64) {
+    b.changes += 1
+    b.changed[chain] = b.changes
 }

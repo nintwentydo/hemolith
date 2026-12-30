@@ -93,8 +93,9 @@ pub struct Cache<S> {
 priv fn size_with(frames: u64, seats: u64) -> u64 {
     let chains = chains_for(frames)
     let each = hemolith.pages.PAGE + std.mem.size_of<Head>() + std.mem.size_of<Entry>() + std.mem.size_of<Ghost>()
-    let seat = std.mem.size_of<Seating>() + NOTES * std.mem.size_of<Note>() + 4 + 1 + READ_BUFFERS
-    frames * each + chains * 4 + chains / 2 * 4 + seats * seat + std.mem.size_of<Cache<Announcing>>()
+    let seat = std.mem.size_of<Seating>() + std.mem.size_of<Reads>() + READ_BUFFERS
+    // A chain has a first frame and the time of its last change. There are half as many chains of dropped pages.
+    frames * each + chains * (4 + 8) + chains / 2 * 4 + seats * seat + std.mem.size_of<Cache<Announcing>>()
 }
 
 /// The most frames that fit in this many bytes.

@@ -38,7 +38,7 @@ pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageR
             b.place(f, .Free)
         } else {
             c.retire(mut b, at.page)
-            b.spoil_notes(at.page)
+            b.change(c.frames.chain_of(at.page))
             c.publish(f, pack(at))
             b.place(f, .Unwritten)
             b.frames[f.to_u64()].ticket = b.tickets
@@ -69,24 +69,23 @@ pub fn Cache.written<S: Steps + std.Shareable>(c: Cache<S>, ticket: Ticket) -> b
 pub fn Cache.forget<S: Steps + std.Shareable>(c: Cache<S>, page: u32) {
     c.locked { mut b =>
         if !c.steps.skips(.ForgetHides) { c.retire(mut b, page) }
-        b.spoil_notes(page)
+        b.change(c.frames.chain_of(page))
     }
 }
 
 /// Keeps a page that was just read from the file, if it's still current and there's room.
 fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) {
     let f = c.locked { mut b =>
-        let current = b.is_current(seat, at.page)
-        let f = if c.may_keep(mut b, current, at.page) { c.claim(mut b) } else { NONE }
-        if f == NONE { let _ = b.finish_note(seat, at.page) }
+        let f = if c.may_keep(mut b, seat, at.page) { c.claim(mut b) } else { NONE }
+        if f == NONE { b.finish_read(seat) }
         f
     }
     if f == NONE { c.steps.at(.Refused { page: at.page }); return }
     c.fill(f, pack(at), page)
     let kept = c.locked { mut b =>
         // Everything can have changed while we copied, so ask again.
-        let current = b.finish_note(seat, at.page)
-        let kept = c.may_keep(mut b, current, at.page)
+        let kept = c.may_keep(mut b, seat, at.page)
+        b.finish_read(seat)
         if kept {
             if c.steps.skips(.KeepUnwritten) { c.retire(mut b, at.page) }
             c.publish(f, pack(at))
@@ -101,12 +100,12 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
     if !kept { c.steps.at(.Refused { page: at.page }) }
 }
 
-/// Whether a page read from the file may go in memory. `current` is whether its number has been used again since.
-fn Cache.may_keep<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, current: bool, page: u32) -> bool {
+/// Whether a page this seat has read from the file may go in memory.
+fn Cache.may_keep<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, seat: u64, page: u32) -> bool {
     if page == NO_PAGE { return false }
     let f = c.frames.find(page)
     if f != NONE && b.frames[f.to_u64()].place == .Unwritten { return c.steps.skips(.KeepUnwritten) }
-    if !current && !c.steps.skips(.RefuseLateKeep) { return false }
+    if !b.is_current(seat, c.frames.chain_of(page)) && !c.steps.skips(.RefuseLateKeep) { return false }
     if f == NONE { return true }
     b.twice += 1
     c.steps.skips(.OneCopy)

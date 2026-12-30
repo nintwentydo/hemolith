@@ -79,9 +79,9 @@ pub fn Cache.open_seat<S: Steps + std.Shareable>(c: Cache<S>) -> Seat<S> from { 
     let seats = c.seats.len()
     let n = c.locked { mut b =>
         let n: u64 = 0
-        while n < seats && b.open[n] { n += 1 }
+        while n < seats && b.reads[n].open { n += 1 }
         if n < seats {
-            b.open[n] = true
+            b.reads[n] = Reads { open: true, under_way: 0, since: 0 }
             b.ever_open = std.num.max(b.ever_open, n + 1)
         }
         n
@@ -94,10 +94,5 @@ pub fn Seat.reader<S>(s: Seat<S>, file: view std.os.Fd) -> Reader<S> from { s, f
 
 pub fn Seat.close<S: Steps + std.Shareable>(move s: Seat<S>) {
     let Seat { cache, n } = move s
-    cache.locked { mut b =>
-        for i in n * NOTES..(n + 1) * NOTES {
-            if b.notes[i].reads > 0 { b.noted -= 1; b.notes[i].reads = 0 }
-        }
-        b.open[n] = false
-    }
+    cache.locked { mut b => b.reads[n].open = false }
 }
