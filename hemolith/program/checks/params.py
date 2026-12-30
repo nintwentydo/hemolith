@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Sends every kind of parameter over HTTP to real tables, and reads back what was saved.
+
+    python3 hemolith/program/checks/params.py [--program HEMOLITH]
+
+What each has to come back as is written out here from hemolith/wire/README.md, so nothing of Hemolith's says what's right.
+
+  saved      Each form is saved in a field of its type, comes back as it should, and finds its row again.
+  meets      A value that says its type is refused by every field of another type. Text on its own takes the type of what it meets.
+  rows       A row can be sent for a field that points at one table, or at several. A login can't tell a table that's hidden from it
+             from one that isn't there.
+"""
+
+import argparse
+import json
+import sys
+import traceback
+from pathlib import Path
+
+from real import Real, Refused, build, uuid7
+
+ONE, TWO, SAD = uuid7(), uuid7(), uuid7()
+
+FIELDS = {
+    "t": "text", "b": "boolean", "i": "int", "d": "decimal(2)", "f": "float", "e": "enum('paid', 'sent')", "raw": "bytes", "j": "json",
+    "day": "date", "at": "time", "moment": "timestamp", "one": "references One", "any": "references One | Two",
+}
+
+# (the field, the parameter just as it's sent, the value just as it's answered)
+SAVED = [
+    ("t", '{"text": "5"}', '"5"'),
+    ("t", '"5"', '"5"'),
+    ("t", '{"text": "2026-12-31"}', '"2026-12-31"'),
+    ("t", "null", "null"),
+    ("b", "true", "true"),
+    ("b", '{"boolean": false}', "false"),
+    ("i", "5", "5"),
+    ("i", '{"int": "5"}', "5"),
+    ("i", '{"int": 5}', "5"),
+    ("i", "9007199254740993", '"9007199254740993"'),
+    ("i", '{"int": "-9223372036854775808"}', '"-9223372036854775808"'),
+    ("d", "12.50", '"12.50"'),
+    ("d", '{"decimal": "12.50"}', '"12.50"'),
+    ("d", '"12.50"', '"12.50"'),
+    ("d", "12", '"12.00"'),
+    ("f", '{"float": 0.1}', "0.1"),
+    ("f", '{"float": "0.1"}', "0.1"),
+    ("f", "0.1", "0.1"),
+    ("e", '{"enum": "paid"}', '"paid"'),
+    ("e", '"sent"', '"sent"'),
+    ("raw", '{"bytes": "00ff"}', '"00ff"'),
+    ("raw", '"00ff"', '"00ff"'),
+    ("j", '{"json": {"a": [1, 2.50, null]}}', '{"a": [1, 2.50, null]}'),
+    # A plain -0.0 is an exact decimal, and those have no minus zero. With `json` it's kept as it was sent.
+    ("j", '{"json": -0.0}', "-0.0"),
+    ("day", '{"date": "2026-12-31"}', '"2026-12-31"'),
+    ("day", '"2026-12-31"', '"2026-12-31"'),
+    ("at", '{"time": "09:30:00.5"}', '"09:30:00.5"'),
+    ("at", '"09:30:00"', '"09:30:00"'),
+    ("moment", '{"timestamp": "2026-12-31T20:30:00+11:00"}', '"2026-12-31T09:30:00Z"'),
+    ("moment", '"2026-12-31T09:30:00Z"', '"2026-12-31T09:30:00Z"'),
+    ("one", f'{{"id": "{ONE}"}}', f'"{ONE}"'),
+    ("one", f'"{ONE}"', f'"{ONE}"'),
+    ("one", f'{{"table": "One", "id": "{ONE}"}}', f'"{ONE}"'),
+    ("any", f'{{"table": "One", "id": "{ONE}"}}', f'{{"table":"One","id":"{ONE}"}}'),
+    ("any", f'{{"table": "Two", "id": "{TWO}"}}', f'{{"table":"Two","id":"{TWO}"}}'),
+]
+
+# A value of each type, and the fields that can take it.
+MEETS = [
+    ('{"text": "5"}', {"t"}),
+    ('{"text": "2026-12-31"}', {"t"}),
+    (f'{{"text": "{ONE}"}}', {"t"}),
+    ('{"enum": "paid"}', {"e"}),
+    ('{"date": "2026-12-31"}', {"day"}),
+    ('{"time": "09:30:00"}', {"at"}),
+    ('{"timestamp": "2026-12-31T09:30:00Z"}', {"moment"}),
+    ('{"bytes": "00ff"}', {"raw"}),
+    (f'{{"id": "{ONE}"}}', {"one"}),
+    (f'{{"table": "One", "id": "{ONE}"}}', {"one", "any"}),
+    (f'{{"table": "Two", "id": "{TWO}"}}', {"any"}),
+]
+
+
+class Bad(Exception):
+    pass
+
+
+def need(is_right, what):
+    if not is_right:
+        raise Bad(what)
+
+
+def ask(client, query, **parameters):
+    """Sends each parameter exactly as it's written here. Gives back the bytes of the answer, or the code of the refusal."""
+    sent = ",".join(f"{json.dumps(name)}:{value}" for name, value in parameters.items())
+    status, body = client.send(f'{{"database":"shop","query":{json.dumps(query)},"parameters":{{{sent}}}}}')
+    if status == 200:
+        return body.decode()
+    raise Refused(status, json.loads(body)["error"])
+
+
+def refusal(client, query, **parameters):
+    try:
+        ask(client, query, **parameters)
+    except Refused as e:
+        return e
+    return None
+
+
+def cell(answer):
+    """The only value of an answer, as it was written."""
+    start, end = answer.index('"rows":[[') + 9, answer.rindex(']],"changed"')
+    return answer[start:end]
+
+
+def read(c, field, n):
+    """What a row has in this field, as it was answered."""
+    if field != "any":
+        return cell(ask(c, f"select {field}{'.id' if field == 'one' else ''} from Every where n = $n", n=str(n)))
+    # `any.id` doesn't work yet, so this asks each table whether the row is one of its own.
+    found = []
+    for table in ("One", "Two"):
+        for (id,) in json.loads(ask(c, f"select target.id from {table} as target where exists(Every as saved where saved.n = $n and saved.any = target)", n=str(n)))["rows"]:
+            found.append(f'{{"table":"{table}","id":"{id}"}}')
+    return " and ".join(found)
+
+
+def saved(c):
+    for n, (field, sent, wanted) in enumerate(SAVED):
+        what = f"{sent} in a {FIELDS[field]} field"
+        ask(c, f"insert into Every set n = $n, {field} = $p", n=str(n), p=sent)
+        got = read(c, field, n)
+        need(got == wanted, f"{what} came back as {got}, not {wanted}")
+        if sent == "null" or field == "j":
+            continue  # nothing equals either
+        found = cell(ask(c, f"select count(*) as n from Every where n = $n and {field} = $p", n=str(n), p=sent))
+        need(found == "1", f"{what} didn't find its own row: {found}")
+        ask(c, f"update Every set {field} = null where n = $n; update Every set {field} = $p where n = $n", n=str(n), p=sent)
+        got = read(c, field, n)
+        need(got == wanted, f"{what} was changed to {got}, not {wanted}")
+    return f"{len(SAVED)} forms"
+
+
+def meets(c):
+    refused = 0
+    for sent, fits in MEETS:
+        for field in FIELDS:
+            for query in (f"insert into Every set n = 1000, {field} = $p", f"select n from Every where {field} = $p"):
+                e = refusal(c, query, p=sent)
+                if field in fits:
+                    need(e is None, f"{sent} was refused by a {FIELDS[field]} field: {e}")
+                    ask(c, "delete from Every where n = 1000")
+                    continue
+                need(e and e.code == "type_mismatch" and e.status == 400, f"{sent} with a {FIELDS[field]} field: {e or 'it was taken'}")
+                refused += 1
+    need(cell(ask(c, "select count(*) as n from Every where n = 1000")) == "0", "something that was refused was saved")
+    return f"{refused} refused"
+
+
+def rows(server, admin):
+    def code(client, sent, query="insert into Every set n = 2000, any = $p"):
+        e = refusal(client, query, p=sent)
+        return e and e.code
+
+    got = code(admin, f'{{"id": "{ONE}"}}')
+    need(got == "type_mismatch", f"an ID with no table, for a field that points at several, got {got}")
+    got = code(admin, f'{{"table": "Sad", "id": "{SAD}"}}')
+    need(got == "type_mismatch", f"a row of a table that the field can't point at got {got}")
+    got = code(admin, f'{{"table": "Two", "id": "{ONE}"}}')
+    need(got == "missing_row", f"a row that isn't in the table it names got {got}")
+    got = code(admin, '{"table": "Two", "id": "7f0c6d5e-1111-4222-8333-444455556666"}')
+    need(got == "bad_value", f"an ID that isn't a UUIDv7 got {got}")
+
+    # This login can use every table but Two.
+    admin.manage("create_role", role="most")
+    for table in ("Every", "One", "Sad"):
+        admin.manage("grant", role="most", permissions=[{"allow": allow, "database": "shop", "table": table} for allow in ("read", "add", "change", "delete")])
+    server.passwords["bob"] = admin.manage("create_user", user="bob", roles=["most"])["password"]
+    bob = server.client("bob")
+    ask(bob, "insert into Every set n = 2001, any = $p", p=f'{{"table": "One", "id": "{ONE}"}}')
+    for query in ("insert into Every set n = 2002, any = $p", "select n from Every where any = $p", "select $p as x from One"):
+        said = []
+        for table in ("Two", "Owt"):
+            e = refusal(bob, query, p=f'{{"table": "{table}", "id": "{TWO}"}}')
+            need(e, f"a login could send a row of {table}, which it can't see: {query}")
+            said.append((e.status, json.dumps(e.error).replace(table, "NAME")))
+        need(said[0] == said[1], f"a login can tell that a hidden table is there: {said}")
+    return "one table, several, and one that's hidden"
+
+
+def main():
+    options = argparse.ArgumentParser()
+    options.add_argument("--program")
+    given = options.parse_args()
+    problems = 0
+    with Real(Path(given.program or build())) as server:
+        server.start()
+        c = server.client()
+        c.ask("create table One (n int); create table Two (n int); create table Sad (n int)")
+        c.ask("create table Every (n int, " + ", ".join(f"{name} {kind} optional" for name, kind in FIELDS.items()) + ")")
+        for table, id in (("One", ONE), ("Two", TWO), ("Sad", SAD)):
+            ask(c, f"insert into {table} set id = $id, n = 1", id=f'{{"id": "{id}"}}')
+        for name, check in (("saved", lambda: saved(c)), ("meets", lambda: meets(c)), ("rows", lambda: rows(server, c))):
+            try:
+                print(f"{name}: {check()}", flush=True)
+            except Bad as e:
+                problems += 1
+                print(f"PROBLEM  {name}: {e}", flush=True)
+            except Exception:
+                problems += 1
+                print(f"PROBLEM  {name}: {traceback.format_exc()[-900:]}", flush=True)
+        if not server.alive() or server.odd_lines():
+            problems += 1
+            print(f"PROBLEM  the server said {server.odd_lines()}")
+    if problems:
+        sys.exit(f"{problems} problems")
+    print("Every kind of parameter works, and is refused where it doesn't fit.")
+
+
+if __name__ == "__main__":
+    main()

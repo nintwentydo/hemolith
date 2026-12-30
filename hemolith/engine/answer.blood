@@ -39,7 +39,7 @@ enum Try { Answered, StartAgain(hemolith.wire.Error) }
 priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
-    let asked = read_work(o.number, options, work)?
+    let asked = read_work(o.number, options, work)
     let s = o.db.open_session() catch { e => fail not_begun(e) }
     defer s.close()
     let known = o.spare.with { mut spare => spare.pop() ?? hemolith.run.Structure.unknown() }
@@ -51,7 +51,7 @@ priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, 
 /// How many structures to keep. There's no use for more than there are requests at once.
 priv const MOST_SPARE: u64 = 64
 
-priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> Asked from { work } needs { std.sys.Clock } fails { hemolith.wire.Error } {
+priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> Asked from { work } needs { std.sys.Clock } {
     let sent = work.request
     let read = match work.kind { .Query => try hemolith.query.parse(sent.query), .Structure => try hemolith.query.parse_structure(sent.query) }
     let refusal: Option<hemolith.wire.Error> = .None
@@ -68,7 +68,7 @@ priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> 
     }
     let rows = std.num.min(options.limits.rows, sent.row_limit ?? std.u64.MAX)
     Asked {
-        number, work, request, refusal, params: read_params(sent.parameters)?, now: std.sys.Clock.wall().ns / 1_000,
+        number, work, request, refusal, params: read_params(sent.parameters), now: std.sys.Clock.wall().ns / 1_000,
         limits: hemolith.run.Limits { rows, until: .Some(work.until), ..options.limits }, changes, restructures,
     }
 }

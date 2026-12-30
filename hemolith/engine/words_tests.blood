@@ -30,3 +30,11 @@ test "a write ID that's too old keeps its own code, and still leaves open whethe
     assert e.maybe_done()
     assert e.message == "What run said."
 }
+
+test "a change that isn't built yet says so, and doesn't blame the disk" {
+    let e = a_refusal(.Storage("change_needs_every_row"), false)
+    assert e.code == "change_needs_every_row"
+    assert e.kind == .BadRequest
+    assert !e.maybe_done()
+    assert !e.message.contains("storage")
+}

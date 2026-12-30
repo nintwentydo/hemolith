@@ -1,29 +1,19 @@
 // From what `hemolith.run` has to what's sent: parameters on the way in, and columns, values and refusals on the way out.
 namespace hemolith.engine
 
-/// What the request sent for each `$name`.
-///
-/// `run` takes most typed values as text, which takes the type of whatever it meets. So a `{"date": …}` that meets a text field goes
-/// in as text, where it ought to be refused.
-priv fn read_params(given: [hemolith.wire.Parameter]) -> hemolith.run.Params fails { hemolith.wire.Error } {
+/// What the request sent for each `$name`, with whatever type it came with. Only text that was sent on its own can take the type of what it meets.
+priv fn read_params(given: [hemolith.wire.Parameter]) -> hemolith.run.Params {
     let params = hemolith.run.Params.new()
-    for p in given { params.set(p.name.clone(), read_param(p)?) }
+    for p in given { params.set(p.name.clone(), read_param(p.value)) }
     params
 }
 
-priv fn read_param(p: hemolith.wire.Parameter) -> hemolith.run.Param fails { hemolith.wire.Error } {
-    match p.value {
-        .Plain(text) | .Choice(text) => .Text(text.clone()),
-        .Row { id, .. } => .Text(id.text()),
-        .Value(v) => match v {
-            .Missing => .Missing,
-            .Bool(x) => .Bool(x),
-            .Int(x) => .Int(x),
-            .Float(x) => .Float(x),
-            .Text(x) => .Text(x.clone()),
-            .Json(x) => .Json(x.text().to_owned()),
-            _ => .Text(hemolith.value.to_text(v) catch { hemolith.value.Error { .. } => fail hemolith.wire.Error.new(.BadRequest, "bad_parameter", "'${p.name}' can't be used as a parameter.").with_detail("parameter", p.name) }),
-        },
+priv fn read_param(given: hemolith.wire.Given) -> hemolith.run.Param {
+    match given {
+        .Plain(text) => .Text(text.clone()),
+        .Value(v) => .Exact(v.clone()),
+        .Choice(text) => .Choice(text.clone()),
+        .Row { table, id } => .Row { table: table.clone(), id },
     }
 }
 
@@ -130,6 +120,7 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
             "database_stopped" => shut_for_now(),
+            "change_needs_every_row" => hemolith.wire.Error.new(.BadRequest, code, "This has to read every row of a table that already has some, and Hemolith can't do that yet. Nothing was changed."),
             _ => hemolith.wire.Error.new(.Broken, code, message),
         },
         _ => hemolith.wire.Error.new(kind_of(e.kind), e.code(), message),
