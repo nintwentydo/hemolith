@@ -11,7 +11,7 @@ Each mistake goes into a copy of the workspace, so nothing here changes your fil
 The tests written by hand go first. The random ones only run for a mistake that those miss, unless you ask for --everything, which
 lists every test that notices each mistake.
 
-Usage: plant_mistakes.py [--only WORDS] [--at-once N] [--everything]
+Usage: plant_mistakes.py [--only WORDS]... [--at-once N] [--everything]
 """
 
 import argparse
@@ -307,11 +307,11 @@ def plant(folders, mistake, everything):
 
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    args.add_argument("--only", default="", help="plant only the mistakes with these words in their description")
+    args.add_argument("--only", action="append", help="plant only the mistakes with these words in their description")
     args.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
     args.add_argument("--everything", action="store_true", help="run every test for every mistake")
     args = args.parse_args()
-    chosen = [m for m in MISTAKES if args.only in m[0]]
+    chosen = [m for m in MISTAKES if not args.only or any(words in m[0] for words in args.only)]
     for what, file, old, _ in chosen:
         count = (WORKSPACE / PACKAGE / file).read_text().count(old)
         if count != 1:
