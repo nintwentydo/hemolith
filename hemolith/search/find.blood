@@ -111,6 +111,12 @@ priv fn look_up_words<I: TextIndex>(index: I, search: Search) -> Lookup fails { 
     let words: Vec<Sought> = []
     for word in search.words() {
         let rows = index.rows_with(word)?
+        if rows == 0 {
+            // Without this, a lost count would look like a word no row has.
+            let list = RowTimes { rows: [], times: [] }
+            index.read_rows(word, .None, 1, mut list)?
+            if !list.rows.is_empty() { fail damaged(.None) }
+        }
         words.push(Sought { word: word.clone(), rows, rarity: if rows == 0 { 0.0 } else { totals.rarity(rows)? } })
     }
     Lookup { totals, words: move words }

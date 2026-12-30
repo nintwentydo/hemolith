@@ -317,10 +317,7 @@ test "an index that lost or gained an entry is an error when the search reads it
         let lost = MemoryIndex.from_entries(move entries)
         for kind in [Match.AnyWord, .EveryWord] {
             let answer = try find_best(lost, search, kind, 10, AllRows {})
-            if key == rows_key("cat") {
-                // Without a count there's no sign the word was ever there.
-                assert answer?.is_empty()
-            } else if about_dog {
+            if about_dog {
                 assert answer?.len() == 3
             } else {
                 assert answer is .Err(_)
@@ -328,13 +325,12 @@ test "an index that lost or gained an entry is an error when the search reads it
             }
         }
     }
-    assert changed == 14
+    // Two kinds of search for each of: the totals, three lengths, and the count and three rows of `cat`.
+    assert changed == 16
     let extra = index.entries().to_vec()
     extra.push(Entry { key: times_key("cat", 3), value: count_value(1) })
     assert (try find_rows(MemoryIndex.from_entries(move extra), search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
 }
-
-priv fn rows_key(word: view str) -> Key { Key.RowsWith { word: word.to_owned() } }
 
 test "any damage at all gives an answer or an error, never a trap" (seed: u64) {
     let r = std.rand.seeded(seed)
