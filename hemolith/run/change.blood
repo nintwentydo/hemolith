@@ -338,10 +338,8 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
             refusal(.DoesNotFit, place, "This doesn't suit what's already saved: $what with the ID $id doesn't fit.")
         },
         .Failed(why) => storage_error(why),
-        .MaybeSaved(why) => {
-            let message = "The storage failed while it was saving, so nobody knows what's saved: ${why.code} at ${why.at}. Look for the changes before you try again."
-            nobody_knows(refusal(.Storage(why.code.clone()), .None, message))
-        },
+        // Whoever ends the request puts it in words. See [[nobody_knows]].
+        .MaybeSaved(why) => Error { maybe_done: true, ..storage_error(why) },
     }
 }
 
