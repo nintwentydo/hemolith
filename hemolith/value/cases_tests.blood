@@ -135,7 +135,11 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
             match (try read_json(text)) {
                 .Ok(.Json(kept)) => if kept.text() == text { "ok" } else { "changed" },
                 .Ok(_) => "not json",
-                .Err(e) => "!${e.code()}",
+                // Python says where these three are too. It doesn't know where Blood gives up on bad JSON.
+                .Err(e) => match e.kind {
+                    .JsonNameTwice | .JsonIntTooBig | .JsonTooManyDigits => "!${e.code()}:${e.at}",
+                    _ => "!${e.code()}",
+                },
             }
         },
         "show" => {
@@ -158,6 +162,7 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
         },
         "row" => run_row(words)?,
         "count" | "min" | "max" | "sum" | "average" => run_total(words)?,
+        "grow" => run_grow(words)?,
         rule => if rule.starts_with("average/") { run_total(words)? } else { "no rule called $rule" },
     }
 }
@@ -278,6 +283,23 @@ priv fn run_total(words: [str]) -> str fails { Error, std.Malformed, std.Overflo
     answers[0].clone()
 }
 
+/// An average of floats where a word such as `x60` doubles everything so far 60 times. It takes a
+/// total through more rows than anyone could add one by one.
+priv fn run_grow(words: [str]) -> str fails { Error, std.Malformed, std.Overflow } {
+    let total = Total.new(.Average, .Float)?
+    for word in words[1..] {
+        if word.starts_with("x") {
+            for _ in 0..std.num.parse_u64(word[1..])? {
+                let same = total.clone()
+                total.combine(same)?
+            }
+        } else {
+            total.add(case_value(word)?)?
+        }
+    }
+    case_answer(try total.finish())
+}
+
 /// Runs every line. Gives back how many it ran, and the ones that went wrong.
 priv fn run_cases(text: str) -> (u64, Vec<str>) {
     let ran: u64 = 0
@@ -368,4 +390,59 @@ test "every date prints and reads like Python's" {
     }
     assert good
     assert hash == EVERY_DATE
+}
+
+priv const EMPTY_CHECKSUM: u64 = 0xcbf29ce484222325
+
+priv fn add_to_checksum(h: u64, text: [u8]) -> u64 {
+    let sum = h
+    for b in text { sum = (sum ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    sum
+}
+
+test "every power of two prints its shortest text like Python's" {
+    let hash = EMPTY_CHECKSUM
+    let text: Vec<u8> = []
+    for step in 0..2098u64 {
+        // The first 52 powers have no whole part, so they're a single bit of the fraction.
+        let bits = if step < 52 { 1u64 << step } else { (step - 51) << 52 }
+        for each in [bits - 1, bits, bits + 1] {
+            text.clear()
+            push_float(mut text, std.f64.from_bits(each))?
+            text.push(';')
+            hash = add_to_checksum(hash, text)
+        }
+    }
+    assert hash == EVERY_POWER
+}
+
+test "JSON keeps the same long numbers as Python" {
+    let state: u64 = 1
+    let hash = EMPTY_CHECKSUM
+    let kept: u64 = 0
+    for _ in 0..20_000 {
+        let size: u64 = 100_000_000_000_000
+        for _ in 0..splitmix(mut state) % 4 { size *= 10 }
+        let digits = size + splitmix(mut state) % (9 * size)
+        let exponent = (splitmix(mut state) % 664).to_i64() - 344
+        let number = "${digits}e$exponent"
+        let good = (try read_json(number)).is_ok()
+        if good { kept += 1 }
+        let x = std.num.parse_f64(number)?
+        let shortest: Vec<u8> = []
+        if x == 0.0f64 || !x.is_finite() { shortest.push_str("none") } else { push_float(mut shortest, x)? }
+        hash = add_to_checksum(hash, if good { "kept " } else { "refused " })
+        hash = add_to_checksum(hash, shortest)
+        hash = add_to_checksum(hash, ";")
+    }
+    assert kept == LONG_NUMBERS_KEPT
+    assert hash == LONG_NUMBERS
+}
+
+/// The random numbers that `make_cases.py` uses for the same test.
+priv fn splitmix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
 }

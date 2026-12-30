@@ -56,7 +56,12 @@ priv fn check_enums(s: Schema) fails { Error } {
 priv fn check_choice(text: str) fails { Error } {
     let bytes: [u8] = text
     if bytes.len() > MAX_CHOICE_BYTES { fail about(.BadChoice, "", "") }
-    for b in bytes { if b < 0x20 || b == 0x7f { fail about(.BadChoice, "", "") } }
+    let before: u8 = 0
+    for b in bytes {
+        // U+0080 to U+009F are control characters too. In UTF-8 they're the byte C2 and then 80 to 9F.
+        if b < 0x20 || b == 0x7f || before == 0xc2 && b < 0xa0 { fail about(.BadChoice, "", "") }
+        before = b
+    }
 }
 
 priv fn check_table(s: Schema, t: Table) fails { Error } {
