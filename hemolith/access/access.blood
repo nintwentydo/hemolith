@@ -305,6 +305,13 @@ pub fn State.check(s: State, by: Login, needs: [Need]) fails { Error } {
     }
 }
 
+/// What kind of user this login is now, or `.None` if the user is gone. For what's up to admins alone and isn't in
+/// here, such as making a database.
+pub fn State.kind(s: State, by: Login) -> Option<Kind> {
+    let .Some(user) = find_user(s, by.user) else { return .None }
+    .Some(match user.standing { .Admin => .Admin, .Manager { .. } => .Manager, .Ordinary { .. } => .Ordinary })
+}
+
 /// Whether any of these roles allows `need`.
 priv fn State.allows(s: State, roles: [u64], need: Need) -> bool {
     let (place, bit) = need.place_and_bit()

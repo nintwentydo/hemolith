@@ -1,5 +1,5 @@
 /// Hemolith over HTTP. `POST /query` runs a request, `POST /structure` runs one that can have far more
-/// text, and `GET /health` says the server is up.
+/// text, `POST /manage` looks after users, roles and databases, and `GET /health` says the server is up.
 ///
 /// | File | What it has |
 /// | --- | --- |
@@ -10,6 +10,8 @@
 /// | `room.blood` | what requests share: memory, and how many run at once |
 /// | `connection.blood` | one connection, on one thread, from start to end |
 /// | `run.blood` | running a request and sending its answer |
+/// | `management.blood` | managing users, roles and databases, and the service behind that |
+/// | `users.blood` | the users and roles that every request is checked against |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | one line for each request |
@@ -155,7 +157,7 @@ priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
 ///
 /// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
 pub fn serve(settings: Settings)
-    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
     let threads = settings.connections + TURNING_AWAY + 2

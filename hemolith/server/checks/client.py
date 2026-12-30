@@ -64,6 +64,23 @@ def check_status(status, retry_after, body):
         raise AssertionError(f"Retry-After on a {status} for {error}")
 
 
+# What the stand-in starts with, by number.
+DATABASES = {1: "shop", 2: "vault"}
+TABLES = {1: {1: "Order", 2: "Customer", 9: "Old"}, 2: {1: "Secret", 2: "Audit", 9: "Old"}}
+
+
+def permission(text):
+    """What to send for a permission written the short way: `read:1`, `change:1.9`, `structure:1` or `export:*`."""
+    allow, place = text.split(":")
+    database, _, table = place.partition(".")
+    if database == "*":
+        return {"allow": allow, "all_databases": True}
+    sent = {"allow": allow, "database": DATABASES[int(database)]}
+    if table:
+        return {**sent, "table": TABLES[int(database)][int(table)]}
+    return sent if allow in ("structure", "export") else {**sent, "all_tables": True}
+
+
 class Client:
     """One connection. It opens again by itself after the server closes it."""
 
@@ -105,6 +122,16 @@ class Client:
         if "error" in answer:
             raise Refused(status, answer["error"])
         if list(answer)[-1] != "complete" or answer["complete"] is not True:
+            raise Incomplete(body)
+        return answer
+
+    def manage(self, action, **fields):
+        """What came back from /manage, without its `complete`."""
+        status, body = self.post("/manage", json.dumps({"action": action, **fields}))
+        answer = json.loads(body)
+        if "error" in answer:
+            raise Refused(status, answer["error"])
+        if list(answer)[-1] != "complete" or answer.pop("complete") is not True:
             raise Incomplete(body)
         return answer
 
