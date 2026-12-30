@@ -32,6 +32,10 @@
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
 /// | `clash N` | finishes its answer, then can't save it |
+/// | `flush N MS HOW` | adds N, as slowly as a disk that takes MS to save it. If HOW is `fails`, nobody knows whether it was saved. It was. |
+/// | `full` | finds that the disk is full |
+/// | `undo MS` | waits until something stops it, and then can't undo what it did |
+/// | `open N WHEN` | leaves a row unfinished, and notices `early`, or only once it has added N |
 /// | `pad N BYTES` | adds N, and gives that much text |
 /// | `total` | the total |
 /// | `empty` | sets the total to 0 |
@@ -219,6 +223,7 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         else if first == "late" {
             std.sys.Clock.sleep(std.time.millis(number(words, 1)?.to_i64()))
             for i in 0..number(words, 2)? { push_order(mut answer, i)? }
+            answer.finish()?
             return
         }
         else if first == "read" {
@@ -236,6 +241,20 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         else if first == "add" || first == "fill" || first == "pad" || first == "refuse" || first == "clash" {
             let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, words, mut answer, send) } }
             written?
+            return
+        }
+        else if first == "flush" { return flush(kept, work, words, mut answer, send)? }
+        else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
+        else if first == "undo" {
+            let stopped = try pause(number(words, 1)?, mut answer, send)
+            fail hemolith.wire.Error.new(.Broken, "not_undone", "The stand-in can't undo this. Nobody knows whether it happened, and send ${if stopped.is_ok() { "didn't stop" } else { "stopped" }} it.").with_maybe_done()
+        }
+        else if first == "open" {
+            answer.columns([hemolith.wire.Column { name: "a", kind: .Int }])?
+            answer.begin_row()?
+            if word(words, 2) == "early" { answer.finish()? }
+            let more = number(words, 1)?
+            kept.with() { k => k.book.with() { mut book => book.total += more } }
             return
         }
         else if first == "total" || first == "saves" || first == "empty" || first == "damage" {
@@ -267,6 +286,8 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
             answer.end_row()?
         }
         else { fail hemolith.wire.Error.new(.BadRequest, "unknown_query", "The stand-in only knows a few made-up queries.") }
+        // A real one saves after this.
+        answer.finish()?
         tell(send(mut answer))?
     }
 }
@@ -298,12 +319,42 @@ priv fn write(mut book: Book, work: hemolith.server.Work, words: Vec<str>, mut a
     if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
     one_text(mut answer, "total", if first == "pad" { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
     answer.changed(more)
+    let reply = finish(mut answer, work.once)?
     // An error from this isn't saved. The write wasn't refused, it was only stopped.
     tell(send(mut answer))?
-    let reply: Option<Vec<u8>> = if work.once.is_some() { .Some(answer.finish_to_save()?) } else { .None }
     if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
-    if work.once is .Some(once) && reply is .Some(bytes) { save(mut book, once, bytes.clone())? }
-    book.total = total
+    add_to(mut book, more, work.once, reply)?
+}
+
+/// Ends the answer before anything is saved, and gives it in the form to save if the write has an ID.
+priv fn finish(mut answer: hemolith.wire.AnswerWriter, once: Option<hemolith.server.Once>) -> Option<Vec<u8>> fails { hemolith.wire.Error } {
+    if once.is_some() { return .Some(answer.finish_to_save()?) }
+    answer.finish()?
+    .None
+}
+
+/// Adds to the total like a store whose disk is slow. While it waits, nothing can stop it any more.
+priv fn flush(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
+              send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
+    let more = number(words, 1)?
+    let before = kept.with() { k => k.book.with() { mut book => try earlier_reply(book, work.once) } }
+    if before? is .Some(saved) { answer.send_again(saved.view_of())?; return }
+    one_text(mut answer, "done", "yes")?
+    answer.changed(more)
+    let reply = finish(mut answer, work.once)?
+    tell(send(mut answer))?
+    std.sys.Clock.sleep(std.time.millis(number(words, 2)?.to_i64()))
+    let saved = kept.with() { k => k.book.with() { mut book => try add_to(mut book, more, work.once, reply) } }
+    saved?
+    if word(words, 3) == "fails" {
+        fail hemolith.wire.Error.new(.Broken, "flush_failed", "The disk failed while this was being saved. Nobody knows whether it was.").with_maybe_done()
+    }
+}
+
+/// Keeps the change and its reply together.
+priv fn add_to(mut book: Book, more: u64, once: Option<hemolith.server.Once>, reply: Option<Vec<u8>>) needs { std.sys.Fs } fails { hemolith.wire.Error } {
+    if once is .Some(sent) && reply is .Some(bytes) { save(mut book, sent, bytes.clone())? }
+    book.total += more
 }
 
 /// What this write was told before, if it came before.

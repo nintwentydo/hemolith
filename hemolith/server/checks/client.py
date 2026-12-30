@@ -52,6 +52,16 @@ def check_marks(body, sent=b"write_id"):
         raise AssertionError(f"settled, for something that wasn't a write with an ID: {error}")
 
 
+def check_status(status, retry_after, body):
+    """A 500 means that nobody knows what happened, and nothing else does."""
+    error = json.loads(body)["error"] if body.startswith(b'{"error"') else {}
+    unknown = error.get("maybe_done") is True and error["code"] != "write_id_too_old"
+    if (status == 500) != unknown:
+        raise AssertionError(f"a {status} for {error}")
+    if retry_after is not None and (status != 503 or unknown):
+        raise AssertionError(f"Retry-After on a {status} for {error}")
+
+
 class Client:
     """One connection. It opens again by itself after the server closes it."""
 
@@ -70,6 +80,7 @@ class Client:
         answer = self.http.getresponse()
         got = answer.read()
         check_marks(got, body)
+        check_status(answer.status, answer.getheader("Retry-After"), got)
         return answer.status, got
 
     def ask(self, query, parameters=None, **more):
@@ -104,6 +115,7 @@ class Server:
     def __init__(self, program, users=("ann",), before=(), **settings):
         self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
         self.settings = settings
+        self.stopped = False
 
     def __enter__(self):
         self.folder = Path(tempfile.mkdtemp(prefix="hemolith-check-", dir=os.environ.get("CHECK_FOLDER")))
@@ -175,6 +187,7 @@ class Server:
     def stop(self, how=signal.SIGTERM, timeout=20):
         """Its exit code, and how long it took to stop."""
         started = time.monotonic()
+        self.stopped = True
         self.process.send_signal(how)
         code = self.process.wait(timeout)
         return code, time.monotonic() - started

@@ -43,9 +43,12 @@ pub shareable service Database {
     /// Runs one request and writes its answer. The server calls this once for each request and never
     /// tries again itself.
     ///
-    /// **Returning means the work is saved.** The server then ends the answer, and nothing can turn it
-    /// into an error any more, not even the time limit. Failing means nothing was changed, and the
-    /// client gets the error.
+    /// **Returning means the work is saved.** After that nothing can turn the answer into an error, not even
+    /// the time limit or a stop.
+    ///
+    /// **Failing means nothing was changed, unless the error has `maybe_done`.** The client gets that error, and
+    /// never one of the server's own in its place. Once a change's record has been handed to the log there are
+    /// only two ends: it worked, or it failed with `maybe_done`. That goes for an undo that fails, too.
     ///
     /// **`work.allowed` answers every question about permissions.** Give `{ need => work.allowed.may(need) }`
     /// to `read_request`, `change_request` and `change_request_once` as their `may`. Never ask the users and
@@ -58,8 +61,14 @@ pub shareable service Database {
     /// or the server is stopping. **Never save that error as the reply to a write.** The write wasn't
     /// refused, it was only stopped, and sending it again has to be able to work.
     ///
-    /// **Call it once more after the last row, just before saving.** That's the last chance for any of
-    /// those to stop the request. After saving, don't call it.
+    /// **Do these in this order, once the last row is written:**
+    ///
+    /// 1. `answer.finish()`, which fails if the answer isn't whole. With `work.once` it's `finish_to_save()`.
+    /// 2. `send`, for the last time. It's the last chance for any of those to stop the request.
+    /// 3. Save.
+    ///
+    /// After saving, don't write to the answer or call `send`. If you can't avoid writing part of it then and
+    /// that fails, give `wire.saved_without_answer()`. Any other error would say that nothing was changed.
     ///
     /// **Write nothing to `answer` until the work has really begun.** If the structure changes while a
     /// request is starting, starting over happens in here, and the new try needs an empty answer.
@@ -82,7 +91,8 @@ pub shareable service Database {
     ///
     /// **Errors from `hemolith.run` go out with their own message.** Only it knows which tables this login may
     /// hear about, and whether anything was changed. If `maybe_done` is true there, add `with_maybe_done()`,
-    /// whatever the error is. They keep their own code too, apart from these:
+    /// whatever the error is. They keep their own code too, apart from these. Give the kind `Broken` to
+    /// damage and to anything else that isn't the client's doing.
     ///
     /// | `Error.Kind` | What to give |
     /// | --- | --- |
@@ -92,6 +102,7 @@ pub shareable service Database {
     /// | `SchemaChanged` | `wire.structure_changed(message)` |
     /// | `ReplyTooLong` | the kind `Limit` and the code `reply_too_big` |
     /// | `DeleteBlocked` | `wire.delete_blocked(message, …)`, with its `blockers` and `hidden_blockers` |
+    /// | `Storage("disk_full")` | `wire.disk_full(message)` |
     ///
     /// Rows can leave before the work is saved, unless there's `work.once`. That's safe, because the client
     /// can't use any of them until it sees that the answer is complete. Even so, what they were based on has

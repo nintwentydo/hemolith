@@ -55,7 +55,7 @@ pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error }
     if kind is .Some(kind) {
         let answer = try read_answer(reply)
         match answer {
-            .Err(.Refused(e)) => refusal = .Some(Refusal { kind, code: e.code.clone() }),
+            .Err(.Refused(e)) => refusal = .Some(Refusal { kind, ..e.refusal() }),
             _ => fail damaged(),
         }
     }
@@ -103,11 +103,11 @@ priv fn read_saved(saved: [u8]) -> (Option<Error.Kind>, u64) fails { Damaged } {
     fail Damaged {}
 }
 
-priv const KINDS: [Error.Kind; 8] = [.BadRequest, .NotAllowed, .NotFound, .Conflict, .Limit, .Busy, .Broken, .NotSent]
+priv const KINDS: [Error.Kind; 9] = [.BadRequest, .NotAllowed, .NotFound, .Conflict, .Limit, .Busy, .Broken, .NotSent, .Full]
 
 /// These numbers are on disk, so they never change. 0 is an answer that worked.
 priv fn kind_number(kind: Error.Kind) -> u8 {
-    match kind { .BadRequest => 1, .NotAllowed => 2, .NotFound => 3, .Conflict => 4, .Limit => 5, .Busy => 6, .Broken => 7, .NotSent => 8 }
+    match kind { .BadRequest => 1, .NotAllowed => 2, .NotFound => 3, .Conflict => 4, .Limit => 5, .Busy => 6, .Broken => 7, .NotSent => 8, .Full => 9 }
 }
 
 /// The answer to a write that has an ID is too long to save, so the write can't happen.

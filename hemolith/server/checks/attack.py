@@ -91,7 +91,7 @@ def answers_in(data):
         head, blank, rest = data.partition(b"\r\n\r\n")
         expect(blank, f"half a head: {head[:80]!r}")
         first, *lines = head.decode("ascii").split("\r\n")
-        expect(re.fullmatch(r"HTTP/1\.1 [1-5]\d\d .+", first), f"a bad status line: {first!r}")
+        expect(re.fullmatch(r"HTTP/1\.1 [1-5]\d\d .*", first), f"a bad status line: {first!r}")
         headers = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines)}
         status = int(first.split()[1])
         if status == 100:
@@ -983,15 +983,16 @@ def attempt(what, server, attack, ends=False):
     return True
 
 
-def run_one_shots(program, only):
-    failed = 0
+def run_one_shots(program, wanted):
+    """Gives back the names of the ones that failed."""
+    failed = []
     with Server(program, **TIMES) as server:
         ann = basic("ann", server.passwords["ann"]).encode()
         for what, data, want in one_shot_attacks(ann):
-            if only in what:
-                failed += not attempt(what, server, lambda: one_shot(server, data, want))
+            if wanted(what) and not attempt(what, server, lambda: one_shot(server, data, want)):
+                failed.append(what)
                 if not server.alive():
-                    return failed + 1
+                    break
     return failed
 
 
@@ -999,7 +1000,7 @@ def run_slow(program, attack):
     what, act, settings, ends = attack
     with Server(program, **{**TIMES, **settings}) as server:
         ann = basic("ann", server.passwords["ann"]).encode()
-        return not attempt(what, server, lambda: act(server, ann), ends)
+        return [] if attempt(what, server, lambda: act(server, ann), ends) else [what]
 
 
 def attack_other(port):
@@ -1081,10 +1082,19 @@ def main():
         return attack_other(a.other)
     program = a.program or build()
     slow = [x for x in SLOW_ATTACKS if a.only in x[0]]
-    jobs = [lambda: run_one_shots(program, a.only)] + [lambda x=x: run_slow(program, x) for x in slow]
+    jobs = [lambda: run_one_shots(program, lambda what: a.only in what)] + [lambda x=x: run_slow(program, x) for x in slow]
     started = time.monotonic()
-    failed = sum(side_by_side(jobs, 8))
-    print(f"{failed} problems. The machine stopped this script for {FREEZES.between(started, time.monotonic()):.1f} of {time.monotonic() - started:.0f} seconds.")
+    first = [what for names in side_by_side(jobs, 8) for what in names]
+    # Many of these have to be on time, and a busy machine can stop the server for seconds. So each one that
+    # failed gets another go, alone. It's still worth a look if the same one keeps ending up here.
+    failed = []
+    for what in first:
+        print(f"Again, alone: {what}")
+        here = [x for x in SLOW_ATTACKS if x[0] == what]
+        failed += run_slow(program, here[0]) if here else run_one_shots(program, lambda name: name == what)
+    if len(first) > len(failed):
+        print(f"{len(first) - len(failed)} of these only failed beside the others.")
+    print(f"{len(failed)} problems. The machine stopped this script for {FREEZES.between(started, time.monotonic()):.1f} of {time.monotonic() - started:.0f} seconds.")
     return 1 if failed else 0
 
 

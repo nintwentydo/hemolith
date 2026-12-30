@@ -15,6 +15,7 @@ import os
 import random
 import re
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -350,12 +351,12 @@ def failures(server):
             raise Wrong(f"{query} worked")
         except Refused as e:
             expect((e.status, e.code, e.settled, e.maybe_done) == (status, code, False, maybe_done), f"{query} got {e}, with {e.settled} and {e.maybe_done}")
-    http_answer = c.send(b'{"database":"shop","query":"moved"}')
-    expect(http_answer[0] == 503, "structure_changed isn't a 503")
-    c.http.request("POST", "/query", b'{"database":"shop","query":"moved"}', {"Authorization": c.login, "Content-Type": "application/json"})
-    answer = c.http.getresponse()
-    expect(answer.getheader("Retry-After") == "1", "structure_changed has no Retry-After")
-    answer.read()
+    # Trying again soon only helps with some of them.
+    for query, want in [("moved", "1"), ("open 1 early", None), ("open 1 late", None), ("full", None), ("nonsense", None)]:
+        c.http.request("POST", "/query", json.dumps({"database": "shop", "query": query}), {"Authorization": c.login, "Content-Type": "application/json"})
+        answer = c.http.getresponse()
+        expect(answer.getheader("Retry-After") == want, f"{query} has Retry-After: {answer.getheader('Retry-After')}")
+        answer.read()
 
 
 def raw(client, query, write_id):
@@ -412,6 +413,69 @@ def writes_sent_again(server):
     expect(c.value("total") == "1", "a damaged reply made the write happen again")
 
 
+def saving_slowly(server):
+    """Once a write has been handed over to be saved, it either worked or nobody knows. Nothing the server does
+    in the meantime can change that."""
+    c = server.client()
+    total = lambda: int(server.client().value("total"))
+    worked = lambda answer: answer[0] == 200 and json.loads(answer[1])["complete"] is True
+
+    # Its time runs out while it waits for the disk.
+    for ID in ({}, {"write_id": v7()}):
+        before = total()
+        ask = lambda query: c.send(json.dumps({"database": "shop", "query": query, "time_limit_ms": 200, **ID}))
+        answer = ask("flush 1 500 works")
+        expect(worked(answer) and total() == before + 1, f"a write that was saved late got {answer}")
+        if ID:
+            expect(ask("flush 1 500 works") == answer and total() == before + 1, "it came back differently")
+            ID["write_id"] = v7()
+        answer = ask("flush 1 500 fails")
+        expect(outcome(answer) == (500, "flush_failed", False, True) and total() == before + 2, f"a write that nobody knows about got {answer}")
+        if ID:
+            expect(worked(ask("flush 1 500 fails")) and total() == before + 2, "sending it again didn't settle it")
+    # Stopped for running out of time, and then it can't be undone. The first of those isn't the news.
+    answer = c.send(b'{"database":"shop","query":"undo 5000","time_limit_ms":100}')
+    expect(outcome(answer) == (500, "not_undone", False, True) and b"send stopped it" in answer[1], f"got {answer}")
+    # It fails before anything is saved, so it's not a 500.
+    before = total()
+    answer = c.send(b'{"database":"shop","query":"full"}')
+    expect(outcome(answer) == (507, "disk_full", False, False), f"got {answer}")
+    answer = c.send(b'{"database":"shop","query":"open 1 early"}')
+    expect(outcome(answer) == (503, "broken_answer", False, False) and total() == before, f"got {answer}")
+    answer = c.send(b'{"database":"shop","query":"open 1 late"}')
+    expect(outcome(answer) == (500, "saved_without_answer", False, True) and total() == before + 1, f"got {answer}")
+
+    # The client leaves while it waits.
+    before, write_id = total(), v7()
+    gone = server.client()
+    gone.http.request("POST", "/query", json.dumps({"database": "shop", "query": "flush 1 400 works", "write_id": write_id}), {"Authorization": gone.login, "Content-Type": "application/json"})
+    time.sleep(0.1)
+    gone.http.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    gone.close()
+    until = time.monotonic() + 5
+    while total() == before and time.monotonic() < until:
+        time.sleep(0.05)
+    again = raw(c, "flush 1 400 works", write_id)
+    expect(worked(again) and total() == before + 1, f"a write whose client left got {again}, and the total went from {before} to {total()}")
+
+    # The server is told to stop, and then to stop at once, while two of them wait.
+    got = {}
+    asking = [threading.Thread(target=lambda how=how: got.update({how: server.client().send(json.dumps({"database": "shop", "query": f"flush 1 1000 {how}"}))})) for how in ("works", "fails")]
+    for t in asking:
+        t.start()
+    until = time.monotonic() + 5
+    while server.held()["running"] < 2 and time.monotonic() < until:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    server.process.send_signal(signal.SIGTERM)
+    time.sleep(0.1)
+    code, _ = server.stop()
+    for t in asking:
+        t.join()
+    expect(worked(got["works"]), f"a write that was saved while the server stopped got {got['works']}")
+    expect(outcome(got["fails"]) == (500, "flush_failed", False, True) and code == 0, f"got {got['fails']}, exit {code}")
+
+
 def repeats_at_once(server):
     """20 copies of each write, all at once. Each happens once, and every copy gets the same reply."""
     c = server.client()
@@ -437,7 +501,7 @@ CHECKS = [
     (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
-    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (bad_write_ids, ["ann"]),
+    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
 ]
 
 
@@ -447,7 +511,7 @@ def run(program, check, users, **settings):
     try:
         with Server(program, users, **settings) as server:
             check(server)
-            expect(server.alive(), "the server stopped")
+            expect(server.alive() or server.stopped, "the server stopped")
     except Exception as e:
         why = str(e) if isinstance(e, Wrong) else "".join(traceback.format_exception(e)[-3:])
         print(f"PROBLEM  {what}: {why[:1500]}")

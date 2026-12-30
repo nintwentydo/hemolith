@@ -66,7 +66,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
         // Health.
         .Ok(.None) => {
             let body: str = "{\"status\":\"up\"}"
-            push_head(mut c.tx, 200, .Some(body.len()), whole, "", std.sys.Clock.wall())
+            push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: whole }, std.sys.Clock.wall())
             outcome.status = 200
             if !head_only { c.tx.push_str(body); outcome.bytes = body.len() }
             finish_reply(fd, mut c, whole, shared)
@@ -100,7 +100,7 @@ priv fn finish_reply(fd: std.os.Fd, mut c: Conn, keep: bool, shared: Shared) -> 
 priv fn put_error(mut c: Conn, status: u16, e: hemolith.wire.Error, allow: str, keep: bool) -> u64 needs { std.sys.Clock } {
     let body = std.bytes.Bytes.with_capacity(256)
     hemolith.wire.push_error(mut body, e)
-    push_head(mut c.tx, status, .Some(body.len()), keep, allow, std.sys.Clock.wall())
+    push_head(mut c.tx, Head { status, length: .Some(body.len()), keep, allow: allow.clone(), again: e.kind is .Busy }, std.sys.Clock.wall())
     c.tx.push_bytes(body.view_of())
     body.len()
 }
@@ -141,7 +141,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     let read = if head.chunked { read_chunks(fd, mut c, kind, mut room, until, shared)? }
         else { read_body(fd, mut c, kind, head.content_length, mut room, until, shared)? }
     whole = head.keep_alive
-    let request = match move read { .Ok(request) => request, .Err(e) => fail .Refused(Refusal { status: status_of(e.kind), error: e }) }
+    let request = match move read { .Ok(request) => request, .Err(e) => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
     if request.transaction is .Some(_) {
         fail refuse(400, .BadRequest, "not_supported", "Transactions over several requests aren't supported yet. Leave out transaction.")
     }
@@ -150,7 +150,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         fail refuse(400, .BadRequest, "time_limit_too_long", "time_limit_ms can be up to ${settings.max_time_limit_ms}.")
     }
     let allowed = look_up_rights(login, kind, request)?
-    let once = take_write_id(mut request, login.number(), kind) catch { e => fail .Refused(Refusal { status: status_of(e.kind), error: e }) }
+    let once = take_write_id(mut request, login.number(), kind) catch { e => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
     .Some(Ready { work: Work { by: login, allowed, kind, request, once }, keep: head.keep_alive, deadline: std.sys.Clock.now() + asked_ms * MS })
 }
 

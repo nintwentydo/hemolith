@@ -64,7 +64,9 @@ pub enum Error.Kind {
     Limit,
     /// Try again later.
     Busy,
-    /// Something is wrong on the server.
+    /// There's no room left on the disk. Someone has to make some first.
+    Full,
+    /// Something is wrong on the server: a mistake in Hemolith, or damage.
     Broken,
     /// What a client gets when it reads an error. The kind isn't sent, so use the code.
     NotSent,
@@ -79,6 +81,12 @@ pub struct Position { pub start: u64, pub end: u64, pub line: u64, pub column: u
 /// themselves. Anything else reads back as text.
 @derive(Show)
 pub struct Detail { pub name: str, pub value: hemolith.value.Value }
+
+/// The parts of an [[Error]] that say how an answer went. The server picks the HTTP status from them.
+@derive(Eq, Show)
+pub struct Refusal { pub kind: Error.Kind, pub code: str, pub maybe_done: bool }
+
+pub fn Error.refusal(e: Error) -> Refusal { Refusal { kind: e.kind, code: e.code.clone(), maybe_done: e.maybe_done() } }
 
 pub fn Error.new(kind: Error.Kind, code: str, message: str) -> Error {
     Error { kind, code: code.clone(), message: message.clone() }
@@ -123,6 +131,16 @@ pub fn write_id_reused() -> Error {
 
 /// Other people's changes to the structure kept getting in the way of this request.
 pub fn structure_changed(message: str) -> Error { Error.new(.Busy, "structure_changed", message) }
+
+/// The disk had no room for this write, and nothing was changed.
+pub fn disk_full(message: str) -> Error { Error.new(.Full, "disk_full", message) }
+
+/// The work was saved, but its answer couldn't be written. That's a mistake in Hemolith, because an answer is
+/// finished before anything is saved.
+pub fn saved_without_answer() -> Error {
+    Error.new(.Broken, "saved_without_answer",
+        "The request worked and any change is saved, but its answer couldn't be written. This is a mistake in Hemolith. Look at the data.").with_maybe_done()
+}
 
 /// Rows that stop a delete, through one field that points at what would go.
 @derive(Eq, Show)

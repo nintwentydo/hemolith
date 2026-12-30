@@ -21,7 +21,7 @@ from pathlib import Path
 from client import Server, build
 
 HEMOLITH = Path(__file__).resolve().parents[2]
-STATUS = {"BadRequest": 400, "NotAllowed": 403, "NotFound": 404, "Conflict": 409, "Limit": 422, "Busy": 503, "Broken": 500}
+STATUS = {"BadRequest": 400, "NotAllowed": 403, "NotFound": 404, "Conflict": 409, "Limit": 422, "Busy": 503, "Broken": 503, "Full": 507}
 # Only the log has this one, because the client has gone.
 NEVER_SENT = {"client_left"}
 # What reading a parameter can say, out of the codes in hemolith.value.
@@ -51,28 +51,35 @@ def rows_under(text, heading):
 
 
 def codes_in_source():
-    """Each status and code, and the codes that always have maybe_done."""
-    found, maybe_done = set(), set()
+    """Each status and code, the codes that always have maybe_done, and the ones that go away by waiting."""
+    found, maybe_done, soon = set(), set(), {"head_too_slow", "request_too_slow"}
     for path in [*HEMOLITH.glob("wire/*.blood"), *HEMOLITH.glob("server/*.blood")]:
         if path.name.endswith("_tests.blood") or path.name == "setup.blood":
             continue
         text = path.read_text()
-        for status, code in re.findall(r'\brefus(?:e|al)\((\d+), \.\w+, "(\w+)"', text):
+        for status, kind, code in re.findall(r'\brefus(?:e|al)\((\d+), \.(\w+), "(\w+)"', text):
             found.add((int(status), code))
+            if kind == "Busy":
+                soon.add(code)
         for kind, code in re.findall(r'Error\.new\(\.(\w+), "(\w+)"', text):
             found.add((STATUS[kind], code))
+            if kind == "Busy":
+                soon.add(code)
         maybe_done |= set(re.findall(r'Error\.new\(\.\w+, "(\w+)",(?:(?!Error\.new).)*?\)\.with_maybe_done\(\)', text, re.S))
         for code in re.findall(r'\bbusy\("(\w+)"', text):
             found.add((503, code))
+            soon.add(code)
         if path.parent.name == "wire":
             for code in re.findall(r'\brefuse\("(\w+)"', text) + re.findall(r'=> \("(\w+)", "The request', text):
                 found.add((400, code))
-    return {(status, code) for status, code in found if code not in NEVER_SENT}, maybe_done
+    # Nobody knowing what happened is a 500, apart from the one refusal that's about an earlier try.
+    found = {(500 if code in maybe_done and code != "write_id_too_old" else status, code) for status, code in found if code not in NEVER_SENT}
+    return found, maybe_done, soon
 
 
 def check_codes(text):
     now = {(int(status), code.strip("`")): again for status, code, _, again in rows_under(text, "## Error codes")}
-    source, maybe_done = codes_in_source()
+    source, maybe_done, soon = codes_in_source()
     source |= {(400, code) for code in FROM_VALUES}
     value_codes = set(re.findall(r'=> "(\w+)",', (HEMOLITH / "value/error.blood").read_text()))
     check(FROM_VALUES <= value_codes, f"hemolith.value has no {FROM_VALUES - value_codes}")
@@ -81,7 +88,8 @@ def check_codes(text):
     for (status, code), again in now.items():
         check(again in ("soon", "fix it", "look first"), f"{code} says '{again}'")
         # Only waiting helps with these, and nothing happened.
-        check((again == "soon") == (status in (408, 503)), f"{code} is a {status} and says '{again}'")
+        check((again == "soon") == (code in soon), f"{code} is a {status} and says '{again}'")
+        check((status == 500) == (code in maybe_done and code != "write_id_too_old"), f"{code} is a {status}")
         # A mark that's always there, and the one refusal that's about another write.
         check((again == "look first") == (code in maybe_done or code == "write_id_reused"), f"{code} says '{again}', and {'has' if code in maybe_done else 'never has'} maybe_done")
     print(f"      {len(now)} codes in the README, {len(source)} in the source")

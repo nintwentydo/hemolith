@@ -26,7 +26,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
     let may_keep = ready.keep
     if take_room(mut room, ready.work.kind, ready.work.request.query, shared) is .Some(e) {
         give_back(mut room, shared)
-        outcome.status = status_of(e.kind)
+        outcome.status = status_of(e.refusal())
         outcome.code = e.code.clone()
         outcome.bytes = put_error(mut c, outcome.status, e, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
@@ -38,20 +38,20 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
     // keep others waiting.
     give_back(mut room, shared)
     match move ran {
+        // What `run` says always counts for more than a reason to stop that `step` gave it. Only `run` knows
+        // whether anything was saved.
         .Err(e) => answer.finish_with_error(e),
-        // A write that can be sent again has ended its own answer, or put an earlier reply in its place.
-        .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) {
-            // The work is saved, so this mustn't read as if nothing happened.
-            answer.finish_with_error(hemolith.wire.Error.new(.Broken, "saved_without_answer",
-                "The request worked and any change is saved, but the server couldn't write its answer. This is a mistake in Hemolith.").with_maybe_done())
-        },
+        // The work is saved. From here on nothing can turn this into an error: not the time, not a stop, and not
+        // a limit. `run` finishes its answer before it saves, so the last case is only for a `run` that didn't.
+        .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) { answer.finish_with_error(hemolith.wire.saved_without_answer()) },
     }
     outcome.rows = answer.rows()
     let worked = answer.refusal().is_none()
     outcome.status = 200
+    let again = false
     if answer.refusal() is .Some(r) {
         outcome.code = r.code.clone()
-        if !s.begun { outcome.status = status_of(r.kind) }
+        if !s.begun { outcome.status = status_of(r); again = r.kind is .Busy }
     }
     if s.cut {
         if worked { outcome.code = "saved_but_client_left" }
@@ -66,7 +66,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         // Without the last chunk, any HTTP library sees that an answer with an error is cut short.
         if worked { http.encode_final_chunk(mut c.tx) }
     } else {
-        push_head(mut c.tx, outcome.status, .Some(length), keep, "", std.sys.Clock.wall())
+        push_head(mut c.tx, Head { status: outcome.status, length: .Some(length), keep, again }, std.sys.Clock.wall())
         c.tx.push_bytes(answer.ready())
     }
     let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)
@@ -113,7 +113,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
     // The ending waits for `run` to return, because the work can still fail.
     if a.has_ended() { return .None }
     if a.ready_len() < (if s.begun { shared.settings.piece_bytes } else { shared.settings.first_piece_bytes }) { return .None }
-    if !s.begun { push_head(mut c.tx, 200, .None, true, "", std.sys.Clock.wall()); s.begun = true }
+    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: true }, std.sys.Clock.wall()); s.begun = true }
     http.encode_chunk(mut c.tx, a.ready())
     s.bytes += a.ready_len()
     a.clear_ready()

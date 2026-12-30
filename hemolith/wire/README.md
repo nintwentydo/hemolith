@@ -175,6 +175,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - **Only `settled` lets you forget a write that you've sent more than once.** `maybe_done` speaks for one try. Say the first try got no answer, and the second got `too_busy`. The second changed nothing, but the first may have worked.
 - Only a write with a `write_id` can be settled, because the server keeps its answer.
 - If `maybe_done` is missing, take it as `true`.
+- **Go by these marks, and not by the HTTP status.** An error with `maybe_done` is a 500, apart from `write_id_too_old`, and nothing else is. But something between you and the server can make a status of its own, and once rows have gone out the status is a 200 already.
 
 ## Sending a write again
 
@@ -202,11 +203,11 @@ A request that only reads is always safe to send again.
 
 These come from the server itself and from reading the request, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
 
-- **soon**: wait a second, or as long as `Retry-After` says, and send it again.
+- **soon**: wait a second, or as long as `Retry-After` says, and send it again. Only these have that header.
 - **fix it**: the same request would be refused again.
 - **look first**: the write may have happened, and sending it again won't tell you. Look at the data before you do anything. All of these have `maybe_done`, apart from `write_id_reused`: that request surely changed nothing, but the write that had the ID first may have happened.
 
-**The marks in the error always count for more than this table.** The same code can come with `maybe_done`, if a failure struck while a write was being saved.
+**The marks in the error always count for more than this table.** Any code can come as a 500 with `maybe_done`, if a failure struck while a write was being saved.
 
 | Status | Code | What happened | Send it again? |
 | --- | --- | --- | --- |
@@ -262,10 +263,10 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `row_too_big` | One row of the answer is over 8 MB. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
-| 500 | `broken_answer` | The server couldn't write the answer. That's a mistake in Hemolith. | fix it |
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
-| 500 | `saved_without_answer` | **The write happened,** but the server couldn't write its answer. | look first |
+| 500 | `saved_without_answer` | **The write happened,** but the server couldn't write its answer. That's a mistake in Hemolith. | look first |
 | 501 | `not_supported` | The server doesn't know the method or the transfer encoding. | fix it |
+| 503 | `broken_answer` | The server couldn't write the answer. That's a mistake in Hemolith. | fix it |
 | 503 | `too_many_connections` | Every connection is in use. | soon |
 | 503 | `too_many_bodies` | There's no room to read another request yet. | soon |
 | 503 | `structure_busy` | Another `/structure` request is running. | soon |
@@ -274,8 +275,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
 | 503 | `stopping` | The server is stopping. | soon |
 | 505 | `http_version` | It isn't HTTP/1.1. | fix it |
-
-If a failure comes after rows have gone out, the status is already 200. Go by the code.
+| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. | fix it |
 
 The limits here are what the server starts with. Its settings can change most of them.
 

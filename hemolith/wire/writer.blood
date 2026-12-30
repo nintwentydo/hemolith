@@ -12,8 +12,10 @@ pub const MAX_ROW_BYTES: u64 = 8_388_608
 /// 2. For each row: [[AnswerWriter.begin_row]], one value for each column, [[AnswerWriter.end_row]].
 /// 3. [[AnswerWriter.changed]], if anything did.
 ///
-/// The server does the rest: it takes what's [[AnswerWriter.ready]] now and then, and ends the answer
-/// with [[AnswerWriter.finish]] or [[AnswerWriter.finish_with_error]].
+/// 4. [[AnswerWriter.finish]], before anything is saved.
+///
+/// The server does the rest: it takes what's [[AnswerWriter.ready]] now and then, and uses
+/// [[AnswerWriter.finish_with_error]] if the request fails.
 ///
 /// A write that can be sent again needs its reply before it's saved. See `reply.blood` for how
 /// [[AnswerWriter.finish_to_save]] and [[AnswerWriter.send_again]] do that.
@@ -40,10 +42,6 @@ pub struct AnswerWriter {
     /// For dates and numbers.
     priv scratch: Vec<u8>,
 }
-
-/// The two parts of an [[Error]] that the server needs after the answer is written.
-@derive(Eq, Show)
-pub struct Refusal { pub kind: Error.Kind, pub code: str }
 
 @derive(Copy, Eq)
 priv enum Stage { Empty, Rows, Ended }
@@ -304,7 +302,8 @@ pub fn AnswerWriter.refusal(w: AnswerWriter) -> Option<view Refusal> from { w } 
     match w.refusal { .Some(r) => .Some(r), .None => .None }
 }
 
-/// Ends a whole answer.
+/// Ends a whole answer. Whoever saves work calls this **first**, because it fails if a row was never finished,
+/// and then nothing should be saved. An error can still take its place.
 pub fn AnswerWriter.finish(mut w: AnswerWriter) fails { Error } {
     if !w.open.is_empty() { fail broken("a row was never finished") }
     w.ending = w.out.len()
@@ -329,7 +328,7 @@ pub fn AnswerWriter.finish_with_error(mut w: AnswerWriter, e: Error) {
     let ended = w.stage is .Ended
     if ended && w.started && w.out.is_empty() { return }
     w.stage = .Ended
-    w.refusal = .Some(Refusal { kind: e.kind, code: e.code.clone() })
+    w.refusal = .Some(e.refusal())
     if !w.started {
         w.open.clear()
         w.out.clear()
