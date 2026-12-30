@@ -71,8 +71,9 @@ class Target:
     def refusal(self, e):
         found = {"code": e.code, "message": e.message}
         found |= {k: v for k, v in e.error.get("position", {}).items() if k in ("line", "column")}
-        # The page doesn't say how a refused delete lists what blocks it. This is a guess.
-        found |= {k: v for k, v in e.error.get("details", {}).items() if k == "blockers"}
+        blockers = e.error.get("details", {}).get("blockers")
+        if blockers:        # The server says more about each than a question asks.
+            found["blockers"] = [{k: b[k] for k in ("table", "field", "count")} for b in blockers]
         return json.dumps({"error": found})
 
     def send(self, query, parameters=None, path="/query"):

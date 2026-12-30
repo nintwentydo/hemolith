@@ -43,7 +43,7 @@ class Fault:
     reset: bool = False         # End the connection with a reset, not an ordinary close.
     reaches: bool = False
     page: bytes = b""
-    names: bool = True          # Send the Hemolith-Request header back, as the server will.
+    names: bool = True          # Leave the Hemolith-Request header in the reply. Something in between could take it out.
 
 
 PASS = Fault()
@@ -81,9 +81,10 @@ def http(status, body, kind="application/json", *more):
     return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
 
 
-def refusal(status, code, *more, **extra):
-    """A refusal like the server's own."""
-    return http(status, json.dumps({"error": {"code": code, "message": f"The proxy made up this {code}.", **extra}}), "application/json", *more)
+def refusal(status, code, *more, settled=False, maybe_done=False):
+    """A refusal like the server's own. Without the marks, it says that this try changed nothing."""
+    marks = {k: v for k, v in (("settled", settled), ("maybe_done", maybe_done)) if v is not None}
+    return http(status, json.dumps({"error": {"code": code, "message": f"The proxy made up this {code}.", **marks}}), "application/json", *more)
 
 
 def header(head, name):
@@ -128,7 +129,7 @@ class Proxy:
     def __init__(self, server_port):
         self.server_port, self.lock = server_port, threading.Condition()
         self.plans, self.seen, self.old = {}, [], deque(maxlen=20)
-        self.copies = defaultdict(int)
+        self.copies, self.since = defaultdict(int), {}
         # For each new connection: None, or (how much to read before ending it, whether to reset it, what to say first).
         self.arrivals = deque()
         self.waiting, self.busy, self.letting_through = [], 0, True
@@ -139,7 +140,10 @@ class Proxy:
     # What a check calls.
 
     def plan(self, tag, faults):
-        self.plans[tag] = list(faults)
+        """What to do to the next copies of a request. If there were some already, they don't count any more."""
+        with self.lock:
+            self.plans[tag] = list(faults)
+            self.copies[tag], self.since[tag] = 0, len(self.seen)
 
     def refuse(self):
         """Refuses every new connection from now on. The ones that are open stay open."""
@@ -195,11 +199,12 @@ class Proxy:
         with self.lock:
             self.plans, self.seen = {}, []
             self.copies.clear()
+            self.since.clear()
             self.arrivals.clear()
 
     def copies_of(self, tag):
         with self.lock:
-            return [s for s in self.seen if s.tag == tag]
+            return [s for s in self.seen[self.since.get(tag, 0):] if s.tag == tag]
 
     def close(self):
         self.closed = True
@@ -305,12 +310,12 @@ class Proxy:
         return self.spoil(sock, fault, seen, whole)
 
     def spoil(self, sock, fault, seen, whole):
-        kind, named = fault.kind, seen.name if fault.names else None
+        kind, page = fault.kind, named(fault.page, seen.name if fault.names else None)
         if kind == "cut_request":
             self.server(seen, whole[:fault.at], len(whole))
             return False, fault.reset
         if kind == "page" and not fault.reaches:
-            return self.say(sock, name(fault.page, named))
+            return self.say(sock, page)
         if kind == "late":
             time.sleep(fault.ms / 1000)
         if kind == "old":
@@ -321,7 +326,7 @@ class Proxy:
         reply = self.server(seen, whole, len(whole))
         if reply is None:
             return False, fault.reset
-        reply = name(reply, named)
+        reply = reply if fault.names else unnamed(reply)
         with self.lock:
             others = [r for t, r in self.old if t != seen.tag]
             self.old.append((seen.tag, reply))
@@ -344,7 +349,7 @@ class Proxy:
         if kind == "old" and others:
             return self.say(sock, others[fault.at % len(others)])
         if kind == "page":
-            return self.say(sock, name(fault.page, named))
+            return self.say(sock, page)
         if kind == "swap":
             reply = self.swapped(reply, fault.ms)
         return self.say(sock, reply)
@@ -403,12 +408,17 @@ class Proxy:
                 self.lock.notify_all()
 
 
-def name(reply, given):
-    """Adds the request's own name to a reply. The server is going to do this itself, and then this does nothing."""
+def named(reply, name):
+    """A reply that the proxy made up, with the request's own name on it. A reply from the server has it already."""
     at = reply.find(b"\r\n")
-    if given is None or not reply.startswith(b"HTTP/") or header(reply[:reply.find(b"\r\n\r\n") + 2], b"Hemolith-Request"):
+    if name is None or not reply.startswith(b"HTTP/"):
         return reply
-    return reply[:at] + b"\r\nHemolith-Request: " + given.encode("latin-1") + reply[at:]
+    return reply[:at] + b"\r\nHemolith-Request: " + name.encode("latin-1") + reply[at:]
+
+
+def unnamed(reply):
+    end = reply.find(b"\r\n\r\n")
+    return re.sub(rb"(?i)\r\nHemolith-Request:[^\r\n]*", b"", reply[:end]) + reply[end:]
 
 
 def shortened(reply, at):

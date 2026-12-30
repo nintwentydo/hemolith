@@ -175,8 +175,10 @@ class Bench:
         return found
 
     def send(self, asked):
-        self.last_tag += 1
-        asked.tag = self.last_tag
+        """Tells the proxy what to do with a request. One that's asked again keeps its tag, because the server compares all of it."""
+        if not asked.tag:
+            self.last_tag += 1
+            asked.tag = self.last_tag
         self.proxy.plan(asked.tag, asked.faults)
         return asked
 
@@ -185,9 +187,11 @@ class Bench:
         asked.said = self.driver.ask(asked.do, asked.body(), timeout=limit + 30)
         return asked
 
-    def one(self, do, query, *faults, adds=0, write_id=None, before=0, group="one fault", arrivals=(), **more):
-        """Asks one thing on its own, and checks everything that's always true."""
-        asked = self.send(Asked(do, query, adds, faults, write_id, before, more))
+    def one(self, do, query, *faults, adds=0, write_id=None, group="one fault", arrivals=(), after=None, **more):
+        """Asks one thing on its own, and checks everything that's always true. `after` is a write to ask about again."""
+        if after is not None:
+            write_id = after.said.write_id
+        asked = self.send(Asked(do, query, adds, faults, write_id, after.times if after else 0, more, after.tag if after else 0))
         self.proxy.arrivals.extend(arrivals)
         total = self.total()
         self.drive(asked)
@@ -261,6 +265,8 @@ class Bench:
             right = answer.changed == 0 and [c.name for c in answer.columns] == ["total"] and answer.rows[0][0].isdigit() and len(answer.rows) == 1
         elif words[0] == "add":
             right = answer.changed == asked.adds and len(answer.rows) == 1 and int(answer.rows[0][0]) >= asked.adds
+        elif words[0] == "flush":
+            right = answer.changed == asked.adds and answer.rows == [("yes",)]
         elif words[0] == "pad":
             right = answer.changed == asked.adds and answer.rows == [("x" * int(words[2]),)]
         else:
@@ -306,17 +312,15 @@ class Bench:
         batch = []
         for old in unknown:
             for attempt in range(5):        # With a small time limit, a busy machine can lose a good reply too.
-                again = Asked(old.do, old.query, old.adds, (), old.said.write_id, 0, old.more)
+                again = Asked(old.do, old.query, old.adds, (), old.said.write_id, 0, old.more, old.tag)
                 self.drive(self.send(again))
-                if again.said.outcome != "unknown" or old.query.startswith(("refuse", "clash")):
+                if again.said.outcome != "unknown" or without_trouble(again) == ("unknown",):
                     break
             batch.append(again)
         grown = self.total() - total
         for old, again in zip(unknown, batch):
-            again.copies = self.proxy.copies_of(again.tag)
-            wanted = ("worked",) if old.adds and not old.query.startswith("clash") else ("refused", "unknown")
             self.endings[group][again.said.outcome] += 1
-            if again.said.outcome not in wanted:
+            if again.said.outcome not in without_trouble(again) or old.query.startswith("flush") and again.said.outcome != "worked":
                 self.fail("not settled", f"{old}, and then {again}")
         return batch, grown
 
@@ -325,7 +329,9 @@ class Bench:
 
 # Errors that mean the same however often the request is sent.
 STAY = [(400, "syntax"), (401, "bad_login"), (403, "not_allowed"), (404, "unknown_database"), (409, "unique_clash"), (413, "too_big"), (422, "work_limit")]
-UNSURE = [(409, "write_id_too_old"), (409, "write_id_reused"), (500, "damaged_reply"), (500, "saved_without_answer"), (500, "internal")]
+MAYBE = {"maybe_done": True}
+UNSURE = [(409, "write_id_too_old", MAYBE), (409, "write_id_reused", {}), (500, "damaged_reply", MAYBE), (500, "saved_without_answer", MAYBE), (500, "flush_failed", MAYBE),
+          (409, "no_marks", {"settled": None, "maybe_done": None})]
 QUICK = [CLOSED, Fault("cut_reply", 0, reset=True), Fault("cut_reply", 60), Fault("cut_reply", -1), Fault("cut_request", 100), Fault("cut_request", -1),
          Fault("old"), Fault("old", reaches=True), Fault("short", 40), Fault("short", -1), Fault("page", page=BAD_GATEWAY), Fault("page", page=GATEWAY_TIMEOUT, reaches=True),
          Fault("page", page=BROKEN_PAGE, reaches=True), Fault("page", page=WRONG_PAGE), Fault("page", page=EMPTY, reaches=True), Fault("page", page=RUBBISH),
@@ -359,14 +365,17 @@ def errors_that_stay(b):
 
 
 def errors_nobody_knows(b):
-    """These codes, and every 500, mean that a write may have happened."""
-    for status, code in UNSURE:
+    """With these, a write may have happened. A client can say so, or ask again with the same ID and find out."""
+    for status, code, marks in UNSURE:
         for reaches in (False, True):
-            page = Fault("page", page=refusal(status, code), reaches=reaches)
-            again = b.expect(b.one("write", "add 1", page, adds=1), "unknown", code, copies=1)
-            settled(b, again)
-    b.expect(b.one("read", "select total", Fault("page", page=refusal(500, "internal"))), ("refused", "no_answer"), "internal", copies=1)
-    b.expect(b.one("write", "old"), "unknown", copies=1)
+            page = Fault("page", page=refusal(status, code, **marks), reaches=reaches)
+            asked = b.one("write", "add 1", page, adds=1)
+            if asked.said.outcome != "worked":
+                b.expect(asked, "unknown", code, copies=1)
+            settled(b, asked)
+    b.expect(b.one("read", "select total", Fault("page", page=refusal(500, "flush_failed", **MAYBE))), ("refused", "no_answer", "worked"))
+    b.expect(b.one("write", "old"), "unknown", "write_id_too_old")
+    settled(b, b.expect(b.one("write", "flush 1 5 fails", adds=1), ("unknown", "worked")))
 
 
 def settled(b, asked):
@@ -381,29 +390,31 @@ def settled(b, asked):
 def later_refusals(b):
     """A refusal of the second copy says nothing about the first, unless it's settled."""
     for first in (CLOSED, Fault("cut_request", 100)):
-        for status, code in ((401, "bad_login"), (413, "too_big"), (422, "work_limit")):
+        for status, code in ((401, "bad_login"), (403, "not_allowed"), (409, "unique_clash"), (413, "too_big"), (422, "work_limit"), (507, "disk_full")):
             asked = b.one("write", "add 1", first, Fault("page", page=refusal(status, code)), adds=1)
             settled(b, b.expect(asked, "unknown", copies=2))
         busy = [Fault("page", page=refusal(503, "busy"))] * b.settings["tries"]
         settled(b, b.expect(b.one("write", "add 1", first, *busy, adds=1), "unknown", copies=b.settings["tries"]))
     b.expect(b.one("write", "add 1", Fault("cut_request", 100), Fault("page", page=refusal(409, "unique_clash", settled=True)), adds=1), "refused", "unique_clash", copies=2)
     b.expect(b.one("write", "refuse", CLOSED), "refused", "refused", copies=2)
+    b.expect(b.one("write", "clash 1", CLOSED, adds=1), "unknown", "clash", copies=2)
 
 
 def given_ids(b):
     """An ID from the app may be from a write that happened long ago."""
     def happened():
         asked = b.one("write", "add 1", *[CLOSED] * b.settings["tries"], adds=1)
-        return b.expect(asked, "unknown", copies=b.settings["tries"]).said.write_id
+        return b.expect(asked, "unknown", copies=b.settings["tries"])
 
     busy = Fault("page", page=refusal(503, "busy"))
     b.expect(b.one("write", "add 1", adds=1, write_id=str(v7())), "worked", copies=1)
-    b.expect(b.one("write", "refuse", write_id=str(v7())), ("refused", "unknown"), copies=1)
+    b.expect(b.one("write", "refuse", write_id=str(v7())), "refused", "refused", copies=1)
+    b.expect(b.one("write", "clash 1", adds=1, write_id=str(v7())), "unknown", "clash", copies=1)
     for first in ([], [busy], [CLOSED], [busy, CLOSED, busy]):
-        b.expect(b.one("write", "add 1", *first, adds=1, write_id=happened(), before=1), "worked", copies=len(first) + 1)
+        b.expect(b.one("write", "add 1", *first, adds=1, after=happened()), "worked", copies=len(first) + 1)
     for faults in ([busy] * b.settings["tries"], [Fault("page", page=refusal(401, "bad_login"))], [Fault("page", page=refusal(413, "too_big"))]):
-        b.expect(b.one("write", "add 1", *faults, adds=1, write_id=happened(), before=1), "unknown", copies=len(faults))
-    asked = b.one("write", "add 1", busy, adds=1, write_id=happened(), before=1)
+        b.expect(b.one("write", "add 1", *faults, adds=1, after=happened()), "unknown", copies=len(faults))
+    asked = b.one("write", "add 1", busy, adds=1, after=happened())
     b.expect(asked, "worked", copies=2)
 
 
@@ -531,7 +542,7 @@ def some_fault(rng, total_ms):
     if kind == "swap":
         return Fault(kind, ms=rng.choice([5, 50]))
     if kind == "page":
-        made_up = rng.choice([BAD_GATEWAY, GATEWAY_TIMEOUT, BROKEN_PAGE, WRONG_PAGE, EMPTY, RUBBISH, refusal(500, "internal")])
+        made_up = rng.choice([BAD_GATEWAY, GATEWAY_TIMEOUT, BROKEN_PAGE, WRONG_PAGE, EMPTY, RUBBISH, refusal(500, "flush_failed", maybe_done=True)])
         # The server only says these before it has run anything.
         early = rng.choice([refusal(503, "busy"), refusal(503, "busy"), refusal(503, "busy", "Retry-After: 0"), refusal(408, "too_slow"), refusal(401, "bad_login")])
         return Fault(kind, page=made_up, reaches=reaches) if rng.random() < 0.6 else Fault(kind, page=early)
@@ -544,10 +555,20 @@ def some_request(rng, k):
         return Asked(*rng.choice([("read", "select total"), ("read", f"select rows {rng.randrange(1, 60)}"), ("read_each", f"select rows {rng.randrange(1, 60)}"),
                                   ("read", "select rows 4000"), ("read_each", "select rows 4000")]))
     do, adds = rng.choices(["write", "structure"], [9, 1])[0], 4**k
-    kind = rng.choices(["add", "pad", "refuse", "clash"], [14, 3, 1, 1])[0]
-    if kind == "refuse":
-        return Asked(do, "refuse")
-    return Asked(do, f"{kind} {adds}" + (f" {rng.choice([10, 3_000, 90_000])}" if kind == "pad" else ""), adds)
+    kind = rng.choices(["add", "pad", "flush", "refuse", "clash", "full"], [14, 3, 1, 1, 1, 1])[0]
+    if kind in ("refuse", "full"):
+        return Asked(do, kind)
+    more = {"pad": f" {rng.choice([10, 3_000, 90_000])}", "flush": f" {rng.choice([0, 20])} fails"}
+    return Asked(do, f"{kind} {adds}{more.get(kind, '')}", adds)
+
+
+def without_trouble(asked):
+    """How a request ends if nothing goes wrong on the way."""
+    kind = asked.query.split(" ")[0]
+    if kind in ("clash", "full"):
+        # The server doesn't keep these refusals, so they can't speak for an ID the app gave.
+        return ("unknown",) if asked.write_id else ("refused",)
+    return ("refused",) if kind == "refuse" else ("worked", "unknown") if kind == "flush" else ("worked",)
 
 
 def history(b, rng, mood):
@@ -565,11 +586,12 @@ def history(b, rng, mood):
     # Some of the writes with an ID from the app really did happen before.
     for asked in batch:
         if asked.write_id and asked.query.startswith("add") and rng.random() < 0.5:
-            b.direct.ask(asked.query, write_id=asked.write_id)
             asked.before = 1
     rng.shuffle(batch)
     for asked in batch:
         b.send(asked)
+        if asked.before:
+            b.direct.whole(asked.body().encode(), "/structure" if asked.do == "structure" else "/query")
     if p:
         b.proxy.arrivals.extend((rng.randrange(300), rng.random() < 0.5, None) if rng.random() < p / 4 else None for _ in range(40))
     total, timers = b.total(), []
@@ -591,9 +613,10 @@ def history(b, rng, mood):
     b.look_at(batch, grown, mood)
     if mood in ("calm", "one"):
         for asked in batch:
-            refused = asked.query == "refuse" or asked.query.startswith("clash")
-            wanted = ("refused", "unknown") if refused and asked.write_id else "refused" if refused else "worked"
-            b.recovers(asked) if wanted == "worked" else b.expect(asked, wanted, rule="gave up")
+            wanted = without_trouble(asked)
+            if asked.faults and wanted == ("refused",) and asked.query != "refuse":
+                wanted = ("refused", "unknown")
+            b.recovers(asked) if wanted == ("worked",) else b.expect(asked, wanted, rule="gave up")
     unknown = [a for a in batch if a.said.outcome == "unknown"]
     if unknown:
         again, more = b.settle(unknown, "asked again", ended)

@@ -39,16 +39,11 @@ MISTAKES = {
 }
 
 AGAIN = {408, 502, 503, 504}
-NEVER_NOTHING = {"write_id_too_old", "write_id_reused", "damaged_reply", "saved_without_answer"}
-
-# Delete this once the server sends `settled` with every refusal it saved. Until then, a refusal that the server can only
-# have made after it looked for an earlier copy counts as settled.
-MADE_BEFORE_LOOKING = {"bad_request", "bad_json", "bad_parameter", "unknown_parameter", "wrong_host", "not_json", "from_a_page",
-                       "not_allowed", "not_found", "write_id_too_new", "bad_login", "busy"}
 
 
-def settles(e):
-    return e.settled or (e.status in (400, 403, 404, 409) and e.code not in MADE_BEFORE_LOOKING | NEVER_NOTHING)
+def unsure_after(e):
+    """Whether a write may have happened, going by this refusal alone. A refusal without the mark isn't sure."""
+    return e.error.get("maybe_done") is not False or e.code == "write_id_reused"
 
 
 class Ended(Exception):
@@ -109,9 +104,9 @@ class Stub:
                 except Refused as e:
                     last = Ended("refused", e.code, e.message, tries, progress[0])
                     retry = e.status in AGAIN or self.mistake == "retries_all"
-                    if writes and (e.status == 500 and self.mistake != "trusts_500" or e.code in NEVER_NOTHING):
+                    if writes and unsure_after(e) and self.mistake != "trusts_500":
                         maybe = True
-                    elif writes and maybe and settles(e) or self.mistake == "trusts_busy":
+                    elif writes and maybe and e.settled or self.mistake == "trusts_busy":
                         maybe, retry = False, retry and self.mistake != "trusts_busy"
                     after = (e.retry_after or 0) * 1000
                 except NotRun as e:

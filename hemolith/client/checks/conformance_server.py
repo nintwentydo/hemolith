@@ -25,13 +25,13 @@ from conformance.reference.serve import Server as Reference
 
 STATUS = {"unknown_table": 404, "work_limit": 422, "check_failed": 409, "unique_clash": 409, "missing_row": 409, "delete_blocked": 409, "id_taken": 409, "not_one": 409,
           "needs_value": 409}
-FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit")
+FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit", "read_only")
 
 
 class Refusal(Exception):
     def __init__(self, status, code, message):
         super().__init__(message)
-        self.status, self.error = status, {"code": code, "message": message}
+        self.status, self.error = status, {"code": code, "message": message, "settled": False, "maybe_done": False}
 
 
 def for_the_reference(name, raw):

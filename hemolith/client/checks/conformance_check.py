@@ -83,7 +83,7 @@ def main():
     if problems or not questions:
         raise SystemExit(f"The questions can't be read: {problems[:3]}")
 
-    def over_http(mistake=""):
+    def over_http(questions, mistake=""):
         with tempfile.TemporaryDirectory(prefix="hemolith-conformance-") as scratch:
             password = Path(scratch) / "password"
             password.touch(mode=0o600)
@@ -105,7 +105,7 @@ def main():
         compare_pairs(run)
         missed = 0
         for mistake in MISTAKES:
-            results = over_http(mistake)
+            results = over_http(questions[::12], mistake)
             noticed = any(outcome != "passed" for _, outcome, _ in results)
             missed += not noticed
             print(f"{'✓' if noticed else '✗'} a server that gets {mistake} wrong: {count(results)}", flush=True)
@@ -114,10 +114,10 @@ def main():
     started = time.monotonic()
     direct = run.ask_all(questions, run.Program(run.REFERENCE, 30))
     print(f"Straight from the reference: {count(direct)}", flush=True)
-    in_order = over_http()
+    in_order = over_http(questions)
     print(f"Over HTTP, as run.py --target compares: {count(in_order)}", flush=True)
     compare_pairs(run)
-    http = over_http()
+    http = over_http(questions)
     print(f"Over HTTP, with two-way links as pairs: {count(http)}")
     different = [(a, b) for a, b in itertools.zip_longest(direct, http) if a is None or b is None or a[:2] != b[:2]]
     for one, other in different[:10]:

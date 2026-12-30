@@ -14,37 +14,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import typed
-from client import build as build_stand_in_from
+from client import build as build_stand_in
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
 STUB = [sys.executable, str(HERE / "stub_driver.py")]
-
-# The client only sends something as a read if it starts with `select`, and the stand-in doesn't know that word yet.
-# Delete this and `patched` once `stand_in.blood` skips it by itself.
-SKIPS_SELECT = ('let words = request.query.split(" ")',
-                'let from: u64 = if request.query.starts_with("select ") { 7 } else { 0 }\n        let asked = request.query[from..request.query.len()].clone()\n        let words = asked.split(" ")')
-
-
-def patched(into):
-    """The workspace to build the stand-in from: this one, or a copy with the change above."""
-    source = Path("hemolith/server/stand_in/stand_in.blood")
-    text = (WORKSPACE / source).read_text()
-    if "select " in text:
-        return WORKSPACE
-    before, after = SKIPS_SELECT
-    if text.count(before) != 1:
-        raise SystemExit("The stand-in has changed, so SKIPS_SELECT in programs.py has to change too")
-    copy = into / "workspace"
-    shutil.copytree(WORKSPACE, copy, ignore=shutil.ignore_patterns(".git", ".blood"))
-    (copy / source).write_text(text.replace(before, after))
-    return copy
-
-
-def build_stand_in(into):
-    into = Path(into)
-    return build_stand_in_from(patched(into), into)
-
 
 def build_driver(into):
     if not (WORKSPACE / "hemolith/client/driver").is_dir():
@@ -71,7 +45,7 @@ def ready(options):
     """
     with tempfile.TemporaryDirectory(prefix="hemolith-client-check-") as folder:
         with tempfile.TemporaryDirectory(prefix="hemolith-client-build-", dir=os.environ.pop("CHECK_FOLDER", None)) as built:
-            stand_in = shutil.copy(options.stand_in or build_stand_in(built), Path(folder) / "stand_in")
+            stand_in = shutil.copy(options.stand_in or build_stand_in(WORKSPACE, built), Path(folder) / "stand_in")
             command = STUB
             if options.driver != "stub":
                 command = shlex.split(options.driver) if options.driver else [str(build_driver(built))]
