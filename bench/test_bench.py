@@ -1,0 +1,468 @@
+"""Tests for the oracle and the runner. No database needed: python3 -m unittest discover -s bench"""
+
+import argparse
+import contextlib
+import io
+import itertools
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench  # noqa: E402
+import oracle  # noqa: E402
+
+
+def write_csv(folder, name, header, rows):
+    with open(os.path.join(folder, name + ".csv"), "w") as f:
+        f.write(header + "\n")
+        f.writelines(",".join(map(str, r)) + "\n" for r in rows)
+
+
+class Graph:
+    """A small random friend graph, with a second, slower way to answer each question."""
+
+    def __init__(self, seed, people, friendships):
+        r = random.Random(seed)
+        pairs = r.sample(list(itertools.combinations(range(1, people + 1), 2)), friendships)
+        self.people = people
+        self.since = {p: r.randint(1, 100) for p in pairs}
+        with tempfile.TemporaryDirectory() as d:
+            write_csv(d, "friendships", "a,b,since", [(a, b, s) for (a, b), s in self.since.items()])
+            self.friends = oracle.Friends(d, people)
+
+    def table(self, cutoff=0):
+        """Floyd and Warshall's all-pairs distances."""
+        far = 10**9
+        n = self.people + 1
+        d = [[0 if i == j else far for j in range(n)] for i in range(n)]
+        for (a, b), s in self.since.items():
+            if s >= cutoff:
+                d[a][b] = d[b][a] = 1
+        for k, i, j in itertools.product(range(1, n), repeat=3):
+            d[i][j] = min(d[i][j], d[i][k] + d[k][j])
+        return [[None if x == far else x for x in row] for row in d]
+
+
+class OracleLinks(unittest.TestCase):
+    def graphs(self):
+        for seed, friendships in enumerate((5, 18, 30, 60, 120)):
+            yield Graph(seed, 26, friendships)
+
+    def test_friends_both_ways(self):
+        for g in self.graphs():
+            for p in range(1, g.people + 1):
+                want = sorted([b for a, b in g.since if a == p] + [a for a, b in g.since if b == p])
+                self.assertEqual(sorted(g.friends.of(p)), want)
+
+    def test_distance(self):
+        for g in self.graphs():
+            table = g.table()
+            for a, b in itertools.product(range(1, g.people + 1), repeat=2):
+                self.assertEqual(oracle.distance(g.friends.of, a, b), table[a][b], (a, b))
+
+    def test_distance_since_a_date(self):
+        for g in self.graphs():
+            for cutoff in (1, 40, 80, 101):
+                table = g.table(cutoff)
+                for a, b in itertools.product(range(1, g.people + 1), repeat=2):
+                    got = oracle.distance(lambda p: g.friends.of_since(p, cutoff), a, b)
+                    self.assertEqual(got, table[a][b], (a, b, cutoff))
+
+    def test_within_three(self):
+        for g in self.graphs():
+            table = g.table()
+            for p in range(1, g.people + 1):
+                want = sum(1 for d in table[p][1:] if d in (1, 2, 3))
+                self.assertEqual(oracle.within(g.friends, p, 3), want)
+
+    def test_friends_of_friends(self):
+        for g in self.graphs():
+            mine = {p: set(g.friends.of(p)) for p in range(1, g.people + 1)}
+            for p in mine:
+                shared = [(-len(mine[p] & mine[q]), q) for q in mine if q != p and q not in mine[p]]
+                want = [[q, -n] for n, q in sorted(shared) if n][:20]
+                self.assertEqual(oracle.friends_of_friends(g.friends, p), want)
+
+
+class OracleMarking(unittest.TestCase):
+    """The checker has to notice each kind of wrong answer."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        for d in ("pool", "got"):
+            os.mkdir(self.path(d))
+        write_csv(self.dir.name, "friendships", "a,b,since", [(1, 2, 10), (2, 3, 20), (1, 4, 30), (3, 4, 40)])
+
+    def path(self, *p):
+        return os.path.join(self.dir.name, *p)
+
+    def mark(self, workload, question, right, given):
+        for d, a in (("pool", right), ("got", given)):
+            oracle.write(self.path(d), workload, [(question, a)])
+        return oracle.compare(self.dir.name, self.path("pool"), self.path("got"))[1]
+
+    def test_routes(self):
+        for given, ok in [([1, 2, 3], True), ([1, 4, 3], True), ([1, 3], False), ([1, 5, 3], False), ([2, 3], False), (None, False)]:
+            self.assertEqual(not self.mark("shortest_route", [1, 3], 2, given), ok, given)
+
+    def test_route_that_exists_but_is_longer(self):
+        self.assertTrue(self.mark("shortest_route", [1, 2], 1, [1, 4, 3, 2]))
+
+    def test_route_where_there_is_none(self):
+        self.assertTrue(self.mark("shortest_route", [1, 9], None, [1, 9]))
+        self.assertFalse(self.mark("shortest_route", [1, 9], None, None))
+
+    def test_filtered_route_uses_an_old_friendship(self):
+        self.assertFalse(self.mark("filtered_route", [1, 3, 30], 2, [1, 4, 3]))
+        self.assertTrue(self.mark("filtered_route", [1, 3, 30], 2, [1, 2, 3]))
+
+    def test_plain_answers(self):
+        self.assertFalse(self.mark("reachable_3", [1], 5, 5))
+        self.assertTrue(self.mark("reachable_3", [1], 5, 6))
+        self.assertTrue(self.mark("friends_of_friends", [1], [[2, 5], [3, 5]], [[3, 5], [2, 5]]))
+
+    def test_checking_nothing_is_a_problem(self):
+        self.assertIn("nothing was checked", oracle.compare(self.dir.name, self.path("pool"), self.path("got"), ["insert_order"])[1])
+
+    def test_missing_and_extra_answers(self):
+        oracle.write(self.path("pool"), "reachable_3", [([1], 5), ([2], 6)])
+        for answers in ([([1], 5)], [([1], 5), ([2], 6), ([3], 7)], [([2], 6), ([1], 5)]):
+            oracle.write(self.path("got"), "reachable_3", answers)
+            self.assertTrue(oracle.compare(self.dir.name, self.path("pool"), self.path("got"))[1], answers)
+
+
+class Ledger(unittest.TestCase):
+    ORDERS = [(1, 1, 5, "sent", 70, "a"), (2, 1, 6, "paid", 40, "b"), (3, 2, 7, "paid", 10, "c")]
+    LINES = [(1, 1, 1, 3, 10), (1, 2, 2, 1, 40), (2, 1, 2, 1, 40), (3, 1, 5, 1, 10)]
+
+    def after(self, changes=False, **ledger):
+        with tempfile.TemporaryDirectory() as d:
+            write_csv(d, "orders", "id,customer,placed_at,status,total,note", self.ORDERS)
+            write_csv(d, "order_lines", "order,line,product,quantity,price", self.LINES)
+            start = {"stock": 1000}
+            for name in ("orders", "order_lines"):
+                start |= oracle.part_of_totals((d, name))
+            nothing = dict.fromkeys(("orders", "order_total", "order_lines", "line_quantity", "line_value", "line_products", "order_ids"), 0)
+            for name, value in (("totals.json", start), ("ledger.json", nothing | {"deleted": None, "updated": None} | ledger)):
+                with open(os.path.join(d, name), "w") as f:
+                    json.dump(value, f)
+            return oracle.after(d, d, os.path.join(d, "ledger.json"), changes)
+
+    def test_totals_before_any_write(self):
+        self.assertEqual(self.after(), {
+            "orders": 3, "order_total": 120, "orders sent": 1, "order_ids sent": 1, "orders paid": 2, "order_ids paid": 5, "orders new": 0,
+            "order_ids new": 0, "order_lines": 4, "line_quantity": 6, "line_value": 120, "line_products": 3 + 2 + 2 + 5, "stock": 1000})
+
+    def test_totals_after_writes(self):
+        # Order 9 is new, with two of product 4 at 10 each. Order 1 is deleted, which doesn't put its stock back. Order 3 changes status.
+        got = self.after(orders=1, order_total=20, order_lines=1, line_quantity=2, line_value=20, line_products=8, order_ids=9,
+                         deleted=[1], updated={"3": "on hold"})
+        self.assertEqual(got, {
+            "orders": 3, "order_total": 70, "orders sent": 0, "order_ids sent": 0, "orders paid": 1, "order_ids paid": 2, "orders new": 1,
+            "order_ids new": 9, "orders on hold": 1, "order_ids on hold": 3, "order_lines": 3, "line_quantity": 4, "line_value": 70,
+            "line_products": 2 + 5 + 8, "stock": 998})
+
+    def test_an_order_changed_and_then_deleted(self):
+        got = self.after(deleted=[3], updated={"3": "on hold"})
+        self.assertEqual((got["orders"], got["orders paid"], got["order_ids paid"], got.get("orders on hold", 0)), (2, 1, 2, 0))
+
+    def test_quick_changes(self):
+        got = self.after(changes=True, orders=1, order_total=20, order_lines=1, line_quantity=2, line_value=20, line_products=8, order_ids=9)
+        self.assertEqual({k: v for k, v in got.items() if k.startswith("new_")}, {
+            "new_orders": 1, "new_order_total": 20, "new_order_lines": 1, "new_line_quantity": 2, "new_line_value": 20, "new_line_products": 8})
+        self.assertEqual((got["orders"], got["order_lines"], got["stock"], got["orders new"], got["orders paid"]), (4, 5, 998, 1, 2))
+        self.assertNotIn("order_total", got)
+
+
+class AwkwardCases(unittest.TestCase):
+    """tiny has to hold questions that catch a slightly wrong rule. This checks the count that `answers` insists on."""
+
+    def count(self, times, since):
+        with tempfile.TemporaryDirectory() as d:
+            write_csv(d, "people", "id,name,city,joined", [(i, "x", "y", 0) for i in range(1, 5)])
+            write_csv(d, "friendships", "a,b,since", [(1, 2, 10), (2, 3, since), (1, 4, 50), (3, 4, 50)])
+            write_csv(d, "orders", "id,customer,placed_at,status,total,note", [(i, 1, t, "new", 1, "n") for i, t in enumerate(times, 1)])
+            write_csv(d, "posts", "id,author,created_at,text", [(i, 2, t, "words") for i, t in enumerate(times, 1)])
+            oracle.write(d, "customer_orders", [([1], None), ([2], None)])
+            oracle.write(d, "friend_feed", [([1], None), ([4], None)])
+            oracle.write(d, "filtered_route", [([2, 3, 20], 1)])
+            return list(oracle.awkward(d, d).values())
+
+    def test_counts_only_real_ties(self):
+        self.assertEqual(self.count(range(12), 30), [0, 0, 0, 0, 0, 0])
+        self.assertEqual(self.count([5, 5, *range(10, 20)], 30), [0, 0, 0, 0, 0, 0])  # the tie is below the ten that are shown
+        self.assertEqual(self.count([1, *range(10, 19), 18, 19], 30), [1, 0, 1, 0, 0, 0])
+        self.assertEqual(self.count([1, 10, 10, *range(11, 20)], 20), [0, 1, 0, 1, 1, 0])
+
+    def test_counts_friendships_that_are_just_too_early(self):
+        self.assertEqual(self.count(range(12), 19)[4:], [0, 1])
+        self.assertEqual(self.count(range(12), 18)[4:], [0, 0])
+
+    def test_too_few_is_an_error(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            oracle.need_awkward({"a": 10, "b": 11})
+            with self.assertRaises(SystemExit):
+                oracle.need_awkward({"a": 9, "b": 11})
+
+
+WARM = [{"seconds": 5, "per_second": 100, "cpu_us": 9, "reads": 0}] * 4
+
+
+def measurement(speeds, **changes):
+    repeats = [{"per_second": s, "client_cores": 1.0} for s in speeds]
+    return {"database": "postgres", "repeats": repeats, "wrong": 0, "errors": 0, "timeouts": 0, "client_cores_allowed": 4, "settling": WARM} | changes
+
+
+class Runner(unittest.TestCase):
+    def test_verdict(self):
+        good = {"ok": True}
+        self.assertEqual(bench.verdict(measurement([100, 101, 102]), good), "")
+        self.assertIn("void", bench.verdict(measurement([100], wrong=1), good))
+        self.assertIn("void: writes don't balance", bench.verdict(measurement([100]), {"ok": False}))
+        unsure = {"ok": False, "off_by": {}, "read_back": {"wrong": 0}, "unknown_outcomes": 9}
+        self.assertEqual("void: 9 writes had an unknown outcome", bench.verdict(measurement([100]), unsure))
+        self.assertIn("void: writes don't balance", bench.verdict(measurement([100]), unsure | {"off_by": {"orders": -1}}))
+        self.assertIn("timed out", bench.verdict(measurement([100], errors=2, timeouts=2), good))
+        self.assertIn("unsteady", bench.verdict(measurement([50, 100, 101]), good))
+        busy = measurement([100])
+        busy["repeats"][0]["client_cores"] = 3.3
+        self.assertIn("client was the limit", bench.verdict(busy, good))
+        crowded = measurement([100])
+        crowded["repeats"][0]["client_cores_busy"] = 3.9
+        self.assertIn("client was the limit", bench.verdict(crowded, good))
+
+    @staticmethod
+    def settling(*stretches):
+        return [{"seconds": 5, "per_second": s, "cpu_us": cpu, "reads": reads} for s, cpu, reads in stretches]
+
+    def test_notices_when_a_workload_lost_what_it_had_warmed_up(self):
+        settled = self.settling((900, 9, 0), (1000, 8, 0), (1000, 8, 0), (1000, 8, 0), (1000, 8, 0))
+        self.assertIn("under half the 1,000 a second", bench.verdict(measurement([100, 100], clients=32, settling=settled), None))
+        self.assertEqual(bench.verdict(measurement([900, 900], clients=32, settling=settled), None), "")
+        # It settles with 32 clients, so fewer clients being slower says nothing.
+        self.assertEqual(bench.verdict(measurement([100, 100], clients=8, settling=settled), None), "")
+
+    def test_notices_a_server_that_was_still_warming_up(self):
+        def notes(*stretches):
+            return bench.verdict(measurement([9000, 9000], clients=8, settling=self.settling(*stretches)), None)
+
+        # Starved, so its speed is level, but requests are getting cheaper.
+        self.assertIn("still speeding up", notes((1000, 400, 0), (1000, 350, 0), (1000, 300, 0), (1000, 250, 0)))
+        self.assertIn("still speeding up", notes((1000, 300, 2.5), (1000, 300, 2.0), (1000, 300, 1.5), (1000, 300, 1.2)))  # filling its cache
+        self.assertEqual("", notes((1000, 300, 0.03), (2500, 295, 0.0), (400, 340, 0.0), (2500, 290, 0.01)))  # only the crowd changed
+        self.assertIn("too briefly", notes((1000, 300, 0), (1000, 300, 0), (1000, 300, 0)))
+        self.assertIn("too briefly", notes())
+        self.assertIn("too briefly", bench.verdict(measurement([9000, 9000], settling=None), None))
+
+    def test_compare_marks_real_changes_and_skips_void_ones(self):
+        def folder(d, speed, notes="", options=()):
+            for w, n in (("order_by_id", ""), ("mixed", notes)):
+                m = measurement([speed, speed]) | {"clients": 1, "notes": n}
+                write = {"size": "small", "workload": w, "database": "postgres", "options": list(options), "measurements": [m]}
+                os.makedirs(os.path.join(d, "small"), exist_ok=True)
+                with open(os.path.join(d, "small", f"time-postgres{len(options)}-{w}.json"), "w") as f:
+                    json.dump(write, f)
+
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            folder(a, 300)
+            folder(b, 100, "void: 3 wrong answers")
+            folder(b, 900, options=["isolation=serializable"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.compare(a, b)
+        self.assertIn("-67% <-- more than the spread", out.getvalue())
+        self.assertIn("void in one of them", out.getvalue())
+        self.assertIn("Only in the second: 2", out.getvalue())
+
+    def test_says_so_when_thrown_away_repeats_would_change_the_result(self):
+        slow, close = measurement([100, 102], thrown_away=[{"per_second": 20}] * 2), measurement([100, 102], thrown_away=[{"per_second": 95}])
+        self.assertIn("2 frozen repeats run again. Counting those too, the median is 60", bench.verdict(slow, None))
+        self.assertEqual("1 frozen repeats run again", bench.verdict(close, None))
+
+    def test_the_first_table_marks_every_number_that_is_not_safe_to_lean_on(self):
+        self.assertFalse(bench.shaky(measurement([100, 102])))
+        self.assertTrue(bench.shaky(measurement([100, 150])))
+        self.assertTrue(bench.shaky(measurement([100, 102], thrown_away=[{"per_second": 20}] * 2)))
+        self.assertFalse(bench.shaky(measurement([100, 102], thrown_away=[{"per_second": 95}])))
+        self.assertTrue(bench.shaky(measurement([100, 102], settling=WARM[:3])))
+        self.assertTrue(bench.shaky(measurement([100, 102], settling=[])))
+        self.assertTrue(bench.shaky(measurement([100, 102], settling=[w | {"cpu_us": 9 - i} for i, w in enumerate(WARM)])))
+        self.assertTrue(bench.shaky(measurement([100, 102], odd=["settings"])))
+
+    def test_notices_results_that_were_not_made_the_same_way(self):
+        now = {"a": {"image": "i", "loading": "l", "settings": "s", "client": "c"}, "b": {"image": "j", "loading": None, "settings": None, "client": "c"}}
+        made = {"data": "d", "preset": {"repeats": 3}, "clients": "1,8", "limit": 10, "options": [], "client_cores": "4-7"}
+
+        def odd(*changes):
+            files = [{"database": "a", "client": "c", "depends_on": made | {"image": "i", "loading": "l", "settings": "s"}} for _ in range(3)]
+            files.append({"database": "b", "client": "c", "depends_on": made | {"image": "j", "loading": None, "settings": None, "client_cores": "0-3"}})
+            for number, change in changes:
+                files[number] = files[number] | {k: v for k, v in change.items() if k in ("client", "database", "options")}
+                files[number]["depends_on"] = files[number]["depends_on"] | {k: v for k, v in change.items() if k not in ("client", "database")}
+            return bench.made_differently(files, now)
+
+        self.assertEqual(odd(), [[], [], [], []])
+        self.assertEqual(odd((1, {"settings": "old"})), [[], ["settings"], [], []])
+        self.assertEqual(odd(*((i, {"settings": "old"}) for i in range(3))), [["settings"]] * 3 + [[]])  # all alike, and none like the repo
+        self.assertEqual(odd((3, {"preset": {"repeats": 5}})), [[], [], [], ["preset"]])
+        self.assertEqual(odd((0, {"client": None})), [["client"], [], [], []])
+        self.assertEqual(odd((2, {"client_cores": "8-9"})), [[], [], ["client_cores"], []])
+        self.assertEqual(odd((2, {"database": "a+serializable", "options": ["isolation=serializable"]})), [[], [], [], []])
+
+    def test_checking_a_few_workloads(self):
+        with tempfile.TemporaryDirectory() as d:
+            b, asked = self.bench(d), []
+            for db in b.spec["databases"]:
+                b.mark("check", db)
+            b.check_one = lambda db: asked.append(db["name"]) or True
+            b.check()
+            self.assertEqual(asked, [])  # all done before
+            b.args.workloads = "bogus"
+            with self.assertRaises(SystemExit):
+                b.check()
+            b.args.workloads = "mixed"
+            b.check()
+            self.assertEqual(asked, ["a", "b", "c", "d"])
+            self.assertTrue(all(b.changed("check", db) == [] for db in b.spec["databases"]))  # the markers are still there
+
+    def test_names_what_a_step_depends_on_that_changed(self):
+        old = {"data": "a", "clients": "1,8", "options": []}
+        self.assertEqual(bench.differences(old, dict(old)), [])
+        self.assertEqual(bench.differences(old, old | {"data": "b", "limit": 10}), ["data", "limit"])
+        self.assertEqual(bench.differences(None, old), ["clients", "data", "options"])  # from before we kept any
+
+    def bench(self, folder, **args):
+        """A Bench with a made-up driver behind it."""
+        real = {"image": "x", "is_database": True, "label": ""}
+        spec = {"databases": [real | {"name": "a"}, real | {"name": "b"}, real | {"name": "c", "embedded": True}, real | {"name": "d", "is_database": False}],
+                "workloads": ["order_by_id", "customer_orders", "friend_feed", "insert_order", "mixed"], "writes": ["insert_order", "mixed"]}
+        args = {"work": folder, "size": "small", "data": folder, "results": folder, "preset": "first", "name": "", "db": "", "workloads": "", "tag": "",
+                "clients": "1,8,32", "again": False, "no_lock": False, "turn": 240, "opt": [], "limit": 10, "settle": None, "server_cores": "24-27", "client_cores": "28-31",
+                "quiet_sets": "0-3:4-7/8-11:4-7"} | args
+        b = bench.Bench(argparse.Namespace(**args))
+        b._spec = spec
+        os.makedirs(b.csv, exist_ok=True)
+        with open(os.path.join(b.csv, "manifest.json"), "w") as f:
+            f.write("{}")
+        return b
+
+    def test_each_turn_has_at_most_three_databases_and_one_of_each(self):
+        with tempfile.TemporaryDirectory() as d:
+            for args in ({}, {"no_lock": True}, {"size": "large"}):
+                turns = self.bench(d, **args).turns()
+                for turn in turns:
+                    names = [db["name"] for db, _ in turn]
+                    self.assertEqual(len(names), len(set(names)))
+                    self.assertLessEqual(len(names), 3)
+                asked = sorted((db["name"], w) for t in turns for db, ws in t for w in ws)
+                self.assertEqual(len(asked), 3 * 5 + 3)  # the stand-in is asked three of the four it usually gets
+                self.assertEqual(len(asked), len(set(asked)))
+
+    def test_a_result_is_timed_again_when_anything_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = self.bench(d)
+            db = b.spec["databases"][0]
+            bench.write_json(b.result_path(db, "mixed"), {"measurements": [{"notes": ""}], "depends_on": b.depends_on("time", db)})
+            self.assertTrue(b.timed(db, "mixed"))
+            for change in ({"preset": "final"}, {"clients": "1"}, {"server_cores": "0-3"}, {"client_cores": "0-3"}, {"opt": ["a=b"]}, {"limit": 5}, {"settle": 9}):
+                self.assertFalse(self.bench(d, **change).timed(db, "mixed"), change)
+            with open(os.path.join(b.csv, "manifest.json"), "w") as f:
+                f.write("{ }")
+            self.assertFalse(b.timed(db, "mixed"))
+
+    def test_a_step_runs_again_when_the_data_changes(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            b = self.bench(d)
+            db = b.spec["databases"][0]
+            self.assertFalse(b.skip("load", db))
+            b.mark("load", db)
+            self.assertTrue(b.skip("load", db))
+            with open(os.path.join(b.csv, "manifest.json"), "w") as f:
+                f.write("{ }")
+            self.assertEqual(b.changed("load", db), ["data"])
+            with self.assertRaises(SystemExit):
+                b.fresh(db, "copy")
+            self.assertFalse(b.skip("load", db))
+
+    def test_refuses_a_workload_it_does_not_know(self):
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
+            self.bench(d, workloads="order_by_id,order_by_name").workloads()
+
+    def test_no_two_settle_in_one_place(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = self.bench(d)
+            now, most, embedded, lock = [], [], [], threading.Lock()
+
+            def settle(is_embedded):
+                with b.quiet_place(is_embedded) as cores:
+                    with lock:
+                        self.assertNotIn(cores, [c for c, _ in now])
+                        now.append((cores, is_embedded))
+                        most.append(len(now))
+                        embedded.append(sum(e for _, e in now))
+                    time.sleep(0.05)
+                    with lock:
+                        now.remove((cores, is_embedded))
+
+            bench.at_once([lambda e=e: settle(e) for e in (True, True, False, False)])
+            self.assertEqual((len(most), max(most), max(embedded)), (4, 2, 1))
+
+    def test_clears_what_a_killed_run_left_and_nothing_else(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        with tempfile.TemporaryDirectory() as d:
+            b = self.bench(d)
+            home = os.path.join(b.home, "sqlite")
+            keep = {"loaded", "answers", f"timing-{os.getpid()}-1", f"check-{os.getpid()}"}
+            for name in keep | {f"timing-{gone.pid}-2", f"check-{gone.pid}", f"out-{gone.pid}-0", f"safety-{gone.pid}"}:
+                os.makedirs(os.path.join(home, name))
+            b.clear_leftovers(home)
+            self.assertEqual(set(os.listdir(home)), keep)
+
+    def test_a_bigger_job_has_a_longer_estimate(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(bench.Bench, "spec", self.bench(d).spec):
+            hours = []
+            for sizes, preset in ((["tiny"], "first"), (["small"], "first"), (["small"], "final"), (["small", "large"], "final")):
+                text = bench.estimate(self.bench(d, preset=preset).args, sizes)
+                for size in ("tiny", *sizes):
+                    self.assertIn(size, text)
+                hours.append(float(re.match(r"about ([0-9.]+) hours", text)[1]))
+            self.assertEqual(hours, sorted(set(hours)))
+
+    def test_core_list(self):
+        self.assertEqual(bench.core_list("24-27"), [24, 25, 26, 27])
+        self.assertEqual(bench.core_list("1,4-5"), [1, 4, 5])
+
+    def test_too_few_requests_for_a_percentile(self):
+        self.assertEqual(bench.cell_time({"requests": 999, "p99_us": 5000}, "p99_us", 1000), "–")
+        self.assertEqual(bench.cell_time({"requests": 1000, "p99_us": 5000}, "p99_us", 1000), "5.00")
+
+    def test_lock_keeps_others_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, order = os.path.join(d, "lock"), []
+
+            def other():
+                with bench.held_lock(path, False):
+                    order.append("other")
+
+            with bench.held_lock(path, False):
+                t = threading.Thread(target=other)
+                t.start()
+                time.sleep(0.2)
+                order.append("me")
+            t.join()
+            self.assertEqual(order, ["me", "other"])
+
+
+if __name__ == "__main__":
+    unittest.main()
