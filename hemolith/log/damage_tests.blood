@@ -4,6 +4,12 @@ namespace hemolith.log
 /// How far the made-up history goes, so that the damage hits every kind of file.
 priv const STAGES: u64 = 6
 
+/// The records that are left once a switch has started, each with a flush, then maybe a note.
+priv fn rest_of(mut a: App, log: Log, sizes: [u64], noted: bool) needs { std.sys.Fs } fails { Error } {
+    for size in sizes { app_adds(mut a, log, size, false)?; app_waits(mut a, log, a.tried.len())? }
+    if noted { log.note()? }
+}
+
 /// Nine records and maybe a switch, then maybe a note. Everything is flushed. Returns how many the last flush covered.
 priv fn history(mut a: App, stage: u64, noted: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Wrong, Error } {
     let log = fresh(mut a, small())?
@@ -13,13 +19,9 @@ priv fn history(mut a: App, stage: u64, noted: bool) -> u64 needs { std.sys.Fs }
     for i in 0u64..save.len() {
         // At 1 the new file is in use but its root isn't safe, and at 2 it is. 3 has nothing in the new file. 4 and 5 switch twice.
         if stage == 1 && i == 3 {
-            let cut_off = try { log.finish(log.switch()?) { _ =>
-                let more = try { for j in 3u64..6 { last = 1; app_adds(mut a, log, save[j], false)?; app_waits(mut a, log, a.tried.len())? }; if noted { log.note()? }; true } catch { _ => false }
-                if !more { fail Wrong.DiskError }
-                fail Wrong.Lost
-            }?; false } catch { Wrong.Lost => true, _ => false }
-            if !cut_off { fail Wrong.DiskError }
-            return last
+            // `Lost` is only this test's way out of the switch.
+            try { log.finish(log.switch()?) { _ => fail (if (try rest_of(mut a, log, save[3..6], noted)).is_ok() { Wrong.Lost } else { Wrong.DiskError }) }? } catch { Wrong.Lost => return 1, e => fail e }
+            fail Wrong.DiskError
         }
         if (stage == 2 && i == 3) || (stage >= 4 && (i == 2 || i == 4)) { app_switches(mut a, log, 0)? }
         app_adds(mut a, log, save[i], false)?
@@ -28,12 +30,8 @@ priv fn history(mut a: App, stage: u64, noted: bool) -> u64 needs { std.sys.Fs }
         app_waits(mut a, log, a.tried.len())?
     }
     if stage == 3 {
-        let cut_off = try { log.finish(log.switch()?) { _ =>
-            let fine = try { if noted { log.note()? }; true } catch { _ => false }
-            fail (if fine { Wrong.Lost } else { Wrong.DiskError })
-        }?; false } catch { Wrong.Lost => true, _ => false }
-        if !cut_off { fail Wrong.DiskError }
-        return last
+        try { log.finish(log.switch()?) { _ => fail (if (try rest_of(mut a, log, [], noted)).is_ok() { Wrong.Lost } else { Wrong.DiskError }) }? } catch { Wrong.Lost => return last, e => fail e }
+        fail Wrong.DiskError
     }
     if noted { log.note()? }
     last
@@ -47,7 +45,10 @@ priv fn outcome(mut a: App, last: u64) -> Outcome needs { std.sys.Fs } {
     let all = a.tried.len()
     // Nothing the app was told counts here, because the damage came after.
     a.said = 0
-    let opened = try { come_back(mut a, small())?.close(); Outcome.Right } catch { Wrong.WontOpen { .. } => .Refused, _ => .WrongAnswer }
+    let opened = try { come_back(mut a, small())?.close(); Outcome.Right } catch { 
+        Wrong.WontOpen { .. } => .Refused,
+        Wrong.RootDiffers | Wrong.Lost | Wrong.NeverAdded | Wrong.Differs | Wrong.WrongNumber | Wrong.DiskError => .WrongAnswer,
+    }
     if opened != .Right { return opened }
     if a.tried.len() == all { .Right } else if a.tried.len() + last >= all { .LostTheEnd } else { .LostMore }
 }
@@ -281,7 +282,7 @@ test "damage: a good log with one lie in it never causes a trap" {
                         let sum = std.hash.crc32(b.view_range(block * BLOCK + 4, (block + 1) * BLOCK))
                         b.put_u32_le(block * BLOCK, sum)
                         // `poke` writes to both files.
-                        Drive.replace(1 - file, files[1 - file].clone())
+                        Drive.replace(1 - file, files[1 - file].view_of())
                         Drive.replace(file, std.bytes.Bytes.into_vec(move b))
                         tries += 1
                         if poke(mark) { opened += 1 }
@@ -296,15 +297,17 @@ test "damage: a good log with one lie in it never causes a trap" {
 
 /// Opens whatever is there, and if it opens, uses it. Returns whether it opened. Any trap ends the whole test run.
 priv fn poke(mark: Mark) -> bool needs { std.sys.Fs } {
-    try {
-        let o = read_all(mark)?
-        let log = o.start() { m => save_root(m, 0)? }?
-        defer log.close()
-        for i in 0u64..3 { log.wait(log.append(i.to_i64(), "still works")?)? }
-        log.note()?
-        log.finish(log.switch()?) { m => save_root(m, 0)? }?
-        true
-    } catch { _ => false }
+    let used: Option<()> = try use_all(mark)
+    used.is_some()
+}
+
+priv fn use_all(mark: Mark) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let o = read_all(mark)?
+    let log = o.start() { m => save_root(m, 0)? }?
+    defer log.close()
+    for i in 0u64..3 { log.wait(log.append(i.to_i64(), "still works")?)? }
+    log.note()?
+    log.finish(log.switch()?) { m => save_root(m, 0)? }?
 }
 
 priv fn read_all(mark: Mark) -> Opening needs { std.sys.Fs } fails { std.sys.IoError, Error } {

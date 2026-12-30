@@ -28,8 +28,8 @@ priv fn three_cuts(options: Options, seed: u64, steps: u64, at: u64, mix: u64) -
 priv fn quiet_day(options: Options, seed: u64, steps: u64) -> (u64, u64) needs { std.sys.Fs } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(seed)
-        let fine = try { new_folder(options)?; Drive.set_faults(Faults {}); live(mut a, options, seed, steps)? } catch { _ => false }
-        (if fine { Drive.counts().edges } else { 0 }, a.tried.len())
+        let fine: Option<bool> = try first_day(mut a, options, seed, steps)
+        (if fine == .Some(true) { Drive.counts().edges } else { 0 }, a.tried.len())
     }
 }
 
@@ -82,7 +82,7 @@ priv layer SimDay(seed: u64): std.sim.CutSweepTarget needs { std.sim.Disk, std.s
             let fine = try live(mut a, small(), seed + n, 6)
             if !(fine is .Ok(true)) { false } else {
                 std.sim.Disk.crash(n)
-                try { come_back(mut a, small())?.close(); true } catch { _ => false }
+                (try comes_back(mut a)).is_ok()
             }
         }
     }

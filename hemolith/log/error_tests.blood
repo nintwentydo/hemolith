@@ -58,9 +58,16 @@ test "errors: each write, flush and read failing in turn loses nothing" (seed: u
 priv fn quiet_counts(day: u64) -> Counts needs { std.sys.Fs } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(day)
-        let fine = try { new_folder(small())?; Drive.set_faults(Faults {}); live(mut a, small(), day, 30)? } catch { _ => false }
-        if fine { Drive.counts() } else { Counts {} }
+        let fine: Option<bool> = try first_day(mut a, small(), day, 30)
+        if fine == .Some(true) { Drive.counts() } else { Counts {} }
     }
+}
+
+priv fn still_works(mut a: App, log: Log, switch: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if a.tried.len() > 0 { app_waits(mut a, log, a.tried.len())? }
+    app_adds(mut a, log, 40, true)?
+    app_waits(mut a, log, a.tried.len())?
+    if switch { app_switches(mut a, log, 0)? }
 }
 
 /// Fills a log until the disk says no, and checks that it still works. `room` is how big the files can get altogether.
@@ -79,14 +86,10 @@ priv fn fill_up(room: u64) -> (Option<Wrong>, bool) needs { std.sys.Fs } {
                     if ok { continue }
                     refused = true
                     // Nothing of it was kept, so small records and everyone else's still work, and one that frees space fits.
-                    let fine = try {
-                        if a.tried.len() > 0 { app_waits(mut a, log, a.tried.len())? }
-                        app_adds(mut a, log, 40, true)?
-                        app_waits(mut a, log, a.tried.len())?
-                        app_switches(mut a, log, 0)?
-                        true
-                    } catch { _ => false }
-                    if !fine { fail Wrong.DiskError }
+                    let fine: Option<()> = try still_works(mut a, log, stir(room) % 2 == 0)
+                    if fine.is_none() { fail Wrong.DiskError }
+                    // Half the time it stops here. After a switch, the records around the full disk would never be read back.
+                    if stir(room) % 2 == 1 { break }
                 }
                 // Failed growth gave its space back.
                 if refused && Drive.size(0) + Drive.size(1) + Drive.size(2) > room { fail Wrong.DiskError }

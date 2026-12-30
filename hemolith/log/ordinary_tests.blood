@@ -142,7 +142,7 @@ test "ordinary: starting needs every record read and a safe root" {
         let unsafe_root = try {
             come_back(mut a, small())?.start() { _ => fail broken("no root") }?.close()
             "started"
-        } catch { std.sys.IoError { .. } => "disk", _ => "something else" }
+        } catch { std.sys.IoError { .. } => "disk", e => fail e }
         assert early == "log_not_all_read"
         assert unsafe_root == "disk"
         assert logs == (Drive.bytes(0, false), Drive.bytes(1, false))
@@ -203,7 +203,7 @@ test "ordinary: another version is refused by name" {
         let sum = std.hash.crc32(bytes.view_range(4, BLOCK))
         bytes.put_u32_le(0, sum)
         Drive.replace(1, std.bytes.Bytes.into_vec(move bytes))
-        let got = try { come_back(mut a, small())?.close(); Option<Error>.None } catch { Wrong.WontOpen { error } => .Some(error), _ => .None }
+        let got = try { come_back(mut a, small())?.close(); Option<Error>.None } catch { Wrong.WontOpen { error } => .Some(error), e => fail e }
         assert got == .Some(Error.OtherVersion { version: 2 })
     }
 }

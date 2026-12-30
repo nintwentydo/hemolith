@@ -3,7 +3,7 @@
 namespace hemolith.log_check
 
 @derive(Copy, Eq, Show)
-priv enum Broken { BadRoot, WrongRecord { number: u64 }, WrongNumber, BadCommand }
+priv enum Broken { BadRoot, WrongNumber, BadCommand }
 
 priv const PAGE: u64 = 4096
 
@@ -95,13 +95,9 @@ priv fn run(folder: str, number_of_run: u64, savers: u64) needs { std.sys.Fs, st
     defer { let _ = std.sync.Mutex.into_inner(move out) }
     say(out, "open $last")?
     std.tasks.par_for([i for i in 0u64..savers + 1]) { who =>
-        let went = try { if who == savers { keep_switching(folder, log, shared)? } else { keep_saving(log, shared, out, who)? }; "" } catch {
-            std.sys.IoError { path, .. } => "the disk, at $path",
-            Broken.BadRoot | Broken.BadCommand | Broken.WrongNumber | Broken.WrongRecord { .. } => "the program",
-            _ => "the log",
-        }
+        let went: Option<()> = if who == savers { try keep_switching(folder, log, shared) } else { try keep_saving(log, shared, out, who) }
         // Nothing here should ever fail, and `kill.py` counts it as bad if it does.
-        std.sys.Stdio.eprintln("stopped: $went")
+        std.sys.Stdio.eprintln("caller $who stopped, and it was an error: ${went.is_none()}. The log says: ${log.why_stopped()}")
     }
 }
 
@@ -113,7 +109,7 @@ priv fn open_and_read(folder: str, root: Root) -> (hemolith.log.Opening, u32) ne
     (move o, digest)
 }
 
-priv fn come_back(folder: str, mut book: Book) -> hemolith.log.Log needs { std.sys.Fs } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+priv fn come_back(folder: str, mut book: Book) -> hemolith.log.Log needs { std.sys.Fs } fails { std.sys.IoError, hemolith.log.Error } {
     let (o, digest) = open_and_read(folder, book.root)?
     book.digests = [digest]
     o.start() { m => book.root = Root { turn: book.root.turn + 1, mark: m, digest }; write_root(folder, book.root)? }?
@@ -141,7 +137,7 @@ priv fn keep_saving(log: hemolith.log.Log, book: std.sync.Mutex<Book>, out: std.
     }
 }
 
-priv fn keep_switching(folder: str, log: hemolith.log.Log, book: std.sync.Mutex<Book>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+priv fn keep_switching(folder: str, log: hemolith.log.Log, book: std.sync.Mutex<Book>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hemolith.log.Error } {
     let turn: u64 = 0
     while true {
         turn += 1
@@ -177,9 +173,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     let args = std.os.args()
     if args.len() < 2 { std.sys.Stdio.eprintln("usage: log_check create|run|show|save|plain|fill|read FOLDER [NUMBER...]"); return 2 }
     let folder = args[1].clone()
-    let numbers = Vec.new<u64>()
-    for i in 2u64..args.len() { numbers.push(std.num.parse_u64(args[i])?) }
-    while numbers.len() < 4 { numbers.push(0) }
+    let numbers = Vec.filled<u64>(4, 0)
+    for i in 2u64..std.num.min(args.len(), 6) { numbers[i - 2] = std.num.parse_u64(args[i])? }
     provide { std.tasks.PoolTasks } {
         match args[0] {
             "create" => hemolith.log.create(folder, small()) { m => write_root(folder, Root { turn: 1, mark: m, digest: 0 })? }?,

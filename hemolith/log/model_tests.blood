@@ -202,6 +202,7 @@ priv fn write_batch(mut w: World, batch: u8, who: u16, flaw: Flaw) {
 }
 
 /// What reading one generation finds, by the same rules as `walk` and `open`.
+@derive(Copy)
 priv struct MWalk { priv found: u8, priv safe: u8, priv history: u16, priv cut: bool, priv began: u8, priv base: u8, priv previous: u8, priv bad: bool, priv proven: bool }
 
 priv fn m_walk(w: World, generation: u8, history: u16, root: u8, flaw: Flaw) -> MWalk {

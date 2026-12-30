@@ -1,0 +1,143 @@
+# The log
+
+A save goes here first. Once the log says a record is safe, it's still there after a crash or a power cut.
+
+The log knows nothing about tables or graphs. A record is some bytes with a number and a time. The store above it decides what the
+bytes mean, and keeps a small **root** that says which records its data file already holds.
+
+## What it promises
+
+- When `wait` returns, that record and every one before it has been flushed to the disk.
+- After a crash, `open` hands back every safe record that the root doesn't cover, in order. It may also hand back a few newer ones
+  that were still on their way to the disk. Each record is either whole or not there.
+- If the files are damaged, `open` refuses and says where. The limits below say what it can't notice.
+- After a failed write or flush, the log stops and refuses everything until it's opened again. It never tries the flush again,
+  because Linux can say yes the second time without having saved anything.
+- A full disk doesn't stop it. The record is refused with `DiskFull`, and the log carries on.
+
+## How to use it, in order
+
+```blood
+// Once, to make the files. The folder has to exist.
+hemolith.log.create(folder, options) { mark => write_root(mark)? }?
+
+// Each time the store opens. Read every record before `start`.
+let opening = hemolith.log.open(folder, root.mark, options)?
+while opening.next()? is .Some(record) { apply(record) }
+let log = opening.start() { mark => write_root(mark)? }?
+
+// To save something. Many callers can do this at once, and they share flushes.
+let number = log.append(time, bytes)?
+log.wait(number)?
+
+// When things go quiet.
+log.note()?
+
+// When the data file is ready to take over what's in the log.
+let switched = log.switch()?
+log.finish(move switched) { mark => write_root(mark)? }?
+
+log.close()
+```
+
+`write_root` stands for the store's own code, and it has to do two things before it returns:
+
+1. Make sure the data file holds every record up to and including `mark.number`, and flush that.
+2. Write a root with `mark` in it, and flush that too.
+
+If it fails, the log won't let go of the old records. While it runs in `finish`, other callers can keep saving.
+
+Before the store writes over an older root, it should look at `opening.root_proven()`. If that's false, the newest root might only be
+in memory after a flush that failed, so the older one has to stay until another root is safe.
+
+`close` doesn't flush. A record that nobody waited for may be gone.
+
+Only one program can use a folder at a time. The log doesn't check that, so the store has to.
+
+## How it works
+
+There are two files, `log0` and `log1`. Records go into one of them. `switch` sends new records to the other, and once a new root is
+safe, the first can be used again from the start. Each turn at a file is a **generation**, and generation 5 goes in `log1` because 5 is
+odd. Opening always starts a new generation, two on from the root's, so nothing left on the disk can pass for it.
+
+One caller at a time works on the files. While it's flushing, everyone else's records gather in memory, and one of the callers who
+are waiting takes them all in the next flush.
+
+A **note** is a block with no records. It says how much of the log is already safe. Without one, damage to the very last flush looks
+just like a power cut that came before it. `note` costs a write and no flush.
+
+## Space
+
+Each file starts at 16 MB and grows by 16 MB when it's full. It never shrinks. New space is filled with zeros and flushed first,
+because saving into a file that's still growing takes about twice as long. Saves wait while that happens.
+
+2 MB of each file is kept back. `append` won't use it, and `append_freeing` will. So when the disk is full, there's still room for the
+records that free some space, such as deletes. There's also always one block left for a note after each batch.
+
+`used` says how many bytes of the current file are taken. All the sizes are in `Options`.
+
+A record is from 1 byte to 64 MB. It takes 20 bytes more than its own length, and each flush uses at least one 4 KB block.
+
+## The bytes
+
+Everything is little-endian. A file is a row of 4,096-byte blocks, and each has a 64-byte header:
+
+| Bytes | What they are |
+| --- | --- |
+| 0 to 3 | CRC-32 of the rest of the block, the same sum as zlib's |
+| 4 to 7 | The magic number `0x474C4D48`, which is `HMLG` |
+| 8 to 9 | The version, 1 |
+| 10 to 11 | 1 for records, 2 for a note |
+| 12 to 15 | How many bytes of records there are, up to 4,032 |
+| 16 to 23 | The generation |
+| 24 to 31 | Which block of the file this is, from 0 |
+| 32 to 39 | How many blocks of this generation were already flushed when this one was written |
+| 40 to 47 | How many blocks the generation before had |
+| 48 to 55 | The number of the last record before this generation |
+| 56 to 63 | The generation of the newest root that was safe |
+
+The rest is records, one after another. A record is its length (4 bytes), its number (8), its time (8, signed) and then its bytes. One
+can carry on from block to block, and only the last block of a batch has room to spare. The next batch always starts a new block.
+
+A generation ends at the first block that isn't whole or belongs to another one. Every whole block after that still has to make sense,
+and if any block says more was safe than there is, `open` refuses.
+
+## What it can't notice
+
+- **A lost last flush with no note after it.** It looks like a power cut, so those records are gone without an error. Call `note` when
+  things go quiet.
+- **A whole log file replaced by a blank one, or cut short past its last note.** That also looks like a power cut. Keeping the files'
+  sizes in the root would catch the second one.
+- **A disk that says it flushed and didn't.**
+
+## Checks
+
+From the workspace root:
+
+```sh
+blood test hemolith/log --release                                    # everything that needs no real disk
+blood test hemolith/log --engine native --show-output -k "model"     # how many situations the models tried, and the steps that break each mistake
+python3 hemolith/log/checks/mistakes.py FOLDER                       # plants one mistake at a time, and shows which tests notice
+
+blood build hemolith.log_check.main --release -o ./log_check
+python3 hemolith/log/checks/kill.py ./log_check 1600 FOLDER...       # kills a real program, and reads its files without Blood
+python3 hemolith/log/checks/timing.py ./log_check FOLDER...
+```
+
+`FOLDER` is an empty folder on the disk to use. Don't use `/tmp` if it's kept in memory.
+
+| Tests | What they do |
+| --- | --- |
+| `ordinary` | One caller and a good disk |
+| `power` | Cut the power at every write and flush, with 16 different mixes of the unflushed 512-byte pieces landing each time. Then cut it again while it recovers |
+| `errors` | Fail every write, flush and read in turn, and fill the disk at 200 sizes a seed |
+| `damage` | Spoil every block in 20 ways, swap and shorten the files, and open bytes that no log ever wrote |
+| `threads` | Many callers at once on real threads. When `wait` returns, the flushed bytes alone have to hold the record |
+| `model` | Try every order of events in the design, without the code |
+
+What they don't show:
+
+- No real power cut has been tried. The simulated disk lands or loses whole 512-byte pieces, and a real one may do something else.
+- `kill.py` only stops the program. Linux still holds what wasn't flushed, so it can't show a missing flush.
+- The models are written by hand from the design. They can't tell whether the code still matches it.
+- Only Linux has been tried, on ext4 and xfs. Elsewhere the log uses the slower full flush.

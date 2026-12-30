@@ -376,7 +376,7 @@ pub fn Log.switch(log: Log) -> Switch needs { std.sys.Fs } fails { Error } {
 
 /// Ends a switch. `make_safe` has to write a root that holds `mark` and everything `mark` covers, and flush it. Only if that works
 /// can the old file be used again. If it fails, the log stops. Appends and flushes carry on while it runs.
-pub fn Log.finish(log: Log, move switched: Switch, make_safe: Mark -> () from { make_safe } fails E) needs { std.sys.Fs } fails { Error, E } {
+pub fn Log.finish(log: Log, move switched: Switch, make_safe: Mark -> () from { make_safe } fails E) fails { Error, E } {
     let Switch { mark } = move switched
     // A switch from some other log would let go of the wrong file.
     let ours = log.state.with { mut s => s.switching && s.generation == mark.generation && s.base == mark.number }
@@ -392,7 +392,7 @@ pub fn Log.finish(log: Log, move switched: Switch, make_safe: Mark -> () from { 
 
 priv fn is_stopped(log: Log) -> bool { log.state.with { mut s => s.stopped } }
 
-priv fn make_or_stop(log: Log, mark: Mark, make_safe: Mark -> () from { make_safe } fails E) needs { std.sys.Fs } fails { E } {
+priv fn make_or_stop(log: Log, mark: Mark, make_safe: Mark -> () from { make_safe } fails E) fails { E } {
     errdefer stop(log, .None)
     make_safe(mark)?
 }

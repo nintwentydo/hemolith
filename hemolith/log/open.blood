@@ -19,6 +19,7 @@ pub fn create(folder: str, options: Options, make_safe: Mark -> () from { make_s
 }
 
 /// What opening found out about one generation.
+@derive(Copy)
 priv struct Walk {
     priv generation: u64,
     /// How many blocks in a row, from the start of its file, are whole and belong to it.

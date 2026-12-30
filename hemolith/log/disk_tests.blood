@@ -58,7 +58,7 @@ priv shareable service Drive {
     /// Waits until the held flush has begun, then lets it finish.
     fn wait_for_hold()
     fn let_go()
-    fn replace(file: u64, bytes: Vec<u8>)
+    fn replace(file: u64, bytes: [u8])
 }
 
 priv fn stir(n: u64) -> u64 {
@@ -203,8 +203,8 @@ priv layer DriveState(): Drive {
     fn flushed() -> Vec<Vec<u8>> { std.sync.Shared.with_mutex(disk) { mut d => [f.safe.clone() for f in d.files] } }
     fn wait_for_hold() { begun.wait() }
     fn let_go() { gone.count_down() }
-    fn replace(file: u64, bytes: Vec<u8>) {
-        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { there: true, now: bytes.clone(), safe: bytes.clone(), going: Vec.new<Going>() } }
+    fn replace(file: u64, bytes: [u8]) {
+        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { there: true, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>() } }
     }
 }
 
@@ -366,14 +366,19 @@ priv fn reopen(mut a: App, options: Options) -> Log needs { std.sys.Fs } fails {
 /// Lets the disk be full, because the log carries on after that. Any other error ends the app's day.
 priv fn unless_full(r: Result<(), Error>) fails { Error } { if r is .Err(e) && e != Error.DiskFull { fail e } }
 
+/// Adds a record, and sometimes waits for it.
+priv fn one_more(mut a: App, log: Log, seed: u64) needs { std.sys.Fs } fails { Error } {
+    unless_full(try app_adds(mut a, log, SIZES[stir(seed) % 8], false))?
+    if stir(seed) % 3 == 0 { app_waits(mut a, log, a.tried.len())? }
+}
+
 /// Moves to the other file. More records arrive, and some are flushed, while the new root is being written.
 priv fn app_switches(mut a: App, log: Log, seed: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let w = log.switch()?
     a.said = std.num.max(a.said, w.covers())
     log.finish(move w) { m =>
         for i in 0u64..stir(seed) % 4 {
-            let more = try { unless_full(try app_adds(mut a, log, SIZES[stir(seed + i) % 8], false))?; if stir(seed + i) % 3 == 0 { app_waits(mut a, log, a.tried.len())? }; true } catch { _ => false }
-            if !more { fail broken("a record during a switch") }
+            if (try one_more(mut a, log, seed + i)).is_err() { fail broken("a record during a switch") }
         }
         app_root(a, m)?
     }?
@@ -403,5 +408,16 @@ priv fn day(mut a: App, log: Log, seed: u64, steps: u64) needs { std.sys.Fs } fa
 priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs } fails { Wrong } {
     let log = try { reopen(mut a, options)? } catch { Wrong.DiskError => return false, e => fail e }
     defer log.close()
-    try { day(mut a, log, seed, steps)?; true } catch { _ => false }
+    let went: Option<()> = try day(mut a, log, seed, steps)
+    went.is_some()
 }
+
+/// A new folder and a day in it, with nothing going wrong.
+priv fn first_day(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs, Drive } fails { std.sys.IoError, Wrong } {
+    new_folder(options)?
+    Drive.set_faults(Faults {})
+    live(mut a, options, seed, steps)?
+}
+
+/// Whether everything's there, without starting the log.
+priv fn comes_back(mut a: App) needs { std.sys.Fs } fails { Wrong } { come_back(mut a, small())?.close() }
