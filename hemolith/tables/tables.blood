@@ -71,7 +71,7 @@ impl Show for Error {
 }
 
 /// An open database. Many threads can share it, each with a session of its own.
-pub linear struct Database {
+pub struct Database {
     priv store: hemolith.store.Store,
     priv id: std.Uuid,
     /// Made afresh by each `open`, so that nothing mixes up two copies of a database. See `StructureId`.
@@ -216,6 +216,14 @@ pub fn Session.close(move s: Session) needs { std.sys.Fs } {
 
 /// Moves what's safe in the log into the data file. It happens by itself when it's due, so nobody has to call this.
 pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.tidy() catch { e => fail store_error(e) } }
+
+/// Looks after the database, so that writes don't have to stop and do it. A server calls this about ten times a second, from a thread and
+/// a session of its own. It moves the log into the data file if that's due.
+///
+/// If not, it leaves a note in the log that everything so far is safe. **Without those notes, damage to the last few saves looks just
+/// like a power cut, and they'd vanish without an error.** If nobody calls this, writes still tidy up by themselves, but only that and
+/// closing the database leave a note.
+pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.upkeep() catch { e => fail store_error(e) } }
 
 /// The newest moment that's safe on the disk. This never waits for a write.
 pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } fails { Error } {
