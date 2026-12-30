@@ -1,0 +1,61 @@
+namespace hemolith.query
+
+// The deepest requests, read and printed on a small stack. If one needs more, the test crashes.
+
+/// A quarter of the 8 MiB that Blood gives a thread unless it's told otherwise.
+priv const SMALL_STACK: u64 = 2_097_152
+
+/// Requests as deep as the limit allows, in each way there is to nest.
+priv fn deepest() -> Vec<str> {
+    let most = MAX_DEPTH - 1
+    let out: Vec<str> = []
+    for unit in ["(", "min(", "- (", "not (", "count(* from T where ", "exists(T where ", "one(T where ", "list(a from T order by ", "list(a from T where a + ", "a and (", "a = (", "a + (a * "] {
+        // Some units add more than one level or bracket each, so find how many fit.
+        let fit: u64 = 0
+        for count in 1..most + 2 {
+            let text = "select ${times(unit, count)}a${closing(unit, count)} from T"
+            if (try hemolith.query.parse(text)) is .Ok(_) { fit = count }
+        }
+        assert fit >= most / 3
+        out.push("select ${times(unit, fit)}a${closing(unit, fit)} from T")
+        // One more is refused, on the same small stack.
+        out.push("select ${times(unit, most * 4)}")
+    }
+    out
+}
+
+priv fn closing(unit: str, count: u64) -> str {
+    let opened: u64 = 0
+    for i in 0..unit.len() { if unit.byte(i) == '(' { opened += 1 } }
+    times(")", opened * count)
+}
+
+test "limits: the deepest request fits in a small stack" {
+    provide { std.sys.Threads.Live, std.sys.SystemEnv } {
+        // Set this to find out how much is needed.
+        let stack = std.num.parse_u64(std.sys.Env.var("HEMOLITH_QUERY_STACK") ?? "") catch { _ => SMALL_STACK }
+        let texts = deepest()
+        let good = texts.len() / 2
+        let options = std.sys.Thread.Options { stack_bytes: .Some(stack) }
+        let work = std.sys.Thread.spawn(texts, options, { move texts =>
+            let read: u64 = 0
+            for text in texts {
+                if (try hemolith.query.parse(text)) is .Ok(request) {
+                    if round_trips(request) && request.heading_length() > 0 { read += 1 }
+                }
+            }
+            read
+        })
+        let .Ok(thread) = work else {
+            assert false
+            return
+        }
+        assert std.sys.Thread.join(move thread) == good
+    }
+}
+
+/// Printing a heading goes as deep as printing the request.
+priv fn Request.heading_length(r: Request) -> u64 {
+    if r.statements[0] is .Select(select) { return r.heading(select.columns[0]).len() }
+    0
+}

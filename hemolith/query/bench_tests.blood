@@ -1,0 +1,52 @@
+namespace hemolith.query
+
+// `blood bench hemolith/query` times these. They're ordinary requests, not extreme ones.
+
+priv const SHORT_READ: str = "select name from Warehouse where name = $$name"
+
+priv const ROUTES: str = "select list(number from edges) as shipments, sum(cost from edges) as cost from paths(Shipment, 2) where start.name = 'A' and end.name = 'D' order by first.number"
+
+priv const INSERT: str = "insert into Shipment set number = $$number, origin = $$origin, destination = $$destination, cost = 120, weight = 7, notes = 'Handle with care'"
+
+priv const CREATE: str = "create table Shipment (number int unique, origin references Warehouse inverse departures, destination references Warehouse inverse arrivals, cost int check (cost >= 0), weight int optional, status enum ('open', 'sent', 'lost') default 'open', placed timestamp default now(), from origin to destination)"
+
+priv fn parse_over_and_over(mut b: std.perf.Bencher, text: str) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        match try hemolith.query.parse(text) {
+            .Ok(request) => { total += request.expr_count() },
+            .Err(_) => return 0,
+        }
+    }
+    total
+}
+
+priv fn print_over_and_over(mut b: std.perf.Bencher, text: str) -> u64 {
+    let request = hemolith.query.parse(text) catch { _ => return 0 }
+    let total: u64 = 0
+    while b.step() { total = total.wrapping_add(print(request).len()) }
+    total
+}
+
+pub fn bench_parse_short_read(mut b: std.perf.Bencher) -> u64 { parse_over_and_over(mut b, SHORT_READ) }
+pub fn bench_parse_routes(mut b: std.perf.Bencher) -> u64 { parse_over_and_over(mut b, ROUTES) }
+pub fn bench_parse_insert(mut b: std.perf.Bencher) -> u64 { parse_over_and_over(mut b, INSERT) }
+pub fn bench_parse_create(mut b: std.perf.Bencher) -> u64 { parse_over_and_over(mut b, CREATE) }
+pub fn bench_print_routes(mut b: std.perf.Bencher) -> u64 { print_over_and_over(mut b, ROUTES) }
+
+/// How many times parsing asks for memory. Asking again is the main thing that would make it slow.
+priv fn allocations(text: str) -> u64 {
+    let before = std.perf.heap_allocs()
+    let read = try hemolith.query.parse(text)
+    let after = std.perf.heap_allocs()
+    assert read is .Ok(_)
+    after - before
+}
+
+test "speed: ordinary requests ask for memory only a few times" {
+    let _ = dbg("${allocations(SHORT_READ)} ${allocations(ROUTES)} ${allocations(INSERT)} ${allocations(CREATE)}")
+    assert allocations(SHORT_READ) <= 8
+    assert allocations(ROUTES) <= 18
+    assert allocations(INSERT) <= 12
+    assert allocations(CREATE) <= 22
+}

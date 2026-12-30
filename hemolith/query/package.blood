@@ -1,6 +1,7 @@
 Package {
     name: "hemolith.query"
     caps: []
-    // The tests read the case files in compare/, and where to find a bigger set of them.
-    test_caps: [.Fs, .Env]
+    // The tests read the case files and where to find a bigger set of them, and run the deepest
+    // requests in a thread with a small stack.
+    test_caps: [.Fs, .Env, .Scheduler]
 }
