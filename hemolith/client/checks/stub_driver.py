@@ -50,8 +50,8 @@ AGAIN = {408, 502, 503, 504}
 
 
 def unsure_after(e):
-    """Whether a write may have happened, going by this refusal alone. A refusal without the mark isn't sure."""
-    return e.error.get("maybe_done") is not False or e.code == "write_id_reused"
+    """Whether a write may have happened, going by this refusal alone. A refusal without the mark isn't sure, and neither is a 500."""
+    return e.error.get("maybe_done") is not False or e.code == "write_id_reused" or e.status == 500
 
 
 # What some of the mistakes do to each value.
@@ -75,6 +75,8 @@ class Stub:
         self.port, self.user, self.password, self.mistake = int(port), user, password, mistake
         self.settings = {"tries": 6, "total_ms": 60_000, "first_wait_ms": 50, "longest_wait_ms": 2_000, "threads": 1,
                          "time_limit_ms": 30_000, "extra_wait_ms": 5_000} | settings
+        if self.settings["total_ms"] < self.settings["time_limit_ms"] + self.settings["extra_wait_ms"]:
+            raise SystemExit("total_ms is too short for one try. It has to be at least time_limit_ms and extra_wait_ms together.")
         self.lock, self.idle = threading.Lock(), []
 
     def client(self):
@@ -170,6 +172,8 @@ class Stub:
                 if self.mistake != "short_answer":
                     raise
                 reading.changed = 0
+        if do in ("read", "read_each") and reading.columns is None:
+            raise Unsure("bad_answer", "This was a read, and the answer is to a change")
         if self.mistake in CHANGES:
             rows = [tuple(CHANGES[self.mistake](v) for v in row) for row in rows]
         return typed.Whole(reading.columns, rows if reading.columns is not None else None, reading.changed)

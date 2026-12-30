@@ -388,7 +388,9 @@ class Bench:
 STAY = [(400, "syntax"), (401, "bad_login"), (403, "not_allowed"), (404, "unknown_database"), (409, "unique_clash"), (413, "too_big"), (422, "work_limit")]
 MAYBE = {"maybe_done": True}
 UNSURE = [(409, "write_id_too_old", MAYBE), (409, "write_id_reused", {}), (500, "damaged_reply", MAYBE), (500, "saved_without_answer", MAYBE), (500, "flush_failed", MAYBE),
-          (409, "no_marks", {"settled": None, "maybe_done": None})]
+          (409, "no_marks", {"settled": None, "maybe_done": None}),
+          # A 500 means that something broke, so it can't be sure of anything, whatever its marks say.
+          (500, "not_done", {}), (500, "never_done", {"settled": True})]
 QUICK = [CLOSED, Fault("cut_reply", 0, reset=True), Fault("cut_reply", 60), Fault("cut_reply", -1), Fault("cut_request", 100), Fault("cut_request", -1),
          Fault("old"), Fault("old", reaches=True), Fault("short", 40), Fault("short", -1), Fault("page", page=BAD_GATEWAY), Fault("page", page=GATEWAY_TIMEOUT, reaches=True),
          Fault("page", page=BROKEN_PAGE, reaches=True), Fault("page", page=WRONG_PAGE), Fault("page", page=EMPTY, reaches=True), Fault("page", page=RUBBISH),

@@ -17,6 +17,7 @@ import random
 import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -252,6 +253,7 @@ class Case:
     cut: bool = False       # Close the connection after it.
     named: bool = True
     says: str = ""          # What the message has to have in it.
+    code: str = ""          # What the Blood client has to call it, after one try, because another can't help.
 
 
 def reply(body, status=200, *headers):
@@ -335,7 +337,7 @@ def cases():
     for kind, text in BAD:
         yield Case(f"{kind} {text}", reply(one_value(kind, text)))
     for kind in ("money", "vector(3)", "list(int, money)"):
-        yield Case(f"a type from later, {kind}", reply(one_value(kind, "null")), says=kind)
+        yield Case(f"a type from later, {kind}", reply(one_value(kind, "null")), says=kind, code="unknown_column_type")
     for i in range(1, len(SMALL) + 1):
         yield Case(f"chunks of {i}", chunked(SMALL, i), SMALL_READ, pieces=i % 7 + 1 if i < 20 else 0)
     whole = chunked(SMALL, 50)
@@ -357,7 +359,8 @@ def cases():
     yield Case("one byte at a time", chunked(SMALL, 9), SMALL_READ, pieces=1)
     yield Case("escapes for everything", reply(escaped(SMALL)), SMALL_READ)
     yield Case("spaces between everything", reply(spaced(SMALL)), SMALL_READ)
-    yield Case("only a change", reply(CHANGE), typed.Whole(None, None, 3))
+    # The driver sends this as a read, so a change can't be the answer. The Python client doesn't know what it's asking.
+    yield Case("only a change", reply(CHANGE), typed.Whole(None, None, 3), code="bad_answer")
     none = SMALL.replace('[1,"12.50"],[2,null]', "")
     yield Case("no rows", reply(none), typed.Whole(SMALL_READ.columns, [], 0))
     unknown = '"new":{"complete":false,"rows":[[1]],"a":"\\"}"}'
@@ -487,7 +490,7 @@ def check_odd_answers(command, folder, only):
     """Each odd reply goes to both clients, as one read and as a read by the row."""
     listed = list(cases())
     server = OddServer(listed)
-    both = Both(server.port, "x", command, folder, total_ms=20_000, threads=1)
+    both = Both(server.port, "x", command, folder, total_ms=20_000, time_limit_ms=15_000, extra_wait_ms=2_000, threads=1)
     unclear = []
     for i, case in enumerate(listed):
         if only and only not in case.name:
@@ -499,17 +502,34 @@ def check_odd_answers(command, folder, only):
         took = []
         for who, one_found in zip(("Python", "Blood", "Blood by the row"), found):
             both.count[f"odd replies ({who})"] += 1
-            right = matches(one_found, want)
+            expected = None if case.code and who != "Python" else want
+            right = matches(one_found, expected)
             took.append(right)
             if right and case.says not in str(getattr(one_found, "message", one_found)):
                 both.fail(f"{who}: {case.name!r} should say {case.says!r}, and it says {str(one_found)[:400]}")
+            if right and case.code and who != "Python" and command[:2] != STUB and (one_found.code, one_found.tries) != (case.code, 1):
+                both.fail(f"{who}: {case.name!r} should be {case.code} after one try, and it gave {str(one_found)[:400]}")
             if not right and not (either and matches(one_found, None)):
-                shown = want if isinstance(want, str) else "an answer" if want else "no answer"
+                shown = expected if isinstance(expected, str) else "an answer" if expected else "no answer"
                 both.fail(f"{who}: {case.name!r} should give {shown}, and it gave {str(one_found)[:400]}")
         if either:
             unclear.append((case.name, took))
     both.close()
     return both, unclear
+
+
+def check_short_total(both, command, folder):
+    """A total time that one try doesn't fit in has to be refused when the driver starts, by name."""
+    driver = Driver(command, "127.0.0.1:1", "ann", "x", folder, total_ms=700)
+    try:
+        code = driver.process.wait(60)
+    except subprocess.TimeoutExpired:
+        code = 0
+    why = driver.why()
+    driver.close()
+    both.count["settings that can't work"] += 1
+    if not code or "total_ms" not in why:
+        both.fail(f"The driver should refuse total_ms=700, and it gave {why[:300]}")
 
 
 def check(stand_in, command, folder, only=None, seed=1):
@@ -521,6 +541,7 @@ def check(stand_in, command, folder, only=None, seed=1):
             if only != "shapes":
                 check_values(both, random.Random(seed))
                 check_lossy_json(both)
+                check_short_total(both, command, folder)
             if only != "values":
                 check_shapes(both, random.Random(seed))
             both.close()
