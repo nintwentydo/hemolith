@@ -1,6 +1,15 @@
 /// Pages whose every word can be checked, and a check that the cache's own lists agree with each other.
 namespace hemolith.cache
 
+/// Holds nobody up, and breaks one rule.
+@derive(Copy)
+struct Broken { rule: Rule }
+
+impl Steps for Broken {
+    @inline(always) fn at(_s: Self, _step: Step) {}
+    @inline(always) fn skips(s: Self, rule: Rule) -> bool { s.rule == rule }
+}
+
 @overflow(wrap)
 priv fn mix(n: u64) -> u64 {
     let x = n + 0x9E3779B97F4A7C15

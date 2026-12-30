@@ -40,3 +40,25 @@ test "a page is found once it's put, and gone once it's forgotten" {
         assert audit(c) == ""
     }
 }
+
+/// Puts a page in each of two caches, and hands the first one the other's ticket. Returns whether it was taken, and how
+/// many pages the first still has to save.
+priv fn mix_up(broken: Rule) -> (bool, u64) fails { Error, std.NotFound } {
+    let one = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move one)
+    let two = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move two)
+    let page = page_words(7, 1)?
+    // The same page and the same count of puts, so only the cache is different.
+    let own = one.put(at(7, 1), page.as_view())?
+    let other = two.put(at(7, 1), page.as_view())?
+    let taken = one.written(other)
+    let left = one.stats().unwritten
+    let _ = one.written(own)
+    (taken, left)
+}
+
+test "a ticket from another cache does nothing" {
+    assert mix_up(.None)? == (false, 1u64)
+    assert mix_up(.MatchCache)? == (true, 0u64)
+}

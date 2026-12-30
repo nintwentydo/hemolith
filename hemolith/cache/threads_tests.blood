@@ -97,7 +97,7 @@ fn Store.read<S: Steps + std.Shareable>(s: Store, r: Reader<S>, who: u64, own: [
     true
 }
 
-/// Reads until the writer has finished. `seat` may be shared with another thread, and is only replaced if it isn't.
+/// Reads until the writer has finished, through a seat of its own.
 fn Store.reader<S: Steps + std.Shareable>(s: Store, c: Cache<S>, me: u64, file: view std.os.Fd) fails { Error } {
     let own = zeros(hemolith.pages.WORDS)
     let inner = zeros(hemolith.pages.WORDS)
@@ -193,12 +193,15 @@ fn Store.writer<S: Steps + std.Shareable>(s: Store, c: Cache<S>, ms: u64) {
     s.stop.store(true, .SeqCst)
 }
 
-/// Runs readers and a writer together. Returns how many reads were wrong, and how many there were.
-priv fn crowd(frames: u64, readers: u64, broken: Rule, twins: bool, by_the_rule: bool, ms: u64) -> (u64, u64)
+/// Runs readers and a writer together. Returns how many times each fault turned up, and how many reads there were.
+priv fn crowd(frames: u64, most_readers: u64, broken: Rule, twins: bool, by_the_rule: bool, ms: u64) -> (Vec<u64>, u64)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, Error } {
     std.sys.Fs.write("/data", Vec.new<u8>())?
     let file = std.sys.Fs.open("/data", .Read)?
     defer std.sys.Fs.close_quiet(move file)
+    // Everybody has to run at once, or the readers would wait for a writer that never starts.
+    if std.tasks.Tasks.width() < 2 { fail .NoSeats }
+    let readers = std.num.min(most_readers, std.tasks.Tasks.width() - 1)
     let s = Store.new(twins, by_the_rule, readers)
     for i in 0u64..PEOPLE { s.home[i].store(256 + i, .Relaxed); s.file[i].store(1, .Relaxed) }
     let c = Cache.with_steps(Jitter { broken, salt: std.sync.Atomic.new<u64>(1) }, small(frames, readers))?
@@ -211,67 +214,58 @@ priv fn crowd(frames: u64, readers: u64, broken: Rule, twins: bool, by_the_rule:
     }
     let wrong = audit(c)
     if wrong != "" { s.fault(.Lists) }
-    let bad: u64 = 0
-    for i in 0u64..FAULTS { bad += s.faults[i].load(.Relaxed) }
+    let faults = [s.faults[i].load(.Relaxed) for i in 0u64..FAULTS]
     let looks = s.looks.load(.Relaxed)
     let st = c.stats()
-    std.sys.Stdio.write_out("$broken, $frames frames${if twins != by_the_rule { ", some set aside" } else { "" }}, $readers readers, ${if by_the_rule { "by the rule" } else { "too soon" }}, ${if twins { "same" } else { "real" }} checksums: $looks reads, ${s.failed.load(.Relaxed)} failed, ${s.writes.load(.Relaxed)} writes, ${st.dropped} dropped, ${st.twice} read twice, wrong ${[s.faults[i].load(.Relaxed) for i in 0u64..FAULTS]} $wrong\n")?
-    (bad, looks)
+    std.sys.Stdio.write_out("$broken, $frames frames${if twins != by_the_rule { ", some set aside" } else { "" }}, $readers readers, ${if by_the_rule { "by the rule" } else { "too soon" }}, ${if twins { "same" } else { "real" }} checksums: $looks reads, ${s.failed.load(.Relaxed)} failed, ${s.writes.load(.Relaxed)} writes, ${st.dropped} dropped, ${st.twice} read twice, wrong $faults $wrong\n")?
+    (faults, looks)
 }
 
 test "real threads never see a wrong page: 2 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
     for twins in [true, false] { for by_the_rule in [true, false] {
-        let (bad, looks) = crowd(2, 7, .None, twins, by_the_rule, 400)?
-        assert bad == 0 && looks > 100
+        let (faults, looks) = crowd(2, 7, .None, twins, by_the_rule, 400)?
+        assert faults == Vec.filled<u64>(FAULTS, 0) && looks > 100
     } }
 } }
 
 test "real threads never see a wrong page: 3 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
     for twins in [true, false] { for by_the_rule in [true, false] {
-        let (bad, looks) = crowd(3, 7, .None, twins, by_the_rule, 400)?
-        assert bad == 0 && looks > 100
+        let (faults, looks) = crowd(3, 7, .None, twins, by_the_rule, 400)?
+        assert faults == Vec.filled<u64>(FAULTS, 0) && looks > 100
     } }
 } }
 
 test "real threads never see a wrong page: 5 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
     for twins in [true, false] { for by_the_rule in [true, false] {
-        let (bad, looks) = crowd(5, 7, .None, twins, by_the_rule, 400)?
-        assert bad == 0 && looks > 100
+        let (faults, looks) = crowd(5, 7, .None, twins, by_the_rule, 400)?
+        assert faults == Vec.filled<u64>(FAULTS, 0) && looks > 100
     } }
 } }
 
 test "real threads never see a wrong page: 8 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
     for twins in [true, false] { for by_the_rule in [true, false] {
-        let (bad, looks) = crowd(8, 7, .None, twins, by_the_rule, 400)?
-        assert bad == 0 && looks > 100
+        let (faults, looks) = crowd(8, 7, .None, twins, by_the_rule, 400)?
+        assert faults == Vec.filled<u64>(FAULTS, 0) && looks > 100
     } }
 } }
 
-/// Plants a mistake and runs it for up to `tries` rounds of half a second, until somebody notices.
+/// Plants a mistake and runs rounds of half a second, until this fault turns up or `ROUNDS` have gone by.
 ///
-/// `ConfirmNo` isn't here. It needs a chain to change under a reader at just the wrong moment, and 1.5 million reads never
-/// did it. `orders_tests.blood` finds it every time.
-priv fn noticed(broken: Rule, frames: u64, readers: u64, by_the_rule: bool, tries: u64) -> bool
+/// Only for mistakes that go wrong many times in every round, so that a busy machine can't hide one. The rest would only
+/// be found by luck here. `gap_tests.blood` or `orders_tests.blood` finds them every time.
+priv fn noticed(broken: Rule, frames: u64, by_the_rule: bool, fault: Fault) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, Error } {
-    for _ in 0u64..tries {
-        let (bad, _) = crowd(frames, readers, broken, true, by_the_rule, 500)?
-        if bad > 0 { return true }
+    for _ in 0u64..ROUNDS {
+        let (faults, _) = crowd(frames, 7, broken, true, by_the_rule, 500)?
+        if faults[fault.number()] > 0 { return true }
     }
     false
 }
 
-test "real threads notice a planted mistake: CheckAfterAnnounce" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.CheckAfterAnnounce, 3, 7, true, 6)? } }
+priv const ROUNDS: u64 = 20
 
-test "real threads notice a planted mistake: AnnounceInOrder" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.AnnounceInOrder, 2, 7, true, 6)? } }
+test "real threads notice a planted mistake: ReadSeats" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.ReadSeats, 3, true, .Mixed)? } }
 
-test "real threads notice a planted mistake: AnnounceApart" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.AnnounceApart, 4, 7, true, 6)? } }
+test "real threads notice a planted mistake: FillFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.FillFirst, 3, true, .Mixed)? } }
 
-test "real threads notice a planted mistake: ReadSeats" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.ReadSeats, 3, 7, true, 6)? } }
-
-test "real threads notice a planted mistake: TakeOutFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.TakeOutFirst, 3, 7, true, 6)? } }
-
-test "real threads notice a planted mistake: FillFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.FillFirst, 3, 7, true, 6)? } }
-
-test "real threads notice a planted mistake: RefuseLateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.RefuseLateKeep, 3, 7, false, 6)? } }
-
-test "real threads notice a planted mistake: OneCopy" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.OneCopy, 4, 7, false, 6)? } }
+test "real threads notice a planted mistake: RefuseLateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.RefuseLateKeep, 3, false, .Old)? } }

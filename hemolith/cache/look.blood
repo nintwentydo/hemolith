@@ -22,7 +22,7 @@ impl<S: Steps + std.Shareable> hemolith.pages.PageReader for Reader<S> {
     @inline
     fn look(r: Self, at: hemolith.pages.PageRef, f: hemolith.pages.PageView -> ()) -> bool {
         let want = pack(at)
-        if want == EMPTY && !r.cache.steps.skips(.EmptyIsNothing) { return false }
+        if at.page == NO_PAGE && !r.cache.steps.skips(.EmptyIsNothing) { return false }
         let hold = r.cache.grab(r.seat, want)
         if hold.frame == NONE { return false }
         // Never `None`: every frame is a page long.
@@ -66,8 +66,8 @@ fn Cache.walk<S: Steps>(c: Cache<S>, want: u64) -> u32 {
 @inline
 fn Cache.enter<S: Steps>(c: Cache<S>, seat: u64, f: u32, want: u64) -> Hold {
     c.steps.at(.Announcing)
-    let i = if c.steps.skips(.AnnounceInOrder) { c.seats[seat].announce_over(f, .Release) }
-        else if c.steps.skips(.AnnounceApart) { c.seats[seat].announce_over(f, .SeqCst) }
+    let i = if c.steps.skips(.AnnounceInOrder) { c.seats[seat].announce_late(f) }
+        else if c.steps.skips(.AnnounceApart) { c.seats[seat].announce_over(f) }
         else { c.seats[seat].announce(f) }
     if i == WORDS_EACH { return NOTHING }
     c.steps.at(.Announced)

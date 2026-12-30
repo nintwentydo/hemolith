@@ -150,3 +150,62 @@ test "any 8 KB at all can be put, looked at and followed without a trap" (seed: 
         }
     }
 }
+
+/// Two pages are forgotten, the first of them while somebody is looking at it, and every other frame is full of pages that
+/// can't be dropped. Returns what `put` says then. With `pinned`, the look has no word in its seat.
+priv fn room_behind(broken: Rule, pinned: bool, file: view std.os.Fd) -> Option<Error> fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    for p in [1u32, 2] { let _ = c.written(c.put(at(p, 1), page.as_view())?) }
+    // There's no such frame, so this only uses up the words.
+    let words = [c.seats[0].announce(1000) for _ in 0u64..if pinned { WORDS_EACH } else { 0 }]
+    let got: Option<Error> = .None
+    let _ = seat.reader(file).look(at(1, 1)) { _ =>
+        c.forget(1)
+        c.forget(2)
+        for p in [3u32, 4] { let _ = try c.put(at(p, 1), page.as_view()) }
+        got = (try c.put(at(5, 1), page.as_view())).err()
+    }
+    for i in words { c.seats[0].finish(i) }
+    if audit(c) != "" { return .Some(Error.NoSeats) }
+    got
+}
+
+test "a retired frame that's still in use doesn't stop the next one from being used" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for pinned in [false, true] { assert room_behind(.None, pinned, file)? == .None }
+        assert room_behind(.TryAgain, false, file)? == .Some(Error.Busy)
+        assert room_behind(.PassRetired, true, file)? == .Some(Error.Busy)
+    }
+}
+
+test "nobody can look for the last page number, whatever the checksum" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(4, 1))?
+        defer Cache.close(move c)
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        let r = seat.reader(file)
+        let page = page_words(1, 1)?
+        // One read is under way, and these must not look like the end of it.
+        assert !r.look(at(1, 1)) { _ => {} }
+        for sum in [0u32, 1, std.u32.MAX] {
+            assert !r.look(at(NO_PAGE, sum)) { _ => {} }
+            r.keep(at(NO_PAGE, sum), page.as_view())
+        }
+        // The cache turned them away without counting them as misses.
+        assert c.stats().misses == 1 && c.stats().pages == 0
+        r.keep(at(1, 1), page.as_view())
+        assert c.stats().kept == 1
+        assert audit(c) == ""
+    }
+}

@@ -27,7 +27,8 @@ fn Seating.new() -> Seating {
 
 /// Says that a look is using frame `f`, in the first unused word. Returns which word, or `WORDS_EACH` if they're all taken.
 ///
-/// `SeqCst` pairs with `Cache.take`, which takes the page number out, and `Cache.vacate`, which then reads these words.
+/// `SeqCst` pairs with `Cache.take` and `Cache.retire`, which take the page number out, and `Cache.vacate`, which reads
+/// these words after that.
 /// Either `vacate` sees this, or the look's next load sees that the page number has gone. A `Release` store would let the
 /// look's load go first, and then neither would see the other.
 @inline(always)
@@ -42,17 +43,26 @@ fn Seating.announce(s: Seating, f: u32) -> u64 {
     WORDS_EACH
 }
 
-/// Announces the wrong way, for a check: with `order`, and over whatever is in the first word.
-fn Seating.announce_over(s: Seating, f: u32, order: std.sync.Ordering) -> u64 { s.using[0].store(f + 1, order); 0 }
+/// A mistake for a check to find: over whatever is in the first word.
+fn Seating.announce_over(s: Seating, f: u32) -> u64 { s.using[0].store(f + 1, .SeqCst); 0 }
+
+/// A mistake for a check to find: in an unused word, but with a store that the look's next load can overtake. As long as
+/// one thread uses the seat, that's the only thing wrong with it.
+@inline(always)
+fn Seating.announce_late(s: Seating, f: u32) -> u64 {
+    for i in 0u64..WORDS_EACH { if s.using[i].load(.Relaxed) == 0 { s.using[i].store(f + 1, .Release); return i } }
+    WORDS_EACH
+}
 
 /// `Release` pairs with the `SeqCst` load in `Seating.is_using`: a thread that sees the word empty also comes after
 /// everything this look read, so refilling the frame can't change what it saw.
 @inline(always)
 fn Seating.finish(s: Seating, i: u64) { s.using[i].store(0, .Release) }
 
+/// Whether one of the first `words` words says that a look is using frame `f`.
 @inline
-fn Seating.is_using(s: Seating, f: u32) -> bool {
-    for i in 0u64..WORDS_EACH { if s.using[i].load(.SeqCst) == f + 1 { return true } }
+fn Seating.is_using(s: Seating, f: u32, words: u64) -> bool {
+    for i in 0u64..words { if s.using[i].load(.SeqCst) == f + 1 { return true } }
     false
 }
 
@@ -86,7 +96,8 @@ fn Seating.hits(s: Seating) -> u64 { s.hits.load(.Relaxed) }
 /// **After a read fails, close the seat and open another.** `hemolith.pages.read` doesn't tell the cache that a read
 /// failed, so to the cache that read is still going. It might yet turn up with an old page, so from then on the cache
 /// won't keep any page read through this seat that has changed since the read began. Everything stays right, but those
-/// pages come from the file every time.
+/// pages come from the file every time. The room made for the page may also stay empty until the seat closes or keeps
+/// another page.
 pub linear struct Seat<S> { priv cache: view Cache<S>, priv n: u64 }
 
 /// Reads pages of one file through a seat. This is the `hemolith.pages.PageReader` that trees use.

@@ -34,7 +34,7 @@ pub enum Step {
     Dropped { page: u32 },
 }
 
-/// The rules that keep a wrong page from being read. Each has a check that breaks it on purpose.
+/// The rules that keep a wrong page from being read, and room from running out. Each has a check that breaks it on purpose.
 @derive(Copy, Eq, Show, std.Hash)
 pub enum Rule {
     /// Break nothing.
@@ -43,22 +43,30 @@ pub enum Rule {
     AnnounceInOrder,
     AnnounceApart,
     ReadSeats,
+    ReadEveryWord,
     TakeOutFirst,
     CompareChecksum,
     PutHidesTwin,
     ForgetHides,
     RefuseLateKeep,
+    NoteChange,
+    CountReads,
     KeepUnwritten,
     OneCopy,
     HoldUnwritten,
     MatchTicket,
+    MatchCache,
     ConfirmNo,
     FillFirst,
     ClearAnnounce,
     ReuseRetired,
+    ReuseUsed,
+    PassRetired,
+    TryAgain,
     PutItBack,
     CountSeats,
     MindPins,
+    MindRetiredPins,
     VacateSpare,
     ReturnSpare,
     EmptyIsNothing,

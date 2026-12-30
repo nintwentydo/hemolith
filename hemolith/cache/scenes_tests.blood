@@ -35,6 +35,8 @@ struct World {
     /// The version of each page in the file, and the newest that `put` has finished with. 0 is none.
     file: Vec<std.sync.Atomic<u64>>,
     newest: Vec<std.sync.Atomic<u64>>,
+    /// Only for `LateForget`: 1 once the reader has missed the page, and 2 if that was before the writer forgot it.
+    early: std.sync.Atomic<u64>,
     faults: Vec<std.sync.Atomic<u64>>,
 }
 
@@ -56,12 +58,14 @@ fn World.new(frames: u64, twins: bool) -> World fails { std.NotFound } {
     World {
         numbers, pages, twins, file: [std.sync.Atomic.new<u64>(0) for _ in 0u64..NAMES],
         newest: [std.sync.Atomic.new<u64>(0) for _ in 0u64..NAMES], faults: [std.sync.Atomic.new<u64>(0) for _ in 0u64..FAULTS],
+        early: std.sync.Atomic.new<u64>(0),
     }
 }
 
 fn World.reset(w: World) {
     for i in 0u64..NAMES { w.file[i].store(0, .Relaxed); w.newest[i].store(0, .Relaxed) }
     for i in 0u64..FAULTS { w.faults[i].store(0, .Relaxed) }
+    w.early.store(0, .Relaxed)
 }
 
 fn World.fault(w: World, f: Fault) { w.faults[f.number()].store(1, .Relaxed) }
@@ -163,17 +167,23 @@ enum Scene {
     Pinned,
     /// Another thread misses a page, and is given the frame that a reader is looking at.
     Spare,
+    /// One reader looks at three pages at once, and the writer needs a frame.
+    Deep,
+    /// The writer replaces a page while a pinned look is reading it, then needs more frames.
+    PinnedGone,
+    /// A reader has missed a page and is reading the file while that page is forgotten.
+    LateForget,
 }
 
-fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .Again => 3, .Unsaved => 4, _ => 2 } }
+fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .PinnedGone | .Again | .Deep => 3, .Unsaved => 4, _ => 2 } }
 fn Scene.threads(s: Scene) -> u64 { match s { .Reuse | .Shared => 3, _ => 2 } }
 
 fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
     match s {
-        .Reuse | .Nested | .Shared | .Empty | .Newcomer | .Pinned => { w.save(c, 0, 1); w.save(c, 1, 1) },
-        .Again => { w.save(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
+        .Reuse | .Nested | .Shared | .Empty | .Newcomer | .Pinned | .PinnedGone => { w.save(c, 0, 1); w.save(c, 1, 1) },
+        .Again | .Deep => { w.save(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
         .Replace | .Forget => w.save(c, 0, 1),
-        .LateKeep | .KeepOver | .TwoKeeps => { w.file[0].store(1, .Relaxed); w.newest[0].store(1, .Relaxed) },
+        .LateKeep | .KeepOver | .TwoKeeps | .LateForget => { w.file[0].store(1, .Relaxed); w.newest[0].store(1, .Relaxed) },
         .Unsaved => { let _ = w.put(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
         .OldTicket => {},
         .Spare => { w.save(c, 0, 1); w.save(c, 1, 1); w.file[2].store(1, .Relaxed); w.newest[2].store(1, .Relaxed) },
@@ -187,15 +197,20 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
             .Reuse | .Shared => w.read(r, me - 1) {},
             .Nested => w.read(r, 0) { w.read(r, 1) {} },
             .Again => w.read(r, 0) { w.read(r, 0) {} },
+            .Deep => w.read(r, 0) { w.read(r, 1) { w.read(r, 2) {} } },
             .Newcomer => match try c.open_seat() {
                 .Ok(seat) => { w.read(seat.reader(r.file), 0) {}; Seat.close(move seat) },
                 .Err(_) => w.fault(.Stuck),
             },
-            .Pinned => {
+            .Pinned | .PinnedGone => {
                 // There's no such frame, so this only uses up the words.
                 let words = [c.seats[r.seat].announce(1000) for _ in 0u64..WORDS_EACH]
                 w.read(r, 0) {}
                 for i in words { c.seats[r.seat].finish(i) }
+            },
+            .LateForget => {
+                let found = r.look(w.ref_of(0, 1)) { _ => {} }
+                if !found { w.early.store(1, .SeqCst); r.keep(w.ref_of(0, 1), w.page(0, 1)) }
             },
             .Empty => {
                 let any = false
@@ -213,11 +228,16 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
         return
     }
     match s {
-        .Reuse | .Nested | .Shared | .Empty | .Unsaved | .Newcomer => { w.save(c, 3, 1); w.save(c, 4, 1) },
-        .Again => w.save(c, 3, 1),
-        .Replace | .LateKeep | .Pinned => { w.save(c, 0, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
+        .Reuse | .Nested | .Shared | .Empty | .Unsaved | .Newcomer | .Pinned => { w.save(c, 3, 1); w.save(c, 4, 1) },
+        .Again | .Deep => w.save(c, 3, 1),
+        .Replace | .LateKeep | .PinnedGone => { w.save(c, 0, 2); w.save(c, 3, 1); w.save(c, 4, 1) },
         .KeepOver => { let _ = w.put(c, 0, 2) },
         .TwoKeeps => w.read(r, 0) {},
+        .LateForget => {
+            if w.early.load(.SeqCst) == 1 { w.early.store(2, .SeqCst) }
+            c.forget(w.numbers[0])
+            w.newest[0].store(0, .SeqCst)
+        },
         .Spare => w.read(r, 2) {},
         .OldTicket => {
             let one = w.put(c, 0, 1)
@@ -271,8 +291,16 @@ priv fn one_order(s: Scene, w: World, c: Cache<Turns>, file: view std.os.Fd, mut
     if c.steps.is_stuck() { w.fault(.Stuck) }
     let wrong = audit(c)
     if wrong != "" { w.fault(.Lists); tally.wrong = wrong }
-    // Now that it's quiet, every page that was ever put has to be there in its newest version.
-    for name in 0u64..NAMES { if w.newest[name].load(.Relaxed) > 0 { w.read(readers[0], name) {} } }
+    // Now that it's quiet, every page has to be there in its newest version, and those that were freed must be gone. A
+    // page can only be back if a read of it began after it was freed.
+    for name in 0u64..NAMES {
+        if w.newest[name].load(.Relaxed) > 0 { w.read(readers[0], name) {}; continue }
+        if s == .LateForget && w.early.load(.Relaxed) != 2 { continue }
+        for version in 1u64..VERSIONS {
+            let found = readers[0].look(w.ref_of(name, version)) { _ => {} }
+            if found { w.fault(.Old) }
+        }
+    }
 }
 
 /// Runs a scene in every order with up to `most` forced switches, and checks each one.

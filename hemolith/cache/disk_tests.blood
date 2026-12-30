@@ -140,3 +140,32 @@ test "after a failed read, a seat won't keep a page that changed since, and a ne
         assert audit(c) == ""
     }
 }
+
+/// Three reads are under way on one seat when the first page is freed. Returns whether the old page can be found after the
+/// last of them is over.
+priv fn late_of_three(broken: Rule, file: view std.os.Fd) -> bool fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Broken { rule: broken }, small(8, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let r = seat.reader(file)
+    let old = page_words(1, 1)?
+    let _ = r.look(at(1, 1)) { _ => {} }
+    let _ = r.look(at(2, 1)) { _ => {} }
+    r.keep(at(2, 1), old.as_view())
+    c.forget(1)
+    // If the cache lost count, it would think that this is the only read, and that it began after page 1 was freed.
+    let _ = r.look(at(3, 1)) { _ => {} }
+    r.keep(at(1, 1), old.as_view())
+    r.look(at(1, 1)) { _ => {} }
+}
+
+test "a page that was freed isn't kept, however many reads its seat has under way" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert !late_of_three(.None, file)?
+        assert late_of_three(.CountReads, file)?
+    }
+}

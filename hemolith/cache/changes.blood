@@ -8,9 +8,9 @@ priv const MARKS: u64 = 128
 /// How many frames to try before giving up, when somebody is still looking at each.
 priv const GOES: u64 = 8
 
-/// Proof of which `put` a page came from. Give it to `written` once that page is in the file.
+/// Proof of which `put` a page came from. Give it to `written`, on the same cache, once that page is in the file.
 @derive(Copy, Eq, Show)
-pub struct Ticket { priv page: u32, priv n: u64 }
+pub struct Ticket { priv cache: u64, priv page: u32, priv n: u64 }
 
 /// Adds a new page, or replaces one, before anyone asks for it. It stays in memory until `written` or `forget`.
 ///
@@ -46,19 +46,20 @@ pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageR
             b.place(f, .Free)
         } else {
             c.retire(mut b, at.page)
-            b.change(c.frames.chain_of(at.page))
+            c.note_change(mut b, at.page)
             c.publish(f, pack(at))
             b.place(f, .Unwritten)
             b.frames[f.to_u64()].ticket = b.tickets
             if c.steps.skips(.HoldUnwritten) { b.place(f, .New); b.unwritten -= 1 }
         }
-        Ticket { page: at.page, n: b.tickets }
+        Ticket { cache: c.id, page: at.page, n: b.tickets }
     }
 }
 
 /// Says that the page from this `put` is in the file, so it can be dropped when room is needed. Does nothing and returns
-/// false if that page has been replaced or forgotten since.
+/// false if that page has been replaced or forgotten since, or if the ticket is another cache's.
 pub fn Cache.written<S: Steps + std.Shareable>(c: Cache<S>, ticket: Ticket) -> bool {
+    if ticket.cache != c.id && !c.steps.skips(.MatchCache) { return false }
     c.locked { mut b =>
         let f = c.frames.find(ticket.page)
         // The checksum can't tell two pages with the same number apart, so the ticket has to.
@@ -73,16 +74,21 @@ pub fn Cache.written<S: Steps + std.Shareable>(c: Cache<S>, ticket: Ticket) -> b
 }
 
 /// Takes a page out of memory, whether or not it's in the file. For a page number that was freed, or a write that was
-/// given up. Once this returns, nobody who looks for this page number can find it.
+/// given up. Once this returns, nobody can find it, and a read of it that was under way isn't kept.
+///
+/// Somebody who still has a reference to the old page can read it from the file again, and then it's kept. That does no
+/// harm, because `put` hides it when the number is used again.
 pub fn Cache.forget<S: Steps + std.Shareable>(c: Cache<S>, page: u32) {
     c.locked { mut b =>
         if !c.steps.skips(.ForgetHides) { c.retire(mut b, page) }
-        b.change(c.frames.chain_of(page))
+        c.note_change(mut b, page)
     }
 }
 
 /// Keeps a page that was just read from the file, if it's still current and there's room.
 fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) {
+    // `look` doesn't count this one as a read under way, so it mustn't count as one that's over.
+    if at.page == NO_PAGE { return }
     let spare = c.seats[seat].take_spare()
     let claim = match spare {
         .Some(claim) => claim,
@@ -90,7 +96,7 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
     }
     let f = if spare.is_some() && c.steps.skips(.VacateSpare) { claim.frame } else { c.vacate(claim) }
     if f == NONE {
-        c.locked { mut b => b.finish_read(seat) }
+        c.locked { mut b => c.finish_read(mut b, seat) }
         c.steps.at(.Refused { page: at.page })
         return
     }
@@ -98,7 +104,7 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
     let kept = c.locked { mut b =>
         // Everything can have changed while we copied, so ask again.
         let kept = c.may_keep(mut b, seat, at.page)
-        b.finish_read(seat)
+        c.finish_read(mut b, seat)
         if kept {
             if c.steps.skips(.KeepUnwritten) { c.retire(mut b, at.page) }
             c.publish(f, pack(at))
@@ -115,13 +121,22 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
 
 /// Whether a page this seat has read from the file may go in memory.
 fn Cache.may_keep<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, seat: u64, page: u32) -> bool {
-    if page == NO_PAGE { return false }
     let f = c.frames.find(page)
     if f != NONE && b.frames[f.to_u64()].place == .Unwritten { return c.steps.skips(.KeepUnwritten) }
     if !b.is_current(seat, c.frames.chain_of(page)) && !c.steps.skips(.RefuseLateKeep) { return false }
     if f == NONE { return true }
     b.twice += 1
     c.steps.skips(.OneCopy)
+}
+
+/// One read is over. The others that this seat has under way still count.
+fn Cache.finish_read<S: Steps>(c: Cache<S>, mut b: Books, seat: u64) {
+    if c.steps.skips(.CountReads) { b.reads[seat].under_way = 0 } else { b.finish_read(seat) }
+}
+
+/// This page number is being used again, or was freed.
+fn Cache.note_change<S: Steps>(c: Cache<S>, mut b: Books, page: u32) {
+    if !c.steps.skips(.NoteChange) { b.change(c.frames.chain_of(page)) }
 }
 
 /// A frame that's off every list and holds no page, so nobody new can look at it. Somebody may still be looking from before.
@@ -146,7 +161,9 @@ fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> 
     if free != NONE { b.place(free, .Filling); return Claim { frame: free, seats: 0, held: EMPTY } }
     let retired = b.first(.Retired)
     // A pin can't be added to a retired frame, because nobody can find it.
-    while retired != NONE && c.is_pinned(b, retired) { retired = b.frames[retired.to_u64()].after }
+    while retired != NONE && c.is_pinned(b, retired, .MindRetiredPins) {
+        retired = if c.steps.skips(.PassRetired) { NONE } else { b.frames[retired.to_u64()].after }
+    }
     if retired != NONE && go == 0 { b.place(retired, .Filling); return Claim { frame: retired, seats: b.ever_open, held: EMPTY } }
     let new_first = b.len(.New) > b.most_new || b.len(.Main) == 0
     for from in if new_first { [Place.New, Place.Main] } else { [Place.Main, Place.New] } {
@@ -178,7 +195,7 @@ fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, go: u64) -> 
 
 /// Takes a page out of its frame, unless the frame is pinned.
 fn Cache.take<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, f: u32, page: u32) -> bool {
-    if c.is_pinned(b, f) { return false }
+    if c.is_pinned(b, f, .MindPins) { return false }
     // The mistake: seeing who's here and only then locking the door.
     if c.steps.skips(.TakeOutFirst) && c.is_looked_at(f, b.ever_open) { return false }
     c.steps.at(.TakingOut)
@@ -210,8 +227,8 @@ fn Cache.vacate<S: Steps + std.Shareable>(c: Cache<S>, first: Claim) -> u32 {
                 c.frames.head(used.frame).hold(used.held, .SeqCst)
                 c.frames.link(used.frame, page_of(used.held))
                 b.place(used.frame, .New)
-            } else if !c.steps.skips(.ReuseRetired) { b.place(used.frame, .Retired) }
-            if go < GOES { c.claim(mut b, go) } else { NO_CLAIM }
+            } else { b.place(used.frame, if c.steps.skips(.ReuseUsed) { .Free } else { .Retired }) }
+            if go < GOES && !c.steps.skips(.TryAgain) { c.claim(mut b, go) } else { NO_CLAIM }
         }
     }
     claim.frame
@@ -219,22 +236,25 @@ fn Cache.vacate<S: Steps + std.Shareable>(c: Cache<S>, first: Claim) -> u32 {
 
 /// Whether one of the first `seats` seats is looking at a frame. Reads each once.
 fn Cache.is_looked_at<S: Steps>(c: Cache<S>, f: u32, seats: u64) -> bool {
-    for i in 0u64..seats { if c.seats[i].is_using(f) { return true } }
+    let words = if c.steps.skips(.ReadEveryWord) { 2 } else { WORDS_EACH }
+    for i in 0u64..seats { if c.seats[i].is_using(f, words) { return true } }
     false
 }
 
 @inline
-fn Cache.is_pinned<S: Steps>(c: Cache<S>, b: Books, f: u32) -> bool { b.frames[f.to_u64()].pins > 0 && !c.steps.skips(.MindPins) }
+fn Cache.is_pinned<S: Steps>(c: Cache<S>, b: Books, f: u32, rule: Rule) -> bool { b.frames[f.to_u64()].pins > 0 && !c.steps.skips(rule) }
 
 /// Hides a page's frame, if it has one. Whoever is already looking at it can finish.
 fn Cache.retire<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, page: u32) {
     let f = c.frames.find(page)
     if f == NONE { return }
+    c.steps.at(.TakingOut)
     // `SeqCst` for the same reason as in `Cache.take`: whoever claims this frame reads the seats after this.
     c.frames.head(f).hold(EMPTY, .SeqCst)
+    c.steps.at(.TakenOut)
     c.frames.unlink(f, page)
     if b.frames[f.to_u64()].place == .Unwritten { b.unwritten -= 1 }
-    b.place(f, .Retired)
+    b.place(f, if c.steps.skips(.ReuseRetired) { .Free } else { .Retired })
 }
 
 /// Copies a page into a frame that we claimed. Nobody can find the frame yet, and nobody is still looking at it.

@@ -25,7 +25,8 @@ pub struct Config {
 pub enum Error {
     /// Too many pages aren't in the file yet. Save some of them and call `written`, then try again.
     Full,
-    /// Every page that could make room is being looked at. Saving pages won't help. Try again shortly: looks are short.
+    /// Every page that could make room is being looked at, or is making room for another already. Saving pages won't help.
+    /// Try again shortly: looks are short.
     Busy,
     /// The last page number, 4,294,967,295, can't be used.
     NoSuchPage { page: u32 },
@@ -86,8 +87,11 @@ priv const PATIENCE: u64 = 500
 /// One page has to be able to wait for the file while another is being read.
 priv const LEAST_FRAMES: u64 = 2
 /// `hemolith.pages.read` makes three buffers of a page each when it goes to the file, one of them inside Blood's own file
-/// service. The cache can't make them for it, so it sets the memory aside, with room for the allocator to round up.
-priv const READ_BUFFERS: u64 = 3 * (hemolith.pages.PAGE + 512)
+/// service. The cache can't make them for it, so it sets the memory aside.
+///
+/// Three pages is 24 KB, but the system's allocator keeps a heap for each thread and leaves gaps in it. Under steady misses
+/// each thread's heap grew to as much as 61 KB. `cache-bench memory` checks this from outside.
+priv const READ_BUFFERS: u64 = 10 * hemolith.pages.PAGE
 
 /// The cache makes ten blocks of memory, and each can take up to 4 KB more than we ask for: Blood's allocator and the
 /// system both round up.
@@ -95,6 +99,8 @@ priv const OVERHEAD: u64 = 10 * 4096
 
 pub struct Cache<S> {
     priv steps: S,
+    /// No two caches in one process share this. It's in every ticket.
+    priv id: u64,
     priv frames: Frames,
     priv seats: Vec<Seating>,
     priv books: std.sync.Mutex<Books>,
@@ -133,7 +139,7 @@ pub fn Cache.with_steps<S: Steps + std.Shareable>(move steps: S, config: Config)
     if frames < LEAST_FRAMES || config.seats == 0 { fail .TooSmall { least: size_with(LEAST_FRAMES, std.num.max(config.seats, 1)) } }
     let seats = Vec.with_capacity<Seating>(config.seats)
     for _ in 0u64..config.seats { seats.push(Seating.new()) }
-    Cache { steps, frames: Frames.new(frames), seats, books: std.sync.Mutex.new(Books.new(frames, config.seats)) }
+    Cache { steps, id: std.sync.next_unique_id(), frames: Frames.new(frames), seats, books: std.sync.Mutex.new(Books.new(frames, config.seats)) }
 }
 
 /// Every seat has to be closed first, which Blood checks.
