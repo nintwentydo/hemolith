@@ -145,7 +145,7 @@ class Data:
         labels = self.labels if labels is None else labels
         plain = self.unlabel(value, labels, pending)
         if isinstance(plain, Label):
-            return plain
+            return {"table": pending[plain.name], "id": plain} if len(type.tables) > 1 else plain
         if type.name == "row" and len(type.tables) > 1 and isinstance(value, str):
             plain = {"table": labels[value[1:]][0], "id": plain} if value[1:] in labels else plain
         try:

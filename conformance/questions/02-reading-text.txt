@@ -200,6 +200,23 @@ from Warehouse where name = 'A'
 {"a": "int", "b": "int", "c": "int", "d": "decimal", "e": "int"}
 [3, 14, 20, "8", 4]
 
+=== A minus in front takes only what's next to it
+why: Shipment 4 costs 1,100. -1100 + 10 is -1,090, and minus everything would be -1,110. A space after the minus changes nothing, and 10 - -1100 is 1,110.
+--- ask
+select -cost + 10 as a, - cost - 1 as b, 10 - -cost as c, -cost * 2 + 1 as d, -(cost + 10) as e, - -cost as f from Shipment where number = 4
+--- answer
+{"a": "int", "b": "int", "c": "int", "d": "int", "e": "int", "f": "int"}
+[-1090, -1101, 1110, -2199, -1110, 1100]
+--- sql
+select -cost + 10, - cost - 1, 10 - -cost, -cost * 2 + 1, -(cost + 10), - -cost from shipment where number = 4
+--- ask
+select number from Shipment where -cost < -1000 order by number
+--- answer
+{"number": "int"}
+[4]
+[5]
+[6]
+
 === Comparisons don't chain
 why: The design gives comparisons one level and doesn't say what a chain means, so it's refused.
 reading: no-chains

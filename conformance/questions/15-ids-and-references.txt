@@ -49,6 +49,53 @@ select id, name from Warehouse where name = 'F'
 --- after
 + Warehouse {"id": "019b0000-0000-7abc-8def-0123456789ab", "name": "F"}
 
+=== Two tables can use the same ID
+why: An ID only has to be new in its own table. Each row is found in its own table, and a reference says which table it means.
+reading: own-id
+--- ask
+insert into Warehouse set id = $id, name = 'F';
+insert into Inspector set id = $id, name = 'Kit'
+--- params
+{"id": "019b0000-0000-7abc-8def-0123456789ab"}
+--- changed 2
+--- after
++ Warehouse {"id": "019b0000-0000-7abc-8def-0123456789ab", "name": "F"}
++ Inspector {"id": "019b0000-0000-7abc-8def-0123456789ab", "name": "Kit"}
+
+=== The same ID in two tables is still two rows
+why: The post and the photo share an ID, and the comment is on the photo. Looking at the ID alone would give the post a comment, and would let deleting the post take it.
+reading: several-tables, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, about references Post | Photo inverse comments on delete cascade)
+--- rows
+table Post title
+--- ask
+insert into Post set id = $id, title = 'post';
+insert into Photo set id = $id, title = 'photo';
+insert into Comment set n = 1, about = one(Photo);
+select title, count(comments) as n from Post
+--- params
+{"id": "019b0000-0000-7abc-8def-0123456789ab"}
+--- answer
+{"title": "text", "n": "int"}
+["post", 0]
+--- changed 3
+--- after
++ Post p {"title": "post"}
++ Photo h {"title": "photo"}
++ Comment c {"n": 1, "about": "@h"}
+--- ask
+select n from Comment where about = one(Post)
+--- answer
+{"n": "int"}
+--- ask
+delete from Post where true
+--- changed 1
+--- after
+- p
+
 === An ID in capitals is the same ID
 why: Capitals mean nothing in hex. IDs always come back in lower case, so apps can compare them as text.
 reading: own-id

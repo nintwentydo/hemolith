@@ -87,6 +87,12 @@ table Log n made
 --- ask
 select n from Log where made < now()
 --- refuse unsupported
+--- ask
+create table Other (d date default now())
+--- refuse bad_rule
+--- ask
+create table Other (t text default now())
+--- refuse bad_rule
 
 === A unique pair
 why: One like per person per post. (1, 1) is taken, but (1, 2) and (2, 1) are different pairs.

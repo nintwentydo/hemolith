@@ -74,7 +74,7 @@ class Expected:
         self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
 
     def add_rows(self, new, before, actual):
-        pending = [label for _, label, _ in new if label]
+        pending = {label: table for table, label, _ in new if label}
         for label in pending:
             self.labels.pop(label, None)
         wanted = []
@@ -118,6 +118,9 @@ class Expected:
     def same(self, value, actual, names):
         if isinstance(value, Label):
             return isinstance(actual, str) and names.setdefault(value.name, actual) == actual
+        if isinstance(value, dict) and isinstance(value.get("id"), Label):      # A reference that can name several tables.
+            return (isinstance(actual, dict) and set(actual) == set(value) and actual["table"] == value["table"]
+                    and self.same(value["id"], actual["id"], names))
         return key("", value) == key("", actual)
 
     def check(self, actual):
@@ -158,7 +161,7 @@ class Expected:
 
 
 def plain(row):
-    return json.dumps({k: f"@{v.name}" if isinstance(v, Label) else v for k, v in row.items()}, ensure_ascii=False)
+    return json.dumps(row, ensure_ascii=False, default=lambda label: f"@{label.name}")
 
 
 def relabel(value, labels):

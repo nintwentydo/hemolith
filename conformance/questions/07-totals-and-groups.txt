@@ -222,6 +222,22 @@ select sum(cost) as total from Shipment having count(*) > 9
 --- answer
 {"total": "int"}
 
+=== Having can drop the total of no rows
+why: No shipment is numbered above 100, so there's one total and it counts 0 rows. The first condition drops it, and the second keeps it.
+--- ask
+select sum(cost) as total from Shipment where number > 100 having count(*) > 0
+--- answer
+{"total": "int"}
+--- sql
+select coalesce(sum(cost), 0) from shipment where number > 100 having count(*) > 0
+--- ask
+select sum(cost) as total from Shipment where number > 100 having count(*) = 0
+--- answer
+{"total": "int"}
+[0]
+--- sql
+select coalesce(sum(cost), 0) from shipment where number > 100 having count(*) = 0
+
 === Having keeps only what's certainly true
 why: From A the weights add up to 2. The other groups have no known weight, so their totals are missing and 1 < missing isn't true.
 --- ask

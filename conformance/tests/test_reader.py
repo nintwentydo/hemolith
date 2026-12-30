@@ -146,6 +146,24 @@ delete from Thing where id = $c or id = $d
         self.fails(GOOD + ask.replace('c {"number"', 'c {"id": "019b0000-0000-7000-8000-0000000000f2", "number"'), "new row")
         self.fails(GOOD + ask.replace('"@d"}\n+', '"@c"}\n+'), "new row")
 
+    def test_new_rows_through_a_reference_to_several_tables(self):
+        ask = """
+=== A new row that points at another new row
+why: The comment is on the new post.
+--- schema
+create table Post (title text); create table Photo (title text); create table Comment (n int, about references Post | Photo)
+--- rows
+table Post title
+--- ask
+insert into Post set title = 'a'; insert into Comment set n = 1, about = one(Post)
+--- changed 2
+--- after
++ Comment c {"n": 1, "about": "@p"}
++ Post p {"title": "a"}
+"""
+        self.passes(GOOD + ask)
+        self.fails(GOOD + ask.replace('"@p"', '"@c"'), 'should have a new row .*"id": "@c"')
+
     def test_new_tables(self):
         ask = """
 === A new table

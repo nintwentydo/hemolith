@@ -42,6 +42,49 @@ select n from Word order by w desc limit 2
 [1]
 [2]
 
+=== Text is equal only when every character is
+why: Capitals, spaces at the end and spaces at the start all count. Longer text isn't greater, so bb is the most and Zed the least.
+--- schema
+create table Word (n int unique, w text unique)
+--- rows
+table Word n w
+a [1, "bb"]
+b [2, "Zed"]
+c [3, "a"]
+d [4, "a "]
+--- ask
+select n from Word where w = 'a'
+--- answer
+{"n": "int"}
+[3]
+--- sql
+select n from word where w = 'a'
+--- ask
+select n from Word where w = 'A' or w = 'zed' or w = ' a' or w = 'BB'
+--- answer
+{"n": "int"}
+--- ask
+select n from Word where w != 'a' order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[4]
+--- ask
+select min(w) as least, max(w) as most, count(distinct w) as words from Word
+--- answer
+{"least": "text", "most": "text", "words": "int"}
+["Zed", "bb", 4]
+--- sql
+select min(w), max(w), count(distinct w) from word
+--- ask
+insert into Word set n = 5, w = 'A';
+insert into Word set n = 6, w = 'a  '
+--- changed 2
+--- after
++ Word {"n": 5, "w": "A"}
++ Word {"n": 6, "w": "a  "}
+
 === Two ways to write é are two values
 why: One is a single character and the other is e with an accent after it. Hemolith compares code points and never rewrites text.
 --- schema
