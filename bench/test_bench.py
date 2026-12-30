@@ -236,18 +236,19 @@ class Runner(unittest.TestCase):
         return [{"seconds": 5, "per_second": s, "cpu_us": cpu, "reads": reads} for s, cpu, reads in stretches]
 
     def test_notices_when_a_workload_lost_what_it_had_warmed_up(self):
-        settled = self.settling((900, 9, 0), (1000, 8, 0), (1000, 8, 0))
+        settled = self.settling((900, 9, 0), (1000, 8, 0), (1000, 8, 0), (1000, 8, 0), (1000, 8, 0))
         self.assertIn("under half the 1,000 a second", bench.verdict(measurement([100, 100], clients=8, settling=settled), None))
         self.assertEqual(bench.verdict(measurement([900, 900], clients=8, settling=settled), None), "")
 
     def test_notices_a_server_that_was_still_warming_up(self):
-        climbing = self.settling((1000, 300, 0), (1000, 250, 0))  # starved, so its speed is level, but requests are getting cheaper
-        self.assertIn("still speeding up", bench.verdict(measurement([9000, 9000], clients=8, settling=climbing), None))
-        filling = self.settling((1000, 300, 2.0), (1000, 300, 1.5))  # its cache is still filling
-        self.assertIn("still speeding up", bench.verdict(measurement([9000, 9000], clients=8, settling=filling), None))
-        warm = self.settling((1000, 300, 0.03), (2500, 295, 0.0))  # other programs went away, and nothing got cheaper
-        self.assertEqual("", bench.verdict(measurement([9000, 9000], clients=8, settling=warm), None))
-        self.assertIn("too briefly", bench.verdict(measurement([9000, 9000], clients=8, settling=warm[:1]), None))
+        def notes(*stretches):
+            return bench.verdict(measurement([9000, 9000], clients=8, settling=self.settling(*stretches)), None)
+
+        # Starved, so its speed is level, but requests are getting cheaper.
+        self.assertIn("still speeding up", notes((1000, 400, 0), (1000, 350, 0), (1000, 300, 0), (1000, 250, 0)))
+        self.assertIn("still speeding up", notes((1000, 300, 2.5), (1000, 300, 2.0), (1000, 300, 1.5), (1000, 300, 1.2)))  # filling its cache
+        self.assertEqual("", notes((1000, 300, 0.03), (2500, 295, 0.0), (400, 340, 0.0), (2500, 290, 0.01)))  # only the crowd changed
+        self.assertIn("too briefly", notes((1000, 300, 0), (1000, 300, 0), (1000, 300, 0)))
 
     def test_compare_marks_real_changes_and_skips_void_ones(self):
         def folder(d, speed, notes="", options=()):

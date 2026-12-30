@@ -34,8 +34,9 @@ TOOLS = "baselines-tools"
 MEMORY = 3 << 30
 PRESETS = {
     # The warm-up here comes after settling, so it only has to wake things up on the timing cores.
-    "first": {"repeats": 3, "seconds": 3.0, "warm": 1.0, "settle": 90.0},
-    "final": {"repeats": 5, "seconds": 10.0, "warm": 5.0, "settle": 120.0},
+    # Settling stops as soon as requests stop getting cheaper. The most is there for Neo4j on a crowded machine.
+    "first": {"repeats": 3, "seconds": 3.0, "warm": 1.0, "settle": 240.0},
+    "final": {"repeats": 5, "seconds": 10.0, "warm": 5.0, "settle": 240.0},
 }
 CLIENTS = [1, 8, 32]
 FRIEND_WORKLOADS = {"friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed"}
@@ -722,7 +723,7 @@ class Bench:
                 ("a status change reported but never sent", "lost-update", "update_order", "orders on hold")):
             _, b = timed(workload, plant)
             note(mistake, after, not b["ok"] and shows in b["off_by"], b["off_by"])
-        self.settle_most = 16
+        self.settle_most = 24
         r, _ = timed("order_by_id", "slow-start")
         self.settle_most = 6
         note("a server timed before it was warm", "speeds while settling", "still speeding up" in r[0]["notes"], r[0]["notes"])
@@ -1098,11 +1099,14 @@ def spread(m):
 
 
 def still_climbing(settling):
-    """Were requests still getting cheaper when settling ended? Compares the last stretch with the one before, by what each request cost."""
-    if len(settling) < 2:
+    """Were requests still getting cheaper when settling ended? The driver's own rule: did one of the last three stretches beat the
+    best before them by more than 5%, in processor time or in disk reads for each request?"""
+    if len(settling) <= 3:
         return False
-    a, b = settling[-2:]
-    return b["cpu_us"] < a["cpu_us"] / 1.05 or b["reads"] < min(a["reads"] / 1.05, a["reads"] - 0.05)
+    best = lambda part, cost: min(s[cost] for s in part)
+    before, last = settling[:-3], settling[-3:]
+    reads = best(before, "reads")
+    return best(last, "cpu_us") < 0.95 * best(before, "cpu_us") or best(last, "reads") < min(0.95 * reads, reads - 0.05)
 
 
 def verdict(m, balance):
@@ -1141,7 +1145,7 @@ def verdict(m, balance):
         notes.append(f"under half the {rate(settled[-1]['per_second'])} a second it had settled at")
     if still_climbing(settled):
         notes.append("still speeding up when timing began, so it's too slow here")
-    elif settled and len(settled) < 2:
+    elif settled and len(settled) <= 3:
         notes.append("settled too briefly to say whether it was warm")
     if m.get("stopped_early"):
         notes.append("ran out of orders to delete")

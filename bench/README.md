@@ -61,9 +61,9 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Tuned.** Each database is set up the way its own documentation advises. What we tried is below. Neo4j keeps the settings its image comes with,
   and ours are added at the end. The settings and Java options in the results are read back from the running server.
 - **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
-  reads for each request, over three stretches in a row, and each has to be within 5% of the one before. Speed alone isn't enough: when other
+  reads for each request. Settling ends when none of the last three stretches beats the best one before them by more than 5%. Speed alone isn't enough: when other
   programs were using the cores, a cold Neo4j looked level too. A stretch is at least 5 seconds, and longer if the database isn't getting much
-  processor time. It gets up to 90 seconds in all, or 120 for `final`. If requests were still getting cheaper at the end, the result says so.
+  processor time. It gets up to 4 minutes in all. If requests were still getting cheaper at the end, the result says so.
 - **Never more than three settling at once,** each on its own cores.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter will make one from each number.
 
@@ -77,7 +77,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 
 ### What we tried
 
-The winner of each is in bold. Times are for the whole set of questions, and the better of two runs. The machine was busy, so small gaps mean nothing.
+The winner of each is in bold. Times are for the whole set of questions, and speeds are the better of two runs. The machine was busy, so small gaps
+mean nothing.
 
 | Database | Question | What we tried |
 | --- | --- | --- |
@@ -88,8 +89,11 @@ The winner of each is in bold. Times are for the whole set of questions, and the
 | Postgres | `place_order` | One statement for all the lines deadlocked. **Taking the lines in product order** didn't |
 | Postgres | `place_order` sent as one batch | Slower than **a statement at a time in one function call**: 1,277 a second against 2,386 with 32 clients. One run each, side by side on two cores |
 | Neo4j | `friends_of_friends`, 2,000 questions | **A `CALL` subquery 2.9 s**, no labels 3.3 s, the plain pattern 4.2 s, `NOT EXISTS` 6.6 s |
-| Neo4j | `reachable_3` | The versions we tried were too close to separate |
+| Neo4j | `reachable_3`, processor time for each | **No label on the far end 25 to 30 ms**, with a label 43 to 50 ms |
 | SQLite | `reachable_3`, 400 questions | **Many small queries 3.1 s**. One big query for each question hadn't finished after 50 s |
+| SQLite | Reading the large file, 32 clients | `customer_orders`: mapped 2,400 a second, reading 580 KB from the disk for each. **Mapped, with Linux told that reads are random, 55,500**, reading 0.8 KB. Plain reads with an 8 MB cache for each connection 48,100, and with 40 MB 9,400 |
+| SQLite | The same, processor time for each `friend_feed` | Mapped 242 µs, **mapped for random reads 229 µs**, plain reads 541 µs |
+| SQLite | The same on small, 32 clients | `order_by_id`: mapped 341,000 a second, **mapped for random reads 399,000**, plain reads 215,000 |
 | SQLite | Memory allocator, 8 clients | `products_by_category`: the C library's own 199 a second, **mimalloc 652**. `order_by_id`, `customer_orders` and `reachable_3` came out the same with either |
 
 Not compared yet:

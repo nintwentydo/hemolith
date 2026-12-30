@@ -200,22 +200,29 @@ func TestTimesAreWithinOnePercent(t *testing.T) {
 
 func TestLevel(t *testing.T) {
 	var warming, filling []Stretch
-	for i := range 12 {
+	for i := range 16 {
 		warming = append(warming, Stretch{PerSecond: 1000, CPU: 300 * (1 + math.Exp(-float64(i)/2)), Reads: 0.01})
 		filling = append(filling, Stretch{PerSecond: 1000, CPU: 300, Reads: 4 * math.Exp(-float64(i)/2)})
 	}
-	for k, want := range map[int]bool{2: false, 3: false, 5: false, 12: true} {
+	for k, want := range map[int]bool{3: false, 4: false, 6: false, 16: true} {
 		if level(warming[:k]) != want {
 			t.Errorf("after %d stretches at one speed, with requests getting cheaper, level is %v", k, !want)
 		}
 	}
-	for k, want := range map[int]bool{3: false, 6: false, 12: true} {
+	for k, want := range map[int]bool{4: false, 7: false, 16: true} {
 		if level(filling[:k]) != want {
 			t.Errorf("after %d stretches with a cache still filling, level is %v", k, !want)
 		}
 	}
-	if !level([]Stretch{{PerSecond: 900, CPU: 300}, {PerSecond: 4000, CPU: 305}, {PerSecond: 100, CPU: 298}}) {
-		t.Error("the speed swung because other programs came and went, and each request cost the same, so it's level")
+	if !level([]Stretch{{PerSecond: 900, CPU: 300}, {PerSecond: 4000, CPU: 350}, {PerSecond: 100, CPU: 290}, {PerSecond: 2000, CPU: 410}}) {
+		t.Error("other programs came and went, and nothing got cheaper, so it's level")
+	}
+	// What a cold Neo4j really did in 90 seconds of delete_order, in pairs of stretches. It looked level for a while on the way down.
+	neo4j := []Stretch{{CPU: 15527}, {CPU: 4921}, {CPU: 3271}, {CPU: 2632}, {CPU: 2350}, {CPU: 1213}, {CPU: 952}}
+	for k := range neo4j {
+		if level(neo4j[:k+1]) {
+			t.Errorf("a cold Neo4j passed as warm after %d stretches", k+1)
+		}
 	}
 }
 

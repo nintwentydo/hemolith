@@ -58,7 +58,7 @@ WITH mine, other, shared WHERE NOT other IN mine
 RETURN other.id AS id, shared ORDER BY shared DESC, id LIMIT 20
 
 // name: reachable_3
-MATCH (me:Person {id: $id})-[:FRIEND*1..3]-(other:Person) WHERE other <> me RETURN count(DISTINCT other)
+MATCH (me:Person {id: $id})-[:FRIEND*1..3]-(other) WHERE other <> me RETURN count(DISTINCT other)
 
 // name: shortest_route
 MATCH p = SHORTEST 1 (a:Person {id: $from})-[:FRIEND]-+(b:Person {id: $to}) RETURN [n IN nodes(p) | n.id]

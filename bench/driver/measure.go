@@ -332,7 +332,7 @@ type Stretch struct {
 
 const (
 	shortestStretch = 5.0  // seconds
-	enoughCPU       = 10.0 // seconds of processor time, so a starved database gets longer
+	enoughCPU       = 20.0 // seconds of processor time, so a starved database gets longer
 	longestStretch  = 20.0 // for one that mostly waits for the disk
 )
 
@@ -378,21 +378,26 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 	}
 }
 
-// level says whether requests have stopped getting cheaper: three stretches in a row, each within 5% of the one before.
+// level says whether requests have stopped getting cheaper: none of the last three stretches beats the best one before them by more
+// than 5%. A stretch that costs more doesn't matter, because that's other programs getting in the way, and not warming up.
 func level(s []Stretch) bool {
-	if len(s) < 3 {
+	const recent = 3
+	if len(s) <= recent {
 		return false
 	}
-	for i := len(s) - 2; i < len(s); i++ {
-		if !near(s[i-1].CPU, s[i].CPU, 0) || !near(s[i-1].Reads, s[i].Reads, 0.05) {
-			return false
+	best := func(s []Stretch, cost func(Stretch) float64) float64 {
+		least := math.Inf(1)
+		for _, x := range s {
+			least = min(least, cost(x))
 		}
+		return least
 	}
-	return true
+	cpu := func(x Stretch) float64 { return x.CPU }
+	reads := func(x Stretch) float64 { return x.Reads }
+	before, last := s[:len(s)-recent], s[len(s)-recent:]
+	r := best(before, reads)
+	return best(last, cpu) >= 0.95*best(before, cpu) && best(last, reads) >= min(0.95*r, r-0.05)
 }
-
-// near is true for two numbers within 5% of each other, or no further apart than small.
-func near(a, b, small float64) bool { return math.Abs(b-a) <= max(0.05*a, small) }
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
 	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores}
