@@ -1,0 +1,331 @@
+/// Takes the case, accents and width out of letters, so `Café`, `CAFE` and `ｃａｆｅ` are one word.
+///
+/// Marks that are part of a letter stay: Indic vowels, Thai vowels and tones, and kana voicing.
+namespace hemolith.search
+
+/// Characters nobody sees, such as soft hyphens and direction marks. Splitting skips them.
+priv fn is_ignored(c: u32) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x61C || c == 0x640 || c == 0x180E
+        || (c >= 0x200D && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F)
+        || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || (c >= 0xE0100 && c <= 0xE01EF)
+}
+
+/// Characters that join the words on each side of them, apart from the ASCII ones.
+priv fn is_wide_joiner(c: u32) -> bool {
+    c == 0xB7 || c == 0x2BC || c == 0x5F3 || c == 0x5F4 || c == 0x200C || c == 0x2010 || c == 0x2011 || c == 0x2019
+}
+
+/// Letters, numbers and combining marks.
+priv fn is_letter(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || is_mark(c) }
+
+@inline
+priv fn is_mark(c: std.text.Char) -> bool { std.text.mark_kind(c) is .Some(_) }
+
+/// Scripts written without spaces between words. Each letter and each neighbouring pair is a word.
+priv fn is_unspaced(c: u32) -> bool {
+    if c < 0xE00 || c > 0x323AF { return false }
+    // The common ones first: Han, kana and Hangul.
+    if c >= 0x3400 && c <= 0x9FFF { return c <= 0x4DBF || c >= 0x4E00 }
+    if c >= 0xAC00 && c <= 0xD7FF { return true }
+    for (from, to) in UNSPACED { if c >= from && c <= to { return true } }
+    false
+}
+
+priv const UNSPACED: [(u32, u32); 19] = [
+    (0x3038, 0x30FF), // Han numbers and kana
+    (0xE00, 0xEFF), // Thai and Lao
+    (0x1000, 0x109F), // Burmese
+    (0x1100, 0x11FF), // Hangul letter parts
+    (0x1780, 0x17FF), // Khmer
+    (0x1950, 0x19DF), // Tai Le and New Tai Lue
+    (0x1A20, 0x1AAF), // Tai Tham
+    (0x3005, 0x3007), // Han repeat mark and zero
+    (0x3021, 0x3029), // Hangzhou numbers
+    (0x3031, 0x3035), // kana repeat marks
+    (0x3130, 0x318F), // Hangul letter parts, for old systems
+    (0x31F0, 0x31FF), // small kana
+    (0xA960, 0xA97F), // more Hangul letter parts
+    (0xA9E0, 0xA9FF), // more Burmese
+    (0xAA60, 0xAADF), // more Burmese, and Tai Viet
+    (0xF900, 0xFAFF), // Han, for old systems
+    (0x1AFF0, 0x1B16F), // more kana
+    (0x20000, 0x323AF), // rare Han
+    (0xAC00, 0xD7FF), // Hangul
+]
+
+/// Letters that folding never changes. They're most of Japanese, Chinese and Korean text, and this
+/// saves looking each one up.
+@inline
+priv fn is_settled(c: u32) -> bool {
+    (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA)
+        || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x3400 && c <= 0x4DBF)
+}
+
+/// What splitting does with one character outside ASCII.
+@derive(Copy)
+priv enum Fate {
+    Ignored,
+    Joins,
+    Ends,
+    /// A letter from [[is_settled]].
+    Settled,
+    /// A letter that becomes exactly one character.
+    Becomes(Folded),
+    /// A letter that becomes nothing, or several characters. Use [[push_folded]].
+    Folds,
+}
+
+/// A character that folding is finished with.
+@derive(Copy)
+priv struct Folded {
+    c: std.text.Char
+    /// Its combining class. Marks on one letter have to be in this order.
+    class: u8
+    /// It can combine with the character before it into one.
+    combines: bool
+    unspaced: bool
+}
+
+@derive(Copy)
+priv struct Slot { c: u32, mark: bool, fate: Fate }
+
+/// Remembers the characters seen lately, because looking one up in Blood's tables takes a while. It
+/// takes no memory until the text has something outside ASCII.
+priv struct Known { slots: Vec<Slot> }
+
+priv const SLOTS: u64 = 256
+
+@inline
+priv fn look_up(mut k: Known, c: std.text.Char) -> Fate {
+    if is_settled(c) { return .Settled }
+    slot_for(mut k, c).fate
+}
+
+@inline
+priv fn is_known_mark(mut k: Known, c: std.text.Char) -> bool {
+    if c < 0x300 || is_settled(c) { return false }
+    slot_for(mut k, c).mark
+}
+
+priv fn slot_for(mut k: Known, c: std.text.Char) -> Slot {
+    if k.slots.is_empty() { k.slots = Vec.filled(SLOTS, Slot { c: 0, mark: false, fate: .Ends }) }
+    let at = c.to_u64() % SLOTS
+    if k.slots[at].c != c { k.slots[at] = Slot { c, mark: is_mark(c), fate: fate(c) } }
+    k.slots[at]
+}
+
+priv fn fate(c: std.text.Char) -> Fate {
+    if is_ignored(c) { return .Ignored }
+    if is_wide_joiner(c) { return .Joins }
+    if !is_letter(c) { return .Ends }
+    let r = Run { letters: "" }
+    push_folded(mut r, c)
+    if r.letters.is_empty() { return .Folds }
+    let first = std.text.decode_char(r.letters, 0)
+    if first.len < r.letters.len() { .Folds } else { .Becomes(folded(first.c)) }
+}
+
+priv fn folded(c: std.text.Char) -> Folded {
+    Folded { c, class: std.text.combining_class(c), combines: can_combine(c), unspaced: is_unspaced(c) }
+}
+
+/// Whether some letter combines with this one after it, once accents are gone. A test checks this
+/// against every character in Blood's tables, so a new Blood can't add one unnoticed.
+priv fn can_combine(c: u32) -> bool {
+    if c < 0x93C { return false }
+    if c >= 0x1161 && c <= 0x11C2 { return c <= 0x1175 || c >= 0x11A8 }
+    for one in COMBINES { if one == c { return true } }
+    false
+}
+
+priv const COMBINES: [u32; 39] = [
+    0x93C, 0x9BE, 0x9D7, 0xB3E, 0xB56, 0xB57, 0xBBE, 0xBD7, 0xC56, 0xCC2, 0xCD5, 0xCD6, 0xD3E, 0xD57, 0xDCA, 0xDCF, 0xDDF,
+    0x102E, 0x1B35, 0x3099, 0x309A, 0x110BA, 0x11127, 0x1133E, 0x11357, 0x113B8, 0x113BB, 0x113C2, 0x113C9, 0x114B0,
+    0x114BA, 0x114BD, 0x115AF, 0x11930, 0x1611E, 0x1611F, 0x16120, 0x16129, 0x16D67,
+]
+
+/// Half-width kana and its two voicing marks, `U+FF66` to `U+FF9F`, as ordinary kana.
+priv const FULL_KANA: [u16; 58] = [
+    0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5, 0x30E7, 0x30C3, 0x30FC, 0x30A2, 0x30A4, 0x30A6, 0x30A8,
+    0x30AA, 0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9, 0x30BB, 0x30BD, 0x30BF, 0x30C1, 0x30C4, 0x30C6,
+    0x30C8, 0x30CA, 0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB, 0x30DE, 0x30DF, 0x30E0, 0x30E1,
+    0x30E2, 0x30E4, 0x30E6, 0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F3, 0x3099, 0x309A,
+]
+
+/// Letters accent folding doesn't reach, and what people type instead.
+priv fn spelled_out(c: u32) -> Option<view str> {
+    if c < 0xDF || c > 0x167 { return .None }
+    if c == 0xDF { return .Some("ss") }
+    if c == 0xE6 { return .Some("ae") }
+    if c == 0xF0 || c == 0x111 { return .Some("d") }
+    if c == 0xF8 { return .Some("o") }
+    if c == 0xFE { return .Some("th") }
+    if c == 0x127 { return .Some("h") }
+    if c == 0x131 { return .Some("i") }
+    if c == 0x133 { return .Some("ij") }
+    if c == 0x142 { return .Some("l") }
+    if c == 0x153 { return .Some("oe") }
+    if c == 0x167 { return .Some("t") }
+    .None
+}
+
+/// Ligatures from old print systems, `U+FB00` to `U+FB06`.
+priv const LIGATURES: [str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"]
+
+/// The digit that a raised or lowered one stands for.
+priv fn small_digit(c: u32) -> Option<u32> {
+    if c == 0xB2 { return .Some(2) }
+    if c == 0xB3 { return .Some(3) }
+    if c == 0xB9 { return .Some(1) }
+    if c == 0x2070 || (c >= 0x2074 && c <= 0x2079) { return .Some(c - 0x2070) }
+    if c >= 0x2080 && c <= 0x2089 { return .Some(c - 0x2080) }
+    .None
+}
+
+/// Letters being collected into one word.
+priv struct Run {
+    letters: str
+    /// Something in it may have to combine or change places, so it needs [[composed]].
+    unsettled: bool = false
+    /// The last character's combining class.
+    class: u8 = 0
+    /// It has at least one letter from [[UNSPACED]].
+    unspaced: bool = false
+}
+
+@inline
+priv fn push_settled(mut r: Run, c: std.text.Char) {
+    r.letters.push_char(c)
+    r.class = 0
+    r.unspaced = true
+}
+
+@inline
+priv fn push_ascii(mut r: Run, letters: view str) {
+    r.letters.push(letters)
+    r.class = 0
+}
+
+@inline
+priv fn push_done(mut r: Run, f: Folded) {
+    r.letters.push_char(f.c)
+    if f.combines || (f.class != 0 && f.class < r.class) { r.unsettled = true }
+    r.class = f.class
+    if f.unspaced { r.unspaced = true }
+}
+
+/// Adds one letter with its case, accents and width folded away. It can add none, one or several.
+priv fn push_folded(mut r: Run, c: std.text.Char) {
+    if is_settled(c) {
+        push_settled(mut r, c)
+    } else if c >= 0xFF01 && c <= 0xFF5E {
+        r.push_scalar(std.text.fold_char(std.text.Char.check(c - 0xFEE0) ?? c))
+    } else if c >= 0xFF66 && c <= 0xFF9F {
+        r.push_apart(std.text.Char.check(FULL_KANA[(c - 0xFF66).to_u64()].to_u32()) ?? c)
+    } else if c >= 0xFB00 && c <= 0xFB06 {
+        push_ascii(mut r, LIGATURES[(c - 0xFB00).to_u64()])
+    } else if small_digit(c) is .Some(n) {
+        push_done(mut r, folded(std.text.Char.check(48 + n) ?? c))
+    } else {
+        r.push_apart(c)
+    }
+}
+
+/// Splits a letter from its marks, however many steps that takes, and drops the accents.
+priv fn Run.push_apart(mut r: Run, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Pair(a, b)) => {
+            r.push_apart(a)
+            r.push_apart(b)
+        },
+        .Some(.Single(a)) => r.push_apart(a),
+        .None => r.push_scalar(c),
+    }
+}
+
+/// Adds a character that can't be taken apart, unless it's an accent.
+priv fn Run.push_scalar(mut r: Run, c: std.text.Char) {
+    if is_accent(c) { return }
+    let low = std.text.fold_char(c)
+    if spelled_out(low) is .Some(letters) { push_ascii(mut r, letters) } else { push_done(mut r, folded(low)) }
+}
+
+/// Marks a search shouldn't depend on. Marks of other classes are part of the letter.
+priv fn is_accent(c: std.text.Char) -> bool {
+    if std.text.mark_kind(c) is .Some(kind) {
+        let class = std.text.combining_class(c)
+        kind == .Enclosing || class == 1 || (class >= 10 && class <= 36) || class >= 200
+    } else {
+        false
+    }
+}
+
+@derive(Copy)
+priv struct Scalar { c: std.text.Char, class: u8 }
+
+/// Unicode's composed form (NFC). The time it takes grows with the length, even when one letter has
+/// 100,000 marks.
+priv fn composed(text: str) -> str {
+    let apart: Vec<Scalar> = []
+    for c in text.chars() { take_apart(mut apart, c) }
+    sort_marks(mut apart)
+
+    let out: Vec<std.text.Char> = []
+    // Where the last letter is, and the class of the mark added after it. A mark joins the letter
+    // unless one of the same class or higher sits between them.
+    let letter: Option<u64> = .None
+    let between: u8 = 0
+    for s in apart {
+        if letter is .Some(at) && (between == 0 || between < s.class) && std.text.compose(out[at], s.c) is .Some(whole) {
+            out[at] = whole
+            continue
+        }
+        if s.class == 0 { letter = .Some(out.len()) }
+        between = s.class
+        out.push(s.c)
+    }
+    let joined = std.text.with_capacity(text.len())
+    for c in out { joined.push_char(c) }
+    joined
+}
+
+priv fn take_apart(mut out: Vec<Scalar>, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Pair(a, b)) => {
+            take_apart(mut out, a)
+            take_apart(mut out, b)
+        },
+        .Some(.Single(a)) => take_apart(mut out, a),
+        .None => out.push(Scalar { c, class: std.text.combining_class(c) }),
+    }
+}
+
+/// Puts each letter's marks in order of class, and keeps the order within a class. It counts instead
+/// of comparing, so many marks don't take much longer than few.
+priv fn sort_marks(mut all: Vec<Scalar>) {
+    let start: u64 = 0
+    while start < all.len() {
+        if all[start].class == 0 {
+            start += 1
+            continue
+        }
+        let end = start + 1
+        let sorted = true
+        while end < all.len() && all[end].class != 0 {
+            if all[end].class < all[end - 1].class { sorted = false }
+            end += 1
+        }
+        if !sorted {
+            let next = [0u64; 257]
+            for i in start..end { next[all[i].class.to_u64() + 1] += 1 }
+            for class in 1u64..257 { next[class] += next[class - 1] }
+            let marks = all[start..end].to_vec()
+            for m in marks {
+                let class = m.class.to_u64()
+                all[start + next[class]] = m
+                next[class] += 1
+            }
+        }
+        start = end
+    }
+}

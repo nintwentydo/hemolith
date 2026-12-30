@@ -1,4 +1,4 @@
-/// Why a vector or a search was refused.
+/// Why a vector, a search or a text index was refused.
 namespace hemolith.search
 
 @derive(Copy, Eq, Show)
@@ -27,6 +27,14 @@ pub enum Error.Kind {
     WrongBlock { length: u64, rows: u64, found: u64 }
     /// A value offered to a [[Top]] is NaN, which has no place in any order.
     NotANumber
+    /// The search has no letters or numbers in it.
+    NoWords
+    /// The text index was made with other rules for splitting words, so it has to be built again.
+    OldIndex
+    /// The text index disagrees with itself, so it has to be built again.
+    DamagedIndex
+    /// The text index couldn't be read. The code is the reader's own.
+    ReadFailed { code: u64 }
 }
 
 /// A short code that stays the same between releases.
@@ -40,5 +48,9 @@ pub fn Error.code(e: Error) -> str {
         .AllZero => "vector_zero",
         .WrongBlock { .. } => "vector_block",
         .NotANumber => "value_not_a_number",
+        .NoWords => "no_words",
+        .OldIndex => "text_index_old",
+        .DamagedIndex => "text_index_damaged",
+        .ReadFailed { .. } => "text_index_read_failed",
     }
 }
