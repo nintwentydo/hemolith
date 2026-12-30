@@ -2,9 +2,17 @@
 /// references to rows that were never there.
 namespace hemolith.tables
 
-fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+/// Checks everything the request did, saves it with its reply if it has one, and waits until it's safe.
+fn finish_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    // One time for all of it, so a reply can't be new enough to check and too old to keep.
+    let now = std.sys.Clock.wall().ns
+    check_all(m, plan, mut d, reply, now, cutoff)?
+    save_request(m, plan, mut d, reply, now, cutoff)?
+}
+
+priv fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, now: i64, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     cutoff.check()?
-    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r)? }
+    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }
     check_unique(m, plan, mut d, cutoff)?
     check_references(m, plan, mut d, cutoff)?
 }
@@ -194,15 +202,13 @@ priv fn refuse_blocked(m: Here, plan: Plan, mut d: Desk, in_the_way: Vec<InTheWa
     if !blockers.is_empty() { fail .DeleteBlocked(blockers) }
 }
 
-/// Saves everything the request did, with its reply if it has one, and waits until it's safe.
-fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+priv fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, now: i64, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if reply is .None && d.work.changed.is_empty() && d.work.record.is_empty() {
         // Nothing to save, but what it read still has to be safe before anyone hears about it.
         end_early(m, mut d)
         settle_all(m, mut d)?
         return
     }
-    let now = std.sys.Clock.wall().ns
     let r = start_record()
     if reply is .Some(saved) {
         let floor = keep_reply(m, mut d, saved, now)?

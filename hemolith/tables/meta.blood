@@ -26,7 +26,7 @@ fn next_key(table: u32) -> [u8; 8] {
     [110, 101, 120, 116, (table >> 24).to_u8(), (table >> 16 & 255).to_u8(), (table >> 8 & 255).to_u8(), (table & 255).to_u8()]
 }
 
-priv fn piece_key(i: u64) -> Vec<u8> {
+fn piece_key(i: u64) -> Vec<u8> {
     let key = text_key("piece")
     key.push_u32_be(i.to_u32())
     key

@@ -118,6 +118,97 @@ test "replies: a write ID has to be a UUIDv7 from no more than a day ahead" {
     }
 }
 
+test "replies: a floor that's damaged is never compared with" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, At(100 * HOUR) } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        keep_now(mut s, write_key(100, 1, 1), 1)?
+        let bad = refused("damaged_settings", 7)
+        for floor in [Vec.new<u8>(), [1, 2, 3], Vec.filled<u8>(17, 0)] {
+            meddle(s, META, text_key("floor"), .Some(floor.clone()))?
+            let m = s.start()?
+            defer m.close()
+            let write = write_key(100, 2, 1)
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try hemolith.run.Changes.earlier(write)) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(bad.clone())
+                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [] }), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(bad.clone())
+                hemolith.run.Changes.undo()
+                assert (try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: [] })) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(bad.clone())
+            }
+        }
+    }
+}
+
+/// Every look at the time of day moves it on by an hour.
+priv layer Hurrying(from: u64): std.sys.Clock {
+    let hours: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp {
+        let n = std.sync.Shared.with_mutex(hours) { mut h => h += 1; h - 1 }
+        std.time.Timestamp { ns: ((from + n * HOUR) * 1_000_000).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// It's a day old to the millisecond when it's checked. If the clock were read again to save it, it would be cleared away at once.
+test "replies: a write that's nearly too old is saved by the same time it was checked by" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(100 * HOUR) } { create("/db", small())? }
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        provide { Hurrying(124 * HOUR) } { finish_at_once(mut s, write_key(100, 1, 1))? }
+        provide { Hurrying(124 * HOUR) } { refuse_at_once(mut s, write_key(100, 2, 1))? }
+        assert standing(mut s, 124 * HOUR, write_key(100, 1, 1))? == .Same([1])
+        assert standing(mut s, 124 * HOUR, write_key(100, 2, 1))? == .Same([2])
+    }
+}
+
+priv fn finish_at_once(mut s: Session, write: hemolith.run.WriteKey) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [1] }), hemolith.run.Cutoff {})?
+    }
+}
+
+priv fn refuse_at_once(mut s: Session, write: hemolith.run.WriteKey) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { let _ = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: [2] })? }
+}
+
+/// Nobody knows whether the refusal was kept. It changed no rows, so what the layer reads is still right.
+test "replies: reads carry on after a refusal that may not have been kept, and changes don't" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } { begin_now()?; let _ = put_row(m.schema(), "T", 1, [("n", .Int(1))])?; save_it()? }
+        }
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            let before = rows_text(m.schema(), "T")?
+            Shaker.plan(1, false)
+            assert (try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: write_key(0, 1, 1), reply: [1] })) is .Err(.MaybeSaved(_))
+            assert before.len() == 1 && rows_text(m.schema(), "T")? == before
+            assert (try begin_now()) is .Err(.Failed(_))
+        }
+    }
+}
+
 test "replies: one that's too old is refused, and never run again" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         provide { At(100 * HOUR) } { create("/db", small())? }

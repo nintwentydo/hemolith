@@ -21,8 +21,7 @@ KEPT_OR_WAITING = """    if saved is .Ok(.New) | .Err(.MaybeSaved(_)) { return s
 BEGIN_WAITS = "            w.give_up(m.s.inner, ()).wait(m.s.inner) catch { e => fail store_refusal(e) }\n            fail why\n"
 FOR_READING = """    // It sees everything through its own write.
     if d.trees.is_writing() { return }
-    // Saving failed, so what this request did is gone. Reading the moment would show a request that never happened.
-    if !(d.phase is .Idle) { fail fault("must_undo", 0) }
+    check_undone(d)?
     if d.is_over { fail fault("request_over", 0) }
 """
 COVER_KEPT = "    if !d.common.is_empty() { if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? } }\n"
@@ -114,12 +113,12 @@ MISTAKES = [
 
     # Write IDs and replies
     ("another write with the same ID gets the first one's reply", ROWS, (REPLIES, "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.len() >= FINGERPRINT {")),
-    ("a write ID from far ahead is fine", ROWS, (REPLIES, " || time_of(write.id) > now + MOST_AHEAD { fail .BadWriteId }", " { fail .BadWriteId }")),
+    ("a write ID from far ahead is fine", ROWS, (REPLIES, " || time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }", " { fail .BadWriteId }")),
     ("clearing old replies leaves no floor", ROWS, (REPLIES, "    d.trees.write[0].put(m.s.inner, META, b\"floor\", last) catch { e => fail store_refusal(e) }\n", "")),
-    ("a write at the floor is new", ROWS, (REPLIES, "    if has_floor && !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
+    ("a write at the floor is new", ROWS, (REPLIES, "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
     ("replies are never cleared", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep >= ms || old.len() < CLEARED {")),
     ("a reply that isn't old goes too", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {")),
-    ("finish keeps a second reply for one write", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r)? }\n", "")),
+    ("finish keeps a second reply for one write", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),
     ("the reply isn't in the log", SAVING, (FINISH, "        push_reply(mut r, saved, floor)\n", "        let _ = floor\n")),
     ("the floor isn't in the log", SAVING, (RECORD, "    if floor is .Some(id) {\n", "    if floor is .Some(id) && id == saved.write.id {\n")),
     ("a kept refusal isn't in the log", SAVING, (REPLIES, "    push_reply(mut record, r, floor)\n", "    let _ = floor\n")),
@@ -152,12 +151,13 @@ MISTAKES = [
      (FINISH, "    cutoff.check()?\n    hand_over(m, mut d, now, r, room)?\n", "    let cut = try cutoff.check()\n    hand_over(m, mut d, now, r, room)?\n    cut?\n")),
     ("a save that worked is called cut short", ROWS, (FINISH, "    hand_over(m, mut d, now, r, room)?\n", "    hand_over(m, mut d, now, r, room)?\n    cutoff.check()?\n")),
     ("a delete that's told to give up carries on, and says that it worked", ROWS,
-     (LAYER, "numbers, most, cutoff, mut cleared)? }\n", "numbers, most, cutoff, mut cleared) catch { .Stopped => {}, .OutOfTime => {}, e => fail e } }\n")),
+     (LAYER, "start_change(mut d[0])?; delete_rows(here, pick(own, here.s.plan), mut d[0], table, numbers, most, cutoff, mut cleared)? }\n",
+      "start_change(mut d[0])?; let cut = try delete_rows(here, pick(own, here.s.plan), mut d[0], table, numbers, most, cutoff, mut cleared); if !(cut is .Err(.Stopped | .OutOfTime)) { cut? } }\n")),
     ("a begin that gives up leaves its request open", ROWS,
      (LAYER, "        d.unsure.push_linear(w.give_up(m.s.inner, ()))\n        fail why\n    }\n    match", "        d.trees.write.push_linear(w)\n        d.phase = .Open\n        fail why\n    }\n    match")),
 
     # Calls in the wrong order
     ("a request that failed can carry on", ROWS, (LAYER, "        .Failed => fail refused(\"must_undo\", 0),\n", "        .Failed => {},\n")),
     ("reads after a save come from before it", ROWS, (LAYER, "    if d.is_over { fail fault(\"request_over\", 0) }\n", "")),
-    ("reads after a save that failed come from before it", SAVING, (LAYER, FOR_READING, FOR_READING.replace("    if !(d.phase is .Idle) { fail fault(\"must_undo\", 0) }\n", ""))),
+    ("reads after a save that failed come from before it", SAVING, (LAYER, FOR_READING, FOR_READING.replace("    check_undone(d)?\n", ""))),
 ]
