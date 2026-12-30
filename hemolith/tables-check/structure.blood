@@ -1,0 +1,118 @@
+// Structure changes as the driver writes them, and the structure as it's told back.
+namespace hemolith.tables_check
+
+priv fn make_change(c: Change) -> hemolith.schema.Change fails { BadLine } {
+    match c {
+        .CreateTable { name, fields, uniques, ends } => {
+            let made: Vec<hemolith.schema.NewField> = []
+            for f in fields {
+                let field = make_field(f)?
+                made.push(move field)
+            }
+            .CreateTable(hemolith.schema.NewTable {
+                name: name.clone(),
+                fields: made,
+                uniques: [hemolith.schema.NewUnique { fields: u.clone() } for u in uniques],
+                ends: make_ends(ends),
+            })
+        },
+        .DropTable { table } => .DropTable(table.clone()),
+        .RenameTable { table, to } => .RenameTable { table: table.clone(), to: to.clone() },
+        .AddField { table, field } => {
+            let made = make_field(field)?
+            .AddField { table: table.clone(), field: made }
+        },
+        .DropField { table, field } => .DropField { table: table.clone(), field: field.clone() },
+        .RenameField { table, field, to } => .RenameField { table: table.clone(), field: field.clone(), to: to.clone() },
+        .SetType { table, field, kind } => {
+            let made = make_kind(kind)?
+            .SetType { table: table.clone(), field: field.clone(), kind: made }
+        },
+        .SetOptional { table, field, optional } => .SetOptional { table: table.clone(), field: field.clone(), optional },
+        .SetOnDelete { table, field, rule } => .SetOnDelete { table: table.clone(), field: field.clone(), rule: make_rule(rule)? },
+        .AddUnique { table, fields } => .AddUnique { table: table.clone(), unique: hemolith.schema.NewUnique { fields: fields.clone() } },
+        .DropUnique { table, fields } => .DropRule { table: table.clone(), rule: .Unique(fields.clone()) },
+        .SetEnds { table, ends } => .SetEnds { table: table.clone(), ends: make_ends(ends) },
+        .CreateIndex { table, fields } => .CreateIndex { table: table.clone(), index: hemolith.schema.NewIndex { fields: make_index(fields) } },
+        .DropIndex { table, fields } => .DropIndex(.On { table: table.clone(), fields: make_index(fields) }),
+        .DropChoice { table, field, choice } => .DropChoice { of: .On { table: table.clone(), field: field.clone() }, choice: choice.clone() },
+    }
+}
+
+priv fn make_index(fields: Vec<IndexField>) -> Vec<hemolith.schema.NewIndexField> {
+    [hemolith.schema.NewIndexField { name: f.name.clone(), descending: f.descending } for f in fields]
+}
+
+priv fn make_ends(ends: Option<Ends>) -> Option<hemolith.schema.NewEnds> {
+    let .Some(e) = ends else { return .None }
+    .Some(if e.both_ways { .Between { a: e.first.clone(), b: e.second.clone() } } else { .From { start: e.first.clone(), end: e.second.clone() } })
+}
+
+priv fn make_rule(rule: str) -> hemolith.schema.OnDelete fails { BadLine } {
+    if rule == "restrict" { return .Restrict }
+    if rule == "cascade" { return .Cascade }
+    if rule == "set null" { return .SetNull }
+    fail bad_line("no such delete rule: $rule")
+}
+
+priv fn make_field(f: Field) -> hemolith.schema.NewField fails { BadLine } {
+    let kind = make_kind(f.kind)?
+    let default = make_default(f)?
+    let on_delete: hemolith.schema.OnDelete = .Restrict
+    if f.on_delete is .Some(rule) { on_delete = make_rule(rule)? }
+    hemolith.schema.NewField { name: f.name.clone(), kind, optional: f.optional, default, on_delete }
+}
+
+priv fn make_default(f: Field) -> Option<hemolith.schema.NewDefault> fails { BadLine } {
+    let .Some(text) = f.default else { return .None }
+    // A choice is given as text here, and the schema finds its number.
+    let kind = simple_kind(f.kind.name, f.kind.places) ?? .Text
+    .Some(.Value(read_value(hemolith.schema.Schema.new(), .Some(text.clone()), kind)?))
+}
+
+priv fn simple_kind(name: str, places: u8) -> Option<hemolith.value.FieldType> {
+    if name == "text" { return .Some(.Text) }
+    if name == "boolean" { return .Some(.Bool) }
+    if name == "bytes" { return .Some(.Bytes) }
+    if name == "json" { return .Some(.Json) }
+    if name == "int" { return .Some(.Int) }
+    if name == "decimal" { return .Some(.Decimal(places)) }
+    if name == "float" { return .Some(.Float) }
+    if name == "date" { return .Some(.Date) }
+    if name == "time" { return .Some(.Time) }
+    if name == "timestamp" { return .Some(.Timestamp) }
+    .None
+}
+
+priv fn make_kind(k: Kind) -> hemolith.schema.NewType fails { BadLine } {
+    if k.name == "enum" { return .Choices(k.list.clone()) }
+    if k.name == "references" { return .Reference(k.list.clone()) }
+    let .Some(simple) = simple_kind(k.name, k.places) else { fail bad_line("no such type: ${k.name}") }
+    match simple {
+        .Text => .Text,
+        .Bool => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Int => .Int,
+        .Decimal(places) => .Decimal(places),
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        .Enum(_) | .Reference(_) => fail bad_line("no such type: ${k.name}"),
+    }
+}
+
+priv fn say_structure(number: u64, s: hemolith.schema.Schema) -> StructureSays {
+    let tables = [
+        TableSays {
+            number: t.number,
+            name: t.name.clone(),
+            fields: [FieldSays { slot: f.slot, name: f.name.clone(), index: f.index } for f in t.fields],
+            uniques: [UniqueSays { number: u.number, slots: u.fields.clone() } for u in t.uniques],
+            indexes: [IndexSays { number: x.number, slots: [f.slot for f in x.fields], descending: [f.descending for f in x.fields] } for x in t.indexes],
+        }
+        for t in s.tables()
+    ]
+    StructureSays { number, tables }
+}
