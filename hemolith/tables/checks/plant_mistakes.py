@@ -424,6 +424,25 @@ MISTAKES = [
     # nobody knows about a write that was safe.
     ("the store forgets that a tidy-up has told the root how long the log's files are", "../store/tidy.blood",
      "        d.unsure = 0\n        d.known = known\n", "        d.unsure = 0\n        d.known = Known { sizes: d.known.sizes, reached: known.reached }\n"),
+    # The structures that closed sessions leave for new ones
+    ("a kept structure is used whatever its number is", "tables.blood", "    if number == known { return .None }", "    if known != 0 { return .None }"),
+    ("an old structure is swapped for another kept one, and nobody looks at its number", "tables.blood",
+     "                snapshot.close()\n                s.plan = plan\n",
+     "                s.plan = s.db.spare.with { mut spare => spare.pop() } ?? plan\n                return Moment { s, snapshot: move snapshot }\n"),
+    ("what a request changes the structure to is kept before it's saved, and its number is used again", "structure.blood",
+     "    d.common[0].structures = std.num.max(d.common[0].structures, plan.number) + 1\n    let new = Plan.of(d.common[0].structures, next.clone())\n",
+     "    d.common[0].structures = plan.number + 1\n    let new = Plan.of(d.common[0].structures, next.clone())\n"
+     "    let early = Plan.of(d.common[0].structures, next.clone())\n    m.s.db.spare.with { mut spare => spare.push(early) }\n"),
+    ("any kept structure that's newer than the session's own is used without a look at the moment", "tables.blood",
+     "    let known = s.plan.number\n", "    if s.db.spare.with { mut spare => spare.pop() } is .Some(p) { if p.number > s.plan.number { s.plan = p; return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } } }\n        let known = s.plan.number\n"),
+    ("a request that's running goes by the newest structure that was kept", "layer.blood",
+     "            if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }\n",
+     "            if known.id != id {\n                known = hemolith.run.Structure { id, schema: plan.schema.clone() }\n"
+     "                if here.s.db.spare.with { mut spare => spare.pop() } is .Some(p) { if p.number > plan.number { known.schema = p.schema } }\n            }\n"),
+    ("big structures are kept as often as small ones", "tables.blood", " && all <= MOST_SPARE_SIZE", ""),
+    ("there's no end to how many are kept", "tables.blood", "spare.len() < MOST_SPARE && ", ""),
+    ("one that's too big is never kept", "tables.blood", "    spare.is_empty() || ", "    "),
+    ("a structure's size leaves out its fields", "plan.blood", "        fields += t.fields.len()\n", ""),
 ]
 
 

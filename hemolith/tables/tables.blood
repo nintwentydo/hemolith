@@ -83,7 +83,18 @@ pub struct Database {
     priv map_key: std.crypto.SipKey,
     /// Empty while a write has it. Whoever has the store's turn has this too.
     priv common: std.sync.Mutex<Vec<Common>>,
+    /// Structures that closed sessions had, for new ones to start with. Working one out takes longer than most reads do.
+    ///
+    /// Any of them can be out of date, and that's fine: [[Session.start]] only uses one whose number is the moment's own.
+    priv spare: std.sync.Mutex<Vec<Plan>>,
 }
+
+/// How many structures to keep. There's no use for more than there are sessions at once.
+priv const MOST_SPARE: u64 = 64
+
+/// How many tables, fields and indexes the kept structures can describe between them. Nothing counts this memory, so 64 copies of a
+/// structure with thousands of tables would be too much. One is always kept, whatever its size.
+priv const MOST_SPARE_SIZE: u64 = 100_000
 
 /// What writes remember between them, so that they don't have to look it up. Each write checks it against what it reads.
 struct Common {
@@ -101,7 +112,8 @@ struct Common {
 pub linear struct Session {
     priv db: view Database,
     priv inner: hemolith.store.Session,
-    /// The structure of the last request. The next one nearly always has the same.
+    /// The structure of the last request here, or of an earlier session. The next one nearly always has the same, and [[Session.start]]
+    /// makes sure.
     priv plan: Plan,
     priv desk: std.sync.Mutex<Vec<Desk>>,
 }
@@ -183,6 +195,7 @@ pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.s
         store: move store, id: known.id, opened, keys: known.keys, map_key,
         keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS,
         common: std.sync.Mutex.new([Common { maker, next: std.SecureMap.with_key(map_key), oldest: .None, structures: 0 }]),
+        spare: std.sync.Mutex.new([]),
     }
 }
 
@@ -192,8 +205,9 @@ priv const MOST_HOURS: u64 = 876_600
 
 /// Closes the files. Every session has to be closed first, which Blood checks.
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
-    let Database { store, common, .. } = move db
+    let Database { store, common, spare, .. } = move db
     let _ = std.sync.Mutex.into_inner(move common)
+    let _ = std.sync.Mutex.into_inner(move spare)
     store.close()
 }
 
@@ -208,13 +222,22 @@ pub fn Database.page_looks(db: Database) -> (u64, u64) { db.store.page_looks() }
 
 pub fn Database.open_session(db: Database) -> Session from { db } fails { Error } {
     let inner = db.store.open_session() catch { e => fail store_error(e) }
-    Session { db, inner: move inner, plan: Plan.nothing(), desk: std.sync.Mutex.new(Vec.new_linear<Desk>()) }
+    let plan = db.spare.with { mut spare => spare.pop() ?? Plan.nothing() }
+    Session { db, inner: move inner, plan, desk: std.sync.Mutex.new(Vec.new_linear<Desk>()) }
 }
 
 pub fn Session.close(move s: Session) needs { std.sys.Fs } {
-    let Session { inner, desk, .. } = move s
+    let Session { db, inner, plan, desk } = move s
     for d in move std.sync.Mutex.into_inner(move desk) { drop_desk(inner, move d) }
+    // It came from a moment, so it was saved. What a request was changing the structure to never gets here.
+    if plan.number != 0 { db.spare.with { mut spare => if has_room(spare, plan.size) { spare.push(plan) } } }
     inner.close()
+}
+
+priv fn has_room(spare: [Plan], size: u64) -> bool {
+    let all = size
+    for i in 0..spare.len() { all = all.saturating_add(spare[i].size) }
+    spare.is_empty() || spare.len() < MOST_SPARE && all <= MOST_SPARE_SIZE
 }
 
 /// Moves what's safe in the log into the data file. It happens by itself when it's due, so nobody has to call this.
@@ -229,6 +252,9 @@ pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.t
 pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.upkeep() catch { e => fail store_error(e) } }
 
 /// The newest moment that's safe on the disk. This never waits for a write.
+///
+/// The structure's number is read out of the moment itself every time, so a structure that's been changed since is never used. No number
+/// is ever used twice while a database is open, even for a change that was undone.
 pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } fails { Error } {
     loop {
         let known = s.plan.number

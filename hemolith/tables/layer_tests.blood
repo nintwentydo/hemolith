@@ -481,3 +481,85 @@ test "layer: a row can be exactly as long as a tree takes, and no longer" {
         check_all_is_well(mut s)?
     }
 }
+
+/// The names of the tables in the newest moment, as a new session sees them, and whether it had to work the structure out.
+priv fn names_now(db: Database) -> (Vec<str>, bool) needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let had = s.plan.number
+    let m = s.start()?
+    defer m.close()
+    ([t.name.clone() for t in m.schema().tables()], m.structure().number != had)
+}
+
+test "layer: a new session starts with the last one's structure, and never uses one that's out of date" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let db = database_of([new_table("A", [int_field("n")], [], .None)])?
+            defer db.close()
+            // The first one works it out, and the others don't have to.
+            assert names_now(db)? == (["A"], true)
+            for _ in 0..3 { assert names_now(db)? == (["A"], false) }
+
+            // Three sessions that all have the old one, and give it back after somebody has changed it.
+            {
+                let (one, two, three) = (db.open_session()?, db.open_session()?, db.open_session()?)
+                defer one.close()
+                defer two.close()
+                defer three.close()
+                for _ in 0..2 {
+                    let (a, b) = (one.start()?, two.start()?)
+                    defer a.close()
+                    defer b.close()
+                    assert a.schema().table_named("A").is_some() && b.schema().table_named("A").is_some()
+                }
+                restructure_now(mut three, [.RenameTable { table: "A", to: "B" }])?
+                // An old moment keeps its own.
+                let m = one.start()?
+                defer m.close()
+                assert m.schema().table_named("B").is_some()
+            }
+            // Whichever they're handed, all of them say what's there now. Taken together, that's every one that was kept.
+            {
+                let (one, two, three, four) = (db.open_session()?, db.open_session()?, db.open_session()?, db.open_session()?)
+                defer one.close()
+                defer two.close()
+                defer three.close()
+                defer four.close()
+                assert db.spare.with { x => x.len() } == 0
+                let (a, b, c, d) = (one.start()?, two.start()?, three.start()?, four.start()?)
+                defer a.close()
+                defer b.close()
+                defer c.close()
+                defer d.close()
+                for m in [a.schema(), b.schema(), c.schema(), d.schema()] { assert [t.name.clone() for t in m.tables()] == ["B"] }
+            }
+
+            // A change that was undone was never anybody's structure, and the next change has another number.
+            {
+                let s = db.open_session()?
+                defer s.close()
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    let _ = restructure_here([new_table("Undone", [int_field("n")], [], .None)])?
+                    hemolith.run.Changes.undo()
+                }
+            }
+            assert names_now(db)? == (["B"], false)
+            {
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [new_table("C", [int_field("n")], [], .None)])?
+                // This session hasn't looked since, so what it gives back is old.
+            }
+            assert names_now(db)? == (["B", "C"], true)
+            assert names_now(db)? == (["B", "C"], false)
+        }
+        // Another time that it's open has nothing from this one.
+        let db = open("/db", small())?
+        defer db.close()
+        assert names_now(db)? == (["B", "C"], true)
+    }
+}

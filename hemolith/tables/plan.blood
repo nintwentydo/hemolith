@@ -10,6 +10,8 @@ struct Plan {
     tables: Vec<TablePlan>,
     /// Indexes, unique rules and references, in order of their numbers.
     indexes: Vec<IndexPlan>,
+    /// How many tables, fields and indexes it describes, as a rough measure of the memory it takes.
+    size: u64,
 }
 
 struct TablePlan {
@@ -64,7 +66,7 @@ struct Points {
     is_guest: bool,
 }
 
-fn Plan.nothing() -> Plan { Plan { number: 0, schema: hemolith.schema.Schema.new(), tables: [], indexes: [] } }
+fn Plan.nothing() -> Plan { Plan { number: 0, schema: hemolith.schema.Schema.new(), tables: [], indexes: [], size: 0 } }
 
 fn part_of(f: hemolith.schema.Field, descending: bool) -> Part {
     Part { slot: f.slot, kind: f.kind.clone(), descending, before: f.before.clone() }
@@ -73,8 +75,10 @@ fn part_of(f: hemolith.schema.Field, descending: bool) -> Part {
 fn Plan.of(number: u64, move schema: hemolith.schema.Schema) -> Plan {
     let tables: Vec<TablePlan> = []
     let indexes: Vec<IndexPlan> = []
+    let fields: u64 = 0
     for t in schema.tables() {
         let table = tables.len()
+        fields += t.fields.len()
         for u in t.uniques {
             let parts = [part_of(f, false) for slot in u.fields if t.field(slot) is .Some(f)]
             indexes.push(IndexPlan { number: u.number, table, tree: index_tree(u.number), parts, either_way: t.either_way(u), job: .Unique })
@@ -91,7 +95,8 @@ fn Plan.of(number: u64, move schema: hemolith.schema.Schema) -> Plan {
         tables.push(TablePlan { number: t.number, version: t.version, slots: t.slots(), indexes: [], references: [], users: [] })
     }
     indexes.sort_by { a, b => a.number.cmp(b.number) }
-    let plan = Plan { number, schema, tables, indexes }
+    let size = tables.len() + fields + indexes.len()
+    let plan = Plan { number, schema, tables, indexes, size }
     for i in 0..plan.indexes.len() {
         let table = plan.indexes[i].table
         plan.tables[table].indexes.push(i)
