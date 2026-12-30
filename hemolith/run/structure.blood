@@ -37,6 +37,9 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
         .Ok(done) => move done,
         .Err(e) => {
             let at = if e.change is .Some(i) { a.places[i] } else { a.places[0] }
+            if e.change is .Some(i) && e.code() == "unknown_field" && indexes_id(a.changes[i]) {
+                fail refuse(mut c, .BadRule, at, "An index can't use 'id'. Every table already finds a row by its ID. Leave it out.")
+            }
             fail refuse(mut c, .Structure(e.code()), at, e.message())
         },
     }
@@ -72,6 +75,13 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     }
     let Asking { places, .. } = move a
     StructureStep { next, steps, again, unsaid, places }
+}
+
+/// `id` isn't in the list of a table's fields, so `schema` would only say that it doesn't know it.
+priv fn indexes_id(change: hemolith.schema.Change) -> bool {
+    let .CreateIndex { index, .. } = change else { return false }
+    for i in 0..index.fields.len() { if index.fields[i].name == "id" { return true } }
+    false
 }
 
 /// Where this request has a check, if it does. Two tables can have the same one, and then the name says
