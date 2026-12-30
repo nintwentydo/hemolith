@@ -113,6 +113,7 @@ test "part of a run is found in scripts written without spaces" {
         ("Javanese", "\u{a98f}\u{a9a4}\u{a995}"),
         ("Yi", "\u{a188}\u{a320}\u{a259}"),
         ("Han past U+323AF", "\u{323b0}\u{323b1}\u{323b2}"),
+        ("half-width Hangul", "\u{ffa1}\u{ffc2}\u{ffa4}"),
         ("Balinese", "\u{1b13}\u{1b26}\u{1b2d}"),
         ("Batak", "\u{1bc2}\u{1bc7}\u{1bd1}"),
         ("Bopomofo", "\u{3105}\u{311a}\u{3128}"),

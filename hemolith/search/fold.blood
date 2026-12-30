@@ -32,7 +32,7 @@ priv fn is_unspaced(c: u32) -> bool {
 }
 
 /// A script is here if Unicode's line-breaking rules let a line end between its letters.
-priv const UNSPACED: [(u32, u32); 30] = [
+priv const UNSPACED: [(u32, u32); 31] = [
     (0x3038, 0x318F), // Han numbers, kana, Bopomofo and Hangul letter parts
     (0xE00, 0xEFF), // Thai and Lao
     (0x1000, 0x109F), // Burmese
@@ -51,6 +51,7 @@ priv const UNSPACED: [(u32, u32); 30] = [
     (0xA960, 0xA9FF), // more Hangul letter parts, Javanese, and more Burmese
     (0xAA00, 0xAADF), // Cham, more Burmese, and Tai Viet
     (0xF900, 0xFAFF), // Han, for old systems
+    (0xFFA0, 0xFFDC), // half-width Hangul letter parts
     (0x11000, 0x1107F), // Brahmi
     (0x11300, 0x113FF), // Grantha and Tulu-Tigalari
     (0x116D0, 0x116FF), // more Burmese numbers
