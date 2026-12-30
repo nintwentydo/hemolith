@@ -1,0 +1,210 @@
+/// How a [[State]] is written as bytes.
+///
+/// Numbers are little-endian and have a fixed size, and every list is in order, so each state has
+/// exactly one spelling:
+///
+/// ```text
+/// version u8 = 1
+/// next user ID u64, next role ID u64
+/// role count u32, then for each role, in order of ID:
+///     ID u64, name, grant count u32, then for each grant, in order of place:
+///         place u8 (0 everywhere, 1 a database, 2 a table), database u32 and table u32 if it has them
+///         what it allows u8, one bit each
+/// user count u32, then for each user, in order of ID:
+///     ID u64, name, password hash 32 bytes
+///     kind u8 (0 admin, 1 manager, 2 ordinary, 3 ordinary and made by a manager)
+///     for 1, the role IDs it can hand out; for 3, the manager's ID u64
+///     its role IDs
+/// ```
+///
+/// A name is its length as a u8, then its bytes. A list of role IDs is its length as a u32, then
+/// each ID as a u64, in order.
+namespace hemolith.access
+
+priv const SAVED_VERSION: u8 = 1
+
+/// Writes the whole state. It holds password hashes, so keep it as private as the data.
+pub fn State.to_bytes(s: State) -> Vec<u8> {
+    let out: Vec<u8> = [SAVED_VERSION]
+    out.push_u64_le(s.next_user)
+    out.push_u64_le(s.next_role)
+    out.push_u32_le(s.roles.len().to_u32())
+    for r in s.roles {
+        out.push_u64_le(r.id)
+        push_name(mut out, r.name)
+        out.push_u32_le(r.grants.len().to_u32())
+        for g in r.grants {
+            match g.place {
+                .Everywhere => out.push(0),
+                .Database { database } => {
+                    out.push(1)
+                    out.push_u32_le(database)
+                },
+                .Table { database, table } => {
+                    out.push(2)
+                    out.push_u32_le(database)
+                    out.push_u32_le(table)
+                },
+            }
+            out.push(g.allowed)
+        }
+    }
+    out.push_u32_le(s.users.len().to_u32())
+    for u in s.users {
+        out.push_u64_le(u.id)
+        push_name(mut out, u.name)
+        out.push_bytes(u.hash)
+        match u.standing {
+            .Admin => out.push(0),
+            .Manager { hands_out } => {
+                out.push(1)
+                push_ids(mut out, hands_out)
+            },
+            .Ordinary { maker: .None } => out.push(2),
+            .Ordinary { maker: .Some(id) } => {
+                out.push(3)
+                out.push_u64_le(id)
+            },
+        }
+        push_ids(mut out, u.roles)
+    }
+    out
+}
+
+/// A name is never longer than [[MAX_NAME_BYTES]], so its length fits in a byte.
+priv fn push_name(mut out: Vec<u8>, name: str) {
+    out.push(name.len().to_u8())
+    out.push_bytes(name)
+}
+
+priv fn push_ids(mut out: Vec<u8>, ids: [u64]) {
+    out.push_u32_le(ids.len().to_u32())
+    for id in ids { out.push_u64_le(id) }
+}
+
+/// Reads what [[State.to_bytes]] wrote. It never traps, whatever the bytes are, and refuses anything
+/// that isn't the one right spelling of a state that keeps every rule.
+///
+/// Going back to older bytes also goes back to older IDs, so drop every [[Login]] made since then.
+pub fn State.from_bytes(bytes: [u8]) -> State needs { std.sys.Random } fails { Error } {
+    let s = empty_state(random_key()?)
+    let r = std.bytes.Reader.new(bytes)
+    try { s.read(mut r)? } catch { damage => fail Error.BadBytes { at: r.pos(), damage } }
+    s
+}
+
+/// Fills in an empty state. Nothing is reserved from a length in the bytes: lists grow as entries
+/// are read, and a length that promises more than is there runs into `CutShort`.
+priv fn State.read(mut s: State, mut r: std.bytes.Reader) fails { Damage } {
+    if next_u8(mut r)? != SAVED_VERSION { fail .UnknownVersion }
+    s.next_user = next_u64(mut r)?
+    s.next_role = next_u64(mut r)?
+    let roles = next_u32(mut r)?
+    for _i in 0..roles { s.read_role(mut r)? }
+    let users = next_u32(mut r)?
+    for _i in 0..users { s.read_user(mut r)? }
+    if r.remaining() > 0 { fail .TrailingBytes }
+}
+
+priv fn State.read_role(mut s: State, mut r: std.bytes.Reader) fails { Damage } {
+    let last: Option<u64> = if s.roles.is_empty() { .None } else { .Some(s.roles[s.roles.len() - 1].id) }
+    let id = next_id(mut r, last, s.next_role)?
+    let name = next_name(mut r)?
+    if s.role_ids.contains_str(name) { fail .NameTwice }
+    let grants: Vec<Grant> = []
+    let count = next_u32(mut r)?
+    let last_place: Option<Place> = .None
+    for _i in 0..count {
+        let g = next_grant(mut r)?
+        if last_place is .Some(before) { if g.place <= before { fail .OutOfOrder } }
+        last_place = .Some(g.place)
+        grants.push(g)
+    }
+    s.role_ids.insert(name.clone(), id)
+    s.roles.push(Role { id, name, grants })
+}
+
+priv fn State.read_user(mut s: State, mut r: std.bytes.Reader) fails { Damage } {
+    let last: Option<u64> = if s.users.is_empty() { .None } else { .Some(s.users[s.users.len() - 1].id) }
+    let id = next_id(mut r, last, s.next_user)?
+    let name = next_name(mut r)?
+    if s.user_ids.contains_str(name) { fail .NameTwice }
+    let hash: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { hash[i] = next_u8(mut r)? }
+    let kind = next_u8(mut r)?
+    let standing: Standing = if kind == 0 { .Admin }
+        else if kind == 1 { .Manager { hands_out: s.next_roles(mut r)? } }
+        else if kind == 2 { .Ordinary { maker: .None } }
+        else if kind == 3 { .Ordinary { maker: .Some(next_u64(mut r)?) } }
+        else { fail .UnknownValue }
+    let roles = s.next_roles(mut r)?
+    if standing is .Ordinary { maker: .Some(maker) } {
+        // Users are in order of ID and a manager is older than the users it made, so it's been read.
+        let .Some(m) = find_user(s, maker) else { fail .UnknownMaker }
+        if !(m.standing is .Manager { .. }) { fail .UnknownMaker }
+        for role in roles { if !may_hand_out(m, role) { fail .RoleOffMakersList } }
+    }
+    s.user_ids.insert(name.clone(), id)
+    s.users.push(User { id, name, hash, standing, roles })
+}
+
+priv fn next_u8(mut r: std.bytes.Reader) -> u8 fails { Damage } {
+    let .Some(x) = r.u8() else { fail .CutShort }
+    x
+}
+
+priv fn next_u32(mut r: std.bytes.Reader) -> u32 fails { Damage } {
+    let .Some(x) = r.u32_le() else { fail .CutShort }
+    x
+}
+
+priv fn next_u64(mut r: std.bytes.Reader) -> u64 fails { Damage } {
+    let .Some(x) = r.u64_le() else { fail .CutShort }
+    x
+}
+
+/// An ID above `last` and below `next`, the first one that hasn't been given out.
+priv fn next_id(mut r: std.bytes.Reader, last: Option<u64>, next: u64) -> u64 fails { Damage } {
+    let id = next_u64(mut r)?
+    if last is .Some(before) { if id <= before { fail .OutOfOrder } }
+    if id >= next { fail .IdNotGivenOut }
+    id
+}
+
+priv fn next_name(mut r: std.bytes.Reader) -> str fails { Damage } {
+    let len = next_u8(mut r)?.to_u64()
+    if len == 0 || len > MAX_NAME_BYTES { fail .BadName }
+    let .Some(raw) = r.take(len) else { fail .CutShort }
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail .BadName }
+}
+
+priv fn next_grant(mut r: std.bytes.Reader) -> Grant fails { Damage } {
+    let kind = next_u8(mut r)?
+    let place: Place = if kind == 0 { .Everywhere }
+        else if kind == 1 { .Database { database: next_u32(mut r)? } }
+        else if kind == 2 {
+            let database = next_u32(mut r)?
+            .Table { database, table: next_u32(mut r)? }
+        } else { fail .UnknownValue }
+    let allowed = next_u8(mut r)?
+    if allowed == 0 { fail .UnknownValue }
+    for shift in 0u8..8 {
+        let bit = allowed & (1u8 << shift)
+        if bit != 0 && permission_at(place, bit) is .None { fail .UnknownValue }
+    }
+    Grant { place, allowed }
+}
+
+/// A list of role IDs, in order, of roles that are there.
+priv fn State.next_roles(s: State, mut r: std.bytes.Reader) -> Vec<u64> fails { Damage } {
+    let ids: Vec<u64> = []
+    let last: Option<u64> = .None
+    let count = next_u32(mut r)?
+    for _i in 0..count {
+        let id = next_id(mut r, last, s.next_role)?
+        if find_role(s, id) is .None { fail .UnknownRole }
+        ids.push(id)
+        last = .Some(id)
+    }
+    ids
+}
