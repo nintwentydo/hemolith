@@ -430,36 +430,39 @@ test "full: a root doesn't count on a file that grew after its pages were flushe
     }
 }
 
-/// Everything fitted while it was running, so it has to fit when the same changes are made again. If those went in together, what the
-/// first one saved would still take its space while the last one needs it.
+/// Everything fitted while it was running, so it has to fit when the same changes are made again. If one write deleted the first long value
+/// and saved the next, both would need space at once. Up to three small saves go in front, so that groups of changes would split there.
 test "full: whatever fitted on a full disk still opens" {
     for size in [160_000u64, 60_000, 230_000] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
-            let options = Options { write_bytes: 262_144, kept_back: 16_384, step: 8192, log_limit: 1 << 40, ..small() }
-            create("/db", options)?
-            let there: Vec<bool> = []
-            {
+        for small_ones in 0u64..4 {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let options = Options { write_bytes: 262_144, kept_back: 16_384, step: 8192, log_limit: 1 << 40, ..small() }
+                create("/db", options)?
+                {
+                    let db = open<Error>("/db", options, long_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    // This makes the file just long enough.
+                    save_long(s, 0, size)?
+                    save_long(s, 0, 0)?
+                    s.tidy()?
+                    s.tidy()?
+                    Drive.set_faults(Faults { room: used() })
+                    for i in 0u64..small_ones { save_long(s, 60 + i, 10)? }
+                    save_long(s, 0, size)?
+                    save_long(s, 0, 0)?
+                    save_long(s, 50, size)?
+                    // A tidy-up would leave nothing to make again.
+                    assert db.stats().tidied == 2
+                }
                 let db = open<Error>("/db", options, long_again)?
                 defer db.close()
                 let s = db.open_session()?
                 defer s.close()
-                // This makes the file just long enough.
-                save_long(s, 0, size)?
-                save_long(s, 0, 0)?
-                s.tidy()?
-                s.tidy()?
-                Drive.set_faults(Faults { room: used() })
-                there = []
-                for i in 0u64..12 { let r = try save_long(s, i, size); if r is .Err(e) { assert e == Error.DiskFull }; there.push(r.is_ok()); save_long(s, i, 0)? }
-                assert there[0]
-                save_long(s, 50, size)?
+                assert db.stats().live * hemolith.pages.PAGE > size
+                is_healthy(s)?
             }
-            let db = open<Error>("/db", options, long_again)?
-            defer db.close()
-            let s = db.open_session()?
-            defer s.close()
-            assert db.stats().live * hemolith.pages.PAGE > size
-            is_healthy(s)?
         }
     }
 }
