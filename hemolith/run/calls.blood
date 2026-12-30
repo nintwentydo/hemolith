@@ -383,7 +383,7 @@ priv fn is_constant(p: Plan, id: u32) -> bool {
     match p.nodes[id.to_u64()].op {
         .Constant(_) => return true,
         .Negate(_) | .Math { .. } | .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } => {},
-        .ToDecimal { .. } | .ToFloat(_) | .ToRow { .. } => {},
+        .ToDecimal { .. } | .ToFloat(_) => {},
         _ => return false,
     }
     let inside: Vec<u32> = []

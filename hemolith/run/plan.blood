@@ -62,8 +62,6 @@ priv enum Op {
     Either { first: u32, count: u32 },
     ToDecimal { value: u32, places: u8 },
     ToFloat(u32),
-    /// An ID made into the row it belongs to.
-    ToRow { value: u32, table: u32 },
     /// Something in `Plan.smalls`.
     Small(u32),
     /// Something in `Plan.totals`.
@@ -326,7 +324,6 @@ priv fn same(p: Plan, a: u32, b: u32) -> bool {
         (.Either { first: m, count: s }, .Either { first: n, count: t }) => s == t && same_lists(p, m, n, s),
         (.ToDecimal { value: m, places: s }, .ToDecimal { value: n, places: t }) => s == t && same(p, m, n),
         (.ToFloat(m), .ToFloat(n)) => same(p, m, n),
-        (.ToRow { value: m, table: s }, .ToRow { value: n, table: t }) => s == t && same(p, m, n),
         (.Small(m), .Small(n)) => same_small(p, p.smalls[m.to_u64()], p.smalls[n.to_u64()]),
         (.Total(m), .Total(n)) => {
             let s = p.totals[m.to_u64()]
@@ -392,7 +389,6 @@ priv fn parts(p: Plan, id: u32, mut out: Vec<u32>) {
         .ThroughId(base) => out.push(base),
         .Negate(value) | .Not(value) | .ToFloat(value) => out.push(value),
         .ToDecimal { value, .. } => out.push(value),
-        .ToRow { value, .. } => out.push(value),
         .IsNull { value, .. } => out.push(value),
         .Math { left, right, .. } => {
             out.push(left)

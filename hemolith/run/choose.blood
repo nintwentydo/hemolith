@@ -65,7 +65,7 @@ priv fn is_safe(p: Plan, id: u32, changed: bool) -> bool {
     if !node.can_fail { return true }
     match node.op {
         .Small(s) => return node.reads == NOTHING && p.smalls[s.to_u64()].work is .One,
-        .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } | .ToRow { .. } => {},
+        .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } => {},
         .Through { .. } | .ThroughId(_) => if changed { return false },
         _ => return false,
     }
