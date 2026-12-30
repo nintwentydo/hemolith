@@ -63,6 +63,10 @@ pub struct Engine {
     /// Whether the list on the disk could be another one than `list`.
     priv is_unsure: std.sync.Atomic<bool>,
     priv is_stopping: std.sync.Atomic<bool>,
+    /// What went wrong lately, for [[Engine.trouble]].
+    priv notes: std.sync.Mutex<Vec<Note>>,
+    /// Why the small database can't be opened, until it is.
+    priv own_trouble: std.sync.Mutex<Option<str>>,
 }
 
 /// How the small database has been doing, and when it may be opened again if it isn't open. With `.None` that's never.
@@ -91,8 +95,8 @@ priv fn is_beheaded(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
 
 /// Opens everything in a folder. Only one program can have it open.
 ///
-/// A database that can't be opened doesn't stop this. Requests to it are told why, and so is whoever reads the server's output.
-pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+/// A database that can't be opened doesn't stop this. Requests to it are told why, and [[Engine.trouble]] says it too.
+pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
     let own = open_own(folder, options.database.store.machine_restarted) catch { why => { if why is .NotSetUp { if is_beheaded(folder)? { fail Error.UsersGone } }; fail why } }
@@ -110,6 +114,7 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
         own_tries: std.sync.Mutex.new(OwnTries { tries: Tries { opened_at: std.sys.Clock.now() }, next: .Some(0) }), list: std.sync.Mutex.new(list),
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
         is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false),
+        notes: std.sync.Mutex.new([]), own_trouble: std.sync.Mutex.new(.None),
     }
     e.fit_places()
     e.open_all()
@@ -120,7 +125,7 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
 
 /// Closes everything. Everyone who was using it has to be done.
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, .. } = move e
+    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, .. } = move e
     let Places { all } = move places
     for p in move std.sync.Mutex.into_inner(move all) { drop_place(move p) }
     for o in move std.sync.Mutex.into_inner(move own) { o.close() }
@@ -130,6 +135,8 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     }
     let _ = std.sync.Mutex.into_inner(move own_tries)
     let _ = std.sync.Mutex.into_inner(move making)
+    let _ = std.sync.Mutex.into_inner(move notes)
+    let _ = std.sync.Mutex.into_inner(move own_trouble)
     let _ = std.sync.Mutex.into_inner(move coming)
     let _ = std.sync.Mutex.into_inner(move list)
     users.release()
@@ -152,7 +159,7 @@ fn Own.load_list(o: Own) -> DatabaseList needs { std.sys.Fs } fails { Error } {
 
 /// Runs `body` with the small database. The caller has the turn. If the disk failed last time, this opens it again first, unless it's too
 /// soon for that. Once it's open again, what's in it is certain.
-fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let taken = e.own.with { mut o => std.mem.replace(mut o, Vec.new_linear<Own>()) }
     if taken.is_empty_linear() {
         match move (try e.open_own_again()) {
@@ -165,7 +172,7 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
         Vec.drain_with(move taken) { move o => o.close() }
         let now = std.sys.Clock.now()
         e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)) }
-        std.sys.Stdio.eprintln("The server's own small database stopped, because its disk failed. It'll be opened again.")
+        e.note("The server's own small database stopped, because its disk failed. It'll be opened again.")
         fail Error.MaybeSaved
     }
     let old = e.own.with { mut o => std.mem.replace(mut o, move taken) }
@@ -173,39 +180,41 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
     done?
 }
 
-priv fn Engine.open_own_again(e: Engine) -> Own needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn Engine.open_own_again(e: Engine) -> Own needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let now = std.sys.Clock.now()
     let .Some(next) = e.own_tries.with { mut t => t.next } else { fail Error.OwnGivenUp }
     if now < next { fail Error.OwnWaiting }
     match move (try open_own(e.folder, false)) {
         .Ok(o) => {
             e.own_tries.with { mut t => t.tries.opened(now) }
+            e.own_trouble.with { mut why => why = .None }
             move o
         },
         .Err(why) => {
             let can_pass = match why { .Own { why: w } => can_store_pass(w), .MaybeSaved | .InUse => true, _ => false }
             let again = e.own_tries.with { mut t => t.next = if can_pass { t.tries.not_opened(now) } else { .None }; t.next }
-            std.sys.Stdio.eprintln("The server's own small database can't be opened: $why. ${if again.is_some() { "It'll be tried again." } else { "Check the disk, then start the server again." }}")
+            let text = "The server's own small database can't be opened: $why. ${if again.is_some() { "It'll be tried again." } else { "Check the disk, then start the server again." }}"
+            e.own_trouble.with { mut now => now = .Some(text.clone()) }
             fail if again.is_some() { Error.OwnWaiting } else { Error.OwnGivenUp }
         },
     }
 }
 
 /// Saves the users and roles. The caller doesn't need the turn.
-fn Engine.save_users(e: Engine, state: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.save_users(e: Engine, state: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.with_own { o => try o.save(USERS, state) }?
 }
 
-fn Engine.load_users(e: Engine) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.load_users(e: Engine) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.with_own { o => try o.load(USERS) }?
 }
 
 /// Saves a new list, then uses it. The caller has the turn.
-fn Engine.save_list(e: Engine, move next: DatabaseList) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.save_list(e: Engine, move next: DatabaseList) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let bytes = next.to_bytes()
     let saved = try e.with_own { o => try o.save(LIST, bytes) }
     if saved is .Err(why) {
@@ -216,7 +225,7 @@ fn Engine.save_list(e: Engine, move next: DatabaseList) needs { std.sys.Fs, std.
 }
 
 /// If a disk failed while the list was being saved, finds out which one is there now and goes by that. The caller has the turn.
-fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if !e.is_unsure.load(.Acquire) { return }
     let found = e.with_own { o => try o.load_list() }?
     e.list.with { mut l => l = found }
@@ -256,7 +265,7 @@ priv const MOST_PREPARED: u64 = 4
 /// nobody up. If the name never comes, the next start of the server deletes them.
 ///
 /// It does nothing if there are enough already. Then whoever comes too late for one of those makes their own in `create_database`.
-pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let is_mine = e.prepared.with { mut all => e.coming.with { mut n => if all.len_linear() + n < MOST_PREPARED { n += 1; true } else { false } } }
     if !is_mine { return }
     let made = try e.make_one()
@@ -269,7 +278,7 @@ pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, st
     }?
 }
 
-priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     // Whether the number was saved makes no difference to anyone. Nothing has a name yet, so there's no database either way.
     let number = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
     match move (try e.make_files(number)) {
@@ -283,7 +292,7 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
 }
 
 /// Takes a number that no database had before. It's saved first, so after a power cut the server knows that it can delete the files.
-priv fn Engine.take_number(e: Engine) -> u32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn Engine.take_number(e: Engine) -> u32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -302,7 +311,7 @@ priv fn Engine.is_made(e: Engine, number: u32) { e.making.with { mut m => m.reta
 
 /// Makes an empty database. Once this returns it's there, even if the power goes, and requests can use it. If it fails, it was never
 /// there, unless the error is `MaybeSaved`. It's quick if [[Engine.prepare_database]] has just run.
-pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     check_name(name)?
     let is_taken = e.list.with { mut l => l.has(name) }
     if is_taken { fail Error.NameTaken { name: name.clone() } }
@@ -319,7 +328,7 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// Gives a prepared database its name, which is the moment it comes to be.
-priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let Prepared { number, opened } = move p
     e.turn.acquire(1)
     defer e.turn.release(1)
@@ -366,7 +375,7 @@ fn Engine.make_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, std.s
 
 /// Removes a database and everything in it. Once this returns, no request can start using it, even after a power cut. The ones that
 /// are using it can finish, and its files go after the last.
-pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -376,7 +385,7 @@ pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// The same by number. If there's no such database any more, there's nothing to do.
-fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -384,7 +393,7 @@ fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Rand
     for d in list.all { if d.stage == .Ready && d.number == number { return e.remove_now(list, number)? } }
 }
 
-fn Engine.remove_now(e: Engine, list: DatabaseList, number: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.remove_now(e: Engine, list: DatabaseList, number: u32) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let next = list.clone()
     next.set_stage(number, .BeingRemoved)
     e.save_list(next)?

@@ -5,18 +5,22 @@
 """
 
 import argparse
+import collections
+import fcntl
 import json
 import os
 import random
 import re
 import shutil
 import statistics
+import struct
 import sys
+import termios
 import threading
 import time
 import traceback
 
-from real import Real, Refused, build, uuid7
+from real import TROUBLE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -188,7 +192,7 @@ def damaged_files(program):
                 c.ask("insert into Order set number = 100; delete from Order where number = 100", database=database)
             check("bad" in json.dumps(c.manage("list_databases")), f"{what}: it isn't on the list")
             odd = server.odd_lines()
-            check(odd and all(line.startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
+            check(odd and all(TROUBLE.match(line) and TROUBLE.sub("", line).startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
             check(server.stop() == 0, f"{what}: it didn't stop cleanly")
             listed = server.command("databases", server.data).stdout
             check(re.search(r"^bad\tcan't be used: .", listed, re.M) and "good\n" in listed, f"{what}: {listed}")
@@ -323,6 +327,60 @@ def removed_while_used(program):
         check(not list((server.data / "databases").iterdir()), "its files are still there")
 
 
+def stuck_log(program):
+    """Whatever reads the log has stopped reading, and disks fail. Nothing may wait for the log, not even stopping."""
+    with Real(program, ("shop",), plug=True) as server:
+        server.pipe, server.env = True, {"PLUG_QUIET": "1"}
+        server.start()
+        c = server.client(timeout=20)
+        c.ask("create table T (n int)")
+        server.is_stuck = True
+        for _ in range(1500):
+            c.ask("select count(*) as n from T")
+        waiting = struct.unpack("i", fcntl.ioctl(server.pipe, termios.FIONREAD, b"0000"))[0]
+        # A pipe holds 65,536, and the server stops when there may not be room for its next piece of 4,096.
+        check(waiting > 50_000, f"only {waiting} bytes are waiting in the pipe, so this shows nothing")
+
+        def longest(what, ask, seconds=4):
+            """The longest that anyone waited, while the flushes of what's in `what` fail."""
+            server.fail_flush(what, always=100)
+            worst, until = 0, time.monotonic() + seconds
+            while time.monotonic() < until:
+                started = time.monotonic()
+                ask()
+                worst = max(worst, time.monotonic() - started)
+            server.mend()
+            return worst
+
+        names = iter(range(10_000))
+        got = collections.Counter()
+
+        def manage():
+            got[refusal(c.manage, "create_user", user=f"u{next(names)}", password="a-long-enough-password")] += 1
+            got[refusal(c.manage, "create_database", database=f"d{next(names)}")] += 1
+
+        def write():
+            got[refusal(c.ask, "insert into T set n = 1", write_id=uuid7())] += 1
+            time.sleep(0.01)
+
+        for what, ask in (("/users/", manage), ("/databases/1/", write)):
+            got.clear()
+            worst = longest(what, ask)
+            print(f"  while {what} failed, nobody waited longer than {worst:.1f} s: {dict(got)}")
+            check(set(got) - {None}, f"nothing failed in {what}, so this shows nothing")
+            check(worst < 10, f"someone waited {worst:.1f} s while {what} failed")
+        until = time.monotonic() + 90
+        while refusal(c.ask, "insert into T set n = 2") or refusal(c.manage, "create_user", user=f"u{next(names)}", password="a-long-enough-password"):
+            check(time.monotonic() < until, "it never got better")
+            if time.monotonic() > until:
+                break
+            time.sleep(0.2)
+        started = time.monotonic()
+        check(server.stop() == 0, "it didn't stop cleanly")
+        check(time.monotonic() - started < 15, "stopping waited for the log")
+        os.close(server.pipe)
+
+
 def one_at_a_time(program):
     """Only one program can have the folder, and a server without an admin doesn't start."""
     with Real(program, ("shop",)) as server:
@@ -448,7 +506,7 @@ def number_not_saved(program):
         check(admin.manage("list_databases")["databases"] == ["new"], "no database can be made after that")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, damaged_files, names_used_again, removed_while_used, one_at_a_time, odd_names]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names]
 
 
 def main():

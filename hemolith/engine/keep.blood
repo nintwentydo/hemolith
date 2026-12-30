@@ -1,5 +1,8 @@
 // Looking after databases: the upkeep that each one needs, opening one again after its disk failed, and deleting the files of one
 // that's been removed.
+//
+// Nothing here writes to the log, because whoever reads it can be slow or stuck, and requests wait for some of this. It notes what's
+// wrong, and `Database.upkeep` says it to the server, which knows how to log without waiting.
 namespace hemolith.engine
 
 priv const MS: u64 = 1_000_000
@@ -18,21 +21,17 @@ linear enum Job {
     Finish { number: u32, open: Vec<std.sync.Shared<Opened>>, is_removed: bool },
 }
 
-/// Looks after every database until [[Engine.stop]]. Run it on a few threads, so that one slow disk doesn't hold up the others.
-pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
-    let own_look: u64 = 0
+/// Looks after every database until [[Engine.stop]]. Run it on a few threads, so that one slow disk doesn't hold up the others. The small
+/// database isn't one of them. See [[Engine.look_after_own]].
+pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
-        if now >= own_look {
-            own_look = now + UPKEEP_NS
-            e.look_after_own()
-        }
         match move e.next_job(now) {
             .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
             .Upkeep { number, open } => {
                 let kept = open.with { o => try upkeep(o) }
                 let_go(move open)
-                if kept is .Err(why) { std.sys.Stdio.eprintln("Database $number stopped: $why. It'll be opened again.") }
+                if kept is .Err(why) { e.note("Database $number stopped: $why. It'll be opened again.") }
                 e.after_upkeep(number, kept.is_ok())
             },
             .Finish { number, open, is_removed } => {
@@ -44,7 +43,7 @@ pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.
 }
 
 /// Deletes the files of every removed database that nobody is using, for a program that has no keepers.
-pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     let numbers: Vec<u32> = []
     let open = Vec.new_linear<std.sync.Shared<Opened>>()
     e.places.all.with { mut all =>
@@ -68,12 +67,43 @@ priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
     s.upkeep()?
 }
 
-/// The small database needs the same. If someone is using it, that can wait. [[Engine.with_own]] says so if it can't be opened.
-fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+/// The small database needs the same. If someone is using it, that can wait. [[Engine.with_own]] notes it if it can't be opened.
+fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !e.turn.try_acquire(1) { return }
     defer e.turn.release(1)
     let kept = try { e.be_sure()?; e.with_own { o => try o.upkeep() }? }
-    if kept is .Err(why) { if !(why is .MaybeSaved || why is .OwnWaiting || why is .OwnGivenUp) { std.sys.Stdio.eprintln("The server's own small database: $why.") } }
+    if kept is .Err(why) { if !(why is .MaybeSaved || why is .OwnWaiting || why is .OwnGivenUp) { e.note("The server's own small database: $why.") } }
+}
+
+/// How long something that happened is part of what's wrong. The server logs something new after a second at most.
+priv const TELL_NS: u64 = 1_500 * MS
+/// The most that can wait to be told. They're about disks that fail, so more of the same says nothing new.
+priv const MOST_NOTES: u64 = 20
+
+/// Something that happened, and when it was first told.
+struct Note { text: str, told: Option<u64> }
+
+fn Engine.note(e: Engine, text: str) {
+    e.notes.with { mut all => if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }) } }
+}
+
+/// What's wrong now, and what went wrong a moment ago. `.None` when all is well.
+pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let found: Vec<str> = e.notes.with { mut all =>
+        all.retain { n => n.told.is_none() || now.saturating_sub(n.told ?? now) < TELL_NS }
+        for i in 0..all.len() { if all[i].told.is_none() { all[i].told = .Some(now) } }
+        [n.text.clone() for n in all]
+    }
+    let own: Option<str> = e.own_trouble.with { mut why => why.clone() }
+    if own is .Some(why) { found.push(why.clone()) }
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].is_removed { continue }
+            if all[i].health is .Waiting(why) | .Broken(why) { found.push("Database ${all[i].number} can't be opened: $why") }
+        }
+    }
+    if found.is_empty() { .None } else { .Some(std.text.join(found, " ")) }
 }
 
 /// Claims whichever place needs something first.
@@ -140,7 +170,7 @@ priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs {
 }
 
 /// Opens every database that isn't, one after the other.
-fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let numbers: Vec<u32> = e.places.all.with { mut all =>
         let found: Vec<u32> = []
         for i in 0..all.len_linear() {
@@ -154,13 +184,12 @@ fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock,
 }
 
 /// Opens a claimed place, and gives up the claim.
-fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let opened = try open_database(e.database_folder(number), number, e.options.database)
     match move opened {
         .Ok(o) => e.put_in_place(number, move o),
         .Err(why) => {
             let text = "$why${match why { .Store { error } => way_out(error), _ => "" }}"
-            std.sys.Stdio.eprintln("Database $number can't be opened: $text")
             let can_pass = can_pass(why)
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
@@ -195,7 +224,7 @@ fn can_store_pass(why: hemolith.store.Error) -> bool {
 
 /// Deletes what's left of a removed database, then takes it off the list. The list is what lets the server delete them after a power
 /// cut, so that comes last. If anything fails, the next start tries again.
-fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock } {
     let done = try {
         std.sys.Fs.remove_tree(e.database_folder(number)) catch { why => fail disk_error(why) }
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${e.folder}/databases")) catch { why => fail disk_error(why) }
@@ -208,7 +237,7 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
             e.save_list(next)?
         }
     }
-    if done is .Err(why) { std.sys.Stdio.eprintln("The files of removed database $number are still there: $why") }
+    if done is .Err(why) { e.note("The files of removed database $number are still there: $why.") }
     let gone = e.places.all.with { mut all =>
         let gone = Vec.new_linear<Place>()
         for p in move std.mem.replace(mut all, Vec.new_linear<Place>()) { if p.number == number { gone.push_linear(move p) } else { all.push_linear(move p) } }

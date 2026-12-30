@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 
-from real import Incomplete, Real, Refused, build, uuid7
+from real import TROUBLE, Incomplete, Real, Refused, build, uuid7
 
 DATABASES = ("one", "two")
 STRUCTURE = """
@@ -367,7 +367,9 @@ def main():
                 if t.is_alive():
                     problem("a client is still waiting, a minute after the server went away")
             for line in server.odd_lines():
-                if not (given.fail and (line.startswith("plug: failed a flush") or line.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")))):
+                said = TROUBLE.sub("", line)
+                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again"
+                if not (given.fail and (line.startswith("plug: failed a flush") or is_known)):
                     problem(f"the server said: {line}")
             (server.folder / "fail").unlink(missing_ok=True)
             while rng.random() < 0.3:

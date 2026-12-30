@@ -11,6 +11,7 @@
 //                       Linux can forget a page after it couldn't be written. If it has "always 90" in it, 90 in 100 of such
 //                       flushes that have something to write fail, until the file is gone. A flush with nothing new to write works even on a
 //                       disk that's broken, and that includes the one after a flush that failed.
+//   PLUG_QUIET=1        Says nothing when it makes a flush fail. For when nobody reads what the server says.
 //   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //
 // A record in the journal has five numbers and two texts: kind (u32), length of the path (u32), offset (u64), length of the rest
@@ -288,7 +289,7 @@ static int should_fail(int fd, const char *path, int was_dirty) {
         lose(fd, path);
         pthread_mutex_unlock(&turn);
     }
-    fprintf(stderr, "plug: failed a flush of %s\n", path);
+    if (!getenv("PLUG_QUIET")) fprintf(stderr, "plug: failed a flush of %s\n", path);
     return 1;
 }
 

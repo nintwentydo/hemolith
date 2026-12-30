@@ -3,7 +3,7 @@ namespace hemolith.engine
 
 /// Everything a server needs, over one open folder.
 pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, hemolith.server.Management
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn has_admin() -> bool { shared.with { e => e.users.has_admin() } }
 
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
@@ -19,8 +19,15 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         done?
     }
 
-    /// The keepers of [[Engine.look_after]] do this, on several threads. With one thread, a slow disk would hold up every database.
-    fn upkeep() fails { hemolith.server.UpkeepError } { }
+    /// Looks after the small database, and says what's wrong with any of them. The others are looked after by the keepers of
+    /// [[Engine.look_after]], on several threads. With one thread, a slow disk would hold up every database.
+    fn upkeep() fails { hemolith.server.UpkeepError } {
+        let wrong = shared.with { e =>
+            e.look_after_own()
+            e.trouble()
+        }
+        if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
+    }
 
     fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }
 
@@ -93,7 +100,7 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
 }
 
 /// See `hemolith.server.Management.databases`.
-fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if e.is_unsure.load(.Acquire) {
         e.turn.acquire(1)
         defer e.turn.release(1)
@@ -129,7 +136,7 @@ fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> n
 }
 
 /// Keeps the users where the server finds them, for the setup command. Nothing else can have the folder open meanwhile.
-pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys.Fs, std.sys.Clock } {
     fn load() -> Option<Vec<u8>> fails { hemolith.server.SetupError } {
         e.load_users() catch { why => fail hemolith.server.SetupError { message: "The saved users can't be read: $why." } }
     }

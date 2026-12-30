@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -18,8 +19,10 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "Refused", "Real", "build", "uuid7", "WORKSPACE"]
+__all__ = ["Client", "Incomplete", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
+# How the server's log says that something's wrong with a database, before what it is.
+TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
 # Lines the server writes when nothing is wrong. Anything else is worth a look.
 USUAL = re.compile(r"^(Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
 
@@ -52,6 +55,8 @@ class Real:
         self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
         self.env, self.is_mine = {}, not there
+        # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
+        self.pipe, self.is_stuck = None, False
         if there:
             self.passwords = dict(there[1])
             return
@@ -76,9 +81,20 @@ class Real:
         elif self.plug:
             env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
         with open(self.log_path, "wb") as log:
+            out = log
+            if self.pipe is not None:
+                self.pipe, out = os.pipe()
+                threading.Thread(target=self.follow, args=(self.pipe, self.log_path), daemon=True).start()
             # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
             self.process = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
-                                             *(f"{k}={v}" for k, v in self.settings.items())], stdout=log, stderr=log)
+                                             *(f"{k}={v}" for k, v in self.settings.items())], stdout=out, stderr=out)
+            if out is not log:
+                os.close(out)
+
+    def follow(self, pipe, path):
+        with open(path, "ab", 0) as log:
+            while not self.is_stuck and (got := os.read(pipe, 4096)):
+                log.write(got)
 
     def start(self, timeout=60):
         self.begin()
