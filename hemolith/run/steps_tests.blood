@@ -277,3 +277,23 @@ test "many long rows come in several lots, each row once" {
         }
     }
 }
+
+test "costs of many long links go to the right links" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Place (n int); create table Road (a references Place, b references Place, words text, cost int check (cost >= 0), from a to b); insert into Place set n = -1")?
+        defer MemoryStore.release(move store)
+        let long = "word".repeat(2_000)
+        let wanted: Vec<str> = []
+        for i in 0..60u64 {
+            let params = Params.new()
+            params.set("words", .Text(long.clone()))
+            assert say(store, "insert into Place set n = $i; insert into Road set a = one(Place where n = -1), b = one(Place where n = $i), words = $$words, cost = ${i * 7 % 60}", params, anything).starts_with("changed 2")
+            wanted.push("$i, ${i * 7 % 60}")
+        }
+        let text = "select end.n as n, sum(cost from edges) as cost from cheapest(Road, cost) where start.n = -1 and end.n >= 0 order by n"
+        assert both_say(store, text, Params.new()) == "changed 0 n, cost | ${std.text.join(wanted, " | ")}"
+        // A dearer second link to the last place, so a cost on the wrong link would change the route.
+        assert say(store, "insert into Road set a = one(Place where n = 0), b = one(Place where n = 59), words = '', cost = 50", Params.new(), anything).starts_with("changed 1")
+        assert both_say(store, "select hops from cheapest(Road, cost) where start.n = -1 and end.n = 59", Params.new()) == "changed 0 hops | 2"
+    }
+}

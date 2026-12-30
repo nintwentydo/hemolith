@@ -78,7 +78,7 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
     if !r.routes.more { return false }
     clear_routes(mut r.routes)
     let before = work_of(r.routes)
-    let cost: Option<view PlanField> = if found.cost == NOTHING { .None } else { p.fields.get_view(found.cost.to_u64()) }
+    let cost: Option<LinkCost> = if found.cost == NOTHING { .None } else { .Some(link_cost(p, p.fields[found.cost.to_u64()])) }
     let result = try pull(mut r.routes, found, cost)
     match move result {
         .Ok(fine) => if !fine { fail stop(mut r, .NumberOverflow, found.at, "The lowest total is too big for an int.") },
@@ -94,7 +94,7 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
 priv fn work_of(b: RouteBatch) -> u64 { if b.walk.is_empty() { 0 } else { b.walk[0].left().work } }
 
 /// Gives false if a total doesn't fit an int.
-priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<view PlanField>) -> bool needs { Rows } fails { hemolith.graph.Error } {
+priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>) -> bool needs { Rows } fails { hemolith.graph.Error } {
     let room = b.room
     b.room = std.num.min(room * 4, MOST_ROWS)
     provide { hemolith.graph.Links.FromRows(found, cost) } {
@@ -137,7 +137,7 @@ priv fn walk_failed(mut r: Runner, e: hemolith.graph.Error, at: hemolith.query.S
 }
 
 /// The links of a walk, read through [[Rows]].
-priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<view PlanField>): hemolith.graph.Links needs { Rows } {
+priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>): hemolith.graph.Links needs { Rows } {
     fn both_ways() -> bool { found.both_ways }
 
     fn highest_row() -> Option<u64> { if found.start.table == found.end.table { Rows.highest(found.start.table) } else { .None } }
@@ -155,7 +155,7 @@ priv fn source_error(e: ReadError) -> hemolith.graph.SourceError { hemolith.grap
 
 priv fn near_end(found: Routes, way: hemolith.graph.Way) -> LinkEnd { if way is .Out { found.start } else { found.end } }
 
-priv fn read_links(found: Routes, cost: Option<view PlanField>, row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool needs { Rows } fails { ReadError } {
+priv fn read_links(found: Routes, cost: Option<LinkCost>, row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool needs { Rows } fails { ReadError } {
     let near = near_end(found, way)
     let numbers = NumberBatch.new()
     numbers.reset(batch.room())
@@ -167,7 +167,7 @@ priv fn read_links(found: Routes, cost: Option<view PlanField>, row: u64, way: h
         for i in 0..links.len() { batch.add(links[i], others[i]) }
         return more
     }
-    let .Some(field) = cost else { return more }
+    let .Some(place) = cost else { return more }
     let rows = RowBatch.new()
     let done: u64 = 0
     while done < links.len() {
@@ -175,19 +175,29 @@ priv fn read_links(found: Routes, cost: Option<view PlanField>, row: u64, way: h
         Rows.get(found.table, links[done..], mut rows)?
         if rows.len() == 0 { fail ReadError { code: "broken_storage", at: row, detail: "A link has no row." } }
         for i in 0..rows.len() {
-            batch.add_cost(links[done + i], others[done + i], cost_in(rows.row(i), field))
+            batch.add_cost(links[done + i], others[done + i], cost_in(rows.row(i), place))
         }
         done += rows.len()
     }
     more
 }
 
+/// Where a link's cost is, and what it is in a row that's older than the field.
+@derive(Copy)
+priv struct LinkCost { priv slot: u64, priv before: Option<i64> }
+
+priv fn link_cost(p: Plan, f: PlanField) -> LinkCost {
+    let before: Option<i64> = if p.constants.items[f.before.to_u64()] is .Int(x) { .Some(x) } else { .None }
+    LinkCost { slot: f.slot.to_u64(), before }
+}
+
 /// What a link costs. `.None` if it's missing or makes no sense, and then the walk is refused.
-priv fn cost_in(row: [u8], f: PlanField) -> Option<i64> {
+priv fn cost_in(row: [u8], cost: LinkCost) -> Option<i64> {
     let .Some(opened) = hemolith.value.Row.open(row) else { return .None }
-    match opened.int(f.slot.to_u64()) {
+    match opened.int(cost.slot) {
         .Here(x) => .Some(x),
-        _ => .None,
+        .NotYet => cost.before,
+        .Missing | .Damaged => .None,
     }
 }
 

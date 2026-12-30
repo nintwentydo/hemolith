@@ -196,3 +196,29 @@ test "clearing a reference can't break a rule" {
         assert say(store, "delete from Shop where name = 'South'", Params.new(), anything).starts_with("changed 1")
     }
 }
+
+test "a row from before a field was added reads as if the field had always been there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let first = "create table Place (name text); create table Road (a references Place, b references Place, n int, from a to b);
+            insert into Place set name = 'A'; insert into Place set name = 'B'; insert into Place set name = 'C';
+            insert into Road set a = one(Place where name = 'A'), b = one(Place where name = 'B'), n = 1; insert into Road set a = one(Place where name = 'B'), b = one(Place where name = 'C'), n = 2"
+        let store = store_with(first)?
+        defer MemoryStore.release(move store)
+        assert say(store, "alter table Road add column cost int default 5, add column note text optional, add column kind enum('old', 'new') default 'old', add check (cost >= 0); create index on Road (cost, n)", Params.new(), anything).starts_with("changed 0")
+        assert say(store, "insert into Road set a = one(Place where name = 'A'), b = one(Place where name = 'C'), n = 3, cost = 11, note = 'x', kind = 'new'", Params.new(), anything).starts_with("changed 1")
+        for (text, wanted) in [
+            ("select n, cost, note, kind from Road order by n", "n, cost, note, kind | 1, 5, null, old | 2, 5, null, old | 3, 11, 'x', new"),
+            ("select n from Road where cost = 5 order by n", "n | 1 | 2"),
+            ("select n from Road where cost < 11 and kind = 'old' order by n desc", "n | 2 | 1"),
+            ("select sum(cost) as total, count(note) as notes, min(kind) as first from Road", "total, notes, first | 21, 1, old"),
+            ("select kind, count(*) as n from Road group by kind order by kind", "kind, n | old, 2 | new, 1"),
+            ("select hops, sum(cost from edges) as cost, list(cost from edges) as each from cheapest(Road, cost) where start.name = 'A' and end.name = 'C'", "hops, cost, each | 2, 10, [5, 5]"),
+        ] {
+            let said = both_say(store, text, Params.new())
+            if said != "changed 0 $wanted" { dbg("$text: $said") }
+            assert said == "changed 0 $wanted"
+        }
+        // Changing something else in an old row keeps what the field reads as.
+        assert say(store, "update Road set n = n + 10 where cost = 5; select n, cost, kind from Road order by n", Params.new(), anything) == "changed 2 n, cost, kind | 3, 11, new | 11, 5, old | 12, 5, old"
+    }
+}
