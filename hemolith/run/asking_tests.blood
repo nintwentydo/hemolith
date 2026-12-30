@@ -129,3 +129,48 @@ test "two expressions are the same if they have the same parts in the same order
         }
     }
 }
+
+test "a parameter is only the same as itself, whatever it holds" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a int, c boolean, day date); create table S (o references T, cost int); insert into T set a = 1, c = true, day = '2026-12-31'; insert into S set o = one(T), cost = 5")?
+        defer MemoryStore.release(move store)
+        // What's sent must never decide whether a request is allowed, so each of these gets the same answer both times.
+        for (z, y) in [(1i64, 1i64), (7, 8)] {
+            let params = Params.new()
+            params.set("z", .Int(z))
+            params.set("y", .Int(y))
+            params.set("day", .Text("2026-12-31"))
+            params.set("exact", .Exact(.Date(20_818)))
+            for (text, wanted) in [
+                ("select a > $$z as x from T group by a > $$z", "x | false"),
+                ("select a > 1 as x from T group by a > $$z", "not_fixed"),
+                ("select a > $$z as x from T group by a > 1", "not_fixed"),
+                ("select a > $$y as x from T group by a > $$z", "not_fixed"),
+                ("select a + $$z > a as x from T group by a + $$z", "not_fixed"),
+                ("select a + $$z > 0 as x from T group by a + $$z", "x | true"),
+                ("select a + $$y > 0 as x from T group by a + $$z", "not_fixed"),
+                ("select count(*) as n from T group by a > $$z having not a > $$z", "n | 1"),
+                ("select count(*) as n from T group by a > $$z having not a > 1", "not_fixed"),
+                ("select count(*) as n from T group by a > $$z order by a > $$z", "n | 1"),
+                ("select count(*) as n from T group by a > $$z order by a > $$y", "not_fixed"),
+                ("select c and a > $$z and a > $$y as x from T group by c and a > $$z, a > $$y", "x | false"),
+                ("select c and a > $$y and a > $$y as x from T group by c and a > $$z, a > $$y", "not_fixed"),
+                ("select distinct a > $$z as x from T order by a > $$z", "x | false"),
+                ("select distinct a > $$z as x from T order by a > $$y", "distinct_order"),
+                ("select distinct a > $$z as x from T order by a > 1", "distinct_order"),
+                ("select exists(S where cost > $$z and o = t) is null as x from T as t group by exists(S where cost > $$z and o = t)", "x | false"),
+                ("select exists(S where cost > 1 and o = t) is null as x from T as t group by exists(S where cost > $$z and o = t)", "not_fixed"),
+                // One that takes the type of what it meets is still itself.
+                ("select day > $$day as x from T group by day > $$day", "x | false"),
+                ("select day > date '2026-12-31' as x from T group by day > $$day", "not_fixed"),
+                ("select day > $$exact as x from T group by day > $$day", "not_fixed"),
+                ("select day > $$exact as x from T group by day > $$exact", "x | false"),
+            ] {
+                let said = both_say(store, text, params)
+                let right = said == "changed 0 $wanted" || said.starts_with("$wanted ")
+                if !right { dbg("$text: $said") }
+                assert right
+            }
+        }
+    }
+}

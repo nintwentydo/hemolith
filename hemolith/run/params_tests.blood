@@ -1,0 +1,273 @@
+/// Parameters that come with their type.
+namespace hemolith.run
+
+/// A table with a field of every type, and one row with something in every field.
+priv const EVERY_TYPE: str = "
+    create table One (n int); create table Two (n int); create table Sad (n int);
+    create table Every (t text optional, b boolean optional, raw bytes optional, j json optional, e enum('x', 'y') optional, i int optional, d decimal(2) optional, f float optional,
+        day date optional, at time optional, moment timestamp optional, one references One optional, any references One | Two optional);"
+
+priv fn every_type() -> str {
+    let one = uid(7).text()
+    "$EVERY_TYPE insert into One set id = '$one', n = 1; insert into Two set id = '${uid(8).text()}', n = 1;
+        insert into Every set id = '${uid(9).text()}', t = 'x', b = true, raw = '00ff', j = '[1]', e = 'x', i = 5, d = 1.5, f = 1.5e0, day = '2026-12-31', at = '09:30:00', moment = '2026-12-31T09:30:00Z', one = '$one', any = one(One)"
+}
+
+priv const EVERY_FIELD: [str; 13] = ["t", "b", "raw", "j", "e", "i", "d", "f", "day", "at", "moment", "one", "any"]
+
+/// What a value can be used for beside a field. F is the field, and # is the value.
+priv const COMPARED: [str; 6] = ["count(*) as n from Every where F = #", "count(*) as n from Every where F != #", "count(*) as n from Every where # < F", "count(*) as n from Every where F >= #",
+    "count(*) as n from Every where F = # and # is not null", "n from One where exists(Every where F = #)"]
+
+/// The same with no field to say what it is.
+priv const ALONE: [str; 8] = ["# as x from One", "# + 1 as x from One", "-# as x from One", "min(#) as x from One", "# as x, count(*) as n from One group by #", "list(n from One order by #) as x from Two", "n from One where #", "count(distinct #) as n from One"]
+
+/// The code of a refusal, or the answer.
+priv fn asked(store: MemoryStore, use: str, field: str, value: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } {
+    code_or_answer(both_say(store, "select ${use.replace("F", field).replace("#", value)}", params))
+}
+
+priv fn code_or_answer(said: str) -> str {
+    // A test that can't be read tests nothing.
+    assert !said.starts_with("not read")
+    if said.starts_with("changed") { return said.clone() }
+    let words = said.split(" ")
+    words[0].clone()
+}
+
+/// The code of a refusal, or every row of the table once a value has been saved in an old row and in a new one.
+priv fn saved(field: str, value: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let text = "update Every set $field = $value where true; insert into Every set id = '${uid(10).text()}', $field = $value"
+    let store = store_with(every_type())?
+    defer MemoryStore.release(move store)
+    let said = say(store, text, params, anything)
+    let plain_store = store_with(every_type())?
+    defer MemoryStore.release(move plain_store)
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    assert say_plainly(plain_store, request, text, params) == said
+    let rows = saved_rows(store, ["Every"])?
+    assert saved_rows(plain_store, ["Every"])? == rows
+    if said.starts_with("changed") { rows } else { code_or_answer(said) }
+}
+
+priv fn with_param(move value: Param) -> Params {
+    let params = Params.new()
+    params.set("p", move value)
+    params
+}
+
+priv fn exact_decimal(text: str) -> Param {
+    match (try hemolith.value.read_decimal(text)) {
+        .Ok(x) => .Exact(.Decimal(x)),
+        .Err(e) => .Unusable(e.message()),
+    }
+}
+
+test "a parameter with a type acts like the same value written in the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(every_type())?
+        defer MemoryStore.release(move store)
+        let morning: i64 = (9 * 60 + 30) * 60 * 1_000_000
+        let pairs: Vec<(Param, str)> = [
+            (.Exact(.Date(20_818)), "date '2026-12-31'"), (.Exact(.Date(0)), "date '1970-01-01'"),
+            (.Exact(.Time(morning)), "time '09:30:00'"), (.Exact(.Timestamp(20_818 * 86_400_000_000 + morning)), "timestamp '2026-12-31T09:30:00Z'"),
+            (.Exact(.Bytes([0, 255])), "bytes '00ff'"), (.Json("[1]"), "json '[1]'"),
+            (exact_decimal("1.5"), "1.5"), (exact_decimal("1.505"), "1.505"), (exact_decimal("5.0"), "5.0"),
+            (.Exact(.Int(5)), "5"), (.Exact(.Float(1.5)), "1.5e0"), (.Exact(.Bool(true)), "true"),
+            (.Row { table: .None, id: uid(7) }, "uuid '${uid(7).text()}'"), (.Row { table: .None, id: uid(99) }, "uuid '${uid(99).text()}'"),
+        ]
+        let same: u64 = 0
+        for i in 0..pairs.len() {
+            let literal = pairs[i].1
+            let params = with_param(pairs[i].0.clone())
+            for use in ALONE {
+                let said = asked(store, use, "", "$$p", params)
+                let wanted = asked(store, use, "", literal, params)
+                if said != wanted { dbg("$literal in $use: $said, not $wanted") }
+                assert said == wanted
+            }
+            for field in EVERY_FIELD {
+                for use in COMPARED {
+                    let said = asked(store, use, field, "$$p", params)
+                    let wanted = asked(store, use, field, literal, params)
+                    if said != wanted { dbg("$field, $literal in $use: $said, not $wanted") }
+                    assert said == wanted
+                    if said.starts_with("changed") { same += 1 }
+                }
+                // JSON takes any parameter that's a number or true or false, and no such literal.
+                if field == "j" && !(pairs[i].0 is .Exact(.Date(_) | .Time(_) | .Timestamp(_) | .Bytes(_)) | .Row { .. }) { continue }
+                let said = saved(field, "$$p", params)?
+                let wanted = saved(field, literal, params)?
+                if said != wanted { dbg("$field = $literal: $said, not $wanted") }
+                assert said == wanted
+            }
+        }
+        // Most pairs of types don't go together, but plenty of these were answers.
+        assert same > 100
+    }
+}
+
+test "text that came as text is never anything else" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(every_type())?
+        defer MemoryStore.release(move store)
+        // Each would suit some other field if it could take its type.
+        for text in ["x", "2026-12-31", "5", "[1]", "00ff", uid(7).text()] {
+            let params = with_param(.Exact(.Text(text.clone())))
+            for field in EVERY_FIELD {
+                let wanted = if field == "t" { saved("t", "'$text'", params)? } else { "type_mismatch" }
+                assert saved(field, "$$p", params)? == wanted
+                for use in COMPARED { assert asked(store, use, field, "$$p", params) == if field == "t" { asked(store, use, "t", "'$text'", params) } else { "type_mismatch" } }
+            }
+        }
+        let params = with_param(.Exact(.Text("5")))
+        for use in ALONE { assert asked(store, use, "", "$$p", params) == asked(store, use, "", "'5'", params) }
+    }
+}
+
+test "a choice takes the enum it meets, and nothing else takes it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("${every_type()}; create table Other (e enum('x', 'y'), k enum('y', 'x'), t text); insert into Other set e = 'x', k = 'x', t = 'x'")?
+        defer MemoryStore.release(move store)
+        for text in ["x", "y", "z", "X", ""] {
+            let params = with_param(.Choice(text.clone()))
+            for field in EVERY_FIELD {
+                let wanted = if field == "e" { saved("e", "'$text'", params)? } else { "type_mismatch" }
+                assert saved(field, "$$p", params)? == wanted
+                for use in COMPARED { assert asked(store, use, field, "$$p", params) == if field == "e" { asked(store, use, "e", "'$text'", params) } else { "type_mismatch" } }
+            }
+            for use in ALONE { assert asked(store, use, "", "$$p", params) == "type_mismatch" }
+        }
+        let params = with_param(.Choice("x"))
+        params.set("same", .Choice("x"))
+        params.set("nothing", .Missing)
+        for (ask, wanted) in [
+            // The same choice in two enums that number it differently.
+            ("select count(*) as n from Other where e = $$p and k = $$p", "changed 0 n | 1"),
+            ("select count(*) as n from Other where $$p = k", "changed 0 n | 1"),
+            ("select count(*) as n from Other where t = $$p", "type_mismatch"),
+            ("select count(*) as n from Other where $$p = $$same", "type_mismatch"),
+            ("select count(*) as n from Other where $$p = 'x'", "type_mismatch"),
+            ("select count(*) as n from Other where $$p = $$nothing", "changed 0 n | 0"),
+            ("select count(*) as n from Other where $$p is null", "changed 0 n | 0"),
+            ("select count(*) as n from Other where $$p is not null", "changed 0 n | 1"),
+        ] {
+            let said = code_or_answer(both_say(store, ask, params))
+            if said != wanted { dbg("$ask: $said") }
+            assert said == wanted
+        }
+    }
+}
+
+priv fn named(table: str, n: u64) -> Param { .Row { table: .Some(table.clone()), id: uid(n) } }
+
+/// The only number in an answer, or a refusal's code.
+priv fn first_cell(said: str) -> str {
+    if !said.starts_with("changed") { return said.clone() }
+    let parts = said.split(" | ")
+    parts[1].clone()
+}
+
+test "a row that came with its table fits a reference that can name the table" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("${every_type()}; insert into Every set any = one(Two); insert into Every set t = 'none'")?
+        defer MemoryStore.release(move store)
+        // In a field: what `=` and `!=` count, out of the rows that aren't missing it, and what saving it gives.
+        for (table, n, field, equal, different, saves) in [
+            ("One", 7u64, "one", "1", "0", "one(One)"), ("One", 7, "any", "1", "1", "one(One)"), ("Two", 8, "any", "1", "1", "one(Two)"),
+            // The right table, and no such row.
+            ("One", 99, "one", "0", "1", "missing_row"), ("Two", 7, "any", "0", "2", "missing_row"),
+            // A reference that can't name the table.
+            ("Two", 8, "one", "type_mismatch", "type_mismatch", "type_mismatch"), ("Sad", 7, "any", "type_mismatch", "type_mismatch", "type_mismatch"), ("Every", 9, "any", "type_mismatch", "type_mismatch", "type_mismatch"),
+        ] {
+            let params = with_param(named(table, n))
+            assert first_cell(asked(store, "count(*) as n from Every where F = #", field, "$$p", params)) == equal
+            assert first_cell(asked(store, "count(*) as n from Every where # != F", field, "$$p", params)) == different
+            let wanted = if saves.starts_with("one(") { saved(field, saves, params)? } else { saves.clone() }
+            let said = saved(field, "$$p", params)?
+            if said != wanted { dbg("$table $n in $field: $said, not $wanted") }
+            assert said == wanted
+        }
+        let params = with_param(named("One", 7))
+        params.set("two", named("Two", 8))
+        params.set("fresh", named("One", 20))
+        params.set("plain", .Row { table: .None, id: uid(7) })
+        params.set("text", .Text(uid(7).text()))
+        params.set("nothing", .Missing)
+        for (ask, wanted) in [
+            ("select n from One where id = $$p", "changed 0 n | 1"),
+            ("select n from One as o where $$p = o", "changed 0 n | 1"),
+            ("select n from Two where id = $$p", "type_mismatch"),
+            ("select n from One where $$p is null", "changed 0 n"),
+            ("select n from One where $$p = $$nothing", "changed 0 n"),
+            // It has no order.
+            ("select n from One where id < $$p", "type_mismatch"),
+            ("select n from One where $$p >= id", "type_mismatch"),
+            ("select count(*) as n from Every where any < $$p", "type_mismatch"),
+            ("select n from One where $$p < $$nothing", "type_mismatch"),
+            // Only something that has a table of its own can meet it.
+            ("select n from One where $$p = $$plain", "type_mismatch"),
+            ("select n from One where $$p = $$text", "type_mismatch"),
+            ("select n from One where $$p = $$two", "type_mismatch"),
+            // A reference to several tables still needs to be told which.
+            ("select count(*) as n from Every where any = $$plain", "type_mismatch"),
+            ("select count(*) as n from Every where any = $$text", "type_mismatch"),
+            ("update Every set any = $$plain where true", "type_mismatch"),
+        ] {
+            let said = code_or_answer(both_say(store, ask, params))
+            if said != wanted { dbg("$ask: $said") }
+            assert said == wanted
+        }
+        for field in EVERY_FIELD {
+            if field == "one" || field == "any" { continue }
+            assert saved(field, "$$p", params)? == "type_mismatch"
+            for use in COMPARED { assert asked(store, use, field, "$$p", params) == "type_mismatch" }
+        }
+        for use in ALONE { assert asked(store, use, "", "$$p", params) == "type_mismatch" }
+        let made = both_say_afresh(every_type(), "insert into One set id = $$fresh, n = 5; select n from One where id = $$fresh", params)?
+        assert made == "changed 1 n | 5"
+        assert code_or_answer(both_say_afresh(every_type(), "insert into One set id = $$two, n = 5", params)?) == "type_mismatch"
+        // A table that the request makes has a name from then on, and one that it drops has none.
+        let later = with_param(named("New", 30))
+        assert both_say_afresh(every_type(), "create table New (n int); insert into New set id = $$p, n = 3; select n from New where id = $$p", later)? == "changed 1 n | 3"
+        assert code_or_answer(both_say_afresh(every_type(), "select n from One where id = $$p; create table New (n int)", later)?) == "unknown_table"
+    }
+}
+
+test "a value that doesn't fit its own type is refused, whoever sent it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(every_type())?
+        defer MemoryStore.release(move store)
+        let long = "a".repeat(hemolith.value.MAX_VALUE_BYTES + 1)
+        let fourth = std.Uuid { hi: 0x0001_0000_0000_4000, lo: 0x8000_0000_0000_0001 }
+        let bad: Vec<(str, Param)> = [
+            ("day", .Exact(.Date(std.i32.MAX))), ("day", .Exact(.Date(std.i32.MIN))), ("at", .Exact(.Time(-1))), ("at", .Exact(.Time(86_400_000_000))),
+            ("moment", .Exact(.Timestamp(std.i64.MAX))), ("moment", .Exact(.Timestamp(std.i64.MIN))),
+            ("t", .Exact(.Text(long.clone()))), ("raw", .Exact(.Bytes(std.bytes.of_str(long)))),
+            ("f", .Exact(.Float(std.f64.NAN))), ("f", .Exact(.Float(std.f64.INFINITY))), ("j", .Json("null")), ("j", .Json("[")),
+            ("e", .Exact(.Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 0 }))), ("one", .Exact(.Reference(hemolith.value.RowRef { table: 1, id: uid(7) }))),
+            ("one", .Row { table: .None, id: fourth }), ("one", .Row { table: .Some("One"), id: fourth }),
+        ]
+        for i in 0..bad.len() {
+            let params = with_param(bad[i].1.clone())
+            let field: view str = bad[i].0
+            if field != "j" { assert asked(store, "count(*) as n from Every where F = #", field, "$$p", params) == "bad_value" }
+            assert saved(field, "$$p", params)? == "bad_value"
+        }
+    }
+}
+
+test "a typed number, or true or false, can be saved as JSON" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let params: Vec<(Param, str)> = [
+            (.Exact(.Int(5)), "5"), (exact_decimal("1.50"), "1.50"), (.Exact(.Float(-0.0)), "-0.0"), (.Exact(.Float(0.1)), "0.1"), (.Exact(.Bool(true)), "true"),
+            (.Json("\"hi\""), "\"hi\""), (.Json("{\"a\": 1.10}"), "{\"a\": 1.10}"),
+        ]
+        for i in 0..params.len() {
+            let sent = with_param(params[i].0.clone())
+            assert saved("j", "$$p", sent)? == saved("j", "json '${params[i].1}'", sent)?
+            let said = both_say_afresh(every_type(), "update Every set j = $$p where true; select j from Every", sent)?
+            assert said == "changed 1 j | ${params[i].1}"
+        }
+    }
+}

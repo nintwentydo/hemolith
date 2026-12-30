@@ -133,6 +133,18 @@ test "a request reads no more rows than it has to" {
     }
 }
 
+/// An answer with its rows sorted, and the items of each list.
+priv fn in_any_order(said: str) -> str {
+    let rows: Vec<str> = []
+    for row in said.split(" | ") {
+        let items = row.replace("[", "").replace("]", "").split(", ")
+        items.sort()
+        rows.push(std.text.join(items, ", "))
+    }
+    rows.sort()
+    std.text.join(rows, " | ")
+}
+
 test "shortcuts never change what comes back" (seed: u64) {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let setup = "${seen_part("")}$PAYROLL create index on Person (age); create index on Person (shop, age desc); create index on Shop (kind, size);$SEEN_ROWS$PAYROLL_ROWS"
@@ -151,8 +163,10 @@ test "shortcuts never change what comes back" (seed: u64) {
             let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => continue }
             let one = say(with, text, params, anything)
             let two = say_plainly(without, request, text, params)
-            if one != two { dbg("$text\n$one\n$two") }
-            assert one == two
+            // Rows come in any order if the request doesn't ask for one, and an index has an order of its own.
+            let same = one == two || !text.contains("order by") && !text.contains("limit") && in_any_order(one) == in_any_order(two)
+            if !same { dbg("$text\n$one\n$two") }
+            assert same
             assert saved_rows(with, tables)? == saved_rows(without, tables)?
         }
     }
@@ -426,6 +440,84 @@ test "a request sees its own changes through a reference it has followed before"
             let said = say(store, "update Person set age = shop.size where true; $between; select age, $column as now from Person", Params.new(), anything)
             if !said.ends_with("age, now | 4, $wanted") { dbg("$between: $said") }
             assert said.ends_with("age, now | 4, $wanted")
+        }
+    }
+}
+
+/// How many rows a `select` finds part way through a request, whose answer nobody sees. Dividing by zero
+/// tells. Any other refusal comes back as its code.
+priv fn count_between(setup: str, before: str, rows: str, after: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    for n in 0..6u64 {
+        let said = both_say_afresh(setup, "$before; select 0 / (count(*) - $n) as x from $rows; $after", Params.new())?
+        if said.starts_with("divide_by_zero") { return "$n" }
+        if !said.starts_with("changed") { return said }
+    }
+    "more"
+}
+
+test "a link counts as a row before and after its ends are there, and leads nowhere" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let new = uid(50).text()
+        let setup = "create table Place (name text); create table Road (a references Place inverse roads, b references Place inverse coming, cost int check (cost >= 0), from a to b);
+            create table Knows (x references Place, y references Place, cost int check (cost >= 0), between x and y inverse friends);
+            insert into Place set name = 'A'; insert into Place set name = 'B'; insert into Place set name = 'C';
+            insert into Road set a = one(Place where name = 'A'), b = one(Place where name = 'B'), cost = 1; insert into Road set a = one(Place where name = 'B'), b = one(Place where name = 'C'), cost = 1;
+            insert into Knows set x = one(Place where name = 'A'), y = one(Place where name = 'B'), cost = 1; insert into Knows set x = one(Place where name = 'C'), y = one(Place where name = 'B'), cost = 1"
+        let gone = "delete one from Place where name = 'B'"
+        let tidy = "delete from Road where true; delete from Knows where true"
+        // One end of each new link comes later. The first is the end that a walk goes to, and the second is where it starts.
+        let to_new = "insert into Road set a = one(Place where name = 'C'), b = uuid '$new', cost = 1; insert into Knows set x = one(Place where name = 'C'), y = uuid '$new', cost = 1"
+        let from_new = "insert into Road set a = uuid '$new', b = one(Place where name = 'A'), cost = 1; insert into Knows set x = uuid '$new', y = one(Place where name = 'A'), cost = 1"
+        let add = "insert into Place set id = '$new', name = 'N'"
+        for (before, rows, after, wanted) in [
+            (gone.clone(), "Road", tidy.clone(), "2"), (gone.clone(), "Knows", tidy.clone(), "2"),
+            (gone.clone(), "Place where count(roads) = 1", tidy.clone(), "1"), (gone.clone(), "Place where count(coming) = 1", tidy.clone(), "1"),
+            (gone.clone(), "Place where count(roads where cost = 1) = 1", tidy.clone(), "1"),
+            (gone.clone(), "Place where exists(friends)", tidy.clone(), "0"),
+            (gone.clone(), "paths(Road, 1)", tidy.clone(), "0"), (gone.clone(), "paths(Knows, 1)", tidy.clone(), "0"),
+            (to_new.clone(), "Road", add.clone(), "3"), (to_new.clone(), "Knows", add.clone(), "3"),
+            (to_new.clone(), "Place where count(roads) = 1", add.clone(), "3"), (from_new.clone(), "Place where count(coming) = 1", add.clone(), "3"),
+            (to_new.clone(), "Place where count(friends) = 1", add.clone(), "2"), (from_new.clone(), "Place where count(friends) = 1", add.clone(), "2"),
+            (to_new.clone(), "Place where count(friends where name != 'x') = 2", add.clone(), "1"), (from_new.clone(), "Place where count(friends where name != 'x') = 2", add.clone(), "1"),
+            (to_new.clone(), "paths(Road, 1)", add.clone(), "2"), (from_new.clone(), "paths(Road, 1)", add.clone(), "2"),
+            (to_new.clone(), "paths(Knows, 1)", add.clone(), "4"), (from_new.clone(), "paths(Knows, 1)", add.clone(), "4"),
+            (to_new.clone(), "reachable(Road)", add.clone(), "3"), (from_new.clone(), "reachable(Road)", add.clone(), "3"),
+            (to_new.clone(), "shortest(Road)", add.clone(), "3"), (from_new.clone(), "cheapest(Road, cost)", add.clone(), "3"),
+        ] {
+            let said = count_between(setup, before, rows, after)?
+            if said != wanted { dbg("$rows after $before: $said, not $wanted") }
+            assert said == wanted
+        }
+        // Once the row is there, they lead to it.
+        assert count_between(setup, "$to_new; $add", "paths(Road, 1)", "delete from Road where false")? == "3"
+        assert count_between(setup, "$from_new; $add", "Place where count(friends) = 2", "delete from Road where false")? == "2"
+    }
+}
+
+test "an ID that's only compared with nothing is still read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Post (t text); create table Note (post references Post optional, n int); insert into Post set t = 'x'; insert into Note set post = one(Post), n = 1; insert into Note set n = 2"
+        for (rows, wanted) in [
+            ("Note where post.id is null", "missing_row"), ("Note where post.id is not null", "missing_row"), ("Note where n = 2 and post.id is null", "1"), ("Note where post.id is null and n = 2", "missing_row"),
+            ("Note where post is null", "1"), ("Note where post is not null", "1"), ("Post where id is null", "0"),
+        ] {
+            let said = count_between(setup, "delete one from Post where t = 'x'", rows, "delete from Note where true")?
+            assert said == wanted || said.starts_with("$wanted ")
+        }
+    }
+}
+
+test "a link can name a table that the next structure command makes, but not one that comes after anything else" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let new = uid(50).text()
+        let setup = "create table Place (name text); insert into Place set name = 'A'"
+        let link = "create table Road (a references Place, b references City, from a to b)"
+        let city = "create table City (name text)"
+        let fill = "insert into Road set a = one(Place), b = uuid '$new'; insert into City set id = '$new', name = 'N'; select end.name as name from paths(Road, 1)"
+        assert both_say_afresh(setup, "$link; $city; $fill", Params.new())? == "changed 2 name | 'N'"
+        // It's refused before anything runs, and nothing's left of it.
+        for between in ["select count(*) as n from paths(Road, 1)", "insert into Place set name = 'B'", "select count(*) as n from Road where b.id is null"] {
+            assert both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?.starts_with("unknown_table")
         }
     }
 }

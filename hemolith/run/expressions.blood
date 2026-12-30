@@ -3,6 +3,17 @@ namespace hemolith.run
 
 /// Checks an expression that has to be one value or one row.
 priv fn expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
+    let found = loose_expression(mut c, q, id)?
+    match found.soft {
+        .Choice => fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is an enum's choice, and nothing here says which enum. Compare it with a field, or save it in one."),
+        .Named => fail refuse(mut c, .TypeMismatch, found.at, "${said(q, found.at)} is a row's ID with its table. It can only be compared with a reference or an ID, or saved in one."),
+        _ => {},
+    }
+    found
+}
+
+/// [[expression]] for the few places that can give a choice its enum, or take a row that names its table.
+priv fn loose_expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
     let at = q.request.span(id)
     match q.request.expr(id) {
         .Literal(l) => literal(mut c, q, l, at)?,
@@ -18,7 +29,7 @@ priv fn expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found
         .Math { .. } => arithmetic(mut c, q, id)?,
         .Compare { op, left, right } => compare(mut c, q, op, left, right, at)?,
         .IsNull { value, negated } => {
-            let found = expression(mut c, q, value)?
+            let found = loose_expression(mut c, q, value)?
             if found.is_route || found.kind is .List(_) {
                 fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is never missing, so there's nothing to test.")
             }
@@ -131,10 +142,14 @@ priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolit
         // It doesn't know its table until it meets one.
         .Uuid { high, low } => {
             let id = std.Uuid { hi: high, lo: low }
-            if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
+            check_id(mut c, id, at)?
             constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)
         },
     }
+}
+
+priv fn check_id(mut c: Checker, id: std.Uuid, at: hemolith.query.Span) fails { Stop } {
+    if !hemolith.value.is_v7(id) { fail refuse(mut c, .BadValue, at, "'${id.text()}' isn't a row's ID. An ID is a UUIDv7.") }
 }
 
 priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.query.Span) -> Found fails { Stop } {
@@ -159,8 +174,45 @@ priv fn param(mut c: Checker, q: Asked, name: hemolith.query.Name, at: hemolith.
                 .Err(e) => fail refuse(mut c, .BadValue, at, "$$${name.text} doesn't work. ${e.message()}"),
             }
         },
+        .Exact(v) => exact_param(mut c, name.text, v, at)?,
+        .Choice(text) => constant(mut c, .Text(text.clone()), .Enum(NOTHING), .Choice, at),
+        .Row { table, id } => {
+            if table is .Some(sent_name) {
+                let wanted = sent_name.clone()
+                let .Some(t) = seen_table_named(q, wanted) else {
+                    fail refuse(mut c, .UnknownTable, at, "$$${name.text} is a row of '${shorten(wanted)}', and there's no table called that. ${suggest(wanted, seen_tables(q))}")
+                }
+                check_id(mut c, id, at)?
+                c.mentioned.push(t.number)
+                constant(mut c, .Reference(hemolith.value.RowRef { table: t.number, id }), .Id([t.number]), .Named, at)
+            } else {
+                check_id(mut c, id, at)?
+                constant(mut c, .Reference(hemolith.value.RowRef { table: 0, id }), .Id([]), .Quoted, at)
+            }
+        },
         .Unusable(why) => fail refuse(mut c, .BadValue, at, "The value of $$${name.text} $why."),
     }
+}
+
+/// A parameter that came with its type. It acts like the same value written out in the request.
+priv fn exact_param(mut c: Checker, name: str, v: hemolith.value.Value, at: hemolith.query.Span) -> Found fails { Stop } {
+    let (kind, field, soft): (Type, hemolith.value.FieldType, Soft) = match v {
+        .Text(_) => (.Text, .Text, .No),
+        .Bytes(_) => (.Bytes, .Bytes, .No),
+        .Date(_) => (.Date, .Date, .No),
+        .Time(_) => (.Time, .Time, .No),
+        .Timestamp(_) => (.Timestamp, .Timestamp, .No),
+        .Decimal(x) => (.Decimal(.Some(x.scale())), .Decimal(x.scale()), .Number),
+        .Json(j) => {
+            no_bare_null(mut c, j.text(), at)?
+            (.Json, .Json, .Param)
+        },
+        // `Params.set` has already turned the first four into plain ones.
+        .Missing | .Bool(_) | .Int(_) | .Float(_) | .Enum(_) | .Reference(_) => fail refuse(mut c, .BadValue, at, "$$$name was sent in a form that doesn't work here."),
+    }
+    // Whoever made it might not have checked its range or its length.
+    let checked = hemolith.value.fit(v, field) catch { e => fail refuse(mut c, .BadValue, at, "$$$name doesn't work. ${e.message()}") }
+    constant(mut c, checked, kind, soft, at)
 }
 
 priv fn is_bare_null(text: str) -> bool { text.trim() == "null" }
@@ -189,11 +241,27 @@ priv fn constant_cell(c: Checker, node: u32) -> Option<Cell> {
 /// Lets a quoted literal, a parameter or a number take the type of what it meets.
 priv fn meet(mut c: Checker, q: Asked, move f: Found, other: Type) -> Found fails { Stop } {
     if f.soft is .No { return f }
+    if f.soft is .Choice {
+        let .Enum(number) = other else { return f }
+        if number == NOTHING { return f }
+        let .Some(text) = constant_text(c, f.node) else { return f }
+        return read_as(mut c, q, text, other, f.at)?
+    }
+    if f.soft is .Named {
+        let .Id(own) = f.kind else { return f }
+        // It keeps its one table, whatever else the reference can name.
+        let kind: Type = match other {
+            .Row(ts) if share_one(own, ts) => .Row(own.clone()),
+            .Id(ts) if share_one(own, ts) => .Id(own.clone()),
+            _ => return f,
+        }
+        return Found { node: f.node, kind, is_route: false, soft: .No, at: f.at }
+    }
     if f.kind is .Text {
         if constant_text(c, f.node) is .Some(text) {
             let wants_text = match other {
-                .Date | .Time | .Timestamp | .Enum(_) | .Bytes => true,
-                .Id(_) => true,
+                .Date | .Time | .Timestamp | .Bytes | .Id(_) => true,
+                .Enum(number) => number != NOTHING,
                 .Row(tables) => tables.len() == 1,
                 _ => false,
             }
@@ -429,18 +497,23 @@ priv fn places_kept(t: Type) -> Option<u8> {
 // --- Comparing ---
 
 priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemolith.query.ExprId, r: hemolith.query.ExprId, at: hemolith.query.Span) -> Found fails { Stop } {
-    let one = expression(mut c, q, l)?
-    let two = expression(mut c, q, r)?
+    let one = loose_expression(mut c, q, l)?
+    let two = loose_expression(mut c, q, r)?
     let is_place = c.plan.nodes[one.node.to_u64()].op is .Row(_) | .Own { .. } | .OwnId(_) | .Through { .. } | .ThroughId(_) | .Part { .. }
-    if is_place && same(c.plan, one.node, two.node) {
+    if is_place && same(c.plan, q.text, one.node, two.node) {
         fail refuse(mut c, .SameBothSides, at, "Both sides are the same '${said(q, one.at)}'. To mean a row further out, name it with as and say which one.")
+    }
+    if !(op is .Equal | .NotEqual) && (one.soft is .Named || two.soft is .Named) {
+        fail refuse(mut c, .TypeMismatch, at, "A row's ID with its table can be equal to something or not. It has no order.")
     }
     let one_kind = one.kind.clone()
     let left = meet(mut c, q, move one, two.kind)?
     let right = meet(mut c, q, move two, one_kind)?
     if left.is_route || left.kind is .List(_) | .Json { fail cannot_compare(mut c, q, left) }
     if right.is_route || right.kind is .List(_) | .Json { fail cannot_compare(mut c, q, right) }
-    if !comparable(q.everything, left.kind, right.kind) {
+    // A choice or a named row that hasn't changed by now has met something that it doesn't go with.
+    let is_loose = (left.soft is .Choice | .Named) && !(right.kind is .Null) || (right.soft is .Choice | .Named) && !(left.kind is .Null)
+    if is_loose || !comparable(q.everything, left.kind, right.kind) {
         fail refuse(mut c, .TypeMismatch, at, "Can't compare '${said(q, left.at)}', which is ${a_type(q, left)}, with '${said(q, right.at)}', which is ${a_type(q, right)}.")
     }
     if !(op is .Equal | .NotEqual) {

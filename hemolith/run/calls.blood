@@ -399,7 +399,7 @@ priv fn selected_only(mut c: Checker, q: Asked, order: [SortKey], columns: [u32]
         if c.plan.nodes[order[i].value.to_u64()].op is .Heading(_) { continue }
         take_effort(mut c, columns.len(), c.plan.nodes[order[i].value.to_u64()].at)?
         let found = false
-        for j in 0..columns.len() { if same(c.plan, order[i].value, columns[j]) { found = true } }
+        for j in 0..columns.len() { if same(c.plan, q.text, order[i].value, columns[j]) { found = true } }
         if !found {
             let at = c.plan.nodes[order[i].value.to_u64()].at
             fail refuse(mut c, .DistinctOrder, at, "distinct has already dropped '${said(q, at)}'. Sort by something that's selected.")

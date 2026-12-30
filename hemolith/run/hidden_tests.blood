@@ -48,17 +48,17 @@ priv const ZEBRA_ROWS: str = "
 priv const TABLES: [str; 14] = ["Shop", "Person", "Trip", "Shop", "Person", "Trip", "Payroll", "Knows", "Zebra", "Likes", "Lease", "Stall", "Payrol", "Persn"]
 priv const NAMES: [str; 44] = ["name", "size", "kind", "age", "shop", "boss", "code", "note", "a", "b", "cost", "staff", "team", "leaving", "arriving", "id", "name", "age", "shop", "boss",
     "hops", "start", "end", "first", "pay", "friends", "stripes", "fans", "salary", "secret", "height", "label", "weight", "depth", "x", "p", "person", "owner", "badge", "thing", "wearers", "things", "salry", "stripe"]
-priv const VALUES: [str; 10] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n", "$$gone", "'x'", "true"]
+priv const VALUES: [str; 14] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n", "$$gone", "'x'", "true", "$$paid", "$$striped", "$$shopped", "$$big"]
 
 /// Things that make sense in Shop, in Person and in Trip.
 priv const SHOP_VALUES: [str; 9] = ["size", "name", "kind", "count(staff)", "id", "exists(staff where age > 8)", "max(age from staff)", "count(leaving)", "list(name from staff)"]
 priv const PERSON_VALUES: [str; 11] = ["name", "age", "code", "shop.name", "shop", "boss.name", "badge.id", "thing", "count(team)", "one(Shop where name = 'North').size", "id"]
 priv const TRIP_VALUES: [str; 4] = ["a.name", "b.size", "cost", "a"]
-priv const SHOP_TESTS: [str; 6] = ["size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
-priv const PERSON_TESTS: [str; 8] = ["age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
+priv const SHOP_TESTS: [str; 7] = ["kind = $$big", "size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
+priv const PERSON_TESTS: [str; 12] = ["shop = $$shopped", "badge = $$paid", "thing = $$paid", "thing = $$shopped", "age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
 priv const TRIP_TESTS: [str; 3] = ["cost > 4", "a.name = 'North'", "b.size > 1"]
 priv const SHOP_SETS: [str; 6] = ["size = 4", "name = 'North'", "name = 'Far'", "kind = 'big'", "size = size + 1", "size = null"]
-priv const PERSON_SETS: [str; 11] = ["age = 1", "code = 'a'", "shop = $$gone", "boss = $$gone", "badge = $$gone", "thing = badge", "thing = shop", "badge = $$gone, thing = badge", "shop = one(Shop where name = 'South')", "name = 'Zoe'", "code = null"]
+priv const PERSON_SETS: [str; 15] = ["badge = $$paid", "thing = $$paid", "thing = $$striped", "shop = $$shopped", "age = 1", "code = 'a'", "shop = $$gone", "boss = $$gone", "badge = $$gone", "thing = badge", "thing = shop", "badge = $$gone, thing = badge", "shop = one(Shop where name = 'South')", "name = 'Zoe'", "code = null"]
 priv const TRIP_SETS: [str; 4] = ["cost = 9", "cost = -1", "a = $$gone", "b = one(Shop where name = 'North')"]
 
 priv fn sensible(mut d: PlainDice, table: str, shop: [str], person: [str], trip: [str]) -> Option<str> {
@@ -215,6 +215,11 @@ priv fn hear_all(setup: str, login: TestLogin, seed: u64, count: u64, others: Ve
         let params = Params.new()
         params.set("n", .Int(1))
         params.set("gone", .Text(uid(999).text()))
+        // One names a table that's hidden in the first database, one in the second, and one that anyone can see.
+        params.set("paid", named("Payroll", 1))
+        params.set("striped", named("Zebra", 1))
+        params.set("shopped", named("Shop", 999))
+        params.set("big", .Choice("big"))
         let d = PlainDice { state: seed }
         let mine: Vec<str> = ["Shop", "Person", "Trip"]
         let hidden = saved_rows(store, others)?

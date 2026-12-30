@@ -4,16 +4,23 @@ namespace hemolith.run
 /// A value sent beside the text of a request, for a `$name` in it.
 ///
 /// Text can stand for anything that travels as text: a date, an enum's choice, a row's ID, or an exact
-/// number. What it meets in the request decides.
-@derive(Eq, Show)
+/// number. What it meets in the request decides. The last forms are for a value whose type is known.
+@derive(Show)
 pub enum Param {
     Missing,
     Bool(bool),
     Int(i64),
     Float(f64),
     Text(str),
-    /// An object or an array, as JSON text.
+    /// JSON text.
     Json(str),
+    /// A value of this type and no other, as if it were written out in the request. A decimal acts like
+    /// `1.50` does there. An enum's choice and a row have their own forms below.
+    Exact(hemolith.value.Value),
+    /// One of an enum's choices. The enum is the one it meets, so it has to be compared with one or saved in one.
+    Choice(str),
+    /// A row's ID. With its table's name, it can stand for a row in a reference to several tables.
+    Row { table: Option<str>, id: std.Uuid },
     /// Something that can't be kept exactly, such as a whole number too big for an int. It's only
     /// refused if the request uses it. The text finishes "The value of $name ...".
     Unusable(str),
@@ -29,7 +36,15 @@ pub struct Params {
 
 pub fn Params.new() -> Params { Params { names: [], values: [], sorted: [] } }
 
-pub fn Params.set(mut p: Params, move name: str, move value: Param) {
+pub fn Params.set(mut p: Params, move name: str, move given: Param) {
+    // These mean the same with a type and without one.
+    let value: Param = match given {
+        .Exact(.Missing) => .Missing,
+        .Exact(.Bool(x)) => .Bool(x),
+        .Exact(.Int(x)) => .Int(x),
+        .Exact(.Float(x)) => .Float(x),
+        _ => move given,
+    }
     let (place, found) = param_place(p, name)
     if found is .Some(i) {
         p.values[i] = value

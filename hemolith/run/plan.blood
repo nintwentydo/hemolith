@@ -311,33 +311,36 @@ priv fn new_plan() -> Plan {
     Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], totals: [] }
 }
 
-/// Whether two expressions mean the same thing, wherever they were in the request.
-priv fn same(p: Plan, a: u32, b: u32) -> bool {
+/// Whether two expressions mean the same thing, wherever they were in the request, which is `text`.
+///
+/// A parameter is only the same as itself, and never the same as a value or as another parameter. If it were,
+/// what's sent with a request would decide whether the request is allowed.
+priv fn same(p: Plan, text: [u8], a: u32, b: u32) -> bool {
     if a == b { return true }
     let x = p.nodes[a.to_u64()].op
     let y = p.nodes[b.to_u64()].op
     match (x, y) {
-        (.Constant(m), .Constant(n)) => same_constant(p, m, n),
+        (.Constant(m), .Constant(n)) => same_constant(p, m, n) && same_sent(text, p.nodes[a.to_u64()].at, p.nodes[b.to_u64()].at),
         (.Row(m), .Row(n)) => m == n,
         (.Own { level: l, field: f }, .Own { level: m, field: g }) => l == m && same_field(p, f, g),
         (.OwnId(m), .OwnId(n)) => m == n,
-        (.Through { base: m, field: f }, .Through { base: n, field: g }) => same_field(p, f, g) && same(p, m, n),
-        (.ThroughId(m), .ThroughId(n)) => same(p, m, n),
+        (.Through { base: m, field: f }, .Through { base: n, field: g }) => same_field(p, f, g) && same(p, text, m, n),
+        (.ThroughId(m), .ThroughId(n)) => same(p, text, m, n),
         (.Part { level: l, part: m }, .Part { level: k, part: n }) => l == k && m == n,
-        (.Negate(m), .Negate(n)) => same(p, m, n),
-        (.Math { op: o, left: l, right: r, places: s }, .Math { op: q, left: m, right: t, places: u }) => o == q && s == u && same(p, l, m) && same(p, r, t),
-        (.Compare { op: o, left: l, right: r }, .Compare { op: q, left: m, right: s }) => o == q && same(p, l, m) && same(p, r, s),
-        (.IsNull { value: m, negated: s }, .IsNull { value: n, negated: t }) => s == t && same(p, m, n),
-        (.Not(m), .Not(n)) => same(p, m, n),
-        (.Every { first: m, count: s }, .Every { first: n, count: t }) => s == t && same_lists(p, m, n, s),
-        (.Either { first: m, count: s }, .Either { first: n, count: t }) => s == t && same_lists(p, m, n, s),
-        (.ToDecimal { value: m, places: s }, .ToDecimal { value: n, places: t }) => s == t && same(p, m, n),
-        (.ToFloat(m), .ToFloat(n)) => same(p, m, n),
-        (.Small(m), .Small(n)) => same_small(p, p.smalls[m.to_u64()], p.smalls[n.to_u64()]),
+        (.Negate(m), .Negate(n)) => same(p, text, m, n),
+        (.Math { op: o, left: l, right: r, places: s }, .Math { op: q, left: m, right: t, places: u }) => o == q && s == u && same(p, text, l, m) && same(p, text, r, t),
+        (.Compare { op: o, left: l, right: r }, .Compare { op: q, left: m, right: s }) => o == q && same(p, text, l, m) && same(p, text, r, s),
+        (.IsNull { value: m, negated: s }, .IsNull { value: n, negated: t }) => s == t && same(p, text, m, n),
+        (.Not(m), .Not(n)) => same(p, text, m, n),
+        (.Every { first: m, count: s }, .Every { first: n, count: t }) => s == t && same_lists(p, text, m, n, s),
+        (.Either { first: m, count: s }, .Either { first: n, count: t }) => s == t && same_lists(p, text, m, n, s),
+        (.ToDecimal { value: m, places: s }, .ToDecimal { value: n, places: t }) => s == t && same(p, text, m, n),
+        (.ToFloat(m), .ToFloat(n)) => same(p, text, m, n),
+        (.Small(m), .Small(n)) => same_small(p, text, p.smalls[m.to_u64()], p.smalls[n.to_u64()]),
         (.Total(m), .Total(n)) => {
             let s = p.totals[m.to_u64()]
             let t = p.totals[n.to_u64()]
-            s.what == t.what && s.distinct == t.distinct && same_or_nothing(p, s.value, t.value)
+            s.what == t.what && s.distinct == t.distinct && same_or_nothing(p, text, s.value, t.value)
         },
         (.Heading(m), .Heading(n)) => m == n,
         (.Key(m), .Key(n)) => m == n,
@@ -345,45 +348,54 @@ priv fn same(p: Plan, a: u32, b: u32) -> bool {
     }
 }
 
-priv fn same_or_nothing(p: Plan, a: u32, b: u32) -> bool {
-    if a == NOTHING || b == NOTHING { a == b } else { same(p, a, b) }
+priv fn same_or_nothing(p: Plan, text: [u8], a: u32, b: u32) -> bool {
+    if a == NOTHING || b == NOTHING { a == b } else { same(p, text, a, b) }
 }
 
 priv fn same_field(p: Plan, a: u32, b: u32) -> bool {
     a == b || p.fields[a.to_u64()].table == p.fields[b.to_u64()].table && p.fields[a.to_u64()].slot == p.fields[b.to_u64()].slot
 }
 
-priv fn same_lists(p: Plan, a: u32, b: u32, count: u32) -> bool {
-    for i in 0..count { if !same(p, p.lists[(a + i).to_u64()], p.lists[(b + i).to_u64()]) { return false } }
+priv fn same_lists(p: Plan, text: [u8], a: u32, b: u32, count: u32) -> bool {
+    for i in 0..count { if !same(p, text, p.lists[(a + i).to_u64()], p.lists[(b + i).to_u64()]) { return false } }
     true
 }
 
-priv fn same_all(p: Plan, a: [u32], b: [u32]) -> bool {
+priv fn same_all(p: Plan, text: [u8], a: [u32], b: [u32]) -> bool {
     if a.len() != b.len() { return false }
-    for i in 0..a.len() { if !same(p, a[i], b[i]) { return false } }
+    for i in 0..a.len() { if !same(p, text, a[i], b[i]) { return false } }
     true
 }
 
-priv fn same_small(p: Plan, a: Small, b: Small) -> bool {
+priv fn same_small(p: Plan, text: [u8], a: Small, b: Small) -> bool {
     if a.work != b.work || a.distinct != b.distinct || a.limit != b.limit || a.offset != b.offset { return false }
-    if a.order.len() != b.order.len() || !same_all(p, a.args, b.args) { return false }
+    if a.order.len() != b.order.len() || !same_all(p, text, a.args, b.args) { return false }
     for i in 0..a.order.len() {
-        if a.order[i].descending != b.order[i].descending || !same(p, a.order[i].value, b.order[i].value) { return false }
+        if a.order[i].descending != b.order[i].descending || !same(p, text, a.order[i].value, b.order[i].value) { return false }
     }
     let x: view Loop = p.loops[a.body.to_u64()]
     let y: view Loop = p.loops[b.body.to_u64()]
-    x.level == y.level && same_source(p, x.source, y.source) && same_all(p, x.written, y.written)
+    x.level == y.level && same_source(p, text, x.source, y.source) && same_all(p, text, x.written, y.written)
 }
 
-priv fn same_source(p: Plan, a: Source, b: Source) -> bool {
+priv fn same_source(p: Plan, text: [u8], a: Source, b: Source) -> bool {
     match (a, b) {
         (.Table(m), .Table(n)) => m == n,
-        (.Back { target: m, field: s, .. }, .Back { target: n, field: t, .. }) => same_field(p, s, t) && same(p, m, n),
-        (.Pair { target: m, table: s, .. }, .Pair { target: n, table: t, .. }) => s == t && same(p, m, n),
+        (.Back { target: m, field: s, .. }, .Back { target: n, field: t, .. }) => same_field(p, s, t) && same(p, text, m, n),
+        (.Pair { target: m, table: s, .. }, .Pair { target: n, table: t, .. }) => s == t && same(p, text, m, n),
         (.Edges { level: m, .. }, .Edges { level: n, .. }) => m == n,
         (.Nodes { level: m, .. }, .Nodes { level: n, .. }) => m == n,
         _ => false,
     }
+}
+
+/// Whether two values both came from one parameter, or neither came from any.
+priv fn same_sent(text: [u8], a: hemolith.query.Span, b: hemolith.query.Span) -> bool { sent_name(text, a) == sent_name(text, b) }
+
+/// The parameter that's at a place in the request, with its `$`, or nothing if something else is there.
+priv fn sent_name(text: [u8], at: hemolith.query.Span) -> [u8] from { text } {
+    let (start, end) = (at.start.to_u64(), at.end.to_u64())
+    if start < end && end <= text.len() && text[start] == '$' { text[start..end] } else { text[0..0] }
 }
 
 priv fn same_constant(p: Plan, a: u32, b: u32) -> bool {
