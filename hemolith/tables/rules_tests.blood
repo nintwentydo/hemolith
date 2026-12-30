@@ -390,3 +390,38 @@ test "rules: a key can be exactly as long as a tree takes, and no longer" {
         check_database(db)?
     }
 }
+
+test "rules: a row that points at something deleted is in the way, even if its delete rule has changed since" {
+    for rule in [hemolith.schema.OnDelete.Cascade, .SetNull] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [ref_field("a", ["A"], .Restrict)], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    for i in 1..=2u64 { let _ = put_row(schema, "A", i, [])? }
+                    let _ = put_row(schema, "B", 11, [("a", ref_to(a, 1))])?
+                    save_it()?
+                    begin_now()?
+                    let _ = remove(schema, "A", [1], 5)?
+                    let _ = restructure_here([.SetOnDelete { table: "B", field: "a", rule }])?
+                    assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.DeleteBlocked([hemolith.run.Blocker { table: b, slot: 0, count: 1, first: [uid(11)] }]))
+                    hemolith.run.Changes.undo()
+                    // It's fine if the row points somewhere else by the end.
+                    begin_now()?
+                    let _ = remove(schema, "A", [1], 5)?
+                    let known = restructure_here([.SetOnDelete { table: "B", field: "a", rule }])?
+                    change_it(known.schema, "B", 1, [("a", ref_to(a, 2))])?
+                    save_it()?
+                }
+            }
+            check_all_is_well(mut s)?
+        }
+    }
+}

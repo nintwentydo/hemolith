@@ -55,7 +55,11 @@ fn is_ours(keys: [IdKey], table: u32, id: std.Uuid) -> bool {
 /// Makes row IDs whose first 80 bits only go up, whatever the clock does.
 ///
 /// That has to be true for as long as the database lives, because nothing would notice the same ID coming twice. So there's a limit
-/// in the data file that every ID is from before, and opening the database starts after it.
+/// in the data file, and opening the database starts after it. **Every ID that was saved is from before the limit, in a row or in a kept
+/// reply.** A refusal can name an ID from a request that was undone, so keeping one moves the limit too.
+///
+/// An undone request that keeps nothing leaves the limit alone, because nothing saved has its IDs. Making one of those again would
+/// take opening the database again, a clock that went back to the same millisecond, and the same 26 random bits.
 struct Maker { inner: hemolith.value.IdMaker, last: std.Uuid }
 
 /// How far past an ID the limit goes, in milliseconds. After opening, IDs can be this far ahead of the clock.
@@ -79,6 +83,9 @@ fn Maker.next(mut m: Maker, key: std.crypto.SipKey, table: u32) -> std.Uuid need
     m.last = id
     std.Uuid { hi: id.hi, lo: id.lo & ~TAG_BITS | tag_of(key, table, id) }
 }
+
+/// The newest ID so far, without its tag, or `.None` if there never was one.
+fn Maker.newest(m: Maker) -> Option<std.Uuid> { if m.last == std.Uuid.nil() { .None } else { .Some(m.last) } }
 
 /// Whether the first 80 bits of `a` are higher.
 @inline

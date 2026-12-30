@@ -9,6 +9,7 @@ fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Sche
     if d.common.is_empty() { fail refused("not_begun", 1) }
     d.common[0].structures = std.num.max(d.common[0].structures, plan.number) + 1
     let new = Plan.of(d.common[0].structures, next.clone())
+    d.work.is_restructured = true
     // Rows changed until now were for the old structure, so they get a part of the record to themselves.
     close_rows(mut d.work)
     move_trees(mut d.trees.write[0], m.s.inner, plan, new, steps, mut d.kit)?

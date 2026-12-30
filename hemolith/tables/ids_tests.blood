@@ -131,3 +131,46 @@ test "ids: an old key only counts for IDs from while it was used" {
     assert is_ours(keys, 7, marked(999, new)) && is_ours(keys, 7, marked(1001, new)) && !is_ours(keys, 8, marked(1001, new))
     assert !is_ours(keys, 7, std.Uuid { hi: 1000 << 16 | 0x7000, lo: 0x8000_0000_0000_0000 })
 }
+
+test "ids: one that's only in a kept refusal is never made again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(NOON) } { create("/db", small())? }
+        let last = std.Uuid.nil()
+        let before: Vec<(u64, u64, u64)> = []
+        for round in 0u64..3 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if round == 0 { provide { At(NOON) } { restructure_now(mut s, [new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])? } }
+            // The limit comes back from the log.
+            if round > 0 { assert fingerprint(mut s)? == before }
+            // The clock is an hour behind each time the database is opened, so only the limit can keep the new IDs apart from the old.
+            let now = NOON - round * HOUR_MS
+            last = provide { At(now) } { make_some(mut s, 3, last, false)? }
+            assert last.hi >> 16 >= limit_of(mut s)?
+            provide { At(now) } { refuse_with(mut s, std.Uuid { hi: now << 16 | 0x7000, lo: 1 << 63 | round })? }
+            assert last.hi >> 16 < limit_of(mut s)?
+            // One that has nothing new to cover leaves it alone.
+            let limit = limit_of(mut s)?
+            provide { At(now) } { refuse_with(mut s, std.Uuid { hi: now << 16 | 0x7000, lo: 1 << 63 | 100 + round })? }
+            assert limit_of(mut s)? == limit
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+    }
+}
+
+/// The limit on IDs that's saved.
+priv fn limit_of(mut s: Session) -> u64 needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let m = s.start()?
+    defer m.close()
+    let value: Vec<u8> = []
+    if m.snapshot.tree(META)?.get(b"ids", mut value)? { std.bytes.load_u64_be(value, 0) } else { 0 }
+}
+
+priv fn refuse_with(mut s: Session, id: std.Uuid) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: hemolith.run.WriteKey { id, fingerprint: [1; 32] }, reply: [1] })? == .New }
+}

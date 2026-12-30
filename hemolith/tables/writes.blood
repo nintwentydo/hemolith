@@ -55,6 +55,8 @@ struct Work {
     /// The limit on row IDs, as this write has it now, and whether this write moved it.
     limit: Option<u64>,
     is_limit_new: bool,
+    /// The structure has changed in this request, so what an earlier delete did went by other rules.
+    is_restructured: bool,
     /// Finished parts of the log record.
     record: Vec<u8>,
     has_inserts: bool,
@@ -70,7 +72,7 @@ priv const KEPT: u64 = 512
 fn Work.new(key: std.crypto.SipKey) -> Work {
     Work {
         key, changed: std.SecureMap.with_key(key), bytes: [], earlier: [], gone: std.SecureMap.with_key(key), gone_ids: std.SecureMap.with_key(key), pending: std.SecureMap.with_key(key),
-        reserves: std.SecureMap.with_key(key), limit: .None, is_limit_new: false, record: [], has_inserts: false, has_deletes: false,
+        reserves: std.SecureMap.with_key(key), limit: .None, is_limit_new: false, is_restructured: false, record: [], has_inserts: false, has_deletes: false,
     }
 }
 
@@ -90,6 +92,7 @@ fn Work.clear(mut w: Work) {
     if !w.reserves.is_empty() { w.reserves.clear() }
     w.limit = .None
     w.is_limit_new = false
+    w.is_restructured = false
     w.record.clear()
     w.has_inserts = false
     w.has_deletes = false
@@ -149,11 +152,17 @@ priv fn check_given_id(m: Here, mut d: Desk, t: u64, table: u32, id: std.Uuid) n
     if was_here { fail .IdTaken { table, id } }
 }
 
-/// Makes a row ID, and moves the limit if it has to. The limit is what this write reads, because the one before it could have been
-/// undone.
+/// Makes a row ID, and moves the limit if it has to.
 priv fn make_id(m: Here, mut d: Desk, table: u32) -> std.Uuid needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError } {
     if d.common.is_empty() { fail refused("not_begun", 1) }
     let id = d.common[0].maker.next(m.s.db.keys[0].key, table) catch { e => fail .Failed(e) }
+    cover_id(m, mut d, id)?
+    id
+}
+
+/// Makes sure that the limit on IDs is past this one. The limit is what this write reads, because the one before it could have been
+/// undone.
+fn cover_id(m: Here, mut d: Desk, id: std.Uuid) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     if d.work.limit.is_none() {
         let found = d.trees.write[0].get(m.s.inner, META, b"ids", mut d.value) catch { e => fail page_refusal(e) }
         d.work.limit = .Some(small_number(found, d.value) catch { e => fail .Failed(e) })
@@ -163,7 +172,6 @@ priv fn make_id(m: Here, mut d: Desk, table: u32) -> std.Uuid needs { std.sys.Fs
         d.work.limit = .Some(limit)
         d.work.is_limit_new = true
     }
-    id
 }
 
 /// How many row numbers to set aside at a time.
