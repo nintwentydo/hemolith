@@ -248,6 +248,8 @@ priv fn find_enum(s: Schema, name: EnumName) -> u64 fails { Error } {
             let f = find_field(s.tables[t], field)?
             let .Enum(number) = s.tables[t].fields[f].kind else { fail about(.UnknownType, "", "$table.$field") }
             let at = enum_at(s, number)
+            // An earlier change in the list can have dropped the type.
+            if at == s.enums.len() { fail about(.UnknownType, "", "$table.$field") }
             // Changing it from here would quietly change every other field that uses it.
             if s.enums[at].name is .Some(own) { fail clash(.ChoicesAreShared, table, field, own) }
             at
@@ -470,7 +472,7 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     if kind is .Reference(names) { for i in 0..names.len() { find_table(d.schema, names[i])? } }
     let made = new_kind(mut d, at, to, kind)?
     if !can_convert(was, made) { fail about(.CannotConvert, table, field) }
-    let default = moved_default(d.schema, table, field, d.schema.tables[at].fields[f].default, made)?
+    let default = moved_default(d.schema, old, table, field, d.schema.tables[at].fields[f].default, made)?
     drop_own_enum(mut d.schema, was)
     d.schema.tables[at].fields[f].slot = to
     d.schema.tables[at].fields[f].kind = made
@@ -526,7 +528,8 @@ priv fn try_in_place(mut d: Draft, old: Schema, at: u64, f: u64, kind: NewType) 
 priv fn edit_choices(mut d: Draft, old: Schema, at: u64, was: hemolith.value.FieldType, choices: Vec<str>) -> bool fails { Error } {
     let .Enum(number) = was else { return false }
     let e = enum_at(d.schema, number)
-    if d.schema.enums[e].name.is_some() { return false }
+    // It's gone if an earlier change in the list dropped it. Then the field gets a type of its own.
+    if e == d.schema.enums.len() || d.schema.enums[e].name.is_some() { return false }
     let kept: u64 = 0
     let after: u64 = 0
     for i in 0..choices.len() {
@@ -560,10 +563,15 @@ priv fn can_convert(from: hemolith.value.FieldType, to: hemolith.value.FieldType
 }
 
 /// The same default in the field's new type.
-priv fn moved_default(s: Schema, table: str, field: str, default: Option<Default>, kind: hemolith.value.FieldType) -> Option<Default> fails { Error } {
+priv fn moved_default(s: Schema, old: Schema, table: str, field: str, default: Option<Default>, kind: hemolith.value.FieldType) -> Option<Default> fails { Error } {
     let .Some(.Value(v)) = default else { return .None }
     let given: hemolith.value.Value = match v {
-        .Enum(choice) => .Text((s.choice_text(choice) ?? "").to_owned()),
+        .Enum(choice) => {
+            // If an earlier change in the list dropped the type, only the old schema has the text.
+            let source = if s.enum_type(choice.enum_type).is_some() { s } else { old }
+            let .Some(text) = source.choice_text(choice) else { fail about(.UnknownType, "", "$table.$field") }
+            .Text(text.to_owned())
+        },
         _ => v.clone(),
     }
     new_default(s, table, field, kind, .Some(.Value(given)))?
@@ -757,9 +765,9 @@ priv fn drop_choice(mut d: Draft, old: Schema, at: u64, text: str) fails { Error
                     fail clash(.ChoiceInUse, enum_label(d.schema, d.schema.enums[at]), text, "the default for $field")
                 }
             }
-            // Checking the rows makes sure that none of them still has this choice. That includes
-            // rows from before the field was added, so there are none left to show it for.
-            if d.schema.tables[i].fields[j].before.is_same(gone) { d.schema.tables[i].fields[j].before = .Missing }
+            // What rows had before the field was added stays as it is, even if it was this choice.
+            // Then the check on every row refuses if there's still a row like that. Clearing it
+            // would turn the choice into a missing value without anyone being told.
         }
         if used { add_step(mut d, old, i, .CheckRows) }
     }

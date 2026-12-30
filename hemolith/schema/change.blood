@@ -140,7 +140,8 @@ pub enum Work {
     /// Read every row to build a new index. This can only fail if a value is too long for a key.
     BuildIndex { index: u32 },
     /// Read every row and refuse if one doesn't fit. That covers a new check, a field that's now
-    /// required, a choice that's gone and a table a reference can't point to any more.
+    /// required, a choice that's gone and a table a reference can't point to any more. A row that's
+    /// older than a field counts as having what the field's `before` says.
     CheckRows,
     /// Both: read every row, build the index for a unique rule and refuse if two rows clash.
     BuildUnique { index: u32 },

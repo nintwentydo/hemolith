@@ -268,6 +268,14 @@ test "something still in use can't be dropped" {
     assert refusal([.AddChoice { of: .On { table: "Shipment", field: "status" }, choice: "lost" }])?.starts_with("choices_are_shared")
 }
 
+test "a list can go on talking about something it has already dropped" {
+    let on_status: EnumName = .On { table: "Shipment", field: "status" }
+    assert refusal([.DropType("Status"), .AddChoice { of: on_status, choice: "x" }])?.starts_with("unknown_type 1")
+    assert refusal([.DropType("Status"), .SetType { table: "Shipment", field: "status", kind: .Choices(["open"]) }])? == "allowed"
+    assert refusal([.DropType("Status"), .SetDefault { table: "Shipment", field: "status", default: .Some(.Value(.Text("open"))) }])?.starts_with("unknown_type 1")
+    assert refusal([.DropTable("Shipment"), .RenameField { table: "Shipment", field: "cost", to: "x" }])?.starts_with("unknown_table 1")
+}
+
 test "a type can only change to one that its values could fit" {
     assert refusal([to("number", .Decimal(2))])? == "allowed"
     assert refusal([to("number", .Text)])?.starts_with("cannot_convert")
@@ -290,8 +298,159 @@ test "numbers run out instead of starting again" {
     t.tables[0].next_slot = MAX_SLOTS.to_u16()
     let field_more = try apply(t, [.AddField { table: "Warehouse", field: optional("x", .Int) }], 0)
     assert code_of(field_more) == "slots_ran_out"
+    // It stops at that change, before the counter could go past what a slot can be.
+    if field_more is .Err(e) { assert e.change == .Some(0) }
     let u = shop()?
     u.enums[0].next_choice = std.u16.MAX
     let choice_more = try apply(u, [.AddChoice { of: .Named("Status"), choice: "x" }], 0)
     assert code_of(choice_more) == "numbers_ran_out"
+}
+
+test "a reference means the table that has the name at that point, or else at the end" {
+    let bin = table("Bin", [field("home", .Reference(["Warehouse"]))])
+    let depot = table("Depot", [field("x", .Int)])
+    // The table keeps its number when it's renamed, and the reference goes with it.
+    let after = apply(shop()?, [bin.clone(), .RenameTable { table: "Warehouse", to: "Old" }, table("Warehouse", [field("y", .Int)])], 0)?.schema
+    assert print(after)?.contains("home references Old")
+    // One table that's there already and one that isn't yet.
+    let both = table("Bin", [field("home", .Reference(["Depot", "Warehouse"]))])
+    let later = apply(shop()?, [both, .RenameTable { table: "Warehouse", to: "Old" }, table("Warehouse", [field("y", .Int)]), depot], 0)?.schema
+    assert print(later)?.contains("home references Depot | Old")
+}
+
+/// What a list of changes to the shop needs doing to its rows.
+priv fn work_for(changes: [Change]) -> str fails { Error } {
+    let s = shop()?
+    let applied = apply(s, changes, 0)?
+    let out: str = ""
+    for step in applied.steps {
+        let name = if s.table(step.table) is .Some(t) { t.name.clone() } else { "NEW" }
+        let what: str = match step.work {
+            .LosesData => "loses data",
+            .BuildIndex { .. } => "build index",
+            .CheckRows => "check rows",
+            .BuildUnique { .. } => "build unique",
+            .NeedsNoRows => "needs no rows",
+            .Rewrite { from, to } => "rewrite $from to $to",
+        }
+        out.push("${step.change} $name $what; ")
+    }
+    out
+}
+
+test "each change says what it needs doing to saved rows" {
+    assert work_for([.RenameTable { table: "Shipment", to: "Trip" }])? == ""
+    assert work_for([.RenameField { table: "Shipment", field: "number", to: "n" }])? == ""
+    assert work_for([.DropTable("Shipment")])? == "0 Shipment loses data; "
+    assert work_for([.AddField { table: "Shipment", field: optional("x", .Int) }])? == ""
+    assert work_for([.AddField { table: "Shipment", field: with_default("x", .Int, .Int(1)) }])? == ""
+    assert work_for([.AddField { table: "Shipment", field: field("x", .Int) }])? == "0 Shipment needs no rows; "
+    assert work_for([.AddField { table: "Shipment", field: optional("x", .Int) }, .DropField { table: "Shipment", field: "x" }])? == "1 Shipment loses data; "
+    assert work_for([.SetType { table: "Shipment", field: "number", kind: .Decimal(2) }])? == "0 Shipment rewrite 0 to 6; "
+    assert work_for([.SetType { table: "Shipment", field: "number", kind: .Int }])? == ""
+    assert work_for([.SetType { table: "Shipment", field: "size", kind: .Choices(["small", "large", "huge"]) }])? == ""
+    assert work_for([.SetType { table: "Shipment", field: "size", kind: .Choices(["small"]) }])? == "0 Shipment check rows; "
+    assert work_for([.SetType { table: "Shipment", field: "size", kind: .Choices(["large", "small"]) }])? == "0 Shipment rewrite 5 to 6; "
+    assert work_for([.SetType { table: "Shipment", field: "origin", kind: .Reference(["Warehouse", "Shipment"]) }, .SetEnds { table: "Shipment", ends: .None }])?
+        == "0 Shipment rewrite 1 to 6; "
+    assert work_for([.SetOptional { table: "Shipment", field: "number", optional: true }])? == ""
+    assert work_for([.SetOptional { table: "Shipment", field: "number", optional: true }, .SetOptional { table: "Shipment", field: "number", optional: false }])? == "1 Shipment check rows; "
+    assert work_for([.SetDefault { table: "Shipment", field: "number", default: .Some(.Value(.Int(1))) }])? == ""
+    assert work_for([.AddUnique { table: "Shipment", unique: unique(["cost"]) }])? == "0 Shipment build unique; "
+    assert work_for([.AddCheck { table: "Shipment", check: check("cost < 9") }])? == "0 Shipment check rows; "
+    assert work_for([.DropRule { table: "Shipment", rule: .Unique(["number"]) }])? == ""
+    assert work_for([.CreateIndex { table: "Shipment", index: index(["number"]) }])? == "0 Shipment build index; "
+    assert work_for([.SetEnds { table: "Shipment", ends: .None }])? == ""
+    // Going both ways changes what "the same pair" means, so its rule is built again.
+    let both: NewEnds = .Between { a: "origin", b: "destination" }
+    assert work_for([.AddUnique { table: "Shipment", unique: unique(["destination", "origin"]) }, .SetEnds { table: "Shipment", ends: .Some(both) }])?
+        == "0 Shipment build unique; 1 Shipment build unique; "
+    assert work_for([.AddChoice { of: .Named("Status"), choice: "lost" }])? == ""
+    assert work_for([.RenameChoice { of: .Named("Status"), choice: "sent", to: "gone" }])? == ""
+    assert work_for([.DropChoice { of: .Named("Status"), choice: "sent" }])? == "0 Shipment check rows; "
+    // A table made by the same list has no rows to worry about.
+    assert work_for([table("T", [field("a", .Int)]), .AddField { table: "T", field: field("b", .Int) }, .AddUnique { table: "T", unique: unique(["a"]) }, .DropTable("T")])? == ""
+}
+
+test "dropping a choice doesn't turn it into missing for older rows" {
+    let added = NewField { name: "state", kind: .Choices(["a", "b"]), optional: true, default: .Some(.Value(.Text("a"))) }
+    let drop_it: [Change; 2] = [
+        .SetDefault { table: "Shipment", field: "state", default: .None },
+        .DropChoice { of: .On { table: "Shipment", field: "state" }, choice: "a" },
+    ]
+    let s = apply(shop()?, [.AddField { table: "Shipment", field: added }], 0)?.schema
+    let after = apply(s, drop_it, 0)?
+    assert after.steps.len() == 1 && after.steps[0].work == .CheckRows
+    let .Some(t) = after.schema.table_named("Shipment") else { assert false; return }
+    let .Some(f) = t.field_named("state") else { assert false; return }
+    // A row from before the field still says "choice 0", which nothing can read as an answer.
+    let .Enum(choice) = f.before else { assert false; return }
+    assert choice.choice == 0 && after.schema.choice_text(choice).is_none()
+    assert why_not_loaded(after.schema)? == "loaded"
+}
+
+test "a pair in a link that goes both ways has to be sorted" {
+    let s = apply(shop()?, [knows(["year", "b", "a"])], 0)?.schema
+    let .Some(t) = s.table_named("Knows") else { assert false; return }
+    assert t.either_way(t.uniques[0]) == .Some((2, 1))
+    // A one-way link has a direction, and so does a rule that has nothing to do with the ends.
+    let one = apply(shop()?, [.AddUnique { table: "Shipment", unique: unique(["origin", "destination"]) }], 0)?.schema
+    let .Some(shipment) = one.table_named("Shipment") else { assert false; return }
+    assert shipment.either_way(shipment.uniques[1]).is_none()
+    let other = apply(shop()?, [knows(["year"])], 0)?.schema
+    let .Some(plain) = other.table_named("Knows") else { assert false; return }
+    assert plain.either_way(plain.uniques[0]).is_none()
+}
+
+priv fn why_not_loaded(s: Schema) -> str fails { Error } {
+    match (try load(save(s)?)) {
+        .Ok(_) => "loaded",
+        .Err(.Refused(e)) => "${e.code()} ${e.name}",
+        .Err(_) => "damaged",
+    }
+}
+
+test "a saved schema that no changes could have made is refused" {
+    assert why_not_loaded(shop()?)? == "loaded"
+    let s = shop()?
+    s.tables[1].indexes[0].number = s.tables[0].number
+    assert why_not_loaded(s)? == "impossible a table or index number"
+    s = shop()?
+    s.next_number = s.tables[1].indexes[0].number
+    assert why_not_loaded(s)? == "impossible a table or index number"
+    s = shop()?
+    s.tables[1].uniques[0].number = 0
+    assert why_not_loaded(s)? == "impossible a table or index number"
+    s = shop()?
+    s.tables[1].fields[0].slot = 1
+    assert why_not_loaded(s)? == "impossible two fields in one slot"
+    s = shop()?
+    s.tables[1].next_slot = 3
+    assert why_not_loaded(s)? == "impossible a field's slot"
+    s = shop()?
+    s.tables[1].version = 0
+    assert why_not_loaded(s)? == "impossible a table's version"
+    s = shop()?
+    s.tables[1].fields[1].index = .None
+    assert why_not_loaded(s)? == "impossible a reference with no index"
+    s = shop()?
+    s.tables[1].fields[1].kind = .Reference([99])
+    assert why_not_loaded(s)? == "impossible a reference to no table"
+    s = shop()?
+    s.tables[1].fields[4].kind = .Enum(2)
+    s.tables[1].fields[4].default = .None
+    s.tables[1].fields[4].before = .Missing
+    assert why_not_loaded(s)? == "impossible an enum type without a field"
+    s = shop()?
+    s.enums[0].next_choice = 1
+    assert why_not_loaded(s)? == "impossible a choice's number"
+    s = shop()?
+    s.tables[1].name = "Warehouse"
+    assert why_not_loaded(s)? == "table_taken Warehouse"
+    s = shop()?
+    s.tables[1].ends = .Some(.From { start: 1, end: 40 })
+    assert why_not_loaded(s)? == "impossible an end with no field"
+    s = shop()?
+    s.tables[0].named_by = .Some(9)
+    assert why_not_loaded(s)? == "impossible the field a row goes by"
 }

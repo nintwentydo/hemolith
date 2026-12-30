@@ -31,6 +31,18 @@ priv fn Picker.enum_named(mut p: Picker, s: Schema) -> str {
     names[p.pick(names.len())].clone()
 }
 
+/// A field that holds an enum, if there is one.
+priv fn Picker.enum_field(mut p: Picker, s: Schema) -> Option<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() {
+            if s.tables[i].fields[j].kind is .Enum(_) { found.push((s.tables[i].name.clone(), s.tables[i].fields[j].name.clone())) }
+        }
+    }
+    if found.is_empty() { return .None }
+    .Some(found[p.pick(found.len())].clone())
+}
+
 priv fn Picker.texts(mut p: Picker) -> Vec<str> {
     let texts: Vec<str> = []
     for _ in 0..1 + p.pick(4) {
@@ -47,8 +59,8 @@ priv fn Picker.kind(mut p: Picker, s: Schema) -> NewType {
         2 => .Bytes,
         3 => .Json,
         4 | 5 => .Choices(p.texts()),
-        6 => .Enum(p.enum_named(s)),
-        7 | 8 => .Int,
+        6 | 7 => .Enum(p.enum_named(s)),
+        8 => .Int,
         9 => .Decimal(p.pick(5).to_u8()),
         10 => .Float,
         11 => .Date,
@@ -118,18 +130,53 @@ priv fn Picker.new_field(mut p: Picker, s: Schema) -> NewField {
     }
 }
 
+priv fn new_ends(a: str, b: str, both_ways: bool) -> NewEnds {
+    if both_ways { .Between { a: a.clone(), b: b.clone() } } else { .From { start: a.clone(), end: b.clone() } }
+}
+
+/// Gives a new table two references to the same table, and usually makes them its ends.
+priv fn Picker.make_link(mut p: Picker, s: Schema, mut made: NewTable) {
+    // It can point at itself, which doesn't exist yet.
+    let target = if p.pick(4) == 0 { made.name.clone() } else { p.table(s) }
+    made.fields.push(NewField { name: "one", kind: .Reference([target.clone()]) })
+    made.fields.push(NewField { name: "two", kind: .Reference([target]) })
+    if p.pick(4) > 0 { made.ends = .Some(new_ends("one", "two", p.pick(2) == 0)) }
+    if p.pick(2) == 0 { made.uniques.push(NewUnique { fields: ["two", "one"] }) }
+}
+
+/// Two required references of a table, if it has them.
+priv fn Picker.two_links(mut p: Picker, s: Schema, table: str) -> Option<(str, str)> {
+    let .Some(t) = s.table_named(table) else { return .None }
+    let names: Vec<str> = []
+    for i in 0..t.fields.len() {
+        if t.fields[i].kind is .Reference(_) && !t.fields[i].optional { names.push(t.fields[i].name.clone()) }
+    }
+    if names.len() < 2 { return .None }
+    let first = p.pick(names.len())
+    let second = (first + 1 + p.pick(names.len() - 1)) % names.len()
+    .Some((names[first].clone(), names[second].clone()))
+}
+
 priv const CHANGE_KINDS: u64 = 25
 
 /// A change of one kind. It often makes sense, and sometimes doesn't.
 priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
     let table = p.table(s)
     let name = p.field(s, table)
+    if (kind is 7 | 10 | 23 | 24) && p.pick(2) == 0 {
+        if p.enum_field(s) is .Some((its_table, its_field)) {
+            table = its_table.clone()
+            name = its_field.clone()
+        }
+    }
     let other = p.field(s, table)
     match kind {
         0 => {
             let fields: Vec<NewField> = []
             for _ in 0..1 + p.pick(4) { fields.push(p.new_field(s)) }
-            .CreateTable(NewTable { name: p.name(), fields })
+            let made = NewTable { name: p.name(), fields }
+            if p.pick(2) == 0 { p.make_link(s, mut made) }
+            .CreateTable(made)
         },
         1 => .RenameTable { table, to: p.name() },
         2 => .DropTable(table),
@@ -144,20 +191,23 @@ priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
         },
         11 => .SetOnDelete { table, field: name, rule: if p.pick(2) == 0 { .Cascade } else { .Restrict } },
         12 => .SetInverse { table, field: name, inverse: if p.pick(3) == 0 { .None } else { .Some("back_${p.pick(4)}") } },
-        13 => .AddUnique { table, unique: NewUnique { name: if p.pick(2) == 0 { .Some(p.name()) } else { .None }, fields: if p.pick(2) == 0 { [name] } else { [name, other] } } },
+        13 => {
+            let fields: Vec<str> = if p.pick(2) == 0 { [name] } else { [name, other] }
+            if p.pick(2) == 0 { if p.two_links(s, table) is .Some((a, b)) { fields = [b.clone(), a.clone()] } }
+            .AddUnique { table, unique: NewUnique { name: if p.pick(2) == 0 { .Some(p.name()) } else { .None }, fields } }
+        },
         14 => .AddCheck { table, check: Check { name: if p.pick(2) == 0 { .Some(p.name()) } else { .None }, text: "$name > 1 or $other = ')'" } },
         15 => .DropRule { table, rule: if p.pick(2) == 0 { .Named(p.name()) } else { .Unique([name]) } },
         16 => .DropRule { table, rule: .Check("$name > 1 or $other = ')'") },
-        17 => .SetEnds { table, ends: match p.pick(3) {
-            0 => .None,
-            1 => .Some(.From { start: name, end: other }),
-            _ => .Some(.Between { a: name, b: other }),
-        } },
+        17 => {
+            let (a, b) = p.two_links(s, table) ?? (name, other)
+            .SetEnds { table, ends: if p.pick(4) == 0 { .None } else { .Some(new_ends(a, b, p.pick(2) == 0)) } }
+        },
         18 => .SetNamedBy { table, field: if p.pick(2) == 0 { .None } else { .Some(name) } },
         19 => .CreateIndex { table, index: NewIndex { fields: [NewIndexField { name, descending: p.pick(2) == 0 }] } },
         20 => .DropIndex(.On { table, fields: [NewIndexField { name, descending: p.pick(2) == 0 }] }),
         21 => .CreateType { name: p.name(), choices: p.texts() },
-        22 => if p.pick(4) == 0 { .DropType(p.enum_named(s)) } else { .RenameType { name: p.enum_named(s), to: p.name() } },
+        22 => if p.pick(2) == 0 { .DropType(p.enum_named(s)) } else { .RenameType { name: p.enum_named(s), to: p.name() } },
         23 => .AddChoice { of: if p.pick(2) == 0 { .Named(p.enum_named(s)) } else { .On { table, field: name } }, choice: TEXTS[p.pick(6)].clone() },
         _ => {
             let of: EnumName = if p.pick(2) == 0 { .Named(p.enum_named(s)) } else { .On { table, field: name } }
@@ -347,9 +397,14 @@ priv fn uses_enum(s: Schema, t: Table, field: str, name: str) -> bool {
     f.kind == .Enum(e.number)
 }
 
-/// Everything that has ever had a number, and what it was. A number only ever means one thing.
-priv fn note_numbers(s: Schema, mut ledger: std.Map<str, str>) -> bool {
+/// Everything that has ever had a number, and what it was. A number only ever means one thing, and
+/// one that's gone never comes back, not even as the same thing.
+priv fn note_numbers(s: Schema, mut ledger: std.Map<str, str>, mut gone: std.Map<str, bool>) -> bool {
     let notes: Vec<(str, str)> = []
+    for i in 0..s.enums.len() {
+        notes.push(("enum ${s.enums[i].number}", "enum"))
+        for j in 0..s.enums[i].choices.len() { notes.push(("choice ${s.enums[i].number}.${s.enums[i].choices[j].number}", "choice")) }
+    }
     for i in 0..s.tables.len() {
         let t = s.tables[i]
         notes.push(("tree ${t.number}", "table"))
@@ -372,11 +427,15 @@ priv fn note_numbers(s: Schema, mut ledger: std.Map<str, str>) -> bool {
         }
         for j in 0..t.indexes.len() { notes.push(("tree ${t.indexes[j].number}", "index ${t.number} ${t.indexes[j].fields[0].slot} ${t.indexes[j].fields[0].descending}")) }
     }
+    let here: std.Map<str, bool> = std.Map.new()
     for i in 0..notes.len() {
         let (number, what) = notes[i].clone()
+        if gone.contains_str(number) { return false }
+        here.insert(number.clone(), true)
         if ledger.lookup_str(number) is .Some(before) { if before != what { return false } }
         ledger.insert(number, what)
     }
+    for number in ledger.keys() { if !here.contains_str(number) { gone.insert(number.clone(), true) } }
     true
 }
 
@@ -386,10 +445,14 @@ test "rows show the same values through any changes" (seed: u64) {
     let refused: u64 = 0
     let rewritten: u64 = 0
     let compared: u64 = 0
+    let one_way: u64 = 0
+    let both_ways: u64 = 0
+    let pairs: u64 = 0
     for _ in 0..60 {
         let s = Schema.new()
         let rows: Vec<Kept> = []
         let ledger: std.Map<str, str> = std.Map.new()
+        let gone: std.Map<str, bool> = std.Map.new()
         for _ in 0..80 {
             if s.tables.len() > 0 && p.pick(2) == 0 {
                 let t = s.tables[p.pick(s.tables.len())]
@@ -415,15 +478,26 @@ test "rows show the same values through any changes" (seed: u64) {
                     if was.slots() != t.slots() && !same_layout(was, t) { assert t.version > was.version }
                 }
             }
-            s = applied.schema
+            // Carry on with what was saved, so anything the saved form forgets shows up in the rows.
+            let bytes = save(applied.schema)?
+            let .Ok(back) = try load(bytes) else { assert false; return }
+            assert save(back)? == bytes
+            assert print(back)? == print(applied.schema)?
+            s = back
             rows = next
             allowed[kind] += 1
-            assert note_numbers(s, mut ledger)
+            assert note_numbers(s, mut ledger, mut gone)
+            for i in 0..s.tables.len() {
+                if s.tables[i].ends is .Some(.From { .. }) { one_way += 1 }
+                if s.tables[i].ends is .Some(.Between { .. }) { both_ways += 1 }
+                for j in 0..s.tables[i].uniques.len() { if s.tables[i].either_way(s.tables[i].uniques[j]).is_some() { pairs += 1 } }
+            }
             for i in 0..rows.len() {
                 let cells = cells_of(s, rows[i])
                 assert !cells.is_empty()
                 assert cells.len() == rows[i].cells.len()
                 for c in cells {
+                    if c.shows == "missing" { assert is_optional(s, rows[i].table, c.field) }
                     for m in rows[i].cells {
                         if m.field != c.field { continue }
                         assert c.shows == m.shows
@@ -431,16 +505,56 @@ test "rows show the same values through any changes" (seed: u64) {
                     }
                 }
             }
-            // And what's saved is the same as what we have.
-            let bytes = save(s)?
-            let .Ok(back) = try load(bytes) else { assert false; return }
-            assert save(back)? == bytes
-            assert print(back)? == print(s)?
         }
     }
     // Every kind of change has to have worked, or this proves less than it seems to.
     for i in 0..CHANGE_KINDS { assert allowed[i] > 0 }
     assert refused > 100 && rewritten > 10 && compared > 5000
+    assert one_way > 100 && both_ways > 100 && pairs > 50
+}
+
+priv fn is_optional(s: Schema, table: u32, field: str) -> bool {
+    let .Some(t) = s.table(table) else { return false }
+    let .Some(f) = t.field_named(field) else { return false }
+    f.optional
+}
+
+/// Drops, enum types and changes of type. These are the ones that get in each other's way.
+priv const CLASHING: [u64; 9] = [2, 6, 7, 10, 21, 22, 22, 23, 24]
+
+test "any list of changes gives a good schema or a reason" (seed: u64) {
+    let p = Picker { rng: std.rand.Rng { state: seed } }
+    let allowed: u64 = 0
+    let reasons: std.Map<str, bool> = std.Map.new()
+    for _ in 0..150 {
+        // The shop has something of every kind that's in use, so lists soon get in their own way.
+        let s = if p.pick(3) == 0 { Schema.new() } else { shop()? }
+        for _ in 0..30 {
+            // Each change is picked for the schema before the list, so later ones often talk about
+            // something that an earlier one renamed, moved or dropped.
+            let changes: Vec<Change> = []
+            for _ in 0..1 + p.pick(3) {
+                let kind = if s.tables.len() < 2 { 0 } else if p.pick(2) == 0 { p.pick(CHANGE_KINDS) } else { CLASHING[p.pick(9)] }
+                let change = p.change(s, kind)
+                changes.push(change)
+            }
+            match (try apply(s, changes, 0)) {
+                .Ok(applied) => {
+                    let .Ok(back) = try load(save(applied.schema)?) else { assert false; return }
+                    s = back
+                    allowed += 1
+                },
+                .Err(e) => {
+                    assert !e.message().is_empty()
+                    if e.change is .Some(at) { assert at < changes.len() }
+                    // Only damaged bytes can do this. A list of changes always has a better answer.
+                    assert e.code() != "impossible"
+                    reasons.insert(e.code(), true)
+                },
+            }
+        }
+    }
+    assert allowed > 500 && reasons.len() > 15
 }
 
 /// Whether only the tables that a reference to several can point to are different.
@@ -497,7 +611,16 @@ priv fn Picker.damage(mut p: Picker, good: Vec<u8>) -> Vec<u8> {
     let bytes = good.clone()
     for _ in 0..1 + p.pick(3) {
         let at = p.pick(bytes.len())
-        match p.pick(6) {
+        match p.pick(7) {
+            6 => {
+                // The same number with a byte it doesn't need.
+                if bytes[at] >= 128 { continue }
+                bytes[at] = bytes[at] | 128
+                let rest = bytes.view_of()[at + 1..].to_vec()
+                bytes.truncate(at + 1)
+                bytes.push(0)
+                bytes.push_bytes(rest)
+            },
             0 | 1 => bytes[at] = p.pick(256).to_u8(),
             2 => bytes[at] = bytes[at] ^ (1 << p.pick(8).to_u8()),
             3 => bytes[at] = if p.pick(2) == 0 { bytes[at] | 128 } else { 255 },

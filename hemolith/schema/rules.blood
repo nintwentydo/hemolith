@@ -107,12 +107,18 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
         .Some(.Value(v)) => {
             if v.is_missing() || f.kind is .Reference(_) { fail about(.DefaultNotAllowed, t.name, f.name) }
             check_constant(s, t, f, v)?
+            if v is .Enum(choice) { if s.choice_text(choice).is_none() { fail impossible("a choice that isn't there") } }
             if v is .Decimal(d) { if written_digits(d)? > MAX_WRITTEN_DIGITS { fail about(.BadDefault(.Overflow), t.name, f.name) } }
         },
     }
     if !f.before.is_missing() {
         if f.kind is .Reference(_) { fail impossible("what a reference was before it was added") }
         check_constant(s, t, f, f.before)?
+        // The choice can have been dropped since, but it has to be one that was there.
+        if f.before is .Enum(choice) {
+            let .Some(e) = s.enum_type(choice.enum_type) else { fail impossible("a choice that isn't there") }
+            if choice.choice >= e.next_choice { fail impossible("a choice that isn't there") }
+        }
     }
 }
 
@@ -122,7 +128,6 @@ priv fn check_constant(s: Schema, t: Table, f: Field, v: hemolith.value.Value) f
     if !fitted.is_same(v) { fail impossible("a constant that isn't in its field's type") }
     // `fit` trusts that JSON was checked when it was read. A caller can make one without that.
     if v is .Json(text) { hemolith.value.check_json(text) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) } }
-    if v is .Enum(choice) { if s.choice_text(choice).is_none() { fail impossible("a choice that isn't there") } }
 }
 
 priv fn check_ends(t: Table, ends: Ends) fails { Error } {

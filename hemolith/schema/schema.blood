@@ -66,6 +66,7 @@ pub struct Field {
     pub default: Option<Default>,
     /// What a row has if it was saved before the field was added. It stays the same when the default
     /// changes later, because those rows were already saved. Missing if there's nothing to show.
+    /// It can be a choice that has been dropped, but then no row is left that would show it.
     pub before: hemolith.value.Value,
     /// Only for a reference: the number of the index that finds the rows pointing at a row.
     pub index: Option<u32>,
