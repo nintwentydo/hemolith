@@ -1,0 +1,134 @@
+// The server's own small database. It holds the users and roles, and the list of databases.
+//
+// Each of the two is saved whole, every time it changes. They're small and change rarely.
+namespace hemolith.engine
+
+/// Trees of the small database. Their numbers are on the disk, so they never change.
+priv const USERS: u64 = 1
+priv const LIST: u64 = 2
+
+/// What a tree can hold in one value is a little over 1 MB, so anything longer goes in pieces.
+priv const PIECE_BYTES: u64 = 524_288
+
+struct Own { store: hemolith.store.Store }
+
+priv fn own_options() -> hemolith.store.Options {
+    hemolith.store.Options {
+        cache_bytes: 8_388_608, sessions: 8, step: 1_048_576, kept_back: 1_048_576, log_limit: 4_194_304,
+        log: hemolith.log.Options { first_size: 1_048_576, step: 1_048_576, kept_back: 262_144 },
+    }
+}
+
+priv fn own_folder(folder: str) -> str { "$folder/users" }
+
+/// Keeps every other server and command out of the folder, for as long as the file stays open.
+priv fn lock_folder(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate) catch { std.sys.IoError { kind: .NotFound, .. } => fail Error.NotSetUp, e => fail disk_error(e) }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Error.InUse, e => fail disk_error(e) }
+    lock
+}
+
+/// Makes the small database if it isn't there, and the folder too. It holds nothing at first.
+priv fn make_own(folder: str) needs { std.sys.Fs } fails { Error } {
+    let made = try hemolith.store.create(own_folder(folder), own_options())
+    if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere { fail own_error(e) } }
+    // `create` flushes what's inside its folder. This makes sure that the folder itself is still there after a power cut.
+    keep_folder(folder)?
+}
+
+/// Makes a folder that only the user running this can look inside. Everyone's rows and password hashes are in there.
+fn private_folder(folder: str) needs { std.sys.Fs } fails { Error } {
+    let made = try std.sys.Fs.create_dir_mode(folder, 0o700)
+    if made is .Err(e) { if e.kind != .Exists { fail disk_error(e) } }
+}
+
+/// Flushes a folder, and the one it's in, so that both are still there after a power cut.
+priv fn keep_folder(folder: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail disk_error(e) }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(folder))) catch { e => fail disk_error(e) }
+}
+
+priv fn parent_of(folder: str) -> str {
+    let end = folder.len()
+    while end > 1 && folder.byte(end - 1) == '/' { end -= 1 }
+    let at = end
+    while at > 0 && folder.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 { return "." }
+    while at > 1 && folder.byte(at - 1) == '/' { at -= 1 }
+    folder[0..at].clone()
+}
+
+priv fn open_own(folder: str) -> Own needs { std.sys.Fs } fails { Error } {
+    let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own_options()) { mut w, s, r => put_again(mut w, s, r.bytes)? }
+    match move opened {
+        .Ok(store) => Own { store: move store },
+        .Err(e) => fail own_error(e),
+    }
+}
+
+priv fn own_error(e: hemolith.store.Error) -> Error {
+    match e { .NotThere => .NotSetUp, .InUse => .InUse, .Stopped => .MaybeSaved, _ => .Own { why: e } }
+}
+
+/// A record is the number of a tree in one byte, then everything that goes in it.
+priv fn put_again(mut w: hemolith.store.Write, s: hemolith.store.Session, record: [u8]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    // The log checks its records, so this is only for one from another version.
+    if record.is_empty() { fail hemolith.store.Error.BadRoot }
+    put_whole(mut w, s, record[0].to_u64(), record[1..])?
+}
+
+priv fn piece_key(n: u32) -> Vec<u8> { let key: Vec<u8> = []; key.push_u32_be(n); key }
+
+priv fn put_whole(mut w: hemolith.store.Write, s: hemolith.store.Session, tree: u64, bytes: [u8]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let at: u64 = 0
+    let n: u32 = 0
+    while at < bytes.len() || n == 0 {
+        let to = std.num.min(at + PIECE_BYTES, bytes.len())
+        w.put(s, tree, piece_key(n), bytes[at..to])?
+        at = to
+        n += 1
+    }
+    while w.delete(s, tree, piece_key(n))? { n += 1 }
+}
+
+/// Everything in one tree, or `.None` if nothing was ever saved there.
+fn Own.load(o: Own, tree: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let s = o.store.open_session() catch { e => fail own_error(e) }
+    defer s.close()
+    let n = s.read() catch { e => fail own_error(e) }
+    defer n.close()
+    let found = n.tree(tree) catch { e => fail own_error(.Page { error: e }) }
+    let all: Vec<u8> = []
+    let i: u32 = 0
+    while found.get_onto(piece_key(i), mut all) catch { e => fail own_error(.Page { error: e }) } { i += 1 }
+    if i == 0 { .None } else { .Some(all) }
+}
+
+/// Replaces everything in one tree. It returns once that's safe on the disk.
+fn Own.save(o: Own, tree: u64, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let s = o.store.open_session() catch { e => fail own_error(e) }
+    defer s.close()
+    let w = s.begin() catch { e => fail own_error(e) }
+    let put = try put_whole(mut w, s, tree, bytes)
+    if put is .Err(e) {
+        w.give_up(s, ()).wait(s) catch { e => fail own_error(e) }
+        fail own_error(e)
+    }
+    let record: Vec<u8> = Vec.with_capacity(bytes.len() + 1)
+    record.push(tree.to_u8())
+    record.push_bytes(bytes)
+    w.finish(s, std.sys.Clock.wall().ns, record, .Frees) catch { e => fail own_error(e) }
+}
+
+/// See `hemolith.store.Session.upkeep`.
+fn Own.upkeep(o: Own) needs { std.sys.Fs } fails { Error } {
+    let s = o.store.open_session() catch { e => fail own_error(e) }
+    defer s.close()
+    s.upkeep() catch { e => fail own_error(e) }
+}
+
+fn Own.close(move o: Own) needs { std.sys.Fs } {
+    let Own { store } = move o
+    store.close()
+}

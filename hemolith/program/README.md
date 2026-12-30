@@ -1,0 +1,219 @@
+# Running Hemolith
+
+This makes a small database of shipments, asks it some questions, and shows that it's all still there after the server is killed. Copy each block into a terminal, in order. You need Blood and `curl`.
+
+> Hemolith isn't finished. The way it keeps data on the disk can still change, so don't keep anything in it that you can't lose.
+
+`checks/readme.py` runs all of this and compares every answer, so it matches the code.
+
+## Start it
+
+From the top folder of this repository, build the server:
+
+```sh
+mkdir -p ~/hemolith-trial
+blood build hemolith.program.main --release -o ~/hemolith-trial/hemolith
+```
+
+Make an admin and a database. The password is shown once, so this keeps it for the rest of the example:
+
+```sh
+cd ~/hemolith-trial
+PASSWORD=$(./hemolith setup data ann)
+./hemolith create-database data shipping
+```
+
+Start the server, and wait until it's up. It listens on port 7654, and only to this computer:
+
+```sh
+./hemolith serve data &
+curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
+```
+
+```json
+{"status":"up"}
+```
+
+This saves some typing. It sends whatever you give it as a request:
+
+```sh
+ask() {
+  curl -s -u "ann:$PASSWORD" -H 'Content-Type: application/json' -d @- http://127.0.0.1:7654/query
+  echo
+}
+```
+
+## Make the tables
+
+A shipment goes from one warehouse to another. It's a row with a cost, and also a link you can follow between the two. `curl` leaves out the line breaks, so start each new line of a query with a space.
+
+```sh
+ask <<'END'
+{"database": "shipping", "query": "
+  create table Warehouse (name text unique);
+  create table Inspector (name text unique);
+  create table Shipment (
+    number int unique,
+    origin references Warehouse inverse departures,
+    destination references Warehouse inverse arrivals,
+    cost int check (cost >= 0),
+    from origin to destination
+  );
+  create table Inspection (
+    number int unique,
+    inspector references Inspector inverse inspections,
+    shipment references Shipment inverse inspections,
+    from inspector to shipment
+  )"}
+END
+```
+
+```json
+{"changed":0,"complete":true}
+```
+
+## Add some rows
+
+Everything in one request happens together, or not at all.
+
+```sh
+ask <<'END'
+{"database": "shipping", "query": "
+  insert into Warehouse set name = 'A';
+  insert into Warehouse set name = 'B';
+  insert into Warehouse set name = 'C';
+  insert into Warehouse set name = 'D';
+  insert into Inspector set name = 'Lin';
+  insert into Inspector set name = 'Mo'"}
+END
+ask <<'END'
+{"database": "shipping", "query": "
+  insert into Shipment set number = 1, cost = 500,
+    origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'B');
+  insert into Shipment set number = 2, cost = 500,
+    origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'B');
+  insert into Shipment set number = 3, cost = 700,
+    origin = one(Warehouse where name = 'A'), destination = one(Warehouse where name = 'C');
+  insert into Shipment set number = 4, cost = 1100,
+    origin = one(Warehouse where name = 'B'), destination = one(Warehouse where name = 'D');
+  insert into Shipment set number = 5, cost = 1300,
+    origin = one(Warehouse where name = 'C'), destination = one(Warehouse where name = 'D');
+  insert into Inspection set number = 10,
+    inspector = one(Inspector where name = 'Lin'), shipment = one(Shipment where number = 1);
+  insert into Inspection set number = 11,
+    inspector = one(Inspector where name = 'Mo'), shipment = one(Shipment where number = 1)"}
+END
+```
+
+```json
+{"changed":6,"complete":true}
+{"changed":7,"complete":true}
+```
+
+## Ask about them
+
+What left A, where did it go, and how often was it inspected?
+
+```sh
+ask <<'END'
+{"database": "shipping", "query": "
+  select number, destination.name, cost, count(inspections) as checks
+  from Shipment
+  where origin.name = $from
+  order by number",
+ "parameters": {"from": "A"}}
+END
+```
+
+```json
+{"columns":[{"name":"number","type":"int"},{"name":"name","type":"text"},{"name":"cost","type":"int"},{"name":"checks","type":"int"}],"rows":[[1,"B",500,2],[2,"B",500,0],[3,"C",700,0]],"changed":0,"complete":true}
+```
+
+Which two shipments get something from A to D, and what does each way cost?
+
+```sh
+ask <<'END'
+{"database": "shipping", "query": "
+  select list(number from edges) as shipments, sum(cost from edges) as cost
+  from paths(Shipment, 2)
+  where start.name = 'A' and end.name = 'D'
+  order by first.number"}
+END
+```
+
+```json
+{"columns":[{"name":"shipments","type":"list(int)"},{"name":"cost","type":"int"}],"rows":[[[1,4],1600],[[2,4],1600],[[3,5],2000]],"changed":0,"complete":true}
+```
+
+## Pull the plug
+
+Change a cost, then kill the server without letting it finish anything:
+
+```sh
+ask <<'END'
+{"database": "shipping", "query": "update Shipment set cost = 800 where number = 1"}
+END
+kill -9 $!
+wait $!
+```
+
+```json
+{"changed":1,"complete":true}
+```
+
+Start it again. The new cost is there, and so is the way through shipment 1 that costs more because of it:
+
+```sh
+./hemolith serve data &
+curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
+ask <<'END'
+{"database": "shipping", "query": "
+  select list(number from edges) as shipments, sum(cost from edges) as cost
+  from paths(Shipment, 2)
+  where start.name = 'A' and end.name = 'D'
+  order by first.number"}
+END
+```
+
+```json
+{"status":"up"}
+{"columns":[{"name":"shipments","type":"list(int)"},{"name":"cost","type":"int"}],"rows":[[[1,4],1900],[[2,4],1600],[[3,5],2000]],"changed":0,"complete":true}
+```
+
+Stop it properly, and remove the example:
+
+```sh
+kill $!
+wait $!
+cd ..
+rm -r ~/hemolith-trial
+```
+
+## The commands
+
+| Command | What it does |
+| --- | --- |
+| `hemolith setup FOLDER NAME` | Makes the folder, if there isn't one, and an admin. Shows the password once. |
+| `hemolith create-database FOLDER NAME` | Makes an empty database |
+| `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
+| `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
+| `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
+
+Everything in the folder can only be read by the user who ran `setup`. One program uses a folder at a time, so stop the server before you run any of the others. A second one is refused.
+
+`settings.blood` has every setting. The ones you're most likely to want:
+
+| Setting | If you leave it out | What it is |
+| --- | --- | --- |
+| `port` | `7654` | Where it listens |
+| `cache_mb` | `64` | Memory for each database's busy pages |
+| `time_limit_ms` | `30000` | How long a request gets if it doesn't say |
+
+[hemolith/wire/README.md](../wire/README.md) has everything about requests and answers.
+
+## If something goes wrong with a database
+
+One database in trouble doesn't stop the others.
+
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the server's log says why. The server tries again after 1, 10 and 60 seconds, then leaves it until the next start.
+- **Its disk fails while it's running.** The server closes it and opens it again by itself. A write that was cut off gets an error with `"maybe_done": true`. Send it again with the same write ID to find out what happened. It won't happen twice.

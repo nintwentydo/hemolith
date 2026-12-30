@@ -1,0 +1,195 @@
+// Looking after databases: the upkeep that each one needs, opening one again after its disk failed, and deleting the files of one
+// that's been removed.
+namespace hemolith.engine
+
+priv const MS: u64 = 1_000_000
+/// How often each database gets its upkeep.
+priv const UPKEEP_NS: u64 = 100 * MS
+/// How long to wait before each new try at opening a database that failed to open. After the last, someone has to start the server
+/// again. Each try uses up one of the few places that a new root can go, so there can't be many. The store's README says why.
+priv const TRY_AGAIN_NS: [u64; 3] = [1_000 * MS, 10_000 * MS, 60_000 * MS]
+/// How long to wait for the requests that are still using a database, before looking again.
+priv const WAIT_NS: u64 = 10 * MS
+
+/// What a keeper found to do at a place.
+linear enum Job {
+    /// Nothing for this long.
+    Wait(u64),
+    /// It's open and working.
+    Upkeep { number: u32, open: std.sync.Shared<Opened> },
+    /// Nobody is using it any more. It has to be closed, if it's open, and then opened again or deleted.
+    Finish { number: u32, open: Vec<std.sync.Shared<Opened>>, is_removed: bool },
+}
+
+/// Looks after every database until [[Engine.stop]]. Run it on a few threads, so that one slow disk doesn't hold up the others.
+pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let own_look: u64 = 0
+    while !e.is_stopping.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now >= own_look {
+            own_look = now + UPKEEP_NS
+            e.look_after_own()
+        }
+        match move e.next_job(now) {
+            .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
+            .Upkeep { number, open } => {
+                let kept = open.with { o => try upkeep(o) }
+                let_go(move open)
+                if kept is .Err(why) { std.sys.Stdio.eprintln("Database $number stopped: $why. It'll be opened again.") }
+                e.end_job(number, .None, if kept is .Err(_) { "Its disk failed, and it's being opened again." } else { "" })
+            },
+            .Finish { number, open, is_removed } => {
+                Vec.drain_with(move open) { move o => let_go(move o) }
+                if is_removed { e.delete_files(number) } else { e.open_place(number) }
+            },
+        }
+    }
+}
+
+/// Deletes the files of every removed database that nobody is using, for a program that has no keepers.
+pub fn Engine.finish_removals(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let numbers: Vec<u32> = []
+    let open = Vec.new_linear<std.sync.Shared<Opened>>()
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if !all[i].is_removed || all[i].is_claimed || (all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1) { continue }
+            all[i].is_claimed = true
+            numbers.push(all[i].number)
+            for o in move std.mem.replace(mut all[i].open, Vec.new_linear<std.sync.Shared<Opened>>()) { open.push_linear(move o) }
+        }
+    }
+    Vec.drain_with(move open) { move o => let_go(move o) }
+    for number in numbers { e.delete_files(number) }
+}
+
+/// Tells every keeper to finish.
+pub fn Engine.stop(e: Engine) { e.is_stopping.store(true, .Release) }
+
+priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
+    let s = o.db.open_session()?
+    defer s.close()
+    s.upkeep()?
+}
+
+/// The small database needs the same. If someone is using it, that can wait.
+fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if !e.turn.try_acquire(1) { return }
+    defer e.turn.release(1)
+    let kept = try { e.be_sure()?; e.with_own { o => try o.upkeep() }? }
+    if kept is .Err(why) { std.sys.Stdio.eprintln("The server's own small database: $why.") }
+}
+
+/// Claims whichever place needs something first.
+fn Engine.next_job(e: Engine, now: u64) -> Job {
+    e.places.all.with { mut all =>
+        let best: Option<u64> = .None
+        for i in 0..all.len_linear() {
+            if all[i].is_claimed { continue }
+            if best is .Some(b) { if all[b].next_look <= all[i].next_look { continue } }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { return .Wait(UPKEEP_NS) }
+        if all[i].next_look > now { return .Wait(all[i].next_look - now) }
+        let number = all[i].number
+        let is_removed = all[i].is_removed
+        if !is_removed && all[i].trouble.is_empty() && all[i].open.len_linear() > 0 {
+            all[i].is_claimed = true
+            return .Upkeep { number, open: all[i].open[0].share() }
+        }
+        // Nobody can get a new share now, so once this is the only one it stays that way.
+        if all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1 {
+            all[i].next_look = now + WAIT_NS
+            return .Wait(MS)
+        }
+        all[i].is_claimed = true
+        .Finish { number, open: std.mem.replace(mut all[i].open, Vec.new_linear<std.sync.Shared<Opened>>()), is_removed }
+    }
+}
+
+/// Gives up the claim on a place, and says how it is now. `trouble` is empty if it's working.
+fn Engine.end_job(e: Engine, number: u32, move opened: Option<Opened>, trouble: str) needs { std.sys.Clock, std.sys.Fs } {
+    let next_look = std.sys.Clock.now() + UPKEEP_NS
+    let share = Vec.new_linear<std.sync.Shared<Opened>>()
+    if move opened is .Some(o) { share.push_linear(std.sync.Shared.new(move o)) }
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].number != number { continue }
+            all[i].is_claimed = false
+            all[i].trouble = trouble.clone()
+            all[i].next_look = if all[i].is_removed || !trouble.is_empty() { 0 } else { next_look }
+            if share.len_linear() > 0 {
+                std.mem.swap(mut all[i].open, mut share)
+                all[i].failures = 0
+            }
+        }
+    }
+    // A claimed place never goes away, so there's nothing left in here.
+    Vec.drain_with(move share) { move o => let_go(move o) }
+}
+
+/// Opens every database that isn't, one after the other.
+fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let numbers: Vec<u32> = e.places.all.with { mut all =>
+        let found: Vec<u32> = []
+        for i in 0..all.len_linear() {
+            if all[i].is_removed || all[i].is_claimed || all[i].open.len_linear() > 0 { continue }
+            all[i].is_claimed = true
+            found.push(all[i].number)
+        }
+        found
+    }
+    for number in numbers { e.open_place(number) }
+}
+
+/// Opens a claimed place, and gives up the claim.
+fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let opened = try open_database(e.database_folder(number), number, e.options.database)
+    match move opened {
+        .Ok(o) => e.end_job(number, .Some(move o), ""),
+        .Err(why) => {
+            std.sys.Stdio.eprintln("Database $number can't be opened: $why")
+            let text = "$why"
+            let now = std.sys.Clock.now()
+            e.places.all.with { mut all =>
+                for i in 0..all.len_linear() {
+                    if all[i].number != number { continue }
+                    all[i].is_claimed = false
+                    all[i].trouble = text.clone()
+                    let n = all[i].failures
+                    all[i].failures = n + 1
+                    all[i].next_look = if all[i].is_removed { 0 } else if n < TRY_AGAIN_NS.len() { now + TRY_AGAIN_NS[n] } else { std.u64.MAX }
+                }
+            }
+        },
+    }
+}
+
+/// Deletes what's left of a removed database, then takes it off the list. The list is what lets the server delete them after a power
+/// cut, so that comes last. If anything fails, the next start tries again.
+fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let done = try {
+        std.sys.Fs.remove_tree(e.database_folder(number)) catch { why => fail disk_error(why) }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${e.folder}/databases")) catch { why => fail disk_error(why) }
+        e.turn.acquire(1)
+        defer e.turn.release(1)
+        // After a failed save, nobody knows which list is on the disk. Leaving this one on it does no harm.
+        if !e.is_unsure.load(.Acquire) {
+            let next = e.list.with { mut l => l.clone() }
+            next.drop(number)
+            e.save_list(next)?
+        }
+    }
+    if done is .Err(why) { std.sys.Stdio.eprintln("The files of removed database $number are still there: $why") }
+    let gone = e.places.all.with { mut all =>
+        let gone = Vec.new_linear<Place>()
+        for p in move std.mem.replace(mut all, Vec.new_linear<Place>()) { if p.number == number { gone.push_linear(move p) } else { all.push_linear(move p) } }
+        gone
+    }
+    for p in move gone { drop_place(move p) }
+}
+
+/// Closes a place's database, if it's still open and nobody else is using it.
+fn drop_place(move p: Place) needs { std.sys.Fs } {
+    let Place { open, .. } = move p
+    Vec.drain_with(move open) { move o => let_go(move o) }
+}

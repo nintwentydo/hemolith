@@ -1,0 +1,143 @@
+// The databases that the server knows, open or not, and how a request gets hold of one.
+namespace hemolith.engine
+
+/// An open database, and what's worth keeping between requests to it.
+struct Opened {
+    number: u32,
+    db: hemolith.tables.Database,
+    /// Its tables, for permissions. Whoever changes the structure brings this up to date before anyone hears about it.
+    tables: std.sync.Mutex<std.sync.Shared<Tables>>,
+    /// Which structure those tables are from.
+    structure: std.sync.Atomic<u64>,
+    /// Structures from earlier requests. Copying one costs more than most requests do.
+    spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,
+}
+
+/// In order of number.
+struct Tables { all: Vec<hemolith.server.Numbered> }
+
+fn Tables.has(t: Tables, number: u32) -> bool {
+    let i = std.slice.partition_point(t.all, { x: hemolith.server.Numbered => x.number < number })
+    match t.all.get_view(i) { .Some(x) => x.number == number, .None => false }
+}
+
+/// One database on the list. Whoever has claimed it is the only one who can open it, close it or take it off, and requests can go on
+/// using it meanwhile.
+linear struct Place {
+    number: u32,
+    name: str,
+    /// One if it's open, or none.
+    open: Vec<std.sync.Shared<Opened>>,
+    /// Why requests can't use it now, in words for whoever asks. Empty if they can.
+    trouble: str,
+    /// It's gone as far as anyone can tell. Its files go once nobody is using them.
+    is_removed: bool,
+    is_claimed: bool,
+    /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
+    next_look: u64,
+    /// How many times it has failed to open in a row.
+    failures: u64,
+}
+
+fn Place.new(number: u32, name: str) -> Place {
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), trouble: "It's being opened.", is_removed: false, is_claimed: false, next_look: 0, failures: 0 }
+}
+
+/// What a request finds under a name.
+linear enum Found {
+    Open(std.sync.Shared<Opened>),
+    /// It's there, but can't be used now. This is its number, and why.
+    Shut { number: u32, why: str },
+    NotThere,
+}
+
+/// Every place, in no order. A removed one can have the same name as a new one.
+struct Places { all: std.sync.Mutex<Vec<Place>> }
+
+fn Places.new() -> Places { Places { all: std.sync.Mutex.new(Vec.new_linear<Place>()) } }
+
+/// Finds a database by name, and holds on to it. Give an open one back with [[let_go]].
+fn Places.find(p: Places, name: str) -> Found {
+    p.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].is_removed || all[i].name != name { continue }
+            if !all[i].trouble.is_empty() || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, why: all[i].trouble.clone() } }
+            return .Open(all[i].open[0].share())
+        }
+        .NotThere
+    }
+}
+
+/// The same by number.
+fn Places.find_number(p: Places, number: u32) -> Found {
+    p.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].is_removed || all[i].number != number { continue }
+            if !all[i].trouble.is_empty() || all[i].open.len_linear() == 0 { return .Shut { number, why: all[i].trouble.clone() } }
+            return .Open(all[i].open[0].share())
+        }
+        .NotThere
+    }
+}
+
+/// A place always holds its own share while it's open, so this is never the last one.
+priv fn let_go(move o: std.sync.Shared<Opened>) needs { std.sys.Fs } { std.sync.Shared.release_with(move o) { move x => close_opened(move x) } }
+
+priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
+    let Opened { db, tables, spare, .. } = move o
+    std.sync.Shared.release(std.sync.Mutex.into_inner(move tables))
+    let _ = std.sync.Mutex.into_inner(move spare)
+    db.close()
+}
+
+/// Opens the database in `folder`, and makes again everything that was saved but isn't in its data file yet.
+priv fn open_database(folder: str, number: u32, options: hemolith.tables.Options) -> Opened needs { std.sys.Fs, std.sys.Random } fails { hemolith.tables.Error } {
+    let db = hemolith.tables.open(folder, options)?
+    let read = try tables_now(db)
+    match move read {
+        .Ok((structure, tables)) => Opened {
+            number, db: move db, tables: std.sync.Mutex.new(std.sync.Shared.new(tables)), structure: std.sync.Atomic.new(structure), spare: std.sync.Mutex.new([]),
+        },
+        .Err(e) => {
+            db.close()
+            fail e
+        },
+    }
+}
+
+priv fn tables_now(db: hemolith.tables.Database) -> (u64, Tables) needs { std.sys.Fs } fails { hemolith.tables.Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close();
+    (m.structure().number, tables_of(m.schema()))
+}
+
+priv fn tables_of(schema: hemolith.schema.Schema) -> Tables {
+    let all = [hemolith.server.Numbered { number: t.number, name: t.name.clone() } for t in schema.tables()]
+    all.sort_by { a, b => a.number.cmp(b.number) }
+    Tables { all }
+}
+
+/// Brings the list of tables up to date, if this moment has a newer structure than it does.
+fn Opened.learn(o: Opened, m: hemolith.tables.Moment) {
+    let number = m.structure().number
+    if number <= o.structure.load(.Acquire) { return }
+    let newer = std.sync.Shared.new(tables_of(m.schema()))
+    let old = o.tables.with { mut now =>
+        // Someone with a newer one could have got here first.
+        if number <= o.structure.load(.Acquire) { move newer } else {
+            o.structure.store(number, .Release)
+            std.mem.replace(mut now, move newer)
+        }
+    }
+    std.sync.Shared.release(move old)
+}
+
+/// Runs `body` with the tables there are now.
+fn Opened.with_tables<R>(o: Opened, body: |Tables| -> R) -> R {
+    let now = o.tables.with { mut t => t.share() }
+    let found = now.with(body)
+    std.sync.Shared.release(move now)
+    found
+}

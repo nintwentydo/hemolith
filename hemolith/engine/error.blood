@@ -1,0 +1,68 @@
+// What can go wrong with a server's folder, and with making and removing databases.
+namespace hemolith.engine
+
+/// Why something wasn't done. **Nothing changed, unless it's `MaybeSaved`.**
+pub enum Error {
+    /// There's no server in this folder yet.
+    NotSetUp,
+    /// Another program is using this folder.
+    InUse,
+    NameTaken { name: str },
+    NameEmpty,
+    /// Over [[MAX_NAME_BYTES]].
+    NameTooLong,
+    UnknownDatabase { name: str },
+    /// Every database number has been used. They're never used again, because permissions hold them.
+    NumbersRunOut,
+    /// The server's own small database can't be used.
+    Own { why: hemolith.store.Error },
+    /// The server's own small database holds something that makes no sense.
+    BadList,
+    Users { why: hemolith.access.Error },
+    /// The new database couldn't be made or opened.
+    NotMade { why: hemolith.tables.Error },
+    Disk { kind: std.sys.IoKind },
+    /// The disk failed while this was being saved, so nobody knows whether it was. It's settled once the server starts again.
+    MaybeSaved,
+}
+
+/// A short name for each error, which never changes.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .NotSetUp => "not_set_up",
+        .InUse => "folder_in_use",
+        .NameTaken { .. } => "name_taken",
+        .NameEmpty => "name_empty",
+        .NameTooLong => "name_too_long",
+        .UnknownDatabase { .. } => "unknown_database",
+        .NumbersRunOut => "numbers_run_out",
+        .Own { why } => why.code(),
+        .BadList => "bad_list",
+        .Users { why } => why.code(),
+        .NotMade { why } => why.code(),
+        .Disk { .. } => "disk_error",
+        .MaybeSaved => "maybe_saved",
+    }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .NotSetUp => s.push("there's no server in this folder yet"),
+            .InUse => s.push("another server or command is using this folder"),
+            .NameTaken { name } => s.push("there's already a database called '$name'"),
+            .NameEmpty => s.push("a database needs a name"),
+            .NameTooLong => s.push("a database's name can have up to $MAX_NAME_BYTES bytes"),
+            .UnknownDatabase { name } => s.push("there's no database called '$name'"),
+            .NumbersRunOut => s.push("this server has made as many databases as it ever can"),
+            .Own { why } => s.push("the server's own small database can't be used: $why"),
+            .BadList => s.push("the server's own small database is damaged"),
+            .Users { why } => s.push("the saved users can't be used: ${why.code()}"),
+            .NotMade { why } => s.push("the database couldn't be made: $why"),
+            .Disk { kind } => s.push("the disk said: ${std.sys.IoKind.message(kind)}"),
+            .MaybeSaved => s.push("the disk failed while this was being saved, so nobody knows whether it was. Start the server again to find out"),
+        }
+    }
+}
+
+priv fn disk_error(e: std.sys.IoError) -> Error { .Disk { kind: e.kind } }

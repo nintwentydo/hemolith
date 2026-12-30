@@ -165,9 +165,7 @@ pub fn serve(settings: Settings)
     if !Database.has_admin() {
         fail StartError { message: "There's no admin yet, so nobody could log in. Make one first: ${settings.setup_command}" }
     }
-    make_room_for_files(settings)?
-    // Before any threads start, so that they all leave these signals to this one.
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
+    let signals = get_ready(settings)?
     defer { std.sys.Signals.close(move signals) ?? () }
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail cannot("listen on ${address.text()}", e) }
     let port = std.sys.Net.local_port(listener) ?? address.port()
@@ -210,6 +208,16 @@ pub fn serve(settings: Settings)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + TURNING_AWAY} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
+}
+
+/// Does what has to be done before any threads start. [[serve]] does this itself. A program that starts threads of its own before
+/// `serve` has to call this before them, and close what it gives back once they've ended.
+///
+/// Every thread that starts afterwards leaves the signals to `serve`. Without that, Linux could give one to a thread that isn't
+/// waiting for it, and the program would end there and then, with requests still running.
+pub fn get_ready(settings: Settings) -> std.sys.SignalWatcher needs { std.sys.Poll, std.sys.Signals } fails { StartError } {
+    make_room_for_files(settings)?
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
 }
 
 /// Files the server can have open besides those of its connections: ones it's turning away, and what the
