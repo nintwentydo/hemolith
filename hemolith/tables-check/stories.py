@@ -482,3 +482,28 @@ def a_delete_rule_that_changes_after_the_delete():
     # Moving the reference away first is fine. So is changing the rule first.
     events += request(delete("t"), rule("cascade"), change("w", mid=None), end="undo") + request(rule("set null"), delete("t"))
     return events + [["kill"]]
+
+
+# Requests that are told to give up
+
+@story(*(f"cut short: {what}, by the {how}" for what in ("begin", "delete", "restructure", "finish") for how in ("flag", "time")),
+       "cut short: a write with an ID", "cut short: after a structure change", "cut short: a finish that was going to refuse",
+       "told to give up, but only after the last look", needs="gives_up")
+def given_up_at_every_look():
+    """The same few requests, told to give up at one look after another. Every one of them is sent again, and then it has to go as usual."""
+    events = restructure(table("A", field("n", "int"), unique=[("n",)]), table("Goes", ref("a", "A", delete="cascade")),
+                         table("Clears", ref("a", "A", delete="set null"), field("n")), table("Stays", ref("a", "A")), index("Clears", "n"))
+    cut_at = lambda event, look, how: [event[0], {**(event[1] if len(event) > 1 else {}), "cut": [look, how]}]
+    for n, (look, how) in enumerate((look, how) for look in range(1, 9) for how in ("flag", "time")):
+        a, rows = f"a{n}", [put(f"a{n}", "A", own=n % 2 == 0, n=str(n)), put(f"more{n}", "A", n=str(1000 + n))]
+        rows += [put(f"goes{n}", "Goes", a=to(a, "A")), put(f"clears{n}", "Clears", a=to(a, "A"), n="x"), put(f"stays{n}", "Stays", a=to(f"more{n}", "A"))]
+        old = restructure(table(f"Old{n}", field("x"), ref("a", "A"), unique=[("x",)]))
+        # It saves something, with an ID.
+        events += old + [cut_at(["begin", {"key": f"k{n}", "print": 1}], look, how), *rows, cut_at(["finish"], look, how)]
+        # It drops a table and then deletes, so more is waiting for the end.
+        events += [["begin", {"key": f"d{n}", "print": 1}], cut_at(["restructure", {"changes": [{"DropTable": {"table": f"Old{n}"}}]}], look, how),
+                   cut_at(delete(a), look, how), put(f"b{n}", "A", own=False, n=str(n)), cut_at(["finish"], look, how)]
+        # These two are refused in the end, and that goes on record when they're sent again.
+        events += [["begin", {"key": f"c{n}", "print": 1}], put(f"c{n}", "A", n=str(n)), cut_at(["finish"], look, how)]
+        events += [["begin", {}], delete(f"more{n}"), cut_at(["finish"], look, how)] + request(key=f"c{n}", print=1)
+    return events + [["kill"], ["tidy"]]

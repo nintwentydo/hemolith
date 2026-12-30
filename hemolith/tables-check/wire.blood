@@ -40,6 +40,11 @@ priv enum Ask {
     Restructure { changes: Vec<Change> },
     Finish { key: Option<Key>, reply: str },
     KeepRefusal { key: Key, reply: str },
+    /// Cuts the next `Begin`, `Delete`, `Restructure` or `Finish` short at the look with this number, counting from 1. If it isn't by
+    /// time, the flag goes up just after the look before that one. `Looks` comes straight after that call, and ends this.
+    Cut { look: u64, by_time: bool },
+    /// How often it has looked since `Cut`. One that finds the flag up doesn't count.
+    Looks,
     Undo,
     Settle,
 }
@@ -121,6 +126,7 @@ priv enum Answer {
     Earlier { word: str, reply: Option<str> },
     Seen { seen: Seen },
     Problems { all: Vec<str> },
+    Looks { made: u64 },
 }
 
 @derive(std.Json, Copy)

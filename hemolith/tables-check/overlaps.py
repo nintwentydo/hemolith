@@ -419,6 +419,33 @@ def reads_after_a_finish_and_an_undo(s):
     s.ask("End")
 
 
+# Giving up
+
+def cut(s, look, how, what, **said):
+    """One call that's told to give up at a look, and has to."""
+    s.ask("Cut", look=look, by_time=how == "time")
+    s.ask(what, refused={"flag": "stopped", "time": "out_of_time"}[how], **said)
+    s.expect(s.program.ask("Looks")[1]["made"], look if how == "time" else look - 1, "how often it looked")
+
+
+@script
+def a_begin_that_gives_up_hands_its_turn_back(s):
+    """A gives up just after it gets its turn, and nothing undoes it. B works while A's moment is still open, and then so does A."""
+    simple(s)
+    for n, how in enumerate(("flag", "time")):
+        s.start()
+        cut(s, 2, how, "Begin", structure=None, opened=None)
+        s.request(insert=[("A", f"r{n}", str(n), None)])
+        s.ask("Settle")
+        s.begin()
+        s.insert("A", f"r{n + 5}", str(n + 5), None)
+        s.finish()
+        s.ask("End")
+    s.start()
+    s.expect(set(s.rows("A")), {"r0", "r1", "r5", "r6"}, "rows")
+    s.ask("End")
+
+
 # The wrong order
 
 @script

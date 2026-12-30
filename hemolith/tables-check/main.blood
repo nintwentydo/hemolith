@@ -7,6 +7,7 @@
 /// | File | What it has |
 /// | --- | --- |
 /// | `main.blood` | the lines, and a clock and randomness that the driver sets |
+/// | `cuts.blood` | telling a call to give up at any of its looks |
 /// | `wire.blood` | every line, in and out |
 /// | `calls.blood` | one call to a layer for each line |
 /// | `look.blood` | reading everything back through `Rows`, in small pieces |
@@ -25,18 +26,20 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("usage: tables_check LAYER [SEED]")
             return 2
         }
-        provide { StillClock, SeededRandom(seed) } { serve(args[0]) }
+        serve_with(new_cuts(), args[0], seed)
     }
 }
+
+priv fn serve_with(c: Cuts, layer_name: str, seed: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { StillClock(c), SeededRandom(seed) } { serve(c, layer_name) } }
 
 /// The time in milliseconds since 1970, for the driver to set.
 priv shareable service SetClock { fn set(ms: i64) }
 
-/// A clock that only moves when the driver says so.
-priv layer StillClock: std.sys.Clock, SetClock {
+/// A clock that only moves when the driver says so. Only a look at a cutoff asks it for `now`.
+priv layer StillClock(c: Cuts): std.sys.Clock, SetClock {
     let ms: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(1_800_000_000_000)
 
-    fn now() -> u64 { (std.sync.Shared.with_mutex(ms) { mut m => m } * 1_000_000).to_u64() }
+    fn now() -> u64 { c.look() }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sync.Shared.with_mutex(ms) { mut m => m } * 1_000_000 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
     fn sleep(_d: std.time.Duration) { () }

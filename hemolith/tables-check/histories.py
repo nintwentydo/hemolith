@@ -1,4 +1,6 @@
 """Random tables, and long random histories over them. Values come from small sets, so that rows clash and meet often."""
+import random
+
 from runner import DAY, key_length
 from truth import LONGEST_KEY
 
@@ -29,6 +31,7 @@ class Histories:
         self.next = 0
         self.promised = []      # rows that something points at before they're there: (label, table)
         self.write = 0
+        self.cuts = random.Random(f"cuts {runner.seed}")    # on its own, so that it doesn't change the rest of a history
 
     @property
     def shape(self):
@@ -40,6 +43,14 @@ class Histories:
 
     def chance(self, odds):
         return self.rng.random() < odds
+
+    def do(self, event):
+        """Does one event. Now and then it's told to give up partway, if it's one that can be."""
+        name, *said = event
+        if name in ("begin", "delete", "restructure", "finish") and self.runner.layer["gives_up"] and self.cuts.random() < 0.08:
+            look = self.cuts.choice([1, 2] if name == "begin" else [1, 1, 2, 2, 3, 3, 4, 5, 6, 8, 11, 15])
+            event = [name, {**(said[0] if said else {}), "cut": [look, self.cuts.choice(["flag", "time"])]}]
+        return self.runner.do(event)
 
     # Tables
 
@@ -172,7 +183,7 @@ class Histories:
     def request(self):
         rng, runner = self.rng, self.runner
         said = self.new_write()
-        runner.do(["begin", said])
+        self.do(["begin", said])
         self.promised = []
         mixed = self.chance(0.75 if self.mixed else 0.03)
         for step in self.mix() if mixed else [self.one_step] * rng.choice([1, 1, 2, 3, 4, 6, 9]):
@@ -184,7 +195,7 @@ class Histories:
             if label not in runner.spots and self.chance(0.7 if mixed else 0.93) and self.shape.table(name):
                 self.insert(self.shape.table(name), label)
         if runner.request:
-            runner.do([rng.choices(["finish", "undo", "leave", "kill"], [90, 6, 3, 1])[0]])
+            self.do([rng.choices(["finish", "undo", "leave", "kill"], [90, 6, 3, 1])[0]])
 
     def new_write(self):
         """The ID of a write, if it has one. Now and then it's one from before."""
@@ -220,20 +231,20 @@ class Histories:
         rng, runner, there = self.rng, self.runner, self.labels_in(t)
         match rng.choices(["delete", "empty", "waiting", "clash", "any"], [30, 14, 22, 16, 18])[0]:
             case "delete" if there:
-                runner.do(["delete", {"rows": rng.sample(there, min(len(there), rng.choice([1, 1, 2]))), "most": 1000}])
+                self.do(["delete", {"rows": rng.sample(there, min(len(there), rng.choice([1, 1, 2]))), "most": 1000}])
             case "empty" if there:
-                runner.do(["delete", {"rows": there, "most": 1000}])
+                self.do(["delete", {"rows": there, "most": 1000}])
             case "waiting" if any(f.points for f in t.fields):
                 values = {f.name: self.value(t, f, None) for f in t.fields}
                 f = rng.choice([f for f in t.fields if f.points])
                 target, label = rng.choice(f.list), self.label()
                 self.promised.append((label, target))
                 values[f.name] = {"row": label, "table": target}
-                runner.do(["insert", {"row": self.label(), "table": t.name, "values": values, "own": self.chance(0.5)}])
+                self.do(["insert", {"row": self.label(), "table": t.name, "values": values, "own": self.chance(0.5)}])
             case "clash" if there and t.uniques:
                 values = {n: self.as_label(t, n, there) for n in rng.choice(t.uniques)}
                 values = {f.name: values.get(f.name) or self.value(t, f, None) for f in t.fields}
-                runner.do(["insert", {"row": self.label(), "table": t.name, "values": values, "own": self.chance(0.5)}])
+                self.do(["insert", {"row": self.label(), "table": t.name, "values": values, "own": self.chance(0.5)}])
             case _:
                 self.one_step()
 
@@ -267,9 +278,9 @@ class Histories:
                     rows.append(rng.choice(gone))
                 if self.chance(0.1):
                     rows.append(rows[0])
-                self.runner.do(["delete", {"rows": rows, "most": rng.choice([0, 0, -1, 5, 1000, 1000, 1000, 1000])}])
+                self.do(["delete", {"rows": rows, "most": rng.choice([0, 0, -1, 5, 1000, 1000, 1000, 1000])}])
             case "look":
-                self.runner.do(["look"])
+                self.do(["look"])
             case "restructure":
                 self.restructure()
 
@@ -288,7 +299,7 @@ class Histories:
         used = [other for other, spot in runner.spots.items() if spot[0] == t.number]
         if used and label not in runner.ids and self.chance(0.04):
             said["id_of"] = rng.choice(used)
-        runner.do(["insert", said])
+        self.do(["insert", said])
 
     def update(self, t, there):
         rng, label = self.rng, self.rng.choice(there)
@@ -297,7 +308,7 @@ class Histories:
         fields = rng.sample(t.fields, rng.randint(1, len(t.fields)))
         values = {f.name: self.value(t, f, label) for f in fields}
         for _ in range(3 if self.chance(0.1) else 1):
-            if not self.runner.do(["update", {"row": label, "values": values}]) or not self.runner.request:
+            if not self.do(["update", {"row": label, "values": values}]) or not self.runner.request:
                 return
             f = rng.choice(t.fields)
             values = {f.name: self.value(t, f, label)}
@@ -321,7 +332,7 @@ class Histories:
                 else:
                     values[n] = other[n]
             if self.runner.request:
-                self.runner.do(["update", {"row": label, "values": values}])
+                self.do(["update", {"row": label, "values": values}])
         return True
 
     # Structure
@@ -341,7 +352,7 @@ class Histories:
                 typed.add((t.number, t.field(said["field"]).slot))
             changes.append(change)
             shape = shape.changed([change])
-        self.runner.do(["restructure", {"changes": changes}])
+        self.do(["restructure", {"changes": changes}])
 
     def possible_changes(self, shape, typed, near=None):
         """One change of each sort, wherever the schema's rules allow one. A field in `typed` has changed its type already, and
@@ -409,17 +420,17 @@ class Histories:
 
     def run(self, requests):
         runner = self.runner
-        runner.do(["begin", {}])
-        runner.do(["restructure", {"changes": self.first_shape()}])
+        self.do(["begin", {}])
+        self.do(["restructure", {"changes": self.first_shape()}])
         if runner.request:
-            runner.do(["finish"])
+            self.do(["finish"])
         for _ in range(requests):
             what = self.rng.random()
             if what < 0.05:
-                runner.do([self.rng.choice(["reopen", "kill"])])
+                self.do([self.rng.choice(["reopen", "kill"])])
             elif what < 0.08:
-                runner.do(["tidy"])
+                self.do(["tidy"])
             elif what < 0.12:
-                runner.do(["clock", {"ms": self.rng.choice([1, 50, 3_600_000, 90_000_000, -1, -3_600_000, -90_000_000, -31_536_000_000])}])
+                self.do(["clock", {"ms": self.rng.choice([1, 50, 3_600_000, 90_000_000, -1, -3_600_000, -90_000_000, -31_536_000_000])}])
             else:
                 self.request()
