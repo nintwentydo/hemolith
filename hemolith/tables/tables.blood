@@ -1,0 +1,4 @@
+/// Rows, links, indexes, unique rules and delete rules, kept on the disk through [[hemolith.store]].
+///
+/// It gives the real layer behind the `Rows` and `Changes` services of [[hemolith.run]].
+namespace hemolith.tables
