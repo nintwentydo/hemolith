@@ -149,6 +149,19 @@ priv fn only_hemolith(tree: str) -> Option<str> {
     .None
 }
 
+/// Whether a request counts rows under another name in the short form, as in `count(a as b where c)`.
+/// The trial could only do that with `count(* from a as b where c)`.
+priv fn counts_renamed(request: Request, query: str) -> bool {
+    for i in 0..request.exprs.len() {
+        if !(request.exprs[i] is .CountRows { from, .. } && from.rows.alias.is_some()) { continue }
+        let span = request.spans[i]
+        let report = Report { problem: .None }
+        let tokens = try read_tokens(query[span.start.to_u64()..span.end.to_u64()], mut report)
+        if tokens is .Ok(found) && found[2].kind != .Star { return true }
+    }
+    false
+}
+
 priv fn add_one(mut counts: Map<str, u64>, key: str) {
     let before = counts.get(key) ?? 0
     counts.insert(key.clone(), before + 1)
@@ -171,6 +184,8 @@ test "compare: the trial's grammar" {
                     if want == "!" {
                         if only_hemolith(got) is .Some(reason) {
                             add_one(mut reasons, reason)
+                        } else if counts_renamed(request, query) {
+                            add_one(mut reasons, "the trial's short count had no other name for the rows")
                         } else {
                             wrong.push("\nOnly Hemolith reads: $query\n  as $got")
                         }
@@ -210,28 +225,32 @@ test "compare: headings" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let same: u64 = 0
         let clashes: u64 = 0
+        let counts: u64 = 0
         let wrong: str = ""
         for line in case_lines("headings.txt")? {
             let query = unescape(line[0])
             let want: Vec<str> = []
-            for i in 1..line.len() { want.push(unescape(line[i])) }
+            for i in 2..line.len() { want.push(unescape(line[i])) }
             match try hemolith.query.parse(query) {
                 .Ok(request) => {
                     let .Select(select) = request.statements[0] else { return }
                     let got: Vec<str> = []
                     for column in select.columns { got.push(request.heading(column)) }
                     if got == want { same += 1 } else { wrong.push("\nDifferent headings for: $query\n  want ${std.text.join(want, " | ")}\n  got  ${std.text.join(got, " | ")}") }
+                    let tree = neutral(request)
+                    if tree != unescape(line[1]) { wrong.push("\nDifferent trees for: $query\n  want ${line[1]}\n  got  $tree") }
+                    if tree.contains(" * (from ") { counts += 1 }
                     if !holds_up(request) { wrong.push("\nDoesn't hold up: $query") }
                 },
                 .Err(e) => {
-                    if want == ["!"] && e.code == .DuplicateHeading { clashes += 1 } else { wrong.push("\nRefused a good query: $query\n  $e") }
+                    if line[1] == "!" && e.code == .DuplicateHeading { clashes += 1 } else { wrong.push("\nRefused a good query: $query\n  $e") }
                 },
             }
         }
-        let _ = dbg("same headings: $same, clashes: $clashes")
+        let _ = dbg("same headings: $same, clashes: $clashes, counts of rows: $counts")
         let _ = dbg(wrong.clone())
         assert wrong.is_empty()
-        assert same > 500 && clashes > 20
+        assert same > 500 && clashes > 50 && counts > 50
     }
 }
 
