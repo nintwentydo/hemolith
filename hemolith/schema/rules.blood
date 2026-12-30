@@ -133,6 +133,14 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
 priv fn check_constant(s: Schema, t: Table, f: Field, v: hemolith.value.Value) fails { Error } {
     let fitted = hemolith.value.fit(v, f.kind) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) }
     if !fitted.is_same(v) { fail impossible("a constant that isn't in its field's type") }
+    if is_json_null(v) { fail about(.DefaultNotAllowed, t.name, f.name) }
+}
+
+/// Whether it's JSON that's only a `null`. A field can't have that, because it would look like a
+/// missing value. A `null` inside a list or an object is fine.
+priv fn is_json_null(v: hemolith.value.Value) -> bool {
+    let .Json(x) = v else { return false }
+    std.text.trim_view(x.text()) == "null"
 }
 
 priv fn check_ends(t: Table, ends: Ends) fails { Error } {

@@ -77,8 +77,13 @@ pub enum NewType {
 pub enum NewDefault {
     /// `now()`.
     Now,
-    /// A constant. It has to fit the field exactly, with two exceptions for how people write
-    /// constants: a choice is given as text, and a decimal such as `0.1` becomes the nearest float.
+    /// A constant, as someone wrote it. It takes the type of the field the way a value in a request
+    /// does:
+    ///
+    /// - A number for a float field becomes the nearest float.
+    /// - Text becomes a choice, a date, a time, a timestamp, bytes or JSON, if that's what the field is.
+    /// - Anything else has to fit exactly. `1.250` fits a `decimal(2)` and `1.255` doesn't. A decimal
+    ///   never fits an int, not even `1.0`.
     Value(hemolith.value.Value),
 }
 
