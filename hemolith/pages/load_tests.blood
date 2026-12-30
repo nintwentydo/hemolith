@@ -13,7 +13,6 @@ priv fn loads_match(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Ass
     let toy = Toy.new()
     let kshape = seed % 4
     let vshape = t.below(4)
-    let val: Vec<u8> = []
     for round in 0u64..6 {
         let all: Vec<Pair> = []
         for _ in 0u64..(if round == 0 { 0 } else { t.below(900) }) {

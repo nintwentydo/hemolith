@@ -33,6 +33,7 @@ pub struct Write<S> {
     priv cuts: Vec<u64>,
 }
 
+@derive(Copy)
 priv struct Open { name: u64, was: Root, now: Root }
 
 /// One page on the way down to a key. The key belongs at `index`, or under the page there.

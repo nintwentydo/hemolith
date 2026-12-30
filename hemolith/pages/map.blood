@@ -16,9 +16,8 @@ priv struct Part { index: u64, bits: Vec<u8> }
 /// If saving fails, give it back with `undo_map_changes`, or the next save will leave these parts out.
 pub fn Space.map_changes(mut sp: Space) -> MapChanges {
     let parts: Vec<Part> = []
-    for c in 0u64..sp.changed.len() {
-        if !sp.changed[c] { continue }
-        sp.changed[c] = false
+    let changed = std.mem.replace(mut sp.changed, Bits.new())
+    for c in pages_in(changed, .None) {
         let bits: Vec<u8> = []
         if c < sp.live.chunks.len() && sp.live.chunks[c].any({ word => word != 0 }) {
             for word in sp.live.chunks[c] { bits.push_u64_le(word) }
@@ -30,10 +29,7 @@ pub fn Space.map_changes(mut sp: Space) -> MapChanges {
 
 /// Makes sure the next save has these parts again.
 pub fn Space.undo_map_changes(mut sp: Space, changes: MapChanges) {
-    for p in changes.parts {
-        while sp.changed.len() <= p.index { sp.changed.push(false) }
-        sp.changed[p.index] = true
-    }
+    for p in changes.parts { let _ = sp.changed.add(p.index) }
 }
 
 /// Puts the changes in the map. Then `seal` it: `Sealed.names` is the new map's root. Tell the space with `publish_map`.
@@ -124,10 +120,11 @@ priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) n
         let part = std.bytes.load_u64_be(c.key(), 0)
         c.load(mut bits)?
         if bits.len() != CHUNK_WORDS * 8 || part > MAX_PAGES / CHUNK { fail bad }
-        while live.chunks.len() < part { live.chunks.push([]) }
+        // The parts come in order, so this is the last one so far.
+        live.reach(part)
         let words = [std.bytes.load_u64_le(bits, i * 8) for i in 0u64..CHUNK_WORDS]
         for word in words { live.ones += word.popcount() }
-        live.chunks.push(words)
+        live.chunks[part] = words
         // Pages past the end of the file, or with a fixed use, can't be a tree's.
         if live.first_past(r.pages) { fail bad }
     }

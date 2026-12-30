@@ -92,7 +92,6 @@ priv fn empty_shop() -> Shop {
 priv fn one_write(mut shop: Shop, file: std.os.Fd, lines: Vec<str>, first: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error, std.Malformed, std.Overflow } {
     let s = hemolith.pages.Uncached { file }
     let w = hemolith.pages.Write.begin(s, shop.names, shop.number + 1)
-    let got = hemolith.pages.Entries.new()
     let val: Vec<u8> = []
     let at = first
     while at < lines.len() {

@@ -1,6 +1,7 @@
 /// The full check: reads everything, trusts nothing, and reports every problem it finds.
 namespace hemolith.pages
 
+@derive(Copy)
 pub struct Problem {
     /// The page it's about.
     pub page: u32,

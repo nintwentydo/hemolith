@@ -97,7 +97,7 @@ struct Spot { at: u64, exact: bool }
 @inline
 priv fn seek<P: Raw>(p: P, h: Head, key: [u8]) -> Option<Spot> {
     if h.prefix > 0 {
-        let .Some(order) = p.cmp(START, h.prefix, key[..std.num.min(h.prefix, key.len())]) else { return .None }
+        let .Some(order) = prefix_order(p, h.prefix, key) else { return .None }
         match order {
             .Less => return .Some(Spot { at: h.count, exact: false }),
             .Greater => return .Some(Spot { at: 0, exact: false }),
@@ -106,6 +106,16 @@ priv fn seek<P: Raw>(p: P, h: Head, key: [u8]) -> Option<Spot> {
     }
     let rest = key[h.prefix..]
     if h.fixed { seek_fixed(p, h, rest) } else { seek_slotted(p, h, rest) }
+}
+
+/// How the page's prefix sorts against the same part of a key.
+@inline(always)
+priv fn prefix_order<P: Raw>(p: P, len: u64, key: [u8]) -> Option<Ordering> {
+    if len > 8 || key.len() < 8 { return p.cmp(START, len, key[..std.num.min(len, key.len())]) }
+    // Nearly always this one: both are 8 bytes or more, so it's one comparison.
+    let .Some(mine) = p.u64_be(START) else { return .None }
+    let keep = first_bytes(len)
+    .Some((mine & keep).cmp(std.bytes.load_u64_be(key, 0) & keep))
 }
 
 @inline

@@ -1,0 +1,198 @@
+/// Times the trees with every page in memory, so that nothing waits for a disk.
+///
+///     blood build hemolith/pagesbench --release -o SOME_FOLDER/pagesbench
+///     SOME_FOLDER/pagesbench ENTRIES [hot]
+///
+/// With `hot` it only does the prefix reads, many times over, for a profiler to look at.
+///
+/// The tree is like a link tree: a 16-byte key made of two numbers, an 8-byte value, and about 20 entries for each first number.
+namespace hemolith.pagesbench
+
+struct Shelf { pages: Vec<Option<hemolith.pages.NewPage>> }
+
+@derive(Copy)
+struct InMemory { pages: [Option<hemolith.pages.NewPage>], file: view std.os.Fd }
+
+impl hemolith.pages.PageReader for InMemory {
+    @inline
+    fn look(s: Self, at: hemolith.pages.PageRef, f: hemolith.pages.PageView -> ()) -> bool {
+        let i = at.page.to_u64()
+        if i >= s.pages.len() { return false }
+        if s.pages[i] is .Some(p) {
+            if p.at == at { f(p.words.as_view()); return true }
+        }
+        false
+    }
+    fn file(s: Self) -> view std.os.Fd { s.file }
+    fn keep(_s: Self, _at: hemolith.pages.PageRef, _page: hemolith.pages.PageView) {}
+}
+
+fn Shelf.add(mut shelf: Shelf, move pages: Vec<hemolith.pages.NewPage>) {
+    for p in move pages {
+        let i = p.at.page.to_u64()
+        while shelf.pages.len() <= i { shelf.pages.push(.None) }
+        shelf.pages[i] = .Some(p)
+    }
+}
+
+const PER: u64 = 20
+
+/// Entry `i`'s key. The second numbers go up within each first one, and are spread over 20 million.
+priv fn put_key(mut k: Vec<u8>, i: u64) { k.clear(); k.push_u64_be(i / PER); k.push_u64_be((i % PER << 20) + std.hash.mix64(i) % (1u64 << 20)) }
+
+priv fn say(what: str, ns: u64, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tenths = ns * 10 / std.num.max(n, 1)
+    std.sys.Stdio.write_out("$what: ${tenths / 10}.${tenths % 10} ns\n")?
+}
+
+pub fn main() fails { std.sys.IoError, hemolith.pages.Error, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let n = std.num.parse_u64(a[0])?
+        let file = std.sys.Fs.open("/dev/null", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        run(n, a.len() > 1, file)?
+    }
+}
+
+priv fn run(n: u64, hot: bool, file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.pages.Error } {
+    let shelf = Shelf { pages: [] }
+    let space = hemolith.pages.Space.new()
+    let key: Vec<u8> = []
+    let val: Vec<u8> = []
+    val.push_u64_le(7)
+
+    // Tree 1 is loaded in order. Tree 2 is put in one at a time, in a random order, a tenth of the size.
+    let w = hemolith.pages.Write.begin(InMemory { pages: shelf.pages, file }, hemolith.pages.EMPTY, 1)
+    let l = w.loader(100)
+    let pages: Vec<hemolith.pages.NewPage> = []
+    let t = std.perf.now_ns()
+    for i in 0u64..n { put_key(mut key, i); l.add(mut space, key, val, mut pages)? }
+    let loaded = l.finish(mut space, mut pages)?
+    say("bulk load, each", std.perf.now_ns() - t, n)?
+    std.sys.Stdio.write_out("loaded: ${pages.len()} pages, ${pages.len() * hemolith.pages.PAGE * 10 / n} tenths of a byte each\n")?
+    shelf.add(move pages)
+    let names = finish_load(shelf, file, move loaded, mut space)?
+    let root_names = names.names
+    shelf.add(move names.pages)
+    let s = InMemory { pages: shelf.pages, file }
+    let root = hemolith.pages.find_tree(s, root_names, 1)?
+    std.sys.Stdio.write_out("height: ${root.height()}\n")?
+
+    let looks: u64 = if hot { 1_000_000 } else { 300_000 }
+    let got = hemolith.pages.Entries.new()
+    for _ in 0u64..2 {
+        let sum: u64 = 0
+        let t = std.perf.now_ns()
+        for i in 0u64..looks {
+            key.clear()
+            key.push_u64_be(std.hash.mix64(i) % (n / PER))
+            hemolith.pages.under(s, root, key, mut got)?
+            sum += got.len()
+        }
+        say("under, 20 entries", std.perf.now_ns() - t, looks)?
+        if hot { let _ = sum.black_box(); continue }
+        // The same, and then adding up every value, as a caller would.
+        let t = std.perf.now_ns()
+        for i in 0u64..looks {
+            key.clear()
+            key.push_u64_be(std.hash.mix64(i) % (n / PER))
+            hemolith.pages.under(s, root, key, mut got)?
+            for j in 0u64..got.len() {
+                sum = sum.wrapping_add(std.bytes.load_u64_be(got.key(j), 8))
+                if got.value(j) is .Short { bytes } { sum = sum.wrapping_add(std.bytes.load_u64_le(bytes, 0)) }
+            }
+        }
+        say("under, and using each entry", std.perf.now_ns() - t, looks)?
+        let t = std.perf.now_ns()
+        for i in 0u64..looks {
+            key.clear()
+            let first = std.hash.mix64(i) % (n / PER)
+            key.push_u64_be(first)
+            let end: Vec<u8> = []
+            end.push_u64_be(first + 1)
+            let c = hemolith.pages.Cursor.open(s, root, key, .Some(end.view_of()), .Forwards)
+            while c.next()? {
+                sum = sum.wrapping_add(std.bytes.load_u64_be(c.key(), 8))
+                if c.value() is .Short { bytes } { sum = sum.wrapping_add(std.bytes.load_u64_le(bytes, 0)) }
+            }
+        }
+        say("cursor over the same, using each", std.perf.now_ns() - t, looks)?
+        let t = std.perf.now_ns()
+        for i in 0u64..looks { put_key(mut key, std.hash.mix64(i) % n); if hemolith.pages.get(s, root, key, mut val)? { sum += 1 } }
+        say("get", std.perf.now_ns() - t, looks)?
+        let t = std.perf.now_ns()
+        let c = hemolith.pages.Cursor.open(s, root, [], .None, .Forwards)
+        let seen: u64 = 0
+        while c.next()? { seen += 1; sum = sum.wrapping_add(c.key().len()) }
+        say("whole tree by cursor, each", std.perf.now_ns() - t, seen)?
+        assert seen == n
+        let _ = sum.black_box()
+    }
+    if hot { return }
+    puts(mut shelf, mut space, file, n / 10, root_names)?
+}
+
+priv fn finish_load(shelf: Shelf, file: std.os.Fd, move loaded: hemolith.pages.Loaded, mut space: hemolith.pages.Space) -> hemolith.pages.Sealed needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let w = hemolith.pages.Write.begin(InMemory { pages: shelf.pages, file }, hemolith.pages.EMPTY, 1)
+    w.adopt(1, move loaded)?
+    let sealed = w.seal(mut space)?
+    space.publish(sealed)
+    sealed
+}
+
+priv fn puts(mut shelf: Shelf, mut space: hemolith.pages.Space, file: std.os.Fd, n: u64, names: hemolith.pages.Root) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.pages.Error } {
+    let key: Vec<u8> = []
+    let val: Vec<u8> = []
+    val.push_u64_le(7)
+    let order = [i for i in 0u64..n]
+    let r = std.rand.seeded(1)
+    r.shuffle(mut order)
+    let number: u64 = 2
+    let now = names
+    for what in 0u64..2 {
+        let live = space.live()
+        let t = std.perf.now_ns()
+        let w = hemolith.pages.Write.begin(InMemory { pages: shelf.pages, file }, now, number)
+        for i in order { put_key(mut key, i); w.put(2 + what, key, val)? }
+        let made = std.perf.now_ns()
+        let sealed = w.seal(mut space)?
+        let done = std.perf.now_ns()
+        say(if what == 0 { "put in a random order, each" } else { "put in order, each" }, made - t, n)?
+        say("  sealing it, each page", done - made, sealed.pages.len())?
+        space.publish(sealed)
+        now = sealed.names
+        number += 1
+        shelf.add(move sealed.pages)
+        std.sys.Stdio.write_out("  ${(space.live() - live) * hemolith.pages.PAGE * 10 / n} tenths of a byte each\n")?
+        order.sort()
+    }
+    // Small writes to the big tree, one change in each.
+    let small: u64 = 20_000
+    let parts = [0u64; 3]
+    let pages: u64 = 0
+    for i in 0u64..small {
+        let t0 = std.perf.now_ns()
+        let w = hemolith.pages.Write.begin(InMemory { pages: shelf.pages, file }, now, number)
+        let at = std.hash.mix64(i + 5) % (n * 10)
+        put_key(mut key, at)
+        // Usually next to one that's there, and not that one itself.
+        key[15] = key[15] ^ 85
+        w.put(1, key, val)?
+        let t1 = std.perf.now_ns()
+        let sealed = w.seal(mut space)?
+        let t2 = std.perf.now_ns()
+        space.publish(sealed)
+        parts[0] += t1 - t0
+        parts[1] += t2 - t1
+        parts[2] += std.perf.now_ns() - t2
+        now = sealed.names
+        number += 1
+        pages += sealed.pages.len()
+        shelf.add(move sealed.pages)
+    }
+    say("one put in a write of its own: the put", parts[0], small)?
+    say("  sealing", parts[1], small)?
+    say("  telling the space", parts[2], small)?
+    say("  pages for each, ×1", pages, small)?
+}

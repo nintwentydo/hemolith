@@ -26,10 +26,17 @@ fn Bits.has(b: Bits, n: u64) -> bool {
     (b.chunks[c][i >> 6] >> (i & 63)) & 1 == 1
 }
 
+/// Makes sure there's a chunk `c`, even if it's empty.
+fn Bits.reach(mut b: Bits, c: u64) {
+    if b.chunks.len() > c { return }
+    b.chunks.reserve(c + 1 - b.chunks.len())
+    while b.chunks.len() <= c { b.chunks.push([]) }
+}
+
 /// Whether it's new to the set.
 fn Bits.add(mut b: Bits, n: u64) -> bool {
     let c = n / CHUNK
-    while b.chunks.len() <= c { b.chunks.push([]) }
+    b.reach(c)
     if b.chunks[c].len() == 0 { b.chunks[c] = Vec.filled<u64>(CHUNK_WORDS, 0) }
     let i = n % CHUNK
     let bit = 1u64 << (i & 63)
@@ -90,12 +97,12 @@ pub struct Space {
     priv held: Vec<Held>,
     priv newest: u64,
     /// Which parts of `live` have changed since the last save.
-    priv changed: Vec<bool>,
+    priv changed: Bits,
 }
 
 /// For a new file.
 pub fn Space.new() -> Space {
-    let sp = Space { live: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: [] }
+    let sp = Space { live: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: Bits.new() }
     for n in 0u64..FIRST_FREE { let _ = sp.busy.add(n) }
     sp
 }
@@ -129,11 +136,7 @@ priv fn free_page(mut sp: Space, page: u32) {
     if sp.busy.remove(n) && n < sp.from { sp.from = n }
 }
 
-priv fn mark_changed(mut sp: Space, page: u32) {
-    let c = page.to_u64() / CHUNK
-    while sp.changed.len() <= c { sp.changed.push(false) }
-    sp.changed[c] = true
-}
+priv fn mark_changed(mut sp: Space, page: u32) { let _ = sp.changed.add(page.to_u64() / CHUNK) }
 
 /// How many of the held states have a number below `number`.
 priv fn held_below(held: [Held], number: u64) -> u64 {
