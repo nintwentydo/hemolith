@@ -20,21 +20,23 @@ priv fn bad_number(source: str, tokens: Vec<Token>, start: u64, mut report: Repo
     }
     let plain = without_zeros(without(written, '_'))
     if written.contains("_") && is_number(plain) && is_digit(bytes[end - 1]) {
-        return refuse(mut report, .BadNumber, start, end, "Write numbers without _ between the digits.", .Some(plain))
+        // `0_12` could be a code, like `012`.
+        return refuse(mut report, .BadNumber, start, end, "Write numbers without _ between the digits.", if bytes[start] == '0' { .None } else { .Some(plain) })
     }
     if bytes[start] == '0' && whole_end > start + 1 {
         if whole_end == start + 3 && first_group(tokens, start) is .Some(first) {
             // `1,000` arrives as `1`, a comma and `000`.
             let last = groups_end(bytes, whole_end)
             let joined = without_zeros(without(source[first..last].clone(), ','))
-            if is_number(joined) { return refuse(mut report, .BadNumber, first, last, "Write numbers without commas between the digits.", .Some(joined)) }
+            // In some countries `1,000` is one, to three decimal places. It could also be two numbers.
+            if is_number(joined) { return refuse(mut report, .BadNumber, first, last, "Write numbers without commas between the digits.", .None) }
         }
         if follows_digits(tokens, start) {
             // In `1000,000` or `1,00`, nobody can tell whether the comma splits one number or parts two.
             return refuse(mut report, .BadNumber, start, end, "Write numbers without commas between the digits. If these are two numbers, leave out the zeros at the front of this one.", .None)
         }
         if is_number(plain) {
-            return refuse(mut report, .BadNumber, start, end, "Leave out the zeros at the front of a number. Use text for codes that need them.", .Some(plain))
+            return refuse(mut report, .BadNumber, start, end, "Leave out the zeros at the front of a number. Use text for codes that need them.", .None)
         }
     }
     if end > whole_end && next != '.' && (next | 0x20) != 'e' {
@@ -227,10 +229,8 @@ priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report)
     match bytes[start] {
         '/' | '#' => return strange_comment(source, start, mut report),
         '!' => {
-            // Only where a condition can start. `a ! = b` is a different mistake.
-            let last = if tokens.len() > 0 { tokens[tokens.len() - 1] } else { Token { kind: .End, word: .Name, start: 0, end: 0 } }
-            let fits = (last.kind is .Open | .Comma || last.word is .Where | .Having | .And | .Or | .Not | .Select | .Distinct) && before_one_thing(source, start + 1)
-            return refuse(mut report, .BadOperator, start, start + 1, "Write not in front of a condition, or != between two values.", if fits { .Some("not") } else { .None })
+            // `!a = b` means `(not a) = b`, and `not a = b` means `not (a = b)`.
+            return refuse(mut report, .BadOperator, start, start + 1, "Write not in front of a condition, or != between two values. not takes in the whole comparison after it, so put brackets around (not a) if you only mean a.", .None)
         },
         '[' | ']' => {
             if rest.starts_with("[]") && follows_value(tokens, start) {
@@ -263,40 +263,6 @@ priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report)
         return refuse(mut report, .UnexpectedCharacter, start, end, "This is a full-width character. Use the ordinary one.", .Some(plain))
     }
     refuse(mut report, .UnexpectedCharacter, start, end, "Hemolith doesn't use this character. Text goes in single quotes.", .None)
-}
-
-/// Whether what follows `from` is one field, call or bracket, and then nothing that `not` would take in
-/// as well. `!a = b` means `(not a) = b`, and `not a = b` means `not (a = b)`.
-@cold
-priv fn before_one_thing(source: str, from: u64) -> bool {
-    let bytes: [u8] = source
-    let at = spaces_end(bytes, from)
-    let end = word_end(bytes, at)
-    let first = word_at(bytes, at, end)
-    if end > at && (is_digit(bytes[at]) || (is_reserved(first) && !(first is .True | .False))) { return false }
-    let start = at
-    at = end
-    while at > start && byte_is(bytes, at, '.') { at = word_end(bytes, at + 1) }
-    if byte_is(bytes, at, '(') {
-        let depth: u64 = 0
-        let in_text = false
-        while at < bytes.len() {
-            // A quote inside a text is written twice, so it ends the text and starts it again.
-            if bytes[at] == '\'' { in_text = !in_text }
-            // A comment could hide a bracket or a quote, so don't look past one.
-            if bytes[at] == '-' && !in_text && byte_is(bytes, at + 1, '-') { return false }
-            if bytes[at] == '(' && !in_text { depth += 1 }
-            if bytes[at] == ')' && !in_text { depth -= 1 }
-            at += 1
-            if depth == 0 { break }
-        }
-        if depth > 0 { return false }
-        while byte_is(bytes, at, '.') { at = word_end(bytes, at + 1) }
-    }
-    if at == start { return false }
-    let next = spaces_end(bytes, at)
-    if next == bytes.len() || bytes[next] == ')' || bytes[next] == ';' || bytes[next] == ',' { return true }
-    word_at(bytes, next, word_end(bytes, next)) is .As | .And | .Or | .From | .Where | .Having | .Group | .Order | .Limit | .Offset
 }
 
 priv fn spaces_end(bytes: [u8], from: u64) -> u64 {
