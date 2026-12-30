@@ -377,7 +377,7 @@ priv fn answer(schema: hemolith.schema.Schema, j: Asked) -> Heard needs { hemoli
     }
     let worked = try { match j { .Day { day, i } => work(schema, day, i)?, .Crowd { pair, i } => crowd_work(schema, pair, i)? } }
     let why = match move worked {
-        .Ok(reply) => match move (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: std.bytes.of_str(reply) }))) {
+        .Ok(reply) => match move (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: std.bytes.of_str(reply) }), hemolith.run.Cutoff {})) {
             .Ok(_) => return .Yes(reply),
             .Err(e) => e,
         },
@@ -439,7 +439,7 @@ priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { he
 
 priv fn reshape(mut now: hemolith.schema.Schema, changes: [hemolith.schema.Change]) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let applied = hemolith.schema.apply(now, changes, 777) catch { hemolith.schema.Error { .. } => fail refused("bad_test_change", 0) }
-    hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+    hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
     now = applied.schema.clone()
 }
 
@@ -973,7 +973,7 @@ priv fn go_first(db: Database, changes_structure: bool) -> Heard needs { std.sys
             let _ = put_row(m.schema(), "Person", 50, [("name", .Text("person 50"))])?
             let now = m.schema().to_owned()
             if changes_structure { reshape(mut now, [new_table("Late", [text_field("x")], [], .None)])? }
-            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: key_at(MORNING, FIRST), reply: std.bytes.of_str("first") }))?
+            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: key_at(MORNING, FIRST), reply: std.bytes.of_str("first") }), hemolith.run.Cutoff {})?
             Heard.Yes("first")
         } catch { e => heard_error(e) }
     }
@@ -1015,7 +1015,7 @@ priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.
             let _ = put_row(schema, "Person", 51, [("name", .Text("person 50"))])?
             let reply: Option<hemolith.run.SavedReply> = .None
             if what == .Clash { reply = .Some(hemolith.run.SavedReply { write: own, reply: std.bytes.of_str("second") }) }
-            let done = try hemolith.run.Changes.finish(reply)
+            let done = try hemolith.run.Changes.finish(reply, hemolith.run.Cutoff {})
             let .Err(why) = done else { return .Yes("two people have the same name") }
             if why is .UniqueClash { .. } { saw.store(1, .Release) } else { fail why }
             hemolith.run.Changes.undo()
@@ -1025,14 +1025,14 @@ priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.
         },
         .NothingToSave | .LookAndUndo | .OldStructure | .JustReads => {
             if number_here(schema, "Person", 50)? != 0 { saw.store(1, .Release) }
-            if what == .LookAndUndo { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? } else { hemolith.run.Changes.finish(.None)? }
+            if what == .LookAndUndo { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? } else { hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})? }
             .Yes("looked")
         },
         .BuildsOnIt => {
             let number = number_here(schema, "Person", 50)?
             if number != 0 { saw.store(1, .Release) }
             change_it(schema, "Person", number, [("name", .Text("fifty"))])?
-            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: own, reply: std.bytes.of_str("second") }))?
+            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: own, reply: std.bytes.of_str("second") }), hemolith.run.Cutoff {})?
             .Yes("changed")
         },
     }

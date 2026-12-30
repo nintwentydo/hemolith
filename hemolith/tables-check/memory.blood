@@ -24,7 +24,7 @@ priv fn serve_memory() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Rando
 }
 
 /// Answers lines at one moment, until it ends. False if there are no more lines.
-priv fn at_memory(store: hemolith.run.MemoryStore, mut lines: std.io.StdinLineReader, mut known: hemolith.run.Structure) -> bool needs { std.sys.Stdio, SetClock } {
+priv fn at_memory(store: hemolith.run.MemoryStore, mut lines: std.io.StdinLineReader, mut known: hemolith.run.Structure) -> bool needs { std.sys.Stdio, std.sys.Clock, SetClock } {
     provide { hemolith.run.Tables.InMemory(store) } {
         let c = new_caller(known) catch { hemolith.run.ReadError { code, detail, .. } => return send(refused(code, detail)) }
         known = hemolith.run.Structure { id: c.known.id, schema: c.known.schema.clone() }

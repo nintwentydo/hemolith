@@ -30,7 +30,7 @@ priv fn call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemol
             let own = c.known.id
             if structure is .Some(n) { own.number = n }
             if opened is .Some(text) { own.opened = read_id(text)? }
-            say(try hemolith.run.Changes.begin(own))
+            say(try hemolith.run.Changes.begin(own, hemolith.run.Cutoff {}))
         },
         .Earlier { key } => say_earlier(try hemolith.run.Changes.earlier(make_key(key)?)),
         .Insert { table, id, values } => {
@@ -48,7 +48,7 @@ priv fn call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemol
         },
         .Delete { table, numbers, most } => {
             let cleared: Vec<hemolith.run.RowAt> = []
-            match (try hemolith.run.Changes.delete(table, numbers, most, mut cleared)) {
+            match (try hemolith.run.Changes.delete(table, numbers, most, hemolith.run.Cutoff {}, mut cleared)) {
                 .Ok(_) => .Cleared { rows: [Spot { table: r.table, number: r.number } for r in cleared] },
                 .Err(e) => .Refused { why: say_refusal(e) },
             }
@@ -57,7 +57,7 @@ priv fn call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemol
         .Finish { key, reply } => {
             let saved: Option<hemolith.run.SavedReply> = .None
             if key is .Some(k) { saved = .Some(hemolith.run.SavedReply { write: make_key(k)?, reply: std.bytes.of_str(reply) }) }
-            say(try hemolith.run.Changes.finish(saved))
+            say(try hemolith.run.Changes.finish(saved, hemolith.run.Cutoff {}))
         },
         .KeepRefusal { key, reply } => {
             let write = make_key(key)?
@@ -85,7 +85,7 @@ priv fn restructure(changes: Vec<Change>, mut c: Caller) -> Answer needs { hemol
         made.push(move own)
     }
     let applied = hemolith.schema.apply(c.schema, made, 0) catch { e => fail bad_line("a structure change that can't work: ${e.message()}") }
-    match (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) {
+    match (try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})) {
         .Ok(_) => {
             c.schema = applied.schema.clone()
             .Structure { structure: say_structure(hemolith.run.Structure.unknown().id, c.schema) }
@@ -131,6 +131,8 @@ priv fn say_earlier(found: Result<hemolith.run.Earlier, hemolith.run.ChangeError
 priv fn say_refusal(e: hemolith.run.ChangeError) -> Refusal {
     match e {
         .StructureChanged => Refusal { code: "structure_changed" },
+        .Stopped => Refusal { code: "stopped" },
+        .OutOfTime => Refusal { code: "out_of_time" },
         .BadWriteId => Refusal { code: "bad_write_id" },
         .IdTaken { table, id } => Refusal { code: "id_taken", table: .Some(table), ids: [id.text()] },
         .UniqueClash { table, index, ids } => Refusal { code: "unique_clash", table: .Some(table), index: .Some(index), ids: [ids.0.text(), ids.1.text()] },
