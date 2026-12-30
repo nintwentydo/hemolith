@@ -616,6 +616,11 @@ def too_many_bodies(server, ann):
     expect(server.client().value("who", {"a": "x" * 900_000}) == "ann", "the room wasn't given back")
 
 
+def v7():
+    now = int(time.time() * 1000)
+    return f"{now >> 16:08x}-{now & 0xffff:04x}-7{random.randrange(1 << 12):03x}-8{random.randrange(1 << 12):03x}-{random.randrange(1 << 48):012x}"
+
+
 def query(text, **more):
     return json.dumps({"database": "shop", "query": text, **more}).encode()
 
@@ -686,9 +691,14 @@ def bodies_cost_what_is_counted(server, ann):
         "one long text": {"a": "x" * (15 * MB // 2)},
         "10,000 small numbers": {str(i): 1 for i in range(10_000)},
         "small lists of JSON": {"a": {"json": [[1]] * 200_000}},
+        # With an ID, a fingerprint is worked out from all of it. Quotes and backslashes get longer in JSON.
+        "one long text and an ID": {"a": "x" * (15 * MB // 2)},
+        "text that gets longer and an ID": {"a": '"' * (15 * MB // 4)},
+        "one long name and an ID": {"x" * (15 * MB // 2): 1},
+        "10,000 small numbers and an ID": {str(i): 1 for i in range(10_000)},
     }
     for name, parameters in shapes.items():
-        body = query("wait 1200", parameters=parameters)
+        body = query("wait 700", parameters=parameters, **({"write_id": v7()} if name.endswith("ID") else {}))
         clients = [server.client(timeout=30) for _ in range(8)]
         for c in clients:
             c.value("who")

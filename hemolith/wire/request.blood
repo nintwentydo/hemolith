@@ -138,13 +138,19 @@ priv fn read_parameters(mut s: Scan) -> Vec<Parameter> fails { Trouble, Error } 
     found
 }
 
+/// Where each parameter is, in order of name. It copies no names, because one can be as long as the request.
+priv fn name_order(ps: [Parameter]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..ps.len()]
+    order.sort_by { a, b => ps[a].name.cmp(ps[b].name) }
+    order
+}
+
 /// Sorts first, so that a request full of names can't make this slow.
 priv fn check_repeats(found: [Parameter]) fails { Error } {
-    let names: Vec<str> = [p.name.clone() for p in found]
-    names.sort()
-    for i in 1..names.len() {
-        if names[i] == names[i - 1] {
-            let shown = shorten(names[i])
+    let order = name_order(found)
+    for i in 1..order.len() {
+        if found[order[i]].name == found[order[i - 1]].name {
+            let shown = shorten(found[order[i]].name)
             fail refuse("repeated_parameter", "The parameter '$shown' is there twice.").with_detail("parameter", shown)
         }
     }
@@ -311,8 +317,7 @@ pub fn push_request(mut out: std.bytes.Bytes, r: Request) fails { Error } {
 ///
 /// `before` is for whatever else has to match, such as whose write it is. Give it one fixed length.
 pub fn Request.fingerprint(r: Request, before: [u8]) -> [u8; 32] fails { Error } {
-    let order: Vec<u64> = [i for i in 0..r.parameters.len()]
-    order.sort_by { a, b => r.parameters[a].name.cmp(r.parameters[b].name) }
+    let order = name_order(r.parameters)
     let hash = std.crypto.Sha256.new()
     hash.update(before)
     let written = std.bytes.Bytes.with_capacity(1024)

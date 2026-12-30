@@ -250,7 +250,7 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
             let need = need_from(word(words, 1))?
             let before = work.allowed.may(need)
             pause(number(words, 2)?, mut answer, send)?
-            let after = work.allowed.may(need)
+            let after = may_now(work, need)
             one_text(mut answer, "may", "${if before { "yes" } else { "no" }} ${if after { "yes" } else { "no" }}")?
         }
         else if first == "old" { fail hemolith.wire.write_id_too_old() }
@@ -366,6 +366,9 @@ priv fn manage(mut users: hemolith.access.State, by: hemolith.access.Login, word
         e => fail hemolith.wire.Error.new(.NotAllowed, e.code(), "The stand-in can't do that."),
     }
 }
+
+/// What a request has to do each time it asks. Asking the users again here would mix old permissions with new.
+priv fn may_now(work: hemolith.server.Work, need: hemolith.access.Need) -> bool { work.allowed.may(need) }
 
 priv fn bad_permission() -> hemolith.wire.Error { hemolith.wire.Error.new(.BadRequest, "bad_query", "A permission looks like read:1 or change:1.2.") }
 

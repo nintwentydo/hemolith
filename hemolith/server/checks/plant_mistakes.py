@@ -179,7 +179,7 @@ MISTAKES = [
     ("the row limit is left out of the fingerprint", W + "request.blood",
      "    push_limit(mut out, \"row_limit\", r.row_limit)?\n", "    if r.write_id.is_none() { push_limit(mut out, \"row_limit\", r.row_limit)? }\n", rights("replies stay with their login")),
     ("the order of the parameters changes the fingerprint", W + "request.blood",
-     "    order.sort_by { a, b => r.parameters[a].name.cmp(r.parameters[b].name) }\n", "", rights("replies stay with their login")),
+     "    let order = name_order(r.parameters)\n    let hash", "    let order: Vec<u64> = [i for i in 0..r.parameters.len()]\n    let hash", rights("replies stay with their login")),
     ("a login that only reads can send a write with an ID", S + "rights.blood",
      "if request.write_id.is_some() && !allowed.can_change_any() {", "if request.write_id.is_some() && false {", rights("readers save nothing")),
     ("a login that can't change the structure can use /structure", S + "rights.blood",
@@ -194,8 +194,11 @@ MISTAKES = [
      "    try Database.run(ready.work, mut answer)", "    if Database.allowed(ready.work.by, ready.work.request.database) is .Some(now) { ready.work.allowed = now }\n    try Database.run(ready.work, mut answer)",
      rights("one look for one request")),
     ("permissions are asked for again half way", S + "stand_in/stand_in.blood",
-     "            let after = work.allowed.may(need)\n",
-     "            let after = kept.with() { k => k.users.with() { mut users => users.allowed(work.by, 1, { _: u32 => true }).may(need) } }\n", rights("one look for one request")),
+     ("may_now(work, need)\n", "may_now(work: hemolith.server.Work, need: hemolith.access.Need) -> bool { work.allowed.may(need) }"),
+     ("may_now(work, need, kept)\n", "may_now(work: hemolith.server.Work, need: hemolith.access.Need, kept: std.sync.Shared<Kept>) -> bool {\n"
+      "    kept.with() { k => k.users.with() { mut users => users.allowed(work.by, need_database(need), { _: u32 => true }).may(need) } }\n}\n"
+      "priv fn need_database(need: hemolith.access.Need) -> u32 { match need { .Rows { database, .. } => database, .Structure { database } => database, .Export { database } => database } }"),
+     rights("one look for one request")),
     ("a blocked delete doesn't say that there's more", W + "error.blood",
      "value: .Bool(hidden_blockers) }", "value: .Bool(false) }", rights("a blocked delete")),
 
@@ -251,9 +254,12 @@ def plant(base, number, mistake):
     try:
         path = folder / file
         code = path.read_text()
-        if code.count(old) != 1:
-            return f"this code is there {code.count(old)} times", []
-        path.write_text(code.replace(old, new))
+        # Some mistakes need more than one change, so those have a list of each.
+        for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
+            if code.count(before) != 1:
+                return f"this code is there {code.count(before)} times: {before.strip()}", []
+            code = code.replace(before, after)
+        path.write_text(code)
         passed, noticed, trouble = check(folder, which)
         if trouble:
             return trouble, []

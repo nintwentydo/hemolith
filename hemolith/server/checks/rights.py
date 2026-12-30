@@ -205,26 +205,41 @@ def one_look_for_one_request(server):
     root = server.client()
     root.ask("role reads read:1")
 
-    def taken_away(name, query):
-        root.ask(f"role {name}_adds add:1")
-        c, got = user(server, name, f"{name}_adds,reads"), []
-        asking = threading.Thread(target=lambda: got.append(c.value(query)))
-        asking.start()
-        time.sleep(0.3)
-        expect(not got, f"it was too quick: {got}")
-        root.ask(f"revoke {name}_adds add:1")
-        asking.join()
+    def wait_until(is_so, what):
+        until = time.monotonic() + 10
+        while not is_so(server.held()):
+            expect(time.monotonic() < until, f"it never happened: {what}")
+            time.sleep(0.01)
+
+    def taken_away(name, query, started):
+        # On a busy machine the request can be over before the permission has gone, which proves nothing.
+        for go in range(5):
+            role = f"{name}_{go}"
+            root.ask(f"role {role} add:1")
+            c, got = user(server, role, f"{role},reads"), []
+            asking = threading.Thread(target=lambda: got.append(c.value(query)))
+            asking.start()
+            wait_until(started, f"{name} began")
+            root.ask(f"revoke {role} add:1")
+            in_time = not got
+            asking.join()
+            if in_time:
+                break
+        expect(in_time, f"{name} was always too quick")
         expect(got == ["yes yes"], f"{name} was told {got}")
         expect(c.value("may add:1.1 0") == "no no", "the next request still could")
         status, code, message = error_of(c.send(request("add 1", v7())))
         expect((status, code) == (403, "missing_permission") and MAYBE in message, f"the next write got {status} {code} {message}")
 
-    taken_away("half_way", "may add:1.1 900")
+    taken_away("half_way", "may add:1.1 2000", lambda held: held["running"] == 1)
     # All the memory for reading is in use, so this one can't start yet. The server has already looked.
-    holder = threading.Thread(target=lambda: server.client().value("read 700 " + "x" * 5_000))
+    holder = threading.Thread(target=lambda: server.client().value("read 2000 " + "x" * 5_000))
     holder.start()
-    time.sleep(0.2)
-    taken_away("before_it_starts", "may add:1.1 0 " + "x" * 5_000)
+    wait_until(lambda held: held["reading"] > 0 and held["running"] == 1, "the holder began")
+    # Only the body of the one that waits is over 9,000 bytes, and each byte counts for three. A body is
+    # counted before the look, so this gives it a moment.
+    before = server.held()["bodies"]
+    taken_away("before_it_starts", "may add:1.1 0 " + "x" * 10_000, lambda held: held["bodies"] > before + 27_000 and not time.sleep(0.2))
     holder.join()
 
 
