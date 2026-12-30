@@ -1,0 +1,1279 @@
+"""Makes random tables, rows and requests, and looks for two answers that differ.
+
+python3 conformance/generate.py --against sqlite
+python3 conformance/generate.py --against postgres
+python3 conformance/generate.py --against "command"
+
+A case is kept as a parse tree, so a failure can be made smaller by cutting parts out of the tree.
+"""
+import argparse
+import dataclasses
+import json
+import operator
+import random
+import resource
+import sys
+import time
+import types
+from collections import Counter
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path[0] = str(Path(__file__).resolve().parents[1])
+if "--reference" in sys.argv:       # mutants.py points this at a copy with a mistake in it
+    import conformance
+    copy = types.ModuleType("conformance.reference")
+    copy.__path__ = [str(Path(sys.argv[sys.argv.index("--reference") + 1]) / "conformance" / "reference")]
+    sys.modules["conformance.reference"] = conformance.reference = copy
+
+from conformance.compare import Loose, difference, key, rows_fit  # noqa: E402
+from conformance.databases import Postgres, SQLite, SqlError, decode, tables_from  # noqa: E402
+from conformance.reference import text as t  # noqa: E402
+from conformance.reference.database import Database, reply  # noqa: E402
+from conformance.reference.errors import Refused  # noqa: E402
+from conformance.reference.evaluate import Ranked  # noqa: E402
+from conformance.reference.values import to_json  # noqa: E402
+from conformance.reference.serve import cap_memory  # noqa: E402
+from conformance.reader import known_codes  # noqa: E402
+from conformance.targets import Program, Trouble  # noqa: E402
+from conformance.to_sql import Disagree, Skip, translate  # noqa: E402
+
+sys.setrecursionlimit(20_000)
+
+
+def row_id(n):
+    return f"019b0000-0000-7000-8000-{n:012x}"
+
+
+@dataclass(frozen=True)
+class Case:
+    tables: tuple       # Create trees
+    rows: dict          # table to rows, in the form `open` uses
+    request: tuple      # statement trees
+    params: dict
+
+    @property
+    def schema(self):
+        return ";\n".join(map(write, self.tables))
+
+    @property
+    def text(self):
+        return ";\n".join(map(write, self.request))
+
+    @property
+    def floats(self):
+        return {(table.table, f.name) for table in self.tables for f in table.fields if f.type == "float"}
+
+
+# From a tree back to text
+
+def write(tree):
+    match tree:
+        case t.Literal():
+            return {"number": str, "text": quote, "boolean": lambda v: str(v).lower(), "null": lambda v: "null"}[tree.kind](tree.value)
+        case t.Param():
+            return "$" + tree.name
+        case t.Name():
+            return tree.name
+        case t.Dot():
+            return f"{inside(tree.base, 8)}.{tree.name}"
+        case t.Star():
+            return "*"
+        case t.Negative():
+            return f"- {inside(tree.value, 8)}"
+        case t.Not():
+            return f"not {inside(tree.value, 3)}"
+        case t.Arithmetic():
+            if len({sign in "+-" for sign, _ in tree.rest}) > 1:        # Only a mistake in the parser mixes the two levels.
+                return f"({write(replace(tree, rest=tree.rest[:-1]))}) {tree.rest[-1][0]} {write(tree.rest[-1][1])}"
+            level = binding(tree) + 1
+            return inside(tree.first, level) + "".join(f" {sign} {inside(x, level)}" for sign, x in tree.rest)
+        case t.Compare():
+            return f"{inside(tree.left, 5)} {tree.sign} {inside(tree.right, 5)}"
+        case t.IsNull():
+            return f"{inside(tree.value, 5)} is {'' if tree.wanted else 'not '}null"
+        case t.Logic():
+            return f" {tree.word} ".join(inside(x, binding(tree) + 1) for x in tree.parts)
+        case t.Call():
+            how = tree.how + " " if tree.how else ""
+            if tree.small is None:
+                return f"{tree.name}({how}{', '.join(map(write, tree.args))})"
+            star = tree.args and isinstance(tree.args[0], t.Star)
+            if star and (how or tree.small.where and not tree.small.alias):     # count(* from s where c) is only another way
+                return f"{tree.name}({how}{write(tree.small)})"                 # to say count(s where c), so make both.
+            args = how + ", ".join(map(write, tree.args)) + " from " if tree.args else ""
+            return f"{tree.name}({args}{write(tree.small)})"
+        case t.Small():
+            return write(tree.source) + tail(tree)
+        case t.Source():
+            extra = f", {write(tree.extra)}" if tree.extra else ""
+            return tree.table if tree.kind == "table" else f"{tree.kind}({tree.table}{extra})"
+        case t.Column():
+            named = isinstance(tree.value, (t.Name, t.Dot)) and tree.value.name == tree.heading
+            return write(tree.value) + ("" if named else f" as {tree.heading}")
+        case t.Select():
+            columns = ", ".join(map(write, tree.columns))
+            return f"select {'distinct ' if tree.distinct else ''}{columns} from {write(tree.source)}{tail(tree)}"
+        case t.Insert():
+            return f"insert into {tree.table} set {sets(tree)}"
+        case t.Update():
+            return f"update {'one ' if tree.one else ''}{tree.table} set {sets(tree)} where {write(tree.where)}"
+        case t.Delete():
+            return f"delete {'one ' if tree.one else ''}from {tree.table} where {write(tree.where)}"
+        case t.Create():
+            parts = [*map(write, tree.fields), *(f"unique ({', '.join(n)})" for n, _ in tree.uniques),
+                     *(f"index ({', '.join(n)})" for n, _ in tree.indexes), *(f"check ({write(c)})" for c, _ in tree.checks),
+                     *map(write, tree.ends)]
+            return f"create table {tree.table} ({', '.join(parts)})"
+        case t.NewField():
+            return write_field(tree)
+        case t.NewEnds():
+            if tree.both_ways:
+                return f"between {tree.a} and {tree.b}" + (f" inverse {tree.inverse}" if tree.inverse else "")
+            return f"from {tree.a} to {tree.b}"
+    raise AssertionError(tree)
+
+
+def binding(tree):
+    """How tightly an expression holds together. A single thing is 8."""
+    match tree:
+        case t.Logic():
+            return 1 if tree.word == "or" else 2
+        case t.Not():
+            return 3
+        case t.Compare() | t.IsNull():
+            return 4
+        case t.Arithmetic():
+            return 5 if tree.rest and tree.rest[0][0] in "+-" else 6
+        case t.Negative():
+            return 7
+    return 8
+
+
+def inside(tree, level):
+    """In brackets, but only if it needs them. Reading it back then shows a mistake in what binds tighter."""
+    return write(tree) if binding(tree) >= level else f"({write(tree)})"
+
+
+def quote(text):
+    return "'" + text.replace("'", "''") + "'"
+
+
+def sets(tree):
+    return ", ".join(f"{name} = {write(value)}" for name, _, value in tree.sets)
+
+
+def tail(tree):
+    parts = f" as {tree.alias}" if tree.alias else ""
+    parts += f" where {write(tree.where)}" if tree.where else ""
+    if getattr(tree, "group", ()):
+        parts += f" group by {', '.join(map(write, tree.group))}"
+    if getattr(tree, "having", None):
+        parts += f" having {write(tree.having)}"
+    if tree.order:
+        parts += " order by " + ", ".join(write(x) + (" desc" if down else "") for x, down in tree.order)
+    return parts + "".join(f" {word} {write(x)}" for word, x in (("limit", tree.limit), ("offset", tree.offset)) if x)
+
+
+def write_field(f):
+    kind = f.type
+    if kind == "decimal":
+        kind = f"decimal({f.details[0]})"
+    elif kind == "enum":
+        kind = f"enum({', '.join(quote(c) for c, _ in f.details)})"
+    elif kind == "references":
+        kind = f"references {' | '.join(n for n, _ in f.details)}"
+    return (f"{f.name} {kind}" + (f" inverse {f.inverse}" if f.inverse else "")
+            + (f" on delete {f.on_delete}" if f.on_delete else "") + (" unique" if f.unique else "")
+            + (" optional" if f.optional else "") + (f" default {write(f.default)}" if f.default else "")
+            + "".join(f" check ({write(c)})" for c, _ in f.checks))
+
+
+# Making cases
+
+VALUES = {
+    "int": [0, 0, 1, 1, 2, 2, 3, 5, 7, -1, -4],
+    "text": ["A", "A", "B", "C", "a", "", "Zed", "it's", "@x", "e\u0301", "\u00e9", "\uffff", "\U0001f600", "A\0", "A b"],
+    "float": [0.0, -0.0, 0.5, 0.5, 1.0, 2.25, -1.5, 8.0],
+    "boolean": [True, False],
+    "bytes": ["", "00", "00ff", "ff", "0a"],
+    "date": ["2026-01-31", "2026-02-28", "2024-02-29", "0001-01-01", "9999-12-31"],
+    "time": ["09:30:00", "09:30:00.5", "00:00:00", "23:59:59.999999"],
+    "timestamp": ["2026-01-31T09:30:00Z", "2026-01-31T09:30:00.25Z", "2025-12-31T23:59:59Z", "9999-12-31T23:59:59.999999Z"],
+    "json": [{"a": 1}, [], [1, None, "x"], "text", 5, False, {"b": {"c": [1.5]}}],
+}
+RARE = {"int": ["9223372036854775807", "-9223372036854775808", 9007199254740991, "9007199254740992", "-9007199254740992"],
+        "float": [0.1, 0.2, 0.7, 1e300, -1e300, 5e-324]}
+SIGNS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "!=": operator.ne}
+NUMBERS, ORDERED = ("int", "decimal"), ("int", "decimal", "float", "text", "boolean", "enum", "date", "time", "timestamp",
+                                        "bytes", "id")
+
+
+def lit(kind, value):
+    return t.Literal(0, 0, kind, value)
+
+
+def name(word):
+    return t.Name(0, 0, word)
+
+
+def dot(base, word):
+    return t.Dot(0, 0, base, word)
+
+
+@dataclass
+class Place:
+    """The rows a name can come from, while a request is being made."""
+    table: str | None
+    alias: str | None
+    outer: "Place | None" = None
+    route: dict | None = None
+
+
+class Maker:
+    def __init__(self, seed, writes=True, nul=True):
+        self.rng, self.writes, self.nul = random.Random(seed), writes, nul
+
+    def chance(self, x):
+        return self.rng.random() < x
+
+    def pick(self, items):
+        return self.rng.choice(list(items))
+
+    # Tables and rows
+
+    def data(self):
+        """Some tables that can hold these rows, and the rows."""
+        for tries in range(500):
+            self.next_id, self.rare = 1, self.pick([0.02, 0.02, 0.02, 0.02, 0.4])
+            creates = list(self.tables())
+            self.model = tables_from(";\n".join(map(write, creates)))
+            self.rows = {}
+            for i, c in enumerate(creates):
+                self.rows[c.table] = self.some_rows(c)
+                creates[i] = self.with_check(c)
+            case = Case(tuple(creates), self.rows, (), {})
+            try:
+                Database().open(case.schema, self.rows)
+                return tuple(creates), self.rows
+            except Refused as error:
+                # Unique rules and checks sometimes don't suit the rows. Anything else is a mistake in here.
+                if error.code not in ("unique_clash", "check_failed", "duplicate_name") or tries == 499:
+                    raise Different(f"The tables and rows follow every rule, and the reference refuses them with "
+                                    f"{error.code}. {error.message}\n{case.schema}\n{json.dumps(self.rows)}") from None
+            except Exception as error:
+                raise Different(f"The reference broke on some tables and rows: {error!r}\n{case.schema}\n{json.dumps(self.rows)}") from None
+
+    def tables(self):
+        names = self.rng.sample(["Shop", "Trip", "Person", "Note", "Item"], self.rng.randint(1, 4))
+        made, ways = [], iter(self.rng.sample(["ways", "notes", "trips", "friends", "kids", "marks", "uses", "seen"], 8))
+        for i, table in enumerate(names):
+            words = self.rng.sample(["name", "kind", "cost", "size", "order", "note", "day", "flag", "rate", "price", "end"], self.rng.randint(1, 5))
+            fields = [self.scalar_field(w) for w in words]
+            for w in self.rng.sample(["shop", "parent", "owner", "about"], self.pick([0, 1, 1, 2])):
+                targets = self.rng.sample(names[:i + 1], 2 if i and self.chance(0.12) else 1)
+                loose = names[i] in targets or self.chance(0.4)
+                rule = self.pick(["cascade", "restrict", None, None] + (["set null"] * 2 if loose else []))
+                fields.append(self.new_field(w, "references", tuple((x, 0) for x in targets), optional=loose,
+                                             inverse=next(ways, None) if self.chance(0.7) else None, on_delete=rule))
+            ends, uniques, rules = (), (), ()
+            if self.chance(0.65):
+                other = self.pick(names[:i + 1]) if self.chance(0.85) else names[0]
+                both = self.chance(0.5)
+                start = self.pick(names[:i]) if i and self.chance(0.15) and not both else other
+                if table not in (start, other):     # A required reference to its own table can't have a first row.
+                    fields += [self.new_field("src", "references", ((start, 0),), inverse=next(ways, None) if self.chance(0.6) else None,
+                                              on_delete=self.pick(["cascade", None])),
+                               self.new_field("dst", "references", ((other, 0),), inverse=next(ways, None) if self.chance(0.6) else None)]
+                    ends = (t.NewEnds("src", "dst", both, next(ways, None) if both and self.chance(0.9) else None, 0, 0),)
+                    checks = ((self.cost_check(), 0),)
+                    if self.chance(0.6) and "toll" not in words:
+                        beside = self.chance(0.7)       # The rule can stand beside the field or on its own.
+                        fields.append(self.new_field("toll", "int", checks=checks if beside else ()))
+                        rules = () if beside else checks
+                    if self.chance(0.15):
+                        uniques = ((("src", "dst"), 0),)
+            made.append(t.Create(0, 0, table, 0, tuple(fields), uniques, (), rules, ends))
+        return tuple(made)
+
+    def cost_check(self):
+        """One of the ways to say a cost is never negative."""
+        def compare(left, sign, right):
+            return t.Compare(0, 0, sign, *(name(x) if x == "toll" else lit("number", x) for x in (left, right)))
+        return self.pick([compare("toll", ">=", "0"), compare("toll", ">=", "0"), compare("toll", ">", "-1"), compare("0", "<=", "toll"),
+                          compare("-1", "<", "toll"), t.Logic(0, 0, "and", (compare("toll", "!=", "4"), compare("0", "<=", "toll")))])
+
+    def with_check(self, create):
+        """Adds a check between two fields, if there are two alike. It's one the table's own rows pass."""
+        fields = self.model[create.table].fields
+        alike = [(a, b) for a, k in fields.items() for b, other in fields.items() if a != b and k == other
+                 and (k[0] in ("int", "float", "text", "date") or k[0] == "row" and len(k[1]) == 1)]
+        if not alike or self.chance(0.5):
+            return create
+        a, b = self.pick(alike)
+        read = int if fields[a][0] == "int" else lambda v: v
+        pairs = [(read(r[a]), read(r[b])) for r in self.rows[create.table] if None not in (r[a], r[b])]
+        signs = {"!=": operator.ne} if fields[a][0] == "row" else SIGNS
+        fits = [sign for sign, holds in signs.items() if all(holds(x, y) for x, y in pairs)]
+        if not fits:
+            return create
+        return replace(create, checks=(*create.checks, (t.Compare(0, 0, self.pick(fits), name(a), name(b)), 0)))
+
+    def new_field(self, word, kind, details=(), optional=False, unique=False, default=None, checks=(), inverse=None, on_delete=None):
+        return t.NewField(word, 0, kind, details, 0, optional, unique, default, checks, inverse, 0, on_delete, 0)
+
+    def scalar_field(self, word):
+        usual = {"name": ["text"], "kind": ["enum"], "cost": ["int"], "size": ["int"], "order": ["int"], "day": ["date"],
+                 "flag": ["boolean"], "rate": ["float"], "price": ["decimal"]}
+        kind = self.pick(usual.get(word, []) * 3 + ["int", "text", "decimal", "float", "timestamp", "time", "bytes", "json", "date"])
+        details = {"decimal": (self.pick("0122234"), 0), "enum": self.pick([(("open", 0), ("paid", 0), ("done", 0)), (("b", 0), ("a", 0))])}.get(kind, ())
+        checks = ()
+        if kind == "int" and self.chance(0.2):
+            checks = ((t.Compare(0, 0, self.pick([">=", ">", "!="]), name(word), lit("number", "-4")), 0),)
+        default = self.starting_value(kind, details) if self.chance(0.2) else None
+        return self.new_field(word, kind, details, self.chance(0.4), kind in ("int", "text") and self.chance(0.08), default, checks)
+
+    def starting_value(self, kind, details):
+        """A literal for `default`. Not now(), because no two programs would agree on it."""
+        if kind == "enum":
+            return lit("text", self.pick(details)[0])
+        if kind == "float":
+            return lit("number", self.pick(["0.5", "2", "-1.50", "-0.0", "0"]))
+        value = self.value((kind, int(details[0]) if details else ()))
+        if kind in ("int", "decimal"):
+            huge = "." not in str(value) and abs(int(value)) >= 2**63       # A whole number in the text has to fit an int.
+            return lit("number", "7" if huge else str(value))
+        return lit("boolean", value) if kind == "boolean" else lit("text", json.dumps(value) if kind == "json" else value)
+
+    def some_rows(self, create):
+        table, found = self.model[create.table], []
+        # Seven links from one row to itself make 13,699 routes, which is too much work. Five make 325.
+        for _ in range(self.pick([0, 1, 2, 2, 3, 3, 4, 4, 5, 5, *([5, 5] if create.ends else [6, 7])])):
+            row = {"id": row_id(self.next_id)}
+            for f, kind in table.fields.items():
+                row[f] = self.value(kind, found, create.table, f in table.optional)
+                while f == "toll" and int(row[f]) < 0:
+                    row[f] = self.value(kind)
+                if row[f] is None and f not in table.optional:
+                    return found        # Nothing to point at.
+            if create.ends and self.chance(0.2) and table.fields["src"] == table.fields["dst"]:
+                row["dst"] = row["src"]
+            elif create.ends and found and not create.uniques and self.chance(0.3):     # The same two ends again.
+                old, swap = self.pick(found), table.fields["src"] == table.fields["dst"] and self.chance(0.5)
+                row["src"], row["dst"] = (old["dst"], old["src"]) if swap else (old["src"], old["dst"])
+            self.next_id += 1
+            found.append(row)
+        return found
+
+    def value(self, kind, found=(), own=None, optional=False):
+        word, details = kind
+        if optional and self.chance(0.35):
+            return None
+        if word == "row":
+            table = self.pick(details)
+            rows = found if table == own else self.rows.get(table, ())
+            if not rows:
+                return None
+            id = self.pick(rows)["id"]
+            if own in details and self.chance(0.15):
+                id = row_id(self.next_id)       # a row that points at itself
+                table = own
+            return {"table": table, "id": id} if len(details) > 1 else id
+        if word == "enum":
+            return self.pick(details)
+        if word == "decimal":
+            whole = self.pick([0, 0, 1, 15, 250, -5, 1000, 999]) if self.chance(0.97) else 2**96 - 1
+            digits = str(abs(whole)).rjust(details + 1, "0")
+            return ("-" if whole < 0 else "") + (f"{digits[:-details]}.{digits[-details:]}" if details else digits)
+        found = self.pick(RARE[word] if word in RARE and self.chance(self.rare) else VALUES[word])
+        return found if self.nul or word != "text" else found.replace("\0", "b")
+
+    # Expressions
+
+    def fields(self, table):
+        return [("id", ("id", (table,))), *self.model[table].fields.items()]
+
+    def paths(self, place, deep=True, plain=False):
+        """Every (tree, kind) that a dot or a bare name can read from here."""
+        found = []
+        if place.route:
+            rows = [(name(w), (("int", ()) if w == "hops" else ("row", x))) for w, x in place.route.items() if w not in ("nodes", "edges")]
+        elif place.table:
+            hidden = self.hidden(place.table)
+            rows = [(name(w), k) for w, k in self.fields(place.table) if w not in hidden]
+            if place.alias and not plain:
+                rows += [(dot(name(place.alias), w), k) for w, k in self.fields(place.table) if w not in hidden]
+        else:
+            rows = []
+        around, covered = place.outer, self.own(place)
+        while around and not plain:
+            if around.alias and around.table and around.alias not in covered:
+                rows += [(dot(name(around.alias), w), k) for w, k in self.fields(around.table) if w not in self.hidden(around.table)]
+                rows.append((name(around.alias), ("row", (around.table,))))
+            covered |= self.own(around)
+            around = around.outer
+        for tree, kind in rows:
+            found.append((tree, kind))
+            if deep and kind[0] == "row" and len(kind[1]) == 1:
+                found += [(dot(tree, w), k) for w, k in self.fields(kind[1][0]) if w not in self.hidden(kind[1][0])]
+        return found
+
+    def hidden(self, table):
+        ends = self.model[table].ends
+        return ends[:2] if ends and ends[2] else ()
+
+    def small(self, place):
+        """A small table to look in: its tree and the table its rows come from."""
+        def often(way, usual):      # Only a two-way link can lead to the same row twice, so go there more.
+            return usual if way[1] else usual * 6
+        found = [(name(x), x) for x in self.model]
+        bases = [(tree, kind[1][0]) for tree, kind in self.paths(place, deep=False) if kind[0] == "row" and len(kind[1]) == 1]
+        if place.table:
+            for w, way in self.model[place.table].ways.items():
+                found += [(name(w), self.rows_of(way, place.table))] * often(way, 4)
+        if place.route and "edges" in place.route:
+            found += [(name(w), place.route[w][0]) for w in ("nodes", "edges") if w in place.route] * 8
+        for tree, table in bases:
+            for w, way in self.model[table].ways.items():
+                found += [(dot(tree, w), self.rows_of(way, table))] * often(way, 2)
+        return self.pick(found)
+
+    def rows_of(self, way, owner):
+        return way[0] if way[1] else owner
+
+    def constant(self, kind):
+        """A literal or parameter that suits a type, and often matches a row."""
+        word, details = kind
+        value = None
+        if word not in ("id", "row"):
+            seen = [row[f] for table in self.model.values() for f, k in table.fields.items() if k == kind
+                    for row in self.rows[table.name] if row[f] is not None]
+            value = self.pick(seen) if seen and self.chance(0.75) else self.value(kind)
+        else:
+            rows = self.rows.get(details[0], ())
+            value = self.pick(rows)["id"] if rows else row_id(999)
+            value = value.upper() if self.chance(0.1) else value
+        if value is None:
+            return lit("text", row_id(999))
+        written = word in ("int", "decimal", "boolean", "float") and (word != "float" or value == round(value, 3) and abs(value) < 1e6)
+        if word == "json" or self.chance(0.25) or not written and word in ("int", "decimal", "float"):
+            return self.param(value)
+        if word == "boolean":
+            return lit("boolean", value)
+        if word in ("int", "decimal"):
+            return lit("number", str(value))
+        if word == "float":
+            return lit("number", self.pick([f"{value + 0.0:.2f}", str(int(value)) if value == int(value) else f"{value:.3f}"]))
+        return lit("text", value)
+
+    def param(self, value):
+        word = f"p{len(self.params) + 1}"
+        self.params[word] = value
+        return t.Param(0, 0, word)
+
+    def number(self, place, depth):
+        """An int or decimal."""
+        roll = self.rng.random()
+        paths = [tree for tree, kind in self.paths(place) if kind[0] in NUMBERS]
+        if depth <= 0 or roll < 0.45:
+            return self.pick(paths) if paths and self.chance(0.8) else lit("number", self.pick(["0", "1", "2", "-1", "1.5", "10", "0.25"]))
+        if roll < 0.7:
+            signs = self.pick(["+-", "+-", "*", "*/"])      # one level of signs, since brackets hold the rest
+            rest = tuple((self.pick(signs), self.number(place, depth - 1)) for _ in range(self.pick([1, 1, 2])))
+            return t.Arithmetic(0, 0, self.number(place, depth - 1), rest)
+        if roll < 0.75:
+            return t.Negative(0, 0, self.number(place, depth - 1))
+        return self.little_total(place, depth)
+
+    def little_total(self, place, depth, floats=False, rows=False):
+        """count, sum, min or max over a small table. `rows` asks for a count of its rows."""
+        source, table = self.small(place)
+        inner = Place(table, self.alias(table, place), place)
+        where = self.condition(inner, depth - 1) if self.chance(0.5) else None
+        fn = "count" if rows else self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
+        how, args = "", (t.Star(0, 0),)
+        if fn == "count":
+            if not rows and self.chance(0.6):
+                tree, kind = self.pick(self.paths(inner))
+                args, how = (tree,), "distinct" if kind[0] == "row" or kind[0] != "json" and self.chance(0.4) else ""
+            else:
+                how = "distinct" if self.chance(0.5) else ""        # each row once, or every match
+                if not where and not inner.alias:
+                    return t.Call(0, 0, "count", how, (source,), None)
+        else:
+            found = [x for x, k in self.paths(inner) if k[0] == "float"] if floats else []
+            arg = self.pick(found) if found else self.number(inner, depth - 1)
+            args, how = (arg,), self.how(fn, arg)
+        alias = inner.alias
+        return t.Call(0, 0, fn, how, args, t.Small(0, 0, source, alias, where))
+
+    def how(self, fn, arg):
+        """Adding up through a dot nearly always needs `all`."""
+        if fn not in ("sum", "avg"):
+            return ""
+        return "all" if self.chance(0.9 if any(isinstance(x, t.Dot) for x in nodes(arg)) else 0.2) else ""
+
+    def own(self, place):
+        """The names a row has itself, which beat any alias further out."""
+        if place.route:
+            return set(place.route)
+        return {"id", *self.model[place.table].fields, *self.model[place.table].ways} if place.table else set()
+
+    def alias(self, table, place):
+        taken, around = set(), place
+        while around:
+            taken.add(around.alias)
+            around = around.outer
+        free = [x for x in ("s", "u", "v", "w") if x not in taken]
+        if self.chance(0.1):            # A field further in can have the same name, and it wins.
+            mine = taken | self.own(Place(table, None))
+            free = [w for other in self.model.values() for w in other.fields if w not in mine] or free
+        return self.pick(free) if free and self.chance(0.4) else None
+
+    def condition(self, place, depth):
+        roll = self.rng.random()
+        paths = self.paths(place)
+        if depth > 0 and roll < 0.18:
+            return t.Logic(0, 0, self.pick(["and", "or"]), tuple(self.condition(place, depth - 1) for _ in range(self.pick([2, 2, 3]))))
+        if depth > 0 and roll < 0.27:
+            return t.Not(0, 0, self.condition(place, depth - 1))
+        if depth > 0 and roll < 0.45:
+            source, table = self.small(place)
+            inner = Place(table, self.alias(table, place), place)
+            where = self.condition(inner, depth - 1) if self.chance(0.75) else None
+            return t.Call(0, 0, "exists", "", (), t.Small(0, 0, source, inner.alias, where))
+        if depth > 0 and roll < 0.55:
+            left, right = self.number(place, depth - 1), self.number(place, depth - 1)
+            if self.plain(left, place) == self.plain(right, place):
+                right = lit("number", self.pick("0123"))
+            return t.Compare(0, 0, self.pick(["=", "!=", "<", "<=", ">", ">="]), left, right)
+        if not paths:
+            return lit("boolean", self.chance(0.7))
+        tree, kind = self.pick(paths)
+        if kind[0] == "boolean" and self.chance(0.6):
+            return tree
+        if roll < 0.65 or kind[0] == "json" or kind[0] == "row" and len(kind[1]) > 1:
+            return t.IsNull(0, 0, tree, self.chance(0.5))
+        sign = self.pick(["=", "="] + ["!=", "<", "<=", ">", ">="] * (kind[0] != "row") + ["!="])
+        plain = self.plain(tree, place)
+        same = [x for x, k in paths if k == kind and self.plain(x, place) != plain]
+        if same and self.chance(0.3):
+            right = self.pick(same)
+        elif kind[0] == "row" and self.chance(0.5):
+            right = self.only_one(kind[1][0], place)
+        else:
+            right = self.constant(kind)
+        return t.Compare(0, 0, sign, *((tree, right) if self.chance(0.85) else (right, tree)))
+
+    def plain(self, tree, place):
+        """`s.cost` as `cost`, because the two are the same thing."""
+        return write(tree).replace(f"{place.alias}.", "") if place.alias else write(tree)
+
+    def only_one(self, table, place):
+        """one(…) that usually finds exactly one row."""
+        rows = self.rows.get(table, ())
+        kinds = dict(self.fields(table))
+        hidden = self.hidden(table)
+        tests = []
+        for row in rows:
+            for w, kind in kinds.items():
+                if w not in hidden and kind[0] in ("id", "text", "int", "enum") and row.get(w) is not None and sum(r.get(w) == row[w] for r in rows) == 1:
+                    value = row[w]
+                    tests.append(t.Compare(0, 0, "=", name(w), self.param(value) if self.chance(0.3) else lit("number" if kind[0] == "int" else "text", str(value))))
+        where = self.pick(tests) if tests and self.chance(0.95) else self.condition(Place(table, None, place), 0)
+        return t.Call(0, 0, "one", "", (), t.Small(0, 0, name(table), None, where))
+
+    def any_value(self, place, depth):
+        """Something a column can show, with its kind if that's simple to say."""
+        roll = self.rng.random()
+        paths = [(x, k) for x, k in self.paths(place) if k[0] != "row"]
+        if depth > 0 and roll < 0.22:
+            return self.list(place, depth), None
+        if depth > 0 and roll < 0.42:
+            return self.number(place, depth), ("int", ())
+        if depth > 0 and roll < 0.5:
+            return self.condition(place, depth - 1), ("boolean", ())
+        if depth > 0 and roll < 0.54:
+            floats = [x for x, k in paths if k[0] == "float"]
+            if floats:
+                return t.Arithmetic(0, 0, self.pick(floats), ((self.pick("+-*/"), self.pick([*floats, lit("number", "2"), lit("number", "0.5")])),)), ("float", ())
+        if depth > 0 and roll < 0.6:
+            return self.little_total(place, depth, floats=True), None
+        if depth > 0 and roll < 0.64:
+            table = self.pick(self.model)
+            w, kind = self.pick([x for x in self.fields(table) if x[0] not in self.hidden(table) and x[1][0] != "row"])
+            return dot(self.only_one(table, place), w), kind
+        return self.pick(paths) if paths else (lit("number", "1"), ("int", ()))
+
+    def list(self, place, depth):
+        source, table = self.small(place)
+        inner = Place(table, self.alias(table, place), place)
+        how = "distinct" if self.chance(0.2) else ""
+        pool = [x for x, k in self.paths(inner) if k[0] != "row" and (not how or k[0] in ORDERED)]
+        args = tuple(self.pick(pool) if self.chance(0.85) or how else self.list(inner, depth - 1) if depth > 1 else self.number(inner, 0)
+                     for _ in range(self.pick([1, 1, 1, 2])))
+        order = ()
+        if self.chance(0.6):
+            keys = args if how else [x for x, k in self.paths(inner) if k[0] in ORDERED]
+            order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2])))
+        where = self.condition(inner, depth - 1) if self.chance(0.4) else None
+        return t.Call(0, 0, "list", how, args, t.Small(0, 0, source, inner.alias, where, order, *self.page(0.25)))
+
+    def page(self, likely):
+        def count(most):
+            n = self.rng.randrange(most)
+            return self.param(n) if self.chance(0.2) else lit("number", str(n))
+        return count(5) if self.chance(likely) else None, count(3) if self.chance(likely / 2) else None
+
+    # Statements
+
+    def request(self):
+        self.params = {}
+        if self.writes and self.chance(0.5):
+            found = tuple(self.change() for _ in range(self.pick([1, 1, 2, 3])))
+            return (*found, self.select()) if self.chance(0.6) else found
+        return (self.select(),)
+
+    def select(self):
+        source, place = self.source()
+        where = self.condition(place, 2) if self.chance(0.65) else None
+        roll = self.rng.random()
+        distinct, group, having = False, (), None
+        columns, unsorted, worked_out = [], [], []
+        if roll < 0.3:
+            keys = [(x, k) for x, k in self.paths(place) if k[0] in (*ORDERED, "row")]
+            if roll < 0.08:
+                key, *more = worked_out = self.group_key(place)
+                group = (key, *(x for x, k in self.rng.sample(keys, min(len(keys), self.pick([0, 0, 1]))) if k[0] != "row"))
+                columns += [self.pick(worked_out), *(x for x in (*more, *group[1:]) if self.chance(0.5))]
+            elif roll < 0.22 and keys:
+                group = tuple(x for x, _ in self.rng.sample(keys, min(len(keys), self.pick([1, 1, 2]))))
+                kinds = {x: k for x, k in keys}
+                for g in group:
+                    if kinds[g][0] != "row":
+                        columns.append(g)
+                    elif len(kinds[g][1]) == 1:
+                        w, k = self.pick([x for x in self.fields(kinds[g][1][0]) if x[1][0] != "row" and x[0] not in self.hidden(kinds[g][1][0])])
+                        columns.append(dot(g, w))
+                        unsorted += [columns[-1]] * (k[0] not in ORDERED)
+                    if self.chance(0.2) and kinds[g][0] in NUMBERS:
+                        columns.append(t.Arithmetic(0, 0, g, (("+", lit("number", "1")),)))
+            columns += [self.total(place) for _ in range(self.pick([1, 1, 2]))]
+            if group and self.chance(0.4) or self.chance(0.1):
+                left = next((x for x in (self.total(place) for _ in range(9)) if x.name not in ("min", "max")), None)
+                having = left and t.Compare(0, 0, self.pick([">", ">=", "!=", "<"]), left, lit("number", self.pick("0123")))
+        else:
+            made = [self.any_value(place, 2) for _ in range(self.pick([1, 2, 2, 3]))]
+            columns, unsorted = [x for x, _ in made], [x for x, k in made if not k or k[0] not in ORDERED]
+            if self.chance(0.2):
+                columns.append(self.little_total(place, 1, rows=True))
+            distinct = self.chance(0.15)
+            if distinct:
+                columns = [self.pick([x for x, k in self.paths(place) if k[0] in ORDERED] or [lit("number", "1")]) for _ in columns]
+        named, words = [], iter("abcdefgh")
+        for c in columns:
+            heading = c.name if isinstance(c, (t.Name, t.Dot)) else None
+            if heading is None or heading in [n.heading for n in named] or heading in t.RESERVED or self.chance(0.1):
+                heading = next(words)
+            named.append(t.Column(c, heading, 0))
+        order = ()
+        if self.chance(0.6):
+            keys = [name(c.heading) for c in named if c.value not in unsorted] * 2 + [c for c in columns if c not in unsorted]
+            if not (distinct or roll < 0.3):
+                keys += [x for x, k in self.paths(place) if k[0] in ORDERED]
+            headings = {c.heading for c in named}       # One of these inside a key would make it something else.
+            keys = [k for k in keys if k not in worked_out or not bare_names(k) & headings]
+            covered = {name(c.heading) for c in named if c.value in unsorted}   # A heading beats a field of the same name.
+            keys = [k for k in keys if k not in covered and any(isinstance(x, t.Name) for x in nodes(k))]    # Not by a constant.
+            order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2, 3]) if keys else 0))
+        return t.Select(0, 0, distinct, tuple(named), source, place.alias, 0, where, group, having, order, *self.page(0.25))
+
+    def group_key(self, place):
+        """An expression to group by, then others that hold it."""
+        while True:
+            if self.chance(0.3):
+                key = self.condition(place, 1)
+                more = [t.Not(0, 0, key)]
+            else:
+                key = self.number(place, 2)
+                more = [t.Arithmetic(0, 0, key, ((self.pick("+-*"), lit("number", self.pick("123"))),))]
+                if isinstance(key, t.Arithmetic):       # `a + b` can also start a longer sum, such as `a + b + 1`.
+                    sign = self.pick("+-" if key.rest[0][0] in "+-" else "*")
+                    extra = self.pick([lit("number", self.pick("123")), t.Call(0, 0, "count", "", (t.Star(0, 0),), None)])
+                    more = [replace(key, rest=(*key.rest, (sign, extra)))]
+            if any(isinstance(x, t.Name) for x in nodes(key)):
+                return key, *more
+
+    def total(self, place):
+        fn = self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
+        paths = self.paths(place)
+        if fn == "count":
+            tree, kind = self.pick([(t.Star(0, 0), ("star", ())), *paths])
+            how = "distinct" if kind[0] == "row" or kind[0] not in ("json", "star") and self.chance(0.5) else ""
+            return t.Call(0, 0, fn, how, (tree,), None)
+        if fn in ("min", "max"):
+            return t.Call(0, 0, fn, "", (self.pick([x for x, k in paths if k[0] in ORDERED]),), None)
+        arg = self.number(place, 1)
+        floats = [x for x, k in paths if k[0] == "float"]
+        if floats and self.chance(0.4):
+            arg = self.pick(floats)
+        return t.Call(0, 0, fn, self.how(fn, arg), (arg,), None)
+
+    def source(self):
+        links = [x for x in self.model.values() if x.ends]
+        if links and self.chance(0.4):
+            table = self.pick([x for x in links if self.rows[x.name] or self.chance(0.2)] or links)
+            start, end = table.fields[table.ends[0]][1], table.fields[table.ends[1]][1]
+            kinds = ["paths"] + (["paths", "reachable", "shortest"] if start == end else [])
+            if start == end and "toll" in table.fields:
+                kinds += ["cheapest"] * 2
+            kind = self.pick(kinds)
+            extra = name("toll") if kind == "cheapest" else lit("number", self.pick("1223") if start == end else "1") if kind == "paths" else None
+            route = {"start": start, "end": end, "hops": ()}
+            if kind != "reachable":
+                route |= {"edges": (table.name,), "first": (table.name,), "last": (table.name,)} | ({"nodes": start} if start == end else {})
+            return t.Source(0, 0, kind, table.name, 0, extra), Place(None, None, None, route)
+        both = [x for x, k in self.model.items() if any(not way[1] for way in k.ways.values())]    # Reached by a two-way link.
+        table = self.pick(both if both and self.chance(0.4) else [x for x in self.model if self.rows[x] or self.chance(0.2)] or self.model)
+        return t.Source(0, 0, "table", table, 0), Place(table, self.alias(table, None))
+
+    def change(self):
+        table = self.model[self.pick(self.model)]
+        place = Place(table.name, None)
+        action = self.pick(["insert", "update", "update", "delete"])
+        if action == "delete":
+            return t.Delete(0, 0, table.name, 0, self.chance(0.2), self.condition(place, 1))
+        fields = list(table.fields.items())
+        if action == "update":
+            sets = tuple((w, 0, self.fitting(k, place, w in table.optional)) for w, k in self.rng.sample(fields, min(len(fields), self.pick([1, 1, 2]))))
+            return t.Update(0, 0, table.name, 0, self.chance(0.2), sets, self.condition(place, 1))
+        sets = [(w, 0, self.fitting(k, Place(None, None), w in table.optional)) for w, k in fields
+                if w not in table.optional and w not in table.defaults and self.chance(0.97) or self.chance(0.4)]
+        id = row_id(self.pick([500, 501, 502, 503, 504, 505, 1]))
+        return t.Insert(0, 0, table.name, 0, (("id", 0, lit("text", id)), *sets))
+
+    def fitting(self, kind, place, optional):
+        """A value for a field, which might use the row it's in."""
+        word, details = kind
+        if optional and self.chance(0.2):
+            return lit("null", None)
+        if word == "row":
+            table = self.pick(details)
+            if len(details) == 1 and self.chance(0.3):
+                return self.constant(kind)
+            found = self.only_one(table, place)
+            return dot(found, "id") if self.chance(0.3) else found
+        same = [x for x, k in self.paths(place) if k == kind]
+        if word == "int" and self.chance(0.35):
+            return t.Arithmetic(0, 0, self.pick(same) if same else lit("number", "1"), ((self.pick("+-*"), self.pick(same) if same else lit("number", "2")),))
+        return self.pick(same) if same and self.chance(0.4) else self.constant(kind)
+
+    def spoil(self, request):
+        """Breaks a request in one small way, so refusals get tested too."""
+        names = [x for s in request for x in nodes(s) if isinstance(x, t.Name)]
+        if not names:
+            return request
+        old = self.pick(names)
+        new = self.pick([name("nothing"), lit("null", None), lit("text", "x"), lit("number", "1.5"), name("id"), dot(old, "id"),
+                         *[name(w) for table in self.model.values() for w in [*table.fields, *table.ways]],
+                         t.Call(0, 0, "sum", "", (old,), None), t.Call(0, 0, "count", "", (old,), None)])
+        return tuple(swap(s, old, new) for s in request)
+
+
+def nodes(tree):
+    """Every expression inside a tree."""
+    if isinstance(tree, t.Tree):
+        yield tree
+    if dataclasses.is_dataclass(tree):
+        for f in dataclasses.fields(tree):
+            yield from nodes(getattr(tree, f.name))
+    elif isinstance(tree, tuple):
+        for x in tree:
+            yield from nodes(x)
+
+
+def bare_names(tree):
+    """The names in a tree that a heading could stand in for, which leaves out functions and dots."""
+    if isinstance(tree, t.Name):
+        return {tree.name}
+    if isinstance(tree, (t.Call, t.Dot)):
+        return set()
+    if dataclasses.is_dataclass(tree):
+        return set().union(*(bare_names(getattr(tree, f.name)) for f in dataclasses.fields(tree)))
+    return set().union(*map(bare_names, tree)) if isinstance(tree, tuple) else set()
+
+
+def swap(tree, old, new):
+    if tree is old:
+        return new
+    if dataclasses.is_dataclass(tree):
+        return replace(tree, **{f.name: swap(getattr(tree, f.name), old, new) for f in dataclasses.fields(tree)})
+    return tuple(swap(x, old, new) for x in tree) if isinstance(tree, tuple) else tree
+
+
+# Checking one case
+
+class Different(Exception):
+    """Two answers that should be the same aren't."""
+
+
+@dataclass
+class Asked:
+    code: str | None
+    answer: object = None
+    changed: int = 0
+    dump: dict | None = None
+    blockers: list | None = None
+
+
+class Checks:
+    def __init__(self, against, keep=False, timeout=20, codes=None):
+        self.against, self.loaded, self.codes, self.known = against, None, codes or {}, known_codes()
+        self.engine = SQLite() if against == "sqlite" else Postgres(keep) if against == "postgres" else None
+        self.program = Program(against, timeout) if against and not self.engine else None
+
+    def close(self):
+        (self.engine or self.program or types.SimpleNamespace(close=lambda: None)).close()
+
+    def ask(self, case, text=None, rows=None):
+        db = Database(most_work=30_000)
+        db.open(case.schema, rows or case.rows)
+        before = db.dump()
+        try:
+            answer, changed = db.ask(text or case.text, case.params)
+        except Refused as error:
+            if db.dump() != before:
+                raise Different(f"It was refused with {error.code}, and the data still changed.") from None
+            return Asked(error.code, dump=before, blockers=error.blockers)
+        except Exception as error:      # Nothing a request says should ever get this far.
+            raise Different(f"The reference broke: {error!r}") from None
+        return Asked(None, answer, changed, db.dump())
+
+    def check(self, case):
+        """Runs every comparison. Gives what happened, for the counts, or raises Different."""
+        asked = self.ask(case)
+        self.shuffled(case, asked)
+        for s in case.request:
+            if isinstance(s, t.Select) and s.where:
+                self.split(case, s)
+        if self.program:
+            return self.compare_program(case, asked)
+        if self.engine:
+            return self.compare_sql(case, asked)
+        return "refused" if asked.code else "agreed"
+
+    def shuffled(self, case, asked):
+        """The order rows are stored in changes nothing that has a fixed order."""
+        rng = random.Random(len(case.text))
+        again = self.ask(case, rows={k: rng.sample(v, len(v)) for k, v in case.rows.items()})
+        if bool(asked.code) != bool(again.code):
+            raise Different(f"With its rows stored in another order it gives {again.code or 'an answer'}, not {asked.code or 'an answer'}.")
+        if asked.answer:
+            wrong = difference(columns(asked.answer), loose(asked.answer), reply(again.answer, 0))
+            if wrong:
+                raise Different(f"With its rows stored in another order the answer changes. {wrong}")
+        if saved(asked.dump, case.floats) != saved(again.dump, case.floats):
+            raise Different("With its rows stored in another order it saves something else.")
+
+    def split(self, case, s):
+        """where c, where not c, and where c is null split the rows exactly once."""
+        what = t.Column(name("id"), "id", 0) if s.source.kind == "table" else t.Column(name("hops"), "hops", 0)
+        base = t.Select(0, 0, False, (what,), s.source, s.alias, 0, None, (), None, (), None, None)
+        found = []
+        for where in (None, s.where, t.Not(0, 0, s.where), t.IsNull(0, 0, s.where, True)):
+            asked = self.ask(replace(case, request=(replace(base, where=where),)))
+            if asked.code:
+                return
+            found.append(Counter(row[0] for row in asked.answer.rows.first()))
+        if found[0] != found[1] + found[2] + found[3]:
+            raise Different(f"where, where not and where … is null should split the rows. All {found[0].total()} rows became "
+                            f"{found[1].total()}, {found[2].total()} and {found[3].total()}.")
+
+    def compare_program(self, case, asked):
+        try:
+            refused = self.program.open(case.schema, case.rows)
+            if refused:
+                raise Different(f"The program refused the data: {json.dumps(refused)}")
+            got = self.program.ask(case.text, case.params)
+            dump = self.program.dump()
+        except Trouble as error:
+            raise Different(str(error).splitlines()[0]) from None      # It starts again for the next case.
+        said = json.dumps(got, ensure_ascii=False)[:600]
+        error = got.get("error") if isinstance(got.get("error"), dict) else {}
+        code = str(error.get("code")) if "error" in got else None
+        code = self.codes.get(code, code)
+        if code == "not_built":
+            return "skipped because the program hasn't built it"
+        if code is not None and code not in self.known:
+            raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
+                            "with --codes.")
+        another = bool(code and asked.code and code != asked.code and not {code, asked.code} & STATIC)
+        if code != asked.code and not another:
+            raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
+        if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
+            raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
+        if saved(dump, case.floats) != saved(asked.dump, case.floats):
+            raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
+        if asked.code:
+            return "refused for another reason" if another else "refused"
+        if asked.answer is None and {"columns", "rows"} & set(got):
+            raise Different(f"The last statement was a change, and the program gave columns: {said}")
+        wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
+        if wrong:
+            raise Different(f"{wrong} The program gives {said}")
+        if type(got.get("changed")) is not int or got["changed"] != asked.changed:
+            raise Different(f"The reference changed {asked.changed} rows, and the program gives {said}")
+        return "agreed"
+
+    def compare_sql(self, case, asked):
+        if asked.code not in (None, "not_one"):
+            return "refused"
+        floats = [v for table in case.rows.values() for row in table for v in row.values() if isinstance(v, float)]
+        big = any(isinstance(row.get("toll"), str) for table in case.rows.values() for row in table)
+        model = tables_from(case.schema)
+        try:
+            query = translate(case.text, case.params, model, self.against,
+                              even_floats=all(v * 1024 == int(v * 1024) if abs(v) < 1e9 else False for v in floats), big_costs=big)
+        except Skip as why:
+            return f"skipped because {why}"
+        except Disagree as error:
+            if asked.code:
+                return "refused"
+            raise Different(str(error)) from None
+        try:
+            data = (case.schema, json.dumps(case.rows))
+            if data != self.loaded:
+                self.engine.forget(self.loaded)
+                self.loaded = data
+            self.engine.load(data, model, case.rows)
+            self.engine.begin()
+            return self.run_sql(case, asked, query)
+        except SqlError as error:
+            return self.sql_refused(str(error))
+        finally:
+            self.engine.end()
+
+    def run_sql(self, case, asked, query):
+        counts = [int(self.engine.run(sql)[0][0]) for sql in query.ones]
+        if asked.code:
+            if not query.late and counts and all(n == 1 for n in counts):
+                raise Different("The reference says a one(…) didn't find exactly one row, and SQL says each of them did.")
+            return "refused"
+        if any(n != 1 for n in counts):
+            raise Different(f"SQL says a one(…) finds {next(n for n in counts if n != 1)} rows, and the reference let it through.")
+        ours = tuple(str(k) for k in asked.answer.types)
+        if ours != query.types:
+            raise Different(f"The reference says the types are {', '.join(ours)}, and they should be {', '.join(query.types)}.")
+        rows = [[decode(k, v) for k, v in zip(ours, r)] for r in self.engine.run(query.sql)]
+        wrong = difference(columns(asked.answer), loose(asked.answer), {"columns": [list(c) for c in columns(asked.answer)], "rows": rows})
+        if not wrong:
+            wrong = self.ties_differ(case, query)
+        if wrong:
+            raise Different(f"{self.engine.name} gives another answer. Taking the reference's as expected: {wrong}\n"
+                            f"{self.engine.name} gives {json.dumps(rows, ensure_ascii=False)[:600]}")
+        return "agreed"
+
+    def ties_differ(self, case, query):
+        """Which rows tie, without the limit. Claiming a tie that isn't there would let any order pass."""
+        whole = self.ask(replace(case, request=(replace(case.request[0], limit=None, offset=None),)))
+        if whole.code:
+            return None
+        ours, theirs = [take for _, take in whole.answer.rows.groups], [int(n) for n, in self.engine.run(query.ties)]
+        return ours != theirs and f"Without its limit, the reference has ties of {ours} rows, and there should be {theirs}."
+
+    def sql_refused(self, why):
+        """SQL sometimes works out things Hemolith doesn't need, and then fails on them."""
+        for part, reason in {"integer overflow": "SQLite can't pass the end of an int on the way to a total",
+                             "out of range": "Postgres worked out something it didn't need, and it was too big",
+                             "division by zero": "Postgres worked out something it didn't need, and divided by zero",
+                             "more than one row returned": "Postgres looked up a one(…) it didn't need",
+                             "overflow": "the numbers are too big for numeric(80, 28)", "NUL": "Postgres can't hold a NUL",
+                             "can't hold": "Postgres can't hold a NUL", "\\u0000": "Postgres can't hold a NUL"}.items():
+            if part in why:
+                return f"skipped because {reason}"
+        raise Different(f"{self.engine.name} refused the SQL, so to_sql.py needs a look: {why}")
+
+
+def columns(answer):
+    return [(h, str(k)) for h, k in zip(answer.headings, answer.types)]
+
+
+def loose(answer):
+    """The reference's rows with their ties, ready to compare."""
+    def cell(value, kind):
+        if not isinstance(value, Ranked):
+            return to_json(value, kind)
+        one = len(kind.items) == 1
+        return Loose(tuple((tuple(cell(m, kind.items[0]) if one else [cell(v, k) for v, k in zip(m, kind.items)] for m in members), take)
+                           for members, take in value.groups))
+    return Loose(tuple((tuple([cell(v, k) for v, k in zip(row, answer.types)] for row in members), take)
+                       for members, take in answer.rows.groups))
+
+
+def show_answer(answer):
+    return json.dumps(reply(answer, 0), ensure_ascii=False)[:600] if answer else "no error"
+
+
+def in_the_way(blockers):
+    """The rows that block a delete, whatever order they and their names come in. Anything but a list matches nothing."""
+    blockers = [] if blockers is None else blockers
+    return sorted(repr(key("", b)) for b in blockers) if isinstance(blockers, list) else "not a list"
+
+
+def saved(dump, floats):
+    """What a dump holds, whatever order its rows come in. Only a float field can say 5 or 5.0."""
+    def one(table, row):
+        if not isinstance(row, dict):
+            return repr(key("", row))
+        return repr(sorted((name, key("float" if (table, name) in floats else "", value)) for name, value in row.items()))
+    return {name: sorted(one(name, row) for row in rows) if isinstance(rows, list) else rows for name, rows in dump.items()}
+
+
+# Making a failure smaller
+
+def smaller(tree, top=True):
+    """Trees with one thing cut out, or with an expression replaced by part of itself."""
+    if isinstance(tree, tuple):
+        parts = {dataclasses.is_dataclass(x) or type(x) for x in tree}
+        for i in range(len(tree) if len(parts) == 1 else 0):    # A pair such as a sign and its value stays whole.
+            yield tree[:i] + tree[i + 1:]
+        for i, x in enumerate(tree):
+            for y in smaller(x, False):
+                yield tree[:i] + (y,) + tree[i + 1:]
+    elif dataclasses.is_dataclass(tree):
+        if isinstance(tree, (t.Logic, t.Arithmetic, t.Not, t.Negative, t.Compare, t.IsNull, t.Call, t.Dot)):
+            for x in nodes(tree):
+                if x is not tree and not isinstance(x, (t.Small, t.Star)):
+                    yield x
+        if isinstance(tree, t.Logic) and len(tree.parts) < 2:
+            return
+        for f in dataclasses.fields(tree):
+            value = getattr(tree, f.name)
+            if f.name in ("where", "having", "limit", "offset", "alias", "default", "inverse", "on_delete") and value is not None \
+                    and not (f.name == "where" and isinstance(tree, (t.Update, t.Delete))):
+                yield replace(tree, **{f.name: None})
+            if f.name in ("distinct", "unique", "one") and value:
+                yield replace(tree, **{f.name: False})
+            if f.name != "details" and (isinstance(value, tuple) or dataclasses.is_dataclass(value)):
+                for y in smaller(value, False):
+                    yield replace(tree, **{f.name: y})
+
+
+def smaller_cases(case):
+    for request in smaller(case.request):
+        if request:
+            yield replace(case, request=request)
+    for i, table in enumerate(case.tables):
+        yield replace(case, tables=case.tables[:i] + case.tables[i + 1:], rows={k: v for k, v in case.rows.items() if k != table.table})
+    for name, rows in case.rows.items():
+        for i in range(len(rows)):
+            yield replace(case, rows=case.rows | {name: rows[:i] + rows[i + 1:]})
+    for i, table in enumerate(case.tables):
+        for new in smaller(table):
+            if not isinstance(new, t.Create) or not new.fields:
+                continue
+            kept = {f.name for f in new.fields} | {"id"}
+            rows = [{k: v for k, v in row.items() if k in kept} for row in case.rows[table.table]]
+            yield replace(case, tables=case.tables[:i] + (new,) + case.tables[i + 1:], rows=case.rows | {table.table: rows})
+    for name, rows in case.rows.items():
+        for i, row in enumerate(rows):
+            for f, v in row.items():
+                if f != "id" and v not in (None, 0, 1, "A"):
+                    for simple in (None, 0, 1, "A"):
+                        yield replace(case, rows=case.rows | {name: rows[:i] + [row | {f: simple}] + rows[i + 1:]})
+
+
+def size(case):
+    return len(case.text) + len(case.schema) + len(json.dumps(case.rows))
+
+
+def shrink(case, checks, seconds=20):
+    """Keeps cutting while the two answers still differ. Gives the smallest case it finds, and how they differ."""
+    def differs(c):
+        try:
+            checks.check(c)
+        except Different as error:
+            return str(error)
+        except (Refused, Trouble, ValueError, KeyError, IndexError, AssertionError):
+            return None     # The cut left something that isn't a request, or that the rows don't fit.
+    stop, why = time.monotonic() + seconds, differs(case)
+    improved = True
+    while improved and time.monotonic() < stop:
+        improved = False
+        for new in smaller_cases(case):
+            if time.monotonic() > stop:
+                break
+            if size(new) < size(case) and (found := differs(new)):
+                case, why, improved = new, found, True
+                break
+    return case, why
+
+
+def as_question(case, why, seed):
+    """A question ready to paste. Its `why:` is empty, so the runner refuses it until someone works out the answer."""
+    labels = {row["id"]: f"{name[0].lower()}{i}" for name, rows in case.rows.items() for i, row in enumerate(rows, 1)}
+
+    def said(v):
+        if isinstance(v, dict) and set(v) == {"table", "id"}:
+            v = v["id"]
+        if isinstance(v, list):
+            return [said(x) for x in v]
+        if not isinstance(v, str):
+            return v
+        return f"@{labels[v]}" if v in labels else f"@{v}" if v.startswith("@") else v
+    used = {x.name for x in nodes(case.request) if isinstance(x, t.Param)}
+    params = {k: said(v) for k, v in case.params.items() if k in used}
+    lines = [f"=== Found by generate.py with seed {seed}", *(f"# {line}" for line in why.splitlines()), "why:", "--- schema", case.schema, "--- rows"]
+    for name, rows in case.rows.items():
+        if rows:
+            fields = [k for k in rows[0] if k != "id"]
+            lines.append(" ".join(["table", name, *fields]))
+            lines += [f"{labels[r['id']]} {json.dumps([said(r[f]) for f in fields], ensure_ascii=False)}" for r in rows]
+    lines += ["--- ask", case.text]
+    if params:
+        lines += ["--- params", json.dumps(params, ensure_ascii=False)]
+    asked = Checks(None).ask(case)
+    lines.append("# What the reference says, which might be wrong")
+    if asked.code:
+        lines.append(f"--- refuse {asked.code}")
+    elif asked.answer:
+        found = reply(asked.answer, 0)
+        lines += ["--- answer", json.dumps(dict(found["columns"]), ensure_ascii=False)]
+        lines += [json.dumps([said(v) for v in row], ensure_ascii=False) for row in found["rows"]]
+    else:
+        lines.append(f"--- changed {asked.changed}")
+    if asked.changed:
+        lines += ["--- after", "# Fill in what changed."]
+    return "\n".join(lines)
+
+
+def read_back(case):
+    """Reading a request has to give the same tree it was written from."""
+    try:
+        again = replace(case, request=tuple(t.parse(case.text))).text
+    except Refused as error:
+        again = f"{error.code}: {error.message}"
+    if again != case.text:
+        raise Different(f"The request was read as something else: {again}")
+
+
+# Refusals that come from a request's names and types alone. One that wasn't broken on purpose shouldn't get them.
+STATIC = {"syntax", "too_deep", "unsupported", "unknown_table", "unknown_field", "unknown_function", "unknown_param", "duplicate_name",
+          "reserved_name", "type_mismatch", "use_is_null", "many_rows", "whole_row", "misplaced_total", "not_fixed", "having_needs_group",
+          "repeats", "distinct_total", "count_row", "distinct_order", "bad_sort", "same_both_sides", "needs_where", "bad_count", "bad_ends",
+          "bad_cost", "bad_rule", "id_fixed", "work_limit"}     # These tables are far too small to reach the limit.
+
+
+def could_repeat(case):
+    """Whether a sum or an average reads anything that isn't plainly a field of its own row."""
+    return any(isinstance(x, t.Call) and x.name in ("sum", "avg") and not x.how
+               and any(isinstance(y, (t.Dot, t.Call)) for a in x.args for y in nodes(a)) for x in nodes(case.request))
+
+
+def features(case):
+    """Which parts of the language a case uses."""
+    found = set()
+    for c in case.tables:
+        found |= {"a check between fields" for rule, _ in c.checks if isinstance(rule, t.Compare) and rule.left != name("toll")
+                  and isinstance(rule.left, t.Name)}
+        found |= {f"{f.type} default" for f in c.fields if f.default}
+    for s in case.request:
+        found.add(type(s).__name__.lower() + (" one" if getattr(s, "one", False) else ""))
+        for word in ("where", "group", "having", "order", "limit", "offset", "distinct", "alias"):
+            if getattr(s, word, None):
+                found.add(word)
+        if any(not isinstance(g, (t.Name, t.Dot)) for g in getattr(s, "group", ())):
+            found.add("group by an expression")
+        if isinstance(s, t.Select):
+            found.add(f"from {s.source.kind if s.source.kind != 'table' else 'a table'}")
+        for x in nodes(s):
+            if isinstance(x, t.Call):
+                found.add(f"{x.name}(… from …)" if x.small else f"{x.name}(…)")
+                if x.how:
+                    rows = x.small and isinstance(x.args[0], t.Star)
+                    found.add("count(distinct rows …)" if rows else f"{x.name}({x.how} …)")
+                if x.small and x.small.order:
+                    found.add("order by in a list")
+                if x.small and x.small.limit:
+                    found.add("limit in a list")
+            elif isinstance(x, t.Name) and x.name in ("nodes", "edges", "first", "last"):
+                found.add(x.name)
+            elif isinstance(x, (t.Param, t.Dot, t.IsNull, t.Not, t.Logic, t.Arithmetic, t.Negative)):
+                found.add({"Dot": "a dot", "IsNull": "is null", "Param": "$parameters"}.get(type(x).__name__, getattr(x, "word", type(x).__name__.lower())))
+    return found
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(description="Look for two answers that differ, using random cases.")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--count", type=int, default=1000, help="how many requests to make")
+    parser.add_argument("--against", metavar="WHAT", help="sqlite, postgres, or a command that runs a program. "
+                        "Without it, only the checks on the reference itself run.")
+    parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours")
+    parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
+    parser.add_argument("--keep", action="store_true", help="leave the Postgres container running")
+    parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")
+    parser.add_argument("--reference", metavar="FOLDER", help="use the copy of the reference in here")
+    options = parser.parse_args(args)
+    maker = Maker(options.seed, writes=options.against not in ("sqlite", "postgres"), nul=options.against != "postgres")
+    checks = Checks(options.against, options.keep, options.timeout, json.loads(Path(options.codes).read_text()) if options.codes else {})
+    outcomes, codes, used, empty, answers, found = Counter(), Counter(), Counter(), 0, 0, 0
+    if options.reference:
+        cap_memory()        # A mistake in it could try routes that never end.
+    try:
+        for n in range(options.count):
+            if n % 8 == 0:
+                tables, rows = maker.data()
+            request = maker.request()
+            spoilt = maker.chance(0.15)
+            if spoilt:
+                request = maker.spoil(request)
+            case = Case(tables, rows, request, maker.params)
+            used.update(features(case))
+            try:
+                if not spoilt:
+                    read_back(case)
+                asked = checks.ask(case)
+                if not spoilt and asked.code in STATIC and not (asked.code == "repeats" and could_repeat(case)):
+                    raise Different(f"The request follows every rule, and the reference refuses it with {asked.code}.")
+                codes[asked.code] += asked.code is not None
+                if asked.answer:
+                    answers += 1
+                    empty += not asked.answer.rows.groups
+                outcomes[checks.check(case)] += 1
+            except (Different, Trouble) as error:
+                found += 1
+                if options.quiet:
+                    print(f"Found: {error}")
+                    return 1
+                outcomes["differed"] += 1
+                case, why = shrink(case, checks)
+                print(as_question(case, why or str(error), options.seed) + "\n")
+                if found >= options.stop_after:
+                    break
+    except Different as error:      # The tables and rows themselves, so there's no question to print.
+        print(f"Found: {error}")
+        return 1
+    finally:
+        cap_memory(resource.RLIM_INFINITY)      # Docker needs more than the cap to tidy up.
+        try:
+            checks.close()
+        except Trouble as error:
+            found += 1
+            print(f"Found after the last request: {error}")
+    if options.quiet:
+        return 1 if found else 0
+    print(f"{outcomes.total()} requests, {outcomes['agreed']} agreed, {outcomes['differed']} differed, {outcomes['refused']} refused")
+    for why, count in outcomes.most_common():
+        if why.startswith(("skipped", "refused for")):
+            print(f"  {count} {why}")
+    print(f"{answers} gave rows or a total, and {empty} of those were empty")
+    print("Refused: " + ", ".join(f"{code} {count}" for code, count in codes.most_common() if count))
+    print("Used: " + ", ".join(f"{what} {count}" for what, count in used.most_common()))
+    return 1 if found or not outcomes["agreed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

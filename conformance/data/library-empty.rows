@@ -1,0 +1,10 @@
+# Rows from the language trial. Loans, reviews, payments, rides and friends.
+schema library
+table Member email name phone
+table Book isbn title genre
+table Loan ref member book fee returned days
+table Review code loan rating
+table Payment receipt member amount
+table Station code
+table Ride ticket origin destination minutes fare
+table Friend a b
