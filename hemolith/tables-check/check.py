@@ -188,6 +188,8 @@ def main():
         stories += SCRIPTS
     if options.stories is not None:
         stories = options.stories
+        if unknown := [name for name in stories if name not in STORIES and name not in SCRIPTS]:
+            parser.error("no such story: " + ", ".join(unknown))
     seeds = [*stories, *range(options.first_seed, options.first_seed + options.seeds)]
     with ProcessPoolExecutor(options.jobs) as pool:
         for seed, found, events, problem in pool.map(one, [(options, s) for s in seeds]):
