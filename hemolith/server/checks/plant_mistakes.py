@@ -2,10 +2,14 @@
 """Plants one mistake at a time in hemolith.server, hemolith.wire or hemolith.access and checks that something notices.
 
 Each mistake goes into its own copy of the workspace, so nothing here changes your files. Next to each is
-the check that has to notice: Blood's own tests, attack.py or answers.py. It fails if:
+the check that has to notice: Blood's own tests, attack.py or answers.py. It fails before it runs anything if:
 
-  - that check doesn't pass before anything is planted
-  - a mistake's code isn't there any more, or is there more than once
+  - the code of any mistake isn't there any more, or is there more than once, even one that --only leaves out
+  - a choice in --only isn't in any mistake's description
+
+After that, it fails if:
+
+  - a check doesn't pass before anything is planted
   - the broken code doesn't compile
   - the check doesn't notice
 
@@ -327,18 +331,29 @@ def check(folder, which):
     return code == 0, noticed, "" if code == 0 or noticed else f"{kind} broke: {said[-900:]}"
 
 
+def broken_code(folder, mistake):
+    """The mistake's file with its changes made, and why that couldn't be done if it couldn't."""
+    _, file, old, new, _ = mistake
+    path = folder / file
+    if not path.exists():
+        return "", f"there's no file {file}"
+    code = path.read_text()
+    # Some mistakes need more than one change, so those have a list of each. Each one is made in what the last one left.
+    for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
+        if code.count(before) != 1:
+            return "", f"this code is in {file} {code.count(before)} times, not once: {before.strip()}"
+        code = code.replace(before, after)
+    return code, ""
+
+
 def plant(base, number, mistake):
-    what, file, old, new, which = mistake
+    _, file, _, _, which = mistake
     folder = copy_workspace(base, f"mistake-{number}")
     try:
-        path = folder / file
-        code = path.read_text()
-        # Some mistakes need more than one change, so those have a list of each.
-        for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
-            if code.count(before) != 1:
-                return f"this code is there {code.count(before)} times: {before.strip()}", []
-            code = code.replace(before, after)
-        path.write_text(code)
+        code, trouble = broken_code(folder, mistake)
+        if trouble:
+            return trouble, []
+        (folder / file).write_text(code)
         passed, noticed, trouble = check(folder, which)
         if trouble:
             return trouble, []
@@ -352,7 +367,17 @@ def main():
     parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, with | between choices")
     parser.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
     a = parser.parse_args()
-    chosen = [m for m in MISTAKES if any(words in m[0] for words in a.only.split("|"))]
+    choices = a.only.split("|")
+    unknown = [words for words in choices if not any(words in m[0] for m in MISTAKES)]
+    # Every mistake, whatever --only says. Otherwise nobody hears about an old one until they pick it.
+    old = [(m[0], trouble) for m in MISTAKES if (trouble := broken_code(WORKSPACE, m)[1])]
+    for words in unknown:
+        print(f"PROBLEM no mistake has '{words}' in its description")
+    for what, trouble in old:
+        print(f"PROBLEM {what}\n        {trouble}")
+    if unknown or old:
+        sys.exit(f"\nNothing was run. {len(old)} of {len(MISTAKES)} mistakes don't match the code any more, and {len(unknown)} of {len(choices)} choices match nothing.")
+    chosen = [m for m in MISTAKES if any(words in m[0] for words in choices)]
     started = time.monotonic()
     problems = 0
     with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(a.at_once) as pool:
@@ -375,7 +400,7 @@ def main():
                 print("        by " + line)
             sys.stdout.flush()
     print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
-    return 1 if problems or not chosen else 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
