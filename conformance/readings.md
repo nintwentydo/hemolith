@@ -9,6 +9,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | Name | What the reference does |
 | --- | --- |
 | `whole-request-first` | Reads the whole request, then checks every name and type in it, then runs it. A mistake in the last statement beats a failure in the first. |
+| `any-one-error` | A request can break two rules at once. Any of them can be the one that's reported, but a mistake in its words, names or types beats a failure while it runs. The questions avoid it, so none depends on this. |
 | `plain-names` | A name is an ASCII letter or `_`, then letters, digits or `_`. |
 | `reserved` | These can't name a table, field, way back or alias: `select from where group having limit offset as and or not is null true false distinct all asc desc by one set unique check index between`. `order` can, because the worked examples have a field called `order`. |
 | `builtin-case` | Function, graph source and type names ignore case, like keywords. |
@@ -29,7 +30,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | `table-rules` | After the fields, or between them: `unique (a, b)`, `index (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. |
 | `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |
 | `row-id` | Every row has a field called `id`. You can read it, compare it, sort by it and set it in an insert. Nothing can change it. |
-| `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
+| `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
 | `ends-rules` | The two ends are different, required references, and each names one table. |
 | `two-way` | `between a and b inverse friends`. Both ends name the same table. `friends` gives the rows at the other end, once per link. |
 | `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. |

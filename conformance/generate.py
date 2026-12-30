@@ -900,14 +900,15 @@ class Checks:
         code = self.codes.get(code, code)
         if code == "not_built":
             return "skipped because the program hasn't built it"
-        if code != asked.code:
+        another = bool(code and asked.code and code != asked.code and not {code, asked.code} & STATIC)
+        if code != asked.code and not another:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
-        if in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
+        if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
         if saved(dump) != saved(asked.dump):
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
         if asked.code:
-            return "refused"
+            return "refused for another reason" if another else "refused"
         if asked.answer is None and "columns" in got:
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
@@ -1250,7 +1251,7 @@ def main(args=None):
         return 0
     print(f"{outcomes.total()} requests, {outcomes['agreed']} agreed, {outcomes['differed']} differed, {outcomes['refused']} refused")
     for why, count in outcomes.most_common():
-        if why.startswith("skipped"):
+        if why.startswith(("skipped", "refused for")):
             print(f"  {count} {why}")
     print(f"{answers} gave rows or a total, and {empty} of those were empty")
     print("Refused: " + ", ".join(f"{code} {count}" for code, count in codes.most_common() if count))

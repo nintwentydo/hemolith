@@ -325,6 +325,19 @@ class Noticing(unittest.TestCase):
             self.addCleanup(checks.close)
             self.assertEqual(bool(self.differs(checks, broken)), wrong)
 
+    def test_only_a_failure_while_running_can_have_another_code(self):
+        program = f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing"
+        for text, codes, wrong in [
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": "inexact"}, False),
+            ("select 1 / 0 as x from Shop", {"divide_by_zero": "unknown_field"}, True),
+            ("select nothing from Shop", {"unknown_field": "unknown_table"}, True),
+            ("select nothing from Shop", {"unknown_field": "inexact"}, True),
+        ]:
+            with self.subTest(text, codes=codes):
+                checks = Checks(program, codes=codes)
+                self.addCleanup(checks.close)
+                self.assertEqual(bool(self.differs(checks, case(text))), wrong)
+
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

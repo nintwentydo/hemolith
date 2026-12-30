@@ -28,6 +28,9 @@ class Readings(Case):
         self.refuses("unknown_field", "update Item set qty = 0 where true; select nothing from Item")
         self.refuses("syntax", "select nothing from Item; select number from Item limit")
 
+    def test_any_one_error(self):
+        self.refuses("unknown_field", "select 1 / 0 as a, nothing from Item", "select nothing, 1 / 0 as a from Item")
+
     def test_plain_names(self):
         self.table(None, "create table _a1 (_b int, B9 text)")
         self.table("syntax", "create table Café (n int)", "create table A (é int)", "create table 1a (n int)", "create table A (a-b int)")
