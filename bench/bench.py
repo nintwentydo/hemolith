@@ -813,7 +813,7 @@ def do(args, step, size, part=None):
     getattr(bench, step.replace("-", "_"))()
     path = os.path.join(bench.results, "steps.json")
     steps = read_json(path) if os.path.exists(path) else {}
-    if not part and (time.time() - began > 0.5 or step not in steps.get(size, {})):  # a step that was already done takes no time
+    if step != "report" and not part and (time.time() - began > 0.5 or step not in steps.get(size, {})):  # a step that was already done takes no time
         steps.setdefault(size, {})[step] = round(time.time() - began, 1)
         write_json(path, steps)
 
@@ -1342,7 +1342,7 @@ def render(folder, spec, now):
         if os.path.exists(clones):
             out += clone_table(read_json(clones))
         have = {(f["database"], f["workload"]) for f in files if not f.get("options") and not any("void" in x["notes"] for x in f["measurements"])}
-        gaps = [f"{d['label']}: {', '.join(w)}" for d in spec["databases"] if d["is_database"]
+        gaps = [f"{d['label']}: {', '.join(w) if len(w) < len(spec['workloads']) else 'everything'}" for d in spec["databases"] if d["is_database"]
                 if (w := [w for w in spec["workloads"] if (d["name"], w) not in have])]
         if gaps:
             out += ["**Not measured yet, or void:**", ""] + [f"- {g}" for g in gaps] + [""]

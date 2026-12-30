@@ -2,17 +2,18 @@
  "by_kind": {
   "delete_order": 150,
   "insert_order": 150,
-  "place_order": 150,
+  "place_order": 149,
   "update_order": 150
  },
  "calls": {
-  "fdatasync": 601
+  "fdatasync": 600
  },
- "commits": 600,
- "flushes": 601,
+ "commits": 599,
+ "flushes": 600,
  "ok": true,
  "settings": {
   "cache_size": "-8000",
+  "database file": "mapped, for random reads (MADV_RANDOM)",
   "foreign_keys": "1",
   "journal_mode": "wal",
   "mmap_size": "34359738368",

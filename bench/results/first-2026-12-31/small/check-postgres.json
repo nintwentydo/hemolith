@@ -10,5 +10,6 @@
   "  reachable_3: 2000 answers checked",
   "  shortest_route: 2000 answers checked",
   "every answer is right"
- ]
+ ],
+ "refused": 6
 }

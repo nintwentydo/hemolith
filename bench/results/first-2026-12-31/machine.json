@@ -2,10 +2,6 @@
  "client_cores": "28-31",
  "cores": 32,
  "file_system": "xfs",
- "flush_us": {
-  "p50": 4402,
-  "p95": 10894
- },
  "kernel": "6.12.122+deb13-amd64",
  "memory_cap_bytes": 3221225472,
  "memory_gb": 34,

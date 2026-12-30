@@ -1,16 +1,26 @@
 ## Read this first
 
-**These are first numbers from a crowded machine. Use them for rough size, not as targets yet.** Take the targets from a `final` run on a quiet machine.
+**These are first numbers from a busy machine. Use them for rough size, not as targets yet.** Take the targets from a `final` run on a quiet machine.
 
-- **Other work ran the whole time.** It used the same disk, and sometimes the cores we were timing on. Many rows are marked unsteady, and some
-  databases were measured at a worse moment than others. A gap of less than about double could be the machine.
-- **Freezes weren't watched for at first.** The first two rounds on the small data have no record of them, so an odd number there may be one.
-- **SQLite's `products_by_category` is about three times too slow here with 8 or 32 clients.** It was timed with the C library's own memory allocator,
-  which makes threads wait for each other. The driver has since switched to mimalloc. The three other questions we compared weren't affected.
-- **Some rows are void.** Neo4j's `customer_orders` and `products_by_category`, and Postgres's `products_by_category`, came from a planning mistake of
-  ours, since fixed: other writes had changed the data those questions expected. For Neo4j's `delete_order`, 11 writes failed while warming up and we
-  couldn't tell if they were saved. The counts say they weren't. We don't know the cause: leaving connections idle for four minutes didn't bring it back.
-- **The large numbers are rough.** Four workloads shared each server, and settling one pushed out what another had warmed up. `bench.py` now
-  gives each its own server on the large data, but these haven't been run again.
-- **Neo4j hasn't been timed on the large data.** Its answers there are all right.
-- **The large Postgres data** had its statistics gathered again and its spare log trimmed by hand after loading. The load step now does both.
+- **Other work ran the whole time,** on the same disk and sometimes on the cores we were timing on. Many rows are marked unsteady, and some databases
+  were measured at a worse moment than others. For reads, a gap of less than about double could be the machine.
+- **For writes, even a big gap can be the disk.** Nearly every write waits for it, and other programs were using it. One small flush took
+  anywhere from 0.8 to 7.5 ms. That time is above each write table, so compare it first.
+- **SQLite runs inside the client,** so its requests never leave the program. Requests to Postgres, Neo4j and Hemolith go to another program and
+  back. The two stand-ins show about what that costs.
+- **Each workload was warmed up first,** until requests stopped getting cheaper or 4 minutes had passed. A row says so if it might not have been long enough.
+
+**Not run yet:**
+
+- **`delete_order` and `mixed`** on small. They were still waiting for a turn when this page was made.
+- **Nothing on the large data has been timed.** It's loaded in all three databases, and every answer they gave was right.
+- **Postgres at `serializable`,** which is closer to what Hemolith will do.
+- **The `final` preset,** with five repeats of 10 seconds. These are three repeats of 3 seconds.
+- **Writing to a clone against writing to a full copy.** It only matters for the large data, where writes start from clones. On small, each write
+  workload started from a full copy.
+
+**About the client:** it changed after these were timed, but the part that sends and times requests didn't. The changes were to how saved rows are read
+back, when the disk's flush time is taken, and which mistakes `plant` makes.
+
+**About the times:** the steps were run in parts, side by side, on a busy machine, so there's no `steps.json` here. Loading the large data took SQLite
+12 minutes, Postgres 15 and Neo4j 33, with all three going at once.

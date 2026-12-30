@@ -2,14 +2,14 @@
  "by_kind": {
   "delete_order": 150,
   "insert_order": 150,
-  "place_order": 150,
+  "place_order": 149,
   "update_order": 150
  },
  "calls": {
-  "fdatasync": 603
+  "fdatasync": 600
  },
- "commits": 600,
- "flushes": 603,
+ "commits": 599,
+ "flushes": 600,
  "ok": true,
  "settings": {
   "data_checksums": "on",

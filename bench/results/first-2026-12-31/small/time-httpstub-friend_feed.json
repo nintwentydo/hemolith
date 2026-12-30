@@ -1,0 +1,365 @@
+{
+ "balance": null,
+ "client_cores": "28-31",
+ "data": "5de9fb5b244e",
+ "database": "httpstub",
+ "depends_on": {
+  "client_cores": "28-31",
+  "clients": "1,8,32",
+  "data": "5de9fb5b244e",
+  "image": "self",
+  "limit": 10,
+  "loading": null,
+  "options": [],
+  "preset": {
+   "repeats": 3,
+   "seconds": 3.0,
+   "settle": 240.0,
+   "warm": 1.0
+  },
+  "server_cores": "24-27",
+  "settings": null
+ },
+ "embedded": false,
+ "flush_us": null,
+ "is_database": false,
+ "isolation": "none",
+ "label": "HTTP and JSON only (not a database)",
+ "measurements": [
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19235264,
+   "clients": 1,
+   "database": "httpstub",
+   "errors": 0,
+   "notes": "",
+   "p50_us": 200.192,
+   "p95_us": 304.128,
+   "p99_us": 402.432,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 0.7413420247791597,
+     "client_cores_busy": 0.7065739217739614,
+     "frozen_seconds": 0,
+     "load_1min": 37.53,
+     "other_cores": 0,
+     "other_read_bytes": 12177408,
+     "other_write_bytes": 55011328,
+     "per_second": 4545.242843608641,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 13636,
+     "seconds": 3.000059726,
+     "server_cores": 0.5562939808520726,
+     "stolen_cores": 0.05665922957617885,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 0.7370720279756897,
+     "client_cores_busy": 0.7166307199930894,
+     "frozen_seconds": 0,
+     "load_1min": 35.33,
+     "other_cores": 0,
+     "other_read_bytes": 7540736,
+     "other_write_bytes": 22005760,
+     "per_second": 4962.315490500935,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 14887,
+     "seconds": 3.000010787,
+     "server_cores": 0.5498347532555524,
+     "stolen_cores": 0.049997492092495294,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 0.7398076843316946,
+     "client_cores_busy": 0.8232443304676448,
+     "frozen_seconds": 0,
+     "load_1min": 35.33,
+     "other_cores": 0.015702635685378552,
+     "other_read_bytes": 4382720,
+     "other_write_bytes": 24202752,
+     "per_second": 4680.401749687098,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 14042,
+     "seconds": 3.000169804,
+     "server_cores": 0.5510150951390322,
+     "stolen_cores": 0.07665837895041695,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 42565,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 85.93111860909568,
+     "per_second": 27133.360612998804,
+     "reads": 0,
+     "seconds": 8.716502293000001
+    },
+    {
+     "cpu_us": 67.41060290728991,
+     "per_second": 34839.33800134545,
+     "reads": 0,
+     "seconds": 9.00599776
+    },
+    {
+     "cpu_us": 73.32756749635085,
+     "per_second": 21552.35893178273,
+     "reads": 0,
+     "seconds": 13.382433028
+    },
+    {
+     "cpu_us": 69.16200857270312,
+     "per_second": 20584.178912362626,
+     "reads": 0,
+     "seconds": 15.028726738000001
+    },
+    {
+     "cpu_us": 71.33446823667448,
+     "per_second": 14175.381030558516,
+     "reads": 0,
+     "seconds": 20.201785009
+    }
+   ],
+   "slowest_us": 4366.034,
+   "started": "2026-12-30T18:57:11Z",
+   "timeouts": 0,
+   "workload": "friend_feed",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19235264,
+   "clients": 8,
+   "database": "httpstub",
+   "errors": 0,
+   "notes": "unsteady (130% spread)",
+   "p50_us": 193.024,
+   "p95_us": 494.592,
+   "p99_us": 993.28,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 2.8923704294949477,
+     "client_cores_busy": 2.7862156145802697,
+     "frozen_seconds": 0,
+     "load_1min": 33.94,
+     "other_cores": 0,
+     "other_read_bytes": 4833280,
+     "other_write_bytes": 994136064,
+     "per_second": 40723.94357301231,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 122181,
+     "seconds": 3.000225157,
+     "server_cores": 2.4553045181174733,
+     "stolen_cores": 0.05665749455486992,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 0.899291417168103,
+     "client_cores_busy": 0.9097653827280886,
+     "frozen_seconds": 0,
+     "load_1min": 32.26,
+     "other_cores": 0,
+     "other_read_bytes": 0,
+     "other_write_bytes": 605339648,
+     "per_second": 11239.317555636559,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 33725,
+     "seconds": 3.000627025,
+     "server_cores": 1.4823377233833053,
+     "stolen_cores": 0.05998453072931745,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 2.3987201545684993,
+     "client_cores_busy": 2.2965888513171464,
+     "frozen_seconds": 0,
+     "load_1min": 32.26,
+     "other_cores": 0,
+     "other_read_bytes": 573440,
+     "other_write_bytes": 456514560,
+     "per_second": 22702.345556753524,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 68204,
+     "seconds": 3.004271071,
+     "server_cores": 2.2548924501067122,
+     "stolen_cores": 0.10318007882729,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 224110,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 85.93111860909568,
+     "per_second": 27133.360612998804,
+     "reads": 0,
+     "seconds": 8.716502293000001
+    },
+    {
+     "cpu_us": 67.41060290728991,
+     "per_second": 34839.33800134545,
+     "reads": 0,
+     "seconds": 9.00599776
+    },
+    {
+     "cpu_us": 73.32756749635085,
+     "per_second": 21552.35893178273,
+     "reads": 0,
+     "seconds": 13.382433028
+    },
+    {
+     "cpu_us": 69.16200857270312,
+     "per_second": 20584.178912362626,
+     "reads": 0,
+     "seconds": 15.028726738000001
+    },
+    {
+     "cpu_us": 71.33446823667448,
+     "per_second": 14175.381030558516,
+     "reads": 0,
+     "seconds": 20.201785009
+    }
+   ],
+   "slowest_us": 2059288.83,
+   "started": "2026-12-30T18:57:21Z",
+   "timeouts": 0,
+   "workload": "friend_feed",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19235264,
+   "clients": 32,
+   "database": "httpstub",
+   "errors": 0,
+   "notes": "client was the limit; unsteady (85% spread)",
+   "p50_us": 600.064,
+   "p95_us": 1847.296,
+   "p99_us": 3645.44,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 3.2977346683209334,
+     "client_cores_busy": 3.3855394332554987,
+     "frozen_seconds": 0,
+     "load_1min": 32.56,
+     "other_cores": 0.06974077943728085,
+     "other_read_bytes": 94146560,
+     "other_write_bytes": 1367750144,
+     "per_second": 38181.54812839714,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 114568,
+     "seconds": 3.000611699,
+     "server_cores": 2.7105008576167835,
+     "stolen_cores": 0.10996338710380603,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 3.3890665363845485,
+     "client_cores_busy": 3.4193440615298427,
+     "frozen_seconds": 0,
+     "load_1min": 31.64,
+     "other_cores": 0,
+     "other_read_bytes": 49266688,
+     "other_write_bytes": 444816384,
+     "per_second": 42387.33130327001,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 127177,
+     "seconds": 3.000354023,
+     "server_cores": 2.7590124007194845,
+     "stolen_cores": 0.04999041025627561,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 0.80355110586099,
+     "client_cores_busy": 0.8161894702912514,
+     "frozen_seconds": 0,
+     "load_1min": 36.07,
+     "other_cores": 0,
+     "other_read_bytes": 7884800,
+     "other_write_bytes": 58212352,
+     "per_second": 10056.317043333489,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 99183,
+     "seconds": 9.862755875,
+     "server_cores": 3.71976678150164,
+     "stolen_cores": 0.013180699520226163,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 340928,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 85.93111860909568,
+     "per_second": 27133.360612998804,
+     "reads": 0,
+     "seconds": 8.716502293000001
+    },
+    {
+     "cpu_us": 67.41060290728991,
+     "per_second": 34839.33800134545,
+     "reads": 0,
+     "seconds": 9.00599776
+    },
+    {
+     "cpu_us": 73.32756749635085,
+     "per_second": 21552.35893178273,
+     "reads": 0,
+     "seconds": 13.382433028
+    },
+    {
+     "cpu_us": 69.16200857270312,
+     "per_second": 20584.178912362626,
+     "reads": 0,
+     "seconds": 15.028726738000001
+    },
+    {
+     "cpu_us": 71.33446823667448,
+     "per_second": 14175.381030558516,
+     "reads": 0,
+     "seconds": 20.201785009
+    }
+   ],
+   "slowest_us": 7582456.645,
+   "started": "2026-12-30T18:57:31Z",
+   "timeouts": 0,
+   "workload": "friend_feed",
+   "wrong": 0
+  }
+ ],
+ "memory": {
+  "cap": 3221225472,
+  "swap_cap": "0",
+  "used": 794005504
+ },
+ "options": [],
+ "preset": "first",
+ "server_cores": "24-27",
+ "settings": {
+  "saves writes": "no"
+ },
+ "size": "small",
+ "started_from": "a clone",
+ "workload": "friend_feed"
+}
