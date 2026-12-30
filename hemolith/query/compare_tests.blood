@@ -38,8 +38,8 @@ priv fn unescape(text: str) -> str {
 }
 
 /// Whether an accepted request is what the docs promise: no deeper than the limit, and the same after
-/// printing it and reading that back. Printing can take a very long one over the limit on length, so
-/// this doesn't check that.
+/// printing it and reading that back. Printing can take a very long one over the other limits, so this
+/// doesn't check those.
 priv fn holds_up(request: Request) -> bool {
     if real_depth(request) > MAX_DEPTH { return false }
     let .Some(back) = reread(request) else { return false }
@@ -51,7 +51,7 @@ priv fn holds_up(request: Request) -> bool {
 
 priv fn reread(request: Request) -> Option<Request> {
     let report = Report { problem: .None }
-    match try parse_text(print(request), false, mut report) {
+    match try parse_text(print(request), Limits { bytes: 0, tokens: MAX_STRUCTURE_TOKENS, structure_only: false }, mut report) {
         .Ok(back) => .Some(back),
         .Err(_) => .None,
     }
@@ -90,9 +90,9 @@ priv fn real_depth(r: Request) -> u64 {
             .And(parts) | .Or(parts) => deepest_of(depths, r.list(parts)),
             .Exists(rows) => rows_depth(depths, rows),
             .One { rows, .. } => rows_depth(depths, rows),
-            .CountRows { from, .. } => sorted_depth(r, depths, from),
-            .Total { value, from, .. } => std.num.max(depths[value.at.to_u64()], if from is .Some(rows) { sorted_depth(r, depths, rows) } else { 0 }),
-            .List { values, from, .. } => std.num.max(deepest_of(depths, r.list(values)), sorted_depth(r, depths, from)),
+            .CountRows { from, .. } => sorted_depth(r, depths, from.view()),
+            .Total { value, from, .. } => std.num.max(depths[value.at.to_u64()], if from is .Some(rows) { sorted_depth(r, depths, rows.view()) } else { 0 }),
+            .List { values, from, .. } => std.num.max(deepest_of(depths, r.list(values)), sorted_depth(r, depths, from.view())),
         }
         depths.push(depth)
         most = std.num.max(most, depth)
@@ -153,10 +153,10 @@ priv fn only_hemolith(tree: str) -> Option<str> {
 /// The trial could only do that with `count(* from a as b where c)`.
 priv fn counts_renamed(request: Request, query: str) -> bool {
     for i in 0..request.exprs.len() {
-        if !(request.exprs[i] is .CountRows { from, .. } && from.rows.alias.is_some()) { continue }
+        if !(request.exprs[i] is .CountRows { from, .. } && from.view().rows.alias.is_some()) { continue }
         let span = request.spans[i]
         let report = Report { problem: .None }
-        let tokens = try read_tokens(query[span.start.to_u64()..span.end.to_u64()], mut report)
+        let tokens = try read_tokens(query[span.start.to_u64()..span.end.to_u64()], ANY_REQUEST, mut report)
         if tokens is .Ok(found) && found[2].kind != .Star { return true }
     }
     false
@@ -542,7 +542,7 @@ priv fn good_requests() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { st
 
 priv fn tokens_of(text: str) -> Vec<Token> {
     let report = Report { problem: .None }
-    match try read_tokens(text, mut report) {
+    match try read_tokens(text, ANY_REQUEST, mut report) {
         .Ok(tokens) => tokens,
         .Err(_) => [],
     }

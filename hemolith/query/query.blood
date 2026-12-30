@@ -6,7 +6,7 @@
 /// [[Request]] is the tree and [[Error]] is everything that can go wrong.
 ///
 /// - `parse(print(tree))` is the same tree, for every tree `parse` can make. The one exception is a
-///   request so close to the longest that the spaces [[print]] puts in take it over.
+///   request so close to a limit that the spaces and words [[print]] puts in take it over.
 /// - No expression is deeper than [[MAX_DEPTH]], so code that reads a tree can recurse safely.
 /// - No text can stop the server. Whatever is wrong comes back as an [[Error]].
 ///
@@ -23,9 +23,19 @@ namespace hemolith.query
 /// The longest request in bytes: 256 KiB. Values belong in `$parameters`, which don't count.
 pub const MAX_TEXT_BYTES: u64 = 262_144
 
-/// The longest text that [[parse_structure]] reads, in bytes: 8 MiB. That's about 49,000 ordinary
-/// statements, which take about 150 MB of memory to read. The worst text we found takes 1.8 GB.
+/// The most tokens in a request. A token is a word, a value or a symbol such as `(`. Every part of the
+/// tree comes from a token of its own, so this limits how much memory a request can take, whatever it
+/// says. The most we found is 18 MB. Ordinary requests have about four bytes for each token, so they
+/// reach [[MAX_TEXT_BYTES]] first.
+pub const MAX_TOKENS: u64 = 100_000
+
+/// The longest text that [[parse_structure]] reads, in bytes: 8 MiB. That's about 44,000 ordinary
+/// statements, which take about 150 MB of memory to read.
 pub const MAX_STRUCTURE_BYTES: u64 = 8_388_608
+
+/// The most tokens that [[parse_structure]] reads. The most memory we found that takes is 230 MB.
+/// Ordinary structures have about five bytes for each token, so they reach [[MAX_STRUCTURE_BYTES]] first.
+pub const MAX_STRUCTURE_TOKENS: u64 = 2_000_000
 
 /// The most levels an expression can have. One field or value is one level. Each operator, call or
 /// `not` around it adds one. A run of `and` or a run of `or` is one level however long it is, and
@@ -55,43 +65,55 @@ pub const MAX_ERROR_TEXT_BYTES: u64 = 80
 /// ```blood
 /// let request = hemolith.query.parse(b"select name from Warehouse where name = $name")?
 /// ```
-pub fn parse(source: [u8]) -> Request fails { Error } { read_request(source, MAX_TEXT_BYTES, false)? }
+pub fn parse(source: [u8]) -> Request fails { Error } { read_request(source, ANY_REQUEST)? }
 
 /// Reads a whole structure, such as the one that `print` in the schema package writes. There can only be
 /// `create`, `alter` and `drop` in it, and it can be up to [[MAX_STRUCTURE_BYTES]] long. An empty text is
 /// the structure of an empty database, so it gives a request with no statements.
 ///
 /// It can take a lot more memory than [[parse]]. Only call it for someone who can change the structure.
-pub fn parse_structure(source: [u8]) -> Request fails { Error } { read_request(source, MAX_STRUCTURE_BYTES, true)? }
+pub fn parse_structure(source: [u8]) -> Request fails { Error } { read_request(source, WHOLE_STRUCTURE)? }
 
-priv fn read_request(source: [u8], most: u64, structure_only: bool) -> Request fails { Error } {
-    if source.len() > most { fail too_long(source, most) }
+/// How much a text can hold, and what.
+priv struct Limits {
+    bytes: u64,
+    tokens: u64,
+    /// Whether only `create`, `alter` and `drop` can be in it.
+    structure_only: bool,
+}
+
+priv const ANY_REQUEST: Limits = Limits { bytes: MAX_TEXT_BYTES, tokens: MAX_TOKENS, structure_only: false }
+priv const WHOLE_STRUCTURE: Limits = Limits { bytes: MAX_STRUCTURE_BYTES, tokens: MAX_STRUCTURE_TOKENS, structure_only: true }
+
+priv fn read_request(source: [u8], most: Limits) -> Request fails { Error } {
+    if source.len() > most.bytes { fail too_long(source, most) }
     let text = std.bytes.to_str(source) catch { std.Malformed { at } => fail bad_utf8(source, at) }
     let report = Report { problem: .None }
-    let result = try parse_text(text, structure_only, mut report)
+    let result = try parse_text(text, most, mut report)
     match move result {
         .Ok(request) => request,
-        .Err(_) => fail with_sure_correction(text, most, structure_only, explain(text, move report)),
+        .Err(_) => fail with_sure_correction(text, most, explain(text, move report)),
     }
 }
 
 /// Takes the correction away unless the whole request reads once it's in. This reads the request one
-/// more time and never again, because nothing asks what's wrong with the second one.
+/// more time and never again, because nothing asks what's wrong with the second one. A structure that's
+/// longer than an ordinary request isn't read again, because that would take a lot more memory.
 @cold
-priv fn with_sure_correction(source: str, most: u64, structure_only: bool, move found: Error) -> Error {
+priv fn with_sure_correction(source: str, most: Limits, move found: Error) -> Error {
     let .Some(fix) = found.correction else { return found }
     if fix.contains("...") { return found }
     let mended = "${source[..found.start]}$fix${source[found.end..]}"
     let report = Report { problem: .None }
-    let reads = mended.len() <= most && (try parse_text(mended, structure_only, mut report)) is .Ok(_)
+    let reads = mended.len() <= MAX_TEXT_BYTES && (try parse_text(mended, most, mut report)) is .Ok(_)
     if !reads { found.correction = .None }
     found
 }
 
-priv fn parse_text(source: str, structure_only: bool, mut report: Report) -> Request fails { Stop } {
-    let tokens = read_tokens(source, mut report)?
+priv fn parse_text(source: str, most: Limits, mut report: Report) -> Request fails { Stop } {
+    let tokens = read_tokens(source, most, mut report)?
     let request = request_with_room(tokens.len())
-    let parser = Parser { source, structure_only, tokens, at: 0, request, report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0, written: [] }
+    let parser = Parser { source, structure_only: most.structure_only, tokens, at: 0, request, report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0, written: [] }
     let result = try statements(mut parser)
     if result is .Err(_) {
         report.problem = parser.report.problem.take()

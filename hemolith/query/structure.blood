@@ -12,7 +12,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     if !at_kind(p, .Open) { fail table_needs_fields(mut p, own_name) }
     open_bracket(mut p, "")?
     let start = begin_structure(mut p)
-    let fields: Vec<Field> = Vec.with_capacity(8)
+    let fields: Vec<Field> = Vec.with_capacity(2)
     let rules: Vec<Rule> = []
     let checks: Vec<Rule> = []
     let ends: Option<Ends> = .None

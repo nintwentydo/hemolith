@@ -164,7 +164,8 @@ pub struct Rows {
     pub filter: Option<ExprId>,
 }
 
-/// [[Rows]] in an order, and perhaps only some of them.
+/// [[Rows]] in an order, and perhaps only some of them. It's boxed in an [[Expr]], because it's three
+/// times the size of anything else there and few expressions have one.
 @derive(Eq)
 pub struct SortedRows {
     pub rows: Rows,
@@ -199,14 +200,14 @@ pub enum Expr {
     /// `count(* from ...)`. `count(inspections where ...)` is the same thing. `distinct` counts
     /// each row once, and always comes with a filter, because `count(distinct inspections)` could
     /// also be a [[Expr.Total]].
-    CountRows { distinct: bool, from: SortedRows },
+    CountRows { distinct: bool, from: Box<SortedRows> },
     /// A total of one value per row, over `from` or else over the group or the whole answer.
     ///
     /// `count(inspections)` is one of these, with a field as its value. It means "how many aren't
     /// missing" for an ordinary field and "how many rows" for a small table, and only the database
     /// knows which one `inspections` is.
-    Total { of: TotalKind, repeats: Repeats, value: ExprId, from: Option<SortedRows> },
-    List { distinct: bool, values: ExprList, from: SortedRows },
+    Total { of: TotalKind, repeats: Repeats, value: ExprId, from: Option<Box<SortedRows>> },
+    List { distinct: bool, values: ExprList, from: Box<SortedRows> },
 }
 
 @derive(Copy, Eq)
