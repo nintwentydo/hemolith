@@ -1,0 +1,302 @@
+/// Talks to a Hemolith server. One [[Client]] can be shared by many threads.
+///
+/// ```blood
+/// let db = hemolith.client.Client.new(hemolith.client.Settings { user, password, database: "shop" })?
+/// defer hemolith.client.Client.close(move db)
+/// let found = db.read(hemolith.client.Ask { query: "select name from Customer" })?
+/// ```
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `client.blood` | reading, writing, and trying again |
+/// | `settings.blood` | where the server is, the password, and every limit |
+/// | `error.blood` | the three ways a request can fail |
+/// | `decide.blood` | what to do after each try |
+/// | `statements.blood` | whether a request only reads |
+/// | `attempt.blood` | one try, over one connection |
+/// | `rows.blood` | finding the rows in an answer while it arrives |
+/// | `reply.blood` | the head of a reply |
+/// | `socket.blood` | one connection, with a time limit on every wait |
+/// | `pool.blood` | open connections, kept for later |
+///
+/// **A write never happens twice.** Each one carries an ID, and every copy of it is the same, byte for byte.
+///
+/// **When a write might have happened, the error says so**, with [[Ending.Unknown]]. It never reads as a
+/// failure.
+///
+/// **Part of an answer never passes for all of it.**
+///
+/// **Nothing is encrypted.** So only an address on this machine works, unless the settings allow another.
+namespace hemolith.client
+
+/// One request.
+pub struct Ask {
+    /// It can hold several statements, with `;` between them. They all happen, or none do.
+    pub query: str,
+    /// Leave the `$` off their names.
+    pub parameters: Vec<hemolith.wire.Parameter> = [],
+    /// Another database than the one in the settings.
+    pub database: Option<str> = .None,
+    /// Only for sending a write again that ended in [[Ending.Unknown]]. Leave it out for a new write, and it
+    /// gets an ID of its own.
+    pub write_id: Option<std.Uuid> = .None,
+    /// How long the server may work on it, instead of the time in the settings.
+    pub time_limit_ms: Option<u64> = .None,
+    /// More rows than this is an error.
+    pub row_limit: Option<u64> = .None,
+}
+
+/// What a read found.
+pub struct Found {
+    pub answer: hemolith.wire.Answer,
+    /// How many times it was sent.
+    pub tries: u64,
+}
+
+/// A write that worked. It happened exactly once.
+pub struct Done {
+    pub answer: hemolith.wire.Answer,
+    pub write_id: std.Uuid,
+    pub tries: u64,
+}
+
+/// How [[Client.read_each]] ended, when it ended well.
+pub struct Last {
+    pub columns: Vec<hemolith.wire.Column>,
+    /// How many rows the app was given.
+    pub rows: u64,
+    /// Whether the app's function stopped it. There may have been more rows.
+    pub stopped: bool,
+    pub tries: u64,
+}
+
+/// One row, on loan. Copy what you want to keep.
+pub struct Row { priv columns: [hemolith.wire.Column], priv cells: [hemolith.wire.Cell] }
+
+pub fn Row.columns(r: Row) -> [hemolith.wire.Column] from { r } { r.columns }
+
+/// One for each column.
+pub fn Row.cells(r: Row) -> [hemolith.wire.Cell] from { r } { r.cells }
+
+/// Whether [[Client.read_each]] should go on.
+@derive(Copy, Eq, Show)
+pub enum Next { GoOn, Stop }
+
+/// A server, and who's asking. It's safe to share between threads. End it with [[Client.close]].
+pub struct Client {
+    priv settings: Settings,
+    priv place: Place,
+    /// The value of `Host`, and of `Authorization`.
+    priv host: str,
+    priv login: str,
+    /// The start of each try's own ID.
+    priv prefix: str,
+    priv sent: std.sync.Atomic<u64>,
+    priv idle: std.sync.Mutex<Vec<Link>>,
+}
+
+/// Checks the settings. It doesn't connect yet.
+pub fn Client.new(settings: Settings) -> Client needs { std.sys.Random } fails { Error } {
+    check_settings(settings)?
+    let place = find_place(settings)?
+    let host = match place {
+        .Ip(ip) => if ip.contains(":") { "[$ip]:${settings.port}" } else { "$ip:${settings.port}" },
+        .Name(name) => "$name:${settings.port}",
+    }
+    let random = std.sys.Random.bytes(8) catch { _ => fail no_randomness() }
+    Client {
+        login: basic(settings.user, settings.password), prefix: std.enc.hex_str(random), host, place,
+        settings: copy_settings(settings), sent: std.sync.Atomic.new(0u64), idle: std.sync.Mutex.new(Vec.new_linear<Link>()),
+    }
+}
+
+/// Closes the connections it kept.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { idle, .. } = move c
+    Vec.drain_with(move (std.sync.Mutex.into_inner(move idle))) { move link => close_link(move link) }
+}
+
+/// Runs a request that only reads, and gives the whole answer. Every statement has to start with `select`.
+///
+/// An answer over `most_answer_bytes` is an error. Use [[Client.read_each]] for one that big.
+pub fn Client.read(c: Client, ask: Ask) -> Found needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let work = prepare_read(c, ask)?
+    let answer: Option<hemolith.wire.Answer> = .None
+    let tries = try_until_done(c, work) { until, id => try_whole(c, work, id, until, mut answer) }?
+    let .Some(answer) = answer else { fail no_answer_kept() }
+    Found { answer, tries }
+}
+
+/// Runs a request that only reads, and gives `each` one row at a time. It never holds more than a piece of
+/// the answer and its longest row, so an answer of any size works.
+///
+/// **The rows count for nothing unless this returns.** If it fails, some rows may have been given already,
+/// and `rows_before` says how many. It only tries again while there are none.
+pub fn Client.read_each(c: Client, ask: Ask, each: |Row| -> Next) -> Last
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let work = prepare_read(c, ask)?
+    let given: u64 = 0
+    let stopped = false
+    let columns: Vec<hemolith.wire.Column> = []
+    let ended = try try_until_done(c, work) { until, id =>
+        try_rows(c, work, id, until, mut given, mut stopped, mut columns) { row => each(row) }
+    }
+    match move ended {
+        .Ok(tries) => Last { columns, rows: given, stopped, tries },
+        .Err(e) => {
+            if given > 0 {
+                e.rows_before = given
+                e.message = "${e.message} The $given rows that came before this count for nothing."
+            }
+            fail e
+        },
+    }
+}
+
+/// Runs a request that changes rows. **It happens once**, however often it has to be sent.
+pub fn Client.write(c: Client, ask: Ask) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    write_to(c, ask, "/query")?
+}
+
+/// Runs a request that changes the structure of the database, which can have far more text than
+/// [[Client.write]] allows. Like any write, it happens once.
+pub fn Client.change_structure(c: Client, ask: Ask) -> Done
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    write_to(c, ask, "/structure")?
+}
+
+priv fn write_to(c: Client, ask: Ask, path: str) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    // Without an ID it couldn't be sent again safely, so there's no way to send one without.
+    let id = match ask.write_id {
+        .Some(id) => id,
+        .None => std.Uuid.v7() catch { _ => fail no_randomness() },
+    }
+    let work = prepare(c, ask, path, .Some(id))?
+    let answer: Option<hemolith.wire.Answer> = .None
+    let tries = try_until_done(c, work) { until, try_id => try_whole(c, work, try_id, until, mut answer) }?
+    let .Some(answer) = answer else { fail no_answer_kept() }
+    Done { answer, write_id: id, tries }
+}
+
+// --- Getting ready ------------------------------------------------------------------------------------
+
+/// A request as bytes. It's built once, and every try sends the same bytes but for the last header.
+priv struct Work {
+    /// Up to the value of `Hemolith-Request`, which is each try's own.
+    priv head: std.bytes.Bytes,
+    priv body: std.bytes.Bytes,
+    priv write_id: Option<std.Uuid>,
+    priv id_was_given: bool,
+    /// How long to wait for a reply once it's sent.
+    priv reply_ms: u64,
+}
+
+priv fn prepare_read(c: Client, ask: Ask) -> Work fails { Error } {
+    if !only_reads(ask.query) {
+        fail refuse("not_a_read", "This request doesn't only read, so nothing was sent. Every statement has to start with select. Use write for anything else.")
+    }
+    if ask.write_id.is_some() { fail refuse("not_a_read", "A read has no write ID, so nothing was sent. Use write to send a write again.") }
+    prepare(c, ask, "/query", .None)?
+}
+
+priv fn prepare(c: Client, ask: Ask, path: str, write_id: Option<std.Uuid>) -> Work fails { Error } {
+    let limit = ask.time_limit_ms ?? c.settings.time_limit_ms
+    let body = std.bytes.Bytes.with_capacity(ask.query.len() + 256)
+    let request = hemolith.wire.Request {
+        database: ask.database.clone() ?? c.settings.database.clone(), query: ask.query.clone(), parameters: ask.parameters.clone(),
+        write_id, time_limit_ms: .Some(limit), row_limit: ask.row_limit,
+    }
+    hemolith.wire.push_request(mut body, request) catch { e => fail not_sent(e, ask.write_id) }
+    let head = std.bytes.Bytes.with_capacity(512)
+    head.push_str("POST $path HTTP/1.1\r\nHost: ${c.host}\r\nAuthorization: ${c.login}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nHemolith-Request: ")
+    Work { head, body, write_id, id_was_given: ask.write_id.is_some(), reply_ms: std.num.min(limit, LONGEST_MS) + c.settings.extra_wait_ms }
+}
+
+/// The library couldn't write the request, so nothing was sent. If the app gave the ID of an earlier write,
+/// that one still may have happened.
+priv fn not_sent(e: hemolith.wire.Error, given: Option<std.Uuid>) -> Error {
+    if given.is_none() || e.code == "bad_write_id" { return refuse(e.code, "${e.message} Nothing was sent.") }
+    Error {
+        ending: .Unknown, code: e.code.clone(), write_id: given,
+        message: "${e.message} So this wasn't sent, and it isn't known whether the earlier write with this ID happened.",
+    }
+}
+
+priv fn copy_settings(s: Settings) -> Settings { Settings { user: s.user.clone(), password: Password.new(s.password.text), database: s.database.clone(), address: s.address.clone(), ..s } }
+
+priv fn no_randomness() -> Error { refuse("no_randomness", "This machine didn't give any random numbers, so nothing was sent. Try again.") }
+
+/// It can't happen: a try that worked always has an answer.
+priv fn no_answer_kept() -> Error { Error { ending: .Unknown, code: "broken_client", message: "The answer arrived and was lost. That's a mistake in Hemolith's library." } }
+
+// --- Trying again -------------------------------------------------------------------------------------
+
+/// What came of one try.
+priv struct Came {
+    priv outcome: Outcome,
+    priv trouble: Trouble,
+    /// What the server said, for a refusal.
+    priv refusal: Option<hemolith.wire.Error> = .None,
+    priv retry_after_ms: Option<u64> = .None,
+    /// Whether a kept connection turned out to be dead. The next try can start at once.
+    priv was_stale: bool = false,
+}
+
+/// Calls `once` until the request is done, and gives back how many tries it took. `once` gets the time to
+/// stop at and an ID for the try.
+priv fn try_until_done(c: Client, work: Work, once: |u64, str| -> Came) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = c.settings
+    // At least one whole try has to fit.
+    let total_ms = std.num.max(s.total_ms, work.reply_ms)
+    let until = std.sys.Clock.now() + total_ms * MS
+    let story = new_story(work.write_id.is_some(), work.id_was_given, s.tries)
+    let refused: Option<Came> = .None
+    let tries: u64 = 0
+    loop {
+        let id = "${c.prefix}-${c.sent.fetch_add(1, .Relaxed)}"
+        let came = once(until, id)
+        tries += 1
+        let ending = match next_step(mut story, came.outcome) {
+            .Worked => return tries,
+            .Stop(ending) => ending,
+            .Again { or_else } => {
+                let wait = if came.was_stale && tries == 1 { 0 } else { wait_ms(tries, s.first_wait_ms, s.longest_wait_ms, came.retry_after_ms, random_number()) }
+                // A try needs some time. One that's cut off straight away could only make a write less certain.
+                let least = wait.saturating_add(std.num.min(total_ms / 10, 1_000u64)).saturating_mul(MS)
+                if std.sys.Clock.now().saturating_add(least) < until {
+                    if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait.to_i64())) }
+                    if came.refusal.is_some() { refused = .Some(came) }
+                    continue
+                }
+                or_else
+            },
+        }
+        // A request that was refused, and then couldn't connect, was refused.
+        let shown = if ending is .Refused && came.refusal.is_none() { move refused ?? move came } else { move came }
+        fail final_error(ending, move shown, work, tries)
+    }
+}
+
+priv fn random_number() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) ?? []
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    n
+}
+
+priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> Error {
+    let Came { trouble, refusal, .. } = move came
+    let (code, said) = match refusal { .Some(e) => (e.code.clone(), e.message.clone()), .None => (trouble.code.clone(), trouble.message.clone()) }
+    let message = if ending is .Unknown { unknown_message(code, said, work.write_id) } else { said }
+    if tries > 1 { message.push(" It was tried $tries times.") }
+    Error { ending, code, message, refusal, write_id: work.write_id, tries }
+}
+
+priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>) -> str {
+    let start = "This write may or may not have happened. $said"
+    // Sending these again gets the same reply, and the server's own words say what to do.
+    if !is_certain(200, code) { return start }
+    let .Some(id) = write_id else { return start }
+    "$start To find out, send exactly the same write again with the write ID ${id.text()}, within a day. It still only happens once."
+}
