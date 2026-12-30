@@ -267,8 +267,8 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         r?
     }
 
-    fn highest(table: u32) -> Option<u64> {
-        if !is_ours { return .None }
+    fn highest(table: u32) -> Option<u64> fails { ReadError } {
+        if !is_ours { fail mem_busy() }
         std.sync.Shared.with_mutex(store.state) { mut s => mem_highest(s, table) }
     }
 
@@ -297,11 +297,13 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         r?
     }
 
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) fails { ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
         let seen = mem_look(cutoff)
         let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_delete(mut s, table, numbers, most, seen) }
-        cleared.append_copy(r?)
+        let done = r?
+        cleared.append_copy(done.cleared)
+        done.removed
     }
 
     fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } {

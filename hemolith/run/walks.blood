@@ -24,10 +24,12 @@ priv struct RouteBatch {
     priv walk_bytes: u64,
     /// How many links that lead nowhere it read for the routes in hand.
     priv skipped: u64,
+    /// The highest number of the rows it goes between, if that's known.
+    priv highest: Option<u64>,
 }
 
 priv fn new_route_batch() -> RouteBatch {
-    RouteBatch { skipped: 0, walk_most: 0, walk_bytes: 0, walk: [], more: false, count: 0, current: 0, starts: [], ends: [], hops: [], links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
+    RouteBatch { skipped: 0, highest: .None, walk_most: 0, walk_bytes: 0, walk: [], more: false, count: 0, current: 0, starts: [], ends: [], hops: [], links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
 }
 
 priv fn clear_routes(mut b: RouteBatch) {
@@ -61,6 +63,7 @@ priv fn start_routes(p: Plan, mut r: Runner, found: Routes) needs { Rows, std.sy
     let ends = pinned(p, mut r, found.ends)?
     // The walk counts them itself from here.
     r.other_bytes = held
+    r.routes.highest = if found.start.table == found.end.table { Rows.highest(found.start.table) catch { e => fail read_failed(mut r, e) } } else { .None }
     r.routes.more = true
     r.routes.room = FIRST_ROWS
     let limits = hemolith.graph.Limits { work: r.work_left, memory: r.memory.saturating_sub(bytes_held(r)) }
@@ -119,8 +122,9 @@ priv fn work_of(b: RouteBatch) -> u64 { if b.walk.is_empty() { 0 } else { b.walk
 priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.Error } {
     let count = ReadCount { reads: std.cell.Cell.new(0u64), skipped: std.cell.Cell.new(0u64), most_skipped: work_of(b) }
     let room = b.room
+    let highest = b.highest
     b.room = std.num.min(room * 4, MOST_ROWS)
-    provide { hemolith.graph.Links.FromRows(found, cost, cutoff, changed, count) } {
+    provide { hemolith.graph.Links.FromRows(found, cost, cutoff, changed, count, highest) } {
         while b.count < room {
             if !b.walk[0].next()? {
                 b.more = false
@@ -186,10 +190,10 @@ priv struct ReadCount {
 
 /// The links of a walk, read through [[Rows]]. A walk can read a lot before it finds its next route, so
 /// this sees whether the request has to give up as well.
-priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool, count: view ReadCount): hemolith.graph.Links needs { Rows, std.sys.Clock } {
+priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool, count: view ReadCount, highest: Option<u64>): hemolith.graph.Links needs { Rows, std.sys.Clock } {
     fn both_ways() -> bool { found.both_ways }
 
-    fn highest_row() -> Option<u64> { if found.start.table == found.end.table { Rows.highest(found.start.table) } else { .None } }
+    fn highest_row() -> Option<u64> { highest }
 
     fn links(row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool fails { hemolith.graph.SourceError } {
         read_links(found, cost, cutoff, changed, count, row, way, after, mut batch)?

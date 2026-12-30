@@ -223,9 +223,9 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     check_one(mut r, s.one, numbers.len(), "delete", table_name(schema, s.table), s.at)?
     if numbers.is_empty() { return 0 }
     let cleared: Vec<RowAt> = []
-    Changes.delete(s.table, numbers, r.work_left, r.cutoff, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    let removed = Changes.delete(s.table, numbers, r.work_left, r.cutoff, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
     let_go(mut r, numbers.len() * 8)
-    spend(mut r, numbers.len() + cleared.len())?
+    spend(mut r, removed.saturating_add(cleared.len()))?
     mark_changed(mut r)
     check_cleared(p, mut r, s, cleared)?
     numbers.len()

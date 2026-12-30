@@ -368,6 +368,23 @@ test "going past something costs work and time, even if nothing reads it" {
     }
 }
 
+test "a delete pays for every row that goes or loses a reference because of it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for rule in ["cascade", "set null"] {
+            let store = store_with("create table Owner (n int unique); create table Pet (owner references Owner optional on delete $rule)")?
+            defer MemoryStore.release(move store)
+            let fill: Vec<str> = ["insert into Owner set n = 0; insert into Owner set n = 1"]
+            for i in 0..400u64 { fill.push("insert into Pet set owner = one(Owner where n = ${i % 2})") }
+            assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 402 "
+            // Each of these takes 200 pets with it, so there's enough for one of them and not for both.
+            let limits = PLENTY
+            limits.work = 300
+            assert limited(store, "delete from Owner where n = 0; delete from Owner where n = 1", limits) == "work_limit"
+            assert limited(store, "delete from Owner where n = 0", limits) == "changed 1 "
+        }
+    }
+}
+
 test "what's put aside for a refusal that nobody sees gives back its memory" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (g int); create table S (n int, words text)")?

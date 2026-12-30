@@ -200,7 +200,7 @@ test "two copies of one write get the same reply, whatever order their steps com
                     if who == 2 {
                         begin_now()?
                         let cleared: Vec<RowAt> = []
-                        Changes.delete(t, [in_the_way.number], 1, Cutoff {}, mut cleared)?
+                        let _ = Changes.delete(t, [in_the_way.number], 1, Cutoff {}, mut cleared)?
                         Changes.finish(.None, Cutoff {})?
                         is_there = false
                     } else {
@@ -222,7 +222,7 @@ test "two copies of one write get the same reply, whatever order their steps com
                 }
                 begin_now()?
                 let cleared: Vec<RowAt> = []
-                Changes.delete(t, [rows.number(i) for i in 0..rows.len()], 10, Cutoff {}, mut cleared)?
+                let _ = Changes.delete(t, [rows.number(i) for i in 0..rows.len()], 10, Cutoff {}, mut cleared)?
                 Changes.finish(.None, Cutoff {})?
             }
             // On to the next order: the last choice that has another option.
