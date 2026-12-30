@@ -337,6 +337,10 @@ def long_answer(end):
 
 NO_END, FAILED = long_answer(b'],"changed":0}'), long_answer(b'],"error":{"code":"broke","message":"It broke.","settled":false,"maybe_done":false}}')
 SIZED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 65600\r\n\r\n"
+FIRST_ROW = b'{"columns":[{"name":"n","type":"int"}],"rows":[[1]'
+SLOW_ROWS = b'{"columns":[{"name":"t","type":"text"}],"rows":[' + b",".join([b'["%s"]' % (b"a" * 7000)] * 11) + b'],"changed":0,"complete":true}'
+SIZED_SLOW = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(SLOW_ROWS)
+LONG_TYPE = b'"list(' + b", ".join([b"text"] * 60) + b', newtype)"'
 OK, OK_ROWS, FULL = reply(DONE), reply(ROWS), error(False, False, "too_many_connections")
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
 
@@ -373,6 +377,7 @@ CASES = [
     ("a reply with no name", Server(OK, raw(nameless(200, NINE)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal with no name on a used connection", Server(OK, raw(nameless(400, SETTLED)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal of a read with no name on a new connection", Server(raw(nameless(400, BAD_LOGIN))), [read()], [], ends("refused", "bad_login", 1)),
+    ("a refusal of a read with no name on a used connection", Server(OK, raw(nameless(400, SETTLED)), OK_ROWS), [write(), read()], [], both(ends("worked"), connections(2))),
     # Something in between can answer with an old one, on any connection. So for a write it's never the last word.
     ("a refusal of a write with no name on a new connection", Server(raw(nameless(400, BAD_LOGIN))), [write()], [ONE], both(ends("unknown", "wrong_reply"), says("bad_login"))),
     ("a refusal of a write with no name, then the answer", Server(raw(nameless(409, SETTLED)), OK), [write()], [], both(ends("worked", tries=2), connections(2), same_bytes)),
@@ -413,7 +418,8 @@ CASES = [
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 10))),
     ("a kept connection that dies", Server(OK, hang_up, OK), [write(), write()], ["first_wait_ms=20000", "longest_wait_ms=20000"], both(ends("worked"), gap(0, 9, 1))),
     ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000", "time_limit_ms=200", "tries=1000"], both(ends("unknown", "no_reply_in_time"), within(0.7, 15))),
-    ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.4, 15))),
+    # The time to reply is up after 5.2 seconds. A reply that's still coming is only stopped after 10.2.
+    ("one byte at a time", Server(drip), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=5000"], both(ends("unknown", "no_reply_in_time"), within(5, 9))),
     ("a read that nobody answers", Server(hang_up), [read()], ["tries=3"], ends("no_answer", "lost_connection", 3)),
     # The end is already here, so nothing may come out before it's been looked at.
     ("an end that was never said, and came with the rows", Server(in_two(SIZED, NO_END, 60_000), reply(ROWS)), [read("read_each")], [], both(ends("worked", tries=2), rows(1), connections(2))),
@@ -423,6 +429,8 @@ CASES = [
     ("a change that answers a read", Server(reply(DONE)), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
     ("a read that says it changed something", Server(reply(ROWS.replace(b'"changed":0', b'"changed":3'))), [read(), read("read_each")], [], ends("no_answer", "bad_answer", 1)),
     ("a type from a later version", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("money(2)"))),
+    ("a long type from a later version", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [read(), read("read_each")], [], both(ends("no_answer", "unknown_column_type", 1), says("list(text, text"), never_says("newtype"))),
+    ("a long type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', LONG_TYPE))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("list(text, text"))),
     ("a type from a later version, in the answer to a write", Server(reply(ROWS.replace(b'"text"', b'"money(2)"'))), [write()], [], both(ends("unknown", "unknown_column_type", 1), says("money(2)"))),
     ("a read with a write ID", Server(reply(ROWS)), [read(write_id=OLD_ID), read("read_each", write_id=OLD_ID)], [], both(ends("refused", "not_a_read", 0), nothing_sent)),
     # Kept connections
@@ -430,6 +438,12 @@ CASES = [
     ("more connections than it may keep", Server(together(4)), [write()] * 4 + [answered(4)] + [write()] * 4, ["threads=4", "idle_connections=1"], both(ends("worked"), connections(7))),
     ("one dead connection means the others are too", Server(*[together(2)] * 2, hang_up, OK), [write(), write(), answered(2), write()], ["threads=2"], both(ends("worked"), connections(3))),
     ("a request that may take longer than everything else", Server(slowly), [write(time_limit_ms=60_000)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], ends("worked")),
+    # A server that never stops, so there's always something to read. Only the time can end it.
+    ("rows that never stop", Server(endless(CHUNKED + b"%x\r\n" % len(FIRST_ROW) + FIRST_ROW + b"\r\n", b"10000\r\n" + (b"," + b" " * 1020 + b"[1]") * 64 + b"\r\n")),
+     [read("read_each", time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("no_answer", "no_reply_in_time"), within(0.3, 10))),
+    ("an answer to a write that never stops", Server(endless(CHUNKED, b"1\r\n \r\n" * 10_000)), [write(time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.3, 10))),
+    # The rest arrives while the app is busy with the first rows, and that lasts until long after the time is up.
+    ("an app that's slow over its rows", Server(in_two(SIZED_SLOW, SLOW_ROWS, 72_000)), [read("read_each", {"pause_ms": 150}, time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("worked"), rows(11), within(1, 15))),
     ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before(1, 20_000))),
 ]
 

@@ -14,7 +14,7 @@
 /// `do` is `read`, `read_each`, `write` or `structure`, and `request` is one as in `hemolith/wire/README.md`. The settings are
 /// the whole numbers in `hemolith.client.Settings`, and `threads`. With more than one thread, lines can come
 /// back in any order. With `read_each`, `"stop_after":3` beside `do` stops it after 3 rows, and the reply has
-/// `"stopped":true`.
+/// `"stopped":true`. `"pause_ms":100` makes it an app that takes that long over each row.
 namespace client_driver
 
 pub fn main()
@@ -125,7 +125,7 @@ priv fn answer_lines(db: hemolith.client.Client, lines: std.sync.Channel<str>, o
 /// Runs one line. It fails only if the line itself makes no sense.
 priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.Bytes)
     needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Failed } {
-    let (id, what, request, stop_after) = read_line(line) catch { _ => fail failed("This line isn't one the driver knows.") }
+    let (id, what, request, stop_after, pause_ms) = read_line(line) catch { _ => fail failed("This line isn't one the driver knows.") }
     let r = hemolith.wire.read_request(request) catch { e => fail failed("The request isn't one Hemolith knows: ${e.message}") }
     let ask = hemolith.client.Ask {
         query: r.query.clone(), parameters: r.parameters.clone(), database: .Some(r.database.clone()), write_id: r.write_id, time_limit_ms: r.time_limit_ms, row_limit: r.row_limit,
@@ -135,7 +135,7 @@ priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.By
     let ended: Result<(), hemolith.client.Error> = if what == "read" {
         try { let found = db.read(ask)?; push_worked(mut out, found.tries, .None, try hemolith.client.write_answer(found.answer)) }
     } else if what == "read_each" {
-        try { read_each(db, ask, stop_after, mut out)? }
+        try { read_each(db, ask, stop_after, pause_ms, mut out)? }
     } else if what == "write" {
         try { let done = db.write(ask)?; push_worked(mut out, done.tries, .Some(done.write_id), try hemolith.client.write_answer(done.answer)) }
     } else if what == "structure" {
@@ -145,15 +145,15 @@ priv fn answer_line(db: hemolith.client.Client, line: str, mut out: std.bytes.By
     out.push_byte('}')
 }
 
-/// The ID as it was sent, what to do, the request as it was sent, and how many rows to stop after.
-priv fn read_line(line: str) -> ([u8], str, [u8], u64) from { line } fails { std.json.Bad } {
+/// The ID as it was sent, what to do, the request as it was sent, how many rows to stop after, and how long to take over each.
+priv fn read_line(line: str) -> ([u8], str, [u8], u64, u64) from { line } fails { std.json.Bad } {
     let c = std.json.Cursor.new(line)
     let id = c.field("id")?
     let request = c.field("request")?
-    (id.raw()?, c.field("do")?.as_str()?, request.raw()?, c.u64_or("stop_after", std.u64.MAX)?)
+    (id.raw()?, c.field("do")?.as_str()?, request.raw()?, c.u64_or("stop_after", std.u64.MAX)?, c.u64_or("pause_ms", 0)?)
 }
 
-priv fn read_each(db: hemolith.client.Client, ask: hemolith.client.Ask, stop_after: u64, mut out: std.bytes.Bytes)
+priv fn read_each(db: hemolith.client.Client, ask: hemolith.client.Ask, stop_after: u64, pause_ms: u64, mut out: std.bytes.Bytes)
     needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { hemolith.client.Error } {
     let w = hemolith.wire.AnswerWriter.new()
     let begun = false
@@ -163,6 +163,7 @@ priv fn read_each(db: hemolith.client.Client, ask: hemolith.client.Ask, stop_aft
         if !begun { begun = true; if (try w.columns(row.columns())).is_err() { broken = true } }
         if (try hemolith.client.write_row(mut w, row.columns(), row.cells())).is_err() { broken = true }
         given += 1
+        if pause_ms > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(pause_ms, 60_000u64).to_i64())) }
         if given == stop_after { .Stop } else { .GoOn }
     }?
     if !begun && (try w.columns(last.columns)).is_err() { broken = true }

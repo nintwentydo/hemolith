@@ -16,6 +16,8 @@ priv struct Line {
     priv rx: std.bytes.Bytes,
     /// Whether it carried a whole exchange before this one.
     priv reused: bool = false,
+    /// When to stop reading, even if there's more here. Each exchange sets it.
+    priv stop_at: u64 = std.u64.MAX,
     /// When it went into the pool, on the clock that only goes forward.
     priv idle_since: u64 = 0,
 }
@@ -101,9 +103,12 @@ priv fn wait_until(fd: std.os.Fd, mut line: Line, way: Way, until: u64) -> bool 
     }
 }
 
-/// Waits for more bytes and adds them to `line.rx`. Bytes that are here already always count, however late.
+/// Waits for more bytes and adds them to `line.rx`. Bytes that are here already still count after `until`, so
+/// that a program that was held up doesn't lose a good answer. That ends at `stop_at`, or a server that never
+/// stops sending could go on for ever.
 priv fn receive(fd: std.os.Fd, mut line: Line, until: u64) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
+        if std.sys.Clock.now() >= line.stop_at { return .Late }
         let got = try std.sys.Net.recv_upto(fd, mut line.rx, READ_BYTES)
         match got {
             .Ok(n) => return if n == 0 { .Closed } else { .More },

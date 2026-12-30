@@ -12,7 +12,7 @@ priv fn run_one(o: RunOptions) -> u8
     if ask.write_id.is_some() && !o.structure && hemolith.client.only_reads(ask.query) { fail usage("--write-id is for a write, and this request only reads.") }
     let db = connect(o.connection)?
     defer hemolith.client.Client.close(move db)
-    let lost: Option<std.Uuid> = .None
+    let lost: Option<Lost> = .None
     send(db, ask, o.structure, o.connection, if ask.write_id.is_some() { .CommandWithId } else { .Command }, mut lost)
 }
 
@@ -26,8 +26,8 @@ priv enum Source {
 }
 
 /// Sends one request and writes out its answer, and gives back the exit code. An answer to a request that only
-/// reads can be any size. `lost` gets the ID of a write if asking again could show what became of it.
-priv fn send(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, o: Connection, source: Source, mut lost: Option<std.Uuid>) -> u8
+/// reads can be any size. `lost` gets the ID of a write if nobody knows whether it happened.
+priv fn send(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, o: Connection, source: Source, mut lost: Option<Lost>) -> u8
     needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     if structure || ask.write_id.is_some() || !hemolith.client.only_reads(ask.query) {
         // The ID is made here, so that it's known before the write ends. If there's no randomness for one, the
@@ -57,7 +57,7 @@ priv fn send_write(db: hemolith.client.Client, ask: hemolith.client.Ask, structu
     let sent = if structure { try db.change_structure(ask) } else { try db.write(ask) }
     let done = match move sent { .Ok(done) => move done, .Err(e) => {
         if !moves(at, SENDING, SAID) { return Ended { code: UNKNOWN, lost: .None } }
-        return Ended { lost: if e.can_ask_again() { e.write_id } else { .None }, code: say_failure(e, p.shown, source) }
+        return Ended { lost: find_lost(e), code: say_failure(e, p.shown, source) }
     } }
     if !moves(at, SENDING, HAPPENED) { return Ended { code: UNKNOWN, lost: .None } }
     print_whole(mut p, done.answer)
@@ -65,6 +65,10 @@ priv fn send_write(db: hemolith.client.Client, ask: hemolith.client.Ask, structu
     let .Some(why) = p.trouble else { return Ended { code: WORKED, lost: .None } }
     say("The write happened, once. But its answer couldn't be written out: $why. Don't send it again as a new write.")
     Ended { code: WORKED_UNSEEN, lost: .None }
+}
+
+priv fn find_lost(e: hemolith.client.Error) -> Option<Lost> {
+    if e.ending is .Unknown && e.write_id is .Some(id) { .Some(Lost { id, can_ask: e.can_ask_again() }) } else { .None }
 }
 
 priv fn print_whole(mut p: Printer, answer: hemolith.wire.Answer) needs { std.sys.Stdio } {

@@ -84,7 +84,7 @@ Everyone on the machine can see these values while it runs, so don't send a secr
 
 `--format` is `table`, `json` or `csv`.
 
-- **`table`** is for people. A missing value shows as `null`. Its first 500 rows settle how wide each column is, so a longer value further down can be out of line.
+- **`table`** is for people. A missing value shows as `null`. Its first 500 rows, or 256 KiB of text if that comes first, settle how wide each column is, up to 100. So a longer value can be out of line.
 - **`json`** is [the server's own format](../wire/README.md#an-answer), on one line. It ends in `"complete":true` only if the whole answer is there.
 - **`csv`** follows RFC 4180, with the names of the columns first. A missing value is an empty field, and empty text is `""`. How many rows changed goes to standard error.
 
@@ -128,7 +128,7 @@ Code: refused
 
 ### When nobody knows
 
-It tries again by itself for up to a minute, and a write still only happens once. If the server is full, it waits longer between tries. If it never hears back, it ends with 4 and gives you the write's ID. **To find out, run the same command again with `--write-id` and that ID**, within a day. It's either done already, or it happens now.
+It tries again by itself for up to a minute, or for one whole try if `--time-limit` is longer than that. A write still only happens once. If the server is full, it waits longer between tries. If it never hears back, it ends with 4 and gives you the write's ID. **To find out, run the same command again with `--write-id` and that ID**, within a day. It's either done already, or it happens now.
 
 The request has to be exactly the same, down to the last space. If it says `write_id_too_old` or `write_id_reused`, asking again won't help, so look at the data.
 
@@ -143,12 +143,13 @@ Nothing can tell you the ID if the machine stops, or if something kills the tool
 | On a line of its own | What it does |
 | --- | --- |
 | `help` | Lists these |
-| `again` | Sends the last write that may have happened again, with the same ID, to find out |
+| `again` | Finds out about the last write that may or may not have happened, by sending it again with the same ID |
 | `\c` | Forgets the request you're typing |
 | `exit`, or Ctrl-D | Leaves |
 
 - The prompt is `shop>` for a new request, `shop->` for more of one, and `shop'>` inside a quote.
 - An error doesn't end it.
+- **`again` is only about the last unclear write.** It says which one it's sending. If that one can't be asked about, it sends nothing. For an earlier one, use `hemolith-cli run` with `--write-id` and the ID that it showed at the time.
 - **It never saves what you type.**
 - Ctrl-C ends it. If a write is on its way, it shows a whole command that sends exactly the same write again, with the same ID. The command has your request in it, and it's for bash, zsh or ksh.
 - If its input isn't a terminal, it shows no prompts, and ends with the most serious exit code of all its requests. For a script, `run` is better, because it stops where something goes wrong.

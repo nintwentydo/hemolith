@@ -18,9 +18,13 @@ priv const STOPPED: u32 = 3
 priv const SIGNALLED: std.sys.Token = std.sys.Token { raw: 1 }
 priv const FINISHED: std.sys.Token = std.sys.Token { raw: 2 }
 
-/// How a write ended: the exit code, and its ID if asking again could show what became of it.
+/// How a write ended: the exit code, and its ID if nobody knows whether it happened.
 @derive(Copy)
-priv struct Ended { priv code: u8, priv lost: Option<std.Uuid> }
+priv struct Ended { priv code: u8, priv lost: Option<Lost> }
+
+/// A write that nobody knows about, and whether asking again could tell.
+@derive(Copy)
+priv struct Lost { priv id: std.Uuid, priv can_ask: bool }
 
 priv linear struct Watch { priv signals: std.sys.SignalWatcher, priv poll: std.sys.Poller, priv waker: std.sys.Waker }
 

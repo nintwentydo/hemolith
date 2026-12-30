@@ -194,6 +194,8 @@ priv struct Work {
     priv id_was_given: bool,
     /// How long to wait for a reply once it's sent.
     priv reply_ms: u64,
+    /// How long after that a reply that's still coming can go on.
+    priv extra_ms: u64,
 }
 
 priv fn prepare_read(c: Client, ask: Ask) -> Work fails { Error } {
@@ -217,7 +219,7 @@ priv fn prepare(c: Client, ask: Ask, path: str, write_id: Option<std.Uuid>) -> W
     hemolith.wire.push_request(mut body, request) catch { e => fail not_sent(e, sent_before(ask)) }
     let head = std.bytes.Bytes.with_capacity(512)
     head.push_str("POST $path HTTP/1.1\r\nHost: ${c.host}\r\nAuthorization: ${c.login}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nHemolith-Request: ")
-    Work { head, body, write_id, id_was_given: sent_before(ask).is_some(), reply_ms: std.num.min(limit, LONGEST_MS) + c.settings.extra_wait_ms }
+    Work { head, body, write_id, id_was_given: sent_before(ask).is_some(), reply_ms: std.num.min(limit, LONGEST_MS) + c.settings.extra_wait_ms, extra_ms: c.settings.extra_wait_ms }
 }
 
 /// The ID in an ask, if an earlier copy of the write might have gone with it.

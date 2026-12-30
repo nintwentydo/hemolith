@@ -10,7 +10,9 @@ Usage: checks.py [--tool PATH] [--stand-in PATH] [--only WORDS]
 
 import argparse
 import csv
+import http.client
 import io
+import itertools
 import json
 import os
 import pty
@@ -387,6 +389,12 @@ def an_answer_that_cannot_be_written(b):
             ends(b.run("run", "add 4096", "--format", form, stdout=full), 5, "The write happened, once.", "Don't send it again")
     out, closed = os.pipe()
     os.close(out)
+    # CSV has no place for how many rows changed, so that goes to standard error. For the others it's in the answer.
+    with open("/dev/full", "wb") as full:
+        for form, code in (("csv", 5), ("json", 0), ("table", 0)):
+            for lost in (full, closed):
+                done = subprocess.run([b.tool, "run", "change 3", "--password-file", b.file, "--format", form], env=b.env(), stdout=subprocess.PIPE, stderr=lost, timeout=20)
+                assert done.returncode == code, f"{form} ended with {done.returncode}"
     ends(b.run("run", "add 4096", stdout=closed), 5, "The write happened, once.")
     # A read ends the way any program does when nobody's reading, without a word.
     assert b.run("run", "select rows 100000", stdout=closed) == (-signal.SIGPIPE, "", "")
@@ -397,6 +405,63 @@ def an_answer_that_cannot_be_written(b):
     ends(b.run("shell", stdin=b"select 1;\n", stdout=closed, port=server.port), 3, "couldn't be written out")
     os.close(closed)
     assert int(b.server.client().value("total")) == before + 4 * 4096
+
+
+def losing(server, lost):
+    """Passes requests on to a real server, and loses the replies to these writes for as often as the tool tries
+    by itself. `lost` says for each whether the server gets it at all."""
+    left = dict.fromkeys(lost, 6)
+
+    def step(p):
+        query = json.loads(p.body)["query"]
+        loses = left.get(query, 0) > 0
+        if loses:
+            left[query] -= 1
+            if not lost[query]:
+                return False
+        login = re.search(rb"Authorization: ([^\r]+)", p.seen[-1][3])[1].decode()
+        to = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
+        to.request("POST", "/query", p.body, {"Authorization": login, "Content-Type": "application/json"})
+        got = to.getresponse()
+        body = got.read()
+        to.close()
+        if loses:
+            return False
+        p.reply(body, got.status)
+        return True
+
+    return step
+
+
+@check
+def again_is_about_the_last_unclear_write(b):
+    """The replies to two writes in a row are lost. `again` settles the second, and leaves the first as it was."""
+
+    def one(happens):
+        with client.Server(b.server.program) as server:
+            port = hostile.Server(losing(server, dict(zip(("add 1 ;", "add 4 ;"), happens)))).port
+            more = {"port": port, "password": False, "env": {"HEMOLITH_PASSWORD": server.passwords["ann"]}}
+            total = lambda: int(server.client().value("total"))
+            said = ends(b.run("shell", stdin=b"add 1 ;\nadd 4 ;\nagain\nagain\n", **more), 4, "Sending the last unclear write again", "Request: add 4 ;", "is settled now")[2]
+            first, second, asked = re.findall(r"^Write ID: (\S+)$", said, re.M)
+            assert asked == second != first and "Request: add 1 ;" not in said, said
+            assert total() == 4 + happens[0], f"the total was {total()}, and the first {'happened' if happens[0] else 'never arrived'}"
+            ends(b.run("run", "add 1 ;", "--write-id", first, **more), 0)
+            assert total() == 5, f"the total was {total()}"
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(one, itertools.product((True, False), repeat=2)))
+    # The last one can't be asked about, and the one before it could. Nothing is sent.
+    unsure = lambda code: hostile.reply(hostile.error(False, True, code), 500)
+    server = hostile.Server(unsure("odd"), unsure("damaged_reply"), hostile.reply(hostile.DONE))
+    said = ends(b.run("shell", stdin=b"add 1;\nadd 2;\nagain\n", port=server.port), 4, "can't be asked about, so nothing was sent", "Request: add 2;")[2]
+    ids = re.findall(r"^Write ID: (\S+)$", said, re.M)
+    assert len(server.seen) == 2 and ids[2] == ids[1] != ids[0], said
+    # A clear ending in between doesn't settle the unclear one.
+    server = hostile.Server(unsure("odd"), hostile.reply(hostile.DONE))
+    ends(b.run("shell", stdin=b"add 1;\nadd 2;\nagain\n", port=server.port), 4, "Request: add 1;")
+    assert [json.loads(s[4])["query"] for s in server.seen] == ["add 1;", "add 2;", "add 1;"]
+    ends(b.run("shell", stdin=b"add 1;\nagain\n", port=shop().port), 0, "every write so far has a clear ending")
 
 
 @check

@@ -47,15 +47,27 @@ priv fn unknown_type(body: [u8]) -> Option<str> {
         name
     }
     match move found {
-        // Nothing much longer than this is a type.
-        .Ok(.Some(name)) if name.len() <= 200 => .Some(name),
-        _ => .None,
+        .Ok(found) => found,
+        .Err(_) => .None,
     }
 }
 
 /// Sending it again would get the same types back.
 priv fn cant_read(name: str) -> Came {
-    Came { outcome: .Hopeless, trouble: trouble("unknown_column_type", "The answer has a column of type '$name', which this version of the library doesn't know. Use a newer one.") }
+    // A list's type has every part in it, so it can be long.
+    Came { outcome: .Hopeless, trouble: trouble("unknown_column_type", "The answer has a column of type '${shortened(name, 100)}', which this version of the library doesn't know. Use a newer one.") }
+}
+
+/// `text`, or its first `most` characters if it's longer.
+priv fn shortened(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { return "$out…" }
+        out.push_char(c)
+        n += 1
+    }
+    out
 }
 
 /// What a body with status 200 means, once there's no more of it.
@@ -106,11 +118,14 @@ priv fn try_rows(c: Client, work: Work, id: str, until: u64, mut given: u64, mut
                 .Err(_) => break if unknown_type(start_of(rows)) is .Some(name) { cant_read(name) } else { bad_answer("What came back isn't an answer from Hemolith.") },
                 .Ok(.Some(table)) => {
                     let i: u64 = 0
+                    let began = std.sys.Clock.now()
                     while table.row(i) is .Some(cells) {
                         i += 1
                         given += 1
                         if each(Row { columns: table.columns(), cells }) is .Stop { stopped = true; break }
                     }
+                    // The app's own time isn't the server's fault.
+                    line.stop_at = line.stop_at.saturating_add(std.sys.Clock.now().saturating_sub(began))
                     if stopped || is_end { columns = [hemolith.wire.Column { name: k.name.clone(), kind: k.kind.clone() } for k in table.columns()] }
                 },
                 .Ok(.None) => (),
@@ -155,6 +170,7 @@ priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut
     let sent = send(fd, mut line, head.view_of(), work.body.view_of(), std.num.min(until, std.sys.Clock.now() + work.reply_ms * MS))
     let all_sent = sent is .All
     let reply_until = std.num.min(until, std.sys.Clock.now() + (if all_sent { work.reply_ms } else { EARLY_REPLY_MS }) * MS)
+    line.stop_at = reply_until.saturating_add(work.extra_ms * MS)
     let clean = false
     let found = try find_reply(fd, mut line, reply_until)
     let came = match move found {
