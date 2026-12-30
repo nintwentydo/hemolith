@@ -98,6 +98,8 @@ priv struct Small {
     priv order: Vec<SortKey>,
     priv limit: Option<u64>,
     priv offset: u64,
+    /// For `one`: the words of the request, for a refusal.
+    priv words: str,
 }
 
 @derive(Copy, Eq)

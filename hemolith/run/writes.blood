@@ -173,13 +173,14 @@ priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
 /// Text sent to a JSON field is JSON text. Any other parameter stands for itself.
 priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fails { Stop } {
     if constant_text(c, f.node) is .Some(text) {
-        if text.trim() == "null" {
-            fail refuse(mut c, .BadValue, f.at, "A JSON field can't hold a bare null. Leave the field out if it's missing.")
-        }
+        no_bare_null(mut c, text, f.at)?
         return read_as(mut c, q, text, .Json, f.at)?.node
     }
     if is_param(q, f.at) {
         if f.kind is .Json { return f.node }
+        // JSON keeps the minus of -0.0, and nothing else in Hemolith does.
+        let name = std.text.from_utf8_lossy(q.text[f.at.start.to_u64() + 1..f.at.end.to_u64()])
+        if find_param(q.params, name) is .Some(.Float(x)) { if std.f64.to_bits(x) == std.f64.SIGN { return read_as(mut c, q, "-0.0", .Json, f.at)?.node } }
         if constant_cell(c, f.node) is .Some(cell) {
             let out: Vec<u8> = []
             match cell {

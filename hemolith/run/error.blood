@@ -31,7 +31,7 @@ pub enum Error.Kind {
     // What goes with what.
     TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported, TooDeep,
     // Totals, groups and order.
-    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, MisplacedOrder, BadSort, BadCount,
+    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, DistinctTotal, MisplacedOrder, BadSort, BadCount,
     // Links and structure.
     BadEnds, BadCost, BadRule, LosesData,
     /// The structure can't change like that. This is the code from `hemolith.schema`.
@@ -71,6 +71,7 @@ pub fn Error.code(e: Error) -> str {
         .Repeats => "repeats",
         .CountRow => "count_row",
         .DistinctOrder => "distinct_order",
+        .DistinctTotal => "distinct_total",
         .MisplacedOrder => "misplaced_order",
         .BadSort => "bad_sort",
         .BadCount => "bad_count",

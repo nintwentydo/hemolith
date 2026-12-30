@@ -20,6 +20,7 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
             .Ref(hemolith.value.RowRef { table: spot.table, id: spot.id })
         },
         .Through { base, field } => {
+            if node.depth > FEW_STEPS { return long_path(p, mut r, id)? }
             let .Ref(to) = eval(p, mut r, base)? else { return .Missing }
             let item = follow_row(mut r, to, node.at)?
             read_field(p, mut r, FOLLOWED, item, field)?
@@ -52,6 +53,30 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         .Heading(i) => r.columns[i.to_u64()],
         .Key(i) => r.keys.items[r.group * r.key_width + i.to_u64()],
     }
+}
+
+/// How many steps down it goes before a long path is taken one step at a time instead.
+priv const FEW_STEPS: u32 = 8
+
+/// Follows references one after the other. A path can have a thousand, which would be a lot of stack.
+priv fn long_path(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let steps: Vec<u32> = []
+    let first = id
+    while p.nodes[first.to_u64()].op is .Through { base, .. } {
+        steps.push(first)
+        first = base
+    }
+    let found = eval(p, mut r, first)?
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        let node = p.nodes[steps[i].to_u64()]
+        let .Through { field, .. } = node.op else { break }
+        let .Ref(to) = found else { return .Missing }
+        let item = follow_row(mut r, to, node.at)?
+        found = read_field(p, mut r, FOLLOWED, item, field)?
+    }
+    found
 }
 
 /// A field of the row at a level. The row's bytes might not have been read yet.

@@ -47,7 +47,7 @@ priv fn one_answer(p: Plan, mut r: Runner, s: Small, at: hemolith.query.Span) ->
     }
     if count != 1 {
         let many = if count == 0 { "none" } else { "more than one" }
-        fail stop(mut r, .NotOne, at, "one has to find exactly one row, and it found $many.")
+        fail stop(mut r, .NotOne, at, "${s.words} has to find exactly one row, and it found $many.")
     }
     .Ref(hemolith.value.RowRef { table: first.table, id: first.id })
 }

@@ -42,7 +42,7 @@ priv fn change_refused(mut r: Runner, e: ChangeError, schema: hemolith.schema.Sc
 }
 
 /// Notes that the rows have changed, so nothing read before counts any more.
-priv fn note_change(mut r: Runner) {
+priv fn mark_changed(mut r: Runner) {
     r.changed = true
     forget(mut r)
 }
@@ -73,7 +73,7 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
     write_row(mut r, s.table, values, s.at)?
     spend(mut r, 1)?
     let made = Changes.insert(s.table.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
-    note_change(mut r)
+    mark_changed(mut r)
     check_new_row(p, mut r, s.table, made.number, made.id)?
 }
 
@@ -154,7 +154,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         Changes.update(s.table.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     }
     let_go(mut r, bytes.len() + ends.len() * 32)
-    if !found.numbers.is_empty() { note_change(mut r) }
+    if !found.numbers.is_empty() { mark_changed(mut r) }
     found.numbers.len()
 }
 
@@ -199,7 +199,7 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     Changes.delete(s.table, numbers, r.work_left, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
     let_go(mut r, numbers.len() * 8)
     spend(mut r, numbers.len() + cleared.len())?
-    note_change(mut r)
+    mark_changed(mut r)
     check_cleared(p, mut r, s, cleared)?
     numbers.len()
 }
@@ -238,7 +238,7 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
             fail change_refused(mut r, e, if e is .NotEmpty { .. } { schema } else { s.next }, at)
         },
     }
-    note_change(mut r)
+    mark_changed(mut r)
     for i in 0..s.again.len() { check_saved_rows(p, mut r, s.again[i])? }
 }
 
