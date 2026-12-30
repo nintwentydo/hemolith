@@ -373,8 +373,10 @@ priv fn type_takes_no_size(mut p: Parser, kind: Token) -> Stop {
     let text = lower(p, kind)
     let open = peek(p)
     let message = "$text has no size here. Leave it out."
-    if closing_bracket(p, p.at) is .Some(close) { return stop(mut p, .UnknownType, joined(span_of(open), span_of(p.tokens[close])), message, .Some("")) }
-    stop(mut p, .UnknownType, span_of(open), message, .None)
+    let end = p.at
+    while p.tokens[end].kind == .Open && closing_bracket(p, end) is .Some(close) { end = close + 1 }
+    if end == p.at { return stop(mut p, .UnknownType, span_of(open), message, .None) }
+    stop(mut p, .UnknownType, joined(span_of(open), span_of(p.tokens[end - 1])), message, .Some(""))
 }
 
 @cold

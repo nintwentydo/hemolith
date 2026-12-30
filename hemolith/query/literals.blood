@@ -253,7 +253,9 @@ priv fn bad_timestamp(mut p: Parser, at: Span, text: str) -> Stop {
 
 @cold
 priv fn bad_offset(mut p: Parser, at: Span, text: str) -> Stop {
-    let fix: Option<str> = if mended_timestamp(text) is .Some((front, zone)) { .Some("$front$zone") } else { .None }
+    let mended = mended_timestamp(text)
+    if mended is .Some((_, zone)) && zone.is_empty() { return no_zone(mut p, at) }
+    let fix: Option<str> = if mended is .Some((front, zone)) { .Some("$front$zone") } else { .None }
     stop(mut p, .BadTimestamp, at, "End the timestamp with Z for UTC, or an offset with its minutes, such as +11:00.", quoted_fix(move fix))
 }
 

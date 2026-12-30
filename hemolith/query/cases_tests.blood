@@ -30,7 +30,7 @@ test "cases: trees" {
                 neutral_expr(mut got, request, select.columns[0].value)
             }
             if got != line[1] { wrong.push("\n$text\n  want ${line[1]}\n  got  $got") }
-            if !round_trips(request) { wrong.push("\nDoesn't round trip: $text") }
+            if !holds_up(request) { wrong.push("\nDoesn't hold up: $text") }
             checked += 1
         }
         let _ = dbg(wrong.clone())
@@ -45,7 +45,10 @@ priv fn misleads(text: str, e: Error) -> Option<str> {
     let .Some(next) = after_fix(text, e) else { return .None }
     // In `a < b = c = d`, the bracket that goes around `a < b` is the start of the next mistake too.
     let is_next_chain = e.code == .ComparisonChain && next.end > e.start + (e.correction ?? "").len()
-    if next.code == e.code && next.start <= e.start && !is_next_chain { .Some("still has ${next.code.name()} at ${next.start}: $next") } else { .None }
+    // A mistake in the letters and signs is found before one in the grammar that comes earlier, and
+    // these two codes cover many unlike things.
+    let is_another = next.message != e.message && (next.end <= e.start || e.code is .NotSupported | .BadFunctionUse)
+    if next.code == e.code && next.start <= e.start && !is_next_chain && !is_another { .Some("still has ${next.code.name()} at ${next.start}: $next") } else { .None }
 }
 
 /// The same, for a request that makes sense apart from the one mistake. What was put in has to be

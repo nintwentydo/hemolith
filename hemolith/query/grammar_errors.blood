@@ -56,16 +56,22 @@ priv fn not_closed(mut p: Parser, expected: str) -> Stop {
     unexpected(mut p, expected, [.And, .Or, .Is, .From, .Where, .Order, .Limit, .Offset, .As, .Asc, .Desc])
 }
 
-/// A comma with nothing after it, if that's what came before the next token.
+/// What's wrong if the last thing read is a comma with nothing after it, or with another one after it.
 @cold
 priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
     let last = previous(p)
     if last.kind != .Comma || p.at == 0 { return .None }
-    let token = peek(p)
-    let closes = token.kind is .Close | .End | .Semicolon | .Comma || token.word is .From | .Where | .Having
-        || (token.word is .Order | .Group && look(p, 1).word == .By)
-    if !closes { return .None }
-    .Some(stop(mut p, .TrailingComma, span_of(last), "Nothing comes after this comma. Take it out.", .Some("")))
+    let more: u64 = 0
+    while look(p, more).kind == .Comma { more += 1 }
+    let next = look(p, more)
+    let closes = next.kind is .Close | .End | .Semicolon || next.word is .From | .Where | .Having
+        || (next.word is .Order | .Group && look(p, more + 1).word == .By)
+    if !closes && more == 0 { return .None }
+    // In `a,, b` one of them has to stay.
+    let extra = if closes { more } else { more - 1 }
+    let span = if extra > 0 { joined(span_of(last), span_of(look(p, extra - 1))) } else { span_of(last) }
+    let message = if extra > 0 { "Nothing comes after these commas. Take them out." } else { "Nothing comes after this comma. Take it out." }
+    .Some(stop(mut p, .TrailingComma, span, message, .Some("")))
 }
 
 /// A name has to be here, and what's here can't be one. `what` is what it names, such as `the name
@@ -788,7 +794,10 @@ priv fn renamed_write(mut p: Parser, next: Word) -> Stop {
 priv fn delete_needs_from(mut p: Parser) -> Stop {
     if recognised(mut p, [.From]) is .Some(found) { return found }
     let token = peek(p)
-    if at_kind(p, .Star) { return stop(mut p, .Expected, span_of(token), "A delete removes whole rows, so it doesn't need *.", .Some("")) }
+    if at_kind(p, .Star) {
+        let fix = if look(p, 1).word == .From { "" } else { "from" }
+        return stop(mut p, .Expected, span_of(token), "A delete removes whole rows, so it doesn't need *. Write delete from and the table.", .Some(fix))
+    }
     if is_plain_name(token) {
         let text = shown(p, token)
         return stop(mut p, .Expected, span_of(token), "Write from before the table.", .Some("from $text"))

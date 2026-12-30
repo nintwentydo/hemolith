@@ -206,6 +206,9 @@ dot_not_allowed	update T set ‹a.b› = 1 where true
 trailing_comma	select a‹,› from T	(take it out)
 trailing_comma	select a‹,›from T	 
 trailing_comma	select a from T order by a‹,›	(take it out)
+trailing_comma	select a‹,,,› from T	(take it out)
+trailing_comma	select a‹,›, b from T	(take it out)
+trailing_comma	select a‹, ,›, b from T	(take it out)
 empty_request	‹›	
 empty_request	‹›   -- only a comment	
 empty_statement	select a from T;‹;›	(take it out)
@@ -224,6 +227,7 @@ expected	delete from T ‹as t› where a	(take it out)
 expected	delete from T ‹t› where t.a	
 expected	delete from T ‹a› = 1	where a
 expected	delete ‹*› from T where a	(take it out)
+expected	delete ‹*› T where a	from
 dot_not_allowed	update one set ‹a.b› = 1 where true	
 not_supported	select a from ‹public.Warehouse›	Warehouse
 not_supported	insert into ‹dbo.T› set a = 1	T
@@ -377,6 +381,7 @@ bad_timestamp	select timestamp ‹'2026-12-31T09:30:00'› from T
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+11'› from T	'2026-12-31T09:30:00+11:00'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30Z'› from T	'2026-12-31T09:30:00Z'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30'› from T	
+bad_timestamp	select timestamp ‹'2026-12-31T09:30:00 '› from T	
 bad_timestamp	select timestamp ‹'2026-2-9 9:30 +1100'› from T	'2026-02-09T09:30:00+11:00'
 bad_timestamp	select timestamp ‹'2026-12-31t09:30:00z'› from T	'2026-12-31T09:30:00Z'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T	
@@ -451,6 +456,7 @@ unknown_type	create table T (a decimal(‹10,99›))
 unknown_type	create table T (a decimal(‹10, a›))	
 unknown_type	create table T (a text‹(50)›)	(take it out)
 unknown_type	create table T (a int‹(3, 4)›)	(take it out)
+unknown_type	create table T (a int‹(3)(4)›)	(take it out)
 not_supported	create table T (a int ‹primary key›)	unique
 not_supported	create table T (a int, ‹primary key› (a))	unique
 not_supported	create table T (a int, ‹foreign key› (a) references U (b))	
