@@ -144,3 +144,48 @@ test "a separator is bigger than everything before it, and short keys keep their
     let b = Vec.filled<u8>(16, 2)
     assert separator(a, b).len() == 16
 }
+
+test "a page with two neighbours swapped, or a branch that leads to page 0, is never let in" {
+    // Keys that differ early, and keys where only what's past the first four or eight bytes differs.
+    for late in [false, true] {
+        for uneven in [false, true] {
+            for level in 0u64..2 {
+                let run = Run.new()
+                // The first key shares nothing with the rest, so there's no prefix to hide behind.
+                run.push([0u8; 20], [9u8, 0, 0, 0, 0, 0, 0, 0], false)
+                for i in 0u64..30 {
+                    let key: Vec<u8> = []
+                    // When the start differs, the end goes the other way, so looking only at the end gives the wrong order.
+                    if late { key.push_u64_be(std.u64.MAX); key.push_u32_be(7) } else { key.push_u64_be((i + 1) << 56); key.push_u32_be(0) }
+                    key.push_u64_be((if late { i } else { 100 - i }) << 8)
+                    if uneven && i % 3 == 0 { key.push(1) }
+                    run.push(key, [(i + 1).to_u8(), 0, 0, 0, 0, 0, 0, 0], false)
+                }
+                let f = NOTHING
+                for i in 0u64..run.len() { f = f.with(run, i) }
+                let b: Vec<u8> = []
+                run.lay_out(0, run.len(), f, level, 1, mut b)
+                let .Some(h) = head_of(Plain { bytes: b }) else { std.test.fail_msg("not a page"); return }
+                assert h.fixed != uneven && h.prefix == 0 && is_whole(Plain { bytes: b })
+                let width = if h.fixed { h.kw } else { 8u64 }
+                for i in 0u64..h.count - 1 {
+                    let swapped = b.clone()
+                    let at = h.keys + i * width
+                    swapped.copy_from_slice(at, b, at + width, width)
+                    swapped.copy_from_slice(at + width, b, at, width)
+                    assert !is_whole(Plain { bytes: swapped })
+                    // The same key twice is just as wrong.
+                    swapped.copy_from_slice(at + width, swapped.clone(), at, width)
+                    assert !is_whole(Plain { bytes: swapped })
+                }
+                for i in 0u64..h.count {
+                    let .Some(e) = entry_of(Plain { bytes: b }, h, i) else { std.test.fail_msg("not an entry"); return }
+                    let nowhere = b.clone()
+                    nowhere.put_u32_le(e.val, 0)
+                    // In a leaf that's a value like any other.
+                    assert is_whole(Plain { bytes: nowhere }) == (level == 0)
+                }
+            }
+        }
+    }
+}

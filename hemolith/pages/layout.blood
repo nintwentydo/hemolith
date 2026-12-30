@@ -253,14 +253,21 @@ priv fn is_whole<P: Raw>(p: P) -> bool {
 /// that could exist. How it fits with other pages is for the full check.
 priv fn is_whole_tree_page<P: Raw>(p: P) -> bool {
     let .Some(h) = head_of(p) else { return false }
+    if h.fixed { return is_whole_fixed(p, h) }
     let .Some(born) = p.u64(8) else { return false }
     let bytes: u64 = 0
     let last: Option<Entry> = .None
+    let before: u64 = 0
     for i in 0u64..h.count {
         let .Some(e) = entry_of(p, h, i) else { return false }
+        let .Some(slot) = p.u64(h.keys + i * 8) else { return false }
+        let head = slot >> 32
+        if !head_matches(p, e, head) { return false }
         if last is .Some(b) {
-            if !(order_inside(p, b.key, b.klen, e.key, e.klen) is .Some(.Less)) { return false }
+            // The first four bytes nearly always say which key is bigger.
+            if head < before || (head == before && !(order_inside(p, b.key, b.klen, e.key, e.klen) is .Some(.Less))) { return false }
         }
+        before = head
         if h.level > 0 {
             let .Some(to) = child_of(p, h, i) else { return false }
             if to.page == 0 { return false }
@@ -269,28 +276,44 @@ priv fn is_whole_tree_page<P: Raw>(p: P) -> bool {
             let .Some(v) = long_at(p, e.val) else { return false }
             if v.at.page == 0 || v.len > MAX_VALUE || v.born > born { return false }
         }
-        if !h.fixed {
-            let .Some(slot) = p.u64(h.keys + i * 8) else { return false }
-            if !head_matches(p, e, slot >> 32) { return false }
-            bytes += 2 + e.klen + e.vlen
-        }
+        bytes += 2 + e.klen + e.vlen
         last = .Some(e)
     }
     // Entries can't share bytes, or what's left after taking one out would be wrong.
-    h.fixed || bytes + h.dead == PAGE - h.vals
+    bytes + h.dead == PAGE - h.vals
+}
+
+/// The same for a fixed page. `head_of` has already checked that all its entries are inside it.
+priv fn is_whole_fixed<P: Raw>(p: P, h: Head) -> bool {
+    let keep = first_bytes(h.kw)
+    let before: u64 = 0
+    for i in 0u64..h.count {
+        let at = h.keys + i * h.kw
+        let .Some(word) = p.u64_be(at) else { return false }
+        let head = word & keep
+        if i > 0 && head <= before {
+            // Only bytes after the first eight can still put them in order.
+            if head < before || h.kw <= 8 { return false }
+            if !(order_inside(p, at - h.kw + 8, h.kw - 8, at + 8, h.kw - 8) is .Some(.Less)) { return false }
+        }
+        before = head
+        if h.level > 0 {
+            let .Some(to) = child_of(p, h, i) else { return false }
+            if to.page == 0 { return false }
+        }
+    }
+    true
 }
 
 /// Whether a slot's number really is the first 4 bytes of its key.
+@inline
 priv fn head_matches<P: Raw>(p: P, e: Entry, head: u64) -> bool {
-    let n: u64 = 0
-    for i in 0u64..4 {
-        if i < e.klen {
-            // An entry has two bytes before its key, so this load never starts before the page.
-            let .Some(two) = p.u16(e.key + i - 1) else { return false }
-            n = n | ((two >> 8).to_u64() << (24 - i * 8))
-        }
-    }
-    n == head
+    if e.klen == 0 { return head == 0 }
+    // A key near the end of the page may not have 8 bytes left to load, so step back by up to 7. It never starts near the
+    // page's start.
+    let back = if e.key + 8 > PAGE { e.key + 8 - PAGE } else { 0 }
+    let .Some(word) = p.u64_be(e.key - back) else { return false }
+    ((word << (back * 8)) & first_bytes(std.num.min(e.klen, 4))) >> 32 == head
 }
 
 /// A value that's too long for a leaf, and is kept in pages of its own.
