@@ -998,7 +998,7 @@ def render(folder, spec):
         if safety:
             out += ["| Saving, one client | Commits | Flushes seen |", "| --- | ---: | ---: |"]
             out += [f"| {n} | {v['commits']:,} | {v['flushes']:,} |" for n, v in safety.items()] + [""]
-        have = {(f["database"], f["workload"]) for f in files if not any("void" in x["notes"] for x in f["measurements"])}
+        have = {(f["database"], f["workload"]) for f in files if not f.get("options") and not any("void" in x["notes"] for x in f["measurements"])}
         gaps = [f"{d['label']}: {', '.join(w)}" for d in spec["databases"] if d["is_database"]
                 if (w := [w for w in spec["workloads"] if (d["name"], w) not in have])]
         if gaps:
@@ -1021,6 +1021,8 @@ def render(folder, spec):
                 mean = lambda k: statistics.mean(r[k] for r in x["repeats"])
                 each = lambda k: sum(r[k] for r in x["repeats"]) / n
                 name = f["label"] if f["is_database"] else f"*{f['label']}*"
+                if f.get("options"):
+                    name += " with " + ", ".join(f"`{o}`" for o in f["options"])
                 server = "–" if f["embedded"] or f["database"] == "noop" else f"{mean('server_cores'):.1f}"
                 out.append(
                     f"| {name} | {x['clients']} | {rate(statistics.median(r['per_second'] for r in x['repeats']))} | {100 * spread(x):.0f}% | "
@@ -1052,7 +1054,7 @@ def compare(a, b):
         for p in glob.glob(os.path.join(folder, "*", "time-*.json")):
             f = read_json(p)
             for m in f["measurements"]:
-                found[(f["size"], f["workload"], f["database"], m["clients"])] = m
+                found[(f["size"], f["workload"], " ".join([f["database"], *f.get("options", [])]), m["clients"])] = m
         return found
 
     one, two = index(a), index(b)
@@ -1062,6 +1064,9 @@ def compare(a, b):
     print(f"{'size':6} {'workload':21} {'database':20} {'clients':>7} {'first':>10} {'second':>10} {'change':>8}")
     moved = 0
     for k in both:
+        if any("void" in s[k]["notes"] for s in (one, two)):
+            print(f"{k[0]:6} {k[1]:21} {k[2]:20} {k[3]:>7} void in one of them, so there's nothing to compare")
+            continue
         x, y = (statistics.median(r["per_second"] for r in s[k]["repeats"]) for s in (one, two))
         change = y / x - 1 if x else 0
         real = abs(change) > max(0.05, spread(one[k]), spread(two[k]))

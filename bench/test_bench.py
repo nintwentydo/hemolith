@@ -1,5 +1,7 @@
 """Tests for the oracle and the runner. No database needed: python3 -m unittest discover -s bench"""
 
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -168,6 +170,26 @@ class Runner(unittest.TestCase):
         crowded = measurement([100])
         crowded["repeats"][0]["client_cores_busy"] = 3.9
         self.assertIn("client was the limit", bench.verdict(crowded, good))
+
+    def test_compare_marks_real_changes_and_skips_void_ones(self):
+        def folder(d, speed, notes="", options=()):
+            for w, n in (("order_by_id", ""), ("mixed", notes)):
+                m = measurement([speed, speed]) | {"clients": 1, "notes": n}
+                write = {"size": "small", "workload": w, "database": "postgres", "options": list(options), "measurements": [m]}
+                os.makedirs(os.path.join(d, "small"), exist_ok=True)
+                with open(os.path.join(d, "small", f"time-postgres{len(options)}-{w}.json"), "w") as f:
+                    json.dump(write, f)
+
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            folder(a, 300)
+            folder(b, 100, "void: 3 wrong answers")
+            folder(b, 900, options=["isolation=serializable"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bench.compare(a, b)
+        self.assertIn("-67% <-- more than the spread", out.getvalue())
+        self.assertIn("void in one of them", out.getvalue())
+        self.assertIn("Only in the second: 2", out.getvalue())
 
     def test_core_list(self):
         self.assertEqual(bench.core_list("24-27"), [24, 25, 26, 27])
