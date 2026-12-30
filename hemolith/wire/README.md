@@ -2,7 +2,7 @@
 
 This is everything a client needs, in any language. `hemolith/server/checks/readme.py` runs the examples and checks the tables, so they match the code.
 
-> **This is a draft.** [What's still going to change](#whats-still-going-to-change) is at the end.
+> Hemolith isn't finished. [What's still going to change](#whats-still-going-to-change) is at the end.
 
 The examples use `hemolith/server/stand_in`. It's a server with no database behind it that answers a few made-up queries, such as `who`. A real server takes the same requests, with real queries in them.
 
@@ -22,7 +22,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | Path | Method | For |
 | --- | --- | --- |
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
-| `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time. |
+| `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. |
 
 ## Headers
@@ -165,8 +165,11 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 A connection can break after a write is saved and before you hear about it. **To be able to send a write again, give it a `write_id` the first time.**
 
 - Make a new UUIDv7 for each write, with today's time in it. Keep it with the write until you have an answer, even if your program restarts.
-- The same ID with the same request gets the first answer again, byte for byte, and the write doesn't happen again.
-- **A refusal is kept too.** If the write clashed with something and you've fixed that, send it with a new ID.
+- The same ID with the same write gets the first answer again, byte for byte, and the write doesn't happen again. It has to come from the same login, to the same path, with the same `database`, `query`, `parameters` and `row_limit`. The order of the parameters doesn't matter, and `time_limit_ms` can change.
+- The same ID with anything else is refused with `write_id_reused`.
+- **An error from running the query is kept too,** and the same ID always gets it again. That write didn't happen. If you've fixed what it clashed with, send it with a new ID.
+- **Only change to a new ID when you know the first one didn't happen.** Most errors in [the table below](#error-codes) are about this one request. If an earlier try got no answer, that one may still have happened, so keep its ID.
+- A login that can't change anything in the database can't send a `write_id`, even with a query that only reads.
 - The answer can be up to 1 MB. Select less at the end if it's longer.
 
 | What you got | The write had a `write_id` | It didn't |
@@ -180,7 +183,7 @@ A request that only reads is always safe to send again.
 
 ## Error codes
 
-These come from the server itself and from reading the request. Running a query has codes of its own, such as `unknown_field`.
+These come from the server itself and from reading the request, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
 
 - **soon**: this request changed nothing. Wait a second, or as long as `Retry-After` says, and send it again.
 - **fix it**: this request changed nothing, and the same one would be refused again.
@@ -221,11 +224,15 @@ These come from the server itself and from reading the request. Running a query 
 | 401 | `bad_login` | The name or the password is wrong. It doesn't say which. | fix it |
 | 403 | `unknown_host` | The server doesn't go by the name in `Host`. | fix it |
 | 403 | `web_page` | It came from a web page. | fix it |
+| 403 | `missing_permission` | The login may not do this. If it sent the same write before, that one may have happened. | fix it |
+| 404 | `unknown_database` | There's no database of that name that this login can use. It doesn't say whether there's one it can't use. | fix it |
 | 404 | `unknown_path` | There's no such path. | fix it |
 | 405 | `wrong_method` | The path doesn't take this method. See `Allow`. | fix it |
 | 408 | `head_too_slow` | The headers took over 10 seconds to arrive. | soon |
 | 408 | `request_too_slow` | The whole request took over 30 seconds to arrive. | soon |
 | 409 | `write_id_too_old` | The `write_id` is from so long ago that the server has forgotten it. | look first |
+| 409 | `write_id_reused` | The `write_id` came before with something else: another query, parameters, database or login. That write may have happened. | look first |
+| 409 | `delete_blocked` | Other rows still point at what would go. See [below](#a-delete-thats-blocked). | fix it |
 | 413 | `body_too_big` | The body is over the path's limit. | fix it |
 | 415 | `wrong_content_type` | The `Content-Type` isn't `application/json`. | fix it |
 | 415 | `compressed_body` | The body is compressed. | fix it |
@@ -253,13 +260,22 @@ If a failure comes after rows have gone out, the status is already 200. Go by th
 
 The limits here are what the server starts with. Its settings can change most of them.
 
+### A delete that's blocked
+
+```sh
+curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
+  -d '{"database": "shop", "query": "blocked"}' http://127.0.0.1:7654/query
+```
+
+```json
+{"error":{"code":"delete_blocked","message":"Other rows still point at this one.","details":{"blockers":[{"table":"Order","field":"customer","count":12,"first":["019b7e00-0000-7000-8000-000000000001","019b7e00-0000-7000-8000-000000000002"]}],"hidden_blockers":true}}}
+```
+
+- `blockers` has an entry for each field that points at a row that would go. `count` is how many rows do, and `first` has the IDs of a few.
+- `hidden_blockers` is `true` if there are more, in tables that this login can't read.
+- `blockers_left_out` is only there when the list is too long to send. It's how many entries are missing.
+
 ## What's still going to change
 
-These are on their way and nothing sends them yet:
-
-| Status | Code | What it will mean | Send it again? |
-| --- | --- | --- | --- |
-| 403 | `missing_permission` | The login may not do this. If a `write_id` came with it and you'd sent the write before, it may have happened then. | fix it |
-| 404 | `unknown_database` | There's no database of that name that this login can use. | fix it |
-| 409 | `write_id_reused` | The `write_id` came before with another query, parameters, database or login. What it came with then may have happened. | look first |
-| 409 | `delete_blocked` | Other rows still point at what would go. `details` has `blockers`, a list of `{"table", "field", "count", "first"}`, and `hidden_blockers`, which says whether there are more that this login can't see. | fix it |
+- **Queries.** Until the parts of Hemolith are joined, only the stand-in's made-up queries work. The codes for errors in real queries will be listed with the query language.
+- **`transaction`,** once a transaction can go over several requests.

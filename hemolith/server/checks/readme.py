@@ -70,13 +70,12 @@ def codes_in_source():
 
 def check_codes(text):
     now = {(int(status), code.strip("`")): again for status, code, _, again in rows_under(text, "## Error codes")}
-    later = {(int(status), code.strip("`")): again for status, code, _, again in rows_under(text, "## What's still going to change")} if "## What's still going to change" in text else {}
     source = codes_in_source() | {(400, code) for code in FROM_VALUES}
     value_codes = set(re.findall(r'=> "(\w+)",', (HEMOLITH / "value/error.blood").read_text()))
     check(FROM_VALUES <= value_codes, f"hemolith.value has no {FROM_VALUES - value_codes}")
-    check(source - set(now) - set(later) == set(), f"the README leaves out {sorted(source - set(now) - set(later))}")
+    check(source - set(now) == set(), f"the README leaves out {sorted(source - set(now))}")
     check(set(now) - source == set(), f"nothing sends {sorted(set(now) - source)}")
-    for (status, code), again in {**now, **later}.items():
+    for (status, code), again in now.items():
         check(again in ("soon", "fix it", "look first"), f"{code} says '{again}'")
         # Only waiting helps with these, and nothing happened.
         check((again == "soon") == (status in (408, 503)), f"{code} is a {status} and says '{again}'")

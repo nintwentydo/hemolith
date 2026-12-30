@@ -5,7 +5,14 @@
 /// stand_in serve USERS_FILE [setting=number …]
 /// ```
 ///
-/// `setup` can run again with another name to make another user. They're all admins here.
+/// `setup` can run again with another name to make another user. They're all admins. The queries `role` and
+/// `user` make ordinary ones, which are gone when the server stops.
+///
+/// There are two databases: `shop` is number 1, with tables 1 and 2, and `vault` is number 2, with table 1.
+/// `shop` had a table 9, which was dropped. Permissions are written `read:1`, `change:1.9`, `structure:1`,
+/// `export:1` or `export:*`, with the numbers of a database and maybe a table.
+///
+/// Every reply that's saved for a `write_id` adds a line to USERS_FILE.saves.
 ///
 /// | Query | Answer |
 /// | --- | --- |
@@ -21,13 +28,22 @@
 /// | `wait MS` | waits, then one row |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
-/// | `add N` | adds N to a total, and gives the total. With a `write_id`, a repeat gets the first reply. |
-/// | `total` | the total |
-/// | `refuse` | always refused, and nothing is added. With a `write_id`, the refusal is saved. If that ID has an earlier reply, it's sent instead, once the refusal is on its way. |
+/// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
+/// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
+/// | `refuse` | always refused |
 /// | `clash N` | finishes its answer, then can't save it |
 /// | `pad N BYTES` | adds N, and gives that much text |
-/// | `damage` | damages the saved reply for its `write_id` |
+/// | `total` | the total |
+/// | `empty` | sets the total to 0 |
+/// | `damage ID` | damages the saved reply for that `write_id` |
+/// | `saves` | how many replies have been saved |
 /// | `old`, `new`, `moved` | the three refusals that every part of Hemolith shares |
+/// | `blocked` | a delete that's refused, because of rows in one table that the login can see and some that it can't |
+/// | `role NAME PERMISSION,…` | makes a role |
+/// | `revoke ROLE PERMISSION` | takes a permission from a role |
+/// | `user NAME ROLE,…` | makes an ordinary user, and gives its password |
+/// | `remove NAME` | removes a user |
+/// | `may PERMISSION MS` | asks twice whether the login may do that, with a pause between |
 /// | `runs` | how many queries have run so far, with this one |
 namespace stand_in
 
@@ -60,10 +76,14 @@ priv fn start()
     if verb != "serve" { fail Failed { text: USAGE } }
     let settings = read_settings()?
     let users = load_users(path)?
-    let kept = std.sync.Shared.new(Kept { settings: settings.clone(), users: move users, runs: std.sync.Atomic.new(0u64), book: std.sync.Mutex.new(Book { replies: Map.new<std.Uuid, Vec<u8>>() }), names: std.sync.Mutex.new([]) })
+    let kept = std.sync.Shared.new(Kept {
+        settings: settings.clone(), users: std.sync.Mutex.new(move users), runs: std.sync.Atomic.new(0u64),
+        book: std.sync.Mutex.new(Book { path: "$path.saves", replies: Map.new<std.Uuid, SavedReply>() }), names: std.sync.Mutex.new([]),
+    })
     let served = provide { StandIn(kept) } { try hemolith.server.serve(settings) }
     std.sync.Shared.release_with(move kept) { move k =>
-        let Kept { names, book, .. } = move k
+        let Kept { users, names, book, .. } = move k
+        let _ = std.sync.Mutex.into_inner(move users)
         let _ = std.sync.Mutex.into_inner(move book)
         let _ = std.sync.Mutex.into_inner(move names)
     }
@@ -133,7 +153,7 @@ priv fn read_settings() -> hemolith.server.Settings needs { std.sys.Env } fails 
 
 priv struct Kept {
     priv settings: hemolith.server.Settings,
-    priv users: hemolith.access.State,
+    priv users: std.sync.Mutex<hemolith.access.State>,
     priv runs: std.sync.Atomic<u64>,
     priv book: std.sync.Mutex<Book>,
     /// The name behind each login that has worked.
@@ -141,26 +161,38 @@ priv struct Kept {
 }
 
 /// What `add` keeps: a total, and the first reply to each write with an ID.
-priv struct Book { priv total: u64 = 0, priv replies: Map<std.Uuid, Vec<u8>> }
+priv struct Book { priv path: str, priv total: u64 = 0, priv saves: u64 = 0, priv replies: Map<std.Uuid, SavedReply> }
+
+priv struct SavedReply { priv fingerprint: [u8; 32], priv bytes: Vec<u8> }
+
+priv fn database_number(name: str) -> Option<u32> { if name == "shop" { .Some(1) } else if name == "vault" { .Some(2) } else { .None } }
+
+priv fn is_table(database: u32, table: u32) -> bool { table == 1 || (database == 1 && table == 2) }
 
 priv layer StandIn(kept: std.sync.Shared<Kept>):
-    hemolith.server.Database needs { std.sys.Clock } {
-    fn has_admin() -> bool { kept.with() { k => k.users.has_admin() } }
+    hemolith.server.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn has_admin() -> bool { kept.with() { k => k.users.with() { mut users => users.has_admin() } } }
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
-        let tried = kept.with() { k => try k.users.log_in(name, password) }
+        let tried = kept.with() { k => k.users.with() { mut users => try users.log_in(name, password) } }
         let login = tried?
         kept.with() { k => k.names.with() { mut known => if name_of(known, login).is_empty() { known.push((login, name.clone())) } } }
         login
     }
-    fn run(by: hemolith.access.Login, kind: hemolith.server.RequestKind, request: hemolith.wire.Request, mut answer: hemolith.wire.AnswerWriter,
+    fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> {
+        let .Some(number) = database_number(database) else { return .None }
+        .Some(kept.with() { k => k.users.with() { mut users => users.allowed(by, number, { table: u32 => is_table(number, table) }) } })
+    }
+    fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+        let request = work.request
+        let kind = work.kind
         let run = kept.with() { k => k.runs.fetch_add(1, .AcqRel) } + 1
         let words = request.query.split(" ")
         let first = word(words, 0)
         if first == "echo" { echo(request.parameters, mut answer)? }
         else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
         else if first == "who" {
-            let name = kept.with() { k => k.names.with() { mut known => name_of(known, by) } }
+            let name = kept.with() { k => k.names.with() { mut known => name_of(known, work.by) } }
             one_text(mut answer, "name", name)?
         }
         else if first == "rows" { for i in 0..number(words, 1)? { push_order(mut answer, i)?; tell(send(mut answer))? } }
@@ -201,14 +233,33 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
             pause(number(words, 1)?, mut answer, send)?
             one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
         }
-        else if first == "add" || first == "pad" || first == "refuse" || first == "clash" || first == "damage" || first == "total" {
-            let kept_total = kept.with() { k => k.book.with() { mut book => try write(mut book, request, words, mut answer, send) } }
-            kept_total?
+        else if first == "add" || first == "fill" || first == "pad" || first == "refuse" || first == "clash" {
+            let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, words, mut answer, send) } }
+            written?
             return
+        }
+        else if first == "total" || first == "saves" || first == "empty" || first == "damage" {
+            let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, words) } }
+            one_text(mut answer, first, "$n")?
+        }
+        else if first == "role" || first == "revoke" || first == "user" || first == "remove" {
+            let done = kept.with() { k => k.users.with() { mut users => try manage(mut users, work.by, words) } }
+            one_text(mut answer, "done", done?)?
+        }
+        else if first == "may" {
+            let need = need_from(word(words, 1))?
+            let before = work.allowed.may(need)
+            pause(number(words, 2)?, mut answer, send)?
+            let after = work.allowed.may(need)
+            one_text(mut answer, "may", "${if before { "yes" } else { "no" }} ${if after { "yes" } else { "no" }}")?
         }
         else if first == "old" { fail hemolith.wire.write_id_too_old() }
         else if first == "new" { fail hemolith.wire.write_id_too_new() }
         else if first == "moved" { fail hemolith.wire.structure_changed() }
+        else if first == "blocked" {
+            let ids = [std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 + i } for i in 1u64..3]
+            fail hemolith.wire.delete_blocked("Other rows still point at this one.", [hemolith.wire.Blocker { table: "Order", field: "customer", count: 12, first: ids }], true)
+        }
         else if first == "runs" {
             answer.columns([hemolith.wire.Column { name: "runs", kind: .Int }])?
             answer.begin_row()?
@@ -221,40 +272,125 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
 }
 
 /// The write queries, in the order that a real one works in.
-priv fn write(mut book: Book, request: hemolith.wire.Request, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
-              send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+priv fn write(mut book: Book, work: hemolith.server.Work, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
+              send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) needs { std.sys.Fs } fails { hemolith.wire.Error } {
     let first = word(words, 0)
-    let earlier: Option<Vec<u8>> = if request.write_id is .Some(id) { book.replies.lookup(id) } else { .None }
-    if first == "damage" {
-        if earlier is .Some(saved) && request.write_id is .Some(id) {
-            let bad = saved.clone()
-            bad[bad.len() / 2] = bad[bad.len() / 2] ^ 1
-            book.replies.insert(id, bad)
-        }
-        return
-    }
-    if first == "refuse" {
+    let more = if first == "refuse" { 0 } else { number(words, 1)? }
+    let total = book.total + more
+    let may = match database_number(work.request.database) { .Some(database) => work.allowed.may(.Rows { action: .Add, database, table: 1 }), .None => false }
+    let refusal: Option<hemolith.wire.Error> = if !may { .Some(hemolith.wire.Error.new(.NotAllowed, "missing_permission", "This login can't add to table 1.")) }
+        else if first == "refuse" { .Some(hemolith.wire.Error.new(.Conflict, "refused", "This write is always refused.")) }
+        else if first == "fill" && total > number(words, 2)? { .Some(hemolith.wire.Error.new(.Conflict, "full", "The total would be too big.")) }
+        else { .None }
+    if refusal is .Some(e) {
         // Part of an answer is written before it's refused, and only then does it look for an earlier reply.
         one_text(mut answer, "total", "nothing yet")?
         tell(send(mut answer))?
-        let e = hemolith.wire.Error.new(.Conflict, "refused", "This write is always refused.")
         answer.finish_with_error(e)
-        if earlier is .Some(saved) { answer.send_again(saved.view_of())?; return }
-        if request.write_id is .Some(id) { book.replies.insert(id, e.to_saved()?) }
-        fail e
+        if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
+        if work.once is .Some(once) { save(mut book, once, e.to_saved()?)? }
+        fail e.clone()
     }
-    if earlier is .Some(saved) { answer.send_again(saved.view_of())?; return }
-    let more = if first == "total" { 0 } else { number(words, 1)? }
-    let total = book.total + more
+    if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
     one_text(mut answer, "total", if first == "pad" { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
     answer.changed(more)
+    // An error from this isn't saved. The write wasn't refused, it was only stopped.
     tell(send(mut answer))?
-    if request.write_id is .Some(id) {
-        let saved = answer.finish_to_save()?
-        if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
-        book.replies.insert(id, saved)
-    } else if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
+    let reply: Option<Vec<u8>> = if work.once.is_some() { .Some(answer.finish_to_save()?) } else { .None }
+    if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
+    if work.once is .Some(once) && reply is .Some(bytes) { save(mut book, once, bytes.clone())? }
     book.total = total
+}
+
+/// What this write was told before, if it came before.
+priv fn earlier_reply(book: Book, sent: Option<hemolith.server.Once>) -> Option<Vec<u8>> fails { hemolith.wire.Error } {
+    let .Some(once) = sent else { return .None }
+    let .Some(saved) = book.replies.lookup(once.id) else { return .None }
+    if saved.fingerprint != once.fingerprint { fail hemolith.wire.write_id_reused() }
+    .Some(saved.bytes.clone())
+}
+
+/// Fails before it keeps anything, so the write can't happen without its reply.
+priv fn save(mut book: Book, once: hemolith.server.Once, move bytes: Vec<u8>) needs { std.sys.Fs } fails { hemolith.wire.Error } {
+    add_line(book.path, "${once.id.text()} ${bytes.len()}\n") catch {
+        std.sys.IoError { .. } => fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in can't write to its file."),
+    }
+    book.saves += 1
+    book.replies.insert(once.id, SavedReply { fingerprint: once.fingerprint, bytes })
+}
+
+priv fn add_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(file, line)
+    std.sys.Fs.close(move file)?
+    written?
+}
+
+/// `total`, `saves`, `empty` and `damage ID`, which need no permission.
+priv fn look_after(mut book: Book, words: Vec<str>) -> u64 {
+    let first = word(words, 0)
+    if first == "saves" { return book.saves }
+    if first == "empty" { book.total = 0 }
+    if first == "damage" {
+        let id = std.Uuid.parse(word(words, 1)) catch { std.Malformed { .. } => return 0 }
+        if book.replies.lookup(id) is .Some(saved) {
+            let bad = saved.clone()
+            let middle = bad.bytes.len() / 2
+            bad.bytes[middle] = bad.bytes[middle] ^ 1
+            book.replies.insert(id, bad)
+        }
+    }
+    book.total
+}
+
+/// `role`, `revoke`, `user` and `remove`. Only an admin can.
+priv fn manage(mut users: hemolith.access.State, by: hemolith.access.Login, words: Vec<str>) -> str needs { std.sys.Random } fails { hemolith.wire.Error } {
+    let first = word(words, 0)
+    let name = word(words, 1)
+    let list = word(words, 2)
+    let given: Vec<str> = if list.is_empty() { [] } else { list.split(",") }
+    let permissions = [permission_from(p)? for p in given if first == "role" || first == "revoke"]
+    try {
+        if first == "role" {
+            users.create_role(by, name)?
+            for p in permissions { users.grant(by, name, p)? }
+        } else if first == "revoke" {
+            for p in permissions { let _ = users.revoke(by, name, p)? }
+        } else if first == "remove" {
+            let _ = users.remove_user(by, name)?
+        } else if users.create_user(by, name, .Ordinary, given, .None)? is .Some(password) {
+            return hemolith.access.Password.into_text(move password)
+        }
+        "yes"
+    } catch {
+        e => fail hemolith.wire.Error.new(.NotAllowed, e.code(), "The stand-in can't do that."),
+    }
+}
+
+priv fn bad_permission() -> hemolith.wire.Error { hemolith.wire.Error.new(.BadRequest, "bad_query", "A permission looks like read:1 or change:1.2.") }
+
+/// Such as `read:1`, `change:1.9`, `structure:1` or `export:*`.
+priv fn permission_from(text: str) -> hemolith.access.Permission fails { hemolith.wire.Error } {
+    let parts = text.split(":")
+    let what = word(parts, 0)
+    if what == "export" && word(parts, 1) == "*" { return .Export { databases: .Every } }
+    let place = word(parts, 1).split(".")
+    let database = (std.text.parse_u64(word(place, 0)) catch { _ => fail bad_permission() }).to_u32()
+    if what == "structure" { return .Structure { database } }
+    if what == "export" { return .Export { databases: .One(database) } }
+    let action: hemolith.access.Action = if what == "read" { .Read } else if what == "add" { .Add } else if what == "change" { .Change }
+        else if what == "delete" { .Delete } else { fail bad_permission() }
+    if place.len() < 2 { return .Rows { action, database, tables: .All } }
+    .Rows { action, database, tables: .One((std.text.parse_u64(place[1]) catch { _ => fail bad_permission() }).to_u32()) }
+}
+
+priv fn need_from(text: str) -> hemolith.access.Need fails { hemolith.wire.Error } {
+    match permission_from(text)? {
+        .Rows { action, database, tables: .One(table) } => .Rows { action, database, table },
+        .Structure { database } => .Structure { database },
+        .Export { databases: .One(database) } => .Export { database },
+        _ => fail bad_permission(),
+    }
 }
 
 priv fn word(words: Vec<str>, i: u64) -> str { words.get(i) ?? "" }

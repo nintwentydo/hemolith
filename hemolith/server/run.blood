@@ -24,14 +24,14 @@ priv const CLIENT_LOOK_NS: u64 = 50_000_000
 priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep
-    if take_room(mut room, ready.kind, ready.request.query, shared) is .Some(e) {
+    if take_room(mut room, ready.work.kind, ready.work.request.query, shared) is .Some(e) {
         give_back(mut room, shared)
         outcome.status = status_of(e.kind)
         outcome.code = e.code.clone()
         outcome.bytes = put_error(mut c, outcome.status, e, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
     }
-    let s = Sending { deadline: ready.deadline, row_limit: ready.request.row_limit, held: ready.request.write_id.is_some() }
+    let s = Sending { deadline: ready.deadline, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some() }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = run_it(fd, mut c, move ready, mut s, mut answer, shared)
     // The request itself has gone now. A small answer goes out after this, so a slow reader of one doesn't
@@ -80,7 +80,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
 
 priv fn run_it(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut s: Sending, mut answer: hemolith.wire.AnswerWriter, shared: Shared)
     -> Result<(), hemolith.wire.Error> needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    try Database.run(ready.login, ready.kind, ready.request, mut answer) { mut a => step(fd, mut c, mut s, mut a, shared) }
+    try Database.run(ready.work, mut answer) { mut a => step(fd, mut c, mut s, mut a, shared) }
 }
 
 /// What `run` calls after each batch. It gives back an error once the request has to stop, and the same
@@ -127,7 +127,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
 }
 
 priv fn out_of_time() -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Limit, "out_of_time", "The request ran out of time. Nothing was changed. Set time_limit_ms to give it longer.")
+    hemolith.wire.Error.new(.Limit, "out_of_time", "This request ran out of time and changed nothing. Set time_limit_ms to give it longer.")
 }
 
 /// Nobody reads this one, but the log has its code.

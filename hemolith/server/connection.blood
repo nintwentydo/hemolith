@@ -105,12 +105,12 @@ priv fn put_error(mut c: Conn, status: u16, e: hemolith.wire.Error, allow: str, 
     body.len()
 }
 
-/// A request that may run, and whose it is.
-priv struct Ready { priv kind: RequestKind, priv login: hemolith.access.Login, priv request: hemolith.wire.Request, priv keep: bool, priv deadline: u64 }
+/// A request that may run.
+priv struct Ready { priv work: Work, priv keep: bool, priv deadline: u64 }
 
 priv fn refuse(status: u16, kind: hemolith.wire.Error.Kind, code: str, message: str) -> Stopped { .Refused(refusal(status, kind, code, message)) }
 
-priv fn server_stopping() -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. Nothing was changed.") }
+priv fn server_stopping() -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. This request changed nothing.") }
 
 /// Reads a request and makes every check on it. `.None` is a question about health. `whole` is set once
 /// the request has all arrived, if the connection can go on after it.
@@ -149,7 +149,9 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     if asked_ms > settings.max_time_limit_ms {
         fail refuse(400, .BadRequest, "time_limit_too_long", "time_limit_ms can be up to ${settings.max_time_limit_ms}.")
     }
-    .Some(Ready { kind, login, request, keep: head.keep_alive, deadline: std.sys.Clock.now() + asked_ms * MS })
+    let allowed = look_up_rights(login, kind, request)?
+    let once = take_write_id(mut request, login.number(), kind) catch { e => fail .Refused(Refusal { status: status_of(e.kind), error: e }) }
+    .Some(Ready { work: Work { by: login, allowed, kind, request, once }, keep: head.keep_alive, deadline: std.sys.Clock.now() + asked_ms * MS })
 }
 
 /// The head at the front of `c.rx`, and where it ends.

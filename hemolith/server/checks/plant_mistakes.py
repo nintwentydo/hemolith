@@ -38,6 +38,10 @@ def answers(words):
     return ("answers.py", words)
 
 
+def rights(words):
+    return ("rights.py", words)
+
+
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
 MISTAKES = [
     # 1. A client can cause a trap or a hang
@@ -162,6 +166,38 @@ MISTAKES = [
      ".Table { database, table } if database == a.database =>", ".Table { table, .. } =>", BLOOD_ALLOWED),
     ("being able to change rows isn't being able to change anything", A,
      "let changes = ADD | CHANGE | DELETE | STRUCTURE", "let changes = STRUCTURE", BLOOD_ALLOWED),
+
+    # Whose write it is, and who may write
+    ("the login is left out of the fingerprint", S + "rights.blood",
+     "    before.push_u64_le(number)\n", "", rights("replies stay with their login")),
+    ("a login's name is in the fingerprint, and not its number", S + "connection.blood",
+     "take_write_id(mut request, login.number(), kind)", "take_write_id(mut request, std.bytes.load_u64_le(std.crypto.sha256(outcome.user.clone() ?? \"\"), 0), kind)", rights("a new user with an old name")),
+    ("the database is left out of the fingerprint", W + "request.blood",
+     "    std.json.push_str(mut out, r.database)\n", "    if r.write_id.is_none() { std.json.push_str(mut out, r.database) }\n", rights("replies stay with their login")),
+    ("the path is left out of the fingerprint", S + "rights.blood",
+     "    before.push_byte(match kind { .Query => 0, .Structure => 1 })\n", "", rights("replies stay with their login")),
+    ("the row limit is left out of the fingerprint", W + "request.blood",
+     "    push_limit(mut out, \"row_limit\", r.row_limit)?\n", "    if r.write_id.is_none() { push_limit(mut out, \"row_limit\", r.row_limit)? }\n", rights("replies stay with their login")),
+    ("the order of the parameters changes the fingerprint", W + "request.blood",
+     "    order.sort_by { a, b => r.parameters[a].name.cmp(r.parameters[b].name) }\n", "", rights("replies stay with their login")),
+    ("a login that only reads can send a write with an ID", S + "rights.blood",
+     "if request.write_id.is_some() && !allowed.can_change_any() {", "if request.write_id.is_some() && false {", rights("readers save nothing")),
+    ("a login that can't change the structure can use /structure", S + "rights.blood",
+     "if kind == .Structure && !allowed.can_change_structure() {", "if kind == .Structure && false {", rights("readers save nothing")),
+    ("a dropped table still lets a login write", A,
+     "        if !is_table(table) { continue }\n", "", rights("readers save nothing")),
+    ("a hidden database gets a refusal of its own", S + "rights.blood",
+     "    if !usable { fail unknown_database(name, earlier) }\n", "    if !usable { fail refuse(403, .NotAllowed, \"missing_permission\", \"This login can't use '$name'.$earlier\") }\n", rights("hidden looks missing")),
+    ("a refusal doesn't say that an earlier try may have happened", S + "rights.blood",
+     "\" If this write was sent before, it may have happened then.\"", "\"\"", rights("readers save nothing")),
+    ("the server looks at the permissions again before it runs the request", S + "run.blood",
+     "    try Database.run(ready.work, mut answer)", "    if Database.allowed(ready.work.by, ready.work.request.database) is .Some(now) { ready.work.allowed = now }\n    try Database.run(ready.work, mut answer)",
+     rights("one look for one request")),
+    ("permissions are asked for again half way", S + "stand_in/stand_in.blood",
+     "            let after = work.allowed.may(need)\n",
+     "            let after = kept.with() { k => k.users.with() { mut users => users.allowed(work.by, 1, { _: u32 => true }).may(need) } }\n", rights("one look for one request")),
+    ("a blocked delete doesn't say that there's more", W + "error.blood",
+     "value: .Bool(hidden_blockers) }", "value: .Bool(false) }", rights("a blocked delete")),
 
     ("stopping doesn't wait for requests", S + "server.blood",
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
