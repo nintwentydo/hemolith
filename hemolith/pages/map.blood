@@ -19,7 +19,7 @@ pub fn Space.map_changes(mut sp: Space) -> MapChanges {
     let changed = std.mem.replace(mut sp.changed, Bits.new())
     for c in pages_in(changed, .None) {
         let bits: Vec<u8> = []
-        if c < sp.live.chunks.len() && sp.live.chunks[c].any({ word => word != 0 }) {
+        if c < sp.live.chunks.len() && sp.live.counts[c] > 0 {
             for word in sp.live.chunks[c] { bits.push_u64_le(word) }
         }
         parts.push(Part { index: c, bits })
@@ -123,7 +123,10 @@ priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) n
         // The parts come in order, so this is the last one so far.
         live.reach(part)
         let words = [std.bytes.load_u64_le(bits, i * 8) for i in 0u64..CHUNK_WORDS]
-        for word in words { live.ones += word.popcount() }
+        let ones: u64 = 0
+        for word in words { ones += word.popcount() }
+        live.ones += ones
+        live.counts[part] = ones
         live.chunks[part] = words
         // Pages past the end of the file, or with a fixed use, can't be a tree's.
         if live.first_past(r.pages) { fail bad }

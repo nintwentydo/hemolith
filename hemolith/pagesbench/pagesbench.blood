@@ -31,8 +31,10 @@ fn Shelf.add(mut shelf: Shelf, move pages: Vec<hemolith.pages.NewPage>) {
     for p in move pages {
         let i = p.at.page.to_u64()
         let need = i + 1
-        if shelf.pages.len() < need { shelf.pages.reserve(need - shelf.pages.len()) }
-        while shelf.pages.len() < need { shelf.pages.push(.None) }
+        if shelf.pages.len() < need {
+            shelf.pages.reserve(need - shelf.pages.len())
+            while shelf.pages.len() < need { shelf.pages.push(.None) }
+        }
         shelf.pages[i] = .Some(p)
     }
 }

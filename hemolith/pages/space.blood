@@ -14,10 +14,12 @@ priv const CHUNK: u64 = CHUNK_WORDS * 64
 /// A set of page numbers, one bit each. A part of the file where none are in the set takes no memory.
 struct Bits {
     chunks: Vec<Vec<u64>>,
+    /// How many are in the set in each chunk, so that looking for a gap can skip the full ones.
+    counts: Vec<u64>,
     ones: u64,
 }
 
-fn Bits.new() -> Bits { Bits { chunks: [], ones: 0 } }
+fn Bits.new() -> Bits { Bits { chunks: [], counts: [], ones: 0 } }
 
 fn Bits.has(b: Bits, n: u64) -> bool {
     let c = n / CHUNK
@@ -30,7 +32,8 @@ fn Bits.has(b: Bits, n: u64) -> bool {
 fn Bits.reach(mut b: Bits, c: u64) {
     if b.chunks.len() > c { return }
     b.chunks.reserve(c + 1 - b.chunks.len())
-    while b.chunks.len() <= c { b.chunks.push([]) }
+    b.counts.reserve(c + 1 - b.counts.len())
+    while b.chunks.len() <= c { b.chunks.push([]); b.counts.push(0) }
 }
 
 /// Whether it's new to the set.
@@ -43,6 +46,7 @@ fn Bits.add(mut b: Bits, n: u64) -> bool {
     let was = b.chunks[c][i >> 6]
     if was & bit != 0 { return false }
     b.chunks[c][i >> 6] = was | bit
+    b.counts[c] += 1
     b.ones += 1
     true
 }
@@ -53,6 +57,7 @@ fn Bits.remove(mut b: Bits, n: u64) -> bool {
     let c = n / CHUNK
     let i = n % CHUNK
     b.chunks[c][i >> 6] = b.chunks[c][i >> 6] ^ (1u64 << (i & 63))
+    b.counts[c] -= 1
     b.ones -= 1
     true
 }
@@ -63,6 +68,7 @@ fn Bits.first_gap(b: Bits, n: u64) -> u64 {
     while true {
         let c = at / CHUNK
         if c >= b.chunks.len() || b.chunks[c].len() == 0 { return at }
+        if b.counts[c] == CHUNK { at = (c + 1) * CHUNK; continue }
         let i = at % CHUNK
         let gaps = (std.u64.MAX - b.chunks[c][i >> 6]) >> (i & 63)
         if gaps != 0 { return at + gaps.trailing_zeros() }

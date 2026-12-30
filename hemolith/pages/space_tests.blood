@@ -111,3 +111,25 @@ test "a write that finds the file full leaves everything as it was" {
         }
     }
 }
+
+test "the first gap in a set is found, past parts that are full and parts that are empty" (seed: u64) {
+    let t = std.rand.seeded(seed + 1300)
+    let b = Bits.new()
+    let there = Vec.filled<bool>(4 * CHUNK, false)
+    for c in 0u64..4 {
+        // Full, nearly full, or with nothing in it at all.
+        let kind = if c < 2 { t.below(2) } else { t.below(3) }
+        if kind == 2 { continue }
+        for n in c * CHUNK..(c + 1) * CHUNK { assert b.add(n); there[n] = true }
+        if kind == 1 { for _ in 0u64..3 { let n = c * CHUNK + t.below(CHUNK); assert b.remove(n) == there[n]; there[n] = false } }
+    }
+    for _ in 0u64..60 {
+        let n = t.below(4 * CHUNK)
+        if t.below(2) == 0 { assert b.remove(n) == there[n]; there[n] = false } else { assert b.add(n) != there[n]; there[n] = true }
+        let from = if t.below(4) == 0 { t.below(4) * CHUNK } else { t.below(4 * CHUNK) }
+        let want = from
+        while want < 4 * CHUNK && there[want] { want += 1 }
+        assert b.first_gap(from) == want
+        assert b.ones == there.count({ x => x })
+    }
+}
