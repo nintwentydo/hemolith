@@ -89,7 +89,7 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
     clear_routes(mut r.routes)
     let before = work_of(r.routes)
     let cost: Option<LinkCost> = if found.cost == NOTHING { .None } else { .Some(link_cost(p, p.fields[found.cost.to_u64()])) }
-    let result = try pull(mut r.routes, found, cost, r.until, r.changed)
+    let result = try pull(mut r.routes, found, cost, r.cutoff, r.changed)
     match move result {
         .Ok(fine) => if !fine { fail stop(mut r, .NumberOverflow, found.at, "The lowest total is too big for an int.") },
         .Err(e) => fail walk_failed(mut r, e, found.at),
@@ -105,10 +105,10 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
 priv fn work_of(b: RouteBatch) -> u64 { if b.walk.is_empty() { 0 } else { b.walk[0].left().work } }
 
 /// Gives false if a total doesn't fit an int.
-priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, until: Option<u64>, changed: bool) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.Error } {
+priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.Error } {
     let room = b.room
     b.room = std.num.min(room * 4, MOST_ROWS)
-    provide { hemolith.graph.Links.FromRows(found, cost, until, changed) } {
+    provide { hemolith.graph.Links.FromRows(found, cost, cutoff, changed) } {
         while b.count < room {
             if !b.walk[0].next()? {
                 b.more = false
@@ -141,6 +141,7 @@ priv fn walk_failed(mut r: Runner, e: hemolith.graph.Error, at: hemolith.query.S
         .MemoryLimit => out_of_memory(mut r),
         .CostOverflow => stop(mut r, .NumberOverflow, at, "The lowest total is too big for an int."),
         .SourceFailed(why) if why.code == TOO_LATE => out_of_time(mut r),
+        .SourceFailed(why) if why.code == STOPPED => give_way(mut r),
         .SourceFailed(why) if why.code == NO_OTHER_END => damaged(mut r),
         .SourceFailed(why) => read_failed(mut r, ReadError { code: why.code.clone(), at: why.at, detail: why.detail.clone() }),
         // The table's own check keeps costs from being missing or below zero.
@@ -149,8 +150,9 @@ priv fn walk_failed(mut r: Runner, e: hemolith.graph.Error, at: hemolith.query.S
     }
 }
 
-/// The code of a read that didn't start, because the request has run out of time.
+/// The codes of a read that didn't start, because the request has run out of time or was stopped.
 priv const TOO_LATE: str = "too_late"
+priv const STOPPED: str = "stopped"
 
 /// The code of a link that points at nothing, when no step of the request could have deleted the row.
 priv const NO_OTHER_END: str = "no_other_end"
@@ -159,8 +161,8 @@ priv const NO_OTHER_END: str = "no_other_end"
 priv const READS_PER_LOOK: u64 = 64
 
 /// The links of a walk, read through [[Rows]]. A walk can read a lot before it finds its next route, so
-/// this looks at the clock as well.
-priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, until: Option<u64>, changed: bool): hemolith.graph.Links needs { Rows, std.sys.Clock } {
+/// this sees whether the request has to give up as well.
+priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool): hemolith.graph.Links needs { Rows, std.sys.Clock } {
     let reads: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
 
     fn both_ways() -> bool { found.both_ways }
@@ -168,23 +170,26 @@ priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCo
     fn highest_row() -> Option<u64> { if found.start.table == found.end.table { Rows.highest(found.start.table) } else { .None } }
 
     fn links(row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool fails { hemolith.graph.SourceError } {
-        if is_late(reads, until) { fail hemolith.graph.SourceError { code: TOO_LATE, at: row, detail: "" } }
+        check_read(reads, cutoff, row)?
         read_links(found, cost, changed, row, way, after, mut batch) catch { e => fail source_error(e) }
     }
 
     fn rows(way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.RowBatch) -> bool fails { hemolith.graph.SourceError } {
-        if is_late(reads, until) { fail hemolith.graph.SourceError { code: TOO_LATE, at: 0, detail: "" } }
+        check_read(reads, cutoff, 0)?
         read_ends(found, way, after, mut batch) catch { e => fail source_error(e) }
     }
 }
 
 @inline
-priv fn is_late(reads: std.cell.Cell<u64>, until: Option<u64>) -> bool needs { std.sys.Clock } {
-    let .Some(end) = until else { return false }
+priv fn check_read(reads: std.cell.Cell<u64>, cutoff: Cutoff, row: u64) needs { std.sys.Clock } fails { hemolith.graph.SourceError } {
+    if is_stopped(cutoff) { fail cut_short(row, STOPPED) }
     let n = reads.get() + 1
     reads.set(if n == READS_PER_LOOK { 0 } else { n })
-    n == READS_PER_LOOK && std.sys.Clock.now() >= end
+    if n == READS_PER_LOOK && is_late(cutoff) { fail cut_short(row, TOO_LATE) }
 }
+
+@cold
+priv fn cut_short(row: u64, code: str) -> hemolith.graph.SourceError { hemolith.graph.SourceError { code: code.clone(), at: row, detail: "" } }
 
 priv fn source_error(e: ReadError) -> hemolith.graph.SourceError { hemolith.graph.SourceError { code: e.code.clone(), at: e.at, detail: e.detail.clone() } }
 

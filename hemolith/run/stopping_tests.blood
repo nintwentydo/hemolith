@@ -1,0 +1,178 @@
+/// Requests that are stopped or run out of time, wherever they've got to.
+namespace hemolith.run
+
+priv const STOPPING_SETUP: str = "
+    create table Spot (name text unique, size int check (size < 100) optional);
+    create table Way (a references Spot on delete cascade, b references Spot on delete cascade, from a to b);
+    create table Note (words text, spot references Spot optional inverse notes on delete set null);
+    insert into Spot set name = 'a'; insert into Spot set name = 'b'; insert into Spot set name = 'c'; insert into Spot set name = 'd';
+    insert into Way set a = one(Spot where name = 'a'), b = one(Spot where name = 'b');
+    insert into Way set a = one(Spot where name = 'b'), b = one(Spot where name = 'c');
+    insert into Way set a = one(Spot where name = 'c'), b = one(Spot where name = 'd');
+    insert into Note set words = 'x', spot = one(Spot where name = 'd')"
+
+/// It uses most of what the storage can do.
+priv const LONG_WRITE: str = "
+    insert into Spot set name = 'e', size = 5;
+    update Note set spot = one(Spot where name = 'e') where spot.name = 'd';
+    delete from Spot where name = 'd';
+    create table Late (n int);
+    insert into Late set n = 1;
+    select name, count(notes) as n, list(words from notes) as words from Spot order by name;
+    select end.name as last, hops from paths(Way, 3) where start.name = 'a' order by hops"
+
+priv const LONG_READ: str = "select end.name as last, hops, count(end.notes) as n from shortest(Way) where start.name = 'a' order by hops, last"
+
+/// Time for a request on [[WatchClock]].
+priv fn until_late() -> Limits { Limits { until: .Some(1_000_000), ..PLENTY } }
+
+/// Sends a request that [[cut_short_at]] can stop.
+priv fn send_cut(store: MemoryStore, watch: TablesWatch, text: str, key: Option<WriteKey>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: until_late(), stop: .Some(watch.stop) }
+    let said: Result<str, Error> = provide { Tables.InMemory(store), WatchedTables(watch) } {
+        if key is .Some(k) {
+            let bytes = try change_request_once(q, k, mut known, anything) { result => std.bytes.of_str(refused_code(result)) }
+            match bytes {
+                .Ok(b) => .Ok(std.text.from_utf8_lossy(b)),
+                .Err(e) => .Err(e),
+            }
+        } else if changes_anything(request) {
+            match (try change_request(q, mut known, anything)) {
+                .Ok(done) => .Ok("changed ${done.changed}"),
+                .Err(e) => .Err(e),
+            }
+        } else {
+            match (try read_request(q, mut known, anything)) {
+                .Ok(answer) => .Ok(answer_text(answer)),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+    match said {
+        .Ok(words) => words,
+        .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+    }
+}
+
+test "a request can be cut short during any call to the storage" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        cut_everywhere(watch)?
+    }
+}
+
+priv fn cut_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { ReadError } {
+    provide { WatchClock(watch) } {
+        let cuts: u64 = 0
+        for (text, key) in [(LONG_WRITE.clone(), Option<WriteKey>.None), (LONG_WRITE.clone(), .Some(test_key(1, 1))), (LONG_READ.clone(), .None)] {
+            let counts: Vec<(TablesOp, u64)> = []
+            let whole = ""
+            {
+                let store = store_with(STOPPING_SETUP)?
+                defer MemoryStore.release(move store)
+                reset_watch(watch)
+                whole = send_cut(store, watch, text, key)
+                counts = [(op, calls_of(watch, op)) for op in EVERY_OP]
+            }
+            if whole.contains(":") { dbg("Uncut: $whole") }
+            assert !whole.contains(":")
+            for (op, calls) in counts {
+                for nth in 1..=calls {
+                    for (what, code) in [(CutShort.Stopped, "stopped"), (.OutOfTime, "time_limit")] {
+                        let store = store_with(STOPPING_SETUP)?
+                        defer MemoryStore.release(move store)
+                        let before = saved_rows(store, ["Spot", "Way", "Note"])?
+                        reset_watch(watch)
+                        cut_short_at(watch, op, nth, what)
+                        let said = send_cut(store, watch, text, key)
+                        let order = order_of(watch)
+                        cuts += 1
+                        // Before `earlier` has answered, another copy could have worked.
+                        let is_early = key.is_some() && op is .Structure | .Begin
+                        let wanted = if is_early { "nobody knows: $code" } else { "nothing changed: $code" }
+                        // A short read can be done before it next looks at the clock.
+                        if text == LONG_READ && what is .OutOfTime && said == whole { continue }
+                        if said != wanted { dbg("$op $nth $what: $said, not $wanted") }
+                        assert said == wanted
+                        assert saved_rows(store, ["Spot", "Way", "Note"])? == before && store.schema().table_named("Late") is .None
+                        assert calls_of(watch, .Finish) == (if op is .Finish { 1 } else { 0 }) && calls_of(watch, .KeepRefusal) == 0
+                        // It stops soon, not when it's finished anyway. It looks once for each batch of rows, and one
+                        // batch can take a few calls.
+                        if what is .Stopped {
+                            let at = place_of(order, op, nth)
+                            let more: u64 = 0
+                            for later in order[at + 1..] { if !(later is .Undo | .Settle) { more += 1 } }
+                            if more > 3 { dbg("$op $nth went on for $more calls") }
+                            assert more <= 3
+                        }
+                        // It isn't on record, so with more time the same write happens, and only once.
+                        reset_watch(watch)
+                        assert send_cut(store, watch, text, key) == whole
+                        if key.is_some() {
+                            assert send_cut(store, watch, text, key) == whole
+                            assert calls_of(watch, .Finish) == 1
+                        }
+                    }
+                }
+            }
+        }
+        assert cuts > 100
+    }
+}
+
+/// Where an op's `nth` call is in the order.
+priv fn place_of(order: Vec<TablesOp>, op: TablesOp, nth: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..order.len() {
+        if order[i] == op { seen += 1 }
+        if seen == nth { return i }
+    }
+    order.len() - 1
+}
+
+test "a write can be cut short until it's saved, and not after that" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        cut_around_the_save(watch)?
+    }
+}
+
+priv fn cut_around_the_save(watch: TablesWatch) needs { std.sys.Random } fails { ReadError } {
+    provide { WatchClock(watch) } {
+        for (what, code) in [(CutShort.Stopped, "stopped"), (.OutOfTime, "time_limit")] {
+            let store = store_with(STOPPING_SETUP)?
+            defer MemoryStore.release(move store)
+            let text = "insert into Spot set name = 'e'"
+            reset_watch(watch)
+            assert cut_while_replying(store, watch, text, what) == "nothing changed: $code"
+            assert calls_of(watch, .Finish) == 0 && calls_of(watch, .KeepRefusal) == 0
+            reset_watch(watch)
+            cut_short_once_saved(watch, what)
+            assert send_cut(store, watch, text, .Some(test_key(1, 1))) == "changed 1"
+            let found = say(store, "select name from Spot where name = 'e'", Params.new(), anything)
+            if found != "changed 0 name | 'e'" { dbg("Then: $found") }
+            assert found == "changed 0 name | 'e'"
+        }
+    }
+}
+
+/// Making the reply is the last thing before the save.
+priv fn cut_while_replying(store: MemoryStore, watch: TablesWatch, text: str, what: CutShort) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: until_late(), stop: .Some(watch.stop) }
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        let said = try change_request_once(q, test_key(1, 1), mut known, anything) { result => {
+            cut_now(watch, what)
+            std.bytes.of_str(refused_code(result))
+        } }
+        match said {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+        }
+    }
+}

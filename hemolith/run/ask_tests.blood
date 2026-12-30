@@ -69,7 +69,7 @@ priv fn store_with(text: str) -> MemoryStore needs { std.sys.Clock, std.sys.Rand
 }
 
 /// Every row of some tables, as they're saved.
-priv fn saved_rows(store: MemoryStore, tables: Vec<str>) -> str fails { ReadError } {
+priv fn saved_rows(store: MemoryStore, tables: Vec<str>) -> str needs { std.sys.Clock } fails { ReadError } {
     let schema = store.schema()
     let out: Vec<str> = []
     let batch = RowBatch.new()

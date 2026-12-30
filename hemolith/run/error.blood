@@ -51,6 +51,8 @@ pub enum Error.Kind {
     NumberOverflow, Underflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
     // Limits.
     WorkLimit, MemoryLimit, RowLimit, TimeLimit, ReplyTooLong, SchemaChanged,
+    /// Whoever sent it stopped it, with [[Question.stop]].
+    Stopped,
     /// Another write used this write's ID.
     WriteIdReused,
     /// The write's ID is so old that its record would have gone, so it might have run before.
@@ -112,6 +114,7 @@ pub fn Error.code(e: Error) -> str {
         .TimeLimit => "time_limit",
         .ReplyTooLong => "reply_too_long",
         .SchemaChanged => "schema_changed",
+        .Stopped => "stopped",
         .WriteIdReused => "write_id_reused",
         .WriteExpired => "write_expired",
         .BadWriteId => "bad_write_id",
@@ -132,6 +135,8 @@ priv fn nobody_knows(e: Error, has_id: bool) -> Error {
     let what: str = match e.kind {
         .Storage(_) => e.message.clone(),
         .SchemaChanged => "The structure of the database keeps changing.",
+        .TimeLimit => "This request took too long.",
+        .Stopped => "This request was stopped.",
         _ => "The storage refused this in a way that it never should: ${e.code()}.",
     }
     let advice: str = if has_id { "Send it again with the same ID." } else { "Look for the changes before you try again." }

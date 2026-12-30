@@ -43,9 +43,9 @@ test "JSON that can't be saved again is refused, and never turns into a missing 
         let known = Structure.unknown()
         provide { Tables.InMemory(store) } {
             Rows.structure(mut known)?
-            Changes.begin(known.id)?
+            Changes.begin(known.id, Cutoff {})?
             let _ = Changes.insert(number_of_table(known.schema, "T"), .None, row)?
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
         }
         let before = saved_rows(store, ["T"])?
         for text in ["update T set b = a where true", "insert into T set a = one(T).a, n = 2", "insert into T set a = '1', b = one(T).a, n = 2"] {
@@ -71,7 +71,7 @@ test "a link to nothing is damage, unless this request could have made it" {
             let row: Vec<u8> = []
             let ends: hemolith.value.FieldType = .Reference([spot])
             hemolith.value.push_row(mut row, 1, [.Some(ends.clone()), .Some(ends)], [.Reference(hemolith.value.RowRef { table: spot, id: uid(1) }), .Reference(hemolith.value.RowRef { table: spot, id: uid(2) })])?
-            Changes.begin(known.id)?
+            Changes.begin(known.id, Cutoff {})?
             let _ = Changes.insert(way, .None, row)?
             let text = "select hops from paths(Way, 1)"
             let request = hemolith.query.parse(text)?

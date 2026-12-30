@@ -19,6 +19,8 @@ ON_PURPOSE = {
     "numbers_ran_out", "slots_ran_out", "key_too_long", "reply_too_long",
     # Writes with an ID. No question sends one.
     "write_id_reused", "write_expired", "bad_write_id",
+    # Nothing stops a question.
+    "stopped",
     # Logins. The questions run as someone who can do everything.
     "missing_permission",
     # Something's broken, or the caller did the steps in the wrong order.

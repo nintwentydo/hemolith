@@ -21,7 +21,7 @@ priv fn speed_store(customers: u64, each: u64) -> Option<MemoryStore> needs { st
     .Some(store)
 }
 
-priv fn speed_fill(store: MemoryStore, customers: u64, each: u64) fails { ChangeError, hemolith.value.Error } {
+priv fn speed_fill(store: MemoryStore, customers: u64, each: u64) needs { std.sys.Clock } fails { ChangeError, hemolith.value.Error } {
     let s = store.schema()
     let (customer, purchase, knows) = (number_of_table(s, "Customer"), number_of_table(s, "Purchase"), number_of_table(s, "Knows"))
     provide { Tables.InMemory(store) } {
@@ -41,28 +41,30 @@ priv fn speed_fill(store: MemoryStore, customers: u64, each: u64) fails { Change
                 if customers > 20 { let _ = Changes.insert(knows, .None, row_of(s, "Knows", [("a", ref_to(customer, i + 1)), ("b", ref_to(customer, (i + step) % customers + 1))])?)? }
             }
         }
-        Changes.finish(.None)?
+        Changes.finish(.None, Cutoff {})?
     }
 }
 
 /// Times one request over and over: reading the text, checking it and running it.
 priv fn time_request(mut b: std.perf.Bencher, customers: u64, each: u64, text: str) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { time_request_with(mut b, customers, each, text) }
+}
+
+priv fn time_request_with(mut b: std.perf.Bencher, customers: u64, each: u64, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let seen: u64 = 0
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let .Some(store) = speed_store(customers, each) else { return 0 }
-        let params = Params.new()
-        params.set("id", .Text(uid(5).text()))
-        let known = Structure.unknown()
-        provide { Tables.InMemory(store) } {
-            while b.step() {
-                let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => break }
-                let q = Question { request, text, params, now: 0, limits: PLENTY }
-                let answer: Option<Answer> = try read_request(q, mut known, anything)
-                if answer is .Some(a) { seen += a.row_count() }
-            }
+    let .Some(store) = speed_store(customers, each) else { return 0 }
+    let params = Params.new()
+    params.set("id", .Text(uid(5).text()))
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        while b.step() {
+            let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => break }
+            let q = Question { request, text, params, now: 0, limits: PLENTY }
+            let answer: Option<Answer> = try read_request(q, mut known, anything)
+            if answer is .Some(a) { seen += a.row_count() }
         }
-        MemoryStore.release(move store)
     }
+    MemoryStore.release(move store)
     if seen == 0 { dbg("Nothing came back from $text") }
     seen
 }
@@ -95,17 +97,19 @@ pub fn bench_only_check_by_id(mut b: std.perf.Bencher) -> u64 { time_part(mut b,
 pub fn bench_only_run_by_id(mut b: std.perf.Bencher) -> u64 { time_part(mut b, true) }
 
 priv fn time_part(mut b: std.perf.Bencher, runs: bool) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { time_part_with(mut b, runs) }
+}
+
+priv fn time_part_with(mut b: std.perf.Bencher, runs: bool) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let seen: u64 = 0
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let .Some(store) = speed_store(10_000, 1) else { return 0 }
-        let known = Structure.unknown()
-        provide { Tables.InMemory(store) } {
-            let _ = try Rows.structure(mut known)
-            let steps: Option<u64> = if runs { try repeat_run(mut b, known) } else { try repeat_check(mut b, known) }
-            seen = steps ?? 0
-        }
-        MemoryStore.release(move store)
+    let .Some(store) = speed_store(10_000, 1) else { return 0 }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        let _ = try Rows.structure(mut known)
+        let steps: Option<u64> = if runs { try repeat_run(mut b, known) } else { try repeat_check(mut b, known) }
+        seen = steps ?? 0
     }
+    MemoryStore.release(move store)
     seen
 }
 

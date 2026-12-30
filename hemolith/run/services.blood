@@ -96,13 +96,18 @@ pub service Rows {
 /// and `keep_refusal` wait for those as well as their own. Any other way to end has to call
 /// [[Changes.settle]] before it tells anyone anything: a repeat that gets its first reply, a refusal
 /// with no key, and a request that changed nothing.
+///
+/// **Giving up.** A request holds everyone else up while it's open. So each call that can take long gets a
+/// [[Cutoff]], and has to look at it at least every 100 ms, with [[Cutoff.check]]. That goes for the wait
+/// in `begin` as well. `keep_refusal` and `settle` don't get one, because nobody can be told anything
+/// before they're done.
 pub service Changes {
     /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works. Requests that change
     /// things run one at a time, so this may wait for another one to end.
     ///
     /// `structure` is the one that the request was checked against. If that isn't this database's latest,
-    /// it fails with `StructureChanged`. Nothing has happened by then, and there's nothing to undo.
-    fn begin(structure: StructureId) fails { ChangeError }
+    /// it fails with `StructureChanged`. Whatever it fails with, there's nothing to undo.
+    fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError }
 
     /// What became of an earlier write with this ID. Refusals count too. It fails with `BadWriteId` if the
     /// ID isn't a UUIDv7, or its time is more than a day ahead of the server's clock.
@@ -123,14 +128,14 @@ pub service Changes {
     /// Each row that had a reference cleared and is still there goes in `cleared` once, so that the
     /// caller can check it again. If more than `most` rows would be removed or cleared, it fails with
     /// `TooManyRows`.
-    fn delete(table: u32, numbers: [u64], most: u64, mut cleared: Vec<RowAt>) fails { ChangeError }
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) fails { ChangeError }
 
     /// Moves the database to a new schema, doing every step in `steps`, which come from `schema.apply`.
     ///
     /// For `CheckRows` the layer looks at required fields, choices and the tables a reference can point
     /// to. It can't read a `check`, so the caller reads those rows again afterwards and does that part.
     /// For `LosesData` the caller has already asked the user.
-    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError }
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError }
 
     /// Looks at unique rules and references, then makes the whole request real. It refuses for the first
     /// of these it finds: two rows that clash, rows in the way of a delete, and a reference to a row that
@@ -140,8 +145,8 @@ pub service Changes {
     /// keep one and lose the other. It's at most [[MAX_REPLY_BYTES]].
     ///
     /// Once the record has been handed over to be saved, only two things can come back: it worked, or
-    /// `MaybeSaved`. It waits as long as that takes. No time limit counts by then.
-    fn finish(reply: Option<SavedReply>) fails { ChangeError }
+    /// `MaybeSaved`. It waits as long as that takes, and `cutoff` doesn't count by then.
+    fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError }
 
     /// Saves the reply to a write that was refused, and nothing else. Call it after [[Changes.undo]]. It's
     /// a whole request of its own, with no `begin` or `finish`.
@@ -164,6 +169,33 @@ pub service Changes {
     /// lost, so the caller has to give this error and not the answer or refusal it had ready.
     fn settle() fails { ChangeError }
 }
+
+/// When a request has to give up, whatever it's doing. A layer can't hold on to one between calls, because
+/// the flag in it is only lent.
+@derive(Copy)
+pub struct Cutoff {
+    /// On the clock of `std.sys.Clock.now()`. `.None` means never.
+    pub until: Option<u64> = .None,
+    /// It turns true, from any thread, when nobody wants the answer any more.
+    pub stop: Option<view std.sync.Atomic<bool>> = .None,
+}
+
+/// Fails with `Stopped` or `OutOfTime` if the request has to give up. It costs about as much as looking at a
+/// clock.
+pub fn Cutoff.check(c: Cutoff) needs { std.sys.Clock } fails { ChangeError } {
+    if is_stopped(c) { fail .Stopped }
+    if is_late(c) { fail .OutOfTime }
+}
+
+@inline
+priv fn is_stopped(c: Cutoff) -> bool { if c.stop is .Some(flag) { is_up(flag) } else { false } }
+
+/// Blood only loads an atomic that it gets as itself, not one inside something else.
+@inline
+priv fn is_up(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Relaxed) }
+
+@inline
+priv fn is_late(c: Cutoff) -> bool needs { std.sys.Clock } { if c.until is .Some(end) { std.sys.Clock.now() >= end } else { false } }
 
 /// The structure that a request is checked against. Two with the same ID are the same.
 pub struct Structure { pub id: StructureId, pub schema: hemolith.schema.Schema }
@@ -233,6 +265,9 @@ pub enum ChangeError {
     /// The structure isn't the one the request was checked against. Only `begin` gives this. Check the
     /// request again and start over.
     StructureChanged,
+    /// The [[Cutoff]] said to give up. Nothing was saved, and nothing will be. Neither of these is the
+    /// write's fault, so they never go on record as its reply.
+    Stopped, OutOfTime,
     /// A write's ID isn't a UUIDv7, or it's from more than a day ahead.
     BadWriteId,
     IdTaken { table: u32, id: std.Uuid },

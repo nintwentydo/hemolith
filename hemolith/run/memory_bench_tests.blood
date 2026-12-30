@@ -16,7 +16,7 @@ priv fn bench_store() -> Option<MemoryStore> needs { std.sys.Clock, std.sys.Rand
     .Some(store)
 }
 
-priv fn bench_fill(store: MemoryStore) fails { ChangeError, hemolith.value.Error } {
+priv fn bench_fill(store: MemoryStore) needs { std.sys.Clock } fails { ChangeError, hemolith.value.Error } {
     let s = store.schema()
     let t = number_of_table(s, "T")
     let .Some(table) = s.table_named("T") else { return }
@@ -29,7 +29,7 @@ priv fn bench_fill(store: MemoryStore) fails { ChangeError, hemolith.value.Error
             hemolith.value.push_row(mut row, table.version, table.slots(), [.Int(bench_n(i)), .Int(i.to_i64())])?
             let _ = Changes.insert(t, .Some(uid(i + 1)), row)?
         }
-        Changes.finish(.None)?
+        Changes.finish(.None, Cutoff {})?
     }
 }
 
@@ -48,68 +48,74 @@ pub fn bench_memory_load(mut b: std.perf.Bencher) -> u64 {
 
 /// One step is a scan of the whole million, in batches of 1,000.
 pub fn bench_memory_scan(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { steps_of_memory_scan(mut b) }
+}
+
+priv fn steps_of_memory_scan(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let seen: u64 = 0
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let .Some(store) = bench_store() else { return 0 }
-        let t = number_of_table(store.schema(), "T")
-        let batch = RowBatch.new()
-        provide { Tables.InMemory(store) } {
-            while b.step() {
-                let after: Option<u64> = .None
-                loop {
-                    batch.reset(1_000, 1_000_000)
-                    let more = Rows.scan(t, after, mut batch) catch { ReadError { .. } => false }
-                    seen += batch.len()
-                    if !more || batch.len() == 0 { break }
-                    after = .Some(batch.number(batch.len() - 1))
-                }
+    let .Some(store) = bench_store() else { return 0 }
+    let t = number_of_table(store.schema(), "T")
+    let batch = RowBatch.new()
+    provide { Tables.InMemory(store) } {
+        while b.step() {
+            let after: Option<u64> = .None
+            loop {
+                batch.reset(1_000, 1_000_000)
+                let more = Rows.scan(t, after, mut batch) catch { ReadError { .. } => false }
+                seen += batch.len()
+                if !more || batch.len() == 0 { break }
+                after = .Some(batch.number(batch.len() - 1))
             }
         }
-        MemoryStore.release(move store)
     }
+    MemoryStore.release(move store)
     seen
 }
 
 /// One step finds 1,000 rows by ID, far apart, in one call.
 pub fn bench_memory_find(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { steps_of_memory_find(mut b) }
+}
+
+priv fn steps_of_memory_find(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let seen: u64 = 0
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let .Some(store) = bench_store() else { return 0 }
-        let t = number_of_table(store.schema(), "T")
-        let batch = RowBatch.new()
-        let ids: Vec<std.Uuid> = [uid(i * 104_729 % BENCH_ROWS + 1) for i in 0..1_000u64]
-        provide { Tables.InMemory(store) } {
-            while b.step() {
-                batch.reset(1_000, 1_000_000)
-                let _ = try Rows.find(t, ids, mut batch)
-                seen += batch.len()
-            }
+    let .Some(store) = bench_store() else { return 0 }
+    let t = number_of_table(store.schema(), "T")
+    let batch = RowBatch.new()
+    let ids: Vec<std.Uuid> = [uid(i * 104_729 % BENCH_ROWS + 1) for i in 0..1_000u64]
+    provide { Tables.InMemory(store) } {
+        while b.step() {
+            batch.reset(1_000, 1_000_000)
+            let _ = try Rows.find(t, ids, mut batch)
+            seen += batch.len()
         }
-        MemoryStore.release(move store)
     }
+    MemoryStore.release(move store)
     seen
 }
 
 /// One step is 1,000 calls, each for the ten rows with one value.
 pub fn bench_memory_range(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { steps_of_memory_range(mut b) }
+}
+
+priv fn steps_of_memory_range(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let seen: u64 = 0
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let .Some(store) = bench_store() else { return 0 }
-        let index = plain_indexes(store.schema())[0].number
-        let batch = NumberBatch.new()
-        let ranges: Vec<KeyRange> = [bench_range(i * 7 % (BENCH_ROWS / 10)) for i in 0..1_000u64]
-        provide { Tables.InMemory(store) } {
-            while b.step() {
-                for r in ranges {
-                    batch.reset(100)
-                    let place = Place {}
-                    let _ = try Rows.range(index, r, false, mut place, mut batch)
-                    seen += batch.len()
-                }
+    let .Some(store) = bench_store() else { return 0 }
+    let index = plain_indexes(store.schema())[0].number
+    let batch = NumberBatch.new()
+    let ranges: Vec<KeyRange> = [bench_range(i * 7 % (BENCH_ROWS / 10)) for i in 0..1_000u64]
+    provide { Tables.InMemory(store) } {
+        while b.step() {
+            for r in ranges {
+                batch.reset(100)
+                let place = Place {}
+                let _ = try Rows.range(index, r, false, mut place, mut batch)
+                seen += batch.len()
             }
         }
-        MemoryStore.release(move store)
     }
+    MemoryStore.release(move store)
     seen
 }
 

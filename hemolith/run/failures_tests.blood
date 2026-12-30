@@ -291,30 +291,6 @@ priv fn code_and_mark(result: Result<Done, Error>) -> Vec<u8> {
     }
 }
 
-test "the time limit doesn't stop a write that's being saved" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let store = store_with(FAILING_SETUP)?
-        defer MemoryStore.release(move store)
-        let text = "insert into Shop set name = 'East'"
-        let request = hemolith.query.parse(text)?
-        let limits = PLENTY
-        limits.until = .Some(std.sys.Clock.now() + 1_000_000)
-        let q = Question { request, text, params: Params.new(), now: 0, limits }
-        let known = Structure.unknown()
-        provide { Tables.InMemory(store) } {
-            // The reply is made last of all before saving, and here that takes far too long.
-            let bytes = change_request_once(q, test_key(1, 1), mut known, anything) { result => {
-                std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000 })
-                code_and_mark(result)
-            } }?
-            assert std.text.from_utf8_lossy(bytes) == "changed 1"
-            // The time really was up.
-            let late = change_request_once(q, test_key(2, 1), mut known, anything) { result => code_and_mark(result) }?
-            assert std.text.from_utf8_lossy(late) == "time_limit, false"
-        }
-    }
-}
-
 /// Everything the storage can refuse with, whether or not the call it comes from ever should.
 priv fn every_failure() -> Vec<ChangeError> {
     let (one, two) = (uid(1), uid(2))
@@ -322,7 +298,7 @@ priv fn every_failure() -> Vec<ChangeError> {
         .StructureChanged, .BadWriteId, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
         .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
         .KeyTooLong { table: 1, index: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
-        .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }),
+        .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }), .Stopped, .OutOfTime,
     ]
 }
 
