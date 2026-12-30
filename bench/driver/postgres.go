@@ -226,15 +226,17 @@ func (d *pgDB) Changes(ctx context.Context) (map[string]int64, error) {
 	})
 }
 
+// Adding up no rows gives NULL, and `delete_order` can empty the tiny data, so every sum falls back to 0.
 func (d *pgDB) Totals(ctx context.Context) (map[string]int64, error) {
 	return d.count(ctx, []pgCount{
 		{"SELECT count(*) FROM customers", []string{"customers"}},
-		{"SELECT count(*), sum(stock)::bigint FROM products", []string{"products", "stock"}},
-		{"SELECT count(*), sum(total)::bigint FROM orders", []string{"orders", "order_total"}},
-		{"SELECT count(*), sum(quantity)::bigint, sum(quantity * price)::bigint, sum(quantity * product)::bigint FROM order_lines",
+		{"SELECT count(*), coalesce(sum(stock), 0)::bigint FROM products", []string{"products", "stock"}},
+		{"SELECT count(*), coalesce(sum(total), 0)::bigint FROM orders", []string{"orders", "order_total"}},
+		{"SELECT count(*), coalesce(sum(quantity), 0)::bigint, coalesce(sum(quantity * price), 0)::bigint, " +
+			"coalesce(sum(quantity * product), 0)::bigint FROM order_lines",
 			[]string{"order_lines", "line_quantity", "line_value", "line_products"}},
 		{"SELECT count(*) FROM people", []string{"people"}},
-		{"SELECT count(*), sum(since / 1000)::bigint FROM friendships WHERE person < friend", []string{"friendships", "friend_since_seconds"}},
+		{"SELECT count(*), coalesce(sum(since / 1000), 0)::bigint FROM friendships WHERE person < friend", []string{"friendships", "friend_since_seconds"}},
 		{"SELECT count(*) FROM posts", []string{"posts"}},
 		{"SELECT count(*) FROM likes", []string{"likes"}},
 	})

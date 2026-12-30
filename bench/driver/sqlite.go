@@ -447,12 +447,13 @@ func (d *liteDB) Changes(context.Context) (map[string]int64, error) {
 func (d *liteDB) Totals(context.Context) (map[string]int64, error) {
 	return d.count([]liteCount{
 		{"customers", "SELECT count(*) FROM customers"},
-		{"products stock", "SELECT count(*), sum(stock) FROM products"},
-		{"orders order_total", "SELECT count(*), sum(total) FROM orders"},
+		{"products stock", "SELECT count(*), coalesce(sum(stock), 0) FROM products"},
+		{"orders order_total", "SELECT count(*), coalesce(sum(total), 0) FROM orders"},
 		{"order_lines line_quantity line_value line_products",
-			"SELECT count(*), sum(quantity), sum(quantity * price), sum(quantity * product) FROM order_lines"},
+			"SELECT count(*), coalesce(sum(quantity), 0), coalesce(sum(quantity * price), 0), " +
+				"coalesce(sum(quantity * product), 0) FROM order_lines"},
 		{"people", "SELECT count(*) FROM people"},
-		{"friendships friend_since_seconds", "SELECT count(*), sum(since / 1000) FROM friendships WHERE person < friend"},
+		{"friendships friend_since_seconds", "SELECT count(*), coalesce(sum(since / 1000), 0) FROM friendships WHERE person < friend"},
 		{"posts", "SELECT count(*) FROM posts"},
 		{"likes", "SELECT count(*) FROM likes"},
 	})
