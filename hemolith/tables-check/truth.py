@@ -412,9 +412,9 @@ class Truth:
 
     # What reads should say
 
-    def index_order(self, t, names, directions):
+    def index_order(self, t, names, directions, unique):
         parts = [self.order(t, t.field(n)) for n in names]
-        if not any(directions) and t.either_way(names) and names in t.uniques:
+        if unique and t.either_way(names):
             x, y = sorted((names.index(t.ends["first"]), names.index(t.ends["second"])))
             (a,), (b,) = parts[x], parts[y]
             parts[x], parts[y] = [f"min({a}, {b})"], [f"max({a}, {b})"]

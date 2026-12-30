@@ -1,0 +1,307 @@
+"""One short history for each hard case, so that none of them hangs on luck. Each story names the counts it has to raise."""
+
+DAY = 86_400_000
+STORIES = {}
+
+
+def story(*raises, needs=None):
+    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`."""
+    def add(make):
+        STORIES[make.__name__] = raises, needs, make
+        return make
+    return add
+
+
+# Short ways to write events
+
+def table(name, *fields, unique=(), ends=None):
+    return {"CreateTable": {"name": name, "fields": list(fields), "uniques": [list(u) for u in unique], "ends": ends}}
+
+
+def index(name, *fields):
+    """`-x` is x with the highest first."""
+    return {"CreateIndex": {"table": name, "fields": [{"name": f.lstrip("-"), "descending": f[0] == "-"} for f in fields]}}
+
+
+def field(name, kind="text", optional=True, **more):
+    return {"name": name, "kind": {"name": kind} | {k: v for k, v in more.items() if k in ("list", "places")}, "optional": optional} \
+        | {k: v for k, v in more.items() if k == "default"}
+
+
+def ref(name, *tables, delete="restrict", optional=True):
+    return {"name": name, "kind": {"name": "references", "list": list(tables)}, "optional": optional, "on_delete": delete}
+
+
+def pair(both_ways=False):
+    return {"first": "a", "second": "b", "both_ways": both_ways}
+
+
+def to(row, name):
+    return {"row": row, "table": name}
+
+
+def put(row, name, /, own=True, **values):
+    return ["insert", {"row": row, "table": name, "own": own, "values": values}]
+
+
+def change(row, /, **values):
+    return ["update", {"row": row, "values": values}]
+
+
+def delete(*rows, most=0):
+    return ["delete", {"rows": list(rows), "most": most}]
+
+
+def request(*steps, end="finish", **said):
+    return [["begin", said], *steps, [end]]
+
+
+def restructure(*changes):
+    return request(["restructure", {"changes": list(changes)}])
+
+
+# Links
+
+@story("a link from a row to itself", "two links between the same pair", "both orders of a pair that goes both ways")
+def links_of_every_sort():
+    events = restructure(table("Person", field("name")),
+                         table("Knows", ref("a", "Person", delete="cascade", optional=False), ref("b", "Person", optional=False), field("n", "int"),
+                               ends=pair(True)),
+                         table("Trip", ref("a", "Person", optional=False), ref("b", "Person", delete="cascade", optional=False), ends=pair()),
+                         index("Knows", "b", "a"), index("Knows", "-a", "n"), index("Trip", "a", "-b"))
+    people = [put(f"p{i}", "Person", name="ab"[i % 2]) for i in range(5)]
+    events += request(*people)
+    both = [("p0", "p0"), ("p0", "p1"), ("p0", "p1"), ("p1", "p0"), ("p2", "p1"), ("p3", "p0"), ("p3", "p3"), ("p3", "p3")]
+    for name in ("Knows", "Trip"):
+        for i, (a, b) in enumerate(both):
+            events += request(put(f"{name}{i}", name, a=to(a, "Person"), b=to(b, "Person")))
+    # A link moves one end, then the other, then turns round. Another becomes a link to itself, and stops being one.
+    events += request(change("Knows4", a=to("p3", "Person")), change("Knows4", b=to("p2", "Person")))
+    events += request(change("Knows1", a=to("p1", "Person"), b=to("p0", "Person")))
+    events += request(change("Trip1", b=to("p0", "Person")))
+    events += request(change("Trip0", b=to("p4", "Person")), change("Knows0", a=to("p4", "Person")))
+    events += request(delete("Knows1"), delete("Trip1"))
+    # One end cascades and the other restricts, so the side a row is on matters.
+    events += request(delete("p3"))
+    events += request(delete("Trip5", "Trip6", "Trip7"), delete("p3"))
+    events += request(delete("Knows4"), delete("p3"))
+    return events + request(delete("p0")) + request(delete("p1"))
+
+
+@story("a pair that clashes with itself the other way round")
+def one_link_for_each_pair():
+    events = restructure(table("Person", field("name")),
+                         table("Friend", ref("a", "Person", optional=False), ref("b", "Person", optional=False), field("n", "int"), ends=pair(True),
+                               unique=[("b", "n", "a"), ("n",)]))
+    events += request(*[put(f"p{i}", "Person", name="x") for i in range(3)])
+    events += request(put("f1", "Friend", a=to("p0", "Person"), b=to("p1", "Person"), n="1"))
+    events += request(put("f2", "Friend", a=to("p1", "Person"), b=to("p0", "Person"), n="1"))
+    events += request(put("f3", "Friend", a=to("p1", "Person"), b=to("p0", "Person"), n="2"))
+    events += request(put("f4", "Friend", a=to("p2", "Person"), b=to("p2", "Person"), n=None), put("f5", "Friend", a=to("p2", "Person"),
+                                                                                                   b=to("p2", "Person"), n=None))
+    # Turning one round changes nothing for the rule. The ends going one way sets both orders free, and going back brings the clash back.
+    events += request(change("f1", a=to("p1", "Person"), b=to("p0", "Person")))
+    events += restructure({"SetEnds": {"table": "Friend", "ends": pair()}}, {"DropUnique": {"table": "Friend", "fields": ["n"]}})
+    events += request(put("f6", "Friend", a=to("p0", "Person"), b=to("p1", "Person"), n="1"))
+    events += restructure({"SetEnds": {"table": "Friend", "ends": pair(True)}})
+    events += request(delete("f6"))
+    return events + restructure({"SetEnds": {"table": "Friend", "ends": pair(True)}}) + restructure({"SetEnds": {"table": "Friend", "ends": None}})
+
+
+@story("a row that points at itself", "two rows that point at each other", "a target inserted after the row that points at it",
+       "a target deleted, then pointed at")
+def rows_that_point():
+    events = restructure(table("A", field("n", "int"), ref("r", "A"), ref("s", "A", delete="set null")), index("A", "r", "n"))
+    events += request(put("me", "A", n="1", r=to("me", "A"), s=to("me", "A")))
+    events += request(delete("me"))
+    events += request(put("x", "A", n="1", r=to("y", "A")), put("y", "A", n="2", r=to("x", "A"), s=to("y", "A")))
+    events += request(delete("x"))
+    events += request(change("x", r=to("late", "A")), change("y", s=to("late", "A")), ["look"], put("late", "A", n="3"), ["look"])
+    events += request(delete("late"), change("y", r=to("late", "A")), ["look"])
+    events += request(delete("late"), change("x", r=None), change("y", r=to("late", "A")), change("y", r=None))
+    events += request(change("x", r=to("nobody", "A")), ["look"])
+    events += request(delete("x"), delete("y"))
+    return events + request(put("only", "A", r=to("only", "A")), delete("only")) + request(delete("y", "x", "y"))
+
+
+@story("a row with thousands of links", "most passed by one", "most reached exactly")
+def a_hub():
+    events = restructure(table("Hub", field("n", "int")),
+                         table("Spoke", ref("a", "Hub", delete="cascade", optional=False), ref("b", "Hub", delete="cascade", optional=False),
+                               field("n", "int"), ends=pair(True)),
+                         table("Note", ref("hub", "Hub", delete="set null")))
+    events += request(put("hub", "Hub", n="0"), put("rim", "Hub", n="1"))
+    events += request(*[put(f"s{i}", "Spoke", own=i % 3 == 0, a=to("hub" if i % 2 else "rim", "Hub"), b=to("rim" if i % 2 else "hub", "Hub"), n=str(i))
+                        for i in range(2500)])
+    events += request(*[put(f"n{i}", "Note", own=False, hub=to("hub", "Hub")) for i in range(300)])
+    events += request(delete("hub", most=-1)) + request(delete(*[f"s{i}" for i in range(0, 2500, 7)]))
+    return events + [["reopen"]] + request(delete("hub", most=-1)) + request(delete("hub")) + [["reopen"]]
+
+
+# Rules
+
+@story("a row changed three times in one request", "unique values swapped between two rows", "the same values with one missing in a unique rule")
+def unique_rules():
+    events = restructure(table("A", field("x"), field("y", "int"), unique=[("x", "y"), ("y",)]))
+    events += request(put("r1", "A", x="a", y="1"), put("r2", "A", x="b", y="2"), put("r3", "A", x="c", y=None), put("r4", "A", x="c", y=None))
+    events += request(change("r1", y="2"), ["look"], change("r2", y="1"))
+    events += request(change("r1", x="b", y="1"), change("r2", x="a", y="2"))
+    events += request(change("r1", y="7"), change("r1", y="8"), change("r1", y="1"))
+    events += request(change("r1", y="7"), change("r1", x=None), change("r1", y="9"))
+    events += request(change("r3", y="2")) + request(change("r3", y="2"), delete("r2")) + request(put("r5", "A", x="q", y="2"))
+    events += request(delete("r3"), put("r6", "A", x="c", y="2")) + request(put("r7", "A", x="c", y="5"), put("r8", "A", x="d", y="5"))
+    # Three rows with one key: the two oldest are named.
+    return events + request(put("r9", "A", x="z", y="30"), put("r10", "A", x="z", y="30"), put("r11", "A", x="z", y="30"))
+
+
+@story("a chain of three cascades or more", "a loop of cascades")
+def long_chains():
+    events = restructure(table("A", field("n", "int"), ref("up", "A", delete="cascade")))
+    events += request(*[put(f"c{i}", "A", n=str(i), up=to(f"c{i - 1}", "A") if i else None) for i in range(800)])
+    events += request(delete("c700", most=-1)) + request(delete("c700"))
+    events += request(change("c0", up=to("c699", "A"))) + request(delete("c350", most=-1)) + request(delete("c350"))
+    return events + request(put("l1", "A", up=to("l2", "A")), put("l2", "A", up=to("l1", "A"))) + request(delete("l1", "l2"))
+
+
+@story("a cascade that meets a restrict", "set null on a row that also cascades")
+def rules_that_meet():
+    events = restructure(table("Top", field("n", "int")),
+                         table("Mid", ref("top", "Top", delete="cascade"), ref("also", "Top", delete="set null")),
+                         table("Low", ref("mid", "Mid"), ref("top", "Top", delete="set null"), field("n", "int")))
+    events += request(put("t1", "Top", n="1"), put("t2", "Top", n="2"),
+                      put("m1", "Mid", top=to("t1", "Top"), also=to("t1", "Top")), put("m2", "Mid", top=to("t2", "Top"), also=to("t1", "Top")),
+                      *[put(f"w{i}", "Low", mid=to("m1", "Mid"), top=to("t1", "Top"), n=str(i)) for i in range(7)])
+    events += request(delete("t1"), key="k", print=1)
+    events += request(delete("t1"), key="k", print=1)
+    events += request(delete("t1"), *[change(f"w{i}", mid=None) for i in range(6)])
+    events += request(delete("t1"), ["look"], *[change(f"w{i}", mid=to("m2", "Mid")) for i in range(7)])
+    return events + request(delete("t2"), delete(*[f"w{i}" for i in range(7)]))
+
+
+@story("a reference that can go to several tables")
+def several_tables():
+    events = restructure(table("A", field("n", "int")), table("B", field("n", "int")),
+                         table("C", ref("any", "A", "B", "C", delete="cascade"), ref("other", "B", "A", delete="set null"), ref("last", "B", "C"),
+                               unique=[("any", "last")]),
+                         index("C", "any", "-other"), index("C", "-any"))
+    events += request(*[put(f"{t.lower()}{i}", t, n=str(i)) for t in "AB" for i in range(4)])
+    events += request(*[put(f"c{i}", "C", any=to(f"{'ab'[i % 2]}{i // 2}", "AB"[i % 2]), other=to(f"{'ba'[i % 2]}{i // 2}", "BA"[i % 2]))
+                        for i in range(8)], put("c8", "C", any=to("c0", "C"), last=to("c9", "C")), put("c9", "C", any=to("c8", "C"), last=to("b3", "B")))
+    events += request(delete("a1")) + request(delete("b1")) + request(delete("b3")) + request(delete("a0"))
+    events += restructure({"SetType": {"table": "C", "field": "other", "kind": {"name": "references", "list": ["A"]}}})
+    events += request(change("c5", other=None), change("c4", other=None), change("c6", other=None))
+    events += restructure({"SetType": {"table": "C", "field": "other", "kind": {"name": "references", "list": ["A"]}}})
+    return events + restructure({"RenameTable": {"table": "A", "to": "Z"}}) + request(delete("c9")) + request(delete("a2"), delete("b2"))
+
+
+# Numbers and IDs
+
+@story("a new row after the highest one was deleted", "a new row after the highest one was deleted, once opened again")
+def row_numbers():
+    events = restructure(table("A", field("n", "int")))
+    events += request(*[put(f"r{i}", "A", own=False, n=str(i)) for i in range(5)])
+    events += request(delete("r4")) + request(put("s1", "A", n="1")) + request(delete("s1", "r3")) + [["reopen"]]
+    events += request(put("s2", "A", n="2")) + request(put("gone", "A", n="3"), end="undo") + request(put("s3", "A", n="3")) + request(delete("s3"))
+    return events + [["reopen"], ["reopen"]] + request(put("s4", "A", n="4"), delete("s4")) + [["reopen"]] + request(put("s5", "A", n="5"))
+
+
+@story("an ID used again after its row was deleted", "an ID used again after its row was deleted and the database opened again")
+def used_ids():
+    again = lambda row, old: ["insert", {"row": row, "table": "A", "values": {"n": "2"}, "id_of": old}]
+    events = restructure(table("A", field("n", "int")), table("B", field("n", "int")))
+    events += request(put("mine", "A", n="1"), put("theirs", "A", own=False, n="1"), put("live", "A", n="3"))
+    events += request(again("x1", "live")) + request(delete("mine", "theirs"), again("x2", "mine")) + request(delete("mine", "theirs"))
+    events += request(again("x3", "mine")) + request(again("x4", "theirs")) + [["reopen"]]
+    events += request(again("x5", "mine")) + request(again("x6", "theirs"))
+    events += request(put("brief", "A", n="9"), delete("brief")) + request(again("x7", "brief")) + [["reopen"]] + request(again("x8", "brief"))
+    # The same ID is fine in another table, and after a request that was undone.
+    events += request(["insert", {"row": "other", "table": "B", "values": {"n": "1"}, "id_of": "mine"}])
+    events += request(put("never", "A", n="4"), end="undo")
+    return events + request(put("never", "A", n="4")) + restructure({"DropTable": {"table": "B"}}) + restructure(table("B", field("n", "int")))
+
+
+@story("an ID that Hemolith made, on a clock that went back")
+def many_made_ids():
+    """Thousands in one millisecond, across tables, on a clock that jumps back, after an undo, and after opening again."""
+    events = restructure(table("A", field("n", "int")), table("B", field("n", "int")))
+    some = lambda letter, n: [put(f"{letter}{i}", "AB"[i % 2], own=False, n=str(i)) for i in range(n)]
+    events += request(*some("a", 3000)) + request(*some("b", 1500), end="undo") + request(*some("c", 10)) + request(*some("d", 700), end="leave")
+    events += request(*some("e", 10)) + [["clock", {"ms": -365 * DAY}]] + request(*some("f", 700)) + [["reopen"]] + request(*some("g", 700))
+    return events + [["clock", {"ms": 400 * DAY}]] + request(*some("h", 5)) + [["reopen"]] + request(*some("i", 5))
+
+
+# Keys
+
+@story("a key of the longest length", "a key one byte too long", needs="key_limit")
+def longest_keys():
+    """Text of n bytes takes n + 3 bytes of a key, and the row number takes 8, so 1,013 bytes is the most for text alone."""
+    events = restructure(table("A", field("t"), field("u"), field("n", "int"), field("free"), unique=[("u",)]), index("A", "t"), index("A", "-t", "n"))
+    events += request(put("r1", "A", t="x" * 1004, u="y" * 1013, n="1")) + request(put("r2", "A", t="x" * 1005, u="z", n="1"))
+    events += request(put("r3", "A", t="x" * 1004 + "é", u="z", n="1")) + request(put("r4", "A", t="a" + "\0" * 501, u="\0" * 506 + "a", n="1"))
+    events += request(put("r5", "A", t="a", u="\0" * 507, n="1")) + request(put("r6", "A", t="x" * 1012, u="q", n=None)) + request(change("r1", t="x" * 1014))
+    events += request(put("r7", "A", t="x" * 1003 + "a", u="7", n="0", free="f" * 1014), put("r8", "A", t="x" * 1003 + "b", u="8", n="0", free="f" * 1013))
+    events += restructure(index("A", "free")) + request(change("r7", free="f" * 1013)) + restructure(index("A", "free"))
+    events += restructure({"DropIndex": {"table": "A", "fields": [{"name": "t", "descending": True}, {"name": "n", "descending": False}]}})
+    return events + request(change("r1", t="x" * 1013)) + [["reopen"]] + request(change("r1", t="x" * 1014)) + request(delete("r1", "r4"))
+
+
+# Structure
+
+@story("a field added after rows were saved", "structure: DropTable", "structure: DropField", "structure: SetType", "structure: DropChoice")
+def later_fields():
+    add = lambda name, f: {"AddField": {"table": name, "field": f}}
+    events = restructure(table("A", field("n", "int"), field("c", "enum", list=["red", "blue"]), ref("r", "A", delete="cascade")), index("A", "n"))
+    events += request(*[put(f"r{i}", "A", n=str(i), c=["red", "blue", None][i % 3], r=to(f"r{i // 2}", "A")) for i in range(6)])
+    events += restructure(add("A", field("d", "int", optional=False, default="7")), index("A", "d", "-n"))
+    events += request(put("s1", "A", n="1", d="3"), change("r1", d="8")) + restructure(add("A", field("e")), index("A", "e", "d"))
+    events += restructure({"AddUnique": {"table": "A", "fields": ["d"]}}) + restructure({"AddUnique": {"table": "A", "fields": ["e"]}})
+    events += restructure(add("A", field("f", "int", optional=False))) + restructure({"SetOptional": {"table": "A", "field": "e", "optional": False}})
+    events += request(change("r2", n="50"), ["restructure", {"changes": [add("A", ref("late", "A", delete="set null")), index("A", "late")]}],
+                      change("r2", late=to("r3", "A")), ["look"], delete("r3"))
+    events += restructure({"SetType": {"table": "A", "field": "n", "kind": {"name": "decimal", "places": 2}}}) + request(change("r2", n="1.25"))
+    events += restructure({"SetType": {"table": "A", "field": "n", "kind": {"name": "int"}}}) + request(change("r2", n="2.00"))
+    events += restructure({"SetType": {"table": "A", "field": "n", "kind": {"name": "int"}}}) + [["reopen"]]
+    events += restructure({"DropChoice": {"table": "A", "field": "c", "choice": "blue"}}) + request(change("r1", c=None), change("r4", c="red"))
+    events += restructure({"DropChoice": {"table": "A", "field": "c", "choice": "blue"}})
+    events += restructure({"DropField": {"table": "A", "field": "r"}}) + request(delete("r0")) + restructure(add("A", field("r")))
+    events += request(["restructure", {"changes": [table("B", ref("a", "A"))]}], put("b1", "B", a=to("r1", "A")), end="undo")
+    events += request(["restructure", {"changes": [table("B", ref("a", "A"))]}], put("b1", "B", a=to("r1", "A"))) + request(delete("r1"))
+    events += restructure({"DropTable": {"table": "B"}}) + request(delete("r1")) + [["reopen"]]
+    return events + restructure({"DropTable": {"table": "A"}}) + restructure(table("A", field("n"))) + [["reopen"]]
+
+
+# Writes with an ID
+
+@story("write ID: same", "write ID: different", "refusals kept", "a write was told again after opening again")
+def repeated_writes():
+    events = restructure(table("A", field("n", "int"), unique=[("n",)]))
+    events += request(put("r1", "A", n="1"), key="k1", print=1) + request(key="k1", print=1) + request(key="k1", print=2)
+    events += request(put("r2", "A", n="1"), key="k2", print=1) + request(key="k2", print=1) + request(key="k2", print=2)
+    events += request(put("r3", "A", n="3"), key="k3", print=1, end="undo") + request(put("r3", "A", n="3"), key="k3", print=1)
+    events += [["begin", {"key": "k4", "print": 1}], put("r4", "A", n="4"), ["finish", {"size": 1_048_576}]] + request(key="k4", print=1)
+    # A write that changes nothing still has a reply to keep.
+    events += request(key="k5", print=1) + request(key="k5", print=1) + [["reopen"]]
+    return events + [e for k in range(1, 6) for e in request(key=f"k{k}", print=1)] + request(key="k5", print=2)
+
+
+@story("write ID: expired", "write ID: bad_write_id", needs="expiry")
+def old_writes():
+    events = restructure(table("A", field("n", "int")))
+    events += request(put("r1", "A", n="1"), key="k1", print=1)
+    for name, at in (("just", -DAY), ("over", -DAY - 1), ("ahead", DAY), ("too_far", DAY + 1), ("ancient", -900 * DAY), ("future", 900 * DAY)):
+        events += request(key=name, print=1, at=at) + request(key=name, print=1)
+    events += request(key="v4", print=1, id="6f1f7a52-3b1c-4d6e-9a37-0c2d5b8e4f11") + request(key="nil", print=1, id="00000000-0000-0000-0000-000000000000")
+    # The clock jumps forwards, records go, and the clock comes back. What's gone can't be told from new, so it has to stay refused.
+    events += [["clock", {"ms": DAY - 1000}]] + request(key="k1", print=1) + [["clock", {"ms": 3 * DAY}]] + request(key="k1", print=1)
+    events += [e for i in range(40) for e in request(key=f"n{i}", print=1)] + [["clock", {"ms": -4 * DAY + 1000}]]
+    events += request(key="k1", print=1) + request(key="early", print=1, at=-1) + [["reopen"]] + request(key="k1", print=1)
+    events += request(key="early2", print=1, at=-1) + request(key="late", print=1, at=1) + [["clock", {"ms": 10 * DAY}], ["reopen"]]
+    return events + [e for i in range(0, 40, 9) for e in request(key=f"n{i}", print=1)] + request(put("r2", "A", n="2"), key="z", print=1)
+
+
+@story("a row that takes several pages")
+def big_rows():
+    events = restructure(table("A", field("t"), field("u"), ref("r", "A", delete="set null")))
+    events += request(put("r1", "A", t="x" * 3000, u="y" * 9000), put("r2", "A", t="é" * 40_000, r=to("r1", "A")), put("r3", "A", u="z" * 700_000, r=to("r2", "A")))
+    events += request(change("r3", u="z" * 700_001), change("r2", t="short")) + [["reopen"]] + request(delete("r2")) + request(change("r1", t=None, u=None))
+    return events + [["reopen"]] + request(delete("r1", "r3")) + [["tidy"]]

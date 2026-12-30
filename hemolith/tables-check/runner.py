@@ -8,7 +8,7 @@ can't happen is skipped, so any part of a history is a history too. That's what 
     ["update", {"row": "r1", "values": {…}}]      fields that aren't there stay as they are
     ["delete", {"rows": ["r1"], "most": 0}]       most is counted from what the delete really reaches
     ["restructure", {"changes": […]}]
-    ["look"], ["finish"], ["undo"], ["leave"]
+    ["look"], ["finish", {"size": 100}], ["undo"], ["leave"]      size is how long to make the reply
     ["reopen"], ["tidy"], ["clock", {"ms": 5}]    ms is how far to move it
 """
 import hashlib
@@ -22,6 +22,10 @@ from truth import LONGEST_KEY, Truth, to_sql
 
 DAY = 86_400_000
 START = 1_800_000_000_000
+
+
+# Events that only happen in the middle of a request.
+INSIDE = {"insert", "update", "delete", "restructure", "look", "finish", "undo", "leave"}
 
 
 class Wrong(Exception):
@@ -99,8 +103,7 @@ class Runner:
     def do(self, event):
         """Does one event. False if it can't happen here."""
         name, said = event[0], event[1] if len(event) > 1 else {}
-        inside = {"insert", "update", "delete", "restructure", "look", "finish", "undo", "leave"}
-        if (name in inside) != (self.request is not None):
+        if (name in INSIDE) != (self.request is not None):
             return False
         self.events.append(event)
         if getattr(self, "on_" + name)(**said) is False:
@@ -108,13 +111,13 @@ class Runner:
             return False
         return True
 
-    def on_begin(self, key=None, print=0, at=0):
+    def on_begin(self, key=None, print=0, at=0, id=None):
         found = self.tell("Start")["structure"]
         self.check_structure(found)
         self.tell("Begin", structure=None)
         self.request = {"key": None, "steps": [], "changes": Counter(), "restructured": False}
         if key is not None:
-            id = self.keys.setdefault(key, make_id(self.clock + at, f"{self.seed} {key}"))
+            id = self.keys.setdefault(key, id or make_id(self.clock + at, f"{self.seed} {key}"))
             self.request["key"] = {"id": id, "print": print}
             if self.ask_earlier(id, print) != "new":
                 self.end(undo=True)
@@ -133,6 +136,7 @@ class Runner:
         if got == "same" and found["reply"] != self.replies[id][1]:
             raise Wrong(f"the write {id} was told {short(found['reply'])} and first heard {short(self.replies[id][1])}")
         self.counts["write ID: " + got] += 1
+        self.counts["a write was told again after opening again"] += got == "same" and self.replies[id][2] < self.counts["opened again"]
         return got
 
     def right_earlier(self, id, print):
@@ -182,6 +186,7 @@ class Runner:
         elif found["id"] != id:
             raise Wrong(f"a row was inserted with the ID {id} and got {found['id']}")
         self.check_number(t, found["number"])
+        self.request["steps"][-1] = "insert", t, id, full
         self.ids[row] = id
         self.spots[row] = t.number, found["number"]
         self.labels[self.spots[row]] = row
@@ -210,6 +215,7 @@ class Runner:
         if self.layer["tags"] and id_ms(id) > self.latest + 60_000:
             raise Wrong(f"Hemolith made the ID {id}, which is from the future")
         self.last_made = id
+        self.counts["an ID that Hemolith made, on a clock that went back"] += id_ms(id) > self.clock
         self.made.setdefault(t.number, set()).add(id)
 
     def on_update(self, row, values):
@@ -240,7 +246,8 @@ class Runner:
         right = [{"code": "too_many_rows"}] if most < 0 else []
         if most == 0 and size:
             self.counts["most reached exactly"] += 1
-        if self.step(kind, found, right, ("delete", t, numbers, most)):
+        going = [(n, self.truth.row(self.truth.shape.numbered(n), r)[1]) for n, r in gone] if self.second else []
+        if self.step(kind, found, right, ("delete", t, numbers, going)):
             self.counts["most passed by one"] += most == -1
             return
         got = [(r["table"], r["number"]) for r in found["rows"]]
@@ -295,10 +302,10 @@ class Runner:
         self.look("in the middle of a request")
         self.counts["looks in the middle of a request"] += 1
 
-    def on_finish(self):
+    def on_finish(self, size=0):
         right = self.truth.verdict()
         key = self.request["key"]
-        reply = f"reply {len(self.events)}"
+        reply = f"reply {len(self.events)}".ljust(size, ".")
         kind, found = self.ask("Finish", key=key, reply=reply)
         if kind == "Refused":
             self.refuse(found["why"], right or [])
@@ -309,9 +316,8 @@ class Runner:
             raise Wrong(f"the request finished, and it should have been refused with {short(right)}")
         self.note_finish()
         if key:
-            self.replies[key["id"]] = key["print"], reply
-        if self.second:
-            self.second.finish(self, None)
+            self.replies[key["id"]] = key["print"], reply, self.counts["opened again"]
+        self.ask_second(None)
         restructured = self.request["restructured"]
         self.truth.commit()
         self.request = None
@@ -339,8 +345,7 @@ class Runner:
             else:
                 self.tell("Settle")
         if truth:
-            if self.second:
-                self.second.finish(self, refused, undone=refused is None)
+            self.ask_second(refused, undone=refused is None)
             for label in self.request.get("new", ()):
                 del self.labels[self.spots.pop(label)]
             self.truth.undo()
@@ -349,6 +354,10 @@ class Runner:
             self.look("after an undo")
         self.tell("End")
         self.look_around(False)
+
+    def ask_second(self, refused, undone=False):
+        if self.second and (wrong := self.second.finish(self, refused, undone)):
+            raise Wrong(wrong)
 
     def check_stuck(self):
         t = next(iter(self.truth.shape.tables), None)
@@ -365,7 +374,7 @@ class Runner:
             raise Wrong(f"keeping a refusal failed with {found['why']}")
         if found["word"] != "new":
             raise Wrong(f"keeping a refusal said {found['word']}, and nobody else had used the ID")
-        self.replies[key["id"]] = key["print"], reply
+        self.replies[key["id"]] = key["print"], reply, self.counts["opened again"]
         self.counts["refusals kept"] += 1
 
     def on_reopen(self):
@@ -502,15 +511,15 @@ class Runner:
 
     def ask_ranges(self, rng, t, rows, asked, want, names):
         values = {n: v for n, _, v in rows}
-        kinds = [(u, [False] * len(u), i) for u, i in zip(t.uniques, t.unique_numbers)]
-        kinds += [([n for n, _ in x], [d for _, d in x], i) for x, i in zip(t.indexes, t.index_numbers)]
-        for fields, directions, index in kinds:
-            order = self.truth.index_order(t, fields, directions)
-            keys = [self.typed_key(t, fields, values[n]) for n in order]
+        kinds = [(u, [False] * len(u), i, True) for u, i in zip(t.uniques, t.unique_numbers)]
+        kinds += [([n for n, _ in x], [d for _, d in x], i, False) for x, i in zip(t.indexes, t.index_numbers)]
+        for fields, directions, index, unique in kinds:
+            order = self.truth.index_order(t, fields, directions, unique)
+            keys = [self.typed_key(t, fields, values[n], unique) for n in order]
             for trial in range(4):
                 low = high = None
                 if trial > 1 and order:
-                    low, high = (self.pick_edge(rng, t, fields, values) for _ in range(2))
+                    low, high = (self.pick_edge(rng, t, fields, values, unique) for _ in range(2))
                 backwards = trial % 2 == 1
                 asked["ranges"].append({"index": index, "backwards": backwards, "from": low, "to": high})
                 part = [n for n, key in zip(order, keys) if self.is_past(t, fields, directions, key, low, True)
@@ -519,21 +528,21 @@ class Runner:
                 names["ranges"].append(f"{t.name} by {list(zip(fields, directions))} from {short(low)} to {short(high)}"
                                        f"{', backwards' if backwards else ''}")
 
-    def pick_edge(self, rng, t, fields, values):
+    def pick_edge(self, rng, t, fields, values, unique):
         """A place in an index, near a row that's there. Its key can be longer than any that would fit."""
         if rng.random() < 0.15:
             return None
         row = values[rng.choice(sorted(values))]
         said = [row[n] for n in fields[:rng.randint(1, len(fields))]]
-        if t.either_way(fields):
+        if unique:
             said = Truth.whole_key(t, fields, row)[:len(said)] if None not in [row[n] for n in fields] else said
         if t.field(fields[len(said) - 1]).kind == "text" and rng.random() < 0.3:
             said[-1] = rng.choice(["", "a", "b\0", (said[-1] or "x") + "a" * rng.choice([1, 2000])])
         return {"values": said, "after": rng.random() < 0.5}
 
-    def typed_key(self, t, fields, values):
+    def typed_key(self, t, fields, values, unique):
         """A row's place in an index, as values that Python can compare one field at a time."""
-        key = Truth.whole_key(t, fields, values) if t.either_way(fields) and fields in t.uniques else [values[n] for n in fields]
+        key = Truth.whole_key(t, fields, values) if unique else [values[n] for n in fields]
         return [self.typed(t.field(n), v) for n, v in zip(fields, key)]
 
     def typed(self, f, value):
@@ -575,6 +584,7 @@ class Runner:
     # Noticing the hard cases
 
     def note_targets(self, t, full):
+        self.counts["a row that takes several pages"] += sum(len(v) for v in full.values() if v) > 40_000
         gone = {f"{n}/{id}" for (n, _), id in self.truth.request["gone"].items()}
         if any(f.points and full[f.name] in gone for f in t.fields):
             self.request["pointed_at_gone"] = True
@@ -606,6 +616,11 @@ class Runner:
         self.request["cascaded"] = {s for s in rows if depth.get(s, 0) > 0} | self.request.get("cascaded", set())
 
     def note_refusal(self, why):
+        if why["code"] == "unique_clash":
+            t = self.truth.shape.numbered(why["table"])
+            names = t.uniques[t.unique_numbers.index(why["index"])]
+            keys = [[v[n] for n in names] for _, id, v in self.truth.rows(t) if id in why["ids"]]
+            self.counts["a pair that clashes with itself the other way round"] += keys[0] != keys[1]
         if why["code"] != "delete_blocked":
             return
         self.counts["a target deleted, then pointed at"] += self.request.get("pointed_at_gone", False)
