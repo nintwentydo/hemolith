@@ -191,6 +191,29 @@ test "every kind of damage is refused, and named" {
     }
 }
 
+test "refused bytes say where reading stopped" {
+    provide { std.sys.Random.Fixed } {
+        // The version is 1 byte, the next IDs are 8 each and the role count is 4, so roles start at 21.
+        // With no roles, users start at 25. This admin takes 8 + 5 + 32 + 1 + 4 = 50.
+        let root = user_bytes(0, "root", [0], [])
+        let longer = state_bytes(0, 0, [], [])
+        longer.push(0)
+        let cases: Vec<(Vec<u8>, u64, Damage)> = [
+            ([], 0, .CutShort),
+            ([2], 1, .UnknownVersion),
+            ([1, 0, 0], 1, .CutShort),
+            (longer, 25, .TrailingBytes),
+            // After the ID.
+            (state_bytes(9, 4, [role_bytes(4, "r", [])], []), 29, .IdNotGivenOut),
+            // After the ID, the name, the grant count, one good grant, and the first byte of the next.
+            (state_bytes(9, 4, [role_bytes(0, "r", [everywhere(32), [3, 1]])], []), 38, .UnknownValue),
+            // After the second user's ID and name.
+            (state_bytes(9, 4, [], [root.clone(), user_bytes(6, "root", [2], [])]), 88, .NameTwice),
+        ]
+        for (bytes, at, damage) in cases { assert (try State.from_bytes(bytes)) is .Err(.BadBytes { at: got, damage: why }) && got == at && why == damage }
+    }
+}
+
 /// Goes through the state's fields and checks every rule again, without using the code that keeps them.
 priv fn keeps_the_rules(s: State) -> bool {
     let names: Set<str> = Set.new()

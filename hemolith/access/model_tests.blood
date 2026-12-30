@@ -3,8 +3,8 @@
 /// The question is what someone can reach with the passwords they've seen. Whoever holds a manager's
 /// login sees the password of each user it makes or resets, and they still know it after that
 /// manager is removed. So [[Rules.check]] says: with every password they've seen that still works,
-/// they can never do more than that manager's list and its own roles allow right now, and nothing at
-/// all once the manager is gone.
+/// they can never do more than that manager's list and its own roles allow right now. Once the
+/// manager is gone, none of the passwords they've seen work at all.
 namespace hemolith.access
 
 // --- The rules, over names ----------------------------------------------------------------------
@@ -235,7 +235,7 @@ priv struct Rules {
     priv cast: Vec<Rank>,
     /// Whether roles come and go. If not, they're all there from the start.
     priv roles_move: bool = false,
-    /// Whether managers get roles of their own.
+    /// Whether managers get roles of their own, when they're made or later.
     priv own_roles: bool = false,
     priv slip: Slip = .None,
 }
@@ -271,8 +271,10 @@ impl verify.Model<World, Act> for Rules {
                 errors.push(verify.FailureId.invariant("passwords", .Custom("a manager reaches too far")))
             }
         }
-        if reach_of_seen(s, FORMER) != 0 {
-            errors.push(verify.FailureId.invariant("passwords", .Custom("a removed manager still gets in")))
+        for p in s.people {
+            if p.rank != .Absent && (p.seen_by & FORMER) != 0 {
+                errors.push(verify.FailureId.invariant("passwords", .Custom("a removed manager still gets in")))
+            }
         }
     }
 }
@@ -282,14 +284,13 @@ priv fn requests(m: Rules, by: u8, admin: bool, mut out: Vec<Act>) {
     for who in 0u8..m.cast.len().to_u8() {
         let rank = m.cast[who.to_u64()]
         if rank == .Absent { continue }
-        if rank == .Ordinary {
-            for roles in 0u8..4 { out.push(.Create { by, who, rank, roles, short: false }) }
-            // Only an admin could, and that would only add more of the same to the model.
-            if !admin {
-                out.push(.Create { by, who, rank: .Manager, roles: 0, short: false })
-                out.push(.Create { by, who, rank: .Admin, roles: 0, short: false })
-            }
-        } else { out.push(.Create { by, who, rank, roles: 0, short: false }) }
+        let with_roles = rank == .Ordinary || (rank == .Manager && admin && m.own_roles)
+        for roles in 0u8..(if with_roles { 4 } else { 1 }) { out.push(.Create { by, who, rank, roles, short: false }) }
+        // Only an admin could, and that would only add more of the same to the model.
+        if rank == .Ordinary && !admin {
+            out.push(.Create { by, who, rank: .Manager, roles: 0, short: false })
+            out.push(.Create { by, who, rank: .Admin, roles: 0, short: false })
+        }
         out.push(.Create { by, who, rank, roles: 0, short: true })
         out.push(.Remove { by, who })
         out.push(.Password { by, who, short: false })
@@ -571,6 +572,20 @@ test "in every order, a manager login reaches no further than its list: admins a
     prove("coming and going", Rules { cast: [.Admin, .Admin, .Manager, .Ordinary, .Ordinary], roles_move: true }, 1773)
 }
 
+@tag("slow")
+@timeout(ms: 300_000)
+test "in every order, a manager login reaches no further than its list: roles that come and go, and managers have too" {
+    prove("own roles that come and go", Rules { cast: [.Admin, .Absent, .Manager, .Manager, .Ordinary], own_roles: true, roles_move: true }, 4299)
+}
+
+test "a removed manager's password that still works is wrong, even for a user who can't do anything" {
+    let w = start(Rules { cast: [.Admin, .Manager, .Ordinary] })
+    w.people[2] = Person { rank: .Ordinary, seen_by: FORMER }
+    let errors: Vec<verify.FailureId> = []
+    verify.Model.check(Rules { cast: [] }, w, mut errors)
+    assert errors.len() == 1
+}
+
 test "each mistake in the rules lets a manager reach too far, and the check on passwords says so" {
     let slips = [
         ("removing a manager leaves its users", Slip.UsersStay),
@@ -597,6 +612,7 @@ priv struct Sightings {
     priv users_lost_role: u64 = 0,
     priv off_list_refused: u64 = 0,
     priv last_admin_kept: u64 = 0,
+    priv old_login_checked: u64 = 0,
 }
 
 /// Picks a request that's often sensible, so runs get somewhere.
@@ -648,6 +664,12 @@ priv fn random_run(mut t: std.Tape, steps: u64, mut seen: Sightings) -> bool {
         let before = real.old.len()
         let got = real.send(login, a)
         if got != reply || real.look() != next { return false }
+        // Nobody's old login passes a check, whoever has the name now.
+        for gone in real.old {
+            if (try real.state.check(gone, [])) != .Err(.NotAllowed) { return false }
+            if (try real.state.check(gone, [read_table(t.pick(4).to_u8())])) != .Err(.NotAllowed) { return false }
+            seen.old_login_checked += 1
+        }
         // What was saved has to read back as the same bytes, and carry on as the same state.
         let bytes = real.state.to_bytes()
         provide { std.sys.Random.Fixed } {
@@ -674,6 +696,7 @@ test "long random runs match the rules, with names used again and old logins sti
     verify.property(.{ name: "random runs", seed: 20261230, trials: 400 }) { mut t => random_run(mut t, 200, mut seen) }
     assert seen.name_made_again > 500
     assert seen.old_login_tried > 500
+    assert seen.old_login_checked > 10_000
     assert seen.users_went_with_manager > 50
     assert seen.users_lost_role > 50
     assert seen.off_list_refused > 50

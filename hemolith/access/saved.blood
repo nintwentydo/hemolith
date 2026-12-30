@@ -85,6 +85,9 @@ priv fn push_ids(mut out: Vec<u8>, ids: [u64]) {
 /// Reads what [[State.to_bytes]] wrote. It never traps, whatever the bytes are, and refuses anything
 /// that isn't the one right spelling of a state that keeps every rule.
 ///
+/// It does accept a state with no admin, because an empty one is valid. The server has to ask
+/// [[State.has_admin]] before it starts.
+///
 /// Going back to older bytes also goes back to older IDs, so drop every [[Login]] made since then.
 pub fn State.from_bytes(bytes: [u8]) -> State needs { std.sys.Random } fails { Error } {
     let s = empty_state(random_key()?)

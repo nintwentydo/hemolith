@@ -278,9 +278,14 @@ priv const STAND_IN_HASH: [u8; 32] = [0u8; 32]
 priv fn match_login(s: State, name: str, hash: [u8; 32]) -> Login fails { Error } {
     let known = s.user_ids.get_cloned_str(name)
     let exists = known.is_some()
-    // An unknown name looks up an ID too, picked by the hash, so it takes as long. What it finds isn't used.
-    let id = known ?? std.bytes.load_u64_le(hash, 0) % std.num.max(s.next_user, 1)
-    let kept = match find_user(s, id) { .Some(u) if exists => u.hash, _ => STAND_IN_HASH }
+    // For an unknown name the hash picks a user who's there, a decoy, so the same steps follow.
+    let place = std.bytes.load_u64_le(hash, 0) % std.num.max(s.users.len(), 1)
+    let decoy = match s.users.get_view(place) { .Some(u) => u.id, .None => NO_ID }
+    let id = known ?? decoy
+    let found = match find_user(s, id) { .Some(u) => u.hash, .None => STAND_IN_HASH }
+    // A decoy's hash is read but never compared, so its password doesn't work for an unknown name.
+    let kept = STAND_IN_HASH
+    std.crypto.ct_copy_if(if exists { 1 } else { 0 }, mut kept, found)
     // Both answers are in before either is looked at.
     let matches = std.crypto.ct_eq(hash, kept)
     if exists && matches { Login { user: id } } else { fail Error.BadLogin }

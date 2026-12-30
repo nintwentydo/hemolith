@@ -1,17 +1,17 @@
 /// Timings, for `blood bench`. Nothing here fails for being slow.
 namespace hemolith.access
 
-/// 10,000 users who each have a role with 5,000 single-table permissions.
-priv fn busy_server() -> (State, Login) {
+/// 10,000 users who each have a role with 5,000 single-table permissions. Their IDs start at `first_id`.
+priv fn busy_server(first_id: u64) -> (State, Login) {
     provide { std.sys.Random.Fixed } {
-        let .Ok(server) = try big_state(10_000, 5_000) else { return (empty_state(std.crypto.SipKey.from_bytes([0u8; 16])), NOBODY_LOGIN) }
+        let .Ok(server) = try big_state(10_000, 5_000, first_id) else { return (empty_state(std.crypto.SipKey.from_bytes([0u8; 16])), NOBODY_LOGIN) }
         server
     }
 }
 
 /// Logs in as many different users as there are, so the answers aren't all sitting in the processor's cache.
-priv fn time_logins(mut b: std.perf.Bencher, prefix: str) -> u64 {
-    let (s, _login) = busy_server()
+priv fn time_logins(mut b: std.perf.Bencher, prefix: str, first_id: u64) -> u64 {
+    let (s, _login) = busy_server(first_id)
     let names = ["$prefix-${(i * 7919) % 10_000}" for i in 0u64..10_000]
     let hashes = [std.crypto.sha256(name) for name in names]
     let i: u64 = 0
@@ -24,10 +24,14 @@ priv fn time_logins(mut b: std.perf.Bencher, prefix: str) -> u64 {
 }
 
 /// Finding the user and comparing the hash, for names that exist. Every password is wrong.
-pub fn bench_login_known_name(mut b: std.perf.Bencher) -> u64 { time_logins(mut b, "user") }
+pub fn bench_login_known_name(mut b: std.perf.Bencher) -> u64 { time_logins(mut b, "user", 1) }
 
 /// The same for names that don't exist, and are as long.
-pub fn bench_login_unknown_name(mut b: std.perf.Bencher) -> u64 { time_logins(mut b, "usxr") }
+pub fn bench_login_unknown_name(mut b: std.perf.Bencher) -> u64 { time_logins(mut b, "usxr", 1) }
+
+/// Both again, on a server where a million earlier users have gone.
+pub fn bench_login_known_name_after_a_million(mut b: std.perf.Bencher) -> u64 { time_logins(mut b, "user", 1_000_000) }
+pub fn bench_login_unknown_name_after_a_million(mut b: std.perf.Bencher) -> u64 { time_logins(mut b, "usxr", 1_000_000) }
 
 /// Hashing a 32-character password, which every login does first.
 pub fn bench_hash_alone(mut b: std.perf.Bencher) -> u64 {
@@ -39,7 +43,7 @@ pub fn bench_hash_alone(mut b: std.perf.Bencher) -> u64 {
 
 /// One need, from a user whose role has 5,000 single-table permissions.
 pub fn bench_check_one_table(mut b: std.perf.Bencher) -> u64 {
-    let (s, login) = busy_server()
+    let (s, login) = busy_server(1)
     let table: u32 = 0
     let allowed: u64 = 0
     while b.step() {
@@ -51,7 +55,7 @@ pub fn bench_check_one_table(mut b: std.perf.Bencher) -> u64 {
 
 /// The same for an admin, who has no permissions to go through.
 pub fn bench_check_admin(mut b: std.perf.Bencher) -> u64 {
-    let (s, _login) = busy_server()
+    let (s, _login) = busy_server(1)
     let root = Login { user: 0 }
     let allowed: u64 = 0
     while b.step() {
@@ -62,7 +66,7 @@ pub fn bench_check_admin(mut b: std.perf.Bencher) -> u64 {
 
 /// Writing out all 10,000 users.
 pub fn bench_save_everything(mut b: std.perf.Bencher) -> u64 {
-    let (s, _login) = busy_server()
+    let (s, _login) = busy_server(1)
     let size: u64 = 0
     while b.step() { size = s.to_bytes().len() }
     size

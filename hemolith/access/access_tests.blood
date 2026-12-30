@@ -202,8 +202,11 @@ test "setup makes the first admin, and another one when a password is lost" {
             let login = s.log_in(name, made)?
             s.check(login, [.Export { database: 9 }])?
         }
-        let again = try { let _ = taken(s.add_admin_without_login("root", .None)?); "ok" } catch { e => error_word(e) }
-        assert again == "name_taken root"
+        let before = s.to_bytes()
+        for (name, reply) in [("root", "name_taken root"), ("", "name_empty"), (std.text.repeat("n", 129), "name_too_long")] {
+            let got = try { let _ = taken(s.add_admin_without_login(name, .None)?); "ok" } catch { e => error_word(e) }
+            assert got == reply && s.to_bytes() == before && names_match(s)
+        }
     }
 }
 
@@ -249,11 +252,13 @@ test "taking away a permission lists every other one that still allows it" {
     }
 }
 
-/// A role with thousands of single-table permissions, and a user who has it.
-priv fn big_state(users: u64, tables: u32) -> (State, Login) needs { std.sys.Random } fails { Error } {
+/// A role with thousands of single-table permissions, and a user who has it. The admin is user 0,
+/// and the rest have IDs from `first_id` up.
+priv fn big_state(users: u64, tables: u32, first_id: u64) -> (State, Login) needs { std.sys.Random } fails { Error } {
     let (s, root) = with_admin()?
     s.create_role(root, "big")?
     s.roles[0].grants = [Grant { place: .Table { database: 1, table: t * 2 }, allowed: READ } for t in 0u32..tables]
+    s.next_user = first_id
     for i in 0u64..users {
         let _ = taken(s.create_user(root, "user-$i", .Ordinary, ["big"], .Some(a_password("user-$i")))?)
     }
@@ -263,7 +268,7 @@ priv fn big_state(users: u64, tables: u32) -> (State, Login) needs { std.sys.Ran
 
 test "allowing something takes no memory, even with thousands of permissions" {
     provide { std.sys.Random.Fixed } {
-        let (s, login) = big_state(20, 5000)?
+        let (s, login) = big_state(20, 5000, 1)?
         let needs: Vec<Need> = [
             .Rows { action: .Read, database: 1, table: 0 },
             .Rows { action: .Read, database: 1, table: 4998 },
@@ -432,6 +437,24 @@ test "an unknown name is refused even with the hash it's compared with" {
         let c = cast()?
         assert (try match_login(c.state, "nobody", STAND_IN_HASH)) is .Err(.BadLogin)
         assert (try match_login(State.new()?, "nobody", STAND_IN_HASH)) is .Err(.BadLogin)
+    }
+}
+
+test "an unknown name is refused even with the password of the user it's sent to instead" {
+    provide { std.sys.Random.Fixed } {
+        // With one user, every unknown name goes to that one.
+        let s = State.new()?
+        let _ = taken(s.add_admin_without_login("root", .Some(a_password("root")))?)
+        let root = s.log_in("root", a_password("root"))?
+        assert (try s.log_in("nobody", a_password("root"))) is .Err(.BadLogin)
+        // With IDs missing at the start and in between, and whoever it goes to.
+        s.next_user = 1000
+        for i in 0u64..40 { let _ = taken(s.create_user(root, "user-$i", .Ordinary, [], .Some(a_password("user-$i")))?) }
+        for i in 0u64..40 { if i % 3 != 0 { let _ = s.remove_user(root, "user-$i")? } }
+        for i in 0u64..40 {
+            assert (try s.log_in("nobody", a_password("user-$i"))) is .Err(.BadLogin)
+            assert (try s.log_in("user-$i", a_password("user-$i"))) is .Ok(_) == (i % 3 == 0)
+        }
     }
 }
 
