@@ -985,7 +985,7 @@ class Checks:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
                             "with --codes.")
         needs_list = len(meanings) > 1
-        if needs_list and "delete_blocked" in meanings:     # What's in the way says if it means that one.
+        if needs_list and "delete_blocked" in meanings and asked.code != "delete_blocked":   # Then what's in the way says if it means that one.
             meanings = ("delete_blocked",) if error.get("blockers") else tuple(m for m in meanings if m != "delete_blocked")
         same = asked.code in meanings if code else asked.code is None
         other = set(meanings) - STATIC      # A request can break two rules once it runs, and these are the ones it could be.

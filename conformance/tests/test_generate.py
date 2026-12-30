@@ -580,12 +580,13 @@ class Noticing(unittest.TestCase):
             self.assertEqual(checks.compare_program(broken, checks.ask(broken)), said)
 
     def test_one_code_can_mean_a_blocked_delete_or_something_else(self):
-        """A request can break both rules, and the program picks which one to report. What's in the way says which it was."""
+        """A request can break both rules, and the program picks which one to report. What's in the way says which it was. If the
+        reference finds a blocked delete, a program that lists nothing has most likely forgotten to, so that's wrong."""
         checks, blocker = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing", codes={"rule": ["unique_clash", "delete_blocked"]}), {"table": "Trip", "field": "src", "count": 1}
         self.addCleanup(checks.close)
         made, another = case("select 1 as x from Shop"), "refused for another reason, with rule, which --codes gives several meanings"
         for ours, theirs, said in [("unique_clash", None, "refused with rule, which --codes also lets mean unique_clash"), ("unique_clash", [blocker], another),
-                                   ("unique_clash", [{**blocker, "count": 0}], Different), ("delete_blocked", None, another),
+                                   ("unique_clash", [{**blocker, "count": 0}], Different), ("delete_blocked", None, Different),
                                    ("delete_blocked", [blocker], "refused with rule, which --codes also lets mean delete_blocked"),
                                    ("delete_blocked", [{**blocker, "count": 2}], Different)]:
             error = {"code": "rule", "message": "", **({"blockers": theirs} if theirs else {})}

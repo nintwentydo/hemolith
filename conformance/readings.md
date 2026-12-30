@@ -75,7 +75,7 @@ Someone building an app would run into these before the rest. The tables further
 | `json-exact` | JSON comes back with the values it had, or it's refused (`bad_value`). So a name can't appear twice in one object, a whole number has to fit an `int`, and any other number can't change when it becomes a float. `0e99999999999999999999` is exactly 0, so it's fine. `-0.0` stays as it is. Spacing and the order of names can change. |
 | `bytes-hex` | Bytes are written in hex, such as `'00ff'`, and come back in lower case. |
 | `time-digits` | Times go down to a microsecond. More digits are refused. |
-| `time-zone` | A timestamp has a `T` in the middle, then `Z` or how far its zone is from UTC, up to 15:59 either way. So `2026-12-31T09:30:00+10:00` works, and `+16:00` or a space in place of the `T` is `bad_value`. |
+| `time-zone` | A timestamp has a `T` in the middle, then `Z` or how far its zone is from UTC, up to 15:59 either way. That's a sign, two digits, a colon and two digits, and `-00:00` is UTC. So `2026-12-31T09:30:00+10:00` works, and `+16:00`, `+10`, `+1000`, a small `z` or a space in place of the `T` is `bad_value`. |
 | `sortable` | Text sorts by code point, `false` before `true`, and an enum in the order it was declared. `<`, `order by`, `min` and `max` all agree. |
 | `enum-apart` | Two enum fields can be compared only if they declare the same choices in the same order. Otherwise it's `type_mismatch`. |
 
