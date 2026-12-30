@@ -131,6 +131,7 @@ priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement
             }
         },
         .DropTable { table, with_data } => {
+            take_effort(mut c, a.checks.len(), table.span)?
             a.checks.retain { k => k.table != table.text }
             add_agreed(mut a, .DropTable(table.text.clone()), table.span, with_data)
         },
@@ -340,6 +341,7 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         },
         .DropColumn { column, with_data } => add_agreed(mut a, .DropField { table: t, field: column.text.clone() }, column.span, with_data),
         .RenameTable(to) => {
+            take_effort(mut c, a.checks.len(), to.span)?
             for i in 0..a.checks.len() { if a.checks[i].table == t { a.checks[i].table = to.text.clone() } }
             add(mut a, .RenameTable { table: t, to: to.text.clone() }, to.span)
         },

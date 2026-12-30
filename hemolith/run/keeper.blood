@@ -19,7 +19,7 @@ priv fn new_keeper(width: u64, keys: u64, limit: Option<u64>, offset: u64) -> Ke
 }
 
 /// Whether a row with these values could be in the answer. `row` has its sort keys after its values.
-priv fn is_wanted(k: Keeper, p: Plan, r: Runner, order: [SortKey], row: [Cell]) -> bool {
+priv fn is_wanted(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell]) -> bool needs { std.sys.Clock } fails { Stop } {
     if order.is_empty() { return k.count < k.most }
     if k.most == 0 { return false }
     let .Some(last) = k.last else { return true }
@@ -27,11 +27,22 @@ priv fn is_wanted(k: Keeper, p: Plan, r: Runner, order: [SortKey], row: [Cell]) 
     for i in 0..order.len() {
         let a = row[k.width + i]
         let b = k.cells[there + i]
-        let o = order_way(order_cells(a, bytes_of(p, r, a), b, bytes_of(p, r, b)), a, b, order[i].descending)
+        let compared: u64 = 0
+        let o = order_way(order_long(p, r, a, b, mut compared), a, b, order[i].descending)
+        pay_for_bytes(mut r, compared)?
         if o is .Less { return true }
         if o is .Greater { return false }
     }
     false
+}
+
+/// Compares two cells, and counts how many bytes that could have taken.
+@inline
+priv fn order_long(p: Plan, r: Runner, a: Cell, b: Cell, mut compared: u64) -> Ordering {
+    let x = bytes_of(p, r, a)
+    let y = bytes_of(p, r, b)
+    compared += std.num.min(x.len(), y.len())
+    order_cells(a, x, b, y)
 }
 
 /// Missing values come last whichever way it sorts.
@@ -70,25 +81,26 @@ priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<
     if order.is_empty() { return rows }
     spend(mut r, k.count)?
     let cutoff = r.cutoff
+    // Comparing two rows counts as much as this many bytes, and long values add their own.
     let compared: u64 = 0
     rows.sort_unstable_by { a, b =>
-        compared += 1
-        if compared % ROWS_PER_LOOK == 0 { cutoff.check()? }
-        compare_rows(k, p, r, order, a, b)
-    } catch {
-        ChangeError.Stopped => fail give_way(mut r),
-        _ => fail out_of_time(mut r),
-    }
+        compared += BYTES_PER_UNIT
+        if compared >= ROWS_PER_LOOK * BYTES_PER_UNIT {
+            compared = 0
+            cutoff.check()?
+        }
+        compare_rows(k, p, r, order, a, b, mut compared)
+    } catch { e => fail cut_off(mut r, e) }
     rows
 }
 
-priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b: u32) -> Ordering {
+priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b: u32, mut compared: u64) -> Ordering {
     let x = a.to_u64() * k.stride + k.width
     let y = b.to_u64() * k.stride + k.width
     for i in 0..order.len() {
         let left = k.cells[x + i]
         let right = k.cells[y + i]
-        let o = order_way(order_cells(left, bytes_of(p, r, left), right, bytes_of(p, r, right)), left, right, order[i].descending)
+        let o = order_way(order_long(p, r, left, right, mut compared), left, right, order[i].descending)
         if !(o is .Equal) { return o }
     }
     a.cmp(b)

@@ -64,7 +64,7 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
                 continue
             }
         }
-        if is_wanted(k, p, r, s.order, row) {
+        if is_wanted(k, p, mut r, s.order, row)? {
             keep_row(mut k, p, mut r, s.order, row, .Out, Mark { items: 0, bytes: 0 })?
             if k.most > most_rows.saturating_add(s.offset) && k.count > most_rows.saturating_add(s.offset) { fail too_many_rows(mut r, most_rows) }
         }
