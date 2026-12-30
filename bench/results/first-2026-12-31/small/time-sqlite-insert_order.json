@@ -1,0 +1,405 @@
+{
+ "balance": {
+  "off_by": {},
+  "ok": true,
+  "read_back": {
+   "checked": 70971,
+   "examples": null,
+   "wrong": 0
+  },
+  "unknown_outcomes": 0
+ },
+ "client_cores": "24-27",
+ "data": "5de9fb5b244e",
+ "database": "sqlite",
+ "depends_on": {
+  "client_cores": "24-27",
+  "clients": "1,8,32",
+  "data": "5de9fb5b244e",
+  "image": null,
+  "limit": 10,
+  "loading": "97c7686e46df",
+  "options": [],
+  "preset": {
+   "repeats": 3,
+   "seconds": 3.0,
+   "settle": 240.0,
+   "warm": 1.0
+  },
+  "server_cores": "24-27",
+  "settings": "2179ad7e6276"
+ },
+ "embedded": true,
+ "flush_us": {
+  "p50": 837,
+  "p95": 1428
+ },
+ "is_database": true,
+ "isolation": "serialisable (the only one it has): one writer at a time",
+ "label": "SQLite 3.55",
+ "measurements": [
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19256592,
+   "clients": 1,
+   "database": "sqlite",
+   "errors": 0,
+   "notes": "other programs took up to 1.2 of the timing cores; 1 frozen repeats run again. Counting those too, the median is 375; unsteady (274% spread)",
+   "p50_us": 833.536,
+   "p95_us": 4931.584,
+   "p99_us": 10059.776,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 0.7649442759769959,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 91.46,
+     "other_cores": 1.1721050369188686,
+     "other_read_bytes": 32768,
+     "other_write_bytes": 50860032,
+     "per_second": 325.75774570527005,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 1209,
+     "seconds": 3.7113469009999998,
+     "server_cores": 0,
+     "stolen_cores": 0.008082264170628507,
+     "write_bytes": 23639040,
+     "write_ops": 3247
+    },
+    {
+     "client_cores": 0.059872610435806065,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 91.1,
+     "other_cores": 0.5060184947376178,
+     "other_read_bytes": 12206080,
+     "other_write_bytes": 74685952,
+     "per_second": 197.0823510614683,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 592,
+     "seconds": 3.003820468,
+     "server_cores": 0,
+     "stolen_cores": 0.009986313620694125,
+     "write_bytes": 15181824,
+     "write_ops": 2029
+    },
+    {
+     "client_cores": 0.15282480782398292,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 90.93,
+     "other_cores": 0.22703634950467536,
+     "other_read_bytes": 24240128,
+     "other_write_bytes": 16999424,
+     "per_second": 1090.0030950956123,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3271,
+     "seconds": 3.00090891,
+     "server_cores": 0,
+     "stolen_cores": 0.003332115415175964,
+     "write_bytes": 59692032,
+     "write_ops": 8222
+    }
+   ],
+   "requests": 5072,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 711.2719458192238,
+     "per_second": 564.2308175410898,
+     "reads": 0.03125814014066163,
+     "seconds": 20.411859193
+    },
+    {
+     "cpu_us": 268.92438397757786,
+     "per_second": 856.1366438631107,
+     "reads": 0.00011678150181011328,
+     "seconds": 20.003816122999996
+    },
+    {
+     "cpu_us": 288.78727764570885,
+     "per_second": 596.2547827375749,
+     "reads": 0,
+     "seconds": 20.459374671999996
+    },
+    {
+     "cpu_us": 306.4059505799292,
+     "per_second": 473.6928417236029,
+     "reads": 0,
+     "seconds": 20.931285269000004
+    },
+    {
+     "cpu_us": 412.2688690066532,
+     "per_second": 208.92534332223929,
+     "reads": 0,
+     "seconds": 20.863912107
+    }
+   ],
+   "slowest_us": 2730595.546,
+   "started": "2026-12-30T18:41:33Z",
+   "thrown_away": [
+    {
+     "client_cores": 0.08620928727444681,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0.281152236,
+     "load_1min": 91.46,
+     "other_cores": 0.8770897783354367,
+     "other_read_bytes": 3358720,
+     "other_write_bytes": 1368581120,
+     "per_second": 423.90136034338366,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 1276,
+     "seconds": 3.010134242,
+     "server_cores": 0,
+     "stolen_cores": 0.03653893007486676,
+     "write_bytes": 18239488,
+     "write_ops": 2568
+    }
+   ],
+   "timeouts": 0,
+   "workload": "insert_order",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19256592,
+   "clients": 8,
+   "database": "sqlite",
+   "errors": 0,
+   "notes": "other programs took up to 1.5 of the timing cores; unsteady (182% spread)",
+   "p50_us": 7290.88,
+   "p95_us": 9797.632,
+   "p99_us": 27328.512,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 0.6789396363155322,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 87.58,
+     "other_cores": 0.22576601815384956,
+     "other_read_bytes": 54120448,
+     "other_write_bytes": 31718912,
+     "per_second": 430.5765824824116,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 2627,
+     "seconds": 6.101121396,
+     "server_cores": 0,
+     "stolen_cores": 0.0049168785569032696,
+     "write_bytes": 50967552,
+     "write_ops": 6939
+    },
+    {
+     "client_cores": 0.2588982947955987,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 93.38,
+     "other_cores": 1.5237103328521584,
+     "other_read_bytes": 155648,
+     "other_write_bytes": 3213312,
+     "per_second": 1096.2429356563634,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3296,
+     "seconds": 3.00663283,
+     "server_cores": 0,
+     "stolen_cores": 0.009977287095033259,
+     "write_bytes": 60644352,
+     "write_ops": 8266
+    },
+    {
+     "client_cores": 0.12296780307462711,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 93.38,
+     "other_cores": 1.347067681073672,
+     "other_read_bytes": 536576,
+     "other_write_bytes": 7204352,
+     "per_second": 313.65318956519513,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 943,
+     "seconds": 3.006505374,
+     "server_cores": 0,
+     "stolen_cores": 0.006651744272160827,
+     "write_bytes": 20281344,
+     "write_ops": 2700
+    }
+   ],
+   "requests": 6866,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 711.2719458192238,
+     "per_second": 564.2308175410898,
+     "reads": 0.03125814014066163,
+     "seconds": 20.411859193
+    },
+    {
+     "cpu_us": 268.92438397757786,
+     "per_second": 856.1366438631107,
+     "reads": 0.00011678150181011328,
+     "seconds": 20.003816122999996
+    },
+    {
+     "cpu_us": 288.78727764570885,
+     "per_second": 596.2547827375749,
+     "reads": 0,
+     "seconds": 20.459374671999996
+    },
+    {
+     "cpu_us": 306.4059505799292,
+     "per_second": 473.6928417236029,
+     "reads": 0,
+     "seconds": 20.931285269000004
+    },
+    {
+     "cpu_us": 412.2688690066532,
+     "per_second": 208.92534332223929,
+     "reads": 0,
+     "seconds": 20.863912107
+    }
+   ],
+   "slowest_us": 3433188.906,
+   "started": "2026-12-30T18:41:47Z",
+   "timeouts": 0,
+   "workload": "insert_order",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19256592,
+   "clients": 32,
+   "database": "sqlite",
+   "errors": 0,
+   "notes": "other programs took up to 0.6 of the timing cores",
+   "p50_us": 31129.6,
+   "p95_us": 39976.96,
+   "p99_us": 57802.752,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 0.27340995016173447,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 97.27,
+     "other_cores": 0.5772682447372601,
+     "other_read_bytes": 235597824,
+     "other_write_bytes": 54982656,
+     "per_second": 937.5495732840731,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 2843,
+     "seconds": 3.032372987,
+     "server_cores": 0,
+     "stolen_cores": 0.019783213834866444,
+     "write_bytes": 54301184,
+     "write_ops": 7353
+    },
+    {
+     "client_cores": 0.27638439628163786,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 95.41,
+     "other_cores": 0.15604668792903553,
+     "other_read_bytes": 122880,
+     "other_write_bytes": 29926912,
+     "per_second": 998.27636462745,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3047,
+     "seconds": 3.052260985,
+     "server_cores": 0,
+     "stolen_cores": 0.009827979186599443,
+     "write_bytes": 57334272,
+     "write_ops": 7790
+    },
+    {
+     "client_cores": 0.2736157019494613,
+     "client_cores_busy": 0,
+     "frozen_seconds": 0,
+     "load_1min": 95.41,
+     "other_cores": 0.03497775520435631,
+     "other_read_bytes": 0,
+     "other_write_bytes": 6465536,
+     "per_second": 1068.6790017687908,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3255,
+     "seconds": 3.045816372,
+     "server_cores": 0,
+     "stolen_cores": 0.01313163647463689,
+     "write_bytes": 60131328,
+     "write_ops": 8214
+    }
+   ],
+   "requests": 9145,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 711.2719458192238,
+     "per_second": 564.2308175410898,
+     "reads": 0.03125814014066163,
+     "seconds": 20.411859193
+    },
+    {
+     "cpu_us": 268.92438397757786,
+     "per_second": 856.1366438631107,
+     "reads": 0.00011678150181011328,
+     "seconds": 20.003816122999996
+    },
+    {
+     "cpu_us": 288.78727764570885,
+     "per_second": 596.2547827375749,
+     "reads": 0,
+     "seconds": 20.459374671999996
+    },
+    {
+     "cpu_us": 306.4059505799292,
+     "per_second": 473.6928417236029,
+     "reads": 0,
+     "seconds": 20.931285269000004
+    },
+    {
+     "cpu_us": 412.2688690066532,
+     "per_second": 208.92534332223929,
+     "reads": 0,
+     "seconds": 20.863912107
+    }
+   ],
+   "slowest_us": 70358.199,
+   "started": "2026-12-30T18:42:00Z",
+   "timeouts": 0,
+   "workload": "insert_order",
+   "wrong": 0
+  }
+ ],
+ "memory": {
+  "cap": 3221225472,
+  "swap_cap": "0",
+  "used": 278294528
+ },
+ "options": [],
+ "preset": "first",
+ "server_cores": "24-27",
+ "settings": {
+  "cache_size": "-8000",
+  "database file": "mapped, for random reads (MADV_RANDOM)",
+  "foreign_keys": "1",
+  "journal_mode": "wal",
+  "mmap_size": "34359738368",
+  "page_size": "4096",
+  "synchronous": "2 (FULL)",
+  "version": "3.55.0",
+  "wal_autocheckpoint": "4000"
+ },
+ "size": "small",
+ "started_from": "a full copy",
+ "workload": "insert_order"
+}
