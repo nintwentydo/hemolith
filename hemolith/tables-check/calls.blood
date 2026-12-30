@@ -141,5 +141,6 @@ priv fn say_refusal(e: hemolith.run.ChangeError) -> Refusal {
         .NotEmpty { step: work } => Refusal { code: "not_empty", step: .Some(work) },
         .DoesNotFit { step: work, slot, id } => Refusal { code: "does_not_fit", step: .Some(work), slot, ids: [id.text()] },
         .Failed(why) => Refusal { code: why.code.clone(), detail: "at ${why.at}: ${why.detail}" },
+        .MaybeSaved(why) => Refusal { code: "maybe_saved", detail: "${why.code} at ${why.at}: ${why.detail}" },
     }
 }
