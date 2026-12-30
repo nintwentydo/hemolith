@@ -137,7 +137,7 @@ priv fn send(fd: std.os.Fd, mut line: Line, head: [u8], body: [u8], until: u64) 
         if !wait_until(fd, mut line, .Both, until) { return .Part(.Late) }
         let got = try std.sys.Net.recv_upto(fd, mut line.rx, READ_BYTES)
         match got {
-            .Ok(n) => if n == 0 { return .Part(.Closed) } else if has_final_head(line.rx.view_of()) { return .Part(.More) },
+            .Ok(n) => if n == 0 { return .Part(.Closed) } else if line.rx.len() > MAX_HEAD_BYTES || has_final_head(line.rx.view_of()) { return .Part(.More) },
             .Err(e) => if !is_early(e) { return .Part(.Closed) },
         }
     }

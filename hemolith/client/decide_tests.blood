@@ -1,0 +1,165 @@
+// Every order of results that one request can meet, checked two ways: against what really happened to the
+// write, and against the rule in words, written again without looking at the code.
+namespace hemolith.client
+
+/// What a server holds under a write's ID.
+@derive(Copy, Eq, Hash, Show)
+priv enum Saved { Nothing, Worked, Refused }
+
+/// One try: what the client saw, and what the server holds afterwards.
+@derive(Copy, Eq, Hash, Show)
+priv struct Act { priv saw: Outcome, priv saved: Saved }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct World {
+    priv story: Story,
+    priv is_write: bool,
+    /// What the server really holds.
+    priv saved: Saved,
+    /// The rule's own notes.
+    priv might: bool,
+    priv any_refusal: bool,
+    priv made: u64,
+    /// What the client saw last, and what it decided.
+    priv last: Option<(Outcome, Step)> = .None,
+}
+
+/// A mistake planted in the client, to see that the checks notice.
+@derive(Copy, Eq, Show)
+priv enum Slip { None, ForgetsAnUnsureTry, TrustsBusy, StartsAGivenIdAtNo, GoesOnAfterBadLogin, TakesA500ForARefusal, OneTryTooMany }
+
+/// `truth_only` leaves out the rule in words, to see what the truth alone catches.
+priv struct Trying { priv tries: u64, priv slip: Slip, priv truth_only: bool }
+
+priv const BUSY: Outcome = Outcome.Refused { status: 503, settled: false, certain: true }
+priv const BAD_LOGIN: Outcome = Outcome.Refused { status: 401, settled: false, certain: true }
+priv const CLASH: Outcome = Outcome.Refused { status: 409, settled: true, certain: true }
+priv const BROKEN: Outcome = Outcome.Refused { status: 500, settled: false, certain: false }
+priv const REUSED: Outcome = Outcome.Refused { status: 409, settled: false, certain: false }
+
+/// What the server can hold after a try that ends like this. It's empty if a try can't end like this.
+priv fn after(saved: Saved, saw: Outcome) -> Vec<Saved> {
+    match saw {
+        .Worked => if saved == .Refused { [] } else { [.Worked] },
+        .Refused { settled: true, .. } => if saved == .Worked { [] } else { [.Refused] },
+        .Refused { certain: true, .. } | .NotRun => [saved],
+        .Refused { .. } | .Unsure | .Hopeless => if saved == .Nothing { [.Nothing, .Worked, .Refused] } else { [saved] },
+    }
+}
+
+impl verify.Model<World, Act> for Trying {
+    fn init(m: Self, mut out: Vec<World>) {
+        out.clear()
+        let start = World { story: new_story(false, false, m.tries), is_write: false, saved: .Nothing, might: false, any_refusal: false, made: 0 }
+        out.push(start)
+        out.push(World { story: new_story(true, false, m.tries), is_write: true, ..start })
+        // With an ID from the app, an earlier copy could have done anything.
+        for saved in [Saved.Nothing, Saved.Worked, Saved.Refused] {
+            out.push(World { story: new_story(true, m.slip != .StartsAGivenIdAtNo, m.tries), is_write: true, saved, might: true, ..start })
+        }
+    }
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        out.clear()
+        if w.last is .Some((_, step)) && !(step is .Again { .. }) { return }
+        let all: [Outcome; 9] = [.Worked, BUSY, BAD_LOGIN, CLASH, BROKEN, REUSED, .NotRun, .Unsure, .Hopeless]
+        for saw in all {
+            if !w.is_write {
+                // Nothing is ever saved for a read.
+                out.push(Act { saw, saved: .Nothing })
+                continue
+            }
+            for saved in after(w.saved, saw) { out.push(Act { saw, saved }) }
+        }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w
+        let told = match (m.slip, a.saw) {
+            (.TrustsBusy, .Refused { status: 503, .. }) => Outcome.Refused { status: 503, settled: true, certain: true },
+            (.GoesOnAfterBadLogin, .Refused { status: 401, .. }) => BUSY,
+            (.TakesA500ForARefusal, .Refused { status: 500, .. }) => Outcome.Refused { status: 500, settled: false, certain: true },
+            _ => a.saw,
+        }
+        if m.slip == .OneTryTooMany && w.made == 0 { next.story.tries_left += 1 }
+        let step = next_step(mut next.story, told)
+        if m.slip == .ForgetsAnUnsureTry { next.story.maybe_happened = false }
+        next.saved = a.saved
+        next.made += 1
+        next.might = w.might || (w.is_write && (a.saw is .Unsure | .Hopeless || a.saw is .Refused { certain: false, .. }))
+        next.any_refusal = w.any_refusal || a.saw is .Refused { .. }
+        next.last = .Some((a.saw, step))
+        .Some(next)
+    }
+    fn check(m: Self, w: World, mut out: Vec<verify.FailureId>) {
+        let .Some((saw, step)) = w.last else { return }
+        let ending: Option<Ending> = match step { .Worked => .None, .Stop(e) => .Some(e), .Again { or_else } => .Some(or_else) }
+        // What it says has to be true.
+        if ending is .Some(e) && !(e is .Unknown) && w.saved == .Worked { out.push(broken("truth", "it said nothing changed, and the write happened")) }
+        if m.truth_only { return }
+        // The rule in words.
+        if (step is .Worked) != (saw is .Worked) { out.push(broken("worked", "only a whole answer means it worked")) }
+        let settled = saw is .Refused { settled: true, .. }
+        if ending is .Some(e) {
+            let right: Ending = if w.is_write && settled { .Refused } else if w.might { .Unknown }
+                // An answer that's too big says so itself, whatever came before it.
+                else if w.any_refusal && !(saw is .Hopeless) { .Refused } else { .NoAnswer }
+            if e != right { out.push(broken("ending", "it should have said $right")) }
+        }
+        let again_may_help = match saw {
+            .NotRun | .Unsure => true,
+            .Refused { status, certain, .. } => certain && status == 503,
+            .Worked | .Hopeless => false,
+        }
+        let should_go_on = again_may_help && w.made < m.tries
+        if (step is .Again { .. }) != should_go_on { out.push(broken("again", "it should ${if should_go_on { "go on" } else { "stop" }}")) }
+    }
+}
+
+priv fn broken(what: str, why: str) -> verify.FailureId { verify.FailureId.invariant(what, .Custom(why.clone())) }
+
+priv fn explore(tries: u64, slip: Slip, truth_only: bool) -> verify.Explored<World, Act, verify.Exact<Trying, World>> {
+    verify.spec<Trying, World, Act>(Trying { tries, slip, truth_only }).try_explore(.{ name: "tries" })
+}
+
+test "every order of results, for 1 to 7 tries" {
+    for tries in 1..=7u64 { explore(tries, .None, false).verdict.assert_proved() }
+}
+
+test "each planted mistake is noticed" {
+    let slips: [(Slip, str); 6] = [
+        (.ForgetsAnUnsureTry, "truth"), (.TrustsBusy, "truth"), (.StartsAGivenIdAtNo, "truth"), (.GoesOnAfterBadLogin, "again"),
+        (.TakesA500ForARefusal, "truth"), (.OneTryTooMany, "again"),
+    ]
+    for (slip, what) in slips { verify.breaks("$slip", explore(6, slip, what == "truth").verdict, .{ op: .Some(what.clone()) }).assert_caught() }
+}
+
+test "which refusals count for every copy" {
+    let settled: [(u16, str); 4] = [(409, "unique_clash"), (400, "unknown_field"), (404, "unknown_table"), (403, "not_allowed")]
+    for (status, code) in settled { assert is_settled(status, code) && is_certain(status, code) }
+    // The server makes these before it looks at the ID, so they say nothing about an earlier copy.
+    let early: [(u16, str); 9] = [(503, "too_busy"), (503, "structure_changed"), (401, "bad_login"), (403, "missing_permission"), (404, "unknown_database"),
+        (403, "unknown_host"), (408, "request_too_slow"), (413, "body_too_big"), (422, "reply_too_big")]
+    for (status, code) in early { assert !is_settled(status, code) && is_certain(status, code) }
+    let never: [(u16, str); 5] = [(409, "write_id_too_old"), (409, "write_id_reused"), (500, "damaged_reply"), (500, "saved_without_answer"), (500, "anything")]
+    for (status, code) in never { assert !is_settled(status, code) && !is_certain(status, code) }
+}
+
+test "each wait doubles, up to the longest" {
+    // With the largest random part, the wait is all of it. With none, it's half.
+    let whole: [u64; 9] = [50, 100, 200, 400, 800, 1600, 2000, 2000, 2000]
+    for i in 0..whole.len() {
+        let most = whole[i]
+        assert wait_ms(i + 1, 50, 2000, .None, 0) == most / 2
+        assert wait_ms(i + 1, 50, 2000, .None, most - most / 2) == most
+    }
+    for random in 0..500u64 {
+        let wait = wait_ms(3, 50, 2000, .None, random * 7919)
+        assert wait >= 100 && wait <= 200
+        // At least as long as the server asked for, and never all at the same moment.
+        let told = wait_ms(1, 50, 2000, .Some(1000), random * 7919)
+        assert told >= 1000 && told <= 1050
+    }
+    assert wait_ms(3, 0, 0, .None, 99) == 0
+    // Nothing here can overflow.
+    assert wait_ms(std.u64.MAX, std.u64.MAX, std.u64.MAX, .Some(std.u64.MAX), std.u64.MAX) == std.u64.MAX
+    assert wait_ms(9, 0, 5, .Some(7), std.u64.MAX) == 7
+}
