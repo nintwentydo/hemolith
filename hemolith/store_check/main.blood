@@ -1,0 +1,128 @@
+/// A small program around the store, so that something outside can time it and kill it. The README in `hemolith/store` says how.
+namespace hemolith.store_check
+
+@derive(Copy, Eq, Show)
+priv enum Broken { BadCommand, WrongAnswer, BadRecord }
+
+priv fn stir(n: u64) -> u64 {
+    let x = (n % 2147483647 * 48271 + 11) % 2147483647
+    (x * 48271 + 11) % 2147483647
+}
+
+/// The tree of rows.
+priv const ROWS: u64 = 1
+
+priv fn row_key(n: u64) -> Vec<u8> { let k: Vec<u8> = []; k.push_u64_be(n); k }
+
+/// A row of 100 bytes that can be worked out again from its number and version.
+priv fn row(n: u64, version: u64) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(100)
+    b.push_u64_le(n)
+    b.push_u64_le(version)
+    let x = stir(n * 31 + version)
+    while b.len() < 100 { b.push((x % 256).to_u8()); x = x * 16807 % 2147483647 }
+    b
+}
+
+/// A record holds one or more rows: the key, then the value.
+priv fn again(mut w: hemolith.store.Write, s: hemolith.store.Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let b = r.bytes.view_of()
+    let at: u64 = 0
+    while at + 108 <= b.len { w.put(s, ROWS, b[at..at + 8], b[at + 8..at + 108])?; at += 108 }
+}
+
+priv fn save_rows(s: hemolith.store.Session, rows: [(u64, u64)]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let record: Vec<u8> = []
+    for r in rows { record.push_bytes(row_key(r.0).view_of()); record.push_bytes(row(r.0, r.1).view_of()) }
+    let w = s.begin()?
+    let b = record.view_of()
+    let made = try {
+        for i in 0u64..rows.len { w.put(s, ROWS, b[i * 108..i * 108 + 8], b[i * 108 + 8..i * 108 + 108])? }
+    }
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish(s, 0, b, .Ordinary)?
+}
+
+/// Fills the tree with rows 0 to `count`, without the log.
+priv fn load(s: hemolith.store.Session, count: u64) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let w = s.begin()?
+    let l = w.start_load(s, 90)
+    let went = try { for n in 0u64..count { l.add(s, row_key(n).view_of(), row(n, 0).view_of())? } }
+    if went is .Err(e) { l.give_up(s); w.give_up(s, ()).wait(s)?; fail e }
+    let took = try w.take_load(s, move l, ROWS)
+    if took is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish_without_log(s)?
+}
+
+priv fn ms(from: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - from).to_f64() / 1_000_000.0 }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line
+") ?? {} }
+
+/// How much a tidy-up writes after different numbers of rows change all over the place.
+priv fn scatter(s: hemolith.store.Session, db: hemolith.store.Store, rows: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemolith.store.Error } {
+    let x: u64 = 7
+    for (writes, each) in [(100u64, 1u64), (1000, 1), (1000, 10), (1000, 100), (4000, 100)] {
+        let before = db.stats()
+        let from = std.sys.Clock.now()
+        for w in 0u64..writes {
+            let some = [{ x = stir(x + i + w); (x % rows, w + 1) } for i in 0u64..each]
+            save_rows(s, some.view_of())?
+        }
+        let saving = ms(from)
+        let middle = db.stats()
+        let then = std.sys.Clock.now()
+        s.tidy()?
+        let after = db.stats()
+        say("${writes * each} rows in $writes writes: ${saving} ms, log ${middle.log_bytes / 1024} KB, waiting ${middle.unwritten} pages, written before the tidy-up ${middle.written - before.written}, by it ${after.written - middle.written} in ${ms(then)} ms; file ${after.pages} pages, free ${after.free}")
+    }
+}
+
+/// How many rows a second this many callers save, one row to a write.
+priv fn save(db: hemolith.store.Store, rows: u64, callers: u64, millis: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let counts = std.sync.Atomic.new<u64>(0)
+    let from = std.sys.Clock.now()
+    let went = std.tasks.for_n_bounded(callers, callers) { who => let went: Option<()> = try save_for(db, rows, who, millis, counts); went.is_some() }
+    if went.any({ ok => !ok }) { say("a caller failed") }
+    let took = ms(from)
+    let n = counts.load(.Relaxed)
+    say("$callers callers: $n rows in $took ms, ${n.to_f64() * 1000.0 / took} a second; ${db.stats()}")
+}
+
+priv fn save_for(db: hemolith.store.Store, rows: u64, who: u64, millis: u64, counts: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.store.Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let from = std.sys.Clock.now()
+    let x = who * 7919 + 3
+    while ms(from) < millis.to_f64() {
+        x = stir(x)
+        save_rows(s, [(x % rows, x)])?
+        let _ = counts.fetch_add(1, .Relaxed)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.store.Error, hemolith.pages.Error, Broken } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: store_check create|scatter|save FOLDER [NUMBER...]"); return 2 }
+    let folder = args[1].clone()
+    let numbers = Vec.filled<u64>(4, 0)
+    for i in 2u64..std.num.min(args.len(), 6) { numbers[i - 2] = std.num.parse_u64(args[i])? }
+    let options = hemolith.store.Options {}
+    if args[0] == "create" { hemolith.store.create(folder, options)?; return 0 }
+    let from = std.sys.Clock.now()
+    let db = hemolith.store.open<hemolith.store.Error>(folder, options, again)?
+    defer db.close()
+    say("opened in ${ms(from)} ms: ${db.stats()}")
+    let s = db.open_session()?
+    defer s.close()
+    provide { std.tasks.PoolTasks } {
+        match args[0] {
+            "load" => { let then = std.sys.Clock.now(); load(s, numbers[0])?; say("loaded in ${ms(then)} ms: ${db.stats()}") },
+            "scatter" => scatter(s, db, numbers[0])?,
+            "save" => save(db, numbers[0], numbers[1], numbers[2]),
+            "check" => { let then = std.sys.Clock.now(); let p = s.check()?; say("${p.len()} problems in ${ms(then)} ms") },
+            _ => fail Broken.BadCommand,
+        }
+    }
+    0
+}

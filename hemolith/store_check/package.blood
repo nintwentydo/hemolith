@@ -1,0 +1,10 @@
+Package {
+    name: "hemolith.store_check"
+    entry: "hemolith.store_check.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },
+        Dep { name: "hemolith.log", caps: [.Fs] },
+        Dep { name: "hemolith.pages", caps: [.Fs] },
+    ]
+}

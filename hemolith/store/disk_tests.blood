@@ -67,6 +67,8 @@ priv shareable service Drive {
     /// False if it's locked already.
     fn lock(file: u64) -> bool
     fn unlock(file: u64)
+    /// The program died, so nothing is locked any more.
+    fn all_let_go()
     /// Which file has this name.
     fn find(name: str) -> u64
     fn size(file: u64) -> u64
@@ -226,6 +228,7 @@ priv layer DriveState(): Drive {
         if !ok { fail broken("flush of the folder") }
     }
     fn lock(file: u64) -> bool { std.sync.Shared.with_mutex(disk) { mut d => let was = d.files[file].locked; d.files[file].locked = true; !was } }
+    fn all_let_go() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.locked = false } } }
     fn unlock(file: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].locked = false } }
     fn size(file: u64) -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].now.len() } }
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {

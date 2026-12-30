@@ -65,21 +65,19 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let Found { space, root, older, mark, unsure, room } = move found
     let state = State { number: root.number, logged: mark.number, names: root.names }
     let core = Core {
-        options: options.clone(), lock: move lock, data: move data, cache: move cache,
+        id: std.sync.next_unique_id(), options: options.clone(), lock: move lock, data: move data, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
             space, room, no_room_for: std.u64.MAX, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
-            saved: Saved { number: root.number, generation: root.generation, map: root.map }, unsure,
+            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, tidied: 0, written: 0,
         }),
         shown: std.sync.Mutex.new(Shown { state, stopped: false, readers: [], gone: [] }),
     }
     let log = {
         errdefer core.close()
         let opening = hemolith.log.open(folder, mark, options.log) catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
-        replay<E>(core, move opening, apply)?
+        replay<E>(core, move opening, move older, apply)?
     }
-    // The new root is safe, so nothing can bring back the older ones.
-    core.with_desk { mut d => for number in older { let _ = d.space.release(number) } }
     Store { core: move core, log: move log }
 }
 
@@ -115,16 +113,20 @@ priv fn find_root(data: std.os.Fd) -> Found needs { std.sys.Fs } fails { Error }
 fn log_error(e: hemolith.log.Error) -> Error { if e == hemolith.log.Error.Stopped { .Stopped } else if e == hemolith.log.Error.DiskFull { .DiskFull } else { .Log { error: e } } }
 
 /// Makes every change in the log again, then moves all of it into the data file, so that nothing depends on the old log.
-priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> hemolith.log.Log needs { std.sys.Fs } fails { Error, E } {
+priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, move older: Vec<u64>, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> hemolith.log.Log needs { std.sys.Fs } fails { Error, E } {
     let s = {
         errdefer opening.close()
-        // If a flush failed before, Linux may be showing us a root that never reached the disk. So every older root keeps its pages
-        // until a new one is safe, and at least one place always holds a root that we know is there.
+        // If a flush failed before, Linux may be showing us a root that never reached the disk. Then every older root keeps its
+        // pages until a new one is safe, and at least one place always holds a root that we know is there.
+        let proven = opening.root_proven() || core.options.machine_restarted
         let unsure = core.with_desk { mut d =>
-            d.unsure = if opening.root_proven() || core.options.machine_restarted { 0 } else { d.unsure + 1 }
+            d.unsure = if proven { 0 } else { d.unsure + 1 }
             d.unsure
         }
         if unsure >= hemolith.pages.ROOT_SLOTS - 1 { fail Error.DiskKeepsFailing }
+        // If it's sure to be there, nothing can bring back an older one. Letting go now means that opening never needs more room
+        // than there was before, even on a full disk.
+        if proven { release_all(core, mut older) }
         let s = Session { store: core, log: .None, seat: take_seat(core)? }
         errdefer s.close()
         while replay_some<E>(s, mut opening, apply)? {}
@@ -136,9 +138,16 @@ priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, apply: (mut Wr
         (d.newest, d.space.map_changes())
     }
     let why: Option<Error> = .None
-    opening.start() { mark =>
+    let log = opening.start() { mark =>
         if (try s.save_root(state, changes, mark)) is .Err(e) { why = .Some(e); fail std.sys.io(.Invalid, "a new root") }
     } catch { std.sys.IoError { path, kind } => fail why ?? disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
+    release_all(core, mut older)
+    log
+}
+
+priv fn release_all(core: Core, mut older: Vec<u64>) {
+    core.with_desk { mut d => for number in older { let _ = d.space.release(number) } }
+    older.clear()
 }
 
 /// Puts the next few records in one write. False once there are none left.
@@ -157,7 +166,7 @@ priv fn replay_some<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mu
 
 /// Gives back the write, and the number of the last record in it if there was one.
 priv fn apply_some<E>(s: Session, mut opening: hemolith.log.Opening, base: State, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> (Write, Option<u64>) needs { std.sys.Fs } fails { Error, E } {
-    let w = start(s, base)
+    let w = s.start(base)
     errdefer drop_write(move w)
     let last: Option<u64> = .None
     let most = s.store.options.write_bytes / hemolith.pages.PAGE / 2
