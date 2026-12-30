@@ -1,0 +1,196 @@
+/// A small program around the log, so that something outside can kill it halfway through and time it.
+/// The README in `hemolith/log` says how to run both checks.
+namespace hemolith.log_check
+
+@derive(Copy, Eq, Show)
+priv enum Broken { BadRoot, WrongRecord { number: u64 }, WrongNumber, BadCommand }
+
+priv const PAGE: u64 = 4096
+
+priv fn stir(n: u64) -> u64 {
+    let x = (n % 2147483647 * 48271 + 11) % 2147483647
+    (x * 48271 + 11) % 2147483647
+}
+
+/// Every record can be worked out again from its number and which run of the program wrote it. `kill.py` does the same.
+priv fn made_up(run: u64, number: u64) -> (i64, std.bytes.Bytes) {
+    let pick = stir(run * 1000003 + number)
+    let size = if pick % 400 == 0 { 1_000_000 + stir(pick) % 3_000_000 } else {
+        match pick % 16 { 0 => 1, 1 => 4012, 2 => 4013, 3 => 1 + pick % 60_000, _ => 1 + pick % 600 }
+    }
+    let unit = Vec.with_capacity<u8>(251)
+    for i in 0u64..251 { unit.push(((pick + i * (pick / 256 % 256) + i * i) % 256).to_u8()) }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    while bytes.len() + 251 <= size { bytes.push_bytes(unit.view_of()) }
+    let left = size - bytes.len()
+    bytes.push_bytes(unit[0..left])
+    (stir(pick + 1).to_i64() - 1_000_000_000, move bytes)
+}
+
+/// Adds one record to a checksum of everything so far. The root holds it in place of the data a real store would.
+priv fn digest_with(digest: u32, number: u64, time: i64, bytes: [u8]) -> u32 {
+    let all = std.bytes.Bytes.with_capacity(bytes.len + 20)
+    all.push_u32_le(digest)
+    all.push_u64_le(number)
+    all.push_u64_le(time.to_u64())
+    all.push_bytes(bytes)
+    std.hash.crc32(all.view_of())
+}
+
+@derive(Copy)
+priv struct Root { priv turn: u64, priv mark: hemolith.log.Mark, priv digest: u32 }
+
+/// Two places, and a new root always goes over the older one. A real store has to look at `root_proven` first.
+priv fn write_root(folder: str, r: Root) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(r.turn)
+    body.push_u64_le(r.mark.generation)
+    body.push_u64_le(r.mark.number)
+    body.push_u32_le(r.digest)
+    let all = std.bytes.Bytes.new()
+    all.push_u32_le(std.hash.crc32(body.view_of()))
+    all.push_bytes(body.view_of())
+    let fd = std.sys.Fs.open("$folder/root", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, r.turn % 2 * PAGE, all.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn read_root(folder: str) -> Root needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let file = std.sys.Fs.read("$folder/root")?
+    let best: Option<Root> = .None
+    for at in [0u64, PAGE] {
+        if file.len() < at + 32 { continue }
+        let b = file[at..at + 32]
+        if std.bytes.load_u32_le(b, 0) != std.hash.crc32(b[4..32]) { continue }
+        let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 12), number: std.bytes.load_u64_le(b, 20) }
+        let r = Root { turn: std.bytes.load_u64_le(b, 4), mark, digest: std.bytes.load_u32_le(b, 28) }
+        if best is .Some(old) && old.turn > r.turn { continue }
+        best = .Some(r)
+    }
+    let .Some(r) = best else { fail Broken.BadRoot }
+    r
+}
+
+/// What the program knows about its records. `digests` starts with the root's, and has one more for each record since.
+priv struct Book { priv run: u64, priv root: Root, priv digests: Vec<u32> }
+
+priv fn say(out: std.sync.Mutex<u64>, line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let went = out.with { mut _n => try std.sys.Stdio.write_out("$line\n") }
+    went?
+}
+
+priv fn small() -> hemolith.log.Options { hemolith.log.Options { first_size: 262_144, step: 1_048_576, kept_back: 65_536, pending_limit: 6_000_000 } }
+
+/// Opens what the last run left, then saves and switches until something kills it.
+priv fn run(folder: str, number_of_run: u64, savers: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+    let root = read_root(folder)?
+    let book = Book { run: number_of_run, root, digests: [root.digest] }
+    let log = come_back(folder, mut book)?
+    defer log.close()
+    let last = book.root.mark.number
+    let shared = std.sync.Mutex.new(move book)
+    defer { let _ = std.sync.Mutex.into_inner(move shared) }
+    let out = std.sync.Mutex.new<u64>(0)
+    defer { let _ = std.sync.Mutex.into_inner(move out) }
+    say(out, "open $last")?
+    std.tasks.par_for([i for i in 0u64..savers + 1]) { who =>
+        let went = try { if who == savers { keep_switching(folder, log, shared)? } else { keep_saving(log, shared, out, who)? }; "" } catch {
+            std.sys.IoError { path, .. } => "the disk, at $path",
+            Broken.BadRoot | Broken.BadCommand | Broken.WrongNumber | Broken.WrongRecord { .. } => "the program",
+            _ => "the log",
+        }
+        // Nothing here should ever fail, and `kill.py` counts it as bad if it does.
+        std.sys.Stdio.eprintln("stopped: $went")
+    }
+}
+
+priv fn open_and_read(folder: str, root: Root) -> (hemolith.log.Opening, u32) needs { std.sys.Fs } fails { std.sys.IoError, hemolith.log.Error } {
+    let o = hemolith.log.open(folder, root.mark, small())?
+    errdefer o.close()
+    let digest = root.digest
+    while o.next()? is .Some(r) { digest = digest_with(digest, r.number, r.time, r.bytes.view_of()) }
+    (move o, digest)
+}
+
+priv fn come_back(folder: str, mut book: Book) -> hemolith.log.Log needs { std.sys.Fs } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+    let (o, digest) = open_and_read(folder, book.root)?
+    book.digests = [digest]
+    o.start() { m => book.root = Root { turn: book.root.turn + 1, mark: m, digest }; write_root(folder, book.root)? }?
+}
+
+priv fn keep_saving(log: hemolith.log.Log, book: std.sync.Mutex<Book>, out: std.sync.Mutex<u64>, who: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+    let turn = who
+    while true {
+        turn += 1
+        let number: u64 = 0
+        // Sometimes several at once, and only the last is waited for.
+        for _ in 0u64..1 + stir(turn) % 3 {
+            // One at a time, so that a record can be made for its number.
+            let added = book.with { mut b =>
+                let next = b.root.mark.number + b.digests.len()
+                let (time, bytes) = made_up(b.run, next)
+                b.digests.push(digest_with(b.digests[b.digests.len() - 1], next, time, bytes.view_of()))
+                number = next
+                try log.append(time, bytes.view_of())
+            }
+            if added? != number { fail Broken.WrongNumber }
+        }
+        log.wait(number)?
+        say(out, "saved $number")?
+    }
+}
+
+priv fn keep_switching(folder: str, log: hemolith.log.Log, book: std.sync.Mutex<Book>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+    let turn: u64 = 0
+    while true {
+        turn += 1
+        std.tasks.sleep(std.time.millis(stir(turn).to_i64() % 20)) ?? {}
+        if turn % 3 == 0 { log.note()? }
+        log.finish(log.switch()?) { m =>
+            let r = book.with { mut b =>
+                let covered = m.number - b.root.mark.number
+                b.root = Root { turn: b.root.turn + 1, mark: m, digest: b.digests[covered] }
+                b.digests = b.digests.slice(covered, b.digests.len())
+                b.root
+            }
+            write_root(folder, r)?
+        }?
+    }
+}
+
+/// Every record since the root, as the log hands them over: number, time, length, then the bytes.
+priv fn show(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.log.Error, Broken } {
+    let o = hemolith.log.open(folder, read_root(folder)?.mark, small())?
+    defer o.close()
+    let all = std.bytes.Bytes.new()
+    while o.next()? is .Some(r) {
+        all.push_u64_le(r.number)
+        all.push_u64_le(r.time.to_u64())
+        all.push_u32_le(r.bytes.len().to_u32())
+        all.push_bytes(r.bytes.view_of())
+    }
+    std.sys.Stdio.write_out(all.view_of())?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.log.Error, Broken } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: log_check create|run|show|save|plain|fill|read FOLDER [NUMBER...]"); return 2 }
+    let folder = args[1].clone()
+    let numbers = Vec.new<u64>()
+    for i in 2u64..args.len() { numbers.push(std.num.parse_u64(args[i])?) }
+    while numbers.len() < 4 { numbers.push(0) }
+    provide { std.tasks.PoolTasks } {
+        match args[0] {
+            "create" => hemolith.log.create(folder, small()) { m => write_root(folder, Root { turn: 1, mark: m, digest: 0 })? }?,
+            "run" => run(folder, numbers[0], numbers[1])?,
+            "show" => show(folder)?,
+            "save" => time_saves(folder, numbers[0], numbers[1], numbers[2] == 1)?,
+            "plain" => time_plain(folder, numbers[0])?,
+            "fill" => fill(folder, numbers[0], numbers[1])?,
+            "read" => time_reading(folder)?,
+            _ => fail Broken.BadCommand,
+        }
+    }
+    0
+}
