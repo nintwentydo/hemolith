@@ -251,10 +251,12 @@ priv struct Table {
     rows: Vec<u64>
     /// Each word's rows, once they've been read. Rows no longer in the running can still be here.
     lists: Vec<Option<RowTimes>>
+    /// The words that [[keep_group]] knows every row still in the running has.
+    everywhere: Vec<bool>
 }
 
 priv fn new_table(move rows: Vec<u64>, words: u64) -> Table {
-    Table { rows: move rows, lists: [.None for _ in 0..words] }
+    Table { rows: move rows, lists: [.None for _ in 0..words], everywhere: Vec.filled(words, false) }
 }
 
 /// The rows in the running that have a word.
@@ -270,17 +272,27 @@ priv fn keep_every(mut t: Table, search: Search, words: Lookup) needs { TextInde
     }
 }
 
-/// Keeps the rows that have every part of a group, or its joined form.
+/// Keeps the rows that have every part of a group, or its joined form. After this nothing adds a row, so
+/// a word that every row has isn't looked at again.
 priv fn keep_group(mut t: Table, words: Lookup, group: Group) needs { TextIndex } fails { Error, ReadFailed } {
+    let parts = [at for at in group.parts if !t.everywhere[at]]
+    if parts.is_empty() { return }
     let joined = if group.joined is .Some(at) { having(mut t, words, at)? } else { [] }
     if joined.is_empty() {
-        for at in group.parts { t.rows = [t.rows[s.at] for s in having(mut t, words, at)?] }
+        for at in parts {
+            t.rows = [t.rows[s.at] for s in having(mut t, words, at)?]
+            t.everywhere[at] = true
+        }
         return
     }
-    let parts = Vec.filled(t.rows.len(), 0u64)
-    for at in group.parts { for s in having(mut t, words, at)? { parts[s.at] += 1 } }
-    for s in joined { parts[s.at] = group.parts.len() }
-    t.rows = [t.rows[i] for i in 0..parts.len() if parts[i] == group.parts.len()]
+    let found = Vec.filled(t.rows.len(), 0u64)
+    for at in parts {
+        let some = having(mut t, words, at)?
+        if some.len() == t.rows.len() { t.everywhere[at] = true }
+        for s in some { found[s.at] += 1 }
+    }
+    for s in joined { found[s.at] = parts.len() }
+    t.rows = [t.rows[i] for i in 0..found.len() if found[i] == parts.len()]
 }
 
 /// Each row's score, or 0 for a row with none of the words. The words are added in byte order, so a

@@ -72,11 +72,12 @@ priv fn first_bytes(word: str) -> u64 {
 pub struct Search {
     /// The different words, in byte order.
     priv words: Vec<str>
+    /// The different things typed, in no useful order.
     priv groups: Vec<Group>
 }
 
-/// One thing typed. The numbers are positions in [[Search]]'s words.
-@derive(Eq, Show)
+/// One thing typed. The numbers are positions in [[Search]]'s words, in order, with no repeats.
+@derive(Eq, Ord, Show)
 priv struct Group {
     /// A row has the group if it has all of these, or `joined`. Where neighbouring pairs were typed,
     /// their single letters aren't listed, because a row with a pair always has both letters.
@@ -93,13 +94,17 @@ pub fn read_search(text: str) -> Search fails { Error } {
     distinct.sort_unstable()
     distinct.dedup()
     let place = [distinct.binary_search(w) ?? 0 for w in s.words]
-    let groups = [
-        Group {
-            parts: [place[i] for i in g.parts],
-            joined: if g.joined is .Some(i) { .Some(place[i]) } else { .None },
-        }
-        for g in s.groups
-    ]
+    // Typing something again asks for nothing more, and each repeat would cost another look at every
+    // matching row.
+    let groups: Vec<Group> = []
+    for g in s.groups {
+        let parts = [place[i] for i in g.parts]
+        parts.sort_unstable()
+        parts.dedup()
+        groups.push(Group { parts: move parts, joined: if g.joined is .Some(i) { .Some(place[i]) } else { .None } })
+    }
+    groups.sort_unstable()
+    groups.dedup()
     Search { words: move distinct, groups: move groups }
 }
 

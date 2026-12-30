@@ -149,6 +149,7 @@ class Check:
     def __init__(self, program):
         self.program, self.input, self.wants = program, [], []
         self.counts = collections.Counter()
+        self.repeats = collections.Counter()
 
     def ask(self, name, data, want, same=lambda line, want: line == want):
         self.input.append(data)
@@ -172,6 +173,23 @@ class Check:
             wrong += 1
             print(f"WRONG number of answers: {len(lines) - 1}, not {at}")
         return wrong
+
+    def count_repeats(self, rows, typed):
+        """Counts the searches for every word that repeat something, by how they repeat it."""
+        groups = [(tuple(sorted(parts)), joined) for parts, joined in reference.groups(typed)]
+        found = rows.scores(typed, True)
+        if found:
+            shared = collections.Counter(p for parts, _ in set(groups) for p in set(parts))
+            self.repeats["the same thing twice"] += len(set(groups)) < len(groups)
+            self.repeats["a part twice in one thing"] += any(len(set(parts)) < len(parts) for parts, _ in groups)
+            self.repeats["a part in two different things"] += any(n > 1 for n in shared.values())
+        # Rows that would be wrongly found if having one joined form meant having its parts.
+        have = {p: set(rows.lists.get(p, ())) for parts, _ in groups for p in parts}
+        for parts, joined in groups:
+            for p in parts:
+                have[p] |= set(rows.lists.get(joined, ()))
+        loose = [row for row in rows.lengths if groups and all(row in have[p] for p in have)]
+        self.repeats["a joined form that isn't enough"] += len(loose) > len(found or ())
 
     def searches(self, rows, typed, passing, limits, picked):
         for every in (0, 1):
@@ -216,16 +234,38 @@ def check_random(program, seed, collections_count=250):
         words = [vocabulary[r.randrange(r.randint(1, len(vocabulary)))] for _ in range(r.randint(0, longest))]
         if r.random() < 0.3:
             words.append(check_words.random_text(r))
+        if r.random() < 0.3:
+            words.append(some_repeats())
         return " ".join(words)
 
+    def some_repeats():
+        """One or a few common words, typed again and again."""
+        some = r.sample(vocabulary[:8] + ["東京都"], r.randint(1, 4))
+        times = r.randint(2, 6)
+        return r.choice([
+            lambda: " ".join(some * times),
+            lambda: "-".join(some * times),
+            lambda: " ".join(["-".join(some)] * times),
+            lambda: "".join(some * times),
+            lambda: " ".join(f"{a}-{b}" for a in some for b in some),
+        ])()
+
+    def run_together(longest):
+        """Words that some rows only have run together, so a row can match in more than one way."""
+        return " ".join(r.choice(["a", "b", "c", "ab", "ac", "bc", "ba", "abc"]) for _ in range(r.randint(1, longest)))
+
+    def joined(longest):
+        return " ".join(r.choice(["a-b", "a-c", "b-c", "b-a", "a-b-c", "a", "b"]) for _ in range(r.randint(1, longest)))
+
     for _ in range(collections_count):
+        small = r.random() < 0.3
         check.input.append(whole(5))
         texts = {}
         numbers = r.choice([range(20), range(300), [2**k + d for k in range(1, 64) for d in (-1, 0)]])
         for _ in range(r.randint(1, 5)):
             data, wants = [], []
             for row in r.sample(numbers, r.randint(1, 20)):
-                old, new = texts.pop(row, None), some_text(r.choice([1, 5, 40])) if r.random() < 0.8 else None
+                old, new = texts.pop(row, None), (run_together(4) if small else some_text(r.choice([1, 5, 40]))) if r.random() < 0.8 else None
                 data.append(whole(row) + (whole(0) if new is None else whole(1) + text(new)))
                 wants.append(changes_between(old, new))
                 if new is not None:
@@ -236,7 +276,8 @@ def check_random(program, seed, collections_count=250):
         passing = {row for row in numbers if r.random() < 0.5}
         check.input.append(whole(8) + wholes(sorted(passing)))
         for _ in range(8):
-            typed = some_text(r.choice([1, 3, 12]))
+            typed = joined(4) if small else some_text(r.choice([1, 3, 12])) if r.random() < 0.6 else some_repeats()
+            check.count_repeats(rows, typed)
             check.searches(rows, typed, passing, [1, 2, 10, ALL], [r.choice(numbers) for _ in range(12)])
     return check
 
@@ -280,6 +321,11 @@ def main():
         part, parts = map(int, more[1:]) if len(more) > 1 else (0, 1)
         check = check_corpus(program, more[0], part, parts)
     wrong = check.run()
+    if kind == "random":
+        print("searches with " + ", ".join(f"{name}: {n}" for name, n in check.repeats.items()))
+        if len(check.repeats) < 4 or min(check.repeats.values()) < 20:
+            print("WRONG too few of one of these to mean much")
+            wrong += 1
     print(", ".join(f"{n} {name}" for name, n in check.counts.items()) + f": {wrong} wrong, {near_ties} near ties")
     sys.exit(wrong > 0)
 

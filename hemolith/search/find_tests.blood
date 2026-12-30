@@ -80,6 +80,35 @@ priv fn random_search(mut r: std.rand.Rng) -> Search {
     }
 }
 
+/// Finds 1,000 rows, and traps if that takes a new list or so for each thing typed. Looking at the rows
+/// again for each repeat takes about 10,000.
+@budget(max_heap_allocs: 4_000)
+priv fn find_on_a_budget(index: MemoryIndex, search: Search) -> Vec<u64> fails { Error } {
+    rows_in_index(index, search, .EveryWord, AllRows {})?
+}
+
+test "typing the same words again and again takes no longer" {
+    let all = std.text.join([letter.clone() for letter in LETTERS], " ")
+    let pairs: Vec<str> = []
+    for i in 0..LETTERS.len() { for j in i + 1..LETTERS.len() { pairs.push("${LETTERS[i]}-${LETTERS[j]}") } }
+    let every_pair = std.text.join(pairs, " ")
+    let rows = [Row { row: n, text: count_words("$all 東東") } for n in 0u64..1_000]
+    let index = index_of(rows)?
+    // One row that was made by pasting in the search has every pair run together as well.
+    let pasted = rows.clone()
+    pasted.push(Row { row: 1_000, text: count_words(every_pair) })
+    let with_pasted = index_of(pasted)?
+
+    for typed in ["a ".repeat(600), "a-".repeat(600), "東".repeat(600), every_pair.clone()] {
+        assert find_on_a_budget(index, read_search(typed)?)? == [n for n in 0u64..1_000]
+    }
+    assert find_on_a_budget(with_pasted, read_search(every_pair)?)? == [n for n in 0u64..1_001]
+}
+
+priv const LETTERS: [str; 24] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x",
+]
+
 test "every way to find rows matches scoring each one" (seed: u64) {
     let r = std.rand.seeded(seed)
     let ties: u64 = 0
@@ -440,6 +469,25 @@ test "every word means everything typed" {
         ("東京", [5, 7]),
         ("東", [5, 6, 7]),
         ("mug nothing", []),
+    ]
+    for (typed, expected) in cases {
+        assert rows_in_index(index, read_search(typed)?, .EveryWord, AllRows {})? == expected
+    }
+}
+
+test "a part of two different things typed can be missing if both joined forms are there" {
+    let texts = ["ab c", "ac b", "ab ac", "a b c", "abc", "a bc", "ab bc", "ab bc ac", "b c", "a b ac"]
+    let rows = [Row { row: n, text: count_words(texts[n]) } for n in 0..texts.len()]
+    let index = index_of(rows)?
+    // Rows 0 and 1 have one joined form and never `a`, so they don't have the other thing typed.
+    let cases: Vec<(str, Vec<u64>)> = [
+        ("a-b a-c", [2, 3, 7, 9]),
+        ("a-c a-b", [2, 3, 7, 9]),
+        ("a-b a", [3, 9]),
+        ("a-b b-c", [3, 6, 7]),
+        ("a-b a-c b-c", [3, 7]),
+        ("a-b a-c a-b a-c b-a", [3, 9]),
+        ("a-b-c a-b", [3]),
     ]
     for (typed, expected) in cases {
         assert rows_in_index(index, read_search(typed)?, .EveryWord, AllRows {})? == expected

@@ -188,15 +188,16 @@ test "counting matches a plain count, for words that share their first bytes" (s
     }
 }
 
-test "a search keeps each thing typed together" {
-    let search = read_search("SKU-1042 東京都 mug mug")?
-    assert search.words() == ["1042", "mug", "sku", "sku1042", "京", "京都", "東", "東京", "都"]
+test "a search keeps each different thing typed together, once" {
+    let search = read_search("SKU-1042 東京都 mug mug SKU-1042 mug-mug 都都都")?
+    assert search.words() == ["1042", "mug", "mugmug", "sku", "sku1042", "京", "京都", "東", "東京", "都", "都都"]
     assert search.groups == [
-        Group { parts: [2, 0], joined: .Some(3) },
+        Group { parts: [0, 3], joined: .Some(4) },
+        Group { parts: [1], joined: .None },
+        Group { parts: [1], joined: .Some(2) },
         // The pairs are enough.
-        Group { parts: [7, 5], joined: .None },
-        Group { parts: [1], joined: .None },
-        Group { parts: [1], joined: .None },
+        Group { parts: [6, 8], joined: .None },
+        Group { parts: [10], joined: .None },
     ]
 }
 
