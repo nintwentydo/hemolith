@@ -24,15 +24,19 @@ priv struct RowTable {
     priv size: u64,
     priv shift: u64,
     priv count: u64,
+    /// The table grows once it holds this many keys.
+    priv most: u64,
     priv turn: u32,
 }
 
 priv const NO_PLACE: u32 = 0x7FFF_FFFF
 priv const FIRST_SLOTS: u64 = 64
-priv const FREE_PROBES: u64 = 8
+priv const FREE_PROBES: u64 = 16
+/// About the size where a table stops fitting in a core's own cache.
+priv const BIG_TABLE: u64 = 16_384
 
 priv fn new_row_table() -> RowTable {
-    RowTable { slots: [], size: 0, shift: 58, count: 0, turn: 0 }
+    RowTable { slots: [], size: 0, shift: 58, count: 0, most: 0, turn: 0 }
 }
 
 /// Spreads row numbers over the slots. Nearby numbers land far apart.
@@ -49,8 +53,11 @@ priv fn clear_table(mut t: RowTable) {
     start_turn(mut t)
 }
 
+/// A small table fills to half, which keeps runs short. A big one fills to three quarters,
+/// because waiting for memory costs more there than a longer run does.
 priv fn set_table_size(mut t: RowTable, size: u64) {
     t.size = size
+    t.most = if size < BIG_TABLE { size / 2 } else { size / 4 * 3 }
     t.shift = if size == 0 { 58 } else { 64 - size.trailing_zeros() }
 }
 
@@ -83,7 +90,7 @@ priv fn find_place(t: RowTable, key: u64, mut meter: Meter) -> u32 fails { Error
 /// The table holds `keys[from..]`.
 @inline
 priv fn find_or_add(mut t: RowTable, key: u64, keys: Vec<u64>, from: u64, mut meter: Meter) -> u32 fails { Error } {
-    if (t.count + 1) * 2 > t.size { grow_table(mut t, keys, from, mut meter)? }
+    if t.count >= t.most { grow_table(mut t, keys, from, mut meter)? }
     probe_or_add(mut t, key, keys.len().to_u32(), mut meter)?
 }
 
@@ -104,6 +111,16 @@ priv fn probe_or_add(mut t: RowTable, key: u64, place: u32, mut meter: Meter) ->
         if probes > FREE_PROBES { spend(mut meter, 1)? }
     }
     place
+}
+
+/// Loads the slots a batch of keys will need, if the table is big. The processor can then wait
+/// for many of them at once, instead of one after the other.
+@inline
+priv fn touch_slots(t: RowTable, keys: Vec<u64>) {
+    if t.size < BIG_TABLE { return }
+    let seen: u32 = 0
+    for key in keys { seen = seen ^ t.slots[slot_of(t, key)].turn }
+    let _ = seen.black_box()
 }
 
 /// Doubles the slots in use and puts the keys back. The keys are in the owner's list, so the old
@@ -149,7 +166,7 @@ priv fn remove_last(mut t: RowTable, key: u64, mut meter: Meter) fails { Error }
 /// Fills an empty table with a list of different keys.
 priv fn load_table(mut t: RowTable, keys: Vec<u64>, mut meter: Meter) fails { Error } {
     clear_table(mut t)
-    while keys.len() * 2 > t.size { grow_table(mut t, [], 0, mut meter)? }
+    while keys.len() > t.most { grow_table(mut t, [], 0, mut meter)? }
     for i in 0..keys.len() {
         let _ = probe_or_add(mut t, keys[i], i.to_u32(), mut meter)?
     }

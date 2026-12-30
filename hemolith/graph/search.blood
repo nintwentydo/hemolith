@@ -155,6 +155,7 @@ priv fn follow<D: Distance + Copy, S: Links>(mut s: Search<D>, node: u32, source
         keep_links(mut kit.batch, 0)
         let more = read_links(mut kit, source, row, s.way, after, kit.room)?
         let count = kit.batch.links.len()
+        touch_slots(s.table, kit.batch.rows)
         for i in 0..count {
             let distance = Distance.plus<D>(here, Distance.of_link<D>(kit.batch, i))
             meet(mut s, node, here, kit.batch.links[i], kit.batch.rows[i], distance, mut kit.meter)?

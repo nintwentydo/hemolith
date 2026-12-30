@@ -75,6 +75,7 @@ priv fn open_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan
     keep_links(mut kit.batch, 0)
     r.next = 0
     r.more = read_links(mut kit, source, r.rows[r.at], plan.way, .None, kit.room)?
+    touch_slots(r.table, kit.batch.rows)
 }
 
 /// Finds the next far row. Returns false when there are no more, and then `home_hops` is known.
@@ -105,6 +106,7 @@ priv fn next_reached<S: Links>(mut r: Reach, mut kit: Kit, source: S, plan: Plan
             r.next = 0
             kit.room = std.num.min(kit.room * 4, MOST_ROOM)
             r.more = read_links(mut kit, source, r.rows[r.at], plan.way, .Some(last), kit.room)?
+            touch_slots(r.table, kit.batch.rows)
         } else {
             if r.at + 1 >= r.rows.len() { return false }
             r.at = r.at + 1
@@ -154,6 +156,7 @@ priv fn spread_side<S: Links>(mut s: Side, other: Side, mut kit: Kit, source: S,
             keep_links(mut kit.batch, 0)
             let more = read_links(mut kit, source, row, way, after, kit.room)?
             let count = kit.batch.rows.len()
+            touch_slots(s.table, kit.batch.rows)
             for i in 0..count {
                 let to = kit.batch.rows[i]
                 let met = s.rows.len()

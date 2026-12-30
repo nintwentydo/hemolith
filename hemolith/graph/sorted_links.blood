@@ -22,6 +22,8 @@ pub struct SortedLinks {
 /// The links of `rows[i]` are the items from `starts[i]` up to `starts[i + 1]`.
 priv struct LinkLists {
     priv rows: Vec<u64>,
+    /// The step between the first two rows, for guessing where a row is.
+    priv gap: u64,
     priv starts: Vec<u64>,
     priv links: Vec<u64>,
     priv others: Vec<u64>,
@@ -46,7 +48,7 @@ pub fn SortedLinks.new(links: [Link], two_way: bool) -> SortedLinks {
 
 priv fn sort_links(move links: Vec<Link>) -> LinkLists {
     links.sort_unstable_by { a, b => if a.start == b.start { a.link.cmp(b.link) } else { a.start.cmp(b.start) } }
-    let lists = LinkLists { rows: [], starts: [], links: [], others: [], costs: [] }
+    let lists = LinkLists { rows: [], gap: 1, starts: [], links: [], others: [], costs: [] }
     for i in 0..links.len() {
         let l = links[i]
         if i == 0 || links[i - 1].start != l.start {
@@ -58,6 +60,7 @@ priv fn sort_links(move links: Vec<Link>) -> LinkLists {
         lists.costs.push(l.cost)
     }
     lists.starts.push(links.len())
+    if lists.rows.len() > 1 { lists.gap = lists.rows[1] - lists.rows[0] }
     lists
 }
 
@@ -73,10 +76,10 @@ priv fn first_above(items: [u64], after: Option<u64>) -> u64 {
     low
 }
 
-/// The place of `row` in the list, if it has links. Rows numbered without gaps are found at once.
+/// The place of `row` in the list, if it has links. Rows numbered in even steps are found at once.
 priv fn place_of(lists: LinkLists, row: u64) -> Option<u64> {
     if lists.rows.len() == 0 || row < lists.rows[0] { return .None }
-    let guess = row - lists.rows[0]
+    let guess = (row - lists.rows[0]) / lists.gap
     if guess < lists.rows.len() && lists.rows[guess] == row { return .Some(guess) }
     if row == 0 { return .None }
     let at = first_above(lists.rows, .Some(row - 1))

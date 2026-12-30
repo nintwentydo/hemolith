@@ -113,7 +113,7 @@ priv fn push_used(mut u: UsedLinks, link: u64, mut meter: Meter) fails { Error }
 /// Puts the links the table doesn't have yet into it, oldest first.
 priv fn hash_used(mut u: UsedLinks, mut meter: Meter) fails { Error } {
     while u.hashed < u.links.len() {
-        if (u.table.count + 1) * 2 > u.table.size {
+        if u.table.count >= u.table.most {
             // Growing puts every link back, including the new ones.
             grow_table(mut u.table, u.links, 0, mut meter)?
             u.hashed = u.links.len()
