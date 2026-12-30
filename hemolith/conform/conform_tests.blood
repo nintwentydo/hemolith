@@ -4,7 +4,8 @@ namespace hemolith.conform
 /// The replies to some lines, each to the same database.
 priv fn replies(lines: Vec<str>, shortcuts: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { hemolith.run.ReadError } {
     let store = hemolith.run.MemoryStore.new()?
-    let all: Vec<str> = [std.text.from_utf8_lossy(answer_line(mut store, line, shortcuts).view_of()) for line in lines]
+    let known = hemolith.run.Structure.unknown()
+    let all: Vec<str> = [std.text.from_utf8_lossy(answer_line(mut store, mut known, line, shortcuts).view_of()) for line in lines]
     hemolith.run.MemoryStore.release(move store)
     all
 }
@@ -91,13 +92,17 @@ test "parameters keep their type and every digit, or say why they can't" {
         ("0.0", .Float(0.0)), ("0e5", .Float(0.0)), ("5e-324", .Float(5e-324)),
     ]
     for i in 0..bare.len() { assert read_number(bare[i].0) == bare[i].1 }
+    // The two zeros are equal as floats, so this looks at the text.
+    let zeros: Vec<(str, str)> = [("-0.0", "-0.0"), ("-0e5", "-0.0"), ("-0.00", "-0.0"), ("0.0", "0.0"), ("0e5", "0.0")]
+    for i in 0..zeros.len() { assert read_number(zeros[i].0) is .Float(x) && "$x" == zeros[i].1 }
+    assert read_number("-1e-400") is .Unusable(_)
     for text in ["9223372036854775808", "-9223372036854775809", "0.1000000000000000055", "1e400", "1e-400", "9007199254740993.0", "1e99999999999999999999", "1.5e99999999999999999999"] {
         assert read_number(text) is .Unusable(_)
     }
     let c = std.json.Cursor.new("[null, true, \"5\", {\"a\": [1.10]}, [ 1 ], \"\\ud800\", \"\\ud83d\\ude00\"]")
-    let left = array(c) catch { _ => { assert false; return } }
+    let left = array(c)?
     let got: Vec<hemolith.run.Param> = []
-    while (next_item(mut left) catch { _ => .None }) is .Some(item) { got.push(read_param(item) catch { _ => .Unusable("refused") }) }
+    while next_item(mut left)? is .Some(item) { got.push(read_param(item)?) }
     assert got[..5] == [hemolith.run.Param.Missing, .Bool(true), .Text("5"), .Json("{\"a\": [1.10]}"), .Json("[ 1 ]")]
     assert got[5] is .Unusable(_) && got[6] == .Text("😀")
 }

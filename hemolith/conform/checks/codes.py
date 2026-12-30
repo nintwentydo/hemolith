@@ -17,8 +17,10 @@ ON_PURPOSE = {
     "table_in_use", "type_in_use", "field_in_use", "choice_in_use", "loses_data", "not_empty", "does_not_fit",
     # Limits of what can be stored, which the reference doesn't have.
     "numbers_ran_out", "slots_ran_out", "key_too_long", "reply_too_long",
+    # Writes with an ID. No question sends one.
+    "write_id_reused", "write_expired", "bad_write_id",
     # Something's broken, or the caller did the steps in the wrong order.
-    "impossible", "damaged", "schema_changed", "write_id_reused",
+    "impossible", "damaged", "schema_changed",
 }
 
 

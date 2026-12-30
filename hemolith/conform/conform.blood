@@ -65,13 +65,15 @@ priv fn serve(shortcuts: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Ran
 
 priv fn answer_lines(mut store: hemolith.run.MemoryStore, shortcuts: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
     let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
+    // It stays from one line to the next, as it would in a server. Each request brings it up to date.
+    let known = hemolith.run.Structure.unknown()
     loop {
         let next = lines.next_line_bytes() catch {
             std.io.TooLong { .. } => fail .LineTooLong,
             std.sys.IoError { path, kind } => fail .Pipe(std.sys.IoError { path, kind }),
         }
         let .Some(line) = next else { return }
-        let reply = answer_line(mut store, line, shortcuts)
+        let reply = answer_line(mut store, mut known, line, shortcuts)
         reply.push_byte('\n')
         // Nothing holds this back, so the other side has it before the next line is read.
         std.sys.Stdio.write_out(reply) catch { e => fail .Pipe(e) }
@@ -91,16 +93,16 @@ priv struct Refusal {
 priv fn refusal(code: str, move message: str) -> Refusal { Refusal { code: code.clone(), message, at: .None, blockers: [] } }
 
 /// The answer to one line. `store` becomes a new one if the line opens a database.
-priv fn answer_line(mut store: hemolith.run.MemoryStore, line: [u8], shortcuts: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } {
+priv fn answer_line(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, line: [u8], shortcuts: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } {
     // Kept for a refusal, which says where in the text the problem is.
     let request: str = ""
-    match (try carry_out(mut store, line, shortcuts, mut request)) {
+    match (try carry_out(mut store, mut known, line, shortcuts, mut request)) {
         .Ok(reply) => reply,
         .Err(r) => refusal_json(r, request),
     }
 }
 
-priv fn carry_out(mut store: hemolith.run.MemoryStore, line: [u8], shortcuts: bool, mut request: str) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+priv fn carry_out(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, line: [u8], shortcuts: bool, mut request: str) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     check_line(line)?
     let c = std.json.Cursor.new(line)
     if member(c, "open")? is .Some(database) {
@@ -109,7 +111,7 @@ priv fn carry_out(mut store: hemolith.run.MemoryStore, line: [u8], shortcuts: bo
     }
     if member(c, "ask")? is .Some(text) {
         request = read_str(text)?
-        return ask(store, request, read_params(member(c, "params")?)?, shortcuts)?
+        return ask(store, mut known, request, read_params(member(c, "params")?)?, shortcuts)?
     }
     if member(c, "dump")?.is_some() { return dump(store)? }
     fail bad_shape()
@@ -132,7 +134,8 @@ priv fn open(mut store: hemolith.run.MemoryStore, database: std.json.Cursor, mut
 /// there's a choice. So nothing here looks at a saved `check`.
 priv fn fill(store: hemolith.run.MemoryStore, text: str, rows: Option<std.json.Cursor>) needs { std.sys.Clock } fails { Refusal } {
     let request = hemolith.query.parse_structure(text) catch { e => fail unreadable(e) }
-    let empty = structure_of(store)?
+    let empty = hemolith.run.Structure.unknown()
+    update(store, mut empty)?
     let ready = hemolith.run.check(request, text, empty, hemolith.run.Params.new(), now()) catch { e => fail refused(e) }
     let schema = ready.schema()
     provide { hemolith.run.Tables.InMemory(store) } {
@@ -160,19 +163,27 @@ priv fn insert_rows(schema: hemolith.schema.Schema, tables: std.json.Cursor) nee
     }
 }
 
-/// Runs one request.
-priv fn ask(store: hemolith.run.MemoryStore, text: str, params: hemolith.run.Params, shortcuts: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+/// Runs one request. `known` is the structure that the last one left.
+priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, text: str, params: hemolith.run.Params, shortcuts: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     let request = hemolith.query.parse(text) catch { e => fail unreadable(e) }
-    // It has to outlive `ready`, which looks things up in it.
-    let known = structure_of(store)?
-    if shortcuts {
-        run_checked(store, hemolith.run.check(request, text, known, params, now()) catch { e => fail refused(e) })?
-    } else {
-        run_checked(store, hemolith.run.check_plainly(request, text, known, params, now()) catch { e => fail refused(e) })?
+    if !shortcuts {
+        update(store, mut known)?
+        return ask_plainly(store, hemolith.run.check_plainly(request, text, known, params, now()) catch { e => fail refused(e) })?
+    }
+    let question = hemolith.run.Question { request, text, params, now: now(), limits: LIMITS }
+    provide { hemolith.run.Tables.InMemory(store) } {
+        if hemolith.run.changes_anything(request) {
+            let done = hemolith.run.change_request(question, mut known, { _ => .None }) catch { e => fail refused(e) }
+            answer_json(done.answer, done.changed)?
+        } else {
+            let answer = hemolith.run.read_request(question, mut known, { _ => .None }) catch { e => fail refused(e) }
+            answer_json(.Some(answer), 0)?
+        }
     }
 }
 
-priv fn run_checked(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+/// The same with no shortcuts. Only this command wants that, so `hemolith.run` has no single call for it.
+priv fn ask_plainly(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     provide { hemolith.run.Tables.InMemory(store) } {
         if ready.changes() {
             let done = hemolith.run.change(ready, LIMITS) catch { e => fail refused(e) }
@@ -184,11 +195,9 @@ priv fn run_checked(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) 
     }
 }
 
-/// The latest structure. Nothing else uses the store, so it stays the latest until this request ends.
-priv fn structure_of(store: hemolith.run.MemoryStore) -> hemolith.run.Structure fails { Refusal } {
-    let known = hemolith.run.Structure.unknown()
+/// Brings `known` up to date. Nothing else uses the store, so it's right until this line is answered.
+priv fn update(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure) fails { Refusal } {
     provide { hemolith.run.Tables.InMemory(store) } { hemolith.run.Rows.structure(mut known) catch { e => fail refused(run_error(e)) } }
-    known
 }
 
 /// Every row of every table, straight from the store.

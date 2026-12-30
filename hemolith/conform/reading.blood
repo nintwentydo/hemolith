@@ -86,7 +86,9 @@ priv fn read_number(text: str) -> hemolith.run.Param {
     }
     let close = match (try hemolith.value.read_float(text)) { .Ok(x) => x, .Err(_) => return .Unusable("is a number that a float can't hold") }
     // The shortest text for a float has to be the same number, or the float is only near it.
-    if same_number(text, "$close") { .Float(close) } else { .Unusable("has more digits than a float can keep") }
+    if !same_number(text, "$close") { return .Unusable("has more digits than a float can keep") }
+    // `read_float` drops the minus of a zero, because a float field has no such thing. A JSON one does.
+    .Float(if close == 0.0 && text.starts_with("-") { -0.0 } else { close })
 }
 
 /// Whether two JSON numbers are exactly equal, however they're written.

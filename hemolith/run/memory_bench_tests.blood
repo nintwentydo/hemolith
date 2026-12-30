@@ -6,7 +6,8 @@ priv const BENCH_ROWS: u64 = 1_000_000
 
 /// A store with a million rows, saved in one request. `n` has an index, and each value is there ten times.
 priv fn bench_store() -> Option<MemoryStore> needs { std.sys.Clock, std.sys.Random } {
-    let store = store_of([new_table("T", [int_field("n"), int_field("m")], [], .None), new_index("T", ["n"])]) catch { _ => return .None }
+    let made: Option<MemoryStore> = try store_of([new_table("T", [int_field("n"), int_field("m")], [], .None), new_index("T", ["n"])])
+    let .Some(store) = move made else { return .None }
     let filled: Option<()> = try bench_fill(store)
     if filled.is_none() {
         MemoryStore.release(move store)
