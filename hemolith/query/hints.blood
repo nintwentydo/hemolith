@@ -1,0 +1,228 @@
+namespace hemolith.query
+
+// Helpers for working out what the writer meant. All of this only runs once a request has failed.
+
+/// What an error says about a keyword from another database.
+priv struct Foreign { word: str, message: str, correction: str }
+
+/// The token's text in lower case, or an empty text if it isn't a word.
+@cold
+priv fn lower(p: Parser, token: Token) -> str {
+    if token.kind != .Word { return "" }
+    let text = token_text(p, token)
+    let out: str = ""
+    // A word is only letters, digits and `_`, so every byte is one character.
+    for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i))) }
+    out
+}
+
+/// The token's text, short enough to put in a sentence.
+@cold
+priv fn shown(p: Parser, token: Token) -> str {
+    shorten(p.source, token.start.to_u64(), token.end.to_u64())
+}
+
+@cold
+priv fn at_end(p: Parser) -> bool { peek(p).kind is .End | .Semicolon }
+
+/// Whether the token can start an expression.
+@cold
+priv fn starts_value(token: Token) -> bool {
+    match token.kind {
+        .Word => !is_reserved(token.word) || token.word is .Not | .Null | .True | .False,
+        .Parameter | .Integer | .Decimal | .Float | .Text | .Open | .Minus => true,
+        _ => false,
+    }
+}
+
+@cold
+priv fn is_plain_name(token: Token) -> bool { token.kind == .Word && !is_reserved(token.word) }
+
+/// Which of `wanted` the next word is a misspelling of. What comes after the word has to fit too, so
+/// an ordinary name isn't called a mistake: in `from Orders orders order by date`, the second
+/// `orders` is close to `order` but `by` doesn't follow it.
+@cold
+priv fn misspelt(p: Parser, wanted: [Word]) -> Option<Word> {
+    let token = peek(p)
+    if token.kind != .Word || token.word != .Name { return .None }
+    let text = lower(p, token)
+    let next = look(p, 1)
+    let best: Option<Word> = .None
+    let least: u64 = 99
+    for word in wanted {
+        if !fits_after(p, word, next) { continue }
+        if typing_slips(text, word_text(word)) is .Some(slips) {
+            if slips < least {
+                least = slips
+                best = .Some(word)
+            }
+        }
+    }
+    best
+}
+
+/// How many slips turn `word` into `text`, if there are few enough to be a misspelling.
+@cold
+priv fn typing_slips(text: str, word: str) -> Option<u64> {
+    if word.len() <= 2 {
+        let swapped = text.len() == 2 && text.byte(0) == word.byte(1) && text.byte(1) == word.byte(0)
+        return if swapped { .Some(1) } else { .None }
+    }
+    let most: u64 = if word.len() >= 6 { 2 } else { 1 }
+    std.text.damerau_levenshtein(text, word, most)
+}
+
+/// Whether `next` can come straight after the keyword `word`.
+@cold
+priv fn fits_after(p: Parser, word: Word, next: Token) -> bool {
+    match word {
+        .Group | .Order => next.word == .By,
+        .Where | .Having | .And | .Or | .By | .Default => starts_value(next),
+        .Is => next.word is .Null | .Not,
+        .Limit | .Offset => next.kind is .Integer | .Parameter,
+        .From | .As | .Into | .Table | .Column | .To | .References | .Inverse | .Rename => is_plain_name(next),
+        .Set => is_plain_name(next) && look(p, 2).kind == .Equal,
+        .Select => next.kind != .End,
+        .Insert => next.word == .Into || is_plain_name(next),
+        .Delete => next.word is .From | .One || is_plain_name(next),
+        .Update | .Alter | .Create | .Drop => is_plain_name(next),
+        .Asc | .Desc => next.kind is .End | .Semicolon | .Comma | .Close || next.word is .Limit | .Offset,
+        _ => true,
+    }
+}
+
+@cold
+priv fn misspelling(mut p: Parser, meant: Word) -> Stop {
+    let token = peek(p)
+    let word = word_text(meant)
+    stop(mut p, .MisspeltKeyword, span_of(token), "Did you mean $word?", .Some(word))
+}
+
+/// A keyword from another database, where an operator or the next part of a statement should be.
+@cold
+priv fn foreign(mut p: Parser) -> Option<Stop> {
+    let token = peek(p)
+    let text = lower(p, token)
+    if text.is_empty() { return .None }
+    let next = lower(p, look(p, 1))
+    let after = lower(p, look(p, 2))
+    let span = span_of(token)
+    let joins = text == "join" || ((text == "inner" || text == "left" || text == "right" || text == "full" || text == "cross" || text == "natural")
+        && (next == "join" || after == "join"))
+    if joins {
+        let last = if text == "join" { span } else if next == "join" { span_of(look(p, 1)) } else { span_of(look(p, 2)) }
+        return .Some(stop(mut p, .NotSupported, joined(span, last), "Hemolith has no join. Follow a reference with a dot, as in origin.name, or ask about related rows with exists(...), count(...) or list(...).", .None))
+    }
+    if token.word == .Between {
+        return .Some(stop(mut p, .NotSupported, span, "Hemolith has no between for values. Write both ends, as in cost >= 10 and cost <= 20.", .Some(">= ... and ... <=")))
+    }
+    if token.word == .With {
+        return .Some(stop(mut p, .NotSupported, span, "Hemolith has no with here. It only goes in drop table ... with data and drop column ... with data.", .None))
+    }
+    if token.word == .On && next == "conflict" {
+        return .Some(stop(mut p, .NotSupported, joined(span, span_of(look(p, 1))), "Hemolith has no on conflict yet. An insert that breaks a unique rule is refused.", .None))
+    }
+    if token.word == .Not && (next == "in" || next == "like" || next == "ilike" || next == "between") {
+        p.at += 1
+        return foreign(mut p)
+    }
+    let calls_window = (text == "over" || text == "filter") && look(p, 1).kind == .Open
+    let known: [Foreign; 22] = [
+        Foreign { word: "in", message: "Hemolith has no in yet. Compare each value and join them with or, as in status = 'open' or status = 'paid'.", correction: "= ... or ... = ..." },
+        Foreign { word: "like", message: "Hemolith can't match patterns yet.", correction: "" },
+        Foreign { word: "ilike", message: "Hemolith can't match patterns yet.", correction: "" },
+        Foreign { word: "similar", message: "Hemolith can't match patterns yet.", correction: "" },
+        Foreign { word: "union", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
+        Foreign { word: "intersect", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
+        Foreign { word: "except", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
+        Foreign { word: "minus", message: "Hemolith can't combine two selects yet. Send them as separate requests.", correction: "" },
+        Foreign { word: "returning", message: "Hemolith has no returning yet. Add a select after the change, in the same request.", correction: "; select ..." },
+        Foreign { word: "fetch", message: "Use limit to keep the first rows.", correction: "limit" },
+        Foreign { word: "take", message: "Use limit to keep the first rows.", correction: "limit" },
+        Foreign { word: "top", message: "Use limit to keep the first rows. It goes at the end.", correction: "limit" },
+        Foreign { word: "skip", message: "Use offset to leave out the first rows.", correction: "offset" },
+        Foreign { word: "using", message: "Hemolith has no using. Follow a reference with a dot, as in origin.name.", correction: "" },
+        Foreign { word: "window", message: "Hemolith has no window functions yet.", correction: "" },
+        Foreign { word: "over", message: "Hemolith has no window functions yet.", correction: "" },
+        Foreign { word: "filter", message: "Hemolith has no filter after a total. Put a where inside it, as in sum(cost from departures where cost > 10).", correction: "" },
+        Foreign { word: "collate", message: "Hemolith has one text order, by code point. Leave collate out.", correction: "" },
+        Foreign { word: "nulls", message: "Missing values always sort last. Leave this out.", correction: "" },
+        Foreign { word: "sort", message: "Use order by to sort.", correction: "order" },
+        Foreign { word: "mod", message: "Hemolith can't work out remainders yet.", correction: "" },
+        Foreign { word: "for", message: "Hemolith has no for. Each request already sees one complete version of the data.", correction: "" },
+    ]
+    for i in 0..known.len() {
+        let Foreign { word, message, correction } = known[i]
+        if text != word || ((word == "over" || word == "filter") && !calls_window) { continue }
+        // An ordinary name can sit here by mistake, such as `from Sort sort`. Then it's an alias.
+        if (word == "sort" && next != "by") || (word == "minus" && next != "select") || (word == "window" && look(p, 1).kind != .Word) { continue }
+        let fix: Option<str> = if correction.is_empty() { .None } else { .Some(correction.clone()) }
+        return .Some(stop(mut p, .NotSupported, span, message.clone(), move fix))
+    }
+    .None
+}
+
+/// The clause the next token is in, worked out by looking back from it.
+@cold
+priv fn current_clause(p: Parser) -> Word {
+    let depth: u64 = 0
+    let i = p.at
+    while i > 0 {
+        i -= 1
+        let token = p.tokens[i]
+        let next = p.tokens[i + 1]
+        match token.kind {
+            .Close => { depth += 1 },
+            .Open => {
+                if depth == 0 { return .Name }
+                depth -= 1
+            },
+            .Semicolon => if depth == 0 { return .Name },
+            .Word => {
+                let starts = match token.word {
+                    .Select | .From | .Where | .Having => true,
+                    .Group | .Order => next.word == .By,
+                    .Limit | .Offset => next.kind is .Integer | .Parameter,
+                    .Set => next.kind == .Word && i + 2 < p.tokens.len() && p.tokens[i + 2].kind == .Equal,
+                    _ => false,
+                }
+                if starts && depth == 0 { return token.word }
+            },
+            _ => (),
+        }
+    }
+    .Name
+}
+
+/// Where a clause goes in a `select`, from 1, or 0 if it isn't one.
+@cold
+priv fn clause_rank(word: Word) -> u64 {
+    match word {
+        .Select => 1,
+        .From => 2,
+        .Where => 3,
+        .Group => 4,
+        .Having => 5,
+        .Order => 6,
+        .Limit => 7,
+        .Offset => 8,
+        _ => 0,
+    }
+}
+
+@cold
+priv fn clause_name(word: Word) -> str {
+    match word {
+        .Group => "group by",
+        .Order => "order by",
+        _ => word_text(word),
+    }
+}
+
+/// The span of a clause's name, which is two words for `group by` and `order by`.
+@cold
+priv fn clause_span(p: Parser) -> Span {
+    let token = peek(p)
+    let next = look(p, 1)
+    if token.word is .Group | .Order && next.word == .By { joined(span_of(token), span_of(next)) } else { span_of(token) }
+}

@@ -1,0 +1,222 @@
+namespace hemolith.query
+
+// What's wrong with text that isn't a token. All of this only runs once a request has failed.
+
+/// `007`, `1,000`, `5.`, `1_000`, `0x1F`, `12abc`, `1e` and `1.2.3`.
+@cold
+priv fn bad_number(source: str, tokens: Vec<Token>, start: u64, mut report: Report) -> Stop {
+    let bytes: [u8] = source
+    let whole_end = digits_end(bytes, start)
+    let end = number_run_end(bytes, start)
+    let next: u8 = if whole_end < bytes.len() { bytes[whole_end] } else { 0 }
+    let written: view str = source[start..end]
+    if next == '.' && whole_end + 1 >= end {
+        return refuse(mut report, .BadNumber, start, end, "Write a digit after the point.", .Some("${source[start..whole_end]}.0"))
+    }
+    if next == '_' && all_digits_or(written, '_') {
+        let plain = without(written, '_')
+        return refuse(mut report, .BadNumber, start, end, "Write numbers without _ between the digits.", .Some(plain))
+    }
+    if whole_end == start + 1 && bytes[start] == '0' && (next | 0x20) == 'x' {
+        let hex = source[start + 2..word_end(bytes, start)]
+        let value: Option<str> = if hex.len() <= 15 { hex_as_digits(hex) } else { .None }
+        return refuse(mut report, .BadNumber, start, end, "Write whole numbers in ordinary digits. Hemolith doesn't read 0x numbers.", move value)
+    }
+    let zeros = bytes[start] == '0' && whole_end > start + 1
+    if zeros && whole_end == end {
+        // `1,000` arrives as `1`, a comma and `000`.
+        let count = tokens.len()
+        if count >= 2 && tokens[count - 1].kind == .Comma && tokens[count - 2].kind == .Integer
+            && tokens[count - 1].end.to_u64() == start && tokens[count - 2].end == tokens[count - 1].start {
+            let first = tokens[count - 2].start.to_u64()
+            let joined = without(source[first..end], ',')
+            return refuse(mut report, .BadNumber, first, end, "Write numbers without commas between the digits.", .Some(joined))
+        }
+    }
+    if zeros {
+        let from = start
+        while from + 1 < whole_end && bytes[from] == '0' { from += 1 }
+        return refuse(mut report, .BadNumber, start, end, "Leave out the zeros at the front of a number. Use text for codes that need them.", .Some(source[from..end].clone()))
+    }
+    if is_word_byte(next) && (next | 0x20) != 'e' && word_end(bytes, start) == end {
+        return refuse(mut report, .BadName, start, end, "A name can't start with a digit. Start it with a letter or _.", .Some("_$written"))
+    }
+    refuse(mut report, .BadNumber, start, end, "This isn't a number Hemolith can read. Write one like 12, 1.50 or 1.5e3.", .None)
+}
+
+/// The end of everything that looks like part of the same number or word.
+priv fn number_run_end(bytes: [u8], start: u64) -> u64 {
+    let at = start
+    while at < bytes.len() && (is_word_byte(bytes[at]) || bytes[at] >= 0x80 || (bytes[at] == '.' && at > start && is_digit(bytes[at - 1]))) { at += 1 }
+    at
+}
+
+/// The text with every `drop` taken out.
+priv fn without(text: str, drop: u8) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        if text.byte(i) != drop && text.byte(i) < 128 { out.push_byte(text.byte(i)) }
+    }
+    out
+}
+
+priv fn all_digits_or(text: str, other: u8) -> bool {
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) && text.byte(i) != other { return false }
+    }
+    true
+}
+
+priv fn hex_as_digits(hex: str) -> Option<str> {
+    let value = std.num.parse_u64_radix(hex, 16) catch { _ => return .None }
+    .Some("$value")
+}
+
+/// `.5`, or a field that starts with a digit as in `a.5`.
+@cold
+priv fn bare_point(source: str, tokens: Vec<Token>, start: u64, mut report: Report) -> Stop {
+    let bytes: [u8] = source
+    let end = number_run_end(bytes, start + 1)
+    if tokens.len() > 0 && tokens[tokens.len() - 1].kind == .Word && tokens[tokens.len() - 1].end.to_u64() == start {
+        return refuse(mut report, .BadName, start + 1, end, "A name can't start with a digit. Start it with a letter or _.", .Some("_${source[start + 1..end]}"))
+    }
+    refuse(mut report, .BadNumber, start, end, "Write a digit before the point.", .Some("0${source[start..end]}"))
+}
+
+@cold
+priv fn bad_parameter(source: str, start: u64, mut report: Report) -> Stop {
+    let bytes: [u8] = source
+    let end = word_end(bytes, start + 1)
+    let next: u8 = if start + 1 < bytes.len() { bytes[start + 1] } else { 0 }
+    if is_digit(next) {
+        return refuse(mut report, .BadParameter, start, end, "Parameters have names here, not numbers. Write one like $$name.", .Some("$$p${source[start + 1..end]}"))
+    }
+    if next == '$' || (end < bytes.len() && bytes[end] == '$') {
+        return refuse(mut report, .NotSupported, start, end + 1, "Hemolith doesn't read $$$$ text. Put text in single quotes.", .None)
+    }
+    if next >= 0x80 || (end < bytes.len() && bytes[end] >= 0x80) { return strange_letter(source, start, mut report) }
+    refuse(mut report, .BadParameter, start, end, "Give the parameter a name straight after the $$, like $$name.", .None)
+}
+
+@cold
+priv fn long_name(source: str, start: u64, end: u64, mut report: Report) -> Stop {
+    refuse(mut report, .BadName, start, end, "This name is too long. The most is $MAX_NAME_BYTES characters.", .None)
+}
+
+/// A name with a letter outside a to z.
+@cold
+priv fn strange_letter(source: str, start: u64, mut report: Report) -> Stop {
+    let bytes: [u8] = source
+    let end = start
+    while end < bytes.len() && (is_word_byte(bytes[end]) || bytes[end] >= 0x80 || (end == start && bytes[end] == '$')) { end += 1 }
+    refuse(mut report, .BadName, start, end, "Names can only use the letters a to z, digits and _.", .None)
+}
+
+/// An operator or character from somewhere else.
+@cold
+priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report) -> Stop {
+    let bytes: [u8] = source
+    let rest: view str = source[start..]
+    let known: [(str, Code, str, str); 40] = [
+        ("===", .BadOperator, "Compare with a single =.", "="),
+        ("==", .BadOperator, "Compare with a single =.", "="),
+        ("=>", .BadOperator, "Write \"at least\" as >=.", ">="),
+        ("=<", .BadOperator, "Write \"at most\" as <=.", "<="),
+        ("<>", .BadOperator, "Write \"not equal\" as !=.", "!="),
+        ("->>", .NotSupported, "Hemolith can't look inside JSON yet. Use a dot to follow a reference.", ""),
+        ("->", .NotSupported, "Hemolith can't look inside JSON yet. Use a dot to follow a reference.", ""),
+        ("/*", .NotSupported, "Comments start with -- and run to the end of the line.", "--"),
+        ("//", .NotSupported, "Comments start with -- and run to the end of the line.", "--"),
+        ("#", .NotSupported, "Comments start with -- and run to the end of the line.", "--"),
+        ("||", .NotSupported, "Hemolith can't join texts together yet. Between conditions, write or.", "or"),
+        ("&&", .BadOperator, "Write and between conditions.", "and"),
+        ("%", .NotSupported, "Hemolith has no % operator.", ""),
+        ("^", .NotSupported, "Hemolith has no ^ operator.", ""),
+        ("~", .NotSupported, "Hemolith can't match patterns yet.", ""),
+        ("&", .NotSupported, "Hemolith has no & operator. Write and between conditions.", ""),
+        ("::", .NotSupported, "Hemolith doesn't convert types with ::. For a date, write date '2026-12-31'.", ""),
+        ("!", .BadOperator, "Write not in front of a condition.", "not"),
+        ("?", .BadParameter, "Parameters have names here. Write one like $$name.", "$$name"),
+        ("[", .UnexpectedCharacter, "Square brackets don't mean anything here. Names don't need quotes.", ""),
+        ("]", .UnexpectedCharacter, "Square brackets don't mean anything here. Names don't need quotes.", ""),
+        ("{", .UnexpectedCharacter, "Curly brackets only belong inside json '...'.", ""),
+        ("}", .UnexpectedCharacter, "Curly brackets only belong inside json '...'.", ""),
+        ("\\", .UnexpectedCharacter, "A backslash only belongs inside text.", ""),
+        ("\u{2260}", .BadOperator, "Write \"not equal\" as !=.", "!="),
+        ("\u{2264}", .BadOperator, "Write \"at most\" as <=.", "<="),
+        ("\u{2265}", .BadOperator, "Write \"at least\" as >=.", ">="),
+        ("\u{2212}", .BadOperator, "This is a typeset minus sign. Use an ordinary one.", "-"),
+        ("\u{2013}", .BadOperator, "This is a dash. Use an ordinary minus sign.", "-"),
+        ("\u{2014}", .BadOperator, "This is a dash. Use an ordinary minus sign.", "-"),
+        ("\u{00d7}", .BadOperator, "Multiply with *.", "*"),
+        ("\u{00f7}", .BadOperator, "Divide with /.", "/"),
+        ("\u{2026}", .UnexpectedCharacter, "Replace the dots with the rest of the query.", ""),
+        ("\u{00a0}", .UnexpectedCharacter, "This is a special kind of space. Use an ordinary one.", " "),
+        ("\u{202f}", .UnexpectedCharacter, "This is a special kind of space. Use an ordinary one.", " "),
+        ("\u{2009}", .UnexpectedCharacter, "This is a special kind of space. Use an ordinary one.", " "),
+        ("\u{3000}", .UnexpectedCharacter, "This is a special kind of space. Use an ordinary one.", " "),
+        ("\u{200b}", .UnexpectedCharacter, "There's an invisible character here. Delete it.", " "),
+        ("\u{feff}", .UnexpectedCharacter, "There's an invisible character here. Delete it.", " "),
+        ("\u{ff1b}", .UnexpectedCharacter, "This is a full-width semicolon. Use an ordinary one.", ";"),
+    ]
+    for i in 0..known.len() {
+        let (sign, code, message, correction) = known[i]
+        if rest.starts_with(sign) {
+            let fix: Option<str> = if correction.len() > 0 { .Some(correction.clone()) } else { .None }
+            return refuse(mut report, code, start, start + sign.len(), message.clone(), move fix)
+        }
+    }
+    if bytes[start] == '"' || bytes[start] == '`' || rest.starts_with("\u{201c}") || rest.starts_with("\u{201d}")
+        || rest.starts_with("\u{2018}") || rest.starts_with("\u{2019}") {
+        return wrong_quotes(source, tokens, start, mut report)
+    }
+    if bytes[start] == ':' || bytes[start] == '@' {
+        let end = word_end(bytes, start + 1)
+        if end > start + 1 {
+            return refuse(mut report, .BadParameter, start, end, "Parameters start with $$, like $$name.", .Some("$$${source[start + 1..end]}"))
+        }
+    }
+    if bytes[start] >= 0x80 {
+        let shown = std.text.decode_char(source, start)
+        let letter: u32 = shown.c
+        if letter >= 0xc0 && letter != 0xd7 && letter != 0xf7 && !(letter >= 0x2000 && letter < 0x2c00) {
+            return strange_letter(source, start, mut report)
+        }
+    }
+    let end = source.floor_char_boundary(std.num.min(start + 4, source.len()))
+    let one = if bytes[start] < 0x80 { start + 1 } else { std.num.max(start + 1, end) }
+    refuse(mut report, .UnexpectedCharacter, start, one, "Hemolith doesn't use this character. Text goes in single quotes.", .None)
+}
+
+/// Text or a name in double, curly or back quotes.
+@cold
+priv fn wrong_quotes(source: str, tokens: Vec<Token>, start: u64, mut report: Report) -> Stop {
+    let bytes: [u8] = source
+    let open = if bytes[start] < 0x80 { 1 } else { 3 }
+    let stop = line_end(bytes, start)
+    let close = start + open
+    while close < stop && !closes(bytes, start, close) { close += 1 }
+    if close >= stop {
+        return refuse(mut report, .WrongQuotes, start, start + open, "Put text in single quotes. Names don't need any.", .Some("'"))
+    }
+    let inside = source[start + open..close]
+    let end = close + (if bytes[close] < 0x80 { 1 } else { 3 })
+    let before: Word = if tokens.len() > 0 { tokens[tokens.len() - 1].word } else { .Name }
+    let after_dot = tokens.len() > 0 && tokens[tokens.len() - 1].kind == .Dot
+    let wants_name = bytes[start] == '`' || after_dot || before is .From | .As | .Into | .Update | .Table | .On | .To | .Column | .One | .References | .Index
+    if wants_name && inside.len() > 0 && !is_digit(inside.byte(0)) && word_end(inside, 0) == inside.len() {
+        return refuse(mut report, .WrongQuotes, start, end, "Names don't need quotes.", .Some(inside.clone()))
+    }
+    let quoted: str = ""
+    put_text(mut quoted, inside)
+    refuse(mut report, .WrongQuotes, start, end, "Put text in single quotes. Names don't need any.", .Some(quoted))
+}
+
+/// Whether the quote at `at` can close the one at `start`.
+priv fn closes(bytes: [u8], start: u64, at: u64) -> bool {
+    if bytes[start] < 0x80 { return bytes[at] == bytes[start] }
+    if at + 3 > bytes.len() || bytes[at] != 0xe2 || bytes[at + 1] != 0x80 { return false }
+    // Curly quotes come in pairs: E2 80 98 and 99, or E2 80 9C and 9D. Start is one of them.
+    let double = bytes[start + 2] >= 0x9c
+    if double { bytes[at + 2] == 0x9c || bytes[at + 2] == 0x9d } else { bytes[at + 2] == 0x98 || bytes[at + 2] == 0x99 }
+}

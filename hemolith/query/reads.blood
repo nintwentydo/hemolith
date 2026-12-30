@@ -1,0 +1,119 @@
+namespace hemolith.query
+
+/// A whole `select`, from the `select`.
+priv fn select(mut p: Parser) -> Select fails { Stop } {
+    p.at += 1
+    let distinct = eat_word(mut p, .Distinct)
+    let columns = select_columns(mut p)?
+    if !eat_word(mut p, .From) { fail no_from(mut p) }
+    let from = source(mut p)?
+    let alias: Option<Name> = if eat_word(mut p, .As) { .Some(name(mut p, "a name for the rows")?) } else { .None }
+    let filter: Option<ExprId> = if eat_word(mut p, .Where) { .Some(any_expression(mut p)?) } else { .None }
+    let group = ExprList { first: 0, count: 0 }
+    if at_word(p, .Group) {
+        p.at += 1
+        need_word(mut p, .By)?
+        group = group_by(mut p)?
+    }
+    let having: Option<ExprId> = if eat_word(mut p, .Having) { .Some(any_expression(mut p)?) } else { .None }
+    let order = order_by(mut p)?.0
+    let limit = whole_after(mut p, .Limit)?
+    let offset = whole_after(mut p, .Offset)?
+    if !at_kind(p, .End) && !at_kind(p, .Semicolon) { fail after_select(mut p) }
+    check_headings(mut p, columns)?
+    Select { distinct, columns, from, alias, filter, group, having, order, limit, offset }
+}
+
+priv fn select_columns(mut p: Parser) -> Vec<Column> fails { Stop } {
+    if at_kind(p, .Star) { fail select_star(mut p) }
+    let columns: Vec<Column> = Vec.with_capacity(4)
+    while true {
+        let value = any_expression(mut p)?
+        let alias: Option<Name> = if eat_word(mut p, .As) { .Some(name(mut p, "a heading")?) } else { .None }
+        columns.push(Column { value, alias })
+        if !eat(mut p, .Comma) { break }
+    }
+    columns
+}
+
+priv fn group_by(mut p: Parser) -> ExprList fails { Stop } {
+    let base = p.operands.len()
+    while true {
+        let value = any_expression(mut p)?
+        p.operands.push(value)
+        if !eat(mut p, .Comma) { break }
+    }
+    finish_list(mut p, base)
+}
+
+/// `[order by ...]`, and how deep its expressions go.
+priv fn order_by(mut p: Parser) -> (Order, u64) fails { Stop } {
+    if !at_word(p, .Order) { return (Order { first: 0, count: 0 }, 0) }
+    p.at += 1
+    need_word(mut p, .By)?
+    let base = p.keys.len()
+    let depth: u64 = 0
+    while true {
+        let value = expression(mut p, OR)?
+        depth = std.num.max(depth, value.depth)
+        let descending = eat_word(mut p, .Desc)
+        if !descending { let _ = eat_word(mut p, .Asc) }
+        p.keys.push(OrderKey { value: value.id, descending })
+        if !eat(mut p, .Comma) { break }
+    }
+    let first = p.request.keys.len().to_u32()
+    for i in base..p.keys.len() { p.request.keys.push(p.keys[i]) }
+    let count = (p.keys.len() - base).to_u32()
+    p.keys.truncate(base)
+    (Order { first, count }, depth)
+}
+
+/// `[limit n]` or `[offset n]`.
+priv fn whole_after(mut p: Parser, word: Word) -> Option<Whole> fails { Stop } {
+    if !eat_word(mut p, word) { return .None }
+    .Some(whole(mut p, word, 0)?)
+}
+
+/// A whole number of at least `least`, or a parameter. `word` is what it belongs to.
+priv fn whole(mut p: Parser, word: Word, least: i64) -> Whole fails { Stop } {
+    let token = peek(p)
+    match token.kind {
+        .Parameter => {
+            p.at += 1
+            let text = p.source[token.start.to_u64() + 1..token.end.to_u64()].clone()
+            .Parameter(Name { text, span: span_of(token) })
+        },
+        .Integer => {
+            p.at += 1
+            let value = whole_literal(mut p, token, false)?
+            if value < least { fail bad_whole(mut p, word, token) }
+            .Number(value.to_u64())
+        },
+        _ => fail bad_whole(mut p, word, token),
+    }
+}
+
+/// What a `select` reads from.
+priv fn source(mut p: Parser) -> Source fails { Stop } {
+    if !at_name(p) { fail no_name(mut p, "a table") }
+    if look(p, 1).kind != .Open { return .Table(name(mut p, "a table")?) }
+    let kind = peek(p).word
+    if !(kind is .Paths | .Reachable | .Shortest | .Cheapest) { fail unknown_source(mut p) }
+    p.at += 1
+    open_bracket(mut p, "")?
+    let table = name(mut p, "a table")?
+    let found: Source = match kind {
+        .Paths => {
+            if !eat(mut p, .Comma) { fail paths_needs_steps(mut p, table) }
+            .Paths { table, steps: whole(mut p, .Paths, 1)? }
+        },
+        .Cheapest => {
+            if !eat(mut p, .Comma) { fail cheapest_needs_cost(mut p, table) }
+            .Cheapest { table, cost: name(mut p, "the field that holds the cost")? }
+        },
+        .Reachable => .Reachable(table),
+        _ => .Shortest(table),
+    }
+    close_bracket(mut p, ")")?
+    found
+}

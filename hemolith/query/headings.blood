@@ -1,0 +1,45 @@
+namespace hemolith.query
+
+/// What a column of the answer is called: its `as` name, or else the last name in a field, or else
+/// the expression as [[print_expr]] writes it. Spacing and the case of keywords don't change it.
+pub fn Request.heading(r: Request, column: Column) -> str {
+    let out: str = ""
+    put_heading(mut out, r, column)
+    out
+}
+
+priv fn put_heading(mut out: str, r: Request, column: Column) {
+    if column.alias is .Some(name) {
+        out.push(name.text)
+        return
+    }
+    match r.expr(column.value) {
+        .Field(path) => out.push(last_name(r, path)),
+        .One { path, .. } if path.len() > 0 => out.push(last_name(r, path)),
+        _ => put_expr(mut out, r, column.value, OR),
+    }
+}
+
+/// The last name of a path that isn't empty.
+priv fn last_name(r: Request, path: Path) -> view str from { r } { r.names[path_end(path) - 1].text }
+
+/// Refuses two columns with the same heading.
+priv fn check_headings(mut p: Parser, columns: Vec<Column>) -> () fails { Stop } {
+    if columns.len() < 2 { return }
+    let labels = labels_for(columns.len())
+    for column in columns {
+        put_heading(mut labels.text, p.request, column)
+        end_label(mut labels)
+    }
+    if first_repeat(labels) is .Some(at) { fail same_heading(mut p, columns[at], label(labels, at).to_owned()) }
+}
+
+@cold
+priv fn same_heading(mut p: Parser, column: Column, move heading: str) -> Stop {
+    let value = p.request.span(column.value)
+    let span = if column.alias is .Some(name) { name.span } else { value }
+    let short = shorten(heading, 0, heading.len())
+    let text = shorten(p.source, value.start.to_u64(), value.end.to_u64())
+    let fix: Option<str> = if column.alias.is_some() { .None } else { .Some("$text as ...") }
+    stop(mut p, .DuplicateHeading, span, "Two columns are called $short. Give one a different name with as.", move fix)
+}

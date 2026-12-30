@@ -1,0 +1,55 @@
+namespace hemolith.query
+
+/// Some short texts end to end, so that checking a thousand names for repeats takes two pieces of
+/// memory and not a thousand.
+priv struct Labels { text: str, ends: Vec<u64> }
+
+priv fn labels_for(count: u64) -> Labels {
+    Labels { text: std.text.with_capacity(count * 16), ends: Vec.with_capacity(count) }
+}
+
+priv fn add_label(mut labels: Labels, text: str) {
+    labels.text.push(text)
+    end_label(mut labels)
+}
+
+/// Makes everything written to `text` since the last label into the next one.
+priv fn end_label(mut labels: Labels) { labels.ends.push(labels.text.len()) }
+
+priv fn label(labels: Labels, i: u64) -> view str from { labels } {
+    let start = if i == 0 { 0 } else { labels.ends[i - 1] }
+    labels.text[start..labels.ends[i]]
+}
+
+/// Which label appears twice, as the place of the second one. If several do, it's the earliest in
+/// the list. It sorts rather than hashing, so no choice of names can make it slow.
+priv fn first_repeat(labels: Labels) -> Option<u64> {
+    let count = labels.ends.len()
+    if count <= 8 {
+        for i in 1..std.num.max(count, 1) {
+            for j in 0..i {
+                if label(labels, i) == label(labels, j) { return .Some(i) }
+            }
+        }
+        return .None
+    }
+    let order = sorted_labels(labels)
+    let first = count
+    for i in 1..count {
+        if label(labels, order[i]) == label(labels, order[i - 1]) && order[i] < first { first = order[i] }
+    }
+    if first < count { .Some(first) } else { .None }
+}
+
+/// The places of the labels in the order of their text, and of their place if that's the same.
+priv fn sorted_labels(labels: Labels) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(labels.ends.len())
+    for i in 0..labels.ends.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        match std.text.cmp(label(labels, a), label(labels, b)) {
+            .Equal => a.cmp(b),
+            other => other,
+        }
+    })
+    order
+}

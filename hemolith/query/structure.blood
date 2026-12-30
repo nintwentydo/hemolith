@@ -1,0 +1,6 @@
+namespace hemolith.query
+priv fn create(mut p: Parser) -> Statement fails { Stop } { fail bad_start(mut p) }
+priv fn alter(mut p: Parser) -> Statement fails { Stop } { fail bad_start(mut p) }
+priv fn drop_statement(mut p: Parser) -> Statement fails { Stop } { fail bad_start(mut p) }
+priv fn put_create_table(mut out: str, _r: Request, _table: CreateTable) { out.push("create") }
+priv fn put_alter_table(mut out: str, _r: Request, _table: Name, _changes: Vec<Change>) { out.push("alter") }

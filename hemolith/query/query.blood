@@ -1,2 +1,67 @@
 /// Turns query text into a tree, with errors that point at the problem.
+///
+/// [[parse]] reads one request, which is one or more statements separated by `;`. It knows the
+/// language and nothing about any database, so it can't tell whether a table or field exists.
+/// [[Request]] is the tree and [[Error]] is everything that can go wrong.
+///
+/// - `parse(print(tree))` is the same tree, for every tree `parse` can make.
+/// - No expression is deeper than [[MAX_DEPTH]], so code that reads a tree can recurse safely.
+/// - No text can stop the server. Whatever is wrong comes back as an [[Error]].
 namespace hemolith.query
+
+/// The longest request in bytes: 256 KiB. Values belong in `$parameters`, which don't count.
+pub const MAX_TEXT_BYTES: u64 = 262_144
+
+/// The most levels an expression can have. One field or value is one level. Each operator, call or
+/// `not` around it adds one. A run of `and` or a run of `or` is one level however long it is, and
+/// `1 + 1 + 1` is three. Brackets can also be nested this deep.
+pub const MAX_DEPTH: u64 = 128
+
+/// The longest name in bytes.
+pub const MAX_NAME_BYTES: u64 = 63
+
+/// The most digits in a decimal, not counting zeros at the front.
+pub const MAX_DECIMAL_DIGITS: u64 = 28
+
+/// The most digits after a decimal's point.
+pub const MAX_DECIMAL_PLACES: u64 = 28
+
+/// The longest a float can be written, in bytes. Seventeen digits are enough for any float.
+pub const MAX_FLOAT_BYTES: u64 = 100
+
+/// The deepest `json '...'` can nest.
+pub const MAX_JSON_DEPTH: u64 = 128
+
+/// The most text an [[Error]] repeats back from the query, in bytes.
+pub const MAX_ERROR_TEXT_BYTES: u64 = 80
+
+/// Reads one request.
+///
+/// ```blood
+/// let request = hemolith.query.parse(b"select name from Warehouse where name = $name")?
+/// ```
+pub fn parse(source: [u8]) -> Request fails { Error } {
+    if source.len() > MAX_TEXT_BYTES {
+        fail too_long(source)
+    }
+    let text = std.bytes.to_str(source) catch { std.Malformed { at } => fail bad_utf8(source, at) }
+    let report = Report { problem: .None }
+    let result = try parse_text(text, mut report)
+    match move result {
+        .Ok(request) => request,
+        .Err(_) => fail explain(text, move report),
+    }
+}
+
+priv fn parse_text(source: str, mut report: Report) -> Request fails { Stop } {
+    let tokens = read_tokens(source, mut report)?
+    let request = request_with_room(tokens.len())
+    let parser = Parser { source, tokens, at: 0, request, report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0 }
+    let result = try statements(mut parser)
+    if result is .Err(_) {
+        report.problem = parser.report.problem.take()
+        fail Stop.Refused
+    }
+    let Parser { request: done, .. } = move parser
+    done
+}

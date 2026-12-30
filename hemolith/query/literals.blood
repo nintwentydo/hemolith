@@ -1,0 +1,311 @@
+namespace hemolith.query
+
+/// The text inside a pair of single quotes, with each `''` turned back into `'`.
+priv fn unquote(p: Parser, token: Token) -> str {
+    let inside: view str = p.source[token.start.to_u64() + 1..token.end.to_u64() - 1]
+    let bytes: [u8] = inside
+    let out: str = ""
+    let from: u64 = 0
+    while from < bytes.len() {
+        let quote = bytes.find_byte(from, bytes.len(), '\'')
+        // Only the first of the two quotes is kept.
+        let to = std.num.min(quote + 1, bytes.len())
+        out.push(inside[from..to])
+        from = to + 1
+    }
+    out
+}
+
+/// The value of a number token. `negative` is true after a minus sign.
+priv fn number_literal(mut p: Parser, token: Token, negative: bool) -> Literal fails { Stop } {
+    match token.kind {
+        .Integer => .Int(whole_literal(mut p, token, negative)?),
+        .Decimal => .Decimal(decimal_literal(mut p, token, negative)?),
+        _ => .Float(float_literal(mut p, token, negative)?),
+    }
+}
+
+priv const INT_LIMIT: u64 = 9_223_372_036_854_775_808
+
+priv fn whole_literal(mut p: Parser, token: Token, negative: bool) -> i64 fails { Stop } {
+    let digits = token_text(p, token)
+    let size: Option<u64> = if digits.len() <= 19 { parsed_u64(digits) } else { .None }
+    if size is .Some(found) {
+        if negative && found <= INT_LIMIT { return negated(found) }
+        if !negative && found < INT_LIMIT { return found.to_i64() }
+    }
+    fail stop(mut p, .NumberOutOfRange, span_of(token), "This number doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807. A decimal can hold more digits.", .None)
+}
+
+/// `-size`, for a size of at most 2^63.
+@overflow(wrap)
+priv fn negated(size: u64) -> i64 { (0u64 - size).to_i64() }
+
+priv fn parsed_u64(digits: str) -> Option<u64> {
+    let value = std.num.parse_u64(digits) catch { _ => return .None }
+    .Some(value)
+}
+
+priv fn decimal_literal(mut p: Parser, token: Token, negative: bool) -> Decimal fails { Stop } {
+    let text = token_text(p, token)
+    let dot = text.find(".") catch { NotFound => text.len() }
+    let places = text.len() - dot - 1
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '.' && (digits > 0 || b != '0') { digits += 1 }
+    }
+    if digits > MAX_DECIMAL_DIGITS || places > MAX_DECIMAL_PLACES {
+        fail stop(mut p, .NumberOutOfRange, span_of(token), "A decimal can have at most $MAX_DECIMAL_DIGITS digits, and at most $MAX_DECIMAL_PLACES after the point.", .None)
+    }
+    // Zero has no sign, so `-0.00` is `0.00`.
+    if negative && digits > 0 { Decimal { text: "-$text" } } else { Decimal { text: text.to_owned() } }
+}
+
+priv fn float_literal(mut p: Parser, token: Token, negative: bool) -> f64 fails { Stop } {
+    let text = token_text(p, token)
+    if text.len() > MAX_FLOAT_BYTES {
+        fail stop(mut p, .BadNumber, span_of(token), "This number is too long. A float keeps about 17 digits.", .None)
+    }
+    let value = std.num.parse_f64(text) catch { _ => fail stop(mut p, .BadNumber, span_of(token), "Hemolith can't read this number.", .None) }
+    if !std.f64.is_finite(value) {
+        fail stop(mut p, .NumberOutOfRange, span_of(token), "This number is too big for a float, which goes up to about 1.8e308.", .None)
+    }
+    if value == 0.0 {
+        if any_nonzero_digit(text) {
+            fail stop(mut p, .NumberOutOfRange, span_of(token), "This number is too close to zero for a float. Write 0e0 if you mean zero.", .Some("0e0"))
+        }
+        return 0.0
+    }
+    if negative { -value } else { value }
+}
+
+/// Whether the digits before any exponent include one that isn't zero.
+priv fn any_nonzero_digit(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '1' && b <= '9' { return true }
+        if (b | 0x20) == 'e' { return false }
+    }
+    false
+}
+
+/// `date '...'` and the others, from the type's name.
+priv fn typed_literal(mut p: Parser) -> Parsed fails { Stop } {
+    let kind = peek(p)
+    if !(kind.word is .Date | .Time | .Timestamp | .Bytes | .Json | .Uuid) { fail bad_typed_literal(mut p) }
+    p.at += 1
+    let token = advance(mut p)
+    let text = unquote(p, token)
+    let at = span_of(token)
+    let literal: Literal = match kind.word {
+        .Date => .Date(date_literal(mut p, at, text)?),
+        .Time => .Time(time_literal(mut p, at, text)?),
+        .Timestamp => .Timestamp { micros: timestamp_literal(mut p, at, text)? },
+        .Bytes => .Bytes(bytes_literal(mut p, at, text)?),
+        .Json => {
+            check_json(mut p, at, text)?
+            .Json(text)
+        },
+        _ => {
+            let (high, low) = uuid_literal(mut p, at, text)?
+            .Uuid { high, low }
+        },
+    }
+    add(mut p, .Literal(move literal), joined(span_of(kind), at), 1, WHOLE)?
+}
+
+/// Exactly `count` digits at `at`, as a number. The text may be shorter than that.
+priv fn digits_at(text: [u8], at: u64, count: u64) -> Option<u64> {
+    if at + count > text.len() { return .None }
+    let value: u64 = 0
+    for i in at..at + count {
+        if !is_digit(text[i]) { return .None }
+        value = value * 10 + (text[i] - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn byte_is(text: [u8], at: u64, b: u8) -> bool { at < text.len() && text[at] == b }
+
+priv enum DayError { Shape, NoSuchDay }
+
+/// The day in the first ten bytes, `YYYY-MM-DD`.
+priv fn day_at_front(text: [u8]) -> Result<std.time.Date, DayError> {
+    let .Some(year) = digits_at(text, 0, 4) else { return .Err(.Shape) }
+    let .Some(month) = digits_at(text, 5, 2) else { return .Err(.Shape) }
+    let .Some(day) = digits_at(text, 8, 2) else { return .Err(.Shape) }
+    if !byte_is(text, 4, '-') || !byte_is(text, 7, '-') { return .Err(.Shape) }
+    let .Some(good_month) = std.time.Month.check(month.to_u8()) else { return .Err(.NoSuchDay) }
+    let .Some(good_day) = std.time.Day.check(day.to_u8()) else { return .Err(.NoSuchDay) }
+    if year == 0 { return .Err(.NoSuchDay) }
+    let date = std.time.date(year.to_i32(), good_month, good_day) catch { std.Malformed { .. } => return .Err(.NoSuchDay) }
+    .Ok(date)
+}
+
+priv fn date_literal(mut p: Parser, at: Span, text: str) -> std.time.Date fails { Stop } {
+    let day = day_at_front(text)
+    match day {
+        .Ok(date) if text.len() == 10 => date,
+        .Err(.NoSuchDay) if text.len() == 10 => fail stop(mut p, .BadDate, at, "There's no such day. Dates go from 0001-01-01 to 9999-12-31.", .None),
+        _ => fail stop(mut p, .BadDate, at, "Write a date as year, month and day, like date '2026-12-31'.", .Some("'2026-12-31'")),
+    }
+}
+
+priv enum ClockError { Shape, NoSeconds, Finer, NoSuchTime }
+
+/// `HH:MM:SS`, perhaps with a fraction, from `from`. Gives the time and where it ends.
+priv fn clock_at(text: [u8], from: u64) -> Result<(std.time.TimeOfDay, u64), ClockError> {
+    let .Some(hour) = digits_at(text, from, 2) else { return .Err(.Shape) }
+    let .Some(minute) = digits_at(text, from + 3, 2) else { return .Err(.Shape) }
+    if !byte_is(text, from + 2, ':') { return .Err(.Shape) }
+    if !byte_is(text, from + 5, ':') { return .Err(.NoSeconds) }
+    let .Some(second) = digits_at(text, from + 6, 2) else { return .Err(.Shape) }
+    let end = from + 8
+    let micros: u64 = 0
+    if byte_is(text, end, '.') {
+        let last = digits_end(text, end + 1)
+        let count = last - end - 1
+        if count == 0 { return .Err(.Shape) }
+        if count > 6 { return .Err(.Finer) }
+        for i in 0..6 {
+            micros = micros * 10
+            if i < count { micros += (text[end + 1 + i] - '0').to_u64() }
+        }
+        end = last
+    }
+    let .Some(h) = std.time.Hour.check(hour.to_u8()) else { return .Err(.NoSuchTime) }
+    let .Some(m) = std.time.Minute.check(minute.to_u8()) else { return .Err(.NoSuchTime) }
+    let .Some(s) = std.time.Second.check(second.to_u8()) else { return .Err(.NoSuchTime) }
+    let .Some(nano) = std.time.Nano.check((micros * 1000).to_u32()) else { return .Err(.NoSuchTime) }
+    .Ok((std.time.TimeOfDay { hour: h, minute: m, second: s, nano }, end))
+}
+
+priv fn time_literal(mut p: Parser, at: Span, text: str) -> std.time.TimeOfDay fails { Stop } {
+    match clock_at(text, 0) {
+        .Ok((time, end)) if end == text.len() => time,
+        .Err(.NoSeconds) if text.len() == 5 => fail stop(mut p, .BadTime, at, "Write the seconds too.", .Some("'$text:00'")),
+        .Err(.Finer) => fail stop(mut p, .BadTime, at, "A time can have at most 6 digits after the seconds.", .None),
+        .Err(.NoSuchTime) => fail stop(mut p, .BadTime, at, "There's no such time. Times go from 00:00:00 to 23:59:59.999999.", .None),
+        _ => fail stop(mut p, .BadTime, at, "Write a time as hours, minutes and seconds, like time '09:30:00'.", .Some("'09:30:00'")),
+    }
+}
+
+priv const DAY_MICROS: i64 = 86_400_000_000
+/// The first and last moments a timestamp can hold, in microseconds since the start of 1970.
+priv const FIRST_MOMENT: i64 = -62_135_596_800_000_000
+priv const LAST_MOMENT: i64 = 253_402_300_799_999_999
+/// The furthest a clock can be from UTC, in minutes. It's the limit Postgres uses.
+priv const MAX_OFFSET_MINUTES: u64 = 959
+
+priv fn timestamp_literal(mut p: Parser, at: Span, text: str) -> i64 fails { Stop } {
+    let bytes: [u8] = text
+    let date = match day_at_front(bytes) {
+        .Ok(date) => date,
+        .Err(.NoSuchDay) => fail stop(mut p, .BadTimestamp, at, "There's no such day. Dates go from 0001-01-01 to 9999-12-31.", .None),
+        .Err(.Shape) => fail bad_timestamp(mut p, at),
+    }
+    if !byte_is(bytes, 10, 'T') && !byte_is(bytes, 10, ' ') { fail bad_timestamp(mut p, at) }
+    let (time, end) = match clock_at(bytes, 11) {
+        .Ok(found) => found,
+        .Err(.Finer) => fail stop(mut p, .BadTimestamp, at, "A timestamp can have at most 6 digits after the seconds.", .None),
+        .Err(.NoSuchTime) => fail stop(mut p, .BadTimestamp, at, "There's no such time. Times go from 00:00:00 to 23:59:59.999999.", .None),
+        .Err(.NoSeconds) if text.len() >= 16 => fail stop(mut p, .BadTimestamp, at, "Write the seconds too.", .Some("'${text[..16]}:00${text[16..]}'")),
+        .Err(_) => fail bad_timestamp(mut p, at),
+    }
+    if end == text.len() {
+        fail stop(mut p, .BadTimestamp, at, "Say which time zone this is in. Add Z for UTC, or an offset such as +11:00.", .Some("'${text}Z'"))
+    }
+    let offset: i64 = 0
+    if !(byte_is(bytes, end, 'Z') && end + 1 == text.len()) {
+        let ahead = byte_is(bytes, end, '+')
+        if !ahead && !byte_is(bytes, end, '-') { fail bad_offset(mut p, at) }
+        let .Some(hours) = digits_at(bytes, end + 1, 2) else { fail bad_offset(mut p, at) }
+        if end + 3 == text.len() { fail stop(mut p, .BadTimestamp, at, "Write the offset with its minutes too.", .Some("'$text:00'")) }
+        let .Some(minutes) = digits_at(bytes, end + 4, 2) else { fail bad_offset(mut p, at) }
+        if !byte_is(bytes, end + 3, ':') || end + 6 != text.len() { fail bad_offset(mut p, at) }
+        let distance = hours * 60 + minutes
+        if minutes > 59 || distance > MAX_OFFSET_MINUTES {
+            fail stop(mut p, .BadTimestamp, at, "No time zone is this far from UTC. Offsets go up to 15:59 either way.", .None)
+        }
+        offset = if ahead { distance.to_i64() } else { -distance.to_i64() }
+    }
+    // The clock on the wall is ahead of UTC by the offset, so UTC is the wall time less the offset.
+    let micros = std.time.days_from_civil(date) * DAY_MICROS + clock_micros(time) - offset * 60_000_000
+    if micros < FIRST_MOMENT || micros > LAST_MOMENT {
+        fail stop(mut p, .BadTimestamp, at, "In UTC this is outside the years 0001 to 9999.", .None)
+    }
+    micros
+}
+
+/// How far into its day a time is. It's less than [[DAY_MICROS]], so this can't overflow.
+priv fn clock_micros(time: std.time.TimeOfDay) -> i64 {
+    let seconds = time.hour.to_i64() * 3600 + time.minute.to_i64() * 60 + time.second.to_i64()
+    seconds * 1_000_000 + time.nano.to_i64() / 1000
+}
+
+@cold
+priv fn bad_timestamp(mut p: Parser, at: Span) -> Stop {
+    stop(mut p, .BadTimestamp, at, "Write a timestamp as a date, a time and a zone, like timestamp '2026-12-31T09:30:00+11:00'.", .Some("'2026-12-31T09:30:00+11:00'"))
+}
+
+@cold
+priv fn bad_offset(mut p: Parser, at: Span) -> Stop {
+    stop(mut p, .BadTimestamp, at, "End the timestamp with Z for UTC, or an offset such as +11:00.", .None)
+}
+
+priv fn bytes_literal(mut p: Parser, at: Span, text: str) -> Vec<u8> fails { Stop } {
+    let marked = text.starts_with("\\x")
+    let digits: view str = if marked { text[2..] } else { text[..] }
+    let whole = digits.len() % 2 == 0
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_hexdigit(digits.byte(i)) {
+            fail stop(mut p, .BadBytes, at, "Write bytes in hex after \\x, like bytes '\\x00ff'.", .Some("'\\x00ff'"))
+        }
+    }
+    if !whole { fail stop(mut p, .BadBytes, at, "Each byte is two hex digits, and this has an odd number of them.", .None) }
+    if !marked { fail stop(mut p, .BadBytes, at, "Start the hex with \\x.", .Some("'\\x$digits'")) }
+    std.text.from_hex(digits) catch { _ => fail stop(mut p, .BadBytes, at, "Hemolith can't read these bytes.", .None) }
+}
+
+/// Checks that a text is one JSON value. It doesn't keep the value, only the text.
+priv fn check_json(mut p: Parser, at: Span, text: str) -> () fails { Stop } {
+    let bytes: [u8] = text
+    let end = std.json.skip_ws(bytes, 0)
+    if end == bytes.len() { fail stop(mut p, .BadJson, at, "This is empty. Write a JSON value, such as json '{}' or json 'null'.", .None) }
+    let wrong: Option<u64> = .None
+    std.json.skip_value(bytes, mut end) catch { std.json.Bad { at: where_, .. } => { wrong = .Some(where_) } }
+    if wrong is .None {
+        end = std.json.skip_ws(bytes, end)
+        if end < bytes.len() { wrong = .Some(end) }
+    }
+    if wrong is .Some(offset) {
+        let (line, column) = place(bytes, offset)
+        let where_ = if line == 1 { "character $column" } else { "line $line, character $column" }
+        fail stop(mut p, .BadJson, at, "This isn't valid JSON. It goes wrong at $where_ of the text. JSON needs double quotes, and can nest $MAX_JSON_DEPTH deep.", .None)
+    }
+}
+
+/// Eight, four, four, four and twelve hex digits, as in `01912d68-783e-7a03-8467-5661c1243ad4`.
+priv fn uuid_literal(mut p: Parser, at: Span, text: str) -> (u64, u64) fails { Stop } {
+    let bytes: [u8] = text
+    let high: u64 = 0
+    let low: u64 = 0
+    let good = bytes.len() == 36
+    let digits: u64 = 0
+    for i in 0..std.num.min(bytes.len(), 36) {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if bytes[i] != '-' { good = false }
+        } else if std.text.is_ascii_hexdigit(bytes[i]) {
+            let digit = hex_digit(bytes[i])
+            if digits < 16 { high = (high << 4) | digit } else { low = (low << 4) | digit }
+            digits += 1
+        } else {
+            good = false
+        }
+    }
+    if !good { fail stop(mut p, .BadUuid, at, "A row ID looks like uuid '01912d68-783e-7a03-8467-5661c1243ad4'.", .None) }
+    (high, low)
+}
+
+priv fn hex_digit(b: u8) -> u64 { if is_digit(b) { (b - '0').to_u64() } else { ((b | 0x20) - 'a').to_u64() + 10 } }
