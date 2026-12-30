@@ -892,7 +892,7 @@ test "power: nothing can be read between a save that failed and its undo" {
         Disk.set_trouble(Trouble { room: Disk.used() })
         provide { Tables.Stored(m) } {
             begin_now()?
-            let number = put_row(m.schema(), "Person", 50, [("name", .Text("person 50"))])?
+            let number = put_row(m.schema(), "Person", 50, [("name", .Text("person 50")), ("note", .Text("n".repeat(300_000)))])?
             assert number_here(m.schema(), "Person", 50)? == number
             let full = try save_it()
             assert full is .Err(.Failed(_))
