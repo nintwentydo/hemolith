@@ -181,6 +181,11 @@ The in-memory source finds a row almost at once. Real tables will be slower. In 
 whole-table walk here, most of the time goes on waiting for memory: the lists of
 links, and the table of visited rows.
 
+The pair lines are from before walks chose the quieter end to start from. A
+comparison since then found random pairs within 3% of the old times. When one row
+was the busiest in the graph, `Reachable`, `Shortest` and `Paths` were 6 to 190
+times faster in total. `Cheapest` was up to 6% slower.
+
 To run it again:
 
 ```sh
