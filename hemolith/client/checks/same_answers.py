@@ -132,8 +132,7 @@ def everything_else(rng):
     for b in [b"", b"\0", bytes(range(256)), *(rng.randbytes(rng.randrange(60)) for _ in range(200))]:
         yield f'{{"bytes":"{b.hex()}"}}', "bytes", b
     yield f'{{"id":"{ID}"}}', "id", RowId(ID)
-    yield f'{{"table":"Post","id":"{ID}"}}', "id", RowId(ID, "Post")
-    yield typed.parameter(RowId(ID, hidden=True)), "id", RowId(ID)      # What's hidden in an answer can still be sent.
+    yield f'{{"table":"Post","id":"{ID}"}}', "table_and_id", RowId(ID, "Post")
     documents = ['{"b": 1.10, "a": [1e300, 9223372036854775807, "\\u00e9"], "A": null}', "[]", "{}", '""', '"x"', "5", "-0.0", "1.0", "1E+2", "true", "[ 1 , 2 ]", '{"":{"":[]}}',
                  "[" * 100 + "]" * 100, '["]","}","\\"","\\\\"]', '"\u2028😀"', '{"x":"\\ud83d\\ude00"}']
     for d in documents:
@@ -210,7 +209,7 @@ def check_shapes(both, rng):
                     both.fail(f"{who} has {n} rows wrong with {do}: {str(got)[:300]}")
     lists = typed.Whole([typed.Column("numbers", "list(int)"), typed.Column("lines", "list(text, decimal(2), list(boolean))")],
                         [([1, 2, 3], [("bolt", Decimal("12.50"), [True])])], 0)
-    references = typed.Whole([typed.Column("about", "id")], [(RowId(ID, "Post"),), (RowId(ID, hidden=True),)], 0)
+    references = typed.Whole([typed.Column("about", "table_and_id")], [(RowId(ID, "Post"),), (RowId(ID, hidden=True),)], 0)
     names = [f"{c} name" for c in ("é", "日", '"', "\\", "\u2028", "")]
     kinds = [("5", "int"), ("5.0", "decimal"), ('"x"', "text to match"), ('{"text":"x"}', "text"), ('{"date":"2026-12-31"}', "date"), ("null", "null")]
     body = '{"database":"shop","query":"select parameters","parameters":{' + ",".join(f"{json.dumps(n)}:{k}" for n, (k, _) in zip(names, kinds)) + "}}"
@@ -281,8 +280,9 @@ GOOD = [
     ("float", "5", 5.0), ("float", "1E5", 1e5), ("float", "1e-7", 1e-7), ("float", "5e-324", 5e-324), ("float", "0.1000000000000000055511151231257827", 0.1), ("float", "0", 0.0),
     ("text", '"\\u0041\\ud83d\\ude00\\/\\b\\f\\n\\r\\t\\"\\\\"', 'A😀/\b\f\n\r\t"\\'), ("text", '""', ""), ("text", "null", None), ("enum", '"open"', Choice("open")),
     ("boolean", "false", False), ("bytes", '"00ff"', b"\0\xff"), ("bytes", '""', b""), ("date", '"0001-01-01"', date(1, 1, 1)), ("time", '"09:30:00.5"', clock_time(9, 30, 0, 500_000)),
-    ("timestamp", '"9999-12-31T23:59:59.999999Z"', datetime.max.replace(tzinfo=timezone.utc)), ("id", f'"{ID}"', RowId(ID)), ("id", f'{{"table":"Post","id":"{ID}"}}', RowId(ID, "Post")),
-    ("id", f'{{"table":null,"id":"{ID}"}}', RowId(ID, hidden=True)), ("list(id)", f'["{ID}",{{"table":null,"id":"{ID}"}}]', [RowId(ID), RowId(ID, hidden=True)]),
+    ("timestamp", '"9999-12-31T23:59:59.999999Z"', datetime.max.replace(tzinfo=timezone.utc)), ("id", f'"{ID}"', RowId(ID)), ("table_and_id", f'{{"table":"Post","id":"{ID}"}}', RowId(ID, "Post")),
+    ("table_and_id", f'{{"table":null,"id":"{ID}"}}', RowId(ID, hidden=True)), ("table_and_id", "null", None),
+    ("list(id, table_and_id)", f'[["{ID}",{{"table":null,"id":"{ID}"}}]]', [(RowId(ID), RowId(ID, hidden=True))]),
     ("list(int)", "[]", []), ("list(int)", "[1,null,3]", [1, None, 3]), ("list(int, text)", '[[1,"a"],[2,null]]', [(1, "a"), (2, None)]), ("null", "null", None),
     ("list(list(list(int), text))", '[[[[1],"a"],[[],"b"]],[]]', [[([1], "a"), ([], "b")], []]), ("list(json)", '[{"a":[1,2]},[ ]]', [Json('{"a":[1,2]}'), Json("[ ]")]),
     ("json", '{"a": 1.10, "A" : 1e300, "b":[ ]}', Json('{"a": 1.10, "A" : 1e300, "b":[ ]}')), ("json", '"]}\\""', Json('"]}\\""')),
@@ -292,8 +292,8 @@ BAD = [
     ("decimal(2)", '"12.5"'), ("decimal(2)", '"12.500"'), ("decimal(2)", "12.50"), ("decimal", '"NaN"'), ("decimal", '""'), ("decimal", '"1,5"'),
     ("float", '"0.1"'), ("float", "1e999"), ("float", "true"), ("text", "5"), ("text", "{}"), ("text", "true"), ("enum", "5"), ("boolean", "0"), ("boolean", '"true"'),
     ("bytes", '"0"'), ("bytes", '"zz"'), ("bytes", "0"), ("date", '"2026-02-30"'), ("date", '"2026-1-1"'), ("date", '"2025-02-29"'), ("date", "20261231"), ("time", '"25:00:00"'), ("time", '"09:30:00.1234567"'),
-    ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", '{"table":"Post"}'), ("id", f'{{"id":"{ID}"}}'),
-    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("id", '{"table":null}'), ("id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
+    ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", f'{{"table":"Post","id":"{ID}"}}'), ("table_and_id", f'"{ID}"'), ("table_and_id", '{"table":"Post"}'), ("table_and_id", f'{{"id":"{ID}"}}'),
+    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("table_and_id", '{"table":null}'), ("table_and_id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
     ("text", '"a\nb"'), ("text", '"\\x41"'), ("text", '"\\u00"'), ("text", '"\\ud83d"'), ("text", '"\\ude00\\ud83d"'), ("text", '"a'), ("int", "05"), ("int", "+5"), ("int", "NaN"), ("float", "Infinity"),
     ("float", ".5"), ("float", "5."), ("json", "[1,]"), ("json", "{a:1}"), ("json", "nul"), ("json", ""), ("json", "'a'"), ("json", "[1}"), ("text", "'a'"),
 ]

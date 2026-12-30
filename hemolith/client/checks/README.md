@@ -15,9 +15,9 @@ Each builds the stand-in and the Blood driver, which takes about a minute, and e
 
 | Script | What it checks | Time |
 | --- | --- | --- |
-| `histories.py` | A write never happens twice, and the client never says that a write failed when it may have worked. | 5 minutes |
-| `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. | 20 seconds |
-| `conformance_check.py` | The questions in `conformance/` give the same results over HTTP as without it. | 1 minute |
+| `histories.py` | A write never happens twice, and the client never says that a write failed when it may have worked. | 7 minutes |
+| `same_answers.py` | Every value comes back exactly as it was sent, and the Blood and Python clients agree. | 40 seconds |
+| `conformance_check.py` | The questions in `conformance/` give the same results over HTTP as without it. | 2 minutes |
 | `readme.py` | The examples on this page work. | 2 minutes |
 | `speed.py` | How much time each client adds. It checks nothing. | 1 minute |
 
@@ -30,7 +30,7 @@ python3 histories.py --mistakes
 python3 same_answers.py --mistakes
 ```
 
-Try one yourself. This one takes a `busy` on the second try as the answer for the first. The check should notice, and list the rules that it broke:
+The first takes about 12 minutes, because it plants 17 mistakes one at a time. Try one yourself instead. This one takes a `busy` on the second try as the answer for the first. The check should notice, and list the rules that it broke:
 
 ```sh
 python3 histories.py --mistakes --only-mistake trusts_busy --only later_refusals
@@ -60,7 +60,7 @@ python3 histories.py --only histories --seed 18 --histories 50
 
 `conformance_target.py` is a program that `conformance/run.py --target` can start. It needs a way to make an empty database, which the server doesn't have yet. `make_empty_database` in that file is the one place to change.
 
-Until then, `conformance_server.py` stands in for the server, with the reference evaluator behind it. If `conformance/` isn't at the top of this repo, set `CONFORMANCE` to the folder that holds it:
+Until then, `conformance_server.py` stands in for the server, with the reference evaluator behind it:
 
 ```sh
 python3 conformance_check.py
@@ -75,4 +75,6 @@ Nobody can ask which end of a two-way link was saved first. `conformance_check.p
 - **Real queries.** The stand-in only knows a few made-up ones.
 - **Encryption.** Neither client has any.
 
-If the machine is so busy that programs freeze, `histories.py` leaves out endings that depend on time, and says how many. If that's more than 2 in 100, the run fails.
+## If the machine freezes
+
+On a busy machine, a program that sleeps for 0.05 seconds can wake up seconds late. That would look like a slow client. So `histories.py` watches every processor, and asks the stand-in a small question straight, over and over. If something froze during a request, it leaves out what depends on time, and says how many endings that was. A scene that lost one that way runs again. If it's more than 2 in 100, the run fails.

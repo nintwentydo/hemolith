@@ -734,14 +734,18 @@ def job(options):
     name, arguments, stand_in, command, folder, enough = options
     if enough.exists():
         return name, [], {}, 0
-    b = Bench(stand_in, command, folder)
-    try:
-        with b:
-            globals()[name](b, *arguments)
-    except Stopped as e:
-        b.fail("stopped", str(e))
-    except BaseException:       # A worker that left with SystemExit would keep the others waiting for ever.
-        b.fail("stopped", f"The check itself failed: {traceback.format_exc()}")
+    for _ in range(3):
+        b = Bench(stand_in, command, folder)
+        try:
+            with b:
+                globals()[name](b, *arguments)
+        except Stopped as e:
+            b.fail("stopped", str(e))
+        except BaseException:       # A worker that left with SystemExit would keep the others waiting for ever.
+            b.fail("stopped", f"The check itself failed: {traceback.format_exc()}")
+        # A scene checks each thing once, so if the machine froze then, it has another go. The histories check everything many times.
+        if b.failures or name == "histories" or not b.endings["too busy"]["yes"]:
+            break
     return name, b.failures, {k: Counter(v) for k, v in b.endings.items()}, b.runs
 
 

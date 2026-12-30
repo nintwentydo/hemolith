@@ -90,7 +90,7 @@ class Json(str):
 
 @dataclass(frozen=True)
 class RowId:
-    """A row. It has a table if it could be from several, or `hidden` if this login can't see which."""
+    """A row. It has a table if it could be from several, and `hidden` says that this login can't see which one."""
 
     id: str
     table: str | None = None
@@ -112,8 +112,8 @@ class Type:
     parts: tuple = ()
 
 
-PLAIN = ("int", "decimal", "float", "text", "enum", "boolean", "bytes", "json", "date", "time", "timestamp", "id", "null")
-WORD = re.compile(r"[a-z]+")
+PLAIN = ("int", "decimal", "float", "text", "enum", "boolean", "bytes", "json", "date", "time", "timestamp", "id", "table_and_id", "null")
+WORD = re.compile(r"[a-z_]+")
 PLACES = re.compile(r"\((0|[1-9][0-9]?)\)")
 
 
@@ -207,9 +207,7 @@ def matching(scan, pattern, make, what):
         raise Bad(f"{text!r} isn't {what}") from None
 
 
-def read_id(scan):
-    if scan.next() == '"':
-        return RowId(matching(scan, ID, str, "an ID"))
+def read_table_and_id(scan):
     found = {}
     for name in scan.members():
         if name == "table" and scan.next() == "n":
@@ -217,7 +215,7 @@ def read_id(scan):
         else:
             found[name] = scan.string() if name in ("table", "id") else scan.skip()
     if "table" not in found or not ID.fullmatch(found.get("id", "")):
-        raise Bad("an ID needs its table and its id")
+        raise Bad("a table_and_id needs both of them")
     return RowId(found["id"], found["table"], hidden=found["table"] is None)
 
 
@@ -277,7 +275,9 @@ def read_value(scan, kind):
     if name == "timestamp":
         return matching(scan, MOMENT, lambda text: datetime.fromisoformat(text), "a timestamp in UTC")
     if name == "id":
-        return read_id(scan)
+        return RowId(matching(scan, ID, str, "an ID"))
+    if name == "table_and_id":
+        return read_table_and_id(scan)
     if name == "list":
         return read_list(scan, kind.parts)
     raise Bad("a column of type null can only hold null")
@@ -320,7 +320,9 @@ def write_value(value, kind):
         value = value.astimezone(timezone.utc)
         return f'"{value.date().isoformat()}T{point(value)}Z"'
     if name == "id":
-        return json.dumps(value.id) if value.table is None and not value.hidden else json.dumps({"table": value.table, "id": value.id})
+        return json.dumps(value.id)
+    if name == "table_and_id":
+        return json.dumps({"table": value.table, "id": value.id})
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -371,6 +373,8 @@ def parameter(value):
     if isinstance(value, clock_time):
         return f'{{"time":"{value.isoformat()}"}}'
     if isinstance(value, RowId):
+        if value.hidden:
+            raise Bad("a reference to a hidden table can't be sent, because it has to name its table")
         return json.dumps({"id": value.id} if value.table is None else {"table": value.table, "id": value.id})
     raise TypeError(f"{type(value).__name__} isn't a kind of parameter")
 
