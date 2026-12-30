@@ -19,10 +19,13 @@ test "calls in any order never trap, and never make a bad answer" (seed: u64) {
             if below(mut p, 10) == 0 { sent.push_bytes(w.ready()); w.clear_ready() }
         }
         let whole = try w.finish()
-        if whole.is_err() { w.finish_with_error(Error.new(.Broken, "stopped", "Stopped.")) } else { finished += 1 }
+        // Saving can fail after the answer is finished.
+        let fails = whole.is_err() || below(mut p, 4) == 0
+        if fails { w.finish_with_error(Error.new(.Broken, "stopped", "Stopped.")) } else { finished += 1 }
+        assert w.has_ended() && w.refusal().is_some() == fails
         sent.push_bytes(w.ready())
         let got = outcome(sent)
-        let want = if whole.is_err() { "refused: stopped" } else { "whole" }
+        let want = if fails { "refused: stopped" } else { "whole" }
         if got != want { std.test.fail_msg("$got: ${std.text.from_utf8_lossy(sent)}") }
     }
     // The test means nothing if it never gets anywhere.

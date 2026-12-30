@@ -14,6 +14,9 @@ pub const MAX_ROW_BYTES: u64 = 67_108_864
 /// The server does the rest: it takes what's [[AnswerWriter.ready]] now and then, and ends the answer
 /// with [[AnswerWriter.finish]] or [[AnswerWriter.finish_with_error]].
 ///
+/// A write that can be sent again needs its reply before it's saved. See `reply.blood` for how
+/// [[AnswerWriter.finish_to_save]] and [[AnswerWriter.send_again]] do that.
+///
 /// A value of the wrong type, too many or too few of them, or a call out of order is an [[Error]] that
 /// leaves the writer as it was. A value takes no allocation of its own once the buffer has grown.
 pub struct AnswerWriter {
@@ -27,11 +30,19 @@ pub struct AnswerWriter {
     priv row_start: u64,
     priv rows: u64,
     priv changed: u64,
+    /// Where the ending starts in `out`, once there is one.
+    priv ending: u64,
+    /// What the answer refuses with, if it's a refusal.
+    priv refusal: Option<Refusal>,
     /// Whether any of the answer has been taken.
     priv started: bool,
     /// For dates and numbers.
     priv scratch: Vec<u8>,
 }
+
+/// The two parts of an [[Error]] that the server needs after the answer is written.
+@derive(Eq, Show)
+pub struct Refusal { pub kind: Error.Kind, pub code: str }
 
 @derive(Copy, Eq)
 priv enum Stage { Empty, Rows, Ended }
@@ -46,7 +57,7 @@ priv enum LevelKind { Row, List, Item }
 pub fn AnswerWriter.new() -> AnswerWriter {
     AnswerWriter {
         out: std.bytes.Bytes.new(), types: [], open: [], stage: .Empty, row_start: 0, rows: 0, changed: 0,
-        started: false, scratch: [],
+        ending: 0, refusal: .None, started: false, scratch: [],
     }
 }
 
@@ -276,6 +287,7 @@ pub fn AnswerWriter.clear_ready(mut w: AnswerWriter) {
     if n == 0 { return }
     w.out.consume(n)
     w.row_start = 0
+    w.ending = 0
     w.started = true
 }
 
@@ -283,9 +295,18 @@ pub fn AnswerWriter.clear_ready(mut w: AnswerWriter) {
 /// still replace all of it.
 pub fn AnswerWriter.has_started(w: AnswerWriter) -> bool { w.started }
 
+/// Whether the answer has its ending.
+pub fn AnswerWriter.has_ended(w: AnswerWriter) -> bool { w.stage is .Ended }
+
+/// The refusal that this answer is, or ends with. `.None` for one that worked, or isn't finished.
+pub fn AnswerWriter.refusal(w: AnswerWriter) -> Option<view Refusal> from { w } {
+    match w.refusal { .Some(r) => .Some(r), .None => .None }
+}
+
 /// Ends a whole answer.
 pub fn AnswerWriter.finish(mut w: AnswerWriter) fails { Error } {
     if !w.open.is_empty() { fail broken("a row was never finished") }
+    w.ending = w.out.len()
     match w.stage {
         .Empty => w.out.push_byte('{'),
         .Rows => w.out.push_str("],"),
@@ -297,18 +318,26 @@ pub fn AnswerWriter.finish(mut w: AnswerWriter) fails { Error } {
     w.stage = .Ended
 }
 
-/// Ends an answer that failed. A row that isn't finished is dropped. If nothing has been taken yet,
-/// the error replaces everything. It does nothing to an answer that has already ended.
+/// Ends an answer that failed. If nothing has been taken yet, the error replaces everything. Otherwise
+/// it follows the rows that are finished.
+///
+/// **It takes the place of an ending that's already written**, because a write can finish its answer and
+/// then fail to save. That only works while the ending hasn't been taken. After that it does nothing, so
+/// never take an ending while the work can still fail.
 pub fn AnswerWriter.finish_with_error(mut w: AnswerWriter, e: Error) {
-    if w.stage is .Ended { return }
+    let ended = w.stage is .Ended
+    if ended && w.started && w.out.is_empty() { return }
     w.stage = .Ended
+    w.refusal = .Some(Refusal { kind: e.kind, code: e.code.clone() })
     if !w.started {
         w.open.clear()
         w.out.clear()
+        w.ending = 0
         push_error(mut w.out, e)
         return
     }
-    w.out.truncate(w.ready_len())
+    w.out.truncate(if ended { w.ending } else { w.ready_len() })
+    w.ending = w.out.len()
     w.open.clear()
     w.out.push_str("],\"error\":")
     push_error_object(mut w.out, e)

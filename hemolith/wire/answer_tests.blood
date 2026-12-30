@@ -122,11 +122,25 @@ test "an answer that fails says so, and never says it's complete" {
     all.push_bytes(late.ready())
     assert (all.to_str() ?? "").contains(r#""rows":[[1,null]],"error":{"code":"damaged","#)
     assert outcome(all) == "refused: damaged"
-    // Once it's finished, nothing can turn it into an error.
+    // A write can finish its answer and then fail to save. The error takes the place of the ending.
     let done = AnswerWriter.new()
     done.finish()?
     done.finish_with_error(e)
-    assert outcome(done.ready()) == "whole"
+    assert outcome(done.ready()) == "refused: damaged"
+    let half = AnswerWriter.new()
+    half.columns([column("a", "int")])?
+    let all = half.ready().to_vec()
+    half.clear_ready()
+    half.finish()?
+    half.finish_with_error(e)
+    all.push_bytes(half.ready())
+    assert outcome(all) == "refused: damaged" && !(all.to_str() ?? "").contains("complete")
+    // Once the ending has gone, it's too late, and there's never a second one.
+    let gone = AnswerWriter.new()
+    gone.finish()?
+    gone.clear_ready()
+    gone.finish_with_error(e)
+    assert gone.ready().is_empty() && gone.refusal().is_none()
 }
 
 test "an error keeps its place and its details" {

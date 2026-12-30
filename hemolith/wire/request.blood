@@ -1,7 +1,6 @@
 // One request: read by the server, written by the client.
 namespace hemolith.wire
 
-pub const MAX_WRITE_ID_BYTES: u64 = 128
 /// The most parameters one request can have.
 pub const MAX_PARAMETERS: u64 = 10_000
 
@@ -11,8 +10,9 @@ pub struct Request {
     pub query: str,
     /// In the order they were sent. No name comes twice.
     pub parameters: Vec<Parameter> = [],
-    /// Lets a write be sent again without happening twice. 1 to [[MAX_WRITE_ID_BYTES]] bytes.
-    pub write_id: Option<str> = .None,
+    /// Lets a write be sent again without happening twice. Always a UUIDv7, because the time inside it
+    /// says how old it is. The same ID gets the first reply again.
+    pub write_id: Option<std.Uuid> = .None,
     /// Above 0.
     pub time_limit_ms: Option<u64> = .None,
     /// Above 0.
@@ -54,7 +54,7 @@ priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
     let database: Option<str> = .None
     let query: Option<str> = .None
     let parameters: Option<Vec<Parameter>> = .None
-    let write_id: Option<str> = .None
+    let write_id: Option<std.Uuid> = .None
     let time_limit_ms: Option<u64> = .None
     let row_limit: Option<u64> = .None
     let transaction: Option<str> = .None
@@ -65,10 +65,10 @@ priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
         if key == "database" { fill(mut database, key, field_text(mut s, key)?)? }
         else if key == "query" { fill(mut query, key, field_text(mut s, key)?)? }
         else if key == "parameters" { fill(mut parameters, key, read_parameters(mut s)?)? }
-        else if key == "write_id" { fill(mut write_id, key, field_id(mut s, key)?)? }
+        else if key == "write_id" { fill(mut write_id, key, read_write_id(mut s)?)? }
         else if key == "time_limit_ms" { fill(mut time_limit_ms, key, field_limit(mut s, key)?)? }
         else if key == "row_limit" { fill(mut row_limit, key, field_limit(mut s, key)?)? }
-        else if key == "transaction" { fill(mut transaction, key, field_id(mut s, key)?)? }
+        else if key == "transaction" { fill(mut transaction, key, field_text(mut s, key)?)? }
         else {
             let shown = shorten(key)
             fail refuse("unknown_request_field", "A request has no '$shown'. It can have database, query, parameters, write_id, time_limit_ms, row_limit and transaction.").with_detail("field", shown)
@@ -92,12 +92,20 @@ priv fn field_text(mut s: Scan, name: str) -> str fails { Trouble, Error } {
     take_text(mut s)?
 }
 
-priv fn field_id(mut s: Scan, name: str) -> str fails { Trouble, Error } {
-    let id = field_text(mut s, name)?
-    if id.is_empty() || id.len() > MAX_WRITE_ID_BYTES {
-        fail bad_field(name, "'$name' has to be 1 to $MAX_WRITE_ID_BYTES bytes long.")
+priv fn read_write_id(mut s: Scan) -> std.Uuid fails { Trouble, Error } {
+    if peek(mut s)? != '"' {
+        // Broken JSON is still broken JSON.
+        let _ = take_raw(mut s)?
+        fail bad_write_id()
     }
+    let text = take_text(mut s)?
+    let id = hemolith.value.read_uuid(text) catch { hemolith.value.Error { .. } => fail bad_write_id() }
+    if !hemolith.value.is_v7(id) { fail bad_write_id() }
     id
+}
+
+priv fn bad_write_id() -> Error {
+    refuse("bad_write_id", "'write_id' has to be a UUIDv7 as text, such as \"019b7e00-0000-7000-8000-000000000000\". Other kinds of UUID don't say when they were made. Nothing happened.")
 }
 
 priv fn field_limit(mut s: Scan, name: str) -> u64 fails { Trouble, Error } {
@@ -303,21 +311,20 @@ pub fn push_request(mut out: std.bytes.Bytes, r: Request) fails { Error } {
         }
         written.push_byte('}')
     }
-    push_id(mut written, "write_id", r.write_id)?
+    if r.write_id is .Some(id) {
+        if !hemolith.value.is_v7(id) { fail bad_write_id() }
+        written.push_str(",\"write_id\":\"")
+        push_uuid(mut written, id)
+        written.push_byte('"')
+    }
     push_limit(mut written, "time_limit_ms", r.time_limit_ms)?
     push_limit(mut written, "row_limit", r.row_limit)?
-    push_id(mut written, "transaction", r.transaction)?
+    if r.transaction is .Some(name) {
+        written.push_str(",\"transaction\":")
+        std.json.push_str(mut written, name)
+    }
     written.push_byte('}')
     out.push_bytes(written.view_of())
-}
-
-priv fn push_id(mut out: std.bytes.Bytes, name: str, given: Option<str>) fails { Error } {
-    let .Some(id) = given else { return }
-    if id.is_empty() || id.len() > MAX_WRITE_ID_BYTES {
-        fail bad_field(name, "'$name' has to be 1 to $MAX_WRITE_ID_BYTES bytes long.")
-    }
-    out.push_str(",\"$name\":")
-    std.json.push_str(mut out, id)
 }
 
 priv fn push_limit(mut out: std.bytes.Bytes, name: str, given: Option<u64>) fails { Error } {

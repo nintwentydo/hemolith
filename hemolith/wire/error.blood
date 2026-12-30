@@ -55,6 +55,29 @@ pub fn Error.with_detail(move e: Error, name: str, text: str) -> Error {
     e
 }
 
+// --- Errors that mean the same wherever they're found ------------------------------------------------
+
+/// The time inside a write ID is so long ago that its record may have been thrown away.
+///
+/// **Hemolith doesn't know whether the write happened**, and the message says so. It must never read as
+/// if it didn't.
+pub fn write_id_too_old() -> Error {
+    Error.new(.Conflict, "write_id_too_old",
+        "This write_id is too old for Hemolith to remember, so it doesn't know whether this write already happened. Look at the data before you send it again with a new write_id.")
+}
+
+/// The time inside a write ID is more than a day ahead of the server's clock.
+pub fn write_id_too_new() -> Error {
+    Error.new(.BadRequest, "write_id_too_new",
+        "The time in this write_id is more than a day ahead of the server's clock. Nothing happened. Check the clock on the machine that made it.")
+}
+
+/// Other people's changes to the structure kept getting in the way of this request.
+pub fn structure_changed() -> Error {
+    Error.new(.Busy, "structure_changed",
+        "The structure of the database kept changing while this request was starting. Nothing happened, and it's safe to send it again.")
+}
+
 /// Writes an answer that's only an error: `{"error":{…}}`.
 pub fn push_error(mut out: std.bytes.Bytes, e: Error) {
     out.push_str("{\"error\":")

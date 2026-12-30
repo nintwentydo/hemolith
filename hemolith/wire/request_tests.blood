@@ -12,13 +12,13 @@ priv fn given(json: str) -> Given fails { Error } {
 
 test "a whole request" {
     let r = read_request(r#"{"database": "shop", "query": "select number from Shipment where cost > $cost",
-        "parameters": {"cost": 500, "\u006eame": "A\u0000B"}, "write_id": "w-1", "time_limit_ms": 5000, "row_limit": 1000, "transaction": "t"}"#)?
+        "parameters": {"cost": 500, "\u006eame": "A\u0000B"}, "write_id": "019B7E00-0000-7000-8000-000000000001", "time_limit_ms": 5000, "row_limit": 1000, "transaction": "t"}"#)?
     assert r.database == "shop"
     assert r.query == "select number from Shipment where cost > $$cost"
     assert r.parameters.len() == 2
     assert r.parameters[0].name == "cost" && r.parameters[0].value is .Value(.Int(500))
     assert r.parameters[1].name == "name" && r.parameters[1].value is .Plain(t) && t == "A\u{0}B"
-    assert r.write_id == .Some("w-1") && r.transaction == .Some("t")
+    assert r.write_id == .Some(hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000001")?) && r.transaction == .Some("t")
     assert r.time_limit_ms == .Some(5000) && r.row_limit == .Some(1000)
 }
 
@@ -35,10 +35,19 @@ test "a request that isn't right is refused, and says why" {
         (r#"{"database":"d","query":"q","writeid":"a"}"#, "unknown_request_field", "'writeid'"),
         (r#"{"database":"d","query":"q","Write_ID":"a"}"#, "unknown_request_field", "'Write_ID'"),
         (r#"{"database":"d","query":"q","query":"q"}"#, "repeated_request_field", "'query' twice"),
-        (r#"{"database":"d","query":"q","write_id":"a","write_id":"a"}"#, "repeated_request_field", "'write_id' twice"),
-        (r#"{"database":"d","query":"q","write_id":""}"#, "bad_request_field", "1 to 128"),
-        (r#"{"database":"d","query":"q","write_id":null}"#, "bad_request_field", "text"),
-        (r#"{"database":"d","query":"q","write_id":7}"#, "bad_request_field", "text"),
+        (r#"{"database":"d","query":"q","write_id":"019b7e00-0000-7000-8000-000000000001","write_id":"019b7e00-0000-7000-8000-000000000001"}"#, "repeated_request_field", "'write_id' twice"),
+        (r#"{"database":"d","query":"q","write_id":""}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":"w-1"}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":null}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":7}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":[7]}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":{"id":"019b7e00-0000-7000-8000-000000000001"}}"#, "bad_write_id", "UUIDv7"),
+        // Version 4, version 7 with the wrong variant, and one digit short.
+        (r#"{"database":"d","query":"q","write_id":"019b7e00-0000-4000-8000-000000000001"}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":"019b7e00-0000-7000-c000-000000000001"}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":"019b7e00-0000-7000-8000-00000000001"}"#, "bad_write_id", "UUIDv7"),
+        (r#"{"database":"d","query":"q","write_id":[7}"#, "bad_json", "isn't valid"),
+        (r#"{"database":"d","query":"q","transaction":7}"#, "bad_request_field", "text"),
         (r#"{"database":1,"query":"q"}"#, "bad_request_field", "'database'"),
         (r#"{"database":"d","query":"q","time_limit_ms":0}"#, "bad_request_field", "above 0"),
         (r#"{"database":"d","query":"q","time_limit_ms":-1}"#, "bad_request_field", "above 0"),
@@ -71,15 +80,6 @@ test "a request that isn't right is refused, and says why" {
     }
     assert code_of([0xffu8, '{']) == "bad_utf8"
     assert code_of(b"{\"database\":\"\xc3\x28\",\"query\":\"q\"}") == "bad_utf8"
-}
-
-test "a write ID can be 128 bytes, and no longer" {
-    for n in [1u64, 127, 128, 129] {
-        let id = std.bytes.Bytes.new()
-        id.resize(n, 'x')
-        let body = "{\"database\":\"d\",\"query\":\"q\",\"write_id\":\"${id.to_str()?}\"}"
-        assert code_of(body) == (if n <= 128 { "ok" } else { "bad_request_field" })
-    }
 }
 
 test "plain values" {
@@ -211,7 +211,7 @@ priv fn make_request(mut p: Picker) -> Request {
     for i in 0..below(mut p, 5) { parameters.push(Parameter { name: "${pick_text(mut p)}$i", value: pick_given(mut p) }) }
     Request {
         database: pick_text(mut p), query: pick_text(mut p), parameters,
-        write_id: if below(mut p, 2) == 0 { .None } else { .Some("w${pick_text(mut p)}") },
+        write_id: if below(mut p, 2) == 0 { .None } else { .Some(std.Uuid { hi: 0x019b_7e00_0000_7000 + below(mut p, 4096), lo: 0x8000_0000_0000_0000 + below(mut p, 1_000_000) }) },
         time_limit_ms: if below(mut p, 2) == 0 { .None } else { .Some(below(mut p, 1000) + 1) },
         row_limit: if below(mut p, 2) == 0 { .None } else { .Some(std.i64.MAX.to_u64() - below(mut p, 3)) },
         transaction: if below(mut p, 4) > 0 { .None } else { .Some("t") },
@@ -240,7 +240,7 @@ test "random requests come back the same" (seed: u64) {
 test "a request that couldn't be read back isn't written" {
     let out = std.bytes.Bytes.new()
     let plain = Request { database: "d", query: "q" }
-    assert (try push_request(mut out, Request { write_id: .Some(""), ..plain })).is_err()
+    assert (try push_request(mut out, Request { write_id: .Some(std.Uuid { hi: 0x019b_7e00_0000_4000, lo: 0x8000_0000_0000_0000 }), ..plain })).is_err()
     let plain = Request { database: "d", query: "q" }
     assert (try push_request(mut out, Request { row_limit: .Some(0), ..plain })).is_err()
     let plain = Request { database: "d", query: "q" }
