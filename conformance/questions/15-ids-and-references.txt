@@ -589,11 +589,6 @@ select n from Comment where what.id = $id
 {"id": "@p1"}
 --- refuse type_mismatch
 --- ask
-select n from Comment where what.id = $id
---- params
-{"id": {"table": "Post", "id": "@p1"}}
---- refuse type_mismatch
---- ask
 select n from Comment where what.id = one(Comment).id
 --- refuse type_mismatch
 --- ask
@@ -656,6 +651,364 @@ update Comment set post = what.id where n = 1
 --- ask
 update Comment set what = also.id where n = 1
 --- refuse type_mismatch
+
+=== A parameter can say a table and an ID
+why: By row, what is p1, h1, nothing and p2, and post is p1, p2, nothing and p1. The ID of p1 ends in 1, and capitals in it don't matter. No photo has that ID, so as a photo it's equal to nothing, and every row that has a value is different from it.
+reading: reference-parameter, several-tables, null-parameter
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+p2 ["second"]
+table Photo title
+h1 ["photo"]
+table Video title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+c2 [2, "@h1", "@p2"]
+c3 [3, null, null]
+c4 [4, "@p2", "@p1"]
+--- ask
+select n from Comment where what = $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Comment where $ref = what.id order by n
+--- params
+{"ref": {"id": "@h1", "table": "Photo"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select n from Comment where what != $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Comment where what.id != $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[2]
+[4]
+--- ask
+select n from Comment where post = $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[1]
+[4]
+--- ask
+select n from Comment where post.id = $ref order by n
+--- params
+{"ref": {"table": "Post", "id": "019B0000-0000-7000-8000-000000000001"}}
+--- answer
+{"n": "int"}
+[1]
+[4]
+--- ask
+select n from Comment where $ref != post.id order by n
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"n": "int"}
+[2]
+--- ask
+select title, id = $ref as same from Post as p where p = $ref or title = 'second' order by title
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- answer
+{"title": "text", "same": "boolean"}
+["first", true]
+["second", false]
+--- ask
+select n, what = $ref as a, what.id != $ref as b from Comment order by n
+--- params
+{"ref": {"table": "Photo", "id": "@p1"}}
+--- answer
+{"n": "int", "a": "boolean", "b": "boolean"}
+[1, false, true]
+[2, false, true]
+[3, null, null]
+[4, false, true]
+--- ask
+select n from Comment where what.id = $ref
+--- params
+{"ref": null}
+--- answer
+{"n": "int"}
+
+=== A parameter with a table the reference can't name
+why: Post only names posts, and what names posts and photos. The table is there, so that's the wrong type. The row being there or not makes no difference, and neither does having no comments at all.
+reading: reference-parameter, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+table Photo title
+h1 ["photo"]
+table Video title
+v1 ["video"]
+table Comment n what post
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post.id = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Video", "id": "@v1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref != what.id
+--- params
+{"ref": {"table": "Video", "id": "019b0000-0000-7abc-8def-0123456789ab"}}
+--- refuse type_mismatch
+--- ask
+select title from Photo where id = $ref
+--- params
+{"ref": {"table": "Video", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+insert into Comment set n = 1, post = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@h1"}}
+--- refuse type_mismatch
+--- ask
+insert into Comment set n = 1, what = $ref
+--- params
+{"ref": {"table": "Video", "id": "@v1"}}
+--- refuse type_mismatch
+
+=== A parameter with a table that isn't there
+why: Capitals count in a name, so post isn't a table. It's the same mistake wherever the parameter goes.
+reading: reference-parameter, plain-names
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Video title
+table Comment n what post
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where what.id = $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"table": "post", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where post.id != $ref
+--- params
+{"ref": {"table": "", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+insert into Comment set n = 1, what = $ref
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+
+=== A parameter that only looks like a table and an ID
+why: Something else in the object, or something missing from it, makes it plain JSON. So does JSON written in the request, and text that holds JSON is text. None of those can meet a reference. An ID has to be a UUIDv7, and the one with a 4 isn't.
+reading: reference-parameter, json-opaque, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Video title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1", "title": "first"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = $ref
+--- params
+{"ref": {"table": null, "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post.id = $ref
+--- params
+{"ref": {"table": "Post", "id": 1}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": ["Post", "@p1"]}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": "{\"table\": \"Post\", \"id\": \"019b0000-0000-7000-8000-000000000001\"}"}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = json '{"table": "Post", "id": "019b0000-0000-7000-8000-000000000001"}'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post", "id": "first"}}
+--- refuse bad_value
+--- ask
+select n from Comment where post.id = $ref
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-4000-8000-000000000001"}}
+--- refuse bad_value
+--- ask
+insert into Comment set n = 2, post = $ref
+--- params
+{"ref": {"table": "Post", "id": ""}}
+--- refuse bad_value
+
+=== Where a parameter with a table and an ID can't go
+why: It's an ID with its table, so it can't be sorted, and it can't meet an ID with no table, a number, another parameter or a new row's own ID. A whole row can't be sorted by anything.
+reading: reference-parameter, several-tables, sortable
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Video title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+--- ask
+select n from Comment where what.id < $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post.id >= $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where post > $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse whole_row
+--- ask
+select n from Comment where uuid '019b0000-0000-7000-8000-000000000001' = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where n = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $a = $b
+--- params
+{"a": {"table": "Post", "id": "@p1"}, "b": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+insert into Post set id = $ref, title = 'second'
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}}
+--- refuse type_mismatch
+
+=== Set a reference from a parameter with a table and an ID
+why: Photo h1 and post p1 are there. The ID of p1 isn't a photo's, so that points at nothing. A post can be added in the same request that points at it. Note takes the same parameter as JSON, whatever is in it.
+reading: reference-parameter, set-by-id, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional);
+create table Note (n int, j json)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Video title
+table Comment n what post
+c1 [1, null, null]
+table Note n j
+--- ask
+update Comment set what = $what, post = $post where n = 1
+--- params
+{"what": {"table": "Photo", "id": "@h1"}, "post": {"table": "Post", "id": "@p1"}}
+--- changed 1
+--- after
+~ c1 {"what": "@h1", "post": "@p1"}
+--- ask
+insert into Comment set n = 2, what = $ref;
+insert into Post set id = $id, title = 'new'
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "id": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 2
+--- after
++ Comment {"n": 2, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": null}
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "new"}
+--- ask
+update Comment set what = $ref where n = 1
+--- params
+{"ref": {"table": "Photo", "id": "@p1"}}
+--- refuse missing_row
+--- ask
+insert into Comment set n = 3, post = $ref
+--- params
+{"ref": {"table": "Post", "id": "@h1"}}
+--- refuse missing_row
+--- ask
+insert into Note set n = 1, j = $ref;
+insert into Note set n = 2, j = $odd
+--- params
+{"ref": {"table": "Post", "id": "@p1"}, "odd": {"table": "Nothing", "id": "x"}}
+--- changed 2
+--- after
++ Note {"n": 1, "j": {"table": "Post", "id": "@p1"}}
++ Note {"n": 2, "j": {"table": "Nothing", "id": "x"}}
 
 === The wrong table for a reference to several
 why: A comment can be on a post or a photo, and not on another comment. An ID on its own doesn't say which of the two tables it's from, with uuid in front or without. The ID of a post does say.

@@ -483,6 +483,8 @@ class Checker:
         soft, kind = getattr(node, "soft", "number"), other.type.name
         if soft == "uuid" and kind in ("id", "row") and len(other.type.tables) == 1:
             return self.meet(replace(node, type=TEXT, soft="quoted"), other)
+        if soft == "param" and node.type.name == "json" and kind in ("row", "id", "table_and_id"):
+            return self.reference(node, "row" if kind == "row" else "table_and_id")
         if node.type == TEXT:
             if kind in ("date", "time", "timestamp", "enum", "bytes", "id") or kind == "row" and len(other.type.tables) == 1:
                 return replace(node, type=other.type, kind=str(other.type), soft="",
@@ -492,6 +494,14 @@ class Checker:
         if kind == "float" and node.type.name in ("int", "decimal") and soft == "number":
             return Turn(FLOAT, node.at, node.said, node)
         return node
+
+    def reference(self, node, kind):
+        """A parameter such as {"table": "Post", "id": "…"} says which row it means. Anything else stays JSON."""
+        said = node.value
+        if not (isinstance(said, dict) and set(said) == {"table", "id"} and all(isinstance(v, str) for v in said.values())):
+            return node
+        table = self.table(said["table"], node.at).name
+        return replace(node, type=Type(kind, tables=(table,)), kind=kind, value=Ref(table, read_text_as(said["id"], ID, node.at)), soft="")
 
     def only_numbers(self, node):
         """Whether an expression is made of nothing but number literals and parameters."""
