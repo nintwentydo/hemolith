@@ -245,7 +245,7 @@ priv fn refused(e: hemolith.run.Error) -> Refusal {
 }
 
 priv fn run_error(e: hemolith.run.ReadError) -> hemolith.run.Error {
-    hemolith.run.Error { kind: .Storage(e.code.clone()), at: .None, message: "The store can't be read (${e.code} at ${e.at}). ${e.detail}", blockers: [], hidden_blockers: false }
+    hemolith.run.Error { kind: .Storage(e.code.clone()), at: .None, message: "The store can't be read (${e.code} at ${e.at}). ${e.detail}", blockers: [], hidden_blockers: false, maybe_done: false }
 }
 
 /// A row that the store wouldn't take while a database was being opened.

@@ -180,7 +180,7 @@ test "a request that may have been saved says so, and nothing is done after it" 
         fail_change(watch, .Finish, 1, .MaybeSaved(torn.clone()))
         match (try send_watched(store, watch, write, PLENTY, anything)) {
             .Ok(_) => assert false,
-            .Err(e) => assert e.code() == "torn" && e.maybe_done && e.message.contains("nobody knows what's saved"),
+            .Err(e) => assert e.code() == "torn" && e.maybe_done,
         }
         let order = order_of(watch)
         assert order[order.len() - 1] is .Finish
@@ -244,5 +244,76 @@ test "the time limit doesn't stop a write that's being saved" {
             let late = change_request_once(q, test_key(2, 1), mut known, anything) { result => code_and_mark(result) }?
             assert std.text.from_utf8_lossy(late) == "time_limit, false"
         }
+    }
+}
+
+/// Everything the storage can refuse with, whether or not the call it comes from ever should.
+priv fn every_failure() -> Vec<ChangeError> {
+    let (one, two) = (uid(1), uid(2))
+    [
+        .StructureChanged, .BadWriteId, .IdTaken { table: 1, id: one }, .UniqueClash { table: 1, index: 1, ids: (one, two) },
+        .MissingRow { table: 1, slot: 0, id: one, target: hemolith.value.RowRef { table: 1, id: two } }, .DeleteBlocked([]), .TooManyRows,
+        .KeyTooLong { table: 1, index: 1, id: one }, .NotEmpty { step: 0 }, .DoesNotFit { step: 0, slot: .None, id: one },
+        .Failed(ReadError { code: "torn", at: 4 }), .MaybeSaved(ReadError { code: "torn", at: 4 }),
+    ]
+}
+
+/// What an error says about the changes has to agree with its mark.
+priv fn agrees(e: Error, has_id: bool) -> bool {
+    let doubt = e.message.contains("obody knows")
+    if e.message.contains("othing was changed") && e.maybe_done { return false }
+    if e.maybe_done && has_id && !(e.kind is .WriteExpired) && !e.message.contains("with the same ID") { return false }
+    if e.maybe_done && !has_id && e.message.contains("same ID") { return false }
+    doubt == e.maybe_done
+}
+
+test "no error says that nothing was changed when nobody knows" {
+    let text = "insert into Shop set name = 'East'; delete from Shop where name = 'South'"
+    let doubts: u64 = 0
+    let sure: u64 = 0
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for op in EVERY_OP {
+            for failure in every_failure() {
+                for has_id in [true, false] {
+                    let store = store_with(FAILING_SETUP)?
+                    defer MemoryStore.release(move store)
+                    let watch = new_watch()
+                    defer end_watch(move watch)
+                    // More times than a request is tried.
+                    for nth in 1..=9u64 { fail_change(watch, op, nth, failure) }
+                    let heard: Option<Error> = if has_id { error_once(store, watch, text) } else { (try send_watched(store, watch, text, PLENTY, anything)).err() }
+                    let .Some(e) = move heard else { continue }
+                    if !agrees(e, has_id) { dbg("$op $failure $has_id: ${e.maybe_done} ${e.message}") }
+                    assert agrees(e, has_id)
+                    if e.maybe_done { doubts += 1 } else { sure += 1 }
+                }
+            }
+        }
+    }
+    assert doubts > 40 && sure > 40
+}
+
+/// The error for a write with an ID, whether it's in the reply or instead of one.
+priv fn error_once(store: MemoryStore, watch: TablesWatch, text: str) -> Option<Error> needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return .Some(refusal(.Unsupported, .None, "Not read: ${e.message}")) }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        match (try change_request_once(q, test_key(1, 1), mut known, anything) { result => in_words(result) }) {
+            .Ok(bytes) => {
+                let words = std.text.from_utf8_lossy(bytes)
+                if words == "fine" { return .None }
+                let e = refusal(.Unsupported, .None, words[2..].clone())
+                .Some(Error { maybe_done: words.starts_with("1"), ..e })
+            },
+            .Err(e) => .Some(move e),
+        }
+    }
+}
+
+priv fn in_words(result: Result<Done, Error>) -> Vec<u8> {
+    match result {
+        .Ok(_) => std.bytes.of_str("fine"),
+        .Err(e) => std.bytes.of_str("${if e.maybe_done { 1u8 } else { 0u8 }} ${e.message}"),
     }
 }
