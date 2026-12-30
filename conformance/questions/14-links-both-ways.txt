@@ -235,3 +235,42 @@ delete one from Person where handle = 'ana'
 --- refuse delete_blocked
 blocked by Knows.a 1
 blocked by Knows.b 1
+
+=== One end of a two-way link has no way back
+why: A way back from a alone would miss the links saved the other way round. The pair can have one, and so can a field that isn't an end, or either end of a one-way link.
+reading: two-way-ends
+--- schema
+create table Person (name text)
+--- rows
+table Person name
+p ["p"]
+q ["q"]
+--- ask
+create table Knows (a references Person inverse out, b references Person, between a and b)
+--- refuse end_inverse
+--- ask
+create table Knows (a references Person, b references Person inverse back, between a and b)
+--- refuse end_inverse
+--- ask
+create table Knows (between a and b inverse friends, a references Person, b references Person inverse back)
+--- refuse end_inverse
+--- ask
+create table Knows (a references Person inverse out, b references Person inverse back, between a and b inverse friends)
+--- refuse end_inverse
+--- ask
+create table Knows (a references Person, b references Person, by references Person optional inverse introduced, between a and b inverse friends);
+create table Follows (a references Person inverse follows, b references Person inverse followers, from a to b);
+insert into Knows set a = one(Person where name = 'p'), b = one(Person where name = 'q'), by = one(Person where name = 'q');
+insert into Follows set a = one(Person where name = 'p'), b = one(Person where name = 'q')
+--- changed 2
+--- after
++ table Knows
++ table Follows
++ Knows {"a": "@p", "b": "@q", "by": "@q"}
++ Follows {"a": "@p", "b": "@q"}
+--- ask
+select name, count(friends) as friends, count(introduced) as introduced, count(follows) as follows, count(followers) as followers from Person order by name
+--- answer
+{"name": "text", "friends": "int", "introduced": "int", "follows": "int", "followers": "int"}
+["p", 1, 0, 1, 0]
+["q", 1, 1, 0, 1]

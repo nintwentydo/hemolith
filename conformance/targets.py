@@ -3,12 +3,16 @@
 Another way to talk, such as HTTP, needs a class with the same open, ask, dump and close. `process` is None
 while nothing is running, which is also how the runner knows a reply went wrong.
 """
+import atexit
 import json
-import queue
+import os
+import select
 import shlex
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 
 from conformance.compare import read_json
 
@@ -22,23 +26,53 @@ class Program:
 
     def __init__(self, command, timeout=20):
         self.command, self.timeout, self.process = shlex.split(command), timeout, None
+        atexit.register(self.stop)      # Ctrl-C only reaches the runner.
 
     def start(self):
         self.errors = tempfile.TemporaryFile()
         try:
+            # In a session of its own, so stopping it also stops anything it started.
             self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=self.errors)
+                                            stderr=self.errors, start_new_session=True)
         except OSError as error:
             raise Trouble(f"Couldn't start the program. {error}") from None
-        self.lines = queue.Queue()
-        self.listener = threading.Thread(target=self.listen, args=(self.process.stdout, self.lines), daemon=True)
-        self.listener.start()
+        self.heard = b""        # what the program wrote after its last reply
+        self.speaker = None
+
+    # A pipe can wait for ever, both ways. So `say` runs beside the runner, and `hear` only waits as long as it's told.
 
     @staticmethod
-    def listen(pipe, lines):
-        for line in pipe:
-            lines.put(line)
-        lines.put(None)
+    def say(pipe, line):
+        try:
+            pipe.write(line)
+            pipe.flush()
+        except (OSError, ValueError):
+            pass    # It has stopped. The missing reply says so.
+
+    def hear(self, seconds):
+        """The next bytes from the program. None means it wrote nothing in time, and b"" that nothing more can come."""
+        pipe = self.process.stdout
+        return os.read(pipe.fileno(), 2**16) if select.select([pipe], [], [], seconds)[0] else None
+
+    def line(self):
+        """The next line, or None if the program's output ended first."""
+        parts, end = [b""], time.monotonic() + self.timeout
+        while b"\n" not in parts[-1]:
+            left = end - time.monotonic()
+            more = self.hear(left) if left > 0 else None
+            if more is None:
+                self.fail(f"The program didn't reply within {self.timeout:g} seconds.")
+            if not more:
+                return None
+            parts.append(more)
+        line, _, self.heard = b"".join(parts).partition(b"\n")
+        return line
+
+    def unasked(self):
+        """What's wrong if the program wrote more than its replies, whole line or not. Once it has stopped, everything it
+        wrote is waiting to be read, even if something it started still holds its output open."""
+        extra = self.heard or self.hear(0)
+        return f"The program wrote something nobody asked for: {extra[:200]!r}." if extra else None
 
     def send(self, message):
         return self.read(self.exchange(message))
@@ -47,17 +81,12 @@ class Program:
         """Writes one line and gives the line that comes back, as it is."""
         if self.process is None:
             self.start()
-        if not self.lines.empty() and self.lines.queue[0] is not None:
-            self.fail(f"The program wrote a line nobody asked for: {self.lines.get()[:200]!r}.")
-        try:
-            self.process.stdin.write(json.dumps(message).encode() + b"\n")
-            self.process.stdin.flush()
-        except OSError:
-            pass    # It has stopped. The missing reply says so.
-        try:
-            line = self.lines.get(timeout=self.timeout)
-        except queue.Empty:
-            self.fail(f"The program didn't reply within {self.timeout:g} seconds.")
+        extra = self.unasked()
+        if extra:
+            self.fail(extra)
+        self.speaker = threading.Thread(target=self.say, args=(self.process.stdin, json.dumps(message).encode() + b"\n"), daemon=True)
+        self.speaker.start()
+        line = self.line()
         if line is None:
             try:
                 code = self.process.wait(timeout=self.timeout)
@@ -91,19 +120,34 @@ class Program:
         if self.process is None:
             return ""
         self.end()
-        self.errors.seek(0)
-        said = self.errors.read().decode(errors="replace").strip()
+        self.errors.seek(max(self.errors.seek(0, os.SEEK_END) - 8000, 0))      # A program can write gigabytes here.
+        said = self.errors.read(8000).decode(errors="replace").strip()
         self.errors.close()
         return said[-2000:]
 
     def end(self):
         process, self.process = self.process, None
-        process.kill()
-        process.wait()
-        self.listener.join()
-        process.stdout.close()
         try:
-            process.stdin.close()
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass    # Nothing is left of it.
+        process.wait()
+        self.shut(process.stdout)
+        # Something it started in yet another session can still hold its input open. Closing a pipe that's in use waits as
+        # well, so that one stays with its thread, and both go when the runner does.
+        if self.finished(self.speaker, 1):
+            self.shut(process.stdin)
+
+    @staticmethod
+    def finished(thread, seconds):
+        if thread:
+            thread.join(timeout=seconds)
+        return not (thread and thread.is_alive())
+
+    @staticmethod
+    def shut(pipe):
+        try:
+            pipe.close()
         except OSError:
             pass    # It stopped with a line still on its way.
 
@@ -131,16 +175,19 @@ class Program:
         return reply["tables"]
 
     def close(self):
-        """Lets the program finish. Anything it still has to say is one line too many."""
+        """Lets the program finish. It has to stop by itself, with exit code 0 and nothing more to say."""
         if self.process is None:
             return
+        why, process = None, self.process
+        if self.finished(self.speaker, self.timeout):
+            self.shut(process.stdin)
         try:
-            self.process.stdin.close()
-            self.process.wait(timeout=self.timeout)
-            extra = self.lines.get(timeout=self.timeout)
-        except (OSError, subprocess.TimeoutExpired, queue.Empty):
-            extra = None
-        self.end()
-        self.errors.close()
-        if extra is not None:
-            raise Trouble(f"The program wrote a line nobody asked for: {extra[:200]!r}.")
+            code = process.wait(timeout=self.timeout)
+            if code:
+                why = f"The program stopped with exit code {code} after its last reply."
+        except subprocess.TimeoutExpired:
+            why = f"The program kept running for {self.timeout:g} seconds after its input closed."
+        why = self.unasked() or why
+        said = self.stop()
+        if why:
+            raise Trouble(why + (f"\nIt said this on standard error:\n{said}" if said else ""))

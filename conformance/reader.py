@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from .reference.schema import Schema
 from .reference.values import from_json, to_json
 
 HERE = Path(__file__).resolve().parent
-sys.setrecursionlimit(20_000)       # A request can nest 100 levels, and reading one takes several calls for each.
+sys.setrecursionlimit(20_000)       # A request can nest 128 levels, and reading one takes several calls for each.
 PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
          "sql", "sqlite", "postgres")
 
@@ -67,6 +68,44 @@ def known_codes():
     return words_in("format.md", "### Error codes")
 
 
+class Codes:
+    """What a program's error codes mean in ours. One of its codes can stand for several of ours."""
+    def __init__(self, given=None):
+        self.given = {theirs: (ours,) if isinstance(ours, str) else tuple(dict.fromkeys(ours)) for theirs, ours in (given or {}).items()}
+        self.needed = Counter()     # (their code, ours) for each refusal that only passed because of a list
+
+    @staticmethod
+    def read(path):
+        """Reads the file for `--codes`. A slip in it could let a wrong code pass, so it has to be right."""
+        given = read_json(read(Path(path)), "The file")
+        if not isinstance(given, dict):
+            raise BadQuestion("The file has to be a JSON object, from the program's codes to ours.")
+        for theirs, ours in given.items():
+            ours = [ours] if isinstance(ours, str) else ours
+            if not isinstance(ours, list) or not ours or not all(isinstance(c, str) for c in ours):
+                raise BadQuestion(f"{theirs!r} needs one of our codes, or a list of them.")
+            for unknown in set(ours) - known_codes():
+                raise BadQuestion(f"{theirs!r} means {unknown!r}, which isn't one of the codes in format.md.")
+        return Codes(given)
+
+    def meanings(self, code):
+        return self.given.get(code, (code,))
+
+    def report(self):
+        """How many refusals needed a list. A long one could hide a real mistake, so this is always said."""
+        if all(len(ours) == 1 for ours in self.given.values()):
+            return ""
+        n = self.needed.total()
+        lines = [f"\n  {theirs} as {ours}: {count}" for (theirs, ours), count in self.needed.most_common()]
+        return (f"{n} refusal{'s' * (n != 1)} passed only because --codes gives {'its' if n == 1 else 'their'} code several meanings"
+                + (":" if n else ".") + "".join(lines))
+
+
+def read(path):
+    """A file's text as it is. Without `newline`, Python turns a carriage return inside a request into a line feed."""
+    return path.read_text(newline="")
+
+
 def known_readings():
     return words_in("readings.md", "# Where the design is silent")
 
@@ -88,7 +127,7 @@ class Data:
         self.labels = {}                                            # label to (table, ID)
         self.rows = {name: [] for name in self.schema.tables}       # in the form `open` uses
         found, table, names = [], None, []
-        for line in rows.splitlines():
+        for line in rows.split("\n"):
             if not line.strip() or line.startswith("#"):
                 continue
             first, _, rest = line.partition(" ")
@@ -141,12 +180,15 @@ class Data:
 
     def stored(self, value, type, where, labels=None, pending=()):
         """The exact form a dump gives this value in. A label that's still to come stays a Label."""
-        labels = self.labels if labels is None else labels
+        loading = labels is None        # A row to load can say -0.0, which is saved as 0.0. No program may give it back.
+        labels = self.labels if loading else labels
         plain = self.unlabel(value, labels, pending)
         if isinstance(plain, Label):
             return {"table": pending[plain.name], "id": plain} if len(type.tables) > 1 else plain
         if type.name == "row" and len(type.tables) > 1 and isinstance(value, str):
             plain = {"table": labels[value[1:]][0], "id": plain} if value[1:] in labels else plain
+        if type.name == "float" and not (loading and repr(plain) == "-0.0") and (wrong := problem("float", plain)):
+            raise BadQuestion(f"{where} has a value that doesn't fit: {wrong}")
         try:
             return to_json(from_json(plain, type), type)
         except Refused as error:
@@ -156,7 +198,7 @@ class Data:
 def add_tables(schema, text, only_tables=False):
     """Adds the tables a request makes, so the runner knows the type of each field."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, t.Create) or only_tables]
+        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex)) or only_tables]
         Checker(schema, {}, text).request(made)
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None
@@ -180,12 +222,12 @@ class Reader:
             rows = self.folder / "data" / f"{name}.rows"
             if not rows.exists():
                 raise BadQuestion(f"There's no data set called {name!r}.")
-            self.loaded[name] = self.load(rows.read_text(), name)
+            self.loaded[name] = self.load(read(rows), name)
         return self.loaded[name]
 
     def load(self, rows, name=None, schema=None):
         """Rows can name the tables they use with a first line of `schema shop`."""
-        lines = [x for x in rows.splitlines() if x.strip() and not x.startswith("#")]
+        lines = [x for x in rows.split("\n") if x.strip() and not x.startswith("#")]
         if lines and lines[0].startswith("schema "):
             if schema is not None:
                 raise BadQuestion("The rows name a schema, and the question has its own as well.")
@@ -197,7 +239,7 @@ class Reader:
             path = self.folder / "data" / f"{name}.sql"
             if not path.exists():
                 raise BadQuestion(f"There are no tables in data/{name}.sql.")
-            schema = path.read_text()
+            schema = read(path)
         return Data(schema, "\n".join(lines))
 
     def files(self):
@@ -218,7 +260,7 @@ class Reader:
         return questions, problems
 
     def read_file(self, path):
-        lines = path.read_text().splitlines()
+        lines = read(path).rstrip("\n").split("\n")     # splitlines() would also cut at U+0085 and U+2028.
         starts = [i for i, line in enumerate(lines) if line.startswith("=== ")]
         head = self.head(lines[:starts[0]] if starts else lines)
         found = []
@@ -226,7 +268,7 @@ class Reader:
             try:
                 found.append(self.question(path.name, start + 1, lines[start:stop], head))
             except BadQuestion as error:
-                found.append(f"{path.name}:{start + 1} {lines[start][4:]}\n    {error}")
+                found.append(f"{path.name}:{start + 1} {lines[start][4:].strip()}\n    {error}")
         return found
 
     def head(self, lines):
@@ -235,7 +277,7 @@ class Reader:
         for line in lines:
             if not line.strip() or line.startswith("#"):
                 continue
-            match = re.match(r"(data|why|reading):\s*(.*)", line)
+            match = re.match(r"(data|why|reading):\s*(.*)", line.rstrip())
             if match:
                 last = match[1]
                 if last in found:
@@ -256,7 +298,9 @@ class Reader:
             if lines[i].startswith("--- "):
                 parts.append((lines[i][4:].strip(), line + i, []))
             elif not lines[i].startswith("#") or parts[-1][0] in ("ask", "schema"):
-                parts[-1][2].append(lines[i])
+                # A file from Windows has a carriage return before each line feed. A request can mean to hold one.
+                kept = parts[-1][0] in ("ask", "schema", "params")
+                parts[-1][2].append(lines[i] if kept else lines[i].rstrip("\r"))
         question = Question(lines[0][4:].strip(), file, line, head.get("why", "").strip())
         if not question.why:
             raise BadQuestion("It has no why: line, so nobody can tell whether the answer is right.")
@@ -279,6 +323,7 @@ class Reader:
             raise BadQuestion("It doesn't ask anything.")
         for step in question.steps:
             self.finish(step)
+        self.check_blockers(question)
         return question
 
     def part(self, question, name, at, body, labels):
@@ -394,6 +439,30 @@ class Reader:
                 step.blockers.append({"table": blocked[1], "field": blocked[2], "count": int(blocked[3])})
             else:
                 raise BadQuestion(f"After --- refuse, use mentions or blocked by. It says {line[:80]!r}")
+        if code == "delete_blocked" and not step.blockers:
+            raise BadQuestion("A blocked delete needs a line for each field in the way, such as blocked by Trip.place 2.")
+        if step.blockers and code != "delete_blocked":
+            raise BadQuestion(f"Only --- refuse delete_blocked can have blocked by, and this is {code}.")
+
+    def check_blockers(self, question):
+        """Each one has to be a reference in the tables there are by then, with a row in the way."""
+        schema = question.data.schema.copy()
+        for step in question.steps:
+            if any(sign == "table" for sign, *_ in step.after or ()):
+                add_tables(schema, step.ask)
+            if not step.blockers:
+                continue
+            there = schema.copy()
+            add_tables(there, step.ask)
+            references = {(table.name, f.name) for table, f in there.references()}
+            named = [(b["table"], b["field"]) for b in step.blockers]
+            for (table, name), b in zip(named, step.blockers):
+                if (table, name) not in references:
+                    raise BadQuestion(f"{table}.{name} can't block a delete, because the tables have no such reference.")
+                if named.count((table, name)) > 1:
+                    raise BadQuestion(f"blocked by names {table}.{name} twice.")
+                if not b["count"]:
+                    raise BadQuestion(f"{table}.{name} is only in the way if it has one row or more.")
 
     def after(self, body, labels):
         """Gives (sign, table or None, label or None, values or None) for each line."""

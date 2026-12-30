@@ -42,7 +42,7 @@ class Table:
 def tables_from(schema):
     """Reads `create table` text into Tables."""
     made = {}
-    statements = t.parse(schema) if schema.strip() else []
+    statements = [s for s in t.parse(schema) if isinstance(s, t.Create)] if schema.strip() else []     # Not indexes.
     for s in statements:
         table = made[s.table] = Table(s.table)
         for f in s.fields:
