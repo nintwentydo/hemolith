@@ -70,14 +70,15 @@ class Real:
         """Starts the process, and doesn't wait for it."""
         self.starts += 1
         self.log_path = self.folder / f"log{self.starts}"
-        env = {**os.environ, **self.env}
+        env = dict(self.env)
         if self.slow:
             env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_SLOW=f"{self.slow[0]} {self.data}/{self.slow[1]}")
         elif self.plug:
             env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
         with open(self.log_path, "wb") as log:
-            self.process = subprocess.Popen([self.program, "serve", self.data, "port=0", *(f"{k}={v}" for k, v in self.settings.items())],
-                                            stdout=log, stderr=log, env=env)
+            # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
+            self.process = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
+                                             *(f"{k}={v}" for k, v in self.settings.items())], stdout=log, stderr=log)
 
     def start(self, timeout=60):
         self.begin()

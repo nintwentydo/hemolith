@@ -392,7 +392,63 @@ def busy_disk(program):
         check(sorted(admin.manage("list_databases")["databases"]) == ["a", "b", "c"], "they aren't all there")
 
 
-CHECKS = [busy_disk, hidden_things, damaged_files, names_used_again, removed_while_used, one_at_a_time, odd_names]
+def many_at_once(program):
+    """However many are asked for at the same moment, only a few are ever on the disk without a name."""
+    names = [f"d{i}" for i in range(12)]
+    with Real(program, (), slow=(200, "databases/")) as server:
+        server.start()
+        ready = threading.Barrier(len(names) + 1)
+
+        def make(name):
+            client = server.client(timeout=60)
+            client.manage("list_databases")
+            ready.wait()
+            while refusal(client.manage, "create_database", database=name) == "management_busy":
+                time.sleep(0.05)
+
+        threads = [threading.Thread(target=make, args=(name,)) for name in names]
+        for t in threads:
+            t.start()
+        admin, most = server.client(), 0
+        ready.wait()
+        while any(t.is_alive() for t in threads):
+            # In this order, one that's given a name in between makes the difference smaller, and never bigger.
+            files = len(list((server.data / "databases").iterdir()))
+            most = max(most, files - len(admin.manage("list_databases")["databases"]))
+            time.sleep(0.02)
+        for t in threads:
+            t.join()
+        print(f"  {len(names)} were asked for at once, and up to {most} were there without a name")
+        check(2 <= most <= 5, f"{most} databases without a name were on the disk")
+        check(sorted(admin.manage("list_databases")["databases"]) == sorted(names), "they aren't all there")
+
+
+def number_not_saved(program):
+    """If the disk fails before a new database has a name, then it isn't there, and the reply doesn't leave that open."""
+    with Real(program, (), plug=True) as server:
+        server.start()
+        admin = server.client()
+        for lose in (False, True):
+            # The first thing that's saved for a new database is that its number is taken.
+            server.fail_flush("users/", lose=lose)
+            try:
+                admin.manage("create_database", database="new")
+                check(False, "the database was made, though its number couldn't be saved")
+            except Refused as e:
+                print(f"  it said {e.code}, maybe done: {e.maybe_done}")
+                check(e.code == "not_saved" and not e.maybe_done, f"it said {e}, maybe done: {e.maybe_done}")
+            check(server.flush_failed(), "no flush failed, so this tested nothing")
+            until = time.monotonic() + 30
+            while refusal(admin.manage, "list_databases") and time.monotonic() < until:
+                time.sleep(0.1)
+            check(admin.manage("list_databases")["databases"] == [], "a database without a name is on the list")
+        until = time.monotonic() + 30
+        while refusal(admin.manage, "create_database", database="new") and time.monotonic() < until:
+            time.sleep(0.1)
+        check(admin.manage("list_databases")["databases"] == ["new"], "no database can be made after that")
+
+
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, damaged_files, names_used_again, removed_while_used, one_at_a_time, odd_names]
 
 
 def main():

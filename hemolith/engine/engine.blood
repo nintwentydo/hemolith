@@ -58,6 +58,8 @@ pub struct Engine {
     /// The numbers of databases that are being made, or are waiting for a name.
     priv making: std.sync.Mutex<Vec<u32>>,
     priv prepared: std.sync.Mutex<Vec<Prepared>>,
+    /// How many more are on their way there. It only changes while whoever changes it has the lock on `prepared`.
+    priv coming: std.sync.Mutex<u64>,
     /// Whether the list on the disk could be another one than `list`.
     priv is_unsure: std.sync.Atomic<bool>,
     priv is_stopping: std.sync.Atomic<bool>,
@@ -106,7 +108,7 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
         folder: folder.clone(), options: options.clone(), lock: move lock, users: hemolith.server.Users.new(move state), places: Places.new(),
         turn: std.sync.Semaphore.new(1), own: std.sync.Mutex.new(move owns),
         own_tries: std.sync.Mutex.new(OwnTries { tries: Tries { opened_at: std.sys.Clock.now() }, next: .Some(0) }), list: std.sync.Mutex.new(list),
-        making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()),
+        making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
         is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false),
     }
     e.fit_places()
@@ -118,7 +120,7 @@ pub fn open(folder: str, options: Options) -> Engine needs { std.sys.Fs, std.sys
 
 /// Closes everything. Everyone who was using it has to be done.
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { lock, users, places, own, own_tries, list, making, prepared, .. } = move e
+    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, .. } = move e
     let Places { all } = move places
     for p in move std.sync.Mutex.into_inner(move all) { drop_place(move p) }
     for o in move std.sync.Mutex.into_inner(move own) { o.close() }
@@ -128,6 +130,7 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     }
     let _ = std.sync.Mutex.into_inner(move own_tries)
     let _ = std.sync.Mutex.into_inner(move making)
+    let _ = std.sync.Mutex.into_inner(move coming)
     let _ = std.sync.Mutex.into_inner(move list)
     users.release()
     std.sys.Fs.close_quiet(move lock)
@@ -246,20 +249,29 @@ fn Engine.database_folder(e: Engine, number: u32) -> str { "${e.folder}/database
 /// A new database that has everything but a name.
 linear struct Prepared { number: u32, opened: Opened }
 
-/// The most databases that can be ready and waiting for a name. Each is about 50 MB of files.
+/// The most databases that can be waiting for a name, with the ones still being made. Each is about 50 MB of files.
 priv const MOST_PREPARED: u64 = 4
 
 /// Makes the files of a new database and opens it, for [[Engine.create_database]] to give a name. This is the slow part, and it holds
 /// nobody up. If the name never comes, the next start of the server deletes them.
+///
+/// It does nothing if there are enough already. Then whoever comes too late for one of those makes their own in `create_database`.
 pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
-    let waiting = e.prepared.with { mut all => all.len_linear() }
-    if waiting >= MOST_PREPARED { return }
-    let made = e.make_one()?
-    e.prepared.with { mut all => all.push_linear(move made) }
+    let is_mine = e.prepared.with { mut all => e.coming.with { mut n => if all.len_linear() + n < MOST_PREPARED { n += 1; true } else { false } } }
+    if !is_mine { return }
+    let made = try e.make_one()
+    e.prepared.with { mut all =>
+        e.coming.with { mut n => n -= 1 }
+        match move made {
+            .Ok(p) => { all.push_linear(move p); Result<(), Error>.Ok(()) },
+            .Err(why) => Result<(), Error>.Err(why),
+        }
+    }?
 }
 
 priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
-    let number = e.take_number()?
+    // Whether the number was saved makes no difference to anyone. Nothing has a name yet, so there's no database either way.
+    let number = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
     match move (try e.make_files(number)) {
         .Ok(opened) => Prepared { number, opened: move opened },
         .Err(why) => {
