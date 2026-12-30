@@ -66,13 +66,41 @@ test "limits: tokens" {
 
 test "limits: memory" {
     // With the limits on tokens, these decide how much memory a request can take. The worst texts we
-    // found take 18 MB for `parse` and 230 MB for `parse_structure`. Measure them again if one grows.
+    // found take 21 MB for `parse` and 275 MB for `parse_structure`. Measure them again if one grows.
     assert std.mem.size_of<Token>() == 12
     assert std.mem.size_of<Expr>() == 72
     assert std.mem.size_of<Name>() == 32
     assert std.mem.size_of<Statement>() == 288
     assert std.mem.size_of<Field>() == 232
     assert std.mem.size_of<Change>() == 240
+}
+
+/// Whether the list has room for a third more than it holds, at most, or no more than a new list made
+/// for that many. Memory comes in a few sizes, so a new one can have more room than it asked for.
+priv fn fits<T>(list: Vec<T>) -> bool {
+    let made: Vec<T> = Vec.with_capacity(list.len())
+    list.cap() * 3 <= list.len() * 4 || list.cap() <= made.cap()
+}
+
+test "limits: lists have no room to spare" {
+    // A list that has doubled can be nearly half empty, and a structure can have thousands of them.
+    for n in [1u64, 2, 3, 5, 6, 9, 11, 17, 33] {
+        let numbered: Vec<str> = []
+        for item in ["#", "# int", "#", "'#'", "add column # int", "# = 1"] {
+            let list = ""
+            for i in 0..n { list.push("${if i == 0 { "" } else { ", " }}${item.replace("#", "a$i")}") }
+            numbered.push(list)
+        }
+        let request = hemolith.query.parse("select ${numbered[0]} from T; create table T (${numbered[1]}, unique (${numbered[2]}), check (a0 > 1)); create type S as enum (${numbered[3]}); alter table T ${numbered[4]}; insert into T set ${numbered[5]}; create index on T (${numbered[0]})")?
+        assert request.statements[0] is .Select(select) && fits(select.columns)
+        assert request.statements[1] is .CreateTable(table) && fits(table.fields) && fits(table.rules) && table.rules[0] is .Unique { fields, .. } && fits(fields)
+        assert request.statements[2] is .CreateType { values, .. } && fits(values)
+        assert request.statements[3] is .AlterTable { changes, .. } && fits(changes)
+        assert request.statements[4] is .Insert { sets, .. } && fits(sets)
+        assert request.statements[5] is .CreateIndex { fields, .. } && fits(fields)
+        let link = hemolith.query.parse("create table T (a references ${numbered[0].replace(", ", " | ")})")?
+        assert link.statements[0] is .CreateTable(table) && table.fields[0].kind is .Reference { tables: named, .. } && fits(named)
+    }
 }
 
 /// The code of what `parse_structure` says is wrong, and the text it points at. It's `ok` if it reads

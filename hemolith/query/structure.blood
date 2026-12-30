@@ -45,7 +45,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     if fields.is_empty() { fail no_fields(mut p, own_name) }
     for check in move checks { rules.push(move check) }
     settle(mut p, start, mut fields, mut rules)?
-    let table = CreateTable { name: own_name, fields, rules, ends, named_by }
+    let table = CreateTable { name: own_name, fields: snug(move fields), rules: snug(move rules), ends, named_by }
     check_declared(mut p, table)?
     .CreateTable(table)
 }
@@ -154,7 +154,7 @@ priv fn referenced_tables(mut p: Parser) -> Vec<Name> fails { Stop } {
     if at_kind(p, .Open) { fail no_key_column(mut p) }
     while eat(mut p, .Bar) { tables.push(table_name(mut p, "the name of the table it points to")?) }
     if repeated_name(tables) is .Some(at) { fail name_twice(mut p, tables[at], "The reference already names") }
-    tables
+    snug(move tables)
 }
 
 /// `on delete restrict`, `on delete cascade` or `on delete set null`, from the `on`.
@@ -253,7 +253,7 @@ priv fn enum_values(mut p: Parser) -> Vec<EnumValue> fails { Stop } {
     }
     close_bracket(mut p, "a comma or )")?
     if first_repeat(labels) is .Some(at) { fail value_twice(mut p, values[at].span) }
-    values
+    snug(move values)
 }
 
 priv fn enum_value(mut p: Parser) -> EnumValue fails { Stop } {
@@ -286,7 +286,7 @@ priv fn name_list(mut p: Parser) -> Vec<Name> fails { Stop } {
     }
     close_bracket(mut p, "a comma or )")?
     if repeated_name(names) is .Some(at) { fail name_twice(mut p, names[at], "This list already has") }
-    names
+    snug(move names)
 }
 
 priv fn repeated_name(names: Vec<Name>) -> Option<u64> {
@@ -346,7 +346,7 @@ priv fn indexed(mut p: Parser) -> (Name, Vec<IndexField>) fails { Stop } {
     let labels = labels_for(fields.len())
     for i in 0..fields.len() { add_label(mut labels, fields[i].name.text) }
     if first_repeat(labels) is .Some(at) { fail name_twice(mut p, fields[at].name, "This index already has") }
-    (table, fields)
+    (table, snug(move fields))
 }
 
 /// `[name] on Table (a, b desc)`, after `create index`. The index can't be called `concurrently`.
@@ -450,7 +450,7 @@ priv fn alter(mut p: Parser) -> Statement fails { Stop } {
         if !eat(mut p, .Comma) { break }
     }
     if !at_end(p) { fail after_change(mut p) }
-    .AlterTable { table, changes }
+    .AlterTable { table, changes: snug(move changes) }
 }
 
 priv fn change(mut p: Parser) -> Change fails { Stop } {

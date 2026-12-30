@@ -512,6 +512,8 @@ unknown_type	create table T (a ‹numeric(10, foo)›)
 unknown_type	create table T (a ‹money›)	decimal(...)
 unknown_type	create table T (a ‹bool›)	boolean
 unknown_type	create table T (a ‹bytea›)	bytes
+unknown_type	create table T (a ‹decimla›(2))	decimal
+unknown_type	create table T (a ‹decml›(2))		Did you mean decimal?
 unknown_type	select ‹bytea› 'cafe' from T		in hex
 unknown_type	select ‹bytea› '\x00ff' from T		in hex
 unknown_type	create table T (a ‹jsonb›)	json
@@ -803,6 +805,7 @@ unknown_function	select ‹mint›(a) from T
 unknown_function	select ‹smu›(a) from T	sum
 unknown_function	select ‹lsit›(a from U) from T	list
 unknown_function	select ‹exsits›(U) from T	exists
+unknown_function	select ‹xeitss›(U) from T		Did you mean exists?
 unknown_function	select ‹maxx›(a) from T		Did you mean max?
 unknown_function	select ‹mini›(a) from T		Did you mean min?
 unknown_function	select ‹exist›(a) from T		Did you mean exists?
