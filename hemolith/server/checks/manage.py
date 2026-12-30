@@ -697,7 +697,10 @@ def given_up(server):
         got = s.recv(65536)
     made = "half" in [r["name"] for r in root.manage("list_roles")["roles"]]
     expect((b'"complete":true' in got) if made else not got, f"with its side closed it got {got}, and the role {'was' if made else 'was not'} made")
-    expect(server.log().count("status=- code=client_left") == 7 - made, "the server didn't notice that the client had left")
+    until = time.monotonic() + 10
+    while (left := server.log().count("status=- code=client_left")) != 7 - made:
+        expect(time.monotonic() < until, f"the server noticed {left} times that the client had left, and not {7 - made}")
+        time.sleep(0.01)
 
 
 def other_limits(server):
@@ -893,6 +896,20 @@ def tables_by_name(server):
 # --- Secrets ----------------------------------------------------------------------------------------------
 
 
+def whole_log(server, least):
+    """The log, once it has a line for every request. There were at least this many. Lines come a little later than answers."""
+    if server.log() is None:
+        return ""
+    until = time.monotonic() + 10
+    while True:
+        log = server.log()
+        numbers = sorted(int(n) for n in re.findall(r" request=(\d+) ", log))
+        if len(numbers) >= least and numbers == list(range(1, len(numbers) + 1)):
+            return log
+        expect(time.monotonic() < until, f"the log has {len(numbers)} requests of at least {least}")
+        time.sleep(0.01)
+
+
 def passwords_stay_secret(server):
     """A password is only ever in the one answer that made it, and one that's supplied is in none."""
     root = server.client()
@@ -931,7 +948,7 @@ def passwords_stay_secret(server):
         send({"action": action}, server.client("root"))
     got = b"\n".join(others).decode()
     names = [f"y{i}" for i in range(30)]
-    log = server.log() or ""
+    log = whole_log(server, len(made) + len(others))
     expect(len(set(made)) == len(made) and all(re.fullmatch("[A-Za-z0-9]{32}", p) for p in made), "made-up passwords repeat, or look odd")
     hashes = [__import__("hashlib").sha256(p.encode()) for p in made + supplied]
     for word in made + [w[-19:] for w in supplied] + [h.hexdigest() for h in hashes] + [base64.b64encode(h.digest()).decode() for h in hashes]:
