@@ -3,15 +3,17 @@
 
     python3 hemolith/program/checks/cuts.py [--program HEMOLITH] [--only WORDS] [--every N] [--at-once N] [--seed N]
 
-plug.c stops the real program just before its Nth change to the disk, for every N. Then plug.py takes away all of what wasn't
-flushed, and in a second copy some mix of it. After each of those the server has to start, with nothing half there:
+plug.c kills the real program just before its Nth change to the disk, for every N. That's tried as it is, and then as a power cut:
+plug.py takes away all of what wasn't flushed, and in another copy some mix of it. After each of those the server has to start, with
+nothing half there:
 
   setting up   the password that was shown works. If none was shown, setting up again either works or says there's an admin.
   making       the new database is there and works, or it isn't there at all. If the command said it was made, it's there.
   removing     the same, the other way round, and with every row if it's still there.
   serving      the same for databases that are made and removed over HTTP, one after another, until the power goes.
 
-Nothing else may change, and no files may be left over from a database that isn't on the list.
+Nothing else may change, and no files may be left over from a database that isn't on the list. Someone has also put a folder there by
+hand, with the number that the next database would get. It has to stay as it is, and it's the only one the server may call unknown.
 """
 
 import argparse
@@ -30,6 +32,8 @@ import plug
 from real import Real, Refused, build
 
 ROWS = 30
+BY_HAND = "put here by hand.txt"
+HOW = {"none": "and nothing was lost", "all": "without anything that wasn't flushed", "some": "without some of what wasn't flushed"}
 
 
 class Bad(Exception):
@@ -63,6 +67,9 @@ def template(program, folder, names):
             fill(c, name)
         need(server.stop() == 0, "the template didn't stop")
         copy(server.data, folder)
+        put_there = folder / "databases" / str(max(numbers(folder)) + 1)
+        put_there.mkdir()
+        (put_there / BY_HAND).write_text("mine")
         return server.passwords
 
 
@@ -75,13 +82,19 @@ def run_until(program, library, case, words, stop):
 
 
 def numbers(data):
+    """The folders of databases, without the one that was put there by hand."""
     folder = data / "databases"
-    return sorted(int(p.name) for p in folder.iterdir()) if folder.exists() else []
+    return sorted(int(p.name) for p in folder.iterdir() if not (p / BY_HAND).exists()) if folder.exists() else []
 
 
-def after(program, case, passwords, expected):
+def by_hand(data):
+    return {p.parent.name: ([f.name for f in p.parent.iterdir()], p.read_text()) for p in (data / "databases").glob(f"*/{BY_HAND}")}
+
+
+def after(program, case, passwords, expected, put_there=()):
     """Starts a server on what's left. `expected` gets a client and the names there are, and says what's wrong with them."""
-    used = numbers(case / "data")
+    used, others = numbers(case / "data"), by_hand(case / "data")
+    need(list(others.values()) == list(put_there), f"what someone put there by hand is {others}")
     with Real(program, there=(case, passwords)) as server:
         server.start()
         c = server.client()
@@ -97,7 +110,9 @@ def after(program, case, passwords, expected):
         need(number > max(used, default=0), f"the next database got number {number}, and there were {used}")
         fill(c, "after")
         need(whole(c, "after"), "a new database doesn't work")
-        need(not server.odd_lines(), f"the server said {server.odd_lines()}")
+        said = server.odd_lines()
+        need([line for line in said if f"server's list: {', '.join(others)}. " not in line] == [] and len(said) == len(others), f"the server said {said}")
+        need(by_hand(server.data) == others, f"what someone put there by hand was {others}, and now it's {by_hand(server.data)}")
         need(server.stop() == 0, "the server didn't stop")
 
 
@@ -141,7 +156,7 @@ def with_databases(program, case, passwords, sure, maybe):
             works(c, name, {**sure, **maybe}[name])
         found.append("still there" if set(names) & set(maybe) else "not there")
 
-    after(program, case, passwords, expected)
+    after(program, case, passwords, expected, [([BY_HAND], "mine")])
     return found[0]
 
 
@@ -197,16 +212,16 @@ def one(program, library, base, kind, given, stop, seed):
         if data.exists():
             data.rename(case / "killed")
         left = []
-        for how in ("all", "some"):
+        for how in HOW:
             if (case / "killed").exists():
                 copy(case / "killed", data)
             plug.pull(case / "journal", rng, how)
             try:
                 left.append(setting_up(program, case, first, finished) if kind == "setting up" else with_databases(program, case, passwords, sure, maybe))
             except Bad as e:
-                raise Bad(f"{kind}, stopped at step {stop}, without {how} of what wasn't flushed: {e}") from None
+                raise Bad(f"{kind}, stopped at step {stop}, {HOW[how]}: {e}") from None
             except (Exception, SystemExit):
-                raise Bad(f"{kind}, stopped at step {stop}, without {how} of what wasn't flushed: {traceback.format_exc()[-900:]}") from None
+                raise Bad(f"{kind}, stopped at step {stop}, {HOW[how]}: {traceback.format_exc()[-900:]}") from None
             finally:
                 shutil.rmtree(data, ignore_errors=True)
         return finished, left

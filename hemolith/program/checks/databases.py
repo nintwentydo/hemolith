@@ -278,8 +278,9 @@ def names_used_again(program):
         threads = [threading.Thread(target=ask, args=(who,)) for who in ("cat", "cat", "cat", "cat", "ann", "ann")]
         for t in threads:
             t.start()
-        until, g = time.monotonic() + 15, 0
-        while time.monotonic() < until:
+        started, g = time.monotonic(), 0
+        # On a disk that's very busy, one database can take several seconds.
+        while time.monotonic() < started + 15 or (g < 10 and time.monotonic() < started + 150):
             g += 1
             admin.manage("create_database", database="shop")
             admin.ask("create table Order (number int)", database="shop")

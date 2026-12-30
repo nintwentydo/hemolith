@@ -3,11 +3,11 @@ namespace hemolith.engine
 
 priv fn a_list() -> DatabaseList {
     let l = DatabaseList { next: 9 }
-    l.all.push(Listed { number: 2, stage: .Ready, name: "shop" })
-    l.all.push(Listed { number: 3, stage: .BeingRemoved, name: "shop" })
-    l.all.push(Listed { number: 5, stage: .BeingMade, name: "" })
-    l.all.push(Listed { number: 6, stage: .BeingMade, name: "" })
-    l.all.push(Listed { number: 8, stage: .Ready, name: "größe" })
+    l.all.push(Listed { number: 2, id: std.Uuid { hi: 20, lo: 2 }, stage: .Ready, name: "shop" })
+    l.all.push(Listed { number: 3, id: std.Uuid { hi: 30, lo: 3 }, stage: .BeingRemoved, name: "shop" })
+    l.all.push(Listed { number: 5, id: std.Uuid { hi: 50, lo: 5 }, stage: .BeingMade, name: "" })
+    l.all.push(Listed { number: 6, id: std.Uuid { hi: 60, lo: 6 }, stage: .BeingMade, name: "" })
+    l.all.push(Listed { number: 8, id: std.Uuid { hi: 80, lo: 8 }, stage: .Ready, name: "größe" })
     l
 }
 

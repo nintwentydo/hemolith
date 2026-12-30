@@ -219,6 +219,7 @@ int unlinkat(int dir, const char *name, int flags) {
     const char *path = whole(dir, name, room, sizeof room);
     struct stat s;
     if (!is_ours(path) || lstat(path, &s)) return REAL(unlinkat)(dir, name, flags);
+    if (S_ISDIR(s.st_mode) && !(flags & AT_REMOVEDIR)) return REAL(unlinkat)(dir, name, flags);  // That only ever fails.
     pthread_mutex_lock(&turn);
     step();
     if (journal >= 0 && !(flags & AT_REMOVEDIR)) {

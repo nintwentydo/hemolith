@@ -6,6 +6,8 @@
   answers     This keeps every state that the server's answers leave possible. "Done" and "there's no such user" both rule some out,
               and "nobody knows whether it was saved" adds one. After each ending, what's there has to be one of them: the names,
               and that the password it should have works. A disk that failed for a while must never leave a server that doesn't start.
+  no rush     A disk that fails for a moment is given time. Everyone who asks meanwhile is refused, and that must not use up the
+              openings that a small database gets, because after those only a new start helps.
   given up    When a disk has failed too often, the server refuses to go on by itself. It has to say what to do, and that has to work.
 """
 
@@ -89,7 +91,10 @@ class Known:
         try:
             client.manage(action, **fields)
         except Refused as e:
-            if e.maybe_done:
+            if e.code == "management_busy" and not e.maybe_done:
+                self.counts["too busy"] += 1
+                self.note(f"{asked}: too busy")
+            elif e.maybe_done:
                 self.counts["nobody knew"] += 1
                 self.note(f"{asked}: nobody knows")
                 self.possible |= done
@@ -108,7 +113,7 @@ class Known:
             users = frozenset(u["name"] for u in client.manage("list_users")["users"]) - {"ann"}
             databases = frozenset(client.manage("list_databases")["databases"])
         except Refused as e:
-            need(e.code == "not_saved" and not e.maybe_done and not surely, f"listing: {e}")
+            need(e.code in ("not_saved", "management_busy") and not e.maybe_done and not surely, f"listing: {e}")
             self.counts["refused"] += 1
             return
         self.only([s for s in self.possible if frozenset(n for n, _ in s[0]) == users and s[1] == databases], f"the lists: {sorted(users)} and {sorted(databases)}")
@@ -183,6 +188,31 @@ def answers(program, seconds, at_once, seed):
         need(counts[what] > 0, f"this never happened: {what}")
 
 
+def no_rush(program, *_):
+    with Real(program, (), plug=True) as server:
+        server.start()
+        c = server.client()
+        server.fail_flush("/users/", always=100)
+        for i in range(25):
+            try:
+                c.manage("create_user", user=f"u{i}", password="a-long-enough-password")
+                raise Bad("a user was saved on a disk that doesn't work")
+            except Refused:
+                pass
+        server.mend()
+        started = time.monotonic()
+        while True:
+            try:
+                c.manage("create_user", user="late", password="a-long-enough-password")
+                break
+            except Refused as e:
+                need("kept failing" not in str(e), f"25 requests in a row were enough to give up on the disk: {e}")
+                need(time.monotonic() - started < 90, f"the disk has worked for 90 s, and it's still {e}")
+                time.sleep(0.1)
+        print(f"  saved again {time.monotonic() - started:.1f} s after the disk worked")
+        need(server.stop() == 0, "it didn't stop")
+
+
 def until_refused(server, path, is_refused):
     """Starts the server on a flaky disk, over and over, until it won't use what's there any more."""
     server.fail_flush(path, always=80)
@@ -253,7 +283,7 @@ def main():
     program = Path(given.program or build()).resolve()
     print(f"seed {given.seed}", flush=True)
     problems = 0
-    for check in (answers, given_up):
+    for check in (answers, no_rush, given_up):
         name = check.__name__.replace("_", " ")
         if given.only not in name:
             continue

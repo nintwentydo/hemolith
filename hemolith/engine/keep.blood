@@ -186,12 +186,9 @@ fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock 
 
 /// Opens a claimed place, and gives up the claim.
 fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let opened = try open_database(e.database_folder(number), number, e.options.database)
-    match move opened {
+    match move (try e.open_files(number)) {
         .Ok(o) => e.put_in_place(number, move o),
-        .Err(why) => {
-            let text = "$why${match why { .Store { error } => way_out(error), _ => "" }}"
-            let can_pass = can_pass(why)
+        .Err(CantOpen { why: text, can_pass }) => {
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
                 for i in 0..all.len_linear() {
@@ -203,6 +200,26 @@ fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random,
                 }
             }
         },
+    }
+}
+
+/// Why a database can't be opened, and whether trying again could help.
+struct CantOpen { why: str, can_pass: bool }
+
+priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, std.sys.Random } fails { CantOpen } {
+    let folder = e.database_folder(number)
+    let is_right = match e.listed(number) { .Some(d) => is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why", can_pass: true } }, .None => false }
+    if !is_right {
+        fail CantOpen { why: "the folder databases/$number is missing, or it's from another database. If someone put back an older copy of a folder, put the right one back", can_pass: false }
+    }
+    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why${match why { .Store { error } => way_out(error), _ => "" }}", can_pass: can_pass(why) } }
+}
+
+/// What the list says about a database.
+fn Engine.listed(e: Engine, number: u32) -> Option<Listed> {
+    e.list.with { mut l =>
+        for d in l.all { if d.number == number { return .Some(d.clone()) } }
+        .None
     }
 }
 
@@ -223,12 +240,13 @@ fn can_store_pass(why: hemolith.store.Error) -> bool {
     }
 }
 
-/// Deletes what's left of a removed database, then takes it off the list. The list is what lets the server delete them after a power
-/// cut, so that comes last. If anything fails, the next start tries again.
+/// Deletes what's left of a removed database, then takes it off the list. The list is what lets the server delete it after a power
+/// cut, so that comes last. If anything fails, the next start tries again. A folder that turns out to be someone's stays.
 fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock } {
     let done = try {
-        std.sys.Fs.remove_tree(e.database_folder(number)) catch { why => fail disk_error(why) }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${e.folder}/databases")) catch { why => fail disk_error(why) }
+        let is_gone = match e.listed(number) { .Some(d) => delete_folder(e.database_folder(number), d)?, .None => true }
+        if !is_gone { e.note("The folder databases/$number stays, because this server can't be sure that it's the one it was going to delete. No database on the list uses it now.") }
+        flush_names("${e.folder}/databases")?
         e.turn.acquire(1)
         defer e.turn.release(1)
         // After a failed save, nobody knows which list is on the disk. Leaving this one on it does no harm.

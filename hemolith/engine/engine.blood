@@ -30,6 +30,7 @@
 /// | `keep.blood` | looking after databases, and opening one again after its disk failed |
 /// | `tries.blood` | when to do that, and when to stop trying |
 /// | `list.blood` | the list of databases |
+/// | `folders.blood` | the folder of each database, and when it may be deleted |
 /// | `own.blood` | the small database |
 /// | `error.blood` | what can go wrong with the folder |
 namespace hemolith.engine
@@ -253,10 +254,8 @@ fn Engine.fit_places(e: Engine) {
     }
 }
 
-fn Engine.database_folder(e: Engine, number: u32) -> str { "${e.folder}/databases/$number" }
-
 /// A new database that has everything but a name.
-linear struct Prepared { number: u32, opened: Opened }
+linear struct Prepared { number: u32, id: std.Uuid, opened: Opened }
 
 /// The most databases that can be waiting for a name, with the ones still being made. Each is about 50 MB of files.
 priv const MOST_PREPARED: u64 = 4
@@ -280,9 +279,9 @@ pub fn Engine.prepare_database(e: Engine) needs { std.sys.Fs, std.sys.Random, st
 
 priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     // Whether the number was saved makes no difference to anyone. Nothing has a name yet, so there's no database either way.
-    let number = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
-    match move (try e.make_files(number)) {
-        .Ok(opened) => Prepared { number, opened: move opened },
+    let (number, id) = e.take_number() catch { Error.MaybeSaved => fail Error.Own { why: .Stopped }, why => fail why }
+    match move (try e.make_files(number, id)) {
+        .Ok(opened) => Prepared { number, id, opened: move opened },
         .Err(why) => {
             e.is_made(number)
             e.add_removed(number, "")
@@ -291,19 +290,23 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
     }
 }
 
-/// Takes a number that no database had before. It's saved first, so after a power cut the server knows that it can delete the files.
-priv fn Engine.take_number(e: Engine) -> u32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+/// Takes a number that no database had before, and a new ID. They're saved first, so after a power cut the server knows that it can
+/// delete the files.
+priv fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
     let list = e.list.with { mut l => l.clone() }
     let number = list.next
+    // If someone put back an older copy of the list, or put a folder here by hand, that folder keeps its number.
+    while number < std.u32.MAX && is_there(e.database_folder(number))? { number += 1 }
     if number == std.u32.MAX { fail Error.NumbersRunOut }
+    let id = std.Uuid.v4() catch { _ => fail Error.NotMade { why: .NoRandomness } }
     list.next = number + 1
-    list.all.push(Listed { number, stage: .BeingMade, name: "" })
+    list.all.push(Listed { number, id, stage: .BeingMade, name: "" })
     e.save_list(list)?
     e.making.with { mut m => m.push(number) }
-    number
+    (number, id)
 }
 
 /// From now on, a database that's still being made as far as the list knows is one that nobody is making.
@@ -323,13 +326,18 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
     if mine.len_linear() == 0 {
         match move (try e.make_one()) { .Ok(p) => mine.push_linear(move p), .Err(why) => done = .Err(why) }
     }
-    for p in move mine { done = try e.give_name(move p, name) }
+    for p in move mine {
+        let folder = e.database_folder(p.number)
+        done = try e.give_name(move p, name)
+        // The name counts already. If this can't be flushed, the next start marks the folder again.
+        if done.is_ok() { flush_names(folder) ?? () }
+    }
     done?
 }
 
 /// Gives a prepared database its name, which is the moment it comes to be.
 priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
-    let Prepared { number, opened } = move p
+    let Prepared { number, id, opened } = move p
     e.turn.acquire(1)
     defer e.turn.release(1)
     let saved = try {
@@ -342,7 +350,7 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
     if saved is .Err(why) {
         // Its files are as good as new, so the next one can have them.
         if !(why is .MaybeSaved) {
-            e.prepared.with { mut all => all.push_linear(Prepared { number, opened: move opened }) }
+            e.prepared.with { mut all => all.push_linear(Prepared { number, id, opened: move opened }) }
             fail why
         }
         // `be_sure` finds out whether it's there, and opens it or has its files deleted.
@@ -350,6 +358,7 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
         e.is_made(number)
         fail why
     }
+    mark_named(e.database_folder(number), id) ?? ()
     let place = Place.new(number, name)
     place.health = .Fine
     place.tries.opened(std.sys.Clock.now())
@@ -365,11 +374,12 @@ fn Engine.add_removed(e: Engine, number: u32, name: str) {
     e.places.all.with { mut all => all.push_linear(move p) }
 }
 
-fn Engine.make_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let folder = e.database_folder(number)
+    make_folder(folder, id)?
     hemolith.tables.create(folder, e.options.database) catch { why => fail Error.NotMade { why } }
     // `create` has flushed what's in the folder. This is for the folder's own name.
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${e.folder}/databases")) catch { why => fail disk_error(why) }
+    flush_names("${e.folder}/databases")?
     open_database(folder, number, e.options.database) catch { why => fail Error.NotMade { why } }
 }
 

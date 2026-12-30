@@ -1,17 +1,17 @@
 // The list of databases, and how it's written as bytes.
 //
 // ```text
-// version u8 = 1
+// version u8 = 2
 // the next database number u32
 // count u32, then for each database, in order of number:
-//     number u32, state u8 (0 ready, 1 being made, 2 being removed), length of the name u8, name (none while it's being made)
+//     number u32, ID (16 bytes), state u8 (0 ready, 1 being made, 2 being removed), length of the name u8, name (none while it's being made)
 // ```
 namespace hemolith.engine
 
 /// The most bytes a database's name can have, the same as a user's.
 pub const MAX_NAME_BYTES: u64 = 128
 
-priv const LIST_VERSION: u8 = 1
+priv const LIST_VERSION: u8 = 2
 
 @derive(Copy, Eq, Show)
 enum Stage {
@@ -23,8 +23,9 @@ enum Stage {
     BeingRemoved,
 }
 
+/// The ID tells its folder from any other that had the same number. See `folders.blood`.
 @derive(Eq, Show)
-struct Listed { number: u32, stage: Stage, name: str }
+struct Listed { number: u32, id: std.Uuid, stage: Stage, name: str }
 
 /// `next` only goes up, so no number is ever used twice.
 @derive(Eq, Show)
@@ -61,6 +62,8 @@ fn DatabaseList.to_bytes(l: DatabaseList) -> Vec<u8> {
     out.push_u32_le(l.all.len().to_u32())
     for d in l.all {
         out.push_u32_le(d.number)
+        out.push_u64_le(d.id.hi)
+        out.push_u64_le(d.id.lo)
         out.push(match d.stage { .Ready => 0, .BeingMade => 1, .BeingRemoved => 2 })
         out.push(d.name.len().to_u8())
         out.push_bytes(d.name)
@@ -83,6 +86,7 @@ priv fn read_all_of_list(bytes: [u8]) -> Option<DatabaseList> {
         let number = r.u32_le()?
         if number <= last || number >= l.next { return .None }
         last = number
+        let id = std.Uuid { hi: r.u64_le()?, lo: r.u64_le()? }
         let stage: Stage = match r.u8()? { 0 => .Ready, 1 => .BeingMade, 2 => .BeingRemoved, _ => return .None }
         let len = r.u8()?.to_u64()
         // Only a database that's being made has no name.
@@ -90,7 +94,7 @@ priv fn read_all_of_list(bytes: [u8]) -> Option<DatabaseList> {
         let raw = r.take(len)?
         let name = match (try std.text.from_utf8_slice(raw)) { .Ok(text) => text, .Err(_) => return .None }
         if stage == .Ready && l.has(name) { return .None }
-        l.all.push(Listed { number, stage, name })
+        l.all.push(Listed { number, id, stage, name })
     }
     if r.remaining() > 0 { return .None }
     .Some(l)

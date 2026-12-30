@@ -23,8 +23,9 @@ __all__ = ["Client", "Incomplete", "Refused", "Real", "TROUBLE", "build", "uuid7
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
-# Lines the server writes when nothing is wrong. Anything else is worth a look.
-USUAL = re.compile(r"^(Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
+# Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
+# behind, and then it says how much is missing.
+USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
 
 
 def uuid7(ms=None):

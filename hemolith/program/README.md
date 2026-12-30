@@ -227,3 +227,9 @@ The users, the roles and the list of databases are in a small database of their 
 3. Start the server once with `machine_restarted=yes`. From then on, start it without.
 
 Don't say `machine_restarted=yes` if it isn't true. The server could then build on something that was never saved, and lose what was.
+
+**If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
+
+- The server names every folder in `databases` that isn't on its list, each time it starts. It never uses one, deletes one or gives its number to a new database.
+- A database whose folder is from another one isn't opened. The log says which.
+- To get such a database back, stop the server and put back the `users` that goes with it.
