@@ -95,7 +95,7 @@ def main():
                 return run.ask_all(questions, run.Program(command, 30))
             finally:
                 server.stdin.close()
-                server.wait(10)
+                server.wait(60)
 
     def count(results):
         good = sum(outcome == "passed" for _, outcome, _ in results)

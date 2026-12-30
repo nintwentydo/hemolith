@@ -151,7 +151,7 @@ class Driver:
         except OSError:
             pass
         try:
-            code = self.process.wait(10)
+            code = self.process.wait(60)        # A busy machine has taken 18 seconds over this.
         except subprocess.TimeoutExpired:
             self.process.kill()
             code = self.process.wait()
