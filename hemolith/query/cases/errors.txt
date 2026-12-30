@@ -437,6 +437,15 @@ bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+16:00'› from T		this fa
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+10:60'› from T		up to 59
 bad_timestamp	select timestamp ‹'9999-12-31T23:59:00-00:01'› from T		In UTC
 bad_timestamp	select timestamp ‹'2026-2-9 9:30 +1100'› from T	'2026-02-09T09:30:00+11:00'
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00Z'› from T	'2026-12-31T09:30:00Z'	Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00.5-05:00'› from T	'2026-12-31T09:30:00.5-05:00'	Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30 +11'› from T	'2026-12-31T09:30:00+11:00'	Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31  09:30:00Z'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 24:00:00Z'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00+16:00'› from T		Write T between
+bad_timestamp	select timestamp ‹'9999-12-31 23:59:00-00:01'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 '› from T		Write T between
 bad_timestamp	select timestamp ‹'2026-12-31t09:30:00z'› from T	'2026-12-31T09:30:00Z'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31T99:99Z'› from T	

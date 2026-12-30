@@ -205,7 +205,8 @@ priv fn timestamp_literal(mut p: Parser, at: Span, text: str) -> i64 fails { Sto
         .Err(.NoSuchDay) => fail stop(mut p, .BadTimestamp, at, "There's no such day. Dates go from 0001-01-01 to 9999-12-31.", .None),
         .Err(.Shape) => fail bad_timestamp(mut p, at, text),
     }
-    if !byte_is(bytes, 10, 'T') && !byte_is(bytes, 10, ' ') { fail bad_timestamp(mut p, at, text) }
+    if byte_is(bytes, 10, ' ') { fail spaced_timestamp(mut p, at, text) }
+    if !byte_is(bytes, 10, 'T') { fail bad_timestamp(mut p, at, text) }
     let (time, end) = match clock_at(bytes, 11) {
         .Ok(found) => found,
         .Err(.Finer) => fail stop(mut p, .BadTimestamp, at, "A timestamp can have at most 6 digits after the seconds.", .None),
@@ -238,6 +239,13 @@ priv fn timestamp_literal(mut p: Parser, at: Span, text: str) -> i64 fails { Sto
 priv fn clock_micros(time: std.time.TimeOfDay) -> i64 {
     let seconds = time.hour.to_i64() * 3600 + time.minute.to_i64() * 60 + time.second.to_i64()
     seconds * 1_000_000 + time.nano.to_i64() / 1000
+}
+
+/// A timestamp with a space where its `T` belongs. The correction never fills in a zone.
+@cold
+priv fn spaced_timestamp(mut p: Parser, at: Span, text: str) -> Stop {
+    let fix: Option<str> = if mended_timestamp(text) is .Some((front, zone)) && !zone.is_empty() { .Some("$front$zone") } else { .None }
+    stop(mut p, .BadTimestamp, at, "Write T between the date and the time, not a space, like timestamp '2026-12-31T09:30:00+11:00'.", quoted_fix(move fix))
 }
 
 /// A timestamp that isn't written the right way. It never fills in a zone, because that would choose

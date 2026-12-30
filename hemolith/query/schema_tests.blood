@@ -834,9 +834,11 @@ test "schema: the same names are reserved, and names can be as long" {
         let reserved: u64 = 0
         for word in all_words()? {
             for name in [word.clone(), word.ascii_upper_str()] {
-                let field = hemolith.schema.NewField { name: name.clone(), kind: .Int }
+                // Every row has an `id`, so the schema package says that field's taken. A table can have the name.
+                let field_name: str = if name == "id" { "a" } else { name.clone() }
+                let field = hemolith.schema.NewField { name: field_name.clone(), kind: .Int }
                 let theirs = refusal(.CreateTable(hemolith.schema.NewTable { name: name.clone(), fields: [field] }))
-                let ours = verdict("create table $name ($name int)")
+                let ours = verdict("create table $name ($field_name int)")
                 if theirs == "" { assert ours == "ok" } else { assert theirs == "reserved_name" && ours == "reserved_word" }
                 if theirs != "" { reserved += 1 }
             }

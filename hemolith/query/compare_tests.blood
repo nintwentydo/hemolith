@@ -121,7 +121,7 @@ priv fn explained(code: Code) -> Option<str> {
         .ComparisonChain => .Some("comparisons don't chain"),
         // The trial left these for later steps to refuse, or didn't check.
         .NullComparison => .Some("= null is refused by the parser"),
-        .BadFunctionUse => .Some("a function is used in a way that has no meaning"),
+        .BadFunctionUse | .DistinctTotal => .Some("a function is used in a way that has no meaning"),
         .BadLimit => .Some("limit, offset and steps take a whole number or a parameter"),
         .DuplicateHeading => .Some("two columns have the same heading"),
         .SelectStar => .Some("* only works in count(*)"),

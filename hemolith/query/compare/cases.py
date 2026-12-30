@@ -916,7 +916,7 @@ def one_time(r):
 def one_timestamp(r):
     zone = r.choice(['Z', 'Z', '+11:00', '-05:00', '+05:30', '-00:30', '+15:59', '-15:59', '+16:00', '+00:00', '', '+11', '+1100', '+10:60', 'z'])
     body = spoil(r, r.choice([day_text(r), '2026-12-31', '0001-01-01', '9999-12-31']) + r.choice('TT ') + r.choice([clock_text(r), '09:30:00', '00:00:00', '23:59:59.999999']) + zone)
-    m = re.fullmatch(r'(.{10})[T ](.*?)(?:Z|([+-])(\d\d):(\d\d))', body, re.A)
+    m = re.fullmatch(r'(.{10})T(.*?)(?:Z|([+-])(\d\d):(\d\d))', body, re.A)
     if not m:
         return body, '!'
     day, at = day_of(m[1]), micros_of(m[2])
