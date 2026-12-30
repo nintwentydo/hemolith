@@ -132,9 +132,16 @@ class Maker:
             b = None if r.random() < 0.2 else self.some_key(table)
             back = r.random() < 0.5
             sql = f"select k, v from {table} where k >= ?" + ("" if b is None else " and k < ?") + f" order by k {'desc' if back else 'asc'}"
+            rest = f"{tree} {hexed(a)} {'*' if b is None else hexed(b)} {'back' if back else 'on'}"
+            # The same range again, a part at a time. The answer is the first part, and then everything.
+            most = r.choice([1, 2, r.randrange(1, 60), 1000])
+            first = total
             for key, val in db.execute(sql, (a,) if b is None else (a, b)):
                 total = add(total, key, val)
-            self.say(f"{start}range {tree} {hexed(a)} {'*' if b is None else hexed(b)} {'back' if back else 'on'}", total)
+                if total[0] <= most:
+                    first = total
+            self.say(f"{start}range {rest}", total)
+            self.say(f"{start}parts {rest} {most}", first + total)
 
     def write(self, growing):
         r, db = self.r, self.db

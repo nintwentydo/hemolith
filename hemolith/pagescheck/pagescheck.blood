@@ -128,9 +128,51 @@ priv fn one_write(mut shop: Shop, file: std.os.Fd, lines: Vec<str>, first: u64, 
             let sum = Sum { n: 0, crc: 0 }
             while c.next()? { c.load(mut val)?; sum = add(sum, c.key(), val) }
             out.push_str("${sum.n} ${sum.crc}\n")
+        } else if a[0] == "parts" {
+            parts(s, hemolith.pages.EMPTY, .Some(w), tree, a, mut out)?
         } else { fail std.Malformed { at: at } }
     }
     at
+}
+
+/// Reads a range a part at a time, from the write if there is one, and gives the first part and then all of them together.
+priv fn parts(s: hemolith.pages.Uncached, root: hemolith.pages.Root, w: Option<view hemolith.pages.Write<hemolith.pages.Uncached>>, tree: u64, a: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { hemolith.pages.Error, std.Malformed, std.Overflow } {
+    let from = from_hex(a[2])?
+    let open = a[3] == "*"
+    let to = from_hex(if open { "-" } else { a[3] })?
+    let back = a[4] == "back"
+    let way = if back { hemolith.pages.Direction.Backwards } else { hemolith.pages.Direction.Forwards }
+    let most = std.num.parse_u64(a[5])?
+    let got = hemolith.pages.Entries.new()
+    let val: Vec<u8> = []
+    let first = Sum { n: 0, crc: 0 }
+    let all = Sum { n: 0, crc: 0 }
+    let more = true
+    while more {
+        let end: Option<[u8]> = if open { .None } else { .Some(to.view_of()) }
+        more = match w {
+            .Some(x) => x.part(tree, from, end, way, most, mut got)?,
+            .None => hemolith.pages.part(s, root, from, end, way, most, mut got)?,
+        }
+        let start = all.n == 0
+        for i in 0u64..got.len() {
+            match got.value(i) {
+                .Short { bytes } => { all = add(all, got.key(i), bytes) },
+                .Long { value } => {
+                    match w {
+                        .Some(x) => x.load(value, mut val)?,
+                        .None => hemolith.pages.load(s, value, mut val)?,
+                    }
+                    all = add(all, got.key(i), val)
+                },
+            }
+        }
+        if start { first = all }
+        if got.len() == 0 { break }
+        let last = got.key(got.len() - 1).to_vec()
+        if back { to = last; open = false } else { from = last; from.push(0) }
+    }
+    out.push_str("${first.n} ${first.crc} ${all.n} ${all.crc}\n")
 }
 
 /// Answers a question about a state that's finished.
@@ -155,6 +197,7 @@ priv fn ask(s: hemolith.pages.Uncached, names: hemolith.pages.Root, a: Vec<str>,
                 .Long { value } => { hemolith.pages.load(s, value, mut val)?; sum = add(sum, got.key(i), val) },
             }
         }
+    } else if a[0] == "parts" { parts(s, root, .None, 0, a, mut out)?; return
     } else if a[0] == "count" { out.push_str("${root.entries} ${root.height()}\n"); return }
     out.push_str("${sum.n} ${sum.crc}\n")
 }

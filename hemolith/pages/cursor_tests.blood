@@ -53,6 +53,8 @@ priv fn ranges_match(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.As
             let end: Option<[u8]> = if q.open { .None } else { .Some(q.b.view_of()) }
             let c = w.cursor(5, q.a, end, q.way)?
             range_is(mut c, all.view_of()[q.from..q.to], q.way == .Backwards)?
+            let most = [1u64, 2, 1 + t.below(50), 1000][t.below(4)]
+            parts_are(s, EMPTY, .Some(w), all.view_of()[q.from..q.to], q, most, mut got)?
             w.under(5, q.prefix, mut got)?
             under_is(s, all, q.prefix, got, false)?
         }
@@ -65,10 +67,54 @@ priv fn ranges_match(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.As
             let end: Option<[u8]> = if q.open { .None } else { .Some(q.b.view_of()) }
             let c = Cursor.open(s, root, q.a, end, q.way)
             range_is(mut c, all.view_of()[q.from..q.to], q.way == .Backwards)?
+            let most = [1u64, 2, 1 + t.below(50), 1000][t.below(4)]
+            parts_are(s, root, .None, all.view_of()[q.from..q.to], q, most, mut got)?
             under(s, root, q.prefix, mut got)?
             under_is(s, all, q.prefix, got, true)?
         }
     }
+}
+
+/// Reads a range a part at a time, starting each from the last key of the one before, and compares it with a sorted list. It
+/// reads from the write if there is one, and otherwise from the finished tree.
+priv fn parts_are<S: PageReader + std.Copy>(s: S, root: Root, w: Option<view Write<S>>, all: [Pair], q: Query, most: u64, mut got: Entries) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let back = q.way == .Backwards
+    let from = q.a.clone()
+    let to = q.b.clone()
+    let open = q.open
+    let seen: u64 = 0
+    let val: Vec<u8> = []
+    let more = true
+    while more {
+        let end: Option<[u8]> = if open { .None } else { .Some(to.view_of()) }
+        more = match w {
+            .Some(x) => x.part(5, from, end, q.way, most, mut got)?,
+            .None => part(s, root, from, end, q.way, most, mut got)?,
+        }
+        let left = all.len() - seen
+        // It gives as many as there are, up to `most`, and only says there may be more when it has that many.
+        assert got.len() == std.num.min(most, left)
+        assert more || got.len() == left
+        for i in 0u64..got.len() {
+            let want = all[if back { left - 1 - i } else { seen + i }]
+            assert got.key(i) == want.key.view_of()
+            match got.value(i) {
+                .Short { bytes } => { assert bytes == want.val.view_of() },
+                .Long { value } => {
+                    match w {
+                        .Some(x) => x.load(value, mut val)?,
+                        .None => load(s, value, mut val)?,
+                    }
+                    assert val == want.val
+                },
+            }
+        }
+        seen += got.len()
+        if got.len() == 0 { break }
+        let last = got.key(got.len() - 1).to_vec()
+        if back { to = last; open = false } else { from = last; from.push(0) }
+    }
+    assert seen == all.len()
 }
 
 /// A range from `a` to `b`, and which entries are in it.

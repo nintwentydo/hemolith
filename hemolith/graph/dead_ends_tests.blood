@@ -1,0 +1,362 @@
+/// Graphs where most ways lead nowhere, and rows with more links than fit in a batch.
+namespace hemolith.graph
+
+/// Rows X, Y and B are joined by X→Y→B, which is the only answer. B also leads into a tangle of
+/// `size` rows, each joined to the next by three free links, that comes out only at X. So after
+/// the one answer there are 3 to the power of `size` ways that never get back out.
+priv fn tangle(size: u64) -> Vec<Link> {
+    let (x, y, b) = (1u64, 2u64, 3u64)
+    let links = [
+        Link { link: 1, start: x, end: y },
+        Link { link: 2, start: y, end: b },
+        Link { link: 3, start: b, end: 10 },
+    ]
+    for i in 0..size {
+        for copy in 0..3u64 { links.push(Link { link: 10 + i * 3 + copy, start: 10 + i, end: 11 + i }) }
+    }
+    links.push(Link { link: 9, start: 10 + size, end: x })
+    links
+}
+
+/// The same for a two-way table. The tangle hangs off B by one link, so once a route goes in
+/// there's no way back.
+priv fn two_way_tangle(size: u64) -> Vec<Link> {
+    [l for l in tangle(size) if l.link != 9]
+}
+
+test "a tangle that leads nowhere doesn't use up the work limit" {
+    let limits = Limits { work: 20_000, memory: 1_000_000 }
+    for two_way in [false, true] {
+        let source = SortedLinks.new(if two_way { two_way_tangle(60) } else { tangle(60) }, two_way)
+        let pins: Vec<(Vec<u64>, Vec<u64>)> = [([1], [3]), ([1], [3, 777]), ([1, 777], [3])]
+        for (starts, ends) in pins {
+            let run = run_within(source, .Cheapest, starts, ends, limits)
+            assert run.error is .None
+            assert run.briefs.len() == 1
+        }
+    }
+}
+
+test "a round trip past a tangle doesn't use up the work limit" {
+    let limits = Limits { work: 30_000, memory: 1_000_000 }
+    // A ring of three rows with a tangle hanging off each, at the start, under half way and at it.
+    for cost in [0i64, 1] {
+        let links: Vec<Link> = []
+        for i in 0..4u64 {
+            links.push(Link { link: 1 + i, start: 1 + i, end: 1 + (i + 1) % 4, cost })
+            links.push(Link { link: 5 + i, start: 1 + i, end: 100 * (i + 1) })
+            for j in 0..40u64 {
+                for copy in 0..3u64 {
+                    links.push(Link { link: 1_000 * (i + 1) + j * 3 + copy, start: 100 * (i + 1) + j, end: 101 + 100 * i + j })
+                }
+            }
+        }
+        let run = run_within(SortedLinks.new(links, true), .Cheapest, [1], [1], limits)
+        assert run.error is .None
+        // Each way round.
+        assert run.briefs.len() == 2
+    }
+}
+
+test "a round trip skips a tangle whose only way out is the link it came in by" {
+    // Two ways to the row half way: 1 then 3, and 2 then 4. A tangle joins that row to row 2,
+    // which only link 1 leads to. A trip that comes back over link 1 can't get out that way.
+    let (a, b, half) = (2u64, 3u64, 4u64)
+    let links: Vec<Link> = [
+        Link { link: 1, start: 1, end: a, cost: 1 },
+        Link { link: 2, start: 1, end: b, cost: 1 },
+        Link { link: 3, start: a, end: half, cost: 1 },
+        Link { link: 4, start: b, end: half, cost: 1 },
+        Link { link: 5, start: half, end: 10, cost: 0 },
+        Link { link: 6, start: 50, end: a, cost: 1 },
+    ]
+    for i in 0..40u64 {
+        for copy in 0..3u64 { links.push(Link { link: 10 + i * 3 + copy, start: 10 + i, end: 11 + i, cost: 0 }) }
+    }
+    let walk = Walk.new(.Cheapest, only(1), only(1), Limits { work: 100_000, memory: 1_000_000 })?
+    let source = SortedLinks.new(links, true)
+    provide { Links.Sorted(source) } {
+        assert walk.next()?
+        if walk.answer() is .Some(first) { assert text_of(first) == "1>1 4 2,4,3,1 1,3,4,2,1 4" }
+        // The next ones all go through the tangle from the other end, so there are plenty. Three free
+        // links side by side can also be used forward, back and forward again, which adds two steps.
+        for _ in 0..20 {
+            assert walk.next()?
+            if walk.answer() is .Some(a) { assert a.hops >= 45 && a.hops % 2 == 1 }
+        }
+    }
+}
+
+test "a long route is refused at once when there aren't enough links" {
+    let limits = Limits { work: 1_000, memory: 1_000_000 }
+    let huge: Ask = .Paths { steps: 1_000_000_000_000_000_000 }
+    for two_way in [false, true] {
+        let source = SortedLinks.new(tangle(20), two_way)
+        for is_pinned in [false, true] {
+            let run = run_within(source, huge, [1], if is_pinned { [3] } else { [] }, limits)
+            assert run.error is .None && run.briefs.is_empty()
+        }
+    }
+}
+
+test "a long route can use every link there is, loops included" {
+    // A ring of 17 rows, with a loop at row 5. A route of 18 steps has to use all 18 links, so
+    // counting any of them short would wrongly say there's no route.
+    let links = [Link { link: i + 1, start: i, end: (i + 1) % 17, cost: 0 } for i in 0..17u64]
+    links.push(Link { link: 18, start: 5, end: 5, cost: 0 })
+    let ask: Ask = .Paths { steps: 18 }
+    for ends in [Pin.Any, only(3)] {
+        let one_way = all_of(SortedLinks.new(links, false), ask, only(3), ends.clone())?
+        assert one_way == ["3>3 18 4,5,18,6,7,8,9,10,11,12,13,14,15,16,17,1,2,3 3,4,5,5,6,7,8,9,10,11,12,13,14,15,16,0,1,2,3"]
+        let two_way = all_of(SortedLinks.new(links, true), ask, only(3), ends.clone())?
+        assert two_way == [
+            "3>3 18 3,2,1,17,16,15,14,13,12,11,10,9,8,7,6,18,5,4 3,2,1,0,16,15,14,13,12,11,10,9,8,7,6,5,5,4,3",
+            "3>3 18 4,5,18,6,7,8,9,10,11,12,13,14,15,16,17,1,2,3 3,4,5,5,6,7,8,9,10,11,12,13,14,15,16,0,1,2,3",
+        ]
+    }
+}
+
+/// Row 1 with `width` links to different rows, and each of those joined on to row 2.
+priv fn star(width: u64) -> Vec<Link> {
+    let links: Vec<Link> = []
+    for i in 0..width {
+        links.push(Link { link: 1 + i, start: 1, end: 10 + i, cost: 1 })
+        links.push(Link { link: 100_000 + i, start: 10 + i, end: 2, cost: 1 })
+    }
+    links
+}
+
+test "rows with more links than a batch holds" {
+    // Sizes on both sides of every batch size: 16, 64, 256 and 1,024, and their running totals.
+    for width in [1u64, 15, 16, 17, 63, 64, 65, 79, 80, 81, 256, 336, 337, 1_023, 1_024, 1_025, 1_360, 1_361, 2_048, 2_049] {
+        for two_way in [false, true] {
+            let source = SortedLinks.new(star(width), two_way)
+            let one = first_links(source, .Paths { steps: 1 }, only(1), .Any)?
+            assert one == [i + 1 for i in 0..width]
+            let two = first_links(source, .Paths { steps: 2 }, only(1), only(2))?
+            assert two == [i + 1 for i in 0..width]
+            assert first_links(source, .Shortest, only(1), only(2))? == two
+            assert first_links(source, .Cheapest, only(1), only(2))? == two
+            assert first_links(source, .Cheapest, only(1), .Rows([2, 999_999]))? == two
+            assert first_links(source, .Paths { steps: 2 }, .Any, only(2))?.len() == width
+            assert briefs_of(source, .Reachable, only(1), .Any)?.len() == width + if two_way && width > 1 { 2 } else { 1 }
+            assert briefs_of(source, .Reachable, only(1), only(2))?.len() == 1
+        }
+    }
+}
+
+/// Row 1 has `width` links out and `width` in. Rows 2 to 5 are quiet, and are joined to it by
+/// routes of 1, 2 and 3 steps each way, or not at all.
+priv fn famous(width: u64) -> Vec<Link> {
+    let links: Vec<Link> = []
+    let add = [(1u64, 2u64), (2, 1), (1, 10), (10, 3), (3, 11), (11, 1), (1, 20), (20, 21), (21, 4), (4, 22), (22, 23), (23, 1), (5, 30), (31, 5)]
+    for (start, end) in add { links.push(Link { link: 1_000_000 + links.len(), start, end, cost: 1 }) }
+    // Row 4 has a few links that lead nowhere much, so more than one row is waiting after a step.
+    for i in 0..5u64 {
+        links.push(Link { link: 2_000_000 + i, start: 4, end: 40 + i, cost: 1 })
+        links.push(Link { link: 3_000_000 + i, start: 50 + i, end: 4, cost: 1 })
+    }
+    // Row 6 has a middling number, one of them to row 1.
+    for i in 0..20u64 { links.push(Link { link: 4_000_000 + i, start: 6, end: if i == 0 { 1 } else { 60 + i }, cost: 1 }) }
+    for i in 0..width {
+        links.push(Link { link: i, start: 1, end: 1_000 + i, cost: 1 })
+        links.push(Link { link: 500_000 + i, start: 100_000 + i, end: 1, cost: 1 })
+    }
+    links
+}
+
+test "a busy row at one end of a pair isn't read when the other end is quiet" {
+    let width: u64 = 50_000
+    for two_way in [false, true] {
+        let source = SortedLinks.new(famous(width), two_way)
+        // A link that can be followed both ways counts at both of its ends.
+        let busy = if two_way { width * 2 } else { width }
+        for (quiet, steps) in [(2u64, 1u64), (3, 2), (4, 3), (5, 2)] {
+            for ask in [Ask.Paths { steps }, .Reachable, .Shortest, .Cheapest] {
+                for (start, end) in [(1u64, quiet), (quiet, 1)] {
+                    let run = run_within(source, ask, [start], [end], PLENTY)
+                    assert run.error is .None
+                    assert run.briefs.len() == if quiet == 5 { 0 } else if two_way && ask is .Paths { .. } | .Shortest | .Cheapest { 2 } else { 1 }
+                    let work = PLENTY.work - run.left.work
+                    // `Cheapest` has to look for free links that lead away from the busy row and
+                    // back to it, because they'd make more routes that tie. So once there's a
+                    // route, it reads the busy row's links one time.
+                    let most = if ask == .Cheapest && quiet != 5 { busy * 21 / 20 } else { busy / 250 }
+                    assert work <= most
+                }
+            }
+        }
+        // The same goes for a few quiet rows at once.
+        let run = run_within(source, .Paths { steps: 2 }, [1], [3, 5, 12], PLENTY)
+        assert run.error is .None && run.briefs.len() == if two_way { 2 } else { 1 }
+        assert PLENTY.work - run.left.work <= 500
+        // Row 0 has no links, but row 1 waits beside it. So the far side isn't the quiet one.
+        let beside = run_within(source, .Paths { steps: 1 }, [6], [0, 1], PLENTY)
+        assert beside.error is .None && beside.briefs.len() == 1
+        assert PLENTY.work - beside.left.work <= busy / 250
+    }
+}
+
+test "a link straight between two busy rows is found without reading either row" {
+    // How many of each row's links come before the one that joins them. Batches end after 16, 80
+    // and 336.
+    for (in_first, in_second) in [(0u64, 0u64), (0, 9_000), (9_000, 0), (15, 15), (16, 16), (17, 9_000), (9_000, 17), (80, 80), (300, 300), (9_000, 300), (300, 9_000)] {
+        for (first, second) in [(1u64, 2u64), (2, 1)] {
+            let links: Vec<Link> = [Link { link: 1_000_000, start: first, end: second, cost: 1 }]
+            for i in 0..10_000u64 {
+                links.push(Link { link: if i < in_first { i } else { 2_000_000 + i }, start: first, end: 100_000 + i, cost: 1 })
+                links.push(Link { link: if i < in_second { 500_000 + i } else { 3_000_000 + i }, start: 200_000 + i, end: second, cost: 1 })
+            }
+            for two_way in [false, true] {
+                let source = SortedLinks.new(links, two_way)
+                for (start, end) in [(first, second), (second, first)] {
+                    let run = run_within(source, .Reachable, [start], [end], PLENTY)
+                    assert run.error is .None
+                    assert run.briefs == matching(briefs_of(source, .Reachable, only(start), .Any)?, [start], [end])
+                    // Each round reads four times as many as the last, at both ends.
+                    if two_way || start == first { assert run.briefs.len() == 1 }
+                    assert PLENTY.work - run.left.work <= 8 * std.num.min(in_first, in_second) + 50
+                }
+            }
+        }
+    }
+}
+
+/// Row 1 has `width` links each way. Row 50 is on its own, row 60 has a short tail each way, and
+/// row 70 is on a ring of 10. Row 1 is on a ring of 20 with rows 80 to 98. Rows 120 to 140 are a
+/// chain, with nothing before it or after it.
+priv fn rings(width: u64) -> Vec<Link> {
+    let links: Vec<Link> = []
+    let add = [(60u64, 61u64), (61, 62), (63, 60)]
+    for (start, end) in add { links.push(Link { link: 1_000_000 + links.len(), start, end, cost: 1 }) }
+    for i in 0..10u64 { links.push(Link { link: 1_000_100 + i, start: 70 + i, end: 70 + (i + 1) % 10, cost: 1 }) }
+    for i in 0..20u64 {
+        links.push(Link { link: 1_000_200 + i, start: if i == 0 { 1 } else { 79 + i }, end: if i == 19 { 1 } else { 80 + i }, cost: 1 })
+    }
+    for i in 0..20u64 { links.push(Link { link: 1_000_300 + i, start: 120 + i, end: 121 + i, cost: 1 }) }
+    for i in 0..width {
+        links.push(Link { link: i, start: 1, end: 200_000 + i, cost: 1 })
+        links.push(Link { link: 500_000 + i, start: 400_000 + i, end: 1, cost: 1 })
+    }
+    links
+}
+
+test "a long route is ruled out from whichever end reaches only a few links" {
+    let (busy, smaller) = (rings(50_000), rings(40))
+    for two_way in [false, true] {
+        let source = SortedLinks.new(busy, two_way)
+        for quiet in [50u64, 60, 70] {
+            for (start, end) in [(1u64, quiet), (quiet, 1)] {
+                for steps in [17u64, 100, 50_000] {
+                    let run = run_within(source, .Paths { steps }, [start], [end], PLENTY)
+                    assert run.error is .None && run.briefs.is_empty()
+                    assert PLENTY.work - run.left.work <= 100
+                }
+            }
+        }
+        // Routes that do exist are still found.
+        source = SortedLinks.new(smaller, two_way)
+        for (start, end) in [(1u64, 96u64), (96, 1), (1, 82), (82, 1), (1, 1), (85, 82), (120, 140), (140, 120), (121, 138)] {
+            for steps in [17u64, 20] {
+                let whole = briefs_of(source, .Paths { steps }, only(start), .Any)?
+                assert briefs_of(source, .Paths { steps }, only(start), only(end))? == matching(whole, [start], [end])
+            }
+        }
+        assert briefs_of(source, .Paths { steps: 17 }, only(1), only(96))?.len() == 1
+        assert briefs_of(source, .Paths { steps: 20 }, only(120), only(140))?.len() == 1
+        assert briefs_of(source, .Paths { steps: 20 }, only(140), only(120))?.len() == if two_way { 1 } else { 0 }
+        assert briefs_of(source, .Paths { steps: 20 }, only(1), only(1))?.len() == if two_way { 2 } else { 1 }
+    }
+}
+
+test "a long route is found however its ends are pinned" {
+    // Row 50 has no links. The chain is the only way to row 140.
+    for two_way in [false, true] {
+        let source = SortedLinks.new(rings(40), two_way)
+        for steps in [17u64, 20] {
+            let first = 140 - steps
+            let wanted = briefs_of(source, .Paths { steps }, only(first), .Any)?
+            assert wanted.len() == 1 && wanted[0].end == 140
+            // An empty list here means any row.
+            let start_pins: Vec<Vec<u64>> = [[], [first], [50, first]]
+            let end_pins: Vec<Vec<u64>> = [[], [140], [50, 140]]
+            for starts in start_pins {
+                for ends in end_pins {
+                    if starts.is_empty() && ends.is_empty() { continue }
+                    let run = run_within(source, .Paths { steps }, starts, ends, PLENTY)
+                    assert run.error is .None && run.briefs == wanted
+                }
+            }
+        }
+    }
+}
+
+test "a long route is ruled out even if the quieter row has a big graph behind it" {
+    // Row 1 has 60 links and is on a ring of 30. Row 9,000 has two links, and 60,000 beyond them.
+    let links: Vec<Link> = []
+    for i in 0..30u64 {
+        links.push(Link { link: links.len(), start: 1 + i, end: 1 + (i + 1) % 30, cost: 1 })
+        links.push(Link { link: links.len(), start: 1, end: 500 + i, cost: 1 })
+        links.push(Link { link: links.len(), start: 600 + i, end: 1, cost: 1 })
+    }
+    for i in 0..60_000u64 { links.push(Link { link: links.len(), start: 10_000 + i, end: 10_000 + (i + 1) % 60_000, cost: 1 }) }
+    links.push(Link { link: links.len(), start: 10_000, end: 9_000, cost: 1 })
+    links.push(Link { link: links.len(), start: 9_000, end: 10_000, cost: 1 })
+    for two_way in [false, true] {
+        let source = SortedLinks.new(links, two_way)
+        for (start, end) in [(1u64, 9_000u64), (9_000, 1)] {
+            let run = run_within(source, .Paths { steps: 50_000 }, [start], [end], PLENTY)
+            assert run.error is .None && run.briefs.is_empty()
+            // Row 1 can reach 120 links. A two-way table reads each one twice.
+            assert PLENTY.work - run.left.work <= 120 * if two_way { 16 } else { 8 }
+        }
+    }
+}
+
+test "the quieter end can't change an answer" (seed: u64) {
+    // One end of each pair has far more links than the other.
+    for two_way in [false, true] {
+        let d = Dice { state: seed + 300 + if two_way { 50 } else { 0 } }
+        let links = random_links(mut d, 30, 45, false, 8)
+        let rows = rows_of(links)
+        let hub = rows[roll(mut d, rows.len())]
+        for i in 0..150u64 {
+            let leaf = 900_000_000 + i
+            links.push(Link { link: 100_000 + i, start: if i % 2 == 0 { hub } else { leaf }, end: if i % 2 == 0 { leaf } else { hub }, cost: (i % 5).to_i64() })
+        }
+        let source = SortedLinks.new(links, two_way)
+        for ask in [Ask.Paths { steps: 1 }, .Paths { steps: 2 }, .Paths { steps: 3 }, .Reachable, .Shortest, .Cheapest] {
+            // With only one side pinned there are no two ends to pick from.
+            let from_hub = briefs_of(source, ask, only(hub), .Any)?
+            for row in rows {
+                let into_hub = briefs_of(source, ask, only(row), .Any)?
+                assert briefs_of(source, ask, only(hub), only(row))? == matching(from_hub, [hub], [row])
+                assert briefs_of(source, ask, only(row), only(hub))? == matching(into_hub, [row], [hub])
+            }
+        }
+    }
+}
+
+/// The first link of each answer.
+priv fn first_links(source: SortedLinks, ask: Ask, move starts: Pin, move ends: Pin) -> Vec<u64> fails { Error } {
+    let walk = Walk.new(ask, move starts, move ends, PLENTY)?
+    let found: Vec<u64> = []
+    provide { Links.Sorted(source) } {
+        while walk.next()? {
+            let .Some(a) = walk.answer() else { break }
+            found.push(a.links[0])
+        }
+    }
+    found
+}
+
+test "the first few answers from a busy row cost only a few links" {
+    let source = SortedLinks.new(star(50_000), false)
+    for ask in [Ask.Paths { steps: 1 }, .Paths { steps: 2 }, .Reachable] {
+        let walk = Walk.new(ask, only(1), .Any, PLENTY)?
+        provide { Links.Sorted(source) } {
+            for _ in 0..10 { assert walk.next()? }
+        }
+        assert PLENTY.work - walk.left().work < 60
+    }
+}

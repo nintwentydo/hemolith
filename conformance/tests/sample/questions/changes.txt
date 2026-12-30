@@ -1,0 +1,47 @@
+data: parcels
+
+=== A negative cost is refused
+why: The table says cost >= 0.
+--- ask
+update Parcel set cost = -1 where number = 1
+--- refuse check_failed
+mentions cost
+
+=== One change and a total
+why: Parcel 1 goes from 500 to 800, so A's parcels cost 800 + 500 + 0 = 1,300.
+--- ask
+update one Parcel set cost = 800 where exists(scans where number = 10);
+select sum(cost) as sent from Parcel where origin.name = 'A'
+--- answer
+{"sent": "int"}
+[1300]
+--- changed 1
+--- after
+~ p1 {"cost": 800}
+
+=== Scans block a delete
+why: Scans 10 and 11 point at parcel 1.
+--- ask
+delete from Parcel where number = 1
+--- refuse delete_blocked
+blocked by Scan.parcel 2
+
+=== Add one, then take away another
+why: Parcel 5 is new. Parcel 2 has no scans, so nothing blocks it.
+--- ask
+insert into Parcel set number = 5, origin = one(Depot where name = 'C'), destination = one(Depot where name = 'A'), cost = 90
+--- changed 1
+--- after
++ Parcel {"number": 5, "origin": "@C", "destination": "@A", "cost": 90, "weight": null}
+--- ask
+delete from Parcel where number = 2
+--- changed 1
+--- after
+- p2
+
+=== A failure undoes the first step
+why: There is no parcel 999, so the second step fails and parcel 1 keeps its cost.
+--- ask
+update one Parcel set cost = 800 where number = 1;
+update one Parcel set cost = 900 where number = 999
+--- refuse not_one

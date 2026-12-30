@@ -1,0 +1,369 @@
+"""Plants one mistake at a time in a copy of the reference, and shows which questions notice.
+
+python3 conformance/mutants.py                    fails if a mistake gets past every question
+python3 conformance/mutants.py --with-generator   gives those mistakes to generate.py as well
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path[0] = str(Path(__file__).resolve().parents[1])
+
+from conformance.reader import Reader  # noqa: E402
+from conformance.run import HERE, ask_all  # noqa: E402
+from conformance.targets import Program  # noqa: E402
+
+# (what the mistake is, the file, the exact text, what replaces it)
+MISTAKES = [
+    # Reading the text
+    ("or binds tighter than and", "text.py", 'self.logic("or", lambda: self.logic("and", self.negation))',
+     'self.logic("and", lambda: self.logic("or", self.negation))'),
+    ("+ and * are worked out left to right", "text.py", 'self.arithmetic(("+", "-"), lambda: self.arithmetic(("*", "/"), self.signed))',
+     'self.arithmetic(("+", "-", "*", "/"), self.signed)'),
+    ("comparisons can be chained", "text.py", '            if found:\n                self.fail("Comparisons',
+     '            if False:\n                self.fail("Comparisons'),
+    ("the smallest int can't be written", "text.py", "self.now.at == at + 1:", "self.now.at == at + 99:"),
+    ("a doubled quote stays doubled", "text.py", 'Literal(token.at, token.end, "text", token.text[1:-1].replace("\'\'", "\'"))',
+     'Literal(token.at, token.end, "text", token.text[1:-1])'),
+    ("function names need lower case", "text.py", "function, how, args, small = name.word,", "function, how, args, small = name.text,"),
+    ("index can name a field", "text.py", "check index between", "check between"),
+    ("nesting goes to 150 levels", "text.py", "MOST_LEVELS = 100", "MOST_LEVELS = 150"),
+    ("a missing where is only a syntax error", "text.py", 'if self.now.kind == "end" or self.now.word == ";":\n            raise Refused("needs_where"',
+     'if False:\n            raise Refused("needs_where"'),
+    ("a dotted heading keeps its dots", "text.py", "isinstance(value, (Name, Dot)) and last.kind", "isinstance(value, Name) and last.kind"),
+    ("a heading loses its spacing", "text.py", "self.text[self.tokens[first].at:last.end]",
+     '" ".join(self.text[self.tokens[first].at:last.end].split())'),
+    ("desc does nothing", "text.py", 'down = self.eat("desc")', 'down = self.eat("desc") and False'),
+    ("== means =", "text.py", 'self.fail(HINTS["=="])', "self.take()"),
+    ("exists takes a limit", "text.py", 'if function == "list":\n            return Small', 'if True:\n            return Small'),
+    # Values
+    ("an int stops one short of its least", "values.py", "INT_LEAST, INT_MOST = -(2**63),", "INT_LEAST, INT_MOST = -(2**63) + 1,"),
+    ("an int goes one past its most", "values.py", "-(2**63), 2**63 - 1", "-(2**63), 2**63"),
+    ("a decimal is half the size", "values.py", "DECIMAL_SIZE = 2**96", "DECIMAL_SIZE = 2**95"),
+    ("a big int is sent as a number", "values.py", "value if abs(value) <= SAFE_INT else str(value)", "value"),
+    ("2^53 is sent as a number", "values.py", "SAFE_INT = 2**53 - 1", "SAFE_INT = 2**53"),
+    ("a decimal is cut to fit its field", "values.py", "return scaled.denominator == 1 and abs(scaled) < DECIMAL_SIZE",
+     "return abs(scaled) < DECIMAL_SIZE"),
+    ("a division keeps its last zeros", "values.py", "places = places_needed(value)\n    whole", "places = max(2, places_needed(value))\n    whole"),
+    ("a time zone is added, not taken away", "values.py", 'moment - ahead if found[3] == "+" else moment + ahead',
+     'moment + ahead if found[3] == "+" else moment - ahead'),
+    ("a time zone is ignored", "values.py", "    if found[3]:\n", "    if False:\n"),
+    ("a time keeps its last zeros", "values.py", '.rstrip("0") if value.microsecond', ' if value.microsecond'),
+    ("a time zone can be 25 hours", "values.py", "if hours > 23 or", "if hours > 25 or"),
+    ("a time keeps up to 9 digits and cuts them to 6", "values.py", r"(\d{1,6}))?", r"(\d{1,6})\d{0,3})?"),
+    ("-0.0 gets out", "values.py", "return value + 0.0\n", "return value\n"),
+    ("enums sort by their text", "values.py", "Choice(type.choices.index(text), text)", "Choice(0, text)"),
+    ("an ID keeps its capitals", "values.py", "return text.lower() if re.fullmatch(form", "return text if re.fullmatch(form"),
+    ("any UUID will do", "values.py", "[0-9a-f]{4}-7[0-9a-f]{3}-", "[0-9a-f]{4}-[0-9a-f]{4}-"),
+    ("JSON can be a bare null", "values.py", "if value is None:\n            raise Refused(\"bad_value\", \"A JSON field",
+     "if False:\n            raise Refused(\"bad_value\", \"A JSON field"),
+    ("JSON keeps the last of two equal names", "values.py", "return found if len(found) == len(pairs) else", "return found if True else"),
+    ("JSON rounds a long number", "values.py", "return value if same else", "return value if math.isfinite(value) else"),
+    # Tables
+    ("a two-way link can have one unique end", "schema.py", "& set(names)) == 1:", "& set(names)) == 9:"),
+    ("a required reference can be cleared", "schema.py", 'if f.on_delete == "set null" and not f.optional:', "if False:"),
+    ("an end can be optional", "schema.py", 'f.type.name != "row" or f.optional or len', 'f.type.name != "row" or len'),
+    ("a two-way link can join two tables", "schema.py", "if ends.both_ways and a != b:", "if False:"),
+    ("unique beside a field does nothing", "schema.py", "            if f.unique:\n", "            if False:\n"),
+    ("a way back can hide a field", "schema.py", 'name == "id" or name in table.fields or name in table.ways', "name in table.ways"),
+    ("JSON can be unique", "schema.py", 'if type.name not in SORTABLE | {"row"}:', "if False:"),
+    # Names and types
+    ("an outer alias beats an own field", "check.py", "if scope.row and tree.name in self.names(scope.row, scope.fields):\n            return",
+     "if scope.row and tree.name in self.names(scope.row, scope.fields) and not (scope.outer and scope.outer.alias == tree.name):\n            return"),
+    ("a field beats a heading in order by", "check.py", "if headings and scope.headings and tree.name in scope.headings[0]:",
+     "if headings and scope.headings and tree.name in scope.headings[0] and self.find(tree, scope) is None:"),
+    ("a heading only counts on its own in order by", "check.py", 'self.sortable(self.expression(tree, scope), "order by")',
+     'self.sortable(self.expression(tree, scope if isinstance(tree, t.Name) else replace(scope, headings=None)), "order by")'),
+    ("two headings can be the same", "check.py", "if c.heading in headings:", "if False:"),
+    ("statements are checked one at a time", "check.py", "plans = [self.statement(s) for s in statements]", "plans = (self.statement(s) for s in statements)"),
+    ("a total can follow a dot", "check.py", "if not tree.how and self.dotted(arg, level):", "if False:"),
+    ("sum(all …) is refused through a dot", "check.py", "if not tree.how and self.dotted(arg, level):", "if self.dotted(arg, level):"),
+    ("a row can be counted without distinct", "check.py", 'elif arg.type.name == "row":\n                raise Refused("count_row"',
+     'elif False:\n                raise Refused("count_row"'),
+    ("sum(distinct …) is allowed", "check.py", 'if tree.how == "distinct" and tree.name in ("sum", "avg"):', "if False:"),
+    ("a field can be compared with itself", "check.py", "if isinstance(left, (Get, Row)) and left == right:", "if False:"),
+    ("a written null can be a condition", "check.py", "if isinstance(node, Value) and node.type == NULL and not node.soft:", "if False:"),
+    ("= null is allowed", "check.py", 'if isinstance(side, t.Literal) and side.kind == "null":', "if False:"),
+    ("a column can vary in a group", "check.py", "            for node in every:\n                self.fixed(node, group)", "            pass"),
+    ("a group key can't start a longer sum", "check.py", "for n in range(len(node.rest) - 1, 0, -1):", "for n in ():"),
+    ("a grouped expression can't be selected", "check.py", "if node in group or isinstance(node, (Total, Heading)):",
+     "if node in group and isinstance(node, Get) or isinstance(node, (Total, Heading)):"),
+    ("having works with no group", "check.py", "if having and not total:", "if False:"),
+    ("distinct can be sorted by anything", "check.py", "        if s.distinct:\n            self.selected_only(order, columns)", "        pass"),
+    ("a list(distinct …) can be sorted by anything", "check.py", "            if tree.how:\n                self.selected_only(order, args)", "            pass"),
+    ("a constant can sort", "check.py", 'if self.constant(node):\n            raise Refused("bad_sort", f"{node.said!r} is the same for every row, so it can\'t sort',
+     'if False:\n            raise Refused("bad_sort", f"{node.said!r} is the same for every row, so it can\'t sort'),
+    ("a route can have no steps", "check.py", "if value is None or value < least:", "if value is None or value < 0:"),
+    ("an optional cost is fine", "check.py", "if f.type != INT or f.optional or not any(", "if f.type != INT or not any("),
+    ("a cost needs no check", "check.py", "not any(self.keeps_positive(c, f.name) for c, _ in table.checks)", "False"),
+    ("a cost can be -1", "check.py", 'sign == ">" and right.value >= -1', 'sign == ">" and right.value >= -2'),
+    ("* keeps the larger number of places", "check.py", 'places = sum(p) if sign == "*" else max(p)', "places = max(p)"),
+    ("+ keeps the smaller number of places", "check.py", 'places = sum(p) if sign == "*" else max(p)', 'places = sum(p) if sign == "*" else min(p)'),
+    ("floats mix with exact numbers", "check.py", "if {a, b} <= {FLOAT, NULL}:", "if True:"),
+    ("quoted text can be a number", "check.py", 'if soft == "param" and kind in ("int", "decimal"):', 'if kind in ("int", "decimal"):'),
+    ("a text parameter can't be a number", "check.py", 'if soft == "param" and kind in ("int", "decimal"):', "if False:"),
+    ("a stored end of a two-way link can be read", "check.py", "in (ends.a, ends.b) and not scope.rule:", "in (ends.a, ends.b) and False:"),
+    ("rows of different tables can be compared", "check.py", "return bool(set(a.tables) & set(b.tables))", "return True"),
+    ("enums with different choices can be compared", "check.py", 'return a.name != "enum" or a.choices == b.choices', "return True"),
+    ("an alias further out can be used again", "check.py", "if around.alias == alias:", "if False:"),
+    ("a route can go on into another table", "check.py", "if start != end and steps != 1:", "if False:"),
+    # Conditions
+    ("comparing a missing value is false", "evaluate.py", "if a is None or b is None:\n        return None\n    match sign:",
+     "if a is None or b is None:\n        return False\n    match sign:"),
+    ("not of a missing value is true", "evaluate.py", "return None if value is None else not value", "return not value"),
+    ("and/or treat missing as false", "evaluate.py", "            if value is None:\n                result = None", "            if value is None:\n                result = False"),
+    ("and/or work from the right", "evaluate.py", "for part in node.parts:", "for part in reversed(node.parts):"),
+    ("where keeps rows that aren't certain", "evaluate.py", "self.value(plan.where, f) is True", "self.value(plan.where, f) is not False"),
+    ("a small table's where keeps rows that aren't certain", "evaluate.py", "self.value(node.where, f) is True", "self.value(node.where, f) is not False"),
+    ("having keeps groups that aren't certain", "evaluate.py", "self.value(plan.having, f) is True", "self.value(plan.having, f) is not False"),
+    ("a one(…) is only looked up when it's needed", "evaluate.py", 'if isinstance(n, Local) and n.function == "one" and not outer_levels(n):', "if False:"),
+    ("one(…) takes the first of several", "evaluate.py", "if len(frames) != 1:", "if not frames:"),
+    # Totals
+    ("a sum of no rows is missing", "evaluate.py", 'if function == "sum" and not values:', "if False:"),
+    ("a sum of only missing values is 0", "evaluate.py", "if not known:\n        return None", 'if not known:\n        return 0 if function == "sum" else None'),
+    ("count includes missing values", "evaluate.py", 'if function == "count":\n        return len(known)', 'if function == "count":\n        return len(values)'),
+    ("count(distinct …) counts repeats", "evaluate.py", "known = list(dict.fromkeys(known))", "pass"),
+    ("avg divides by every row", "evaluate.py", "whole /= len(known)", "whole /= len(values)"),
+    ("a sum has to fit on the way", "evaluate.py", "whole = sum(map(Fraction, known))",
+     "whole = Fraction(0)\n    for v in known:\n        whole = exact(whole + v, type, at) if type == INT else whole + Fraction(v)"),
+    ("a total of floats is rounded at every step", "evaluate.py", "return to_float(whole, at)\n", 'if function == "avg":\n            return to_float(whole, at)\n        rough = 0.0\n        for v in known:\n            rough += v\n        return rough\n'),
+    ("a total of no rows gives no row", "evaluate.py", "if not plan.group:", "if not plan.group and frames:"),
+    ("rows with a missing key are apart", "evaluate.py", "tuple(self.value(k, f) for k in plan.group)",
+     "tuple(id(f) if (v := self.value(k, f)) is None else v for k in plan.group)"),
+    ("columns are worked out before having", "evaluate.py",
+     "        if plan.having:\n            frames = [f for f in frames if self.value(plan.having, f) is True]\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
+     "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]\n        if plan.having:\n            frames = [f for f in frames if self.value(plan.having, f) is True]"),
+    # Order, limits and lists
+    ("missing values come first", "evaluate.py", "return 1 if a is None else -1", "return -1 if a is None else 1"),
+    ("desc puts missing values first", "evaluate.py", "return 1 if a is None else -1", "return (1 if a is None else -1) * (-1 if down else 1)"),
+    ("only the first sort key counts", "evaluate.py", "zip(values[i], values[j], keys):", "zip(values[i], values[j], keys[:1]):"),
+    ("limit counts from the start, not from offset", "evaluate.py", "None if limit is None else offset + limit", "limit"),
+    ("offset does nothing", "evaluate.py", "- max(at, offset)", "- at"),
+    ("limit stops columns being worked out", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
+     "        if plan.limit is not None and not plan.order and not plan.distinct:\n            frames = frames[:plan.offset + plan.limit]\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
+    ("distinct keeps every missing value", "evaluate.py", "seen.setdefault(tuple(f.out), f)", "seen.setdefault(tuple(f.out) if None not in f.out else id(f), f)"),
+    ("select distinct keeps repeats", "evaluate.py", "if plan.distinct:", "if False:"),
+    ("list(distinct …) keeps repeats", "evaluate.py", "        if node.how:\n            frames = self.different(frames)", "        pass"),
+    ("list(distinct …) keeps every missing value", "evaluate.py", "        if node.how:\n            frames = self.different(frames)",
+     "        if node.how:\n            frames = self.different([f for f in frames if None not in f.out]) + [f for f in frames if None in f.out]"),
+    ("a list ignores its limit", "evaluate.py", "return cut(groups, node.limit, node.offset)", "return cut(groups, None, node.offset)"),
+    ("a list of one value isn't a list", "evaluate.py", "return [show(v, type.items[0]) for v in value.first()]",
+     "return [show(v, type.items[0]) for v in value.first()] if len(value.first()) != 1 else show(value.first()[0], type.items[0])"),
+    # Graph sources
+    ("a link can be used again", "evaluate.py", "if link in edges:", "if link in edges[-1:]:"),
+    ("a route can't come back to a place", "evaluate.py", "if link in edges:", "if link in edges or end in nodes:"),
+    ("a two-way link only goes one way", "evaluate.py", "if ends.both_ways and a != b:", "if False:"),
+    ("a two-way loop is two steps", "evaluate.py", "if ends.both_ways and a != b:", "if ends.both_ways:"),
+    ("friends only looks one way", "evaluate.py", "if base in (a, b):", "if base == a:"),
+    ("one route wins a tie", "evaluate.py", "if size == best[pair][0]:", "if size == best[pair][0] and not best[pair][1]:"),
+    ("cheapest counts steps", "evaluate.py", "if source.cost:", "if False:"),
+    ("nowhere can reach itself", "evaluate.py", "                size = len(edges)\n", "                if nodes[-1] == start:\n                    continue\n                size = len(edges)\n"),
+    ("a dearer route can overflow", "evaluate.py", "                if pair not in best or size", "                exact(size, INT, source.at)\n                if pair not in best or size"),
+    ("the least total can pass the end of int", "evaluate.py", "            exact(size, INT, source.at)", "            pass"),
+    ("edges come in reverse", "evaluate.py", '"nodes": nodes, "edges": edges,', '"nodes": nodes, "edges": edges[::-1],'),
+    ("too much work gives part of the answer", "evaluate.py", "                self.spend()\n                if link in edges:",
+     "                if self.left < 1:\n                    return\n                self.spend()\n                if link in edges:"),
+    # Changes
+    ("a failure keeps what was done", "database.py", "state = self.state.copy()\n        plans", "state = self.state\n        plans"),
+    ("a failure keeps its IDs used", "database.py", "{t: set(ids) for t, ids in self.used.items()}", "self.used"),
+    ("a failure keeps its table names", "database.py", "State(self.schema.copy(),", "State(self.schema,"),
+    ("an ID can be used again", "database.py", "self.state.used[table.name].add(id)", "pass"),
+    ("an update sees its own changes", "database.py",
+     "            new = [{name: self.evaluator.value(n, Frame({0: r})) for name, n in plan.sets} for r in rows]\n            for r, values in zip(rows, new):\n                self.state.rows[r.table][r.id].update(values)",
+     "            for r in rows:\n                for name, n in plan.sets:\n                    self.state.rows[r.table][r.id][name] = self.evaluator.value(n, Frame({0: r}))"),
+    ("an update sees the rows before it", "database.py",
+     "            new = [{name: self.evaluator.value(n, Frame({0: r})) for name, n in plan.sets} for r in rows]\n            for r, values in zip(rows, new):\n                self.state.rows[r.table][r.id].update(values)",
+     "            for r in rows:\n                self.state.rows[r.table][r.id].update({name: self.evaluator.value(n, Frame({0: r})) for name, n in plan.sets})"),
+    ("update one takes several", "database.py", "if plan.one and len(rows) != 1:", "if plan.one and not rows:"),
+    ("update one takes none", "database.py", "if plan.one and len(rows) != 1:", "if plan.one and len(rows) > 1:"),
+    ("cascade does nothing", "database.py", 'if f.on_delete == "cascade":', "if False:"),
+    ("cascade stops after one step", "database.py", 'if f.on_delete == "cascade":', 'if f.on_delete == "cascade" and row in rows:'),
+    ("cascade skips a reference to several tables", "database.py", 'if f.on_delete == "cascade":', 'if f.on_delete == "cascade" and len(f.type.tables) == 1:'),
+    ("set null skips a reference to several tables", "database.py", 'if f.on_delete == "set null":', 'if f.on_delete == "set null" and len(f.type.tables) == 1:'),
+    ("set null does nothing", "database.py", 'if f.on_delete == "set null":', "if False:"),
+    ("set null can break a check", "database.py", "for r in cleared:\n            self.check_row(r)", "pass"),
+    ("a delete is blocked straight away", "database.py", "            self.delete(rows)\n", "            self.delete(rows)\n            self.finish()\n"),
+    ("an update has to be unique straight away", "database.py", "            for r in rows:\n                self.check_row(r)", "            for r in rows:\n                self.check_row(r)\n            self.finish()"),
+    ("a check fails on a missing value", "database.py", "Frame({0: ref})) is False:", "Frame({0: ref})) is not True:"),
+    ("checks do nothing", "database.py", "Frame({0: ref})) is False:", "Frame({0: ref})) == 5:"),
+    ("a required field can be missing", "database.py", "if row[f.name] is None and not f.optional:", "if False:"),
+    ("missing values clash", "database.py", "if None in values:", "if all(v is None for v in values):"),
+    ("a two-way pair can be saved both ways round", "database.py", "            if both:\n", "            if False:\n"),
+    ("changed counts rows a cascade removed", "database.py", "        return len(rows)\n", '        return len(rows) if plan.action != "delete" else len(self.gone)\n'),
+    ("changed only counts the last statement", "database.py", "changed += work.change(plan)", "changed = work.change(plan)"),
+    ("an earlier select's rows come back", "database.py", "            answer = None\n            if isinstance", "            if isinstance"),
+    ("set id = null makes an ID", "database.py", 'if "id" in given and given["id"] is None:', "if False:"),
+    ("a starting value is ignored", "database.py", "is NOW else f.default for", "is NOW else None for"),
+    ("a starting value beats a written null", "database.py", "{**row, **given}", "{**row, **{n: v for n, v in given.items() if v is not None}}"),
+    ("a reference can point at nothing", "database.py", "        if missing:\n", "        if False:\n"),
+    ("a refusal counts one blocker", "database.py", "count += 1", "count = 1"),
+    # Found by reviews, or by planting more like them
+    ('a minus takes the whole sum after it', 'text.py', '        value = self.signed()\n',
+     '        value = self.sum()\n'),
+    ("a whole number takes a decimal's places away", 'check.py', 'places = sum(p) if sign == "*" else max(p)',
+     'places = sum(p) if sign == "*" else 0 if 0 in p else max(p)'),
+    ('decimals compare as text', 'evaluate.py', '            return a < b\n        case "<="',
+     '            return str(float(a)) < str(float(b)) if isinstance(a, Fraction) else a < b\n        case "<="'),
+    ('decimals sort as text', 'evaluate.py', 'return (1 if a > b else -1) * (-1 if down else 1)',
+     'return (1 if (str(float(a)) > str(float(b)) if isinstance(a, Fraction) else a > b) else -1) * (-1 if down else 1)'),
+    ('short bytes come before long ones', 'evaluate.py', '            return a < b\n        case "<="',
+     '            return (len(a), a) < (len(b), b) if isinstance(a, bytes) else a < b\n        case "<="'),
+    ('count(friends) counts each friend once', 'evaluate.py', 'return len(set(found) if node.how else found)',
+     'return len(set(found) if node.how or isinstance(node.source, Back) and not node.source.field else found)'),
+    ("having isn't asked about a total of no rows", 'evaluate.py', '        if plan.having:\n',
+     '        if plan.having and (plan.group or frames[0].group):\n'),
+    ('offset can be negative', 'check.py', 'self.whole(tree.offset, "offset", 0)',
+     'self.whole(tree.offset, "offset", -2**63)'),
+    ('an ID is used up in every table', 'database.py', 'if id in self.state.used[table.name]:',
+     'if any(id in used for used in self.state.used.values()):'),
+    ('an insert has to be unique straight away', 'database.py', '        self.check_row(Ref(table.name, id))\n',
+     '        self.check_row(Ref(table.name, id))\n        self.finish()\n'),
+    ('floats that are close are equal', 'evaluate.py', '        case "=":\n            return a == b',
+     '        case "=":\n            return round(a, 9) == round(b, 9) if isinstance(a, float) else a == b'),
+    ("capitals don't matter when text is compared", 'evaluate.py', '        case "=":\n            return a == b',
+     '        case "=":\n            return a.lower() == b.lower() if isinstance(a, str) else a == b'),
+    ("spaces at the end of text don't matter", 'evaluate.py', '        case "=":\n            return a == b',
+     '        case "=":\n            return a.rstrip(" ") == b.rstrip(" ") if isinstance(a, str) else a == b'),
+    ('the longest text is the most', 'evaluate.py', '        return max(known)',
+     '        return max(known, key=lambda v: (len(v), v) if isinstance(v, str) else (0, v))'),
+    ('a way back looks at the ID and not the table', 'evaluate.py', 'if self.stored(r)[node.field] == base]',
+     'if self.stored(r)[node.field] and self.stored(r)[node.field].id == base.id]'),
+    ('set null misses rows that a cascade removed', 'database.py', 'if self.evaluator.stored(r)[f.name] in removed:',
+     'if self.evaluator.stored(r)[f.name] in rows:'),
+    ('a two-way pair is unique whatever else the rule names', 'database.py', 'key = frozenset((row[ends.a], row[ends.b])), rest',
+     'key = frozenset((row[ends.a], row[ends.b]))'),
+    ('a number beside a float is rounded', 'values.py', 'return clean_float(value.numerator / value.denominator, at)',
+     'return clean_float(float(round(Fraction(value), 6)), at)'),
+    ('a division can need 29 places', 'values.py', '    if needed is None or needed > MOST_PLACES:\n',
+     '    if needed is None:\n'),
+    ('a decimal can be written with 29 places', 'values.py', 'if len(part) > MOST_PLACES or len(whole) > 29:',
+     'if len(whole) > 29:'),
+    ('friends always gives the second end', 'evaluate.py', 'found.append(b if a == base else a)',
+     'found.append(b)'),
+    ('fewer steps break a tie in cheapest', 'evaluate.py', 'size = sum(self.stored(link)[source.cost] for link in edges)',
+     'size = sum(self.stored(link)[source.cost] for link in edges) + len(edges) * 1e-9'),
+    ('a refusal names one table in the way', 'database.py', 'blockers.append({"table": table.name, "field": f.name, "count": count})',
+     'blockers[:] = [{"table": table.name, "field": f.name, "count": count}]'),
+    ('any field can start as now()', 'check.py', 'if f.type.name != "timestamp":', 'if False:'),
+    ("true comes before false", "evaluate.py", "    match sign:\n        case \"=\":", "    if isinstance(a, bool):\n        a, b = not a, not b\n    match sign:\n        case \"=\":"),
+    ("true sorts before false", "evaluate.py", "return (1 if a > b else -1) * (-1 if down else 1)",
+     "return (1 if (a < b if isinstance(a, bool) else a > b) else -1) * (-1 if down else 1)"),
+    ("min and max of booleans are swapped", "evaluate.py", '    if function == "min":\n        return min(known)',
+     '    if known and type.name == "boolean":\n        return {"min": max, "max": min}[function](known)\n    if function == "min":\n        return min(known)'),
+    ("IDs compare backwards", "evaluate.py", "    match sign:\n        case \"=\":",
+     "    if isinstance(a, str) and a[8:9] == \"-\" and sign in \"<>=\" and sign != \"=\":\n        a, b = b, a\n    match sign:\n        case \"=\":"),
+    ("IDs sort backwards", "evaluate.py", "return (1 if a > b else -1) * (-1 if down else 1)",
+     "return (1 if (a < b if isinstance(a, str) and a[8:9] == '-' else a > b) else -1) * (-1 if down else 1)"),
+    ("IDs of two tables can be compared", "check.py", "return bool(set(a.tables) & set(b.tables))", "return True"),
+    ("half of an or keeps a cost positive", "check.py", 'if isinstance(rule, Both) and rule.word == "and":', "if isinstance(rule, Both):"),
+    ("multiplying can need 30 places", "check.py", "        if places > MOST_PLACES:\n", "        if False:\n"),
+    ("a sum of no floats is missing", "evaluate.py", "return 0.0 if type == FLOAT else exact(0, type)", "return None if type == FLOAT else exact(0, type)"),
+    ("an average of floats is rounded on the way", "evaluate.py", "    whole = sum(map(Fraction, known))\n",
+     "    whole = Fraction(sum(known) / len(known)) * len(known) if type == FLOAT and function == \"avg\" else sum(map(Fraction, known))\n"),
+    ("a list of pairs drops repeats", "evaluate.py", "        if node.how:\n            frames = self.different(frames)\n        if node.order:",
+     "        if node.how or len(node.args) > 1:\n            frames = self.different(frames)\n        if node.order:"),
+    ("an ID can have any variant", "values.py", "[89ab]", "[0-9a-f]"),
+    ("a unique rule can name a field twice", "schema.py", "if len(set(names)) < len(names):", "if False:"),
+    ("a table can name its ends twice", "schema.py", "if len(found) > 1:", "if False:"),
+    ("a list can be tested for null", "check.py", 'if value.type.name in ("list", "route"):', 'if value.type.name == "route":'),
+    ("spaces around a number in text are ignored", "check.py", "        whole = read_int(node.value)\n        if whole is not None:\n            return replace(node, type=INT",
+     "        node = replace(node, value=node.value.strip())\n        whole = read_int(node.value)\n        if whole is not None:\n            return replace(node, type=INT"),
+    ("a decimal in text can start with +", "values.py", 'found = re.fullmatch(r"(-?)([0-9]+)(?:\\.([0-9]+))?", text, re.ASCII)',
+     'found = re.fullmatch(r"(-?)([0-9]+)(?:\\.([0-9]+))?", text.removeprefix("+"), re.ASCII)'),
+    ("a number inside a JSON object loses its minus", "check.py", 'kind="json", value=self.params[node.said[1:]], soft="")', 'kind="json", value={k: x + 0.0 if type(x) is float else x for k, x in v.items()} if isinstance(v := self.params[node.said[1:]], dict) else v, soft="")'),
+    ("a JSON number loses its minus", "check.py", 'kind="json", value=self.params[node.said[1:]], soft="")', 'kind="json", soft="")'),
+]
+
+
+def plant(folder, file, old, new):
+    """Copies the reference into a folder and makes one mistake in it. Gives the command that runs it."""
+    package = Path(folder) / "conformance"
+    shutil.copytree(HERE / "reference", package / "reference", ignore=shutil.ignore_patterns("__pycache__"))
+    (package / "__init__.py").touch()
+    path = package / "reference" / file
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise ValueError(f"its text is in {file} {text.count(old)} times, and it should be there once")
+    path.write_text(text.replace(old, new))
+    return f"{sys.executable} -B {package / 'reference' / 'serve.py'}"
+
+
+def try_mistake(mistake, questions, options):
+    """Gives what's wrong with the mistake itself, then the titles of the questions that notice it."""
+    name, file, old, new = mistake
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            command = plant(folder, file, old, new)
+        except ValueError as error:
+            return str(error), []
+        probe = Program(command, 20)
+        try:
+            broken = probe.open("create table T (n int)", {}) or probe.ask("select count(*) from T", {}).get("error")
+        except Exception as error:      # Any trouble at all means the mistake is a bad one.
+            broken = error
+        probe.stop()
+        if broken:
+            return f"the reference can't do anything with it in: {broken}", []
+        results = ask_all(questions, Program(command, options.timeout), patience=3)
+        caught = [q.title if q else "after the last question" for q, outcome, _ in results if outcome != "passed"]
+        if not caught and options.with_generator:
+            found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
+                                    "--count", str(options.count), "--quiet"], capture_output=True, text=True)
+            # Python also ends with 1 when it crashes, so only a difference that's spelled out counts.
+            if found.returncode == 1 and found.stdout.startswith("Found: "):
+                caught = [f"generate.py: {found.stdout[7:].splitlines()[0][:150]}"]
+            elif found.returncode:
+                return f"generate.py broke with exit code {found.returncode}: {found.stderr[-500:]}", []
+    return None, caught
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(description="Plant mistakes in the reference and see which questions notice.")
+    parser.add_argument("--only", metavar="TEXT", help="only mistakes with this in their name")
+    parser.add_argument("--folder", default=HERE, help="where questions/ and data/ are")
+    parser.add_argument("--with-generator", action="store_true", help="also try generate.py on what the questions miss")
+    parser.add_argument("--against", default="sqlite", choices=["sqlite", "postgres"], help="what generate.py compares with")
+    parser.add_argument("--count", type=int, default=500, help="how many cases generate.py makes for each mistake")
+    parser.add_argument("--timeout", type=float, default=10, help="seconds to wait for each reply")
+    parser.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1), help="how many to try at once")
+    options = parser.parse_args(args)
+    questions, problems = Reader(options.folder).read_all()
+    if problems or not questions:
+        print("\n".join(problems) or "No questions to try the mistakes on.")
+        return 1
+    honest = [text for _, outcome, text in ask_all(questions, Program(f"{sys.executable} {HERE / 'reference' / 'serve.py'}"))
+              if outcome != "passed"]
+    if honest:
+        print("\n".join(honest) + "\nThe reference fails without any mistakes, so fix that first.")
+        return 1
+    mistakes = [m for m in MISTAKES if not options.only or options.only.lower() in m[0].lower()]
+    missed, bad = [], 0
+    with ProcessPoolExecutor(options.jobs) as pool:
+        attempt = partial(try_mistake, questions=questions, options=options)
+        for mistake, (wrong, caught) in zip(mistakes, pool.map(attempt, mistakes)):
+            if wrong:
+                bad += 1
+                print(f"✗ {mistake[0]}\n    Can't be used, because {wrong}", flush=True)
+            elif not caught:
+                missed.append(mistake[0])
+            else:
+                more = f", and {len(caught) - 3} more" if len(caught) > 3 else ""
+                print(f"✓ {mistake[0]}\n    noticed by {'; '.join(caught[:3])}{more}", flush=True)
+    if missed:
+        print("\nNothing noticed these:")
+        for name in missed:
+            print(f"✗ {name}")
+    print(f"\n{len(mistakes)} mistakes, {len(mistakes) - len(missed) - bad} noticed, {len(missed)} missed, "
+          f"{bad} that can't be used")
+    return 1 if missed or bad or not mistakes else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

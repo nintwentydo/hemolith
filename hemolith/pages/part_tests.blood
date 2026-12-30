@@ -1,0 +1,269 @@
+/// `part`, which copies some of a range, and `get_onto`, which adds a value to what's already there.
+namespace hemolith.pages
+
+/// Three leaves of four entries, and one of two. The keys are 1 to 14.
+priv fn four_leaves(mut toy: Toy) -> Root {
+    let a = toy.place(20, leaf(5, [1, 2, 3, 4]))
+    let b = toy.place(21, leaf(5, [5, 6, 7, 8]))
+    let c = toy.place(22, leaf(5, [9, 10, 11, 12]))
+    let d = toy.place(23, leaf(5, [13, 14]))
+    let low = toy.place(24, branch(1, 5, [(1, a), (5, b)]))
+    let high = toy.place(25, branch(1, 5, [(9, c), (13, d)]))
+    let root = Root { at: toy.place(26, branch(2, 5, [(1, low), (9, high)])), level: 2, entries: 14 }
+    toy.name_it(27, root)
+    root
+}
+
+test "a part is exactly what was asked for, wherever it starts and ends" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let root = four_leaves(mut toy)
+        let s = OnShelf { shelf: toy.shelf, file }
+        no_problems(check_space(s, toy.space, toy.names, []))
+        let w = Write.begin(s, toy.names, 6)
+        let got = Entries.new()
+        for way in [Direction.Forwards, .Backwards] {
+            for from in 0u8..17 {
+                // 17 stands for no end. Some of these end before they start.
+                for to in 0u8..18 {
+                    let end = [to]
+                    let ends: Option<[u8]> = if to == 17 { .None } else { .Some(end) }
+                    let want: Vec<u8> = []
+                    for k in 1u8..15 { if k >= from && k < to { want.push(k) } }
+                    if way == .Backwards { want.reverse() }
+                    for most in [0u64, 1, 2, 3, 4, 5, 8, 9, 13, 14, 15, std.u64.MAX] {
+                        for go in 0u64..2 {
+                            let more = if go == 0 { part(s, root, [from], ends, way, most, mut got)? } else { w.part(1, [from], ends, way, most, mut got)? }
+                            assert got.len() == std.num.min(most, want.len())
+                            for i in 0u64..got.len() { assert got.key(i) == [want[i]] && got.value(i) is .Short { bytes } && bytes == [want[i]] }
+                            // It can say there may be more when there isn't, but not the other way round.
+                            assert if more { got.len() == most } else { got.len() == want.len() }
+                        }
+                    }
+                }
+            }
+        }
+        // Asked for nothing, it only says whether the tree has anything in it.
+        assert part(s, root, [], .None, .Forwards, 0, mut got)? && got.len() == 0
+        for most in [0u64, 1, 5] { assert !part(s, EMPTY, [], .None, .Backwards, most, mut got)? && got.len() == 0 }
+        // It stops at a leaf's edge without looking further, so here there may be more, and then there isn't.
+        assert part(s, root, [14], .None, .Forwards, 1, mut got)? && got.len() == 1
+        assert !part(s, root, [14, 0], .None, .Forwards, 1, mut got)? && got.len() == 0
+        assert part(s, root, [], .Some([2]), .Backwards, 1, mut got)? && got.len() == 1
+        assert !part(s, root, [], .Some([1]), .Backwards, 1, mut got)? && got.len() == 0
+    }
+}
+
+test "a part uses the same memory again, and leaves nothing behind if it fails" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(3)
+        let toy = stocked(mut t, file, 3000)?
+        let got = Entries.new()
+        let s = OnShelf { shelf: toy.shelf, file }
+        for tree in 1u64..3 {
+            let root = find_tree(s, toy.names, tree)?
+            assert part(s, root, [], .None, .Forwards, 1000, mut got)?
+            let had = (got.bytes.cap(), got.marks.cap(), got.path.cap(), got.edge.cap())
+            for _ in 0u64..5 { assert part(s, root, [], .None, .Forwards, 1000, mut got)? && got.len() == 1000 }
+            assert (got.bytes.cap(), got.marks.cap(), got.path.cap(), got.edge.cap()) == had
+        }
+        // The third leaf is missing, so a part that stops before it is fine and a longer one isn't.
+        let toy = Toy.new()
+        let root = four_leaves(mut toy)
+        toy.shelf[22] = .None
+        let s = OnShelf { shelf: toy.shelf, file }
+        assert part(s, root, [], .None, .Forwards, 8, mut got)? && got.len() == 8
+        assert (try part(s, root, [], .None, .Forwards, 9, mut got)) == .Err(Error.Damaged { page: 22, what: .Missing }) && got.len() == 0
+        assert part(s, root, [], .None, .Backwards, 2, mut got)? && got.len() == 2
+        assert (try part(s, root, [], .None, .Backwards, 3, mut got)) == .Err(Error.Damaged { page: 22, what: .Missing }) && got.len() == 0
+    }
+}
+
+test "a value is added after what's there, and nothing else ever is" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(2)
+        let turn = [std.sync.Atomic.new<u64>(0)]
+        let toy = stocked(mut t, file, 1500)?
+        adds_only(Flicker { shelf: toy.shelf, file, turn }, toy.names)?
+        adds_only(OnShelf { shelf: toy.shelf, file }, toy.names)?
+    }
+}
+
+priv fn adds_only<S: PageReader + std.Copy>(s: S, names: Root) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let w = Write.begin(s, names, 9)
+    let out: Vec<u8> = []
+    let want: Vec<u8> = []
+    // Every kind of value there is: none at all, short, on one page of its own, and on several. Add a few before starting again.
+    for i in 0u64..1500 {
+        if i % 4 == 0 { out.clear(); want.clear() }
+        for go in 0u64..2 {
+            let found = if go == 0 { get_onto(s, find_tree(s, names, 2)?, odd_key(i), mut out)? } else { w.get_onto(2, odd_key(i), mut out)? }
+            want.push_bytes(odd_val(i))
+            assert found && out == want
+            let found = if go == 0 { get_onto(s, find_tree(s, names, 2)?, odd_key(i + 1500), mut out)? } else { w.get_onto(2, odd_key(i + 1500), mut out)? }
+            assert !found && out == want
+        }
+    }
+    assert !get_onto(s, EMPTY, [1], mut out)? && out == want
+    assert !w.get_onto(77, [1], mut out)? && out == want
+}
+
+test "leaves that overlap are damage, whichever way they're read" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Each page makes sense by itself. Only the two keys that meet are out of order, so nothing else gives it away.
+        for low in [[1u8, 2, 6], [1, 2, 5], [1, 2, 4]] {
+            let toy = Toy.new()
+            let a = toy.place(20, leaf(5, low))
+            let b = toy.place(21, leaf(5, [5, 7, 9]))
+            let root = Root { at: toy.place(22, branch(1, 5, [(1, a), (5, b)])), level: 1, entries: 6 }
+            toy.name_it(23, root)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let w = Write.begin(s, toy.names, 6)
+            let got = Entries.new()
+            for way in [Direction.Forwards, .Backwards] {
+                for go in 0u64..2 {
+                    let r = try { if go == 0 { part(s, root, [], .None, way, 6, mut got)? } else { w.part(1, [], .None, way, 6, mut got)? } }
+                    if low[2] == 4 { assert r.is_ok() && got.len() == 6 } else { assert r == .Err(Error.Damaged { page: if way == .Forwards { 21 } else { 20 }, what: .Contents }) && got.len() == 0 }
+                }
+                let c = Cursor.open(s, root, [], .None, way)
+                for _ in 0u64..3 { assert c.next()? }
+                assert (try c.next()).is_ok() == (low[2] == 4)
+            }
+        }
+    }
+}
+
+test "a range can start or end just after the longest key there can be" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Keys that are alike up to their last byte, keys with nothing in common, and the first kind with shorter ones between.
+        for shape in 0u64..3 {
+            let toy = Toy.new()
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            let all: Vec<Pair> = []
+            for i in 0u64..40 {
+                let key = if shape == 1 { std.rand.stream_bytes(i, MAX_KEY) } else { Vec.filled<u8>(MAX_KEY, 7) }
+                if shape != 1 { key[MAX_KEY - 1] = (i * 6).to_u8() }
+                if shape == 1 { key[0] = (i * 6).to_u8() }
+                if shape == 2 && i % 3 == 1 { key.truncate(MAX_KEY - i) }
+                let spot = place_in(all, key)
+                assert !spot.exact
+                w.put(5, key, [i.to_u8()])?
+                all.insert(spot.at, Pair { key, val: [i.to_u8()].to_vec(), long: false })?
+            }
+            starts_after_each(OnShelf { shelf: toy.shelf, file }, EMPTY, .Some(w), all)?
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            starts_after_each(s, find_tree(s, toy.names, 5)?, .None, all)?
+        }
+    }
+}
+
+priv fn starts_after_each<S: PageReader + std.Copy>(s: S, root: Root, w: Option<view Write<S>>, all: [Pair]) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let got = Entries.new()
+    for way in [Direction.Forwards, .Backwards] {
+        for most in [1u64, 2, 7, 100] {
+            parts_are(s, root, w, all, Query { a: [], b: [], open: true, way, from: 0, to: all.len(), prefix: [] }, most, mut got)?
+        }
+        // Each key by itself, and then nothing, from just after a key to just after it.
+        for pair in all {
+            let after = pair.key.clone()
+            after.push(0)
+            for go in 0u64..2 {
+                let from = if go == 0 { pair.key.view_of() } else { after.view_of() }
+                let more = match w {
+                    .Some(x) => x.part(5, from, .Some(after), way, 9, mut got)?,
+                    .None => part(s, root, from, .Some(after), way, 9, mut got)?,
+                }
+                assert !more && got.len() == 1 - go
+                if go == 0 { assert got.key(0) == pair.key.view_of() }
+            }
+        }
+    }
+}
+
+test "a write that has failed gives nothing to a reader" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        w.put(1, [1u8], [1u8])?
+        let got = Entries.new()
+        assert !w.part(1, [], .None, .Forwards, 2, mut got)? && got.len() == 1
+        w.stopped = true
+        assert (try w.part(1, [], .None, .Forwards, 2, mut got)) == .Err(Error.WriteStopped) && got.len() == 0
+        w.stopped = false
+        w.under(1, [], mut got)?
+        w.stopped = true
+        assert got.len() == 1 && (try w.under(1, [], mut got)) == .Err(Error.WriteStopped) && got.len() == 0
+        let out = [9u8].to_vec()
+        assert (try w.get_onto(1, [1u8], mut out)) == .Err(Error.WriteStopped) && out == [9u8].to_vec()
+    }
+}
+
+/// Shows a page and then says it isn't there, as a cache does if the page is replaced while someone reads it. The file doesn't
+/// have it either.
+@derive(Copy)
+struct Lost { shelf: [Option<NewPage>], file: view std.os.Fd, lost: u64 }
+
+impl PageReader for Lost {
+    @inline
+    fn look(s: Self, at: PageRef, f: PageView -> ()) -> bool {
+        let i = at.page.to_u64()
+        if i >= s.shelf.len() { return false }
+        if s.shelf[i] is .Some(p) { f(p.words.as_view()); return i != s.lost }
+        false
+    }
+    fn file(s: Self) -> view std.os.Fd { s.file }
+    fn keep(_s: Self, _at: PageRef, _page: PageView) {}
+}
+
+test "a read that fails after it was shown the value adds none of it" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        w.put(1, [1u8], [5u8, 6, 7])?
+        w.put(1, [2u8], Vec.filled<u8>(5000, 2))?
+        w.put(1, [3u8], Vec.filled<u8>(30_000, 3))?
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let root = find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 1)?
+        let failed: u64 = 0
+        for lost in FIRST_FREE..toy.shelf.len() {
+            let s = Lost { shelf: toy.shelf, file, lost }
+            let w = Write.begin(s, toy.names, 2)
+            for k in 1u8..4 {
+                let want = if k == 1 { [5u8, 6, 7].to_vec() } else { Vec.filled<u8>(if k == 2 { 5000 } else { 30_000 }, k) }
+                for go in 0u64..4 {
+                    let out = [9u8, 9].to_vec()
+                    let r = try {
+                        match go {
+                            0 => get_onto(s, root, [k], mut out)?,
+                            1 => w.get_onto(1, [k], mut out)?,
+                            2 => get(s, root, [k], mut out)?,
+                            _ => w.get(1, [k], mut out)?,
+                        }
+                    }
+                    let start: u64 = if go < 2 { 2 } else { 0 }
+                    if r is .Err(_) { failed += 1; assert out == [9u8, 9][..start].to_vec(); continue }
+                    assert r == .Ok(true) && out.view_of()[..start] == [9u8, 9][..start] && out.view_of()[start..] == want.view_of()
+                }
+            }
+        }
+        // The leaf is lost to every read, the names to a write's, and each value's own pages to that value's.
+        assert failed == 3 * 4 + 3 * 2 + 4 + 5 * 4
+    }
+}

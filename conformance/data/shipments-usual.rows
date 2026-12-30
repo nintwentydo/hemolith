@@ -1,0 +1,23 @@
+# Rows from the language trial.
+schema shipments
+table Warehouse name
+w_A ["A"]
+w_B ["B"]
+w_C ["C"]
+w_D ["D"]
+w_E ["E"]
+table Inspector name
+i_Lin ["Lin"]
+i_Mo ["Mo"]
+table Shipment number origin destination cost weight
+s_1 [1, "@w_A", "@w_B", 500, null]
+s_2 [2, "@w_A", "@w_B", 500, 2]
+s_3 [3, "@w_A", "@w_C", 700, null]
+s_4 [4, "@w_B", "@w_D", 1100, null]
+s_5 [5, "@w_C", "@w_D", 1300, null]
+s_6 [6, "@w_D", "@w_A", 1700, null]
+s_7 [7, "@w_B", "@w_B", 0, null]
+table Inspection number inspector shipment
+n_10 [10, "@i_Lin", "@s_1"]
+n_11 [11, "@i_Mo", "@s_1"]
+n_12 [12, "@i_Lin", "@s_3"]

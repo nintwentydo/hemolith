@@ -111,6 +111,8 @@ priv struct Held { number: u64, holders: u64, waiting: Vec<Replaced> }
 pub struct Space {
     /// The pages that the newest state's trees use. This is what gets saved.
     priv live: Bits,
+    /// The pages that the newest saved map is in. The map doesn't list these.
+    priv map: Bits,
     /// The pages that can't be handed out, which is all of those and more.
     priv busy: Bits,
     priv pages: u64,
@@ -125,7 +127,7 @@ pub struct Space {
 
 /// For a new file.
 pub fn Space.new() -> Space {
-    let sp = Space { live: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: Bits.new() }
+    let sp = Space { live: Bits.new(), map: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: Bits.new() }
     for n in 0u64..FIRST_FREE { let _ = sp.busy.add(n) }
     sp
 }
@@ -200,7 +202,33 @@ priv fn keep_or_free(mut sp: Space, r: Replaced, before: u64) {
     if i > 0 && sp.held[i - 1].number >= r.born { sp.held[i - 1].waiting.push(r) } else { free_page(mut sp, r.page) }
 }
 
+/// Fails if a write wants to let go of a page twice, or of one that its trees can't be using. Then a tree is damaged: two
+/// pointers lead to one page, or one leads to a page that has moved on. Letting go anyway would free a page that another tree
+/// uses, now or once it's handed out again.
+///
+/// It can't tell if the page belongs to another tree that this write didn't change, or if another entry has the same long value.
+/// Pages don't say whose they are.
+priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bits) fails { Error } {
+    let pages = [r.page.to_u64() for r in replaced]
+    pages.sort_u64()
+    for i in 0u64..pages.len() {
+        let n = pages[i]
+        let ours = if number <= sp.newest {
+            // A write to the map, which has pages of its own.
+            sp.map.has(n)
+        } else if number - 1 == sp.newest {
+            sp.live.has(n) || loaded.has(n)
+        } else {
+            // It may have started from a write that's sealed but not published, so its pages may not count as live yet.
+            sp.busy.has(n)
+        }
+        if !ours || (i > 0 && pages[i - 1] == n) { fail damaged(n.to_u32()) }
+    }
+}
+
 /// Makes a sealed write the newest state. Do this when readers are first allowed to see it.
+///
+/// If several are sealed before they're published, publish them in order.
 pub fn Space.publish(mut sp: Space, s: Sealed) {
     for p in s.pages {
         let _ = sp.live.add(p.at.page.to_u64())
@@ -211,7 +239,9 @@ pub fn Space.publish(mut sp: Space, s: Sealed) {
         mark_changed(mut sp, n.to_u32())
     }
     for r in s.replaced {
-        let _ = sp.live.remove(r.page.to_u64())
+        // If the write before this one wasn't published yet when this was sealed, it may have let go of the same page. That one
+        // is waiting already, or free, and may even be someone else's by the time a second wait is over.
+        if !sp.live.remove(r.page.to_u64()) { continue }
         mark_changed(mut sp, r.page)
         keep_or_free(mut sp, r, s.number)
     }
