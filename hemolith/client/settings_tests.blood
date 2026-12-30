@@ -33,3 +33,14 @@ test "settings that make no sense are refused by name" {
     }
     check_settings(ours())?
 }
+
+test "there has to be time for one whole try" {
+    // What's asked for is what's kept to, so one that can't be is refused.
+    let checked = try check_settings(Settings { total_ms: 34_999, ..ours() })
+    assert checked is .Err(e) && e.code == "bad_settings"
+    if checked is .Err(e) { for name in ["total_ms", "time_limit_ms", "extra_wait_ms"] { assert e.message.contains(name) } }
+    check_settings(Settings { total_ms: 35_000, ..ours() })?
+    check_settings(Settings { total_ms: 700, time_limit_ms: 500, extra_wait_ms: 200, ..ours() })?
+    // Neither of the two can overflow.
+    assert (try check_settings(Settings { time_limit_ms: LONGEST_MS, extra_wait_ms: LONGEST_MS, total_ms: LONGEST_MS, ..ours() })).is_err()
+}

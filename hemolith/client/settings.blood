@@ -23,8 +23,9 @@ pub struct Settings {
     pub connect_ms: u64 = 5_000
     /// The most times to send one request.
     pub tries: u64 = 6
-    /// The most time for one request, with all its tries and the waits between them. A request whose own time
-    /// limit needs more gets enough for one try.
+    /// The most time for one request, with all its tries and the waits between them. It has to be at least
+    /// `time_limit_ms` and `extra_wait_ms` together, which is one try. A request that gives a longer limit of its
+    /// own gets enough for one try, even if that's more than this.
     pub total_ms: u64 = 60_000
     /// The wait after the first try. Each one after it is twice as long, up to `longest_wait_ms`.
     pub first_wait_ms: u64 = 50
@@ -59,6 +60,10 @@ priv fn check_settings(s: Settings) fails { Error } {
     for r in ranges {
         let (name, value, least, most) = r
         if value < least || value > most { fail refuse("bad_settings", "The setting $name is $value. It has to be from $least to $most.") }
+    }
+    let one_try = s.time_limit_ms + s.extra_wait_ms
+    if s.total_ms < one_try {
+        fail refuse("bad_settings", "The setting total_ms is ${s.total_ms}, which is too short for one try. Make it at least time_limit_ms and extra_wait_ms together, which is $one_try, or make one of those shorter.")
     }
     if s.user.is_empty() { fail refuse("bad_settings", "Give the name of a user.") }
     if s.database.is_empty() { fail refuse("bad_settings", "Give the name of a database.") }

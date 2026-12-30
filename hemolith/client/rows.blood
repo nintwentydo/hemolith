@@ -57,6 +57,9 @@ priv enum SplitError {
 
 priv fn new_splitter() -> Splitter { Splitter { held: std.bytes.Bytes.with_capacity(4096) } }
 
+/// What came before the rows, or everything so far if there haven't been any.
+priv fn start_of(s: Splitter) -> [u8] from { s } { if s.stage is .Before { s.held.view_of() } else { s.before } }
+
 /// Looks at everything new in `held`.
 priv fn look(mut s: Splitter) fails { SplitError } {
     while s.at < s.held.len() {

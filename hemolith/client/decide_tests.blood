@@ -152,9 +152,27 @@ test "what an error's marks mean" {
     // The server's own mistake would only happen again.
     assert outcome_of(503, "broken_answer", neither) == BAD_LOGIN
     assert outcome_of(500, "disk_failed", maybe) == NOBODY_KNOWS && outcome_of(409, "write_id_too_old", maybe) == NOBODY_KNOWS
-    assert outcome_of(409, "write_id_reused", neither) == NOBODY_KNOWS
+    // These never say that nothing happened, whatever their marks are.
+    for marks in [settled, neither, maybe] {
+        for code in ["write_id_too_old", "write_id_reused", "damaged_reply", "saved_without_answer"] { assert outcome_of(409, code, marks) == NOBODY_KNOWS }
+        assert outcome_of(500, "internal", marks) == NOBODY_KNOWS
+    }
     // With no marks, or with both, nobody can be sure.
     for marks in ["", ",\"settled\":true", ",\"settled\":true,\"maybe_done\":true"] { assert outcome_of(400, "anything", marks) == NOBODY_KNOWS }
+}
+
+priv fn lost(code: str) -> Error { Error { ending: .Unknown, code: code.clone(), message: "", write_id: .Some(std.Uuid.nil()), tries: 1 } }
+
+test "it only says to ask again when that would tell something" {
+    for code in ["lost_connection", "no_reply_in_time", "bad_answer", "too_busy", "bad_login", "internal"] { assert lost(code).can_ask_again() }
+    // The server would only say the same again.
+    for code in ["write_id_too_old", "write_id_reused", "damaged_reply", "saved_without_answer", "unknown_column_type"] {
+        assert !lost(code).can_ask_again()
+        assert !unknown_message(code, "", .Some(std.Uuid.nil())).contains("send exactly the same write again")
+    }
+    let never_sent = lost("too_much_text")
+    never_sent.tries = 0
+    assert !never_sent.can_ask_again()
 }
 
 test "each wait doubles, up to the longest" {

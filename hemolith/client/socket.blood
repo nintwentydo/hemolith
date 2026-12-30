@@ -84,6 +84,8 @@ priv fn is_early(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.i
 /// Waits until the socket is ready, or false once it's `until`. A socket that can't be watched counts as
 /// ready, because using it then says what's wrong.
 priv fn wait_until(fd: std.os.Fd, mut line: Line, way: Way, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    // First of all, so that nothing below can keep a caller going round for ever.
+    if std.sys.Clock.now() >= until { return false }
     if line.watching != way {
         if (try std.sys.Poll.modify_fd(mut line.poll, fd.borrow(), TOKEN, interest_in(way))) is .Err(_) { return true }
         line.watching = way
