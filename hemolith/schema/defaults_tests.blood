@@ -69,6 +69,7 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         dec("9007199254740993.0", [("decimal(0)", "9007199254740993"), ("decimal(2)", "9007199254740993"), ("float", "9007199254740992")])?,
         dec("0.1000000000000000055511151231", [("decimal(28)", "0.1000000000000000055511151231"), ("float", "0.1")])?,
         dec("12345678901234567890.12345678", [("float", "1.2345678901234567e19")])?,
+        dec("12345678901234567890123456.78", [("decimal(2)", "12345678901234567890123456.78"), ("float", "1.2345678901234568e25")])?,
         // A number with an exponent is a float, so it only fits a float.
         row("5e0", .Float(5.0f64), [("float", "5")]),
         row("-0e0", .Float(-0.0f64), [("float", "0")]),
@@ -108,6 +109,7 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         row("a choice that isn't there", .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 99 }), []),
         row("a type that isn't there", .Enum(hemolith.value.EnumChoice { enum_type: 77, choice: 0 }), []),
         // A request can only write 28 digits, so a printed structure with these couldn't be loaded again.
+        dec("123456789012345678901234567.89", [("float", "1.2345678901234568e26")])?,
         dec("12345678901234567890123456789", [("float", "1.2345678901234568e28")])?,
         row("not a number", .Float(0.0f64 / 0.0f64), []),
     ]
@@ -182,8 +184,8 @@ test "every type of field takes the defaults it should and no others" {
             let older = if want == "now" { "1970-01-01T00:00:00Z" } else { want.clone() }
             let shows = [older_rows_show(start, [add.clone()]), older_rows_show(start, [add, clear.clone()])]
             for i in 0..answers.len() + shows.len() {
-                let got = if i < answers.len() { answers[i].clone() } else { shows[i - answers.len()].clone() }
-                let right = if i < answers.len() { want.clone() } else { older.clone() }
+                let got: view str = if i < answers.len() { answers[i] } else { shows[i - answers.len()] }
+                let right: view str = if i < answers.len() { want } else { older }
                 let good = if right == "refused" { got.starts_with("refused: ") } else { got == right }
                 if !good { wrong.push("$name default ${r.written}: should be $right, and it's $got") }
                 cells += 1
