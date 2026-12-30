@@ -36,6 +36,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | Only if you like: a name for this request, of 1 to 64 letters, digits or hyphens. The answer has the same one. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
+- **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request and you get no answer. A write may still have happened.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
 

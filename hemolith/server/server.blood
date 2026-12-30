@@ -64,6 +64,9 @@ pub shareable service Database {
     /// or the server is stopping. **Never save that error as the reply to a write.** The write wasn't
     /// refused, it was only stopped, and sending it again has to be able to work.
     ///
+    /// **A client that closes its side has gone,** even if it could still read. HTTP lets a client do that, but
+    /// from here it looks the same as one that crashed. `send` says so, and the client gets no answer.
+    ///
     /// **Do these in this order, once the last row is written:**
     ///
     /// 1. `answer.finish()`, which fails if the answer isn't whole. With `work.once` it's `finish_to_save()`.

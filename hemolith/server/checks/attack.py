@@ -572,6 +572,52 @@ def reader_leaves(server, ann):
             time.sleep(0.01)
 
 
+def gone_holds_nothing(server, ann):
+    """A client that has gone gives up its turn, however it went and whatever it sent before that.
+
+    That's for as much as the socket can hold. If a client sends more, Linux only passes on that it closed after the
+    server has read the rest, which it does when the request is over."""
+    ways = {
+        "closed": lambda s: s.close(),
+        "reset": reset,
+        "closed its side": lambda s: s.shutdown(socket.SHUT_WR),
+    }
+    for query, reads in ((b"wait 60000", False), (b"rows 60000 60000", True)):
+        for how, leave in ways.items():
+            for early in (0, 1, 70_000):
+                gone = [connect(server.port, small_window=reads) for _ in range(2)]
+                for s in gone:
+                    s.sendall(post(ann, b'{"database":"shop","query":"%s","time_limit_ms":60000}' % query) + b"X" * early)
+                wait_until_held(server, "running", 2)
+                if reads:
+                    # The answer fills what the connection can hold, so the server has to wait for this client to read.
+                    # After that it has nothing to send for a long time.
+                    time.sleep(0.2)
+                    for s in gone:
+                        got = 0
+                        s.settimeout(0.3)
+                        try:
+                            while piece := s.recv(65536):
+                                got += len(piece)
+                        except socket.timeout:
+                            pass
+                        expect(got > 5 * MB, f"only {got} bytes came")
+                for s in gone:
+                    leave(s)
+                started = time.monotonic()
+                while server.held()["running"]:
+                    # Far less than the 60 seconds they'd take, and enough for a busy machine.
+                    expect(took_since(started) < 15, f"'{query.decode()}' held its turn after its client {how} with {early} bytes waiting")
+                    time.sleep(0.02)
+                still_right(server)
+                for s in gone:
+                    if how == "closed its side":
+                        s.settimeout(5)
+                        rest, end = read_all(s)
+                        expect(b'"complete"' not in rest and end in ("closed", "reset"), f"after closing its side it got {rest[-200:]!r}, {end}")
+                    s.close()
+
+
 def wait_for_log(server, text, seconds=5):
     until = time.monotonic() + seconds
     while text not in server.log():
@@ -1178,6 +1224,7 @@ SLOW_ATTACKS = [
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
+    ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),

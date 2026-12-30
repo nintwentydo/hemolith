@@ -290,6 +290,14 @@ MISTAKES = [
     ("stopping never ends a long request", S + "server.blood",
      "        shared.phase.store(STOPPING, .Release)\n", "", attack("stopping ends a long request")),
 
+    # What a client that has gone, or a big request, leaves behind
+    ("bytes that wait hide that a client has gone", S + "socket.blood",
+     "needs { std.sys.Poll } {\n    !watch(fd, mut c, false) || is_gone(mut c.poll, mut c.events)\n",
+     "needs { std.sys.Net } {\n    if c.rx.len() >= READ_BYTES { return false }\n    let got = try std.sys.Net.recv_upto(fd, mut c.rx, 4096)\n    match got { .Ok(n) => n == 0, .Err(e) => !is_early(e) }\n",
+     attack("a client that has gone")),
+    ("a client that has gone is looked for while still watching for room to send", S + "socket.blood",
+     "    !watch(fd, mut c, false) || is_gone(", "    is_gone(", attack("a client that has gone")),
+
     # What the client is told
     ("a byte that no character has counts as cut short", W + "scan.blood",
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
