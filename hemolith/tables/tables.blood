@@ -1,4 +1,246 @@
 /// Rows, links, indexes, unique rules and delete rules, kept on the disk through [[hemolith.store]].
 ///
 /// It gives the real layer behind the `Rows` and `Changes` services of [[hemolith.run]].
+///
+/// ```blood
+/// create(folder, Options {})?
+/// let db = open(folder, Options {})?
+/// defer db.close()
+/// let s = db.open_session()?
+/// defer s.close()
+/// let m = s.start()?
+/// defer m.close()
+/// provide { Tables.Stored(m) } { answer(m.schema()) }
+/// ```
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `tables.blood` | making, opening and closing a database, and starting a request |
+/// | `layer.blood` | the layer, and how a request begins and ends |
+/// | `sources.blood` | reading trees, from a moment or through a write |
+/// | `trees.blood` | what each tree is called and how its keys look |
+/// | `meta.blood` | what a database remembers about itself |
+/// | `plan.blood` | a schema, worked out into trees and entries |
+/// | `entries.blood` | the entries one row should have, and changing a row |
+/// | `reads.blood` | what `Rows` asks for |
+/// | `writes.blood` | inserts, updates and deletes |
+/// | `finish.blood` | what a request has to pass before it's saved |
+/// | `ids.blood` | row IDs that are never used twice |
+/// | `replies.blood` | the replies kept for writes that are sent again |
+/// | `record.blood` | what goes in the log, and doing it again |
+/// | `structure.blood` | moving to a new schema |
 namespace hemolith.tables
+
+pub struct Options {
+    pub store: hemolith.store.Options = hemolith.store.Options {},
+    /// How long the reply to a write is kept, so that the same write can be sent again. At least 1.
+    pub keep_writes_hours: u64 = 24,
+}
+
+@derive(Eq)
+pub enum Error {
+    Store { error: hemolith.store.Error },
+    /// It was written by another version of Hemolith.
+    OtherFormat { found: u32 },
+    /// Something saved in it makes no sense, or couldn't be read. The code is a short name that won't change.
+    Failed { error: hemolith.run.ReadError },
+    /// The system gave no randomness, and a database needs some for its keys.
+    NoRandomness,
+}
+
+/// A short name for each error that won't change, for passing on to an app.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Store { error } => error.code(),
+        .OtherFormat { .. } => "other_format_version",
+        .Failed { error } => error.code.clone(),
+        .NoRandomness => "no_randomness",
+    }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Store { error } => s.push("$error"),
+            .OtherFormat { found } => s.push("this database is in format $found, and this version of Hemolith reads format $FORMAT"),
+            .Failed { error } => s.push("${error.code} at ${error.at}. ${error.detail}"),
+            .NoRandomness => s.push("the system didn't give any randomness"),
+        }
+    }
+}
+
+/// An open database. Many threads can share it, each with a session of its own.
+pub linear struct Database {
+    priv store: hemolith.store.Store,
+    priv id: std.Uuid,
+    /// The first one is in use.
+    priv keys: Vec<IdKey>,
+    priv keep_ms: u64,
+    /// For maps of things that people could choose.
+    priv map_key: std.crypto.SipKey,
+    /// Empty while a write has it. Whoever has the store's turn has this too.
+    priv common: std.sync.Mutex<Vec<Common>>,
+}
+
+/// What writes remember between them, so that they don't have to look it up. Nothing here has to be right: each write checks it
+/// against what it reads.
+struct Common {
+    maker: Maker,
+    /// The next row number of each table.
+    next: std.SecureMap<u32, u64>,
+    /// No saved reply is older than this, in milliseconds since 1970. `.None` if nobody has looked.
+    oldest: Option<u64>,
+}
+
+/// One thread's place at the database. It serves one request after another, and keeps its buffers between them.
+pub linear struct Session {
+    priv db: view Database,
+    priv inner: hemolith.store.Session,
+    /// The structure of the last request. The next one nearly always has the same.
+    priv plan: Plan,
+    priv desk: std.sync.Mutex<Vec<Desk>>,
+}
+
+/// The newest safe state, and the structure it had. One request starts here.
+///
+/// It never changes. If a request finds out that the structure has moved on, close this and start another.
+pub linear struct Moment {
+    priv s: view Session,
+    priv snapshot: hemolith.store.Snapshot,
+}
+
+fn page_fault(e: hemolith.pages.Error) -> hemolith.run.ReadError {
+    let at: u64 = match e { .Damaged { page, .. } | .Disk { page, .. } => page.to_u64(), _ => 0 }
+    hemolith.run.ReadError { code: e.code(), at, detail: "$e" }
+}
+
+fn store_fault(e: hemolith.store.Error) -> hemolith.run.ReadError {
+    match e {
+        .Page { error } => page_fault(error),
+        _ => hemolith.run.ReadError { code: e.code(), at: 0, detail: "$e" },
+    }
+}
+
+@cold
+fn fault(code: str, at: u64) -> hemolith.run.ReadError { hemolith.run.ReadError { code: code.clone(), at } }
+
+@cold
+fn refused(code: str, at: u64) -> hemolith.run.ChangeError { .Failed(fault(code, at)) }
+
+fn page_refusal(e: hemolith.pages.Error) -> hemolith.run.ChangeError { .Failed(page_fault(e)) }
+fn store_refusal(e: hemolith.store.Error) -> hemolith.run.ChangeError { .Failed(store_fault(e)) }
+fn read_refusal(e: hemolith.run.ReadError) -> hemolith.run.ChangeError { .Failed(e.clone()) }
+fn store_error(e: hemolith.store.Error) -> Error { Error.Store { error: e } }
+fn read_error(e: hemolith.run.ReadError) -> Error { Error.Failed { error: e.clone() } }
+
+/// What stopped a change that nobody asked for just now, such as one from the log.
+fn change_error(e: hemolith.run.ChangeError) -> Error {
+    match e {
+        .Failed(why) => read_error(why),
+        _ => read_error(hemolith.run.ReadError { code: "bad_record", at: 0, detail: "$e" }),
+    }
+}
+
+/// Makes an empty database in `folder`, making the folder too if it isn't there. If the power goes partway, call this again.
+pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let made = try hemolith.store.create(folder, options.store)
+    if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere { fail store_error(e) } }
+    let store = open_store(folder, options.store)?
+    defer store.close()
+    let s = store.open_session() catch { e => fail store_error(e) }
+    defer s.close()
+    // The files can be there with nothing in them, if the power went during an earlier `create`.
+    if is_set_up(s)? { fail store_error(hemolith.store.Error.AlreadyThere) }
+    set_up(s)?
+}
+
+priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.store.Store needs { std.sys.Fs } fails { Error } {
+    let again = Replay.new()
+    let opened = try hemolith.store.open<hemolith.store.Error>(folder, options) { mut w, s, r => again.apply(mut w, s, r)? }
+    match move opened {
+        .Ok(store) => store,
+        .Err(e) => fail again.why ?? store_error(e),
+    }
+}
+
+/// Opens the database in `folder`. Everything that was ever said to be saved is there.
+pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
+    let store = open_store(folder, options.store)?
+    errdefer store.close()
+    let known = read_known(store)?
+    let maker = Maker.starting_after(known.ids) catch { e => fail read_error(e) }
+    Database {
+        store: move store, id: known.id, keys: known.keys, map_key,
+        keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS,
+        common: std.sync.Mutex.new([Common { maker, next: std.SecureMap.with_key(map_key), oldest: .None }]),
+    }
+}
+
+const HOUR_MS: u64 = 3_600_000
+/// A hundred years. Longer than that is for ever.
+priv const MOST_HOURS: u64 = 876_600
+
+/// Closes the files. Every session has to be closed first, which Blood checks.
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    let Database { store, common, .. } = move db
+    let _ = std.sync.Mutex.into_inner(move common)
+    store.close()
+}
+
+/// Which database this is. No two have the same one, apart from copies of the same files.
+pub fn Database.id(db: Database) -> std.Uuid { db.id }
+
+/// What the files underneath have been doing.
+pub fn Database.stats(db: Database) -> hemolith.store.Stats { db.store.stats() }
+
+pub fn Database.open_session(db: Database) -> Session from { db } fails { Error } {
+    let inner = db.store.open_session() catch { e => fail store_error(e) }
+    Session { db, inner: move inner, plan: Plan.nothing(), desk: std.sync.Mutex.new(Vec.new_linear<Desk>()) }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Fs } {
+    let Session { inner, desk, .. } = move s
+    for d in move std.sync.Mutex.into_inner(move desk) { drop_desk(inner, move d) }
+    inner.close()
+}
+
+/// Moves what's safe in the log into the data file. It happens by itself when it's due, so nobody has to call this.
+pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.tidy() catch { e => fail store_error(e) } }
+
+/// The newest moment that's safe on the disk. This never waits for a write.
+pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } fails { Error } {
+    let snapshot = s.inner.read() catch { e => fail store_error(e) }
+    let got = try start_reading(snapshot, s.plan)
+    match move got {
+        .Err(e) => {
+            snapshot.close()
+            fail e
+        },
+        .Ok(newer) => {
+            if newer is .Some(plan) { s.plan = plan }
+            s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }
+            Moment { s, snapshot: move snapshot }
+        },
+    }
+}
+
+/// The moment's plan, if that isn't the one we have.
+priv fn start_reading(n: hemolith.store.Snapshot, plan: Plan) -> Option<Plan> needs { std.sys.Fs } fails { Error } {
+    let meta = n.tree(META) catch { e => fail read_error(page_fault(e)) }
+    let number = structure_number({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
+    if number == plan.number { return .None }
+    let newer = load_plan({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
+    .Some(newer)
+}
+
+/// The structure that this moment's rows have.
+pub fn Moment.schema(m: Moment) -> view hemolith.schema.Schema from { m } { m.s.plan.schema }
+
+/// The number of that structure. It starts at 1 and goes up with each change.
+pub fn Moment.structure(m: Moment) -> u64 { m.s.plan.number }
+
+pub fn Moment.close(move m: Moment) {
+    let Moment { snapshot, .. } = move m
+    snapshot.close()
+}

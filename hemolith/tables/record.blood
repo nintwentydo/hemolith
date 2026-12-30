@@ -1,0 +1,290 @@
+/// What goes in the log for each request, and doing it again after a crash.
+///
+/// A record is the version, then parts, each starting with what it is. They're in the order things happened:
+///
+/// | Part | What's in it |
+/// | --- | --- |
+/// | setup | a new database's ID, its key and its first structure |
+/// | reply | a write ID, its fingerprint and the reply |
+/// | floor | the newest write ID that was cleared away |
+/// | limit | the new limit on row IDs |
+/// | rows | one table's rows: how each was left, and the first row number that isn't set aside |
+/// | structure | the new structure's number, the structure, and the steps to get there |
+///
+/// The bytes could be damaged, so reading them can refuse but never trap.
+namespace hemolith.tables
+
+priv const VERSION: u8 = 1
+priv const SETUP: u8 = 1
+priv const REPLY: u8 = 2
+priv const FLOOR: u8 = 3
+priv const LIMIT: u8 = 4
+priv const ROWS: u8 = 5
+priv const STRUCTURE: u8 = 6
+
+fn start_record() -> Vec<u8> { [VERSION] }
+
+priv fn push_long(mut r: Vec<u8>, b: [u8]) {
+    push_varint(mut r, b.len())
+    r.push_bytes(b)
+}
+
+fn push_setup(mut r: Vec<u8>, id: std.Uuid, secret: [u8], schema: [u8]) {
+    r.push(SETUP)
+    push_id(mut r, id)
+    r.push_bytes(secret)
+    push_long(mut r, schema)
+}
+
+fn push_reply(mut r: Vec<u8>, saved: hemolith.run.SavedReply, floor: Option<std.Uuid>) {
+    r.push(REPLY)
+    push_id(mut r, saved.write.id)
+    r.push_bytes(saved.write.fingerprint)
+    push_long(mut r, saved.reply)
+    if floor is .Some(id) {
+        r.push(FLOOR)
+        push_id(mut r, id)
+    }
+}
+
+fn push_limit(mut r: Vec<u8>, limit: u64) {
+    r.push(LIMIT)
+    r.push_u64_be(limit)
+}
+
+/// Adds how each changed row was left, a part for each table.
+fn push_rows(mut r: Vec<u8>, w: Work) {
+    if w.changed.is_empty() { return }
+    let rows = w.changed.keys()
+    rows.sort_by { a, b => by_row(a, b) }
+    let from: u64 = 0
+    while from < rows.len() {
+        let table = rows[from].table
+        let to = from
+        while to < rows.len() && rows[to].table == table { to += 1 }
+        r.push(ROWS)
+        r.push_u32_be(table)
+        let reserve = w.reserves.get_cloned(table) ?? Reserve { first_free: 0, is_new: false }
+        push_varint(mut r, if reserve.is_new { reserve.first_free } else { 0 })
+        push_varint(mut r, to - from)
+        for row in rows.view_of()[from..to] {
+            let .Some(c) = w.changed.get_cloned(row) else { continue }
+            push_varint(mut r, row.number)
+            r.push(match c.end { .Here => 0, .Gone => 1, .GoneUsed => 2 })
+            push_long(mut r, w.bytes.view_of()[c.at..c.at + c.len])
+        }
+        from = to
+    }
+}
+
+/// `schema` is the new structure as bytes.
+fn push_structure(mut r: Vec<u8>, number: u64, schema: [u8], steps: [hemolith.schema.Step]) {
+    r.push(STRUCTURE)
+    push_varint(mut r, number)
+    push_long(mut r, schema)
+    push_varint(mut r, steps.len())
+    for step in steps {
+        push_varint(mut r, step.change)
+        push_varint(mut r, step.table.to_u64())
+        match step.work {
+            .LosesData => r.push(0),
+            .BuildIndex { index } => { r.push(1); push_varint(mut r, index.to_u64()) },
+            .CheckRows => r.push(2),
+            .BuildUnique { index } => { r.push(3); push_varint(mut r, index.to_u64()) },
+            .NeedsNoRows => r.push(4),
+            .Rewrite { from, to, choices } => {
+                r.push(5)
+                push_varint(mut r, from.to_u64())
+                push_varint(mut r, to.to_u64())
+                push_varint(mut r, choices.len())
+                for c in choices { push_varint(mut r, c.from.to_u64()); push_varint(mut r, c.to.to_u64()) }
+            },
+        }
+    }
+}
+
+// Everything below reads `b` from `at` on, moves `at` past what it read, and trusts nothing.
+
+@cold
+priv fn bad_record(at: u64) -> Error { read_error(fault("bad_record", at)) }
+
+priv fn next_byte(b: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= b.len() { fail bad_record(at) }
+    at += 1
+    b[at - 1]
+}
+
+priv fn next_number(b: [u8], mut at: u64, most: u64) -> u64 fails { Error } {
+    let got = take_varint(b, mut at)
+    let .Some(n) = got else { fail bad_record(at) }
+    if n > most { fail bad_record(at) }
+    n
+}
+
+priv fn next_u32(b: [u8], mut at: u64) -> u32 fails { Error } { next_number(b, mut at, std.u32.MAX.to_u64())?.to_u32() }
+priv fn next_u16(b: [u8], mut at: u64) -> u16 fails { Error } { next_number(b, mut at, std.u16.MAX.to_u64())?.to_u16() }
+
+priv fn next_bytes(b: [u8], mut at: u64, len: u64) -> [u8] from { b } fails { Error } {
+    if at > b.len() || len > b.len() - at { fail bad_record(at) }
+    at += len
+    b[at - len..at]
+}
+
+priv fn next_long(b: [u8], mut at: u64) -> [u8] from { b } fails { Error } {
+    let len = next_number(b, mut at, std.u64.MAX)?
+    next_bytes(b, mut at, len)?
+}
+
+priv fn next_steps(b: [u8], mut at: u64) -> Vec<hemolith.schema.Step> fails { Error } {
+    let steps: Vec<hemolith.schema.Step> = []
+    let count = next_number(b, mut at, std.u64.MAX)?
+    for _ in 0..count {
+        let change = next_number(b, mut at, std.u64.MAX)?
+        let table = next_u32(b, mut at)?
+        let kind = next_byte(b, mut at)?
+        let work: hemolith.schema.Work = match kind {
+            0 => .LosesData,
+            1 => .BuildIndex { index: next_u32(b, mut at)? },
+            2 => .CheckRows,
+            3 => .BuildUnique { index: next_u32(b, mut at)? },
+            4 => .NeedsNoRows,
+            5 => {
+                let from = next_u16(b, mut at)?
+                let to = next_u16(b, mut at)?
+                let choices: Vec<hemolith.schema.ChoiceMove> = []
+                let moves = next_number(b, mut at, std.u64.MAX)?
+                for _ in 0..moves {
+                    let was = next_u16(b, mut at)?
+                    let now = next_u16(b, mut at)?
+                    choices.push(hemolith.schema.ChoiceMove { from: was, to: now })
+                }
+                .Rewrite { from, to, choices }
+            },
+            _ => fail bad_record(at),
+        }
+        steps.push(hemolith.schema.Step { change, table, work })
+    }
+    steps
+}
+
+/// Does the requests in the log again, in order, while a database is being opened.
+struct Replay {
+    /// The structure so far. Its number is 0 until it's been read.
+    plan: Plan,
+    kit: Kit,
+    old: Vec<u8>,
+    /// What went wrong, in more detail than the store can pass on.
+    why: Option<Error>,
+}
+
+fn Replay.new() -> Replay { Replay { plan: Plan.nothing(), kit: Kit { is_noting: false }, old: [], why: .None } }
+
+fn Replay.apply(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let done = try a.apply_all(mut w, s, r.bytes)
+    if done is .Err(e) {
+        a.why = .Some(e.clone())
+        fail hemolith.store.Error.Stopped
+    }
+}
+
+priv fn Replay.apply_all(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, b: [u8]) needs { std.sys.Fs } fails { Error } {
+    let at: u64 = 0
+    let version = next_byte(b, mut at)?
+    if version != VERSION { fail Error.OtherFormat { found: version.to_u32() } }
+    while at < b.len() {
+        let part = next_byte(b, mut at)?
+        match part {
+            SETUP => a.set_up(mut w, s, b, mut at)?,
+            REPLY => {
+                let key = next_bytes(b, mut at, 16)?
+                let print = next_bytes(b, mut at, FINGERPRINT)?
+                let reply = next_long(b, mut at)?
+                a.old.clear()
+                a.old.push_bytes(print)
+                a.old.push_bytes(reply)
+                w.put(s, REPLIES, key, a.old) catch { e => fail store_error(e) }
+            },
+            FLOOR => {
+                let floor = next_bytes(b, mut at, 16)?
+                clear_replies(mut w, s, floor)?
+            },
+            LIMIT => {
+                let limit = next_bytes(b, mut at, 8)?
+                w.put(s, META, b"ids", limit) catch { e => fail store_error(e) }
+            },
+            ROWS => {
+                a.know(mut w, s)?
+                a.rows(mut w, s, b, mut at)?
+            },
+            STRUCTURE => {
+                a.know(mut w, s)?
+                a.structure(mut w, s, b, mut at)?
+            },
+            _ => fail bad_record(at),
+        }
+    }
+}
+
+/// Reads the structure that the data file has, the first time that a record needs it.
+priv fn Replay.know(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session) needs { std.sys.Fs } fails { Error } {
+    if a.plan.number != 0 { return }
+    a.plan = load_plan({ key, mut out => try w.get(s, META, key, mut out) }) catch { e => fail read_error(e) }
+}
+
+priv fn Replay.set_up(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, b: [u8], mut at: u64) needs { std.sys.Fs } fails { Error } {
+    let id = next_bytes(b, mut at, 16)?
+    let secret = next_bytes(b, mut at, 16)?
+    let schema = next_long(b, mut at)?
+    let read = read_schema(schema) catch { e => fail read_error(e) }
+    write_setup(mut w, s, id_at(id, 0), secret, schema) catch { e => fail store_error(e) }
+    a.plan = Plan.of(1, read)
+}
+
+/// Every reply up to the floor was cleared away, so doing that again gives the same records.
+priv fn clear_replies(mut w: hemolith.store.Write, s: hemolith.store.Session, floor: [u8]) needs { std.sys.Fs } fails { Error } {
+    let old: Vec<Vec<u8>> = []
+    let to = floor.to_vec()
+    to.push(0)
+    w.scan(s, REPLIES, [], .Some(to), .Forwards) { key, _value => old.push(key.to_vec()); true } catch { e => fail read_error(page_fault(e)) }
+    for key in old { let _ = w.delete(s, REPLIES, key) catch { e => fail store_error(e) } }
+    w.put(s, META, b"floor", floor) catch { e => fail store_error(e) }
+}
+
+priv fn Replay.rows(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, b: [u8], mut at: u64) needs { std.sys.Fs } fails { Error } {
+    let table = std.bytes.load_u32_be(next_bytes(b, mut at, 4)?, 0)
+    let .Some(t) = a.plan.table_at(table) else { fail bad_record(at) }
+    let first_free = next_number(b, mut at, MOST_ROWS + 1)?
+    if first_free != 0 { put_number(mut w, s, next_key(table), first_free) catch { e => fail store_error(e) } }
+    let count = next_number(b, mut at, std.u64.MAX)?
+    for _ in 0..count {
+        let number = next_number(b, mut at, MOST_ROWS)?
+        let end = next_byte(b, mut at)?
+        let bytes = next_long(b, mut at)?
+        if number == 0 || end > 2 { fail bad_record(at) }
+        let key = number_key(number)
+        let was_here = w.get(s, rows_tree(table), key, mut a.old) catch { e => fail read_error(page_fault(e)) }
+        if end == 0 {
+            let .Some(saved) = open_saved(bytes) else { fail bad_record(at) }
+            if was_here && !has_id(a.old, saved.id) { fail bad_record(at) }
+            change_row(a.plan, t, number, a.old, bytes, mut w, s, mut a.kit) catch { e => fail change_error(e) }
+            continue
+        }
+        if bytes.len() != 16 || was_here && !has_id(a.old, id_at(bytes, 0)) { fail bad_record(at) }
+        change_row(a.plan, t, number, a.old, [], mut w, s, mut a.kit) catch { e => fail change_error(e) }
+        if end == 2 { w.put(s, used_tree(table), bytes, []) catch { e => fail store_error(e) } }
+    }
+}
+
+priv fn has_id(saved: [u8], id: std.Uuid) -> bool { if open_saved(saved) is .Some(x) { x.id == id } else { false } }
+
+priv fn Replay.structure(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, b: [u8], mut at: u64) needs { std.sys.Fs } fails { Error } {
+    let number = next_number(b, mut at, std.u64.MAX)?
+    if number != a.plan.number + 1 { fail bad_record(at) }
+    let bytes = next_long(b, mut at)?
+    let schema = read_schema(bytes) catch { e => fail read_error(e) }
+    let steps = next_steps(b, mut at)?
+    let next = Plan.of(number, schema)
+    move_trees(mut w, s, a.plan, next, steps, mut a.kit) catch { e => fail change_error(e) }
+    save_schema(mut w, s, number, bytes) catch { e => fail store_error(e) }
+    a.plan = next
+}
