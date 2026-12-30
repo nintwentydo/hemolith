@@ -964,10 +964,15 @@ def upkeep(server, ann):
 def stop_after_upkeep(server, ann):
     """The last request ends while a slow upkeep runs. It's still called once more, which `stop` checks."""
     c, got = server.client(), []
-    c.ask("upkeep 700")
-    t = threading.Thread(target=lambda: got.append(server.client().value("wait 1000")))
+    before = int(c.value("upkeep 3000"))
+    # Once there's another call, it's one that takes 3 seconds, and the request ends long before it does.
+    until = time.monotonic() + 10
+    while int(c.value("upkeep")) == before:
+        expect(time.monotonic() < until, "upkeep isn't called")
+        time.sleep(0.01)
+    t = threading.Thread(target=lambda: got.append(server.client().value("wait 1500")))
     t.start()
-    time.sleep(0.3)
+    wait_until_held(server, "running")
     code, _ = server.stop()
     t.join()
     expect(got == ["yes"] and code == 0, f"got {got}, exit {code}")
@@ -1166,7 +1171,7 @@ SLOW_ATTACKS = [
     ("half a request, then a reset", half_then_reset, {}, 0),
     ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
     ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
-    ("upkeep once more at the end", stop_after_upkeep, {}, 1),
+    ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
     ("a log with every request", log_has_everything, {}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
