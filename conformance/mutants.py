@@ -256,12 +256,12 @@ def main(args=None):
         for mistake, (wrong, caught) in zip(mistakes, pool.map(lambda m: try_mistake(m, questions, options), mistakes)):
             if wrong:
                 bad += 1
-                print(f"✗ {mistake[0]}\n    Can't be used, because {wrong}")
+                print(f"✗ {mistake[0]}\n    Can't be used, because {wrong}", flush=True)
             elif not caught:
                 missed.append(mistake[0])
             else:
                 more = f", and {len(caught) - 3} more" if len(caught) > 3 else ""
-                print(f"✓ {mistake[0]}\n    noticed by {'; '.join(caught[:3])}{more}")
+                print(f"✓ {mistake[0]}\n    noticed by {'; '.join(caught[:3])}{more}", flush=True)
     if missed:
         print("\nNothing noticed these:")
         for name in missed:
