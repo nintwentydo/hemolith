@@ -37,8 +37,11 @@ test "random bytes are never a trap" {
         let t = std.tape.fresh(seed)
         let rx = std.bytes.Bytes.new()
         for _ in 0..t.pick(12) { if t.pick(8) == 0 { rx.push_byte(t.pick(256).to_u8()) } else { rx.push_str(pieces[t.pick(16)]) } }
-        let _ = has_final_head(rx.view_of())
-        let _ = read_head(rx.view_of())
+        let (look, head) = read_head(rx.view_of())
+        assert (look is .Final) == head.is_some()
+        if head is .Some(h) { assert h.end <= rx.len() }
+        // Sending stops for the same replies that end the wait for one.
+        if !(look is .Interim { .. }) { assert has_final_head(rx.view_of()) == !(look is .More) }
     }
 }
 

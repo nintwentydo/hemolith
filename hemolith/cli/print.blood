@@ -96,7 +96,7 @@ priv fn finish(mut p: Printer, columns: Option<[hemolith.wire.Column]>, changed:
 }
 
 priv fn push_end(mut p: Printer, columns: Option<[hemolith.wire.Column]>, changed: u64) fails { hemolith.wire.Error } {
-    if columns is .Some(columns) { begin(mut p, columns)? }
+    if columns is .Some(names) { begin(mut p, names)? }
     match p.format {
         .Json => {
             p.json.changed(changed)
@@ -127,12 +127,12 @@ priv fn flush(mut p: Printer) needs { std.sys.Stdio } {
 /// One field of a CSV file, as RFC 4180 has it. A missing value is empty, and empty text is `""`, so they can
 /// be told apart.
 priv fn push_field(mut out: std.bytes.Bytes, text: Option<str>, to_terminal: bool) {
-    let .Some(text) = text else { return }
-    let text = if to_terminal { escaped(text) } else { text }
-    let plain = !text.is_empty() && !text.contains("\"") && !text.contains(",") && !text.contains("\n") && !text.contains("\r")
-        && !text.starts_with(" ") && !text.ends_with(" ")
-    if plain { out.push_str(text); return }
+    let .Some(given) = text else { return }
+    let shown = if to_terminal { escaped(given) } else { given }
+    let plain = !shown.is_empty() && !shown.contains("\"") && !shown.contains(",") && !shown.contains("\n") && !shown.contains("\r")
+        && !shown.starts_with(" ") && !shown.ends_with(" ")
+    if plain { out.push_str(shown); return }
     out.push_str("\"")
-    out.push_str(text.replace("\"", "\"\""))
+    out.push_str(shown.replace("\"", "\"\""))
     out.push_str("\"")
 }

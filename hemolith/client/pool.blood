@@ -30,7 +30,7 @@ priv fn keep_link(c: Client, move link: Link) needs { std.sys.Net, std.sys.Poll,
         // The one that's been here longest is always first.
         let extra: Vec<Link> = Vec.new_linear<Link>()
         while Vec.len_linear(idle) > most || (Vec.len_linear(idle) > 0 && Vec.view_linear(idle)[0].line.idle_since < oldest) {
-            if move (Vec.try_remove(mut idle, 0)) is .Some(link) { Vec.push_linear(mut extra, move link) }
+            if move (Vec.try_remove(mut idle, 0)) is .Some(old) { Vec.push_linear(mut extra, move old) }
         }
         extra
     }

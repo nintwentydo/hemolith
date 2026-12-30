@@ -29,6 +29,7 @@ priv struct World {
 priv enum Slip { None, ForgetsAnUnsureTry, TrustsBusy, StartsAGivenIdAtNo, GoesOnAfterBadLogin, IgnoresMaybeDone, OneTryTooMany }
 
 /// `truth_only` leaves out the rule in words, to see what the truth alone catches.
+@derive(Copy)
 priv struct Trying { priv tries: u64, priv slip: Slip, priv truth_only: bool }
 
 priv const BUSY: Outcome = Outcome.Refused { soon: true, settled: false, certain: true }
