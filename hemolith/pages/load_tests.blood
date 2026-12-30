@@ -185,6 +185,20 @@ test "a load given to the wrong write doesn't lose its pages" {
     }
 }
 
+test "a finished load that no write takes gives its pages back" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let pages: Vec<NewPage> = []
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        let loaded = small_load(w, mut toy.space, mut pages)?
+        assert pages.len() > 2 && toy.space.free() == 0
+        loaded.abandon(mut toy.space)
+        assert toy.space.free() == pages.len()
+    }
+}
+
 test "how full to make the pages of a load is up to the caller" {
     provide { std.sys.MemFs } {
         let file = no_file()?

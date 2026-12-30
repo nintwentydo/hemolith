@@ -245,6 +245,13 @@ test "a map that can't be right is refused when the file is opened" {
             let got = try Space.open(Uncached { file }, root, [])
             if !(got is .Err(.Damaged { what: .Contents, .. })) { std.test.fail_msg("${b.0} was let through") }
         }
+        // The same map as the first, but its top page is in the last root slot.
+        let root = with_map(file, [(name_key(0), bits_of([]))])?
+        let leaf = std.sys.Fs.read_exact_at(file, root.map.at.page.to_u64() * PAGE, PAGE)?
+        let _ = std.sys.Fs.write_at(file, 8 * PAGE, leaf)?
+        let moved = SavedRoot { map: Root { at: PageRef { page: 8, sum: root.map.at.sum }, ..root.map }, extra: [], ..root }
+        assert (try Space.open(Uncached { file }, moved, [])) is .Err(.Damaged { page: 8, what: .Contents })
+        assert check_saved(Uncached { file }, moved).len() > 0
     }
 }
 
