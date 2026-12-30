@@ -52,6 +52,9 @@ in memory after a flush that failed, so the older one has to stay until another 
 
 `close` doesn't flush. A record that nobody waited for may be gone.
 
+`create` won't write over files that are already there. If the program dies partway through `create`, there's no root yet, so the store
+has to delete `log0` and `log1` before it tries again.
+
 Only one program can use a folder at a time. The log doesn't check that, so the store has to.
 
 ## How it works
