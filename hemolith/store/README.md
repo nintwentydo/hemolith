@@ -27,6 +27,8 @@ It puts three packages together: [pages](../pages) has the trees, [cache](../cac
 | `finish_without_log(session)` | Slow structure changes. Other writes wait, readers carry on with the old version, and a crash leaves the old version |
 | `give_up(session, answer)` | It's refused, or there's nothing to change. Then call `wait` to get the answer out |
 
+`begin` waits for its turn for as long as that takes. `begin_within` waits for a time you choose and then says `.None`, so you can look at a time limit or a stop button and ask again. There's no queue, so asking again doesn't lose your place.
+
 **Why `give_up` makes you wait:** a write starts from the newest state, even if that isn't on the disk yet. So "that name is taken" can be based on a save that the power is about to undo. `wait` returns once whatever the answer was based on is safe.
 
 After a read fails, close that session and open another. Otherwise some pages come from the disk every time.
@@ -44,10 +46,12 @@ A **tidy-up** moves what's in memory to the data file, so that the log can start
 
 A crash at any point leaves the last root and everything it needs.
 
+The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up never leaves the disk with everything to do at once. If a write makes the log's file longer meanwhile, it saves the last root again with the new size, in between two of those flushes.
+
 | Rule | Why |
 | --- | --- |
 | Pages are free once no snapshot, and no root that a crash could bring back, needs them | Otherwise something still in use gets written over |
-| Only one thread at a time writes to the data file or flushes it | Linux reports a failed flush once. If two flush, the wrong one can hear it |
+| Only one thread at a time flushes the data file. If that fails, it stops the database before anyone else can flush | Linux only reports a failed flush once, so the next one would look fine |
 | A flush that failed is never tried again | Linux forgets what it couldn't write, so a second try looks fine and isn't |
 | After a failed flush, opening keeps the older roots' pages until a new root is safe, and refuses once six openings in a row have failed | The newest root may only be in memory. More tries would write over the last one that's really there |
 | A structure change gets two copies of its root, and a mark in the log | It isn't in the log, so an older root would bring the database back without it. If both copies are damaged, the mark makes opening refuse |

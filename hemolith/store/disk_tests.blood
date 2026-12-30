@@ -274,7 +274,7 @@ priv layer DriveState(): Drive {
         p.len()
     }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        let held = std.sync.Shared.with_mutex(disk) { mut d => d.counts.writes + 1 == d.faults.hold_write }
+        let held = std.sync.Shared.with_mutex(disk) { mut d => let held = d.counts.writes + 1 == d.faults.hold_write; if held { d.faults.hold_write = 0 }; held }
         if held { begun.count_down(); gone.wait() }
         let wrote: Result<u64, std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.edges += 1
@@ -311,9 +311,14 @@ priv layer DriveState(): Drive {
         }
     }
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
-        let f = std.sync.Shared.with_mutex(disk) { mut d => (d.counts.flushes + 1 == d.faults.hold, d.faults.slow) }
-        if f.0 { begun.count_down(); gone.wait() }
-        if f.1 { for i in 0u64..40_000 { let _ = i.black_box() } }
+        let (held, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
+            // It isn't counted until it's done, and only one can be held.
+            let held = d.counts.flushes + 1 == d.faults.hold
+            if held { d.faults.hold = 0 }
+            (held, d.faults.slow)
+        }
+        if held { begun.count_down(); gone.wait() }
+        if slow { for i in 0u64..40_000 { let _ = i.black_box() } }
         let failed: Option<std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.edges += 1
             d.counts.flushes += 1
