@@ -141,8 +141,8 @@ test "every way to find rows matches scoring each one" (seed: u64) {
             for kind in [Match.AnyWord, .EveryWord] {
                 let all = ref_scores(rows, search, kind)?
                 let some = [h for h in all if passing.passes(h.row)]
-                // Every word is only checked after the filter, so it can be asked about any row.
-                let possible = if kind == .AnyWord { [h.row for h in all] } else { [x.row for x in rows] }
+                // The filter can be slow, so it's only asked about rows that match.
+                let possible = [h.row for h in all]
                 for limit in [0u64, 1, 2, 3, 10, std.u64.MAX] {
                     assert same_hits(best_in(index, search, kind, limit, every_row)?, ref_top(all, limit, .Largest))
                     let asked: Vec<u64> = []

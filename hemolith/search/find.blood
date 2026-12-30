@@ -388,7 +388,8 @@ priv fn rows_with_every(search: Search, words: Lookup, passes: ([u64], mut Vec<b
         table.lists[at] = .Some(move list)
     }
     tidy(mut table.rows)
-    keep_passing(mut table.rows, passes)?
     keep_every(mut table, search, words)?
+    // The filter goes last because it may read each row from disk, and few rows have every word.
+    keep_passing(mut table.rows, passes)?
     table
 }
