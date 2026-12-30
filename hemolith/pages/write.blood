@@ -64,13 +64,13 @@ pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> 
     }
 }
 
-priv fn source_of<S: std.Copy>(w: Write<S>) -> Source<S> { Source { s: w.s, drafts: w.drafts } }
+priv fn source_of<S: std.Copy>(w: Write<S>) -> Source<S> from { w } { Source { s: w.s, drafts: .Some(w.drafts) } }
 
 priv fn name_key(name: u64) -> Vec<u8> { let key: Vec<u8> = []; key.push_u64_be(name); key }
 
 /// The tree called `name`, as it is in the state that `names` leads to. A name that was never used is an empty tree.
 pub fn find_tree<S: PageReader + std.Copy>(s: S, names: Root, name: u64) -> Root needs { std.sys.Fs } fails { Error } {
-    find_tree_from(Source { s, drafts: [] }, names, name)?
+    find_tree_from(Source { s, drafts: .None }, names, name)?
 }
 
 priv fn find_tree_from<S: PageReader + std.Copy>(src: Source<S>, names: Root, name: u64) -> Root needs { std.sys.Fs } fails { Error } {

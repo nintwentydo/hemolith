@@ -1,0 +1,104 @@
+namespace hemolith.pages
+
+/// Reads a range with a cursor, and compares it with the same part of a sorted list.
+priv fn range_is<S: PageReader + std.Copy>(mut c: Cursor<S>, all: [Pair], back: bool) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let out: Vec<u8> = []
+    for n in 0u64..all.len() {
+        let want = if back { all.len() - 1 - n } else { n }
+        assert c.next()?
+        assert c.key() == all[want].key.view_of()
+        c.load(mut out)?
+        assert out == all[want].val
+    }
+    assert !c.next()?
+    assert !c.next()?
+}
+
+/// The first entry that isn't before `key`.
+priv fn from_key(all: Vec<Pair>, key: [u8]) -> u64 { place_in(all, key).at }
+
+test "ranges read both ways match a sorted list, in a finished state and in a write" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        ranges_match(seed, file)?
+    }
+}
+
+priv fn ranges_match(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error, std.NotFound } {
+    let t = std.rand.seeded(seed + 100)
+    let toy = Toy.new()
+    let kshape = seed % 4
+    let vshape = t.below(4)
+    let all: Vec<Pair> = []
+    let got = Entries.new()
+    for _ in 0u64..6 {
+        let s = OnShelf { shelf: toy.shelf, file }
+        let w = Write.begin(s, toy.names, toy.number + 1)
+        for _ in 0u64..400 {
+            let key = key_of(mut t, kshape)
+            let spot = place_in(all, key)
+            if spot.exact && t.below(4) == 0 {
+                assert w.delete(5, key)?
+                let _ = all.try_remove(spot.at)
+                continue
+            }
+            let val = val_of(mut t, vshape)
+            w.put(5, key, val)?
+            if spot.exact { all[spot.at].val = val } else { all.insert(spot.at, Pair { key, val, long: false })? }
+        }
+        // Read the write's own state first, and then the same thing once it's finished.
+        for _ in 0u64..30 {
+            let q = some_range(mut t, kshape, all)
+            let end: Option<[u8]> = if q.open { .None } else { .Some(q.b.view_of()) }
+            let c = w.cursor(5, q.a, end, q.way)?
+            range_is(mut c, all.view_of()[q.from..q.to], q.way == .Backwards)?
+            w.under(5, q.prefix, mut got)?
+            under_is(s, all, q.prefix, got, false)?
+        }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let s = OnShelf { shelf: toy.shelf, file }
+        let root = find_tree(s, toy.names, 5)?
+        for _ in 0u64..30 {
+            let q = some_range(mut t, kshape, all)
+            let end: Option<[u8]> = if q.open { .None } else { .Some(q.b.view_of()) }
+            let c = Cursor.open(s, root, q.a, end, q.way)
+            range_is(mut c, all.view_of()[q.from..q.to], q.way == .Backwards)?
+            under(s, root, q.prefix, mut got)?
+            under_is(s, all, q.prefix, got, true)?
+        }
+    }
+}
+
+/// A range from `a` to `b`, and which entries are in it.
+priv struct Query { a: Vec<u8>, b: Vec<u8>, open: bool, way: Direction, from: u64, to: u64, prefix: Vec<u8> }
+
+priv fn some_range(mut t: std.rand.Rng, kshape: u64, all: Vec<Pair>) -> Query {
+    let a = if t.below(5) == 0 { [] } else { key_of(mut t, kshape) }
+    let b = key_of(mut t, kshape)
+    if t.below(3) == 0 && all.len() > 0 { a = all[t.below(all.len())].key.clone() }
+    if t.below(3) == 0 && all.len() > 0 { b = all[t.below(all.len())].key.clone() }
+    let open = t.below(5) == 0
+    let from = from_key(all, a)
+    let to = if open { all.len() } else { std.num.max(from_key(all, b), from) }
+    let whole = if t.below(4) > 0 && all.len() > 0 { all[t.below(all.len())].key.clone() } else { key_of(mut t, kshape) }
+    let prefix = whole.view_of()[..t.below(whole.len() + 1)].to_vec()
+    Query { a, b, open, way: if t.below(2) == 0 { .Backwards } else { .Forwards }, from, to, prefix }
+}
+
+/// Whether `got` is every entry whose key starts with `prefix`.
+priv fn under_is<S: PageReader + std.Copy>(s: S, all: Vec<Pair>, prefix: [u8], got: Entries, finished: bool) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    for p in all {
+        if !std.bytes.starts_with(p.key, prefix) { continue }
+        assert n < got.len() && got.key(n) == p.key.view_of()
+        match got.value(n) {
+            .Short { bytes } => { assert bytes == p.val.view_of() },
+            .Long { value } => if finished { load(s, value, mut out)?; assert out == p.val },
+        }
+        n += 1
+    }
+    assert n == got.len()
+}
