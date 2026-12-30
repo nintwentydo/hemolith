@@ -32,6 +32,8 @@ priv struct Faults {
     priv quota: bool = false,
     /// This flush stops partway until `Drive.let_go`.
     priv hold: u64 = 0,
+    /// This write waits for `Drive.let_go` before it does anything.
+    priv hold_write: u64 = 0,
     /// Every flush takes a while, as real ones do, so that callers pile up behind it.
     priv slow: bool = false,
 }
@@ -91,7 +93,7 @@ priv shareable service Drive {
     fn bytes(file: u64, flushed: bool) -> Vec<u8>
     /// What's flushed in every file at the same moment.
     fn flushed() -> Vec<Vec<u8>>
-    /// Waits until the held flush has begun, then lets it finish.
+    /// Waits until the held flush or write has begun, then lets it finish. A test can only hold one.
     fn wait_for_hold()
     fn let_go()
     fn replace(file: u64, bytes: [u8])
@@ -272,6 +274,8 @@ priv layer DriveState(): Drive {
         p.len()
     }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let held = std.sync.Shared.with_mutex(disk) { mut d => d.counts.writes + 1 == d.faults.hold_write }
+        if held { begun.count_down(); gone.wait() }
         let wrote: Result<u64, std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.edges += 1
             d.counts.writes += 1

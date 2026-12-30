@@ -76,9 +76,14 @@ priv fn copy_rows(mut w: Write, s: Session, keeps: u64) needs { std.sys.Fs } fai
     w.put(s, 3, COPIED, v.view_of())?
 }
 
+/// `begin`, by asking again and again for a moment at a time.
+priv fn begin_by_asking(s: Session) -> Write fails { Error } {
+    loop { if s.begin_within(std.time.nanos(100_000))? is .Some(w) { return w } }
+}
+
 /// The same, and maybe without the log, as a slow structure change does.
 priv fn save_either(s: Session, keeps: u64, logged: bool) -> u64 needs { std.sys.Fs } fails { Error } {
-    let w = s.begin()?
+    let w = if logged { s.begin()? } else { begin_by_asking(s)? }
     let made: Result<u64, Error> = try { if !logged { copy_rows(mut w, s, keeps)? }; add_next(mut w, s, keeps)? }
     match move made {
         .Ok(n) => { if logged { w.finish(s, 0, next_record(n, keeps).view_of(), .Ordinary)? } else { w.finish_without_log(s)? }; n },
@@ -88,7 +93,7 @@ priv fn save_either(s: Session, keeps: u64, logged: bool) -> u64 needs { std.sys
 
 /// Starts a write, looks at the count, and is turned down. The count is the answer.
 priv fn ask(s: Session) -> u64 needs { std.sys.Fs } fails { Error } {
-    let w = s.begin()?
+    let w = begin_by_asking(s)?
     let v: Vec<u8> = []
     let got = try w.get(s, 3, COUNT, mut v)
     let answer = w.give_up(s, count_from(v)).wait(s)?
@@ -359,6 +364,37 @@ test "threads: a write that runs out of room waits for the tidy-up that's runnin
             for i in 0u64..saved.load(.Relaxed) { assert has(s, i)? }
             assert !(has(s, saved.load(.Relaxed))?)
         }
+    }
+}
+
+/// Waits up to ten seconds for its turn, then drops the write.
+priv fn gets_a_turn(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    match (try s.begin_within(std.time.millis(10_000))) {
+        .Ok(.Some(w)) => (try w.give_up(s, ()).wait(s)).is_ok(),
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+test "threads: whoever waits a while for their turn gets it as soon as it's free" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), next_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let w = s.begin()?
+        let got = false
+        scope {
+            let waiter = fork { gets_a_turn(db) }
+            a_moment()
+            w.give_up(s, ()).wait(s) ?? {}
+            got = std.tasks.Task.join_ok(move waiter)
+        }
+        assert got
+        assert by_itself(db, true) == .Some(1)
     }
 }
 

@@ -252,6 +252,15 @@ test "errors: it gives up before it writes over the last root that it's sure of"
 priv enum End { Save, SaveWithoutLog, GiveUp }
 
 /// The data file goes wrong under a load, so the database stops. Whoever has the write may not notice, and tries to save it anyway.
+/// Whether `begin_within` says that the database has stopped.
+priv fn is_refused(s: Session) -> bool needs { std.sys.Fs } {
+    match (try s.begin_within(std.time.millis(1))) {
+        .Ok(.Some(w)) => { w.give_up(s, ()).wait(s) ?? {}; false },
+        .Ok(.None) => false,
+        .Err(e) => e == Error.Stopped,
+    }
+}
+
 test "errors: nothing can be saved, read or started once the database has stopped" {
     for f in [Faults { write: 1 }, Faults { flush: 1, shows_lost: true }, Faults { flush: 1 }] {
         for end in [End.Save, .SaveWithoutLog, .GiveUp] {
@@ -269,6 +278,8 @@ test "errors: nothing can be saved, read or started once the database has stoppe
                     let loaded = try load_rows(mut w, s, 5, 300, "loaded ".repeat(30))
                     Drive.set_faults(Faults {})
                     assert loaded == .Err(Error.Stopped)
+                    // This write still has the turn, so anyone else would wait for nothing.
+                    assert is_refused(s)
                     let _ = try make(mut w, s, change(1, "k4", "changed").view_of())
                     let writes = Drive.counts().writes
                     let done = match end {
@@ -278,6 +289,7 @@ test "errors: nothing can be saved, read or started once the database has stoppe
                     }
                     if done != .Err(Error.Stopped) { let _ = dbg("$end: $done") }
                     assert done == .Err(Error.Stopped)
+                    assert is_refused(s)
                     match (try s.begin()) { .Ok(w) => { w.give_up(s, ()).wait(s) ?? {}; assert false }, .Err(e) => assert e == Error.Stopped }
                     match (try s.read()) { .Ok(n) => { n.close(); assert false }, .Err(e) => assert e == Error.Stopped }
                     assert (try s.tidy()) == .Err(Error.Stopped)

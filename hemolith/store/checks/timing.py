@@ -5,7 +5,7 @@ Build both programs first, from the workspace root:
     blood build hemolith.log_check.main --release -o ./log_check
 Run: python3 hemolith/store/checks/timing.py PART ./store_check ./log_check FOLDER...   (one folder on each disk to test)
 
-PART is saves, reads, opening or memory. Each takes a few minutes, and memory=64,16 only does 64 MB of memory with a 16 MB log. Every
+PART is saves, turns, reads, opening or memory. Each takes a few minutes, and memory=64,16 only does 64 MB of memory with a 16 MB log. Every
 row is 100 bytes. The ways take turns, so other work slows them all alike, and each number is the middle of the rounds.
 """
 import os
@@ -83,6 +83,15 @@ def saves(program, log, parent):
         print(f'{name}: {middle(plain[name])[0]:,.0f} a second')
 
 
+def turns(program, _log, parent):
+    """How long the unluckiest writer waits, because nobody has a place in a queue."""
+    print('| Callers, one row each | Writes a second | Longest wait for a turn, ms | Slowest write, ms | Slowest plain flush meanwhile, ms |\n' + '| --- ' * 5 + '|')
+    for callers in (1, 8, 64):
+        with Database(program, parent) as db, Plain(db.folder) as plain:
+            rows = [db.run('save', callers=callers, millis=8000, cache=256) for _ in range(3)]
+        print(f'| {callers} | {statistics.median(r[0] * 1e6 / r[2] for r in rows):,.0f} | {max(r[8] for r in rows) / 1000:,.0f} | {max(r[4] for r in rows) / 1000:,.0f} | {max(plain.took) * 1000:,.0f} |', flush=True)
+
+
 def reads(program, _log, parent):
     with Database(program, parent) as db:
         print('| Readers | Memory | Rows read a second, alone | With 1 writer | With 8 writers |\n| --- | --- | --- | --- | --- |')
@@ -150,7 +159,7 @@ def memory(program, _log, parent, only=''):
                 continue
             with Database(program, parent, rows=4_000_000) as db, Plain(db.folder) as plain:
                 changes = log * 1_000_000 // 108 * (5 if log == 16 else 3)
-                writes, changed, took, _, slowest, written, tidied, waiting = db.run('save', callers=8, each=100, cache=cache, log=log, millis=200_000, changes=changes)
+                writes, changed, took, _, slowest, written, tidied, waiting, _ = db.run('save', callers=8, each=100, cache=cache, log=log, millis=200_000, changes=changes)
                 print(f'| {cache} MB | {log} MB | {changed:,} | {changed * 1e6 / took:,.0f} | {(written + waiting) / changed:.2f} | {tidied} | {slowest / 1000:,.0f} | {max(plain.took) * 1000:,.0f} |', flush=True)
 
 

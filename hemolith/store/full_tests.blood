@@ -256,11 +256,11 @@ test "full: the file is never shorter than its root says" {
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        for rows in [3u64, 30, 100, 300, 1000] {
+        for rows in [3u64, 30, 100, 300, 1000, 4000] {
             let w = s.begin()?
             let l = w.start_load(s, 100)
             // None of it gets as far as the file.
-            let added = try { for i in 1000u64..1000 + rows { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("loaded ".repeat(30)).view_of())?; l.out.clear() } }
+            let added = try { for i in 10_000u64..10_000 + rows { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("loaded ".repeat(30)).view_of())?; l.out.clear() } }
             l.give_up(s)
             w.give_up(s, ()).wait(s)?
             added?

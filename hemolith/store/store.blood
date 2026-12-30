@@ -176,7 +176,7 @@ pub struct Store { priv core: Core, priv log: hemolith.log.Log }
 
 /// Everything but the log, which isn't there yet while a database is being opened.
 ///
-/// Locks are always taken in this order: `turn`, `file_turn`, `growing`, `desk`, `shown`.
+/// Locks are always taken in this order: `turn`, `file_turn`, `flush_turn`, `growing`, `desk`, `shown`.
 struct Core {
     /// No two open databases in one program share this. It's in every write.
     priv id: u64,
@@ -187,8 +187,11 @@ struct Core {
     priv cache: hemolith.cache.Cache<hemolith.cache.NoSteps>,
     /// Whoever has this is the one write that's running.
     priv turn: std.sync.Semaphore,
-    /// Whoever has this is the only one who can write to the data file.
+    /// Whoever has this is the only one who can write pages to the data file.
     priv file_turn: std.sync.Semaphore,
+    /// Whoever has this is the only one who can flush the data file, or write a root to it. If a flush fails, they stop the store
+    /// before they let go: Linux only says so once, so the next flush would look fine.
+    priv flush_turn: std.sync.Semaphore,
     /// Whoever has this is the only one who can make the data file longer.
     priv growing: std.sync.Semaphore,
     /// Whoever has this is the only one who can use `desk`. Go through `with_desk`.

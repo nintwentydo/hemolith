@@ -28,8 +28,10 @@ LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name i
 PAGES_FILE, PAGES_READER = 'hemolith/pages/file.blood', 'hemolith/pages/reader.blood'
 
 # The first flush in save_root is for the pages, and the second is for the root.
-FLUSH = '    flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }\n'
-PAGES_FLUSH = '    let map = write_map(store, saved.map, changes)?\n' + FLUSH
+FLUSH = '    store.flush()?\n'
+MAP = '    let map = write_map(store, store.with_desk({ mut d => d.saved.map }), changes)?\n'
+PAGES_FLUSH = MAP + '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n' + FLUSH
+DATA_FLUSH = 'std.sys.Fs.sync(s.data, .Stable) catch {'
 ROOT_WRITE = '    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }\n'
 ROOT_FLUSH = ROOT_WRITE + FLUSH
 RELEASE = '        let _ = d.space.release(saved.number)\n'
@@ -42,7 +44,7 @@ MISTAKES = [
     ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(logged)?\n    if grew', '    if grew')]),
     ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(logged)?\n    if grew', '    if grew')]),
     ('2. shows a change before the flush', 'threads: a refusal', '', [
-        (WRITE, 'names: sealed.names }, move sealed)\n    Handed', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    Handed'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+        (WRITE, 'names: sealed.names }, move sealed)\n    match', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    match'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
     ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
     ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
     ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
@@ -60,7 +62,7 @@ MISTAKES = [
         (TIDY, '    let done: Option<()> = try log.finish(move switched) { mark => kept', '    let kept: Option<hemolith.log.Mark> = .None\n    let done: Option<()> = try log.finish(move switched) { mark => kept'),
         (TIDY, '    // Only helps to notice damage later, so', '    if kept is .Some(mark) { let saved: Option<()> = try s.save_root(state, changes, mark, log_sizes); if saved.is_none() { store.stop(); fail Error.Stopped } }\n    // Only helps to notice damage later, so')]),
     ('8. uses old pages again before the new root is safe', 'power: any', '0:16', [
-        (TIDY, RELEASE, ''), (TIDY, '    let (saved, unsure) = store.with_desk { mut d => (d.saved, d.unsure) }\n', '    let (saved, unsure) = store.with_desk { mut d => let _ = d.space.release(d.saved.number); (d.saved, d.unsure) }\n')]),
+        (TIDY, RELEASE, ''), (TIDY, MAP, '    store.with_desk { mut d => let _ = d.space.release(d.saved.number) }\n' + MAP)]),
     ('9. uses pages again while somebody is reading them', 'ordinary: a snapshot', '', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
     ('9. the same, with many readers', 'threads: many', '0:2', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
     ('10. keeps one root', 'power: any', '0:16', [(PAGES_FILE, '    let newest = newest_slot(slots)\n', '    if slots.len() > 0 { return 0 }\n    let newest = newest_slot(slots)\n')]),
@@ -68,7 +70,7 @@ MISTAKES = [
         (WRITE, 'fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n',
                 'fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n    if (try log.append(time, record[..record.len / 2])) is .Err(e) { fail log_error(e) }\n')]),
     ('12. tries a failed log flush again', 'errors: each', '', [(LOG, LOG_FLUSH, 'if !t.records.is_empty() { if !(try { flush(fd)?; true } catch { _ => false }) { flush(fd)? } }')]),
-    ('12. tries a failed flush of the data file again', 'errors: each', '', [(TIDY, '{ std.sys.Fs.sync(data, .Stable)? }', '{ if (try std.sys.Fs.sync(data, .Stable)) is .Err(_) { std.sys.Fs.sync(data, .Stable)? } }')]),
+    ('12. tries a failed flush of the data file again', 'errors: each', '', [(TIDY, '    ' + DATA_FLUSH, '    if (try std.sys.Fs.sync(s.data, .Stable)).is_ok() { return }\n    ' + DATA_FLUSH)]),
     ("13. a tidy-up forgets what the last write did", 'power: any', '', [(TIDY, 'names: state.names, map, pages, extra', 'names: if saved.number > 1 { saved.names } else { state.names }, map, pages, extra')]),
     ('14. trusts a root that might only be in memory', 'errors: a root', '', [(OPEN, 'let proven = opening.root_proven() || core.options.machine_restarted', 'let proven = opening.root_proven() || core.options.machine_restarted || unsure_is_fine()'), (OPEN, 'priv fn release_all(', 'priv fn unsure_is_fine() -> bool { true }\n\npriv fn release_all(')]),
     ('15. takes damage in the middle of the log for the end', 'damage: in any', '', [
@@ -90,7 +92,7 @@ MISTAKES = [
     ("carries on after a failed log flush", 'errors: each', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { return }\n')]),
     ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
     ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    // Only helps', '    if done.is_none() { return }\n    // Only helps')]),
-    ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, '{ std.sys.Fs.sync(data, .Stable)? }', '{ std.sys.Fs.sync(data, .Ordered)? }')]),
+    ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, DATA_FLUSH, DATA_FLUSH.replace('.Stable', '.Ordered'))]),
     ("lets go of the older roots at once after a failed flush", 'errors: a root', '', [(OPEN, '        if proven { release_all(core, mut older) }', '        release_all(core, mut older)')]),
     ("doesn't count failed openings", 'errors: it gives up', '', [(OPEN, 'd.unsure = if proven { 0 } else { d.unsure + 1 }', 'd.unsure = 0')]),
 
@@ -99,7 +101,7 @@ MISTAKES = [
     ('nothing in the log about a structure change', 'damage: to the newest', '', [(TIDY, 'let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
     ("doesn't leave a note when things go quiet", 'damage: to the last', '', [(TIDY, '    log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }\n', '    let _ = log\n')]),
     ("doesn't look at how long the log's files are", 'damage: a log file', '', [(OPEN, '        check_sizes(folder, found.log_sizes)?\n', '')]),
-    ("doesn't save the size of a log file that grew", 'damage: a log file', '', [(WRITE, '    if grew { s.save_sizes()? }\n', '')]),
+    ("doesn't save the size of a log file that grew", 'damage: a log file', '', [(WRITE, '    if grew is .Some(sizes) { s.save_sizes(sizes)? }\n', '')]),
     ("believes how long a log file looks after a failed flush", 'errors: a failed', '', [(OPEN, 'mark, s.store.with_desk({ mut d => d.log_sizes }))?', 'mark, log_sizes(s.store.folder)?)?')]),
     ("the full check doesn't look at pages", 'damage: in any', '', [('hemolith/store/check.blood', '    problems\n}', '    let _ = problems\n    []\n}')]),
 
@@ -128,8 +130,8 @@ MISTAKES = [
     ("tries a full disk again at every upkeep", 'full: a disk', '', [(TIDY, 'if looks % LOOK_EVERY == 0 {', 'if looks > 0 {')]),
     ("a tidy-up with nothing to save forgets that the disk may have room", 'full: a disk', '', [(TIDY, 'else { s.look_for_room(); return }', 'else { return }')]),
     ("a tidy-up can't finish while a write waits for it", 'threads: a write that runs', '', [(TIDY, '    // Only helps to notice damage later, so', '    store.turn.acquire(1)\n    store.turn.release(1)\n    // Only helps to notice damage later, so')]),
-    ("never flushes until the end of a tidy-up", 'ordinary: a big', '', [(TIDY, 'if due && (try flush(s.data)).is_err()', 'if due && false')]),
-    ("carries on after a flush in the middle of a tidy-up fails", 'errors: each', '', [(TIDY, '    if due && (try flush(s.data)).is_err() { s.stop(); fail Error.Stopped }', '    if due { let _ = try flush(s.data) }')]),
+    ("never flushes until the end of a tidy-up", 'ordinary: a big', '', [(TIDY, '    if due {\n', '    if due && false {\n')]),
+    ("carries on after a flush in the middle of a tidy-up fails", 'errors: each', '', [(TIDY, '        if (try s.flush()).is_err() { fail Error.Stopped }\n', '        let _ = try std.sys.Fs.sync(s.data, .Stable)\n')]),
     ("giving up a load keeps its pages", 'ordinary: after a write', '', [(LOAD, 'if store == s.store.id { s.store.with_desk', 'if store != s.store.id { s.store.with_desk')]),
     ("a snapshot of what a write started from doesn't wait", 'threads: a snapshot', '', [(LOAD, '    s.wait_for(w.base.logged)?\n', '')]),
     ("lets a write have the store's own time", 'ordinary: after a write', '', [(WRITE, 'if time == NO_TIME {', 'if time == NO_TIME && false {')]),
@@ -146,6 +148,16 @@ MISTAKES = [
     ("starts a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }\n', '')]),
     ("reads after the database has stopped", 'errors: nothing', '', [(SESSION, 'if v.stopped { Option<State>.None } else {', 'if v.stopped && false { Option<State>.None } else {')]),
     ("saves a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {')]),
+    ("saves the size that a log file has now, even if it's still growing", 'threads: the power', '0:16', [(TIDY, '    let known = store.with_desk { mut d => d.log_sizes }\n    if larger', '    let known = store.with_desk { mut d => d.log_sizes }\n    let sizes = log_sizes(store.folder)?\n    if larger')]),
+    ("a flush doesn't notice that the one before it failed", 'damage: a flush', '', [(TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", '')]),
+    ("a tidy-up puts the old size of a log file back", 'damage: a log file that has', '', [(TIDY, 'larger(d.log_sizes, log_sizes), d.space', 'log_sizes, d.space')]),
+    ("a tidy-up's root has the same number as one with new sizes", 'damage: a log file that grows', '', [
+        (TIDY, MAP, '    let before = store.with_desk { mut d => d.saved.generation }\n' + MAP), (TIDY, '    let generation = saved.generation + 1\n', '    let generation = before + 1\n')]),
+    ("a write waits for a whole tidy-up because the log's file grew", 'damage: a log file that grows', '', [
+        (TIDY, '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n    if store', '    store.file_turn.acquire(1)\n    defer store.file_turn.release(1)\n    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n    if store')]),
+    ("starts a write without its turn", 'ordinary: a write that', '', [(WRITE, 'acquire_timeout(1, wait)', 'acquire_timeout(1, wait) || true')]),
+    ("waits for a turn that will never come", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got {', 'if got && s.store.is_stopped() { if got {')]),
+    ("keeps a turn that it can't use", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }', 'if s.store.is_stopped() { fail Error.Stopped }')]),
     ("looks at the wrong log file's size during a tidy-up", 'damage: a log file that has', '', [(TIDY, '    store.with_desk { mut d => d.log_file = 1 - d.log_file }\n', '')]),
     ("a load takes pages before it knows there's room", 'full: a load', '', [(LOAD, '    l.look_ahead(s, value.len)?\n', '')]),
     ("the same, and the root counts pages that aren't there", 'full: the file is never', '', [(LOAD, '    l.look_ahead(s, value.len)?\n', '')]),
@@ -153,7 +165,7 @@ MISTAKES = [
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.
-WAITS = {"a tidy-up doesn't give the file's turn back", "a tidy-up can't finish while a write waits for it"}
+WAITS = {"a tidy-up doesn't give the file's turn back", "a tidy-up can't finish while a write waits for it", "keeps a turn that it can't use"}
 
 
 def copy_workspace(root, to):

@@ -276,3 +276,41 @@ test "ordinary: looking after a quiet database writes one note, and then nothing
         }
     }
 }
+
+test "ordinary: a write that can't have its turn in time isn't started, and leaves nothing behind" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let other = db.open_session()?
+        defer other.close()
+        let w = s.begin()?
+        let late: u64 = 0
+        for wait in [std.time.millis(0), std.time.millis(1), std.time.millis(20)] {
+            match (try other.begin_within(wait)) {
+                .Ok(.None) => late += 1,
+                .Ok(.Some(second)) => second.give_up(other, ()).wait(other) ?? {},
+                .Err(_) => {},
+            }
+        }
+        let put = try w.put(s, 1, [1], [1])
+        w.finish(s, 0, change(1, "k", "v").view_of(), .Ordinary)?
+        assert put.is_ok() && late == 3
+        // One turn was given back, so there's one to have. It starts from what was just saved.
+        for _ in 0u64..3 {
+            let .Some(w) = other.begin_within(std.time.millis(0))? else { assert false; return }
+            let v: Vec<u8> = []
+            let got = try w.get(other, 1, [1], mut v)
+            let alone = match (try s.begin_within(std.time.millis(0))) {
+                .Ok(.None) => true,
+                .Ok(.Some(m)) => { m.give_up(s, ()).wait(s) ?? {}; false },
+                .Err(_) => false,
+            }
+            w.give_up(other, ()).wait(other)?
+            assert got == .Ok(true) && v == [1] && alone
+        }
+        save(s, 1, "k", "v")?
+    }
+}

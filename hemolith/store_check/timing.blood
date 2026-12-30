@@ -18,13 +18,18 @@ priv fn time_load(db: hemolith.store.Store, w: Wanted) needs { std.sys.Fs, std.s
     say("${micros(from)} ${db.stats().live}")
 }
 
-priv struct Counts { writes: std.sync.Atomic<u64>, rows: std.sync.Atomic<u64>, turn: std.sync.Atomic<u64>, slowest: std.sync.Atomic<u64>, reads: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, failed: std.sync.Atomic<u64> }
+priv struct Counts { writes: std.sync.Atomic<u64>, rows: std.sync.Atomic<u64>, turn: std.sync.Atomic<u64>, waited: std.sync.Atomic<u64>, slowest: std.sync.Atomic<u64>, reads: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, failed: std.sync.Atomic<u64> }
 
 priv fn no_counts() -> Counts {
     Counts {
-        writes: std.sync.Atomic.new<u64>(0), rows: std.sync.Atomic.new<u64>(0), turn: std.sync.Atomic.new<u64>(0), slowest: std.sync.Atomic.new<u64>(0),
-        reads: std.sync.Atomic.new<u64>(0), done: std.sync.Atomic.new<u64>(0), failed: std.sync.Atomic.new<u64>(0),
+        writes: std.sync.Atomic.new<u64>(0), rows: std.sync.Atomic.new<u64>(0), turn: std.sync.Atomic.new<u64>(0), waited: std.sync.Atomic.new<u64>(0),
+        slowest: std.sync.Atomic.new<u64>(0), reads: std.sync.Atomic.new<u64>(0), done: std.sync.Atomic.new<u64>(0), failed: std.sync.Atomic.new<u64>(0),
     }
+}
+
+priv fn raise(a: std.sync.Atomic<u64>, to: u64) {
+    let now = a.load(.Relaxed)
+    while now < to { let (was, ok) = a.compare_exchange(now, to, .Relaxed, .Relaxed); if ok { return }; now = was }
 }
 
 /// Whether there's time left, and rows left to change if there's a number of those.
@@ -42,27 +47,29 @@ priv fn save_until(db: hemolith.store.Store, w: Wanted, who: u64, order: bool, u
         // New rows go at the end of each caller's own range, as they do for things like order lines.
         if order { for _ in 0u64..6 { rows.push(((who + 1 << 40) + mine, mine)); mine += 1 } }
         let from = std.sys.Clock.now()
-        let made = save_timed(s, rows.view_of())?
+        let (waited, made) = save_timed(s, rows.view_of())?
         let took = std.sys.Clock.now() - from
         let _ = c.writes.fetch_add(1, .Relaxed)
         let _ = c.rows.fetch_add(rows.len(), .Relaxed)
         let _ = c.turn.fetch_add(made, .Relaxed)
-        if took > c.slowest.load(.Relaxed) { c.slowest.store(took, .Relaxed) }
+        raise(c.slowest, took)
+        raise(c.waited, waited)
     }
 }
 
-/// Saves the rows, and says how many nanoseconds it took to make the changes, once this write had the turn.
-priv fn save_timed(s: hemolith.store.Session, rows: [(u64, u64)]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { hemolith.store.Error } {
+/// Saves the rows. Says how many nanoseconds this waited for its turn, and then how many it took to make the changes.
+priv fn save_timed(s: hemolith.store.Session, rows: [(u64, u64)]) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.store.Error } {
     let record: Vec<u8> = []
     for r in rows { record.push_bytes(row_key(r.0).view_of()); record.push_bytes(row(r.0, r.1).view_of()) }
     let b = record.view_of()
+    let start = std.sys.Clock.now()
     let w = s.begin()?
     let from = std.sys.Clock.now()
     let made = try { for i in 0u64..rows.len { w.put(s, ROWS, b[i * 108..i * 108 + 8], b[i * 108 + 8..i * 108 + 108])? } }
     if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
     let took = std.sys.Clock.now() - from
     w.finish(s, 0, b, .Ordinary)?
-    took
+    (from - start, took)
 }
 
 /// Looks up rows until the writers are done or the time is up, with a new snapshot for every hundred.
@@ -101,7 +108,7 @@ priv fn look_after(db: hemolith.store.Store, w: Wanted, until: u64, c: Counts) n
 }
 
 /// Prints how many writes and rows there were, how long it took, the time spent making changes, the slowest write, how many pages went
-/// to the data file and how many tidy-ups there were. All times are in microseconds.
+/// to the data file, how many tidy-ups there were, how many pages haven't been written yet, and the longest wait for a turn. All times are in microseconds.
 priv fn time_saves(db: hemolith.store.Store, w: Wanted, order: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Broken } {
     let c = no_counts()
     let before = db.stats()
@@ -110,7 +117,7 @@ priv fn time_saves(db: hemolith.store.Store, w: Wanted, order: bool) needs { std
     let took = micros(from)
     let after = db.stats()
     if c.failed.load(.Relaxed) > 0 { fail Broken.WrongAnswer }
-    say("${c.writes.load(.Relaxed)} ${c.rows.load(.Relaxed)} $took ${c.turn.load(.Relaxed) / 1000} ${c.slowest.load(.Relaxed) / 1000} ${after.written - before.written} ${after.tidied - before.tidied} ${after.unwritten}")
+    say("${c.writes.load(.Relaxed)} ${c.rows.load(.Relaxed)} $took ${c.turn.load(.Relaxed) / 1000} ${c.slowest.load(.Relaxed) / 1000} ${after.written - before.written} ${after.tidied - before.tidied} ${after.unwritten} ${c.waited.load(.Relaxed) / 1000}")
 }
 
 /// Prints how many rows were read and written, and how long it took.

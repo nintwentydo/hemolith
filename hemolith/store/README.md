@@ -53,7 +53,7 @@ A crash at any point leaves the last root and everything it needs.
 | A structure change gets two copies of its root, and a mark in the log | It isn't in the log, so an older root would bring the database back without it. If both copies are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
 
-Locks are always taken in this order: the write's turn, the data file's turn, growing the file, the desk (the list of pages), then what readers see.
+Locks are always taken in this order: the write's turn, the data file's turn, flushing it, growing it, the desk (the list of pages), then what readers see.
 
 ## When things go wrong
 
