@@ -130,7 +130,7 @@ KINDS = ["whole", "whole", "plain", "huge", "tiny", "any"]
 
 def vector_case(r):
     count = r.choice([0, 1, 2, 15, 16, 17, 40])
-    numbers = [r.choice([number(r, "any"), r.uniform(-9, 9), 10 ** r.uniform(-60, 38)]) for _ in range(count)]
+    numbers = [r.choice([number(r, "any"), r.uniform(-9, 9), 10 ** r.uniform(-60, 38), -0.0]) for _ in range(count)]
     if count and r.random() < 0.4:
         halfway = 340282356779733661637539395458142568448.0
         bad = BAD + [1e39, -1e300, halfway, math.nextafter(halfway, 0)] if hasattr(math, "nextafter") else BAD + [1e39]
@@ -146,7 +146,8 @@ def bytes_case(r):
     size = r.choice([declared * 4, declared * 4, declared * 4, r.randrange(80)])
     data = bytes(r.choice([255, r.randrange(256)]) for _ in range(size))
     if r.random() < 0.5:
-        data = b"".join(struct.pack("<f", number(r, "any")) for _ in range(size // 4)) + data[: size % 4]
+        numbers = [r.choice([number(r, "any"), number(r, "any"), -0.0]) for _ in range(size // 4)]
+        data = b"".join(struct.pack("<f", x) for x in numbers) + data[: size % 4]
     numbers = [x for (x,) in struct.iter_unpack("<f", data[: size // 4 * 4])]
     if declared == 0:
         want = "error vector_declared_length row=- at=-"

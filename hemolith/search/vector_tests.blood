@@ -64,8 +64,17 @@ test "cosine refuses a vector of zeros and the others don't" {
 test "the byte form is little-endian f32 and nothing else" {
     let v = Vector.from_f32s([1.0, -2.5], 2)?
     assert v.to_bytes() == [0u8, 0, 0x80, 0x3f, 0, 0, 0x20, 0xc0]
-    let negative_zero = Vector.from_f32s([-0.0], 1)?
-    assert negative_zero.to_bytes() == [0u8, 0, 0, 0]
+}
+
+test "negative zero becomes zero, whichever way a vector comes in" {
+    let zero = [0u8, 0, 0, 0]
+    assert Vector.from_f32s([-0.0], 1)?.to_bytes() == zero
+    assert Vector.from_f64s([-0.0], 1)?.to_bytes() == zero
+    // Too small for an f32, and below zero.
+    assert Vector.from_f64s([-1e-60], 1)?.to_bytes() == zero
+    assert Vector.from_bytes([0, 0, 0, 0x80], 1)?.to_bytes() == zero
+    // The numbers themselves too, not only the bytes that go out again.
+    assert Vector.from_bytes([0, 0, 0, 0x80], 1)?.numbers()[0].to_bits() == 0
 }
 
 test "the byte form gives the same numbers back" (seed: u64) {
