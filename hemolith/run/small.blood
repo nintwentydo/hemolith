@@ -24,6 +24,7 @@ priv fn small_answer(p: Plan, mut r: Runner, number: u32, node: Node) -> Cell ne
 priv fn exists_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
     let safe = p.loops[s.body.to_u64()].all_safe
     start(p, mut r, s.body)?
+    if safe { expect(p, mut r, s.body, 1) }
     let found = false
     while next(p, mut r, s.body)? {
         found = true
@@ -36,6 +37,7 @@ priv fn exists_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, st
 priv fn one_answer(p: Plan, mut r: Runner, s: Small, at: hemolith.query.Span) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
     let l: view Loop = p.loops[s.body.to_u64()]
     start(p, mut r, s.body)?
+    if l.all_safe { expect(p, mut r, s.body, 2) }
     let first = EMPTY_SPOT
     let count: u64 = 0
     while next(p, mut r, s.body)? {
@@ -122,6 +124,7 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
     let why: Option<Error> = .None
     let row: Vec<Cell> = []
     start(p, mut r, s.body)?
+    if safe && order.is_empty() && s.limit.is_some() { expect(p, mut r, s.body, k.most) }
     while !(safe && order.is_empty() && k.count >= k.most) {
         if !next(p, mut r, s.body)? { break }
         if refused is .Values { continue }

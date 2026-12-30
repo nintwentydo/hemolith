@@ -4,7 +4,8 @@
 /// file. Each kind of storage gives them a layer. `Tables.InMemory` is one, for tests.
 namespace hemolith.run
 
-/// Where a row is. Row numbers belong to Hemolith and never reach a user.
+/// Where a row is. Row numbers start at 1, so 0 can mean that there's no row. They belong to Hemolith and
+/// never reach a user.
 @derive(Copy, Eq, Show)
 pub struct RowAt { pub table: u32, pub number: u64 }
 
@@ -164,7 +165,8 @@ pub struct StructureId {
     /// A layer makes a new random one each time it opens a database, so that nothing can mix up two
     /// databases, or two copies of one.
     pub opened: std.Uuid,
-    /// It starts at 1, and goes up each time the structure changes.
+    /// It starts at 1, and goes up each time the structure changes. **A number is never used twice, even
+    /// if the change was undone.** Someone could have read that structure before it went.
     pub number: u64,
 }
 

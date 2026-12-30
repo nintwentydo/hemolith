@@ -4,7 +4,7 @@
   "bad_choice": "bad_rule",
   "bad_date": "bad_value",
   "bad_default": "bad_rule",
-  "bad_function_use": "distinct_total",
+  "bad_function_use": "syntax",
   "bad_json": "bad_value",
   "bad_limit": "bad_count",
   "bad_name": "long_name",

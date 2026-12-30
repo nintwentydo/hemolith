@@ -19,6 +19,7 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
     if s.gathers { groups = gather(p, mut r, s)? } else { start(p, mut r, s.body)? }
 
     let k = new_keeper(s.columns.len(), s.order.len(), s.limit, s.offset)
+    if s.stops_early && !s.gathers { expect(p, mut r, s.body, k.most) }
     let seen = new_seen()
     let refused: Phase = .Neither
     let why: Option<Error> = .None

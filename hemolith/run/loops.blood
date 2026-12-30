@@ -114,6 +114,15 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
     }
 }
 
+/// Says how many rows ought to be enough, once a loop has started, so that the first batch is no bigger
+/// than that. A row can take a page read, so extra ones cost something.
+priv fn expect(p: Plan, mut r: Runner, n: u32, rows: u64) {
+    let l: view Loop = p.loops[n.to_u64()]
+    // When every row has to be looked at, there's no telling how many it takes to find some.
+    if l.source is .Table(_) && l.way is .All && !l.filters.is_empty() { return }
+    r.states[n.to_u64()].room = std.num.clamp(rows, 1, MOST_ROWS)
+}
+
 priv fn reset(mut r: Runner, n: u32, table: u32, coming: Coming) { reset_state(mut r.states[n.to_u64()], r.followed.rows.len(), table, coming) }
 
 priv fn reset_state(mut s: LoopState, kept: u64, table: u32, coming: Coming) {
@@ -204,8 +213,9 @@ priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table:
         if cell is .Missing { return l.all_safe }
         let kind: view hemolith.value.FieldType = p.fields[w.equal[i].field.to_u64()].kind
         // A value that doesn't fit the field equals nothing in it.
+        // Nothing too long for a key is ever saved in a field that has an index.
         let .Some(v) = field_value(p, r, cell, kind) else { return true }
-        hemolith.value.push_key(mut from, v, kind, w.equal[i].descending) catch { _ => return true }
+        hemolith.value.push_key(mut from, v, kind, w.equal[i].descending) catch { hemolith.value.Error { .. } => return true }
     }
     let to: Option<Vec<u8>> = if from.is_empty() { .None } else { hemolith.value.after_prefix(from) }
     let prefix = from.len()
@@ -253,7 +263,7 @@ priv fn edge_key(p: Plan, r: Runner, cell: Cell, w: IndexWay, prefix: [u8]) -> O
     let kind: view hemolith.value.FieldType = p.fields[w.next.to_u64()].kind
     let v = field_value(p, r, cell, kind)?
     let key = prefix.to_vec()
-    hemolith.value.push_key(mut key, v, kind, w.next_descending) catch { _ => return .None }
+    hemolith.value.push_key(mut key, v, kind, w.next_descending) catch { hemolith.value.Error { .. } => return .None }
     .Some(key)
 }
 

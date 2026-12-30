@@ -312,6 +312,7 @@ priv fn negate(mut c: Checker, q: Asked, inner: hemolith.query.ExprId, at: hemol
 }
 
 /// One operator of a run such as `a + b - c`, and what's on its right.
+@derive(Copy)
 priv struct Link { priv op: hemolith.query.MathOp, priv right: hemolith.query.ExprId, priv at: hemolith.query.Span }
 
 /// Checks a whole run of `+` and `-`, or of `*` and `/`, together. One float in the run makes the plain

@@ -242,6 +242,7 @@ priv fn small_source(mut c: Checker, q: Asked, p: hemolith.query.Path) -> SmallT
 }
 
 /// What a function does with a small table.
+@derive(Copy)
 priv struct SmallAsk { priv work: AskWork, priv distinct: bool, priv values: [hemolith.query.ExprId] }
 
 @derive(Copy)

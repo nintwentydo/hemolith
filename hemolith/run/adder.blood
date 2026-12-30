@@ -53,6 +53,7 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop 
 }
 
 /// Why there's no total.
+@derive(Copy)
 priv enum NoTotal {
     /// [[Adder.failed]] says why.
     Failed,

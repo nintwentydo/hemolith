@@ -52,7 +52,7 @@ priv const VALUES: [str; 10] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n"
 
 /// Things that make sense in Shop, in Person and in Trip.
 priv const SHOP_VALUES: [str; 9] = ["size", "name", "kind", "count(staff)", "id", "exists(staff where age > 8)", "max(age from staff)", "count(leaving)", "list(name from staff)"]
-priv const PERSON_VALUES: [str; 11] = ["name", "age", "code", "shop.name", "shop", "boss.name", "badge", "thing", "count(team)", "one(Shop where name = 'North').size", "id"]
+priv const PERSON_VALUES: [str; 11] = ["name", "age", "code", "shop.name", "shop", "boss.name", "badge.id", "thing", "count(team)", "one(Shop where name = 'North').size", "id"]
 priv const TRIP_VALUES: [str; 4] = ["a.name", "b.size", "cost", "a"]
 priv const SHOP_TESTS: [str; 6] = ["size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
 priv const PERSON_TESTS: [str; 8] = ["age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
@@ -169,6 +169,7 @@ priv fn any_statement(mut d: PlainDice) -> str {
 }
 
 /// How often each kind of thing came back, so that a test can tell it wasn't about nothing.
+@derive(Copy)
 priv struct Heard { fine: u64, unknown: u64, refused: u64, missing: u64, blocked: u64, clash: u64, not_read: u64, other: u64 }
 
 priv fn hear(mut h: Heard, said: str) {

@@ -103,19 +103,20 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
     if tables.len() != 1 {
         fail refuse(mut c, .Unsupported, at, "'${said(q, base.at)}' can be a row of ${table_list(q, tables)}, so a dot can't say which fields it means yet.")
     }
-    let .Some(t) = seen_table(q, tables[0]) else { fail out_of_sight(mut c, q, base.at) }
     if c.in_rule && !(c.plan.nodes[base.node.to_u64()].op is .Row(_)) {
         fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow '${said(q, at)}'.")
     }
-    need(mut c, .Read, t.number)
     let gone = c.changed
     if name.text == "id" {
+        // A reference holds the ID itself, so this reads nothing from the table it points at.
         let node = match c.plan.nodes[base.node.to_u64()].op {
             .Row(level) => add_over(mut c, .OwnId(level), at, base.node, false),
             _ => add_over(mut c, .ThroughId(base.node), at, base.node, gone),
         }
-        return .Value(Found { node, kind: .Id([t.number]), is_route: false, soft: .No, at })
+        return .Value(Found { node, kind: .Id([tables[0]]), is_route: false, soft: .No, at })
     }
+    let .Some(t) = seen_table(q, tables[0]) else { fail out_of_sight(mut c, q, base.at) }
+    need(mut c, .Read, t.number)
     if t.field_named(name.text) is .Some(f) {
         if t.ends is .Some(.Between { a, b, .. }) {
             if (f.slot == a || f.slot == b) && !c.in_rule {

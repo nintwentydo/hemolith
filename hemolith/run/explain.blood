@@ -2,6 +2,7 @@
 namespace hemolith.run
 
 /// What the steps are told from.
+@derive(Copy)
 priv struct Telling {
     priv text: [u8],
     /// The structure the request ends with, then the one it starts with, for the names of tables.
