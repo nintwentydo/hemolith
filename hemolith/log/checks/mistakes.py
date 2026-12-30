@@ -2,8 +2,9 @@
 
 Run from the workspace root: python3 hemolith/log/checks/mistakes.py FOLDER [TEXT]   (FOLDER is for the copies, TEXT picks mistakes by name)
 
-It fails if a mistake goes unnoticed, if a patch no longer fits the code, or if a patched copy doesn't compile. A test that never
-ends counts as noticing, after TIMEOUT seconds. The models have their own planted mistakes, because they only share the design.
+It fails if a mistake goes unnoticed, if a patch no longer fits the code, or if a patched copy doesn't compile. "Hung" means a test was
+still going after TIMEOUT seconds. A busy machine can do that too, so it only counts for the mistakes that leave somebody waiting for
+ever, which are in WAITS. The models have their own planted mistakes, because they only share the design.
 """
 import concurrent.futures
 import os
@@ -70,8 +71,16 @@ MISTAKES = [
     ("the next leader isn't woken", [(LOG, 'open_gate(log.state.with { mut s => s.busy = false; s.now.share() })', 'std.sync.Shared.release(log.state.with { mut s => s.busy = false; s.now.share() })')]),
     ('nobody leads after the first turn', [(LOG, '    s.busy = true\n    s.led = false\n', '    s.busy = true\n')]),
     ('a stop wakes only some of the callers', [(LOG, '    open_gate(move now)\n    open_gate(move next)\n', '    open_gate(move now)\n    std.sync.Shared.release(move next)\n')]),
-    ("growing a file isn't flushed", [(LOG, '        at += count\n    }\n    std.sys.Fs.sync(fd, .Stable)?\n', '        at += count\n    }\n')]),
-    ('a file that failed to grow is used anyway', [(LOG, 'fill(fd, size, want)?\n        Option<std.sys.IoError>.None\n    } catch { e => .Some(e) }', 'fill(fd, size, want)?\n        Option<std.sys.IoError>.None\n    } catch { _ => .None }')]),
+    ("a leader who doesn't need the turn says nothing", [(LOG, '    defer { if first { pass_on(log) } }\n', '')]),
+    ("a leader who's refused says nothing", [(LOG, '.Refuse { error } => fail error', '.Refuse { error } => { first = false; fail error }')]),
+    ("growing a file isn't flushed", [(LOG, '            std.sys.Fs.sync(fd, .Stable)?\n        }\n', '        }\n')]),
+    ('a flush that says the disk is full only refuses the record', [
+        (LOG, 'let wrote = try write_zeros(fd, size, want)', 'let wrote = try { write_zeros(fd, size, want)?; std.sys.Fs.sync(fd, .Stable)? }')]),
+    ('a quota that runs out stops the log', [(LOG, '(code == std.os.ENOSPC || code == EDQUOT)', 'code == std.os.ENOSPC')]),
+    ('tries to grow again on every append', [(LOG, 'if bigger >= s.no_room_for { .Refuse { error: .DiskFull } }\n            else if', 'if')]),
+    ("doesn't try to grow again after a switch", [(LOG, '            s.no_room_for = std.u64.MAX\n', '')]),
+    ('a file that failed to grow is used anyway', [
+        (LOG, '            std.sys.Fs.sync(fd, .Stable)?\n        }\n        Option<std.sys.IoError>.None\n    } catch { e => .Some(e) }', '            std.sys.Fs.sync(fd, .Stable)?\n        }\n        Option<std.sys.IoError>.None\n    } catch { _ => .None }')]),
     ("uses the old file again when the new root isn't safe", [(LOG, 'errdefer stop(log, .None)', 'errdefer log.state.with { mut s => s.root = mark.generation; s.switching = false }')]),
     ('a refused record leaves bytes behind', [(LOG, '{ fail Error.DiskFull }', '{ log.state.with { mut s => push_record(mut s.pending, s.last + 1, 0, [1]) }; fail Error.DiskFull }')]),
     ("a switch doesn't flush the old file", [(LOG, FLUSH, 'if !t.records.is_empty() && !t.switched { flush(fd, t.resized)? }')]),
@@ -80,42 +89,52 @@ MISTAKES = [
         (OPEN, '    flush(fd, true)?\n', '    flush(fd, true)?\n    make_safe(Mark { generation, number: last })?\n')]),
 ]
 
+# These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.
+WAITS = {"the next leader isn't woken", 'nobody leads after the first turn', 'a stop wakes only some of the callers', "a leader who doesn't need the turn says nothing", "a leader who's refused says nothing"}
+
+
+def copy_workspace(root, to):
+    for name in ('workspace.blood', 'package.lock'):
+        shutil.copy(os.path.join(root, name), to)
+    shutil.copytree(os.path.join(root, 'hemolith'), os.path.join(to, 'hemolith'), ignore=shutil.ignore_patterns('.blood'))
+
 
 def try_one(root, parent, patches):
-    """Runs the tests with these patches. Gives back the tests that noticed, or what went wrong."""
+    """Runs the tests with these patches. Gives back the tests that failed, the ones that hung, and what went wrong if it couldn't."""
     copy = tempfile.mkdtemp(prefix='mistake-', dir=parent)
     try:
-        for name in ('workspace.blood', 'package.lock'):
-            shutil.copy(os.path.join(root, name), copy)
-        shutil.copytree(os.path.join(root, 'hemolith'), os.path.join(copy, 'hemolith'), ignore=shutil.ignore_patterns('.blood'))
+        copy_workspace(root, copy)
         for file, old, new in patches:
             path = os.path.join(copy, file)
             code = open(path).read()
             if code.count(old) != 1:
-                return None, f'the patch no longer fits {file}: {old[:60]!r} is there {code.count(old)} times'
+                return [], [], f'the patch no longer fits {file}: {old[:60]!r} is there {code.count(old)} times'
             open(path, 'w').write(code.replace(old, new))
-        failed = []
+        failed, hung = [], []
         # The threads tests stop at the first that fails, because there a mistake can leave every one of them waiting for ever.
         for groups, more in ((GROUPS[:-1], []), (GROUPS[-1:], ['-x'])):
             picks = [x for g in groups for x in ('-k', g + ':')]
             run = subprocess.run(['blood', 'test', 'hemolith/log', '--release', '--timeout', str(TIMEOUT), *more, *picks],
-                                 cwd=copy, capture_output=True, text=True, env={**os.environ, 'BLOOD_JOBS': str(JOBS), 'NO_COLOR': '1'})
+                                 cwd=copy, capture_output=True, text=True, env={**os.environ, 'BLOOD_JOBS': str(JOBS), 'NO_COLOR': '1', 'BLOOD_NO_VERDICT_CACHE': '1'})
             text = run.stdout + run.stderr
             total = re.search(r'executed=(\d+) passed=(\d+) failed=(\d+) skipped=\d+ refused=(\d+)', text)
             if not total or int(total[4]) or not int(total[1]):
-                return None, "it doesn't compile:\n" + text[-1500:]
-            names = re.findall(r'^hemolith\.log\.(.+?) \(depth[^\n]*\n  (?!pass)', text, re.M)
-            if len(names) != int(total[3]):
-                return None, f'{total[3]} tests failed, and this script only found the names of {len(names)}:\n' + text[-1500:]
-            failed += names
-        return failed, ''
+                return [], [], "it doesn't compile:\n" + text[-1500:]
+            found = re.findall(r'^hemolith\.log\.(.+?) \(depth[^\n]*\n  (?!pass)(\w+)', text, re.M)
+            if len(found) != int(total[3]):
+                return [], [], f'{total[3]} tests failed, and this script only found the names of {len(found)}:\n' + text[-1500:]
+            for test, how in found:
+                (hung if how == 'timeout' else failed).append(test)
+        return failed, hung, ''
     finally:
         shutil.rmtree(copy)
 
 
 def main():
     parent, text = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ''
-    root = os.getcwd()
+    # One copy at the start, so that every mistake goes into the same code even if somebody edits it meanwhile.
+    root = tempfile.mkdtemp(prefix='code-', dir=parent)
+    copy_workspace(os.getcwd(), root)
     start = time.time()
     chosen = [('nothing', [])] + [m for m in MISTAKES if text in m[0]]
     bad = 0
@@ -123,17 +142,19 @@ def main():
         jobs = [(name, pool.submit(try_one, root, parent, patches)) for name, patches in chosen]
         print('| Planted mistake | ' + ' | '.join(g.capitalize() for g in GROUPS) + ' |\n|' + ' --- |' * (len(GROUPS) + 1), flush=True)
         for name, job in jobs:
-            noticed, wrong = job.result()
+            failed, hung, wrong = job.result()
             if wrong:
                 print(f'BAD: {name}: {wrong}', flush=True)
                 bad += 1
                 continue
-            marks = ['Yes' if any(t.startswith(g + ':') for t in noticed) else '' for g in GROUPS]
+            marks = ['Yes' if any(t.startswith(g + ':') for t in failed) else 'Hung' if any(t.startswith(g + ':') for t in hung) else '' for g in GROUPS]
             print(f'| {name} | ' + ' | '.join(marks) + ' |', flush=True)
             # With nothing planted, every test has to pass.
-            if bool(noticed) != (name != 'nothing'):
-                print(f'BAD: {name}: {noticed or "nobody noticed"}', flush=True)
+            fine = not failed and not hung if name == 'nothing' else failed or (hung and name in WAITS)
+            if not fine:
+                print(f'BAD: {name}: failed {failed}, hung {hung}', flush=True)
                 bad += 1
+    shutil.rmtree(root)
     print(f'{len(chosen) - 1} mistakes, {bad} bad, {time.time() - start:.0f} s')
     sys.exit(1 if bad else 0)
 
