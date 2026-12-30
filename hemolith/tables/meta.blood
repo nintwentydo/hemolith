@@ -1,0 +1,175 @@
+/// What a database remembers about itself, in a small tree of its own.
+///
+/// | Key | Value |
+/// | --- | --- |
+/// | `format` | the version of everything in this package |
+/// | `database` | the database's own ID |
+/// | `keys` | the keys that mark row IDs as ours, the one in use first, each with when it stopped being used |
+/// | `ids` | every row ID made so far is from before this, in milliseconds since 1970 |
+/// | `floor` | the newest write ID whose reply has been thrown away |
+/// | `schema` | the structure's number, its size in bytes, and how many pieces it's in |
+/// | `piece` and a number | part of the structure |
+/// | `next` and a table | the first row number that isn't set aside |
+namespace hemolith.tables
+
+const FORMAT: u32 = 1
+/// How much of a structure goes in one piece.
+priv const PIECE: u64 = 524_288
+/// No structure is anywhere near this. It stops a damaged size from taking all the memory.
+priv const MOST_PIECES: u64 = 4096
+/// Nobody will ever change a structure this many times, so a bigger number is damage.
+priv const MOST_STRUCTURES: u64 = 1 << 62
+
+fn text_key(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+fn next_key(table: u32) -> [u8; 8] {
+    [110, 101, 120, 116, (table >> 24).to_u8(), (table >> 16 & 255).to_u8(), (table >> 8 & 255).to_u8(), (table & 255).to_u8()]
+}
+
+priv fn piece_key(i: u64) -> Vec<u8> {
+    let key = text_key("piece")
+    key.push_u32_be(i.to_u32())
+    key
+}
+
+fn bad_meta(at: u64) -> hemolith.run.ReadError { fault("damaged_settings", at) }
+
+/// What a lookup gave. The functions below look things up through a closure, and one of those can't name how it fails.
+priv fn got(r: Result<bool, hemolith.pages.Error>) -> bool fails { hemolith.run.ReadError } {
+    match r { .Ok(found) => found, .Err(e) => fail page_fault(e) }
+}
+
+/// The number of the structure that this state has.
+fn structure_number(get: ([u8], mut Vec<u8>) -> Result<bool, hemolith.pages.Error>) -> u64 fails { hemolith.run.ReadError } {
+    let head: Vec<u8> = []
+    let found = got(get(b"schema", mut head))?
+    if !found || head.len() != 20 { fail bad_meta(1) }
+    let number = std.bytes.load_u64_be(head, 0)
+    if number == 0 || number > MOST_STRUCTURES { fail bad_meta(1) }
+    number
+}
+
+fn load_plan(get: ([u8], mut Vec<u8>) -> Result<bool, hemolith.pages.Error>) -> Plan fails { hemolith.run.ReadError } {
+    let head: Vec<u8> = []
+    let found = got(get(b"schema", mut head))?
+    if !found || head.len() != 20 { fail bad_meta(1) }
+    let number = std.bytes.load_u64_be(head, 0)
+    let size = std.bytes.load_u64_be(head, 8)
+    let pieces = std.bytes.load_u32_be(head, 16).to_u64()
+    if number == 0 || number > MOST_STRUCTURES || pieces > MOST_PIECES || size > pieces * PIECE { fail bad_meta(1) }
+    let all: Vec<u8> = []
+    let piece: Vec<u8> = []
+    for i in 0..pieces {
+        let there = got(get(piece_key(i), mut piece))?
+        if !there { fail bad_meta(2) }
+        all.push_bytes(piece)
+    }
+    if all.len() != size { fail bad_meta(2) }
+    Plan.of(number, read_schema(all)?)
+}
+
+fn read_schema(b: [u8]) -> hemolith.schema.Schema fails { hemolith.run.ReadError } {
+    match (try hemolith.schema.load(b)) {
+        .Ok(s) => s,
+        .Err(.OtherFormat(found)) => fail hemolith.run.ReadError { code: "other_schema_format", at: found.to_u64() },
+        .Err(.Damaged { at }) => fail fault("damaged_schema", at),
+        .Err(.Refused(e)) => fail hemolith.run.ReadError { code: "damaged_schema", at: 0, detail: "$e" },
+    }
+}
+
+/// Saves a structure over the one that's there.
+fn save_schema(mut w: hemolith.store.Write, s: hemolith.store.Session, number: u64, bytes: [u8]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let old: Vec<u8> = []
+    let had = w.get(s, META, b"schema", mut old) catch { e => fail hemolith.store.Error.Page { error: e } }
+    let before: u64 = if had && old.len() == 20 { std.bytes.load_u32_be(old, 16).to_u64() } else { 0 }
+    let pieces = (bytes.len() + PIECE - 1) / PIECE
+    for i in 0..pieces { w.put(s, META, piece_key(i), bytes[i * PIECE..std.num.min((i + 1) * PIECE, bytes.len())])? }
+    for i in pieces..std.num.min(std.num.max(before, pieces), MOST_PIECES) { let _ = w.delete(s, META, piece_key(i))? }
+    let head: Vec<u8> = []
+    head.push_u64_be(number)
+    head.push_u64_be(bytes.len())
+    head.push_u32_be(pieces.to_u32())
+    w.put(s, META, b"schema", head)?
+}
+
+/// A number that's on its own in `value`, or 0 if it was never saved.
+fn small_number(found: bool, value: [u8]) -> u64 fails { hemolith.run.ReadError } {
+    if !found { return 0 }
+    if value.len() != 8 { fail bad_meta(3) }
+    std.bytes.load_u64_be(value, 0)
+}
+
+fn put_number(mut w: hemolith.store.Write, s: hemolith.store.Session, key: [u8], n: u64) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    w.put(s, META, key, number_key(n))?
+}
+
+/// What stays the same for as long as a database is open, and where its row IDs are up to.
+struct Known { id: std.Uuid, keys: Vec<IdKey>, ids: u64 }
+
+fn read_known(store: hemolith.store.Store) -> Known needs { std.sys.Fs } fails { Error } {
+    let s = store.open_session() catch { e => fail store_error(e) }
+    defer s.close()
+    let n = s.read() catch { e => fail store_error(e) }
+    defer n.close()
+    let meta = n.tree(META) catch { e => fail read_error(page_fault(e)) }
+    let got = try known_in({ key, mut out => try meta.get(key, mut out) })
+    match move got {
+        .Ok(known) => known,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn known_in(get: ([u8], mut Vec<u8>) -> Result<bool, hemolith.pages.Error>) -> Known fails { Error } {
+    let b: Vec<u8> = []
+    let found = got(get(b"format", mut b)) catch { e => fail read_error(e) }
+    // Nothing at all was saved, so nobody finished making it.
+    if !found { fail store_error(hemolith.store.Error.NotThere) }
+    if b.len() != 4 { fail read_error(bad_meta(0)) }
+    let format = std.bytes.load_u32_be(b, 0)
+    if format != FORMAT { fail Error.OtherFormat { found: format } }
+    let has_id = got(get(b"database", mut b)) catch { e => fail read_error(e) }
+    if !has_id || b.len() != 16 { fail read_error(bad_meta(4)) }
+    let id = id_at(b, 0)
+    let has_keys = got(get(b"keys", mut b)) catch { e => fail read_error(e) }
+    if !has_keys { fail read_error(bad_meta(5)) }
+    let .Some(keys) = read_keys(b) else { fail read_error(bad_meta(5)) }
+    let has_ids = got(get(b"ids", mut b)) catch { e => fail read_error(e) }
+    let ids = small_number(has_ids, b) catch { e => fail read_error(e) }
+    Known { id, keys, ids }
+}
+
+fn is_set_up(s: hemolith.store.Session) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = s.read() catch { e => fail store_error(e) }
+    defer n.close()
+    let meta = n.tree(META) catch { e => fail read_error(page_fault(e)) }
+    meta.entries() > 0
+}
+
+/// Saves a new database's ID, its first key and an empty structure.
+fn set_up(s: hemolith.store.Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
+    let secret = std.sys.Random.bytes(16) catch { _ => fail Error.NoRandomness }
+    if secret.len() != 16 { fail Error.NoRandomness }
+    let schema = hemolith.schema.save(hemolith.schema.Schema.new()) catch { _ => fail read_error(fault("bad_schema", 0)) }
+    let r = start_record()
+    push_setup(mut r, id, secret, schema)
+    let w = s.begin() catch { e => fail store_error(e) }
+    let done = try write_setup(mut w, s, id, secret, schema)
+    if done is .Err(e) {
+        w.give_up(s, ()).wait(s) catch { x => fail store_error(x) }
+        fail store_error(e)
+    }
+    w.finish(s, std.sys.Clock.wall().ns, r, .Ordinary) catch { e => fail store_error(e) }
+}
+
+fn write_setup(mut w: hemolith.store.Write, s: hemolith.store.Session, id: std.Uuid, secret: [u8], schema: [u8]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let b: Vec<u8> = []
+    b.push_u32_be(FORMAT)
+    w.put(s, META, b"format", b)?
+    w.put(s, META, b"database", id_key(id))?
+    b.clear()
+    b.push_bytes(secret)
+    b.push_u64_be(0)
+    w.put(s, META, b"keys", b)?
+    save_schema(mut w, s, 1, schema)?
+}
