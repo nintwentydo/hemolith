@@ -155,7 +155,7 @@ priv fn plain_indexes(schema: hemolith.schema.Schema) -> Vec<PlainIndex> {
         for u in t.uniques {
             let x = PlainIndex { number: u.number, table: t.number, is_unique: true, fields: [], kinds: [], descending: [], ends: .None }
             for slot in u.fields { if t.field(slot) is .Some(f) { x.fields.push(f.name.clone()); x.kinds.push(f.kind.clone()); x.descending.push(false) } }
-            if t.ends is .Some(.Between { a, b }) {
+            if t.ends is .Some(.Between { a, b, .. }) {
                 let at: Vec<u64> = [i for i in 0..u.fields.len() if u.fields[i] == a || u.fields[i] == b]
                 if at.len() == 2 { x.ends = .Some((at[0], at[1])) }
             }

@@ -4,7 +4,7 @@ namespace hemolith.run
 priv fn int_field(name: str) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: .Int, optional: true } }
 
 /// A reference with a random delete rule.
-priv fn link_field(mut d: PlainDice, name: str, targets: [str], optional: bool) -> hemolith.schema.NewField {
+priv fn reference_field(mut d: PlainDice, name: str, targets: [str], optional: bool) -> hemolith.schema.NewField {
     let rule: hemolith.schema.OnDelete = match pick(mut d, if optional { 3 } else { 2 }) { 0 => .Restrict, 1 => .Cascade, _ => .SetNull }
     hemolith.schema.NewField { name: name.clone(), kind: .Reference([t.clone() for t in targets]), optional, on_delete: rule }
 }
@@ -28,8 +28,8 @@ priv fn shape(which: u64, mut d: PlainDice) -> Vec<hemolith.schema.Change> {
         0 => [
             new_table("Node", [
                 int_field("n"),
-                link_field(mut d, "parent", ["Node"], true),
-                link_field(mut d, "other", ["Node"], true),
+                reference_field(mut d, "parent", ["Node"], true),
+                reference_field(mut d, "other", ["Node"], true),
                 hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true },
             ], [["n"]], .None),
             new_index("Node", ["-size", "n"]),
@@ -39,9 +39,9 @@ priv fn shape(which: u64, mut d: PlainDice) -> Vec<hemolith.schema.Change> {
         1 => [
             new_table("Place", [int_field("code")], [["code"]], .None),
             new_table("Road", [
-                link_field(mut d, "start", ["Place"], false),
-                link_field(mut d, "finish", ["Place"], false),
-                link_field(mut d, "via", ["Place"], true),
+                reference_field(mut d, "start", ["Place"], false),
+                reference_field(mut d, "finish", ["Place"], false),
+                reference_field(mut d, "via", ["Place"], true),
                 int_field("cost"),
             ], [["start", "finish", "cost"]], .Some(.From { start: "start", end: "finish" })),
             new_index("Road", ["-cost", "start"]),
@@ -50,19 +50,19 @@ priv fn shape(which: u64, mut d: PlainDice) -> Vec<hemolith.schema.Change> {
         2 => [
             new_table("Person", [hemolith.schema.NewField { name: "name", kind: .Text, optional: true }], [], .None),
             new_table("Knows", [
-                link_field(mut d, "a", ["Person"], false),
-                link_field(mut d, "b", ["Person"], false),
+                reference_field(mut d, "a", ["Person"], false),
+                reference_field(mut d, "b", ["Person"], false),
                 int_field("kind"),
             ], [["a", "b"], ["b", "kind", "a"]], .Some(.Between { a: "a", b: "b" })),
             new_index("Knows", ["a", "-kind"]),
             new_index("Person", ["-name"]),
         ],
-        // References that can point to several tables, and a two-way link between them.
+        // References that can point to several tables, beside a two-way link. An end only points to one.
         _ => [
             new_table("Post", [int_field("n")], [], .None),
-            new_table("Comment", [link_field(mut d, "about", ["Post", "Comment"], true), link_field(mut d, "again", ["Tag", "Comment", "Post"], true)], [["about", "again"]], .None),
-            new_table("Tag", [link_field(mut d, "on", ["Post", "Comment", "Tag"], true), int_field("n")], [["on", "n"]], .None),
-            new_table("Near", [link_field(mut d, "a", ["Post", "Tag"], false), link_field(mut d, "b", ["Tag", "Post"], false)], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+            new_table("Comment", [reference_field(mut d, "about", ["Post", "Comment"], true), reference_field(mut d, "again", ["Tag", "Comment", "Post"], true)], [["about", "again"]], .None),
+            new_table("Tag", [reference_field(mut d, "on", ["Post", "Comment", "Tag"], true), int_field("n")], [["on", "n"]], .None),
+            new_table("Near", [reference_field(mut d, "a", ["Tag"], false), reference_field(mut d, "b", ["Tag"], false), reference_field(mut d, "about", ["Post", "Near"], true)], [["a", "b"]], .Some(.Between { a: "a", b: "b", inverse: .Some("near") })),
             new_index("Tag", ["-on"]),
         ],
     }
@@ -105,7 +105,7 @@ priv fn any_change(mut d: PlainDice, m: Plain) -> hemolith.schema.Change {
     let g = t.fields[pick(mut d, t.fields.len())]
     let field = f.name.clone()
     let any_tables: Vec<str> = [each.name.clone() for each in tables if chance(mut d, 60)]
-    match pick(mut d, 13) {
+    match pick(mut d, 14) {
         0 => {
             let kind: hemolith.schema.NewType = if any_tables.is_empty() || chance(mut d, 60) { .Int } else { .Reference(any_tables) }
             let default: Option<hemolith.schema.NewDefault> = if kind is .Int && chance(mut d, 60) { .Some(.Value(.Int(pick(mut d, 3).to_i64()))) } else { .None }
@@ -136,12 +136,13 @@ priv fn any_change(mut d: PlainDice, m: Plain) -> hemolith.schema.Change {
             let ends: Option<hemolith.schema.NewEnds> = match pick(mut d, 3) {
                 0 => .None,
                 1 => .Some(.From { start: field, end: g.name.clone() }),
-                _ => .Some(.Between { a: field, b: g.name.clone() }),
+                _ => .Some(.Between { a: field, b: g.name.clone(), inverse: if chance(mut d, 30) { .Some("pair${t.next_slot}") } else { .None } }),
             }
             .SetEnds { table, ends }
         },
+        12 => .SetPairInverse { table, inverse: if chance(mut d, 70) { .Some("pair${t.next_slot}") } else { .None } },
         11 => .RenameField { table, field, to: "${field}x" },
-        _ => if tables.len() > 1 && chance(mut d, 30) { .DropTable(table) } else { new_table("New${t.next_slot}${table}", [int_field("n"), link_field(mut d, "up", [table], true)], [["n"]], .None) },
+        _ => if tables.len() > 1 && chance(mut d, 30) { .DropTable(table) } else { new_table("New${t.next_slot}${table}", [int_field("n"), reference_field(mut d, "up", [table], true)], [["n"]], .None) },
     }
 }
 

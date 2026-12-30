@@ -65,7 +65,7 @@ priv fn mem_indexes_of(schema: hemolith.schema.Schema) -> Vec<MemIndex> {
 priv fn mem_far(t: hemolith.schema.Table, slot: u16) -> Option<MemFar> {
     let (a, b, both_ways): (u16, u16, bool) = match t.ends? {
         .From { start, end } => (start, end, false),
-        .Between { a, b } => (a, b, true),
+        .Between { a, b, .. } => (a, b, true),
     }
     let other: u16 = if slot == a { b } else if slot == b { a } else { return .None }
     let f = t.field(other)?

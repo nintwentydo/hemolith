@@ -194,7 +194,7 @@ priv fn check_range(mut m: Plain, x: PlainIndex, mut d: PlainDice, is_moving: bo
 
 /// The other end of a link, by name, or `.None` if the field isn't an end.
 priv fn far_end(t: hemolith.schema.Table, field: str) -> Option<(str, bool)> {
-    let (a, b, both): (u16, u16, bool) = match t.ends? { .From { start, end } => (start, end, false), .Between { a, b } => (a, b, true) }
+    let (a, b, both): (u16, u16, bool) = match t.ends? { .From { start, end } => (start, end, false), .Between { a, b, .. } => (a, b, true) }
     let f = t.field(a)?
     let g = t.field(b)?
     if f.name == field { .Some((g.name.clone(), both)) } else if g.name == field { .Some((f.name.clone(), both)) } else { .None }
