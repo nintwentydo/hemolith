@@ -258,9 +258,9 @@ priv fn neutral_change(mut out: str, r: Request, change: Change) {
             neutral_expr(mut out, r, condition)
             out.push(")")
         },
-        .ChangeValue { column, change } => {
+        .ChangeValue { column, change: values } => {
             out.push("(value ${column.text} ")
-            neutral_value_change(mut out, change)
+            neutral_value_change(mut out, values)
         },
         .AddNamedBy(field) => out.push("(named ${field.text}"),
         .DropNamedBy(field) => out.push("(unnamed ${field.text}"),

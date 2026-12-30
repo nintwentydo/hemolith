@@ -244,9 +244,9 @@ priv fn put_change(mut out: str, r: Request, change: Change) {
             put_words(mut out, "alter column ", column)
             out.push(" drop inverse")
         },
-        .ChangeValue { column, change } => {
+        .ChangeValue { column, change: values } => {
             put_words(mut out, "alter column ", column)
-            put_value_change(mut out, change)
+            put_value_change(mut out, values)
         },
         .AddRule(rule) => {
             out.push("add ")
