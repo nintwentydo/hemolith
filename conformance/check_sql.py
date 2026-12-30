@@ -75,7 +75,7 @@ def main(args=None):
     parser.add_argument("--file", metavar="NAME", help="only questions in this file")
     parser.add_argument("--folder", default=HERE, help="where questions/ and data/ are")
     parser.add_argument("--database", choices=("sqlite", "postgres"), help="only this one")
-    parser.add_argument("--keep", action="store_true", help="leave the Postgres container running for next time")
+    parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
     options = parser.parse_args(args)
     questions, problems = Reader(options.folder).read_all()
     if problems:
