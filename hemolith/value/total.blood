@@ -1,0 +1,413 @@
+// Running totals: count, sum, min, max and average, one row at a time.
+//
+// The order of the rows never changes an answer or turns one into an error. Sums are kept exactly,
+// in more bits than any number of rows can fill, and only the final answer has to fit.
+namespace hemolith.value
+
+@derive(Copy, Eq, Show)
+pub enum Aggregate {
+    /// Every row, as in `count(*)`.
+    CountRows,
+    /// Rows where the value isn't missing.
+    Count,
+    Sum,
+    Average,
+    Min,
+    Max,
+}
+
+/// One running total. Make it with [[Total.new]], give it each row with [[Total.add]], and read it
+/// with [[Total.finish]].
+///
+/// | | no rows | every value missing |
+/// | --- | --- | --- |
+/// | count | 0 | 0 |
+/// | sum | 0 | missing |
+/// | average, min, max | missing | missing |
+pub struct Total {
+    priv what: Aggregate,
+    priv kind: Kind,
+    /// How many rows there were, and how many had a value.
+    priv rows: u64,
+    priv known: u64,
+    priv ints: IntSum,
+    priv decimals: DecimalSum,
+    priv floats: FloatSum,
+    priv best: Value,
+}
+
+/// The kind of answer a total gives, or a refusal if it doesn't work on this kind of value.
+pub fn total_kind(what: Aggregate, k: Kind) -> Kind fails { Error } {
+    match what {
+        .CountRows | .Count => .Int,
+        .Sum => {
+            check_number(k)?
+            k
+        },
+        .Average => {
+            check_number(k)?
+            if k is .Float { .Float } else { .Decimal }
+        },
+        .Min | .Max => {
+            if k is .Json { fail bad(.NotComparable) }
+            k
+        },
+    }
+}
+
+/// Starts a total of values of one type. Adding up no rows gives 0, so the type has to be known
+/// before there's a value to look at. A decimal's places decide how that 0 prints.
+pub fn Total.new(what: Aggregate, t: FieldType) -> Total fails { Error } {
+    let places: u8 = if t is .Decimal(p) { p } else { 0u8 }
+    Total.of_kind(what, t.kind(), places)?
+}
+
+/// [[Total.new]] for an expression, which has a kind but no field type. `places` is the fewest
+/// decimal places the answer should have.
+pub fn Total.of_kind(what: Aggregate, k: Kind, places: u8) -> Total fails { Error } {
+    total_kind(what, k)?
+    if places > MAX_PLACES { fail bad(.BadPlaces) }
+    Total {
+        what,
+        kind: k,
+        rows: 0,
+        known: 0,
+        ints: IntSum { low: 0, high: 0 },
+        decimals: DecimalSum { words: uint.U256.ZERO, places },
+        floats: FloatSum.new(),
+        best: .Missing,
+    }
+}
+
+/// Adds one row. A missing value counts as a row and adds nothing. If it's refused, the total is
+/// left as it was.
+pub fn Total.add(mut t: Total, v: Value) fails { Error } {
+    // A total can be added to itself, which doubles it, so 2^64 rows aren't out of reach. This is
+    // the only check needed, because `known` is never more than `rows`.
+    let rows = t.rows.checked_add(1) catch { std.Overflow { .. } => fail bad(.Overflow) }
+    if v.kind() is .Some(k) {
+        if k != t.kind { fail bad(.WrongType) }
+        match t.what {
+            .CountRows | .Count => {},
+            .Sum | .Average => match v {
+                .Int(x) => t.ints.add(x),
+                .Decimal(x) => t.decimals.add(x),
+                .Float(x) => t.floats.add(x)?,
+                _ => fail bad(.WrongType),
+            },
+            .Min | .Max => {
+                // Comparing would notice a NaN, but the first value has nothing to be compared with.
+                let kept: Value = if v is .Float(x) { .Float(finite(x)?) } else { v.clone() }
+                if t.known == 0 || beats(t.what, kept, t.best)? { t.best = kept }
+            },
+        }
+        t.known += 1
+    }
+    t.rows = rows
+}
+
+/// Adds everything another total has seen, as if its rows had been added here one by one. If it's
+/// refused, this total is left as it was.
+pub fn Total.combine(mut t: Total, other: Total) fails { Error } {
+    if t.what != other.what || t.kind != other.kind { fail bad(.WrongType) }
+    let rows = t.rows.checked_add(other.rows) catch { std.Overflow { .. } => fail bad(.Overflow) }
+    if other.known > 0 {
+        match t.what {
+            .CountRows | .Count => {},
+            .Sum | .Average => {
+                t.ints.combine(other.ints)
+                t.decimals.combine(other.decimals)
+                t.floats.combine(other.floats)
+            },
+            .Min | .Max => {
+                if t.known == 0 || beats(t.what, other.best, t.best)? { t.best = other.best.clone() }
+            },
+        }
+    }
+    t.known += other.known
+    t.rows = rows
+}
+
+/// The answer so far. Refuses a sum that doesn't fit, and an average that never ends, such as a
+/// third. [[Total.finish_rounded]] rounds an average instead.
+pub fn Total.finish(t: Total) -> Value fails { Error } {
+    match t.what {
+        .CountRows => .Int(count_to_int(t.rows)?),
+        .Count => .Int(count_to_int(t.known)?),
+        .Min | .Max => t.best.clone(),
+        .Sum => {
+            if t.rows > 0 && t.known == 0 { return .Missing }
+            match t.kind {
+                .Int => .Int(t.ints.finish()?),
+                .Decimal => .Decimal(t.decimals.finish()?),
+                _ => .Float(t.floats.finish()?),
+            }
+        },
+        .Average => {
+            if t.known == 0 { return .Missing }
+            if t.kind is .Float { return .Float(t.float_average()?) }
+            let (negative, top, bottom) = t.average_ratio()
+            .Decimal(exact_fraction(negative, top, bottom)?)
+        },
+    }
+}
+
+/// The average of ints or decimals rounded to `places`, half away from zero.
+pub fn Total.finish_rounded(t: Total, places: u8) -> Value fails { Error } {
+    if !(t.what is .Average) || t.kind is .Float { fail bad(.WrongType) }
+    if places > MAX_PLACES { fail bad(.BadPlaces) }
+    if t.known == 0 { return .Missing }
+    let (negative, top, bottom) = t.average_ratio()
+    .Decimal(rounded_fraction(negative, top, bottom, places)?)
+}
+
+/// The average as a sign and two whole numbers to divide. `known` isn't zero.
+priv fn Total.average_ratio(t: Total) -> (bool, uint.U256, uint.U256) {
+    let known = uint.U256.from_u64(t.known)
+    if t.kind is .Int {
+        let (negative, size) = t.ints.parts()
+        return (negative, size, known)
+    }
+    let (negative, size) = t.decimals.parts()
+    // 64 bits of rows times 10^28 is 158 bits.
+    (negative, size, known.wrapping_mul(power_of_ten(t.decimals.places.to_u32())))
+}
+
+/// The exactly rounded sum divided by the count, so it's rounded twice, like the average of floats
+/// everywhere else.
+priv fn Total.float_average(t: Total) -> f64 fails { Error } {
+    let sum = t.floats.finish()?
+    let average = finite(sum / t.known.to_f64())?
+    if average == 0.0f64 && sum != 0.0f64 { fail bad(.Underflow) }
+    average
+}
+
+/// Whether `v` should replace the best so far. Two equal decimals can print differently, such as
+/// `1.2` and `1.20`, so the one with more places wins. Otherwise the order of the rows would show.
+priv fn beats(what: Aggregate, v: Value, best: Value) -> bool fails { Error } {
+    let o = compare_known(v, best)?
+    if o is .Equal {
+        return match (v, best) {
+            (.Decimal(x), .Decimal(y)) => x.scale() > y.scale(),
+            _ => false,
+        }
+    }
+    if what is .Min { o is .Less } else { o is .Greater }
+}
+
+priv fn count_to_int(n: u64) -> i64 fails { Error } {
+    if n > std.i64.MAX.to_u64() { fail bad(.Overflow) }
+    n.to_i64()
+}
+
+/// A 128-bit sum of ints, as two's complement. It would take 2^64 rows to wrap.
+@derive(Copy)
+priv struct IntSum {
+    priv low: u64,
+    priv high: u64,
+}
+
+@inline
+priv fn IntSum.add(mut s: IntSum, x: i64) {
+    let sign: u64 = if x < 0 { std.u64.MAX } else { 0 }
+    let (low, carry) = std.u64.carrying_add(s.low, x.to_u64(), false)
+    let (high, _) = std.u64.carrying_add(s.high, sign, carry)
+    s.low = low
+    s.high = high
+}
+
+priv fn IntSum.combine(mut s: IntSum, other: IntSum) {
+    let (low, carry) = std.u64.carrying_add(s.low, other.low, false)
+    let (high, _) = std.u64.carrying_add(s.high, other.high, carry)
+    s.low = low
+    s.high = high
+}
+
+priv fn IntSum.finish(s: IntSum) -> i64 fails { Error } {
+    let x = s.low.to_i64()
+    // It fits when the upper half is only a copy of the sign.
+    let sign: u64 = if x < 0 { std.u64.MAX } else { 0 }
+    if s.high != sign { fail bad(.Overflow) }
+    x
+}
+
+/// The sign and the size.
+priv fn IntSum.parts(s: IntSum) -> (bool, uint.U256) {
+    if s.high >> 63 == 0 { return (false, uint.U256.from_limbs([s.low, s.high, 0u64, 0u64])) }
+    let (low, borrow) = std.u64.borrowing_sub(0u64, s.low, false)
+    let (high, _) = std.u64.borrowing_sub(0u64, s.high, borrow)
+    (true, uint.U256.from_limbs([low, high, 0u64, 0u64]))
+}
+
+/// A 256-bit sum of decimals, as two's complement, in units of its last place.
+///
+/// The most a value can add is 2^96 times 10^28, which is 190 bits. 2^64 of those is 254 bits, so
+/// this never wraps. It keeps as many places as the longest value so far. Most columns only have one
+/// number of places, so most rows are a single addition.
+@derive(Copy)
+priv struct DecimalSum {
+    priv words: uint.U256,
+    priv places: u8,
+}
+
+@inline
+priv fn DecimalSum.add(mut s: DecimalSum, x: decimal.Decimal) {
+    let size = magnitude(x)
+    let places = x.scale()
+    if places > s.places { s.widen(places) }
+    if places < s.places { size = size.wrapping_mul(power_of_ten((s.places - places).to_u32())) }
+    s.words = if x.is_negative() { s.words.wrapping_sub(size) } else { s.words.wrapping_add(size) }
+}
+
+/// Moves the sum to more places. Multiplying two's complement works for negatives too.
+priv fn DecimalSum.widen(mut s: DecimalSum, places: u8) {
+    s.words = s.words.wrapping_mul(power_of_ten((places - s.places).to_u32()))
+    s.places = places
+}
+
+priv fn DecimalSum.combine(mut s: DecimalSum, other: DecimalSum) {
+    let more = other
+    if more.places > s.places { s.widen(more.places) }
+    if more.places < s.places { more.widen(s.places) }
+    s.words = s.words.wrapping_add(more.words)
+}
+
+priv fn DecimalSum.parts(s: DecimalSum) -> (bool, uint.U256) {
+    if s.words.limb(3) >> 63 == 0 { (false, s.words) } else { (true, s.words.wrapping_neg()) }
+}
+
+priv fn DecimalSum.finish(s: DecimalSum) -> decimal.Decimal fails { Error } {
+    let (negative, size) = s.parts()
+    settle(negative, size, s.places.to_u32())?
+}
+
+/// An exact sum of floats, rounded once at the end. It gives the same answer in any order, and the
+/// same one as Python's `math.fsum`.
+///
+/// Every float is a whole number of 2^-1074, the smallest float there is, and the biggest is below
+/// 2^2098 of them. So the sum is one very long whole number. It's kept as digits of 32 bits, each
+/// in a 64-bit int, which leaves room to add about a billion floats before the carries have to be
+/// passed along.
+priv struct FloatSum {
+    /// Empty until the first float, because most totals never see one.
+    priv digits: Vec<i64>,
+    /// How many floats have gone in since the carries were last passed along.
+    priv pending: u64,
+}
+
+/// 2098 bits for the biggest float, and 64 more for up to 2^64 of them, is 68 digits. One more
+/// keeps the sign.
+priv const FLOAT_DIGITS: u64 = 69
+priv const DIGIT_MASK: i64 = 0xffff_ffff
+/// Each float adds less than 2^32 to a digit, so 2^30 of them stay below 2^62.
+priv const MOST_PENDING: u64 = 1_073_741_824
+
+priv fn FloatSum.new() -> FloatSum { FloatSum { digits: [], pending: 0 } }
+
+priv fn FloatSum.add(mut s: FloatSum, x: f64) fails { Error } {
+    if !x.is_finite() { fail bad(.NotFinite) }
+    if s.digits.is_empty() { s.digits = Vec.filled(FLOAT_DIGITS, 0i64) }
+    let bits = std.f64.to_bits(x)
+    let exponent = (bits >> 52) & 0x7ff
+    let fraction = bits & 0xf_ffff_ffff_ffff
+    // A subnormal has no hidden bit and the same step as the smallest normal float.
+    let whole = if exponent == 0 { fraction } else { fraction | 0x10_0000_0000_0000 }
+    let shift = if exponent == 0 { 0 } else { exponent - 1 }
+    let at = shift / 32
+    let inside = shift % 32
+    // 53 bits moved up by at most 31 reach 84 bits, which is three digits.
+    let low = (whole << inside) & 0xffff_ffff
+    let middle = (whole >> (32 - inside)) & 0xffff_ffff
+    let high = if inside == 0 { 0 } else { whole >> (64 - inside) }
+    if x < 0.0f64 {
+        s.digits[at] -= low.to_i64()
+        s.digits[at + 1] -= middle.to_i64()
+        s.digits[at + 2] -= high.to_i64()
+    } else {
+        s.digits[at] += low.to_i64()
+        s.digits[at + 1] += middle.to_i64()
+        s.digits[at + 2] += high.to_i64()
+    }
+    s.pending += 1
+    if s.pending >= MOST_PENDING { s.carry() }
+}
+
+/// Passes the carries along, so every digit but the last is 0 to 2^32 - 1. The last one keeps the
+/// sign of the whole sum.
+priv fn FloatSum.carry(mut s: FloatSum) {
+    s.pending = 0
+    if s.digits.is_empty() { return }
+    let moving: i64 = 0
+    for i in 0..FLOAT_DIGITS - 1 {
+        let whole = s.digits[i] + moving
+        s.digits[i] = whole & DIGIT_MASK
+        // Shifting right keeps the sign, so it rounds down and the digit left behind is never below 0.
+        moving = whole >> 32
+    }
+    s.digits[FLOAT_DIGITS - 1] += moving
+}
+
+priv fn FloatSum.combine(mut s: FloatSum, other: FloatSum) {
+    if other.digits.is_empty() { return }
+    let more = other.clone()
+    more.carry()
+    if s.digits.is_empty() {
+        s.digits = move more.digits
+        return
+    }
+    s.carry()
+    for i in 0..FLOAT_DIGITS { s.digits[i] += more.digits[i] }
+    s.carry()
+}
+
+/// The float nearest to the exact sum, with a tie going to the even one.
+priv fn FloatSum.finish(s: FloatSum) -> f64 fails { Error } {
+    if s.digits.is_empty() { return 0.0f64 }
+    let sum = s.clone()
+    sum.carry()
+    let negative = sum.digits[FLOAT_DIGITS - 1] < 0
+    if negative {
+        for i in 0..FLOAT_DIGITS { sum.digits[i] = -sum.digits[i] }
+        sum.carry()
+    }
+    let top = FLOAT_DIGITS
+    while top > 0 && sum.digits[top - 1] == 0 { top -= 1 }
+    if top == 0 { return 0.0f64 }
+    // The place of the highest bit, counted from 0 at 2^-1074.
+    let highest = (top - 1) * 32 + 63 - sum.digits[top - 1].to_u64().leading_zeros()
+    // The place of the last bit a float can keep. A float has 53 bits, or fewer near zero.
+    let lowest = if highest > 52 { highest - 52 } else { 0 }
+    let kept = sum.bits_from(lowest)
+    if lowest > 0 && sum.has_bit(lowest - 1) && (kept & 1 == 1 || sum.any_below(lowest - 1)) { kept += 1 }
+    // Rounding up can carry into a new bit, and then the exponent goes up by one by itself, because
+    // it sits right above the fraction.
+    let bits = if highest < 52 { kept } else { ((lowest + 1) << 52) + (kept - 0x10_0000_0000_0000) }
+    if bits >> 52 >= 0x7ff { fail bad(.Overflow) }
+    let size = std.f64.from_bits(bits)
+    if negative { -size } else { size }
+}
+
+/// 53 bits of the sum, starting at `from`.
+priv fn FloatSum.bits_from(s: FloatSum, from: u64) -> u64 {
+    let at = from / 32
+    let inside = from % 32
+    let low = s.digit(at) >> inside
+    let middle = s.digit(at + 1) << (32 - inside)
+    let high = if inside == 0 { 0 } else { s.digit(at + 2) << (64 - inside) }
+    (low | middle | high) & 0x1f_ffff_ffff_ffff
+}
+
+priv fn FloatSum.digit(s: FloatSum, at: u64) -> u64 {
+    if at < FLOAT_DIGITS { s.digits[at].to_u64() } else { 0 }
+}
+
+priv fn FloatSum.has_bit(s: FloatSum, at: u64) -> bool { (s.digit(at / 32) >> (at % 32)) & 1 == 1 }
+
+/// Whether any bit below `at` is set.
+priv fn FloatSum.any_below(s: FloatSum, at: u64) -> bool {
+    for i in 0..at / 32 {
+        if s.digits[i] != 0 { return true }
+    }
+    let inside = at % 32
+    inside > 0 && s.digit(at / 32) & ((1u64 << inside) - 1) != 0
+}

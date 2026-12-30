@@ -1,0 +1,157 @@
+// Timings for the parts that run once a row. Run them with `blood bench hemolith/value`.
+namespace hemolith.value
+
+/// Ten fields, like an ordinary table: a name, a reference, amounts, times and a missing one.
+priv fn sample_types() -> Vec<Option<FieldType>> {
+    [
+        .Some(.Int), .Some(.Text), .Some(.Reference([7u32])), .Some(.Decimal(2u8)), .Some(.Timestamp), .Some(.Bool), .Some(.Enum(3)),
+        .Some(.Text), .Some(.Date), .Some(.Float),
+    ]
+}
+
+priv fn sample_values() -> Vec<Value> {
+    [
+        .Int(1_234_567),
+        .Text("Sydney warehouse"),
+        .Reference(RowRef { table: 7, id: std.Uuid { hi: 0x0197_f3c2_aaaa_7bbb, lo: 0x8ccc_0123_4567_89ab } }),
+        .Decimal(decimal.Decimal.from_i64_scale(1250, 2u8) ?? decimal.Decimal.ZERO),
+        .Timestamp(1_798_623_015_250_000),
+        .Bool(true),
+        .Enum(EnumChoice { enum_type: 3, choice: 2 }),
+        .Missing,
+        .Date(20_817),
+        .Float(12.75f64),
+    ]
+}
+
+priv fn sample_row() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = try push_row(mut out, 3, sample_types(), sample_values())
+    out
+}
+
+pub fn bench_row_open(mut b: std.perf.Bencher) -> u64 {
+    let bytes = sample_row()
+    let seen: u64 = 0
+    while b.step() {
+        if Row.open(bytes) is .Some(row) { seen = seen.wrapping_add(row.slots.black_box()) }
+    }
+    seen
+}
+
+/// Opens the row and reads one field, which is what a query does with each row.
+pub fn bench_row_int(mut b: std.perf.Bencher) -> u64 {
+    let bytes = sample_row()
+    let seen: u64 = 0
+    while b.step() {
+        if Row.open(bytes) is .Some(row) && row.int(0) is .Here(x) { seen = seen.wrapping_add(x.to_u64().black_box()) }
+    }
+    seen
+}
+
+pub fn bench_row_reference(mut b: std.perf.Bencher) -> u64 {
+    let bytes = sample_row()
+    let targets: Vec<u32> = [7u32]
+    let seen: u64 = 0
+    while b.step() {
+        if Row.open(bytes) is .Some(row) && row.reference(2, targets) is .Here(x) { seen = seen.wrapping_add(x.id.lo.black_box()) }
+    }
+    seen
+}
+
+pub fn bench_row_text(mut b: std.perf.Bencher) -> u64 {
+    let bytes = sample_row()
+    let seen: u64 = 0
+    while b.step() {
+        if Row.open(bytes) is .Some(row) && row.text(1) is .Here(x) { seen = seen.wrapping_add(x.len().black_box()) }
+    }
+    seen
+}
+
+pub fn bench_row_decimal(mut b: std.perf.Bencher) -> u64 {
+    let bytes = sample_row()
+    let seen: u64 = 0
+    while b.step() {
+        if Row.open(bytes) is .Some(row) && row.decimal(3, 2u8) is .Here(x) { seen = seen.wrapping_add(x.mantissa_lo().black_box()) }
+    }
+    seen
+}
+
+pub fn bench_row_write(mut b: std.perf.Bencher) -> u64 {
+    let types = sample_types()
+    let values = sample_values()
+    let out: Vec<u8> = []
+    let seen: u64 = 0
+    while b.step() {
+        out.clear()
+        let _ = try push_row(mut out, 3, types, values)
+        seen = seen.wrapping_add(out.len().black_box())
+    }
+    seen
+}
+
+/// Makes a key of one field, over and over in the same buffer.
+priv fn time_key(mut b: std.perf.Bencher, v: Value, t: FieldType) -> u64 {
+    let out: Vec<u8> = []
+    let seen: u64 = 0
+    while b.step() {
+        out.clear()
+        let _ = try push_key(mut out, v, t, false)
+        seen = seen.wrapping_add(out.len().black_box())
+    }
+    seen
+}
+
+pub fn bench_key_int(mut b: std.perf.Bencher) -> u64 { time_key(mut b, .Int(1_234_567), .Int) }
+pub fn bench_key_text(mut b: std.perf.Bencher) -> u64 { time_key(mut b, .Text("Sydney warehouse"), .Text) }
+pub fn bench_key_decimal(mut b: std.perf.Bencher) -> u64 {
+    time_key(mut b, .Decimal(decimal.Decimal.from_i64_scale(1250, 2u8) ?? decimal.Decimal.ZERO), .Decimal(2u8))
+}
+
+pub fn bench_key_read(mut b: std.perf.Bencher) -> u64 {
+    let key: Vec<u8> = []
+    let _ = try push_key(mut key, .Int(1_234_567), .Int, false)
+    let seen: u64 = 0
+    while b.step() {
+        let r = KeyReader.new(key)
+        if r.next(.Int, false) is .Here(.Int(x)) { seen = seen.wrapping_add(x.to_u64().black_box()) }
+    }
+    seen
+}
+
+/// Adds the same value to a sum, over and over. The value goes through `black_box`, so the compiler
+/// can't work the loop out ahead of time.
+priv fn time_sum(mut b: std.perf.Bencher, v: Value, t: FieldType) -> u64 {
+    let seen: u64 = 0
+    if (try Total.new(.Sum, t)) is .Ok(total) {
+        while b.step() { let _ = try total.add(v) }
+        if (try total.finish()) is .Ok(sum) && !sum.is_missing() { seen += 1 }
+    }
+    seen
+}
+
+pub fn bench_sum_int(mut b: std.perf.Bencher) -> u64 { time_sum(mut b, .Int(1_234_567), .Int) }
+pub fn bench_sum_decimal(mut b: std.perf.Bencher) -> u64 {
+    time_sum(mut b, .Decimal(decimal.Decimal.from_i64_scale(1250, 2u8) ?? decimal.Decimal.ZERO), .Decimal(2u8))
+}
+pub fn bench_sum_float(mut b: std.perf.Bencher) -> u64 { time_sum(mut b, .Float(12.75f64), .Float) }
+
+pub fn bench_multiply_decimal(mut b: std.perf.Bencher) -> u64 {
+    let price = decimal.Decimal.from_i64_scale(1999, 2u8) ?? decimal.Decimal.ZERO
+    let quantity = decimal.Decimal.from_i64_scale(3500, 3u8) ?? decimal.Decimal.ZERO
+    let seen: u64 = 0
+    while b.step() {
+        if (try multiply_decimals(price, quantity)) is .Ok(x) { seen = seen.wrapping_add(x.mantissa_lo().black_box()) }
+    }
+    seen
+}
+
+pub fn bench_divide_decimal(mut b: std.perf.Bencher) -> u64 {
+    let amount = decimal.Decimal.from_i64_scale(1999, 2u8) ?? decimal.Decimal.ZERO
+    let people = decimal.Decimal.from_i64(8)
+    let seen: u64 = 0
+    while b.step() {
+        if (try divide_decimals(amount, people)) is .Ok(x) { seen = seen.wrapping_add(x.mantissa_lo().black_box()) }
+    }
+    seen
+}
