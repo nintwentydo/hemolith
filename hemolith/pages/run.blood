@@ -75,14 +75,24 @@ fn Fit.with(f: Fit, r: Run, i: u64) -> Fit {
     }
 }
 
+/// The most entries a fixed page has room for, if its keys start at `keys`.
+///
+/// There are always at least 8 bytes after the keys, even if the values take less. Then reading a short key 8 bytes at a time
+/// stays on the page.
+priv fn fixed_room(keys: u64, kw: u64, vw: u64) -> u64 {
+    std.num.min((PAGE - keys) / std.num.max(kw + vw, 1), (PAGE - keys - 8) / std.num.max(kw, 1))
+}
+
+/// How much of a page they take, counted from its start.
 fn Fit.size(f: Fit) -> u64 {
     let start = START + pad8(f.prefix)
-    // A fixed page keeps at least 8 bytes after its keys, so that reading a short key 8 bytes at a time stays on the page.
     if f.even { start + f.n * (f.klen - f.prefix) + std.num.max(f.n * f.vlen, 8) }
     else { start + f.n * 10 + (f.keys - f.n * f.prefix) + f.vals }
 }
 
-fn Fit.ok(f: Fit) -> bool { f.size() <= PAGE }
+fn Fit.ok(f: Fit) -> bool {
+    if f.even { f.n <= fixed_room(START + pad8(f.prefix), f.klen - f.prefix, f.vlen) } else { f.size() <= PAGE }
+}
 
 priv fn put_head(mut b: Vec<u8>, level: u64, fixed: bool, count: u64, born: u64, nums: (u64, u64, u64, u64)) {
     b.put_u64_le(0, TREE | (level << 32) | ((if fixed { 0u64 } else { 1u64 }) << 40) | (count << 48))
@@ -100,9 +110,8 @@ fn Run.lay_out(r: Run, from: u64, to: u64, f: Fit, level: u64, born: u64, mut b:
     b.copy_from_slice(START, r.key(from), 0, f.prefix)
     if f.even {
         let kw = f.klen - f.prefix
-        let width = std.num.max(kw + f.vlen, 1)
-        let room = (PAGE - keys - (if f.vlen < 8 { 8u64 } else { 0u64 })) / width
-        let vals = PAGE - std.num.max(room * f.vlen, 8)
+        // The values go where they'd be if the page were full, so that more entries fit in later without moving them all.
+        let vals = PAGE - std.num.max(fixed_room(keys, kw, f.vlen) * f.vlen, 8)
         put_head(mut b, level, true, n, born, (f.prefix, kw, f.vlen, vals))
         for i in 0u64..n {
             let it = r.items[from + i]

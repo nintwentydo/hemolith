@@ -227,3 +227,55 @@ test "a page that says it's newer than the write is refused" {
         assert (try w.clear(1)) == .Err(refused)
     }
 }
+
+/// Entry `i` of a tree where every key has one length and every value another. A key of one byte has only 256 of these, and an
+/// empty one has one.
+priv fn even_entry(i: u64, klen: u64, vlen: u64) -> (Vec<u8>, Vec<u8>) {
+    let key: Vec<u8> = []
+    for k in 0u64..klen { let up = (klen - 1 - k) * 8; key.push(if up < 64 { ((i >> up) & 255).to_u8() } else { 0 }) }
+    (key, [((i + v * 7) & 255).to_u8() for v in 0u64..vlen])
+}
+
+/// Fills a tree with such entries, past the end of its first page: put in order, put in any order, or loaded.
+priv fn fill_evenly(file: std.os.Fd, klen: u64, vlen: u64, how: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    // As many as two and a half pages could hold if they took no room but their own.
+    let n = std.num.min(5 * PAGE / 2 / std.num.max(klen + vlen, 1), if klen >= 8 { std.u64.MAX } else { 1u64 << (klen * 8) })
+    let toy = Toy.new()
+    let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+    if how < 2 {
+        let order = [i for i in 0u64..n]
+        if how == 1 { let t = std.rand.seeded(klen * 41 + vlen); t.shuffle(mut order) }
+        for i in order { let (key, val) = even_entry(i, klen, vlen); w.put(1, key, val)? }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+    } else {
+        let l = w.loader(100)
+        let pages: Vec<NewPage> = []
+        for i in 0u64..n { let (key, val) = even_entry(i, klen, vlen); l.add(mut toy.space, key, val, mut pages)? }
+        w.adopt(1, l.finish(mut toy.space, mut pages)?)?
+        let sealed = w.seal(mut toy.space)?
+        toy.shelve(move pages)
+        toy.accept(move sealed)
+    }
+    let s = OnShelf { shelf: toy.shelf, file }
+    no_problems(check_space(s, toy.space, toy.names, []))
+    let c = Cursor.open(s, find_tree(s, toy.names, 1)?, [], .None, .Forwards)
+    for i in 0u64..n {
+        let (key, val) = even_entry(i, klen, vlen)
+        assert c.next()? && c.key() == key.view_of()
+        assert c.value() is .Short { bytes } && bytes == val.view_of()
+    }
+    assert !c.next()?
+}
+
+test "entries that are all one size fill any number of pages, whatever that size is" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Each seed takes an eighth of the key lengths.
+        for klen in 0u64..=40 {
+            if klen % 8 != seed % 8 { continue }
+            for vlen in 0u64..=40 { for how in 0u64..3 { fill_evenly(file, klen, vlen, how)? } }
+        }
+    }
+}
