@@ -29,9 +29,9 @@ pub enum Error.Kind {
     // Names.
     UnknownTable, UnknownField, UnknownParam, UnknownConstraint, UnknownIndex, DuplicateName, ReservedName,
     // What goes with what.
-    TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported,
+    TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported, TooDeep,
     // Totals, groups and order.
-    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, BadSort, BadCount,
+    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, MisplacedOrder, BadSort, BadCount,
     // Links and structure.
     BadEnds, BadCost, BadRule, BadChange, LosesData,
     // Only once it runs.
@@ -62,12 +62,14 @@ pub fn Error.code(e: Error) -> str {
         .WholeRow => "whole_row",
         .SameBothSides => "same_both_sides",
         .Unsupported => "unsupported",
+        .TooDeep => "too_deep",
         .MisplacedTotal => "misplaced_total",
         .NotFixed => "not_fixed",
         .HavingNeedsGroup => "having_needs_group",
         .Repeats => "repeats",
         .CountRow => "count_row",
         .DistinctOrder => "distinct_order",
+        .MisplacedOrder => "misplaced_order",
         .BadSort => "bad_sort",
         .BadCount => "bad_count",
         .BadEnds => "bad_ends",
