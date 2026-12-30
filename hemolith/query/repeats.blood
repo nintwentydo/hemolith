@@ -53,3 +53,18 @@ priv fn sorted_labels(labels: Labels) -> Vec<u64> {
     })
     order
 }
+
+/// Whether `text` is one of the labels. `order` is from [[sorted_labels]].
+priv fn has_label(labels: Labels, order: Vec<u64>, text: str) -> bool {
+    let low: u64 = 0
+    let high = order.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.text.cmp(label(labels, order[middle]), text) {
+            .Equal => return true,
+            .Less => { low = middle + 1 },
+            .Greater => { high = middle },
+        }
+    }
+    false
+}
