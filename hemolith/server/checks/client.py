@@ -1,0 +1,157 @@
+"""A small client, and a way to run the stand-in, for the checks in this folder.
+
+It only uses Python's standard library and what the format promises. It shares nothing with Hemolith's own
+code, so a mistake there can't hide here.
+"""
+
+import base64
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parents[3]
+
+
+class Refused(Exception):
+    """The server answered with an error."""
+
+    def __init__(self, status, error):
+        super().__init__(f"{status} {error.get('code')}: {error.get('message')}")
+        self.status, self.error, self.code = status, error, error.get("code")
+
+
+class Incomplete(Exception):
+    """An answer that stopped before its end."""
+
+
+def basic(name, password):
+    """HTTP Basic, with the name written the way Hemolith wants it."""
+    plain = name.replace("%", "%25").replace(":", "%3A")
+    return "Basic " + base64.b64encode(f"{plain}:{password}".encode()).decode()
+
+
+class Client:
+    """One connection. It opens again by itself after the server closes it."""
+
+    def __init__(self, port, name, password, timeout=15):
+        self.http = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        self.login = basic(name, password)
+
+    def send(self, body, **headers):
+        """The status and the body, as they came."""
+        sent = {"Authorization": self.login, "Content-Type": "application/json"}
+        sent.update({k.replace("_", "-"): v for k, v in headers.items()})
+        self.http.request("POST", "/query", body, sent)
+        answer = self.http.getresponse()
+        return answer.status, answer.read()
+
+    def ask(self, query, parameters=None, **more):
+        """A whole answer as JSON, with decimals and floats still as the digits that were sent."""
+        request = {"database": "shop", "query": query, **more}
+        if parameters is not None:
+            request["parameters"] = parameters
+        try:
+            status, body = self.send(json.dumps(request))
+        except http.client.IncompleteRead as e:
+            self.close()
+            raise Incomplete(e.partial) from None
+        answer = json.loads(body, parse_float=str)
+        if "error" in answer:
+            raise Refused(status, answer["error"])
+        if list(answer)[-1] != "complete" or answer["complete"] is not True:
+            raise Incomplete(body)
+        return answer
+
+    def value(self, query, *rest, **more):
+        """The only value of an answer with one row and one column."""
+        ((value,),) = self.ask(query, *rest, **more)["rows"]
+        return value
+
+    def close(self):
+        self.http.close()
+
+
+class Server:
+    """The stand-in, running with its own users in its own folder. Use it in a `with`."""
+
+    def __init__(self, program, users=("ann",), before=(), **settings):
+        self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
+        self.settings = settings
+
+    def __enter__(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="hemolith-check-", dir=os.environ.get("CHECK_FOLDER")))
+        self.passwords = {}
+        try:
+            for name in self.names:
+                made = subprocess.run([self.program, "setup", name, self.folder / "users"], capture_output=True, timeout=10, text=True)
+                if made.returncode:
+                    raise SystemExit(f"setup failed: {made.stderr}")
+                self.passwords[name] = made.stdout.strip()
+            self.log_path = self.folder / "log"
+            command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
+            command += [f"{k}={v}" for k, v in self.settings.items()]
+            with open(self.log_path, "wb") as log:
+                self.process = subprocess.Popen(command, stdout=log, stderr=log)
+            self.port = self.wait_for_port()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def wait_for_port(self):
+        until = time.monotonic() + 10
+        while time.monotonic() < until and self.process.poll() is None:
+            found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
+            if found:
+                return int(found[1])
+            time.sleep(0.01)
+        raise SystemExit(f"The stand-in didn't start:\n{self.log()}")
+
+    def log(self):
+        return self.log_path.read_text(errors="replace")
+
+    def client(self, name=None, timeout=15):
+        name = name or self.names[0]
+        return Client(self.port, name, self.passwords[name], timeout)
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def stop(self, how=signal.SIGTERM, timeout=20):
+        """Its exit code, and how long it took to stop."""
+        started = time.monotonic()
+        self.process.send_signal(how)
+        code = self.process.wait(timeout)
+        return code, time.monotonic() - started
+
+    def __exit__(self, *_):
+        process = getattr(self, "process", None)
+        if process and process.poll() is None:
+            process.kill()
+            process.wait()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def build(source=WORKSPACE, into=None, release=True):
+    """Builds the stand-in and gives back where it is."""
+    into = Path(into or tempfile.mkdtemp(prefix="hemolith-stand-in-", dir=os.environ.get("CHECK_FOLDER"))) / "stand_in"
+    how = ["--release"] if release else []
+    made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", *how, "hemolith/server/stand_in", "-o", str(into)],
+                          cwd=source, capture_output=True, text=True, timeout=300)
+    if made.returncode:
+        raise SystemExit(f"The stand-in didn't build:\n{made.stdout}{made.stderr}")
+    return into
+
+
+def side_by_side(jobs, at_once):
+    """Runs the jobs, a few at a time, and gives back what each gave, in order."""
+    with ThreadPoolExecutor(at_once) as pool:
+        return [f.result() for f in [pool.submit(job) for job in jobs]]

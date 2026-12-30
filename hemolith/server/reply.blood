@@ -1,0 +1,34 @@
+// HTTP answers, as bytes.
+namespace hemolith.server
+
+/// The status for an error from running a request.
+priv fn status_of(kind: hemolith.wire.Error.Kind) -> u16 {
+    match kind {
+        .BadRequest => 400,
+        .NotAllowed => 403,
+        .NotFound => 404,
+        .Conflict => 409,
+        .Limit => 422,
+        .Busy => 503,
+        .Broken | .NotSent => 500,
+    }
+}
+
+/// The status line and headers. Without a `length` the answer goes in chunks.
+priv fn push_head(mut tx: std.bytes.Bytes, status: u16, length: Option<u64>, keep: bool, allow: str, at: std.time.Timestamp) {
+    let date = http.date_header(at)
+    let r = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", "application/json")
+    match length {
+        .Some(n) => { let _ = http.push_header(mut tx, r, "Content-Length", "$n") },
+        .None => { let _ = http.push_header(mut tx, r, "Transfer-Encoding", "chunked") },
+    }
+    // Answers can hold private data, so nothing on the way should keep one or guess another type for it.
+    let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
+    let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    if status == 401 { let _ = http.push_header(mut tx, r, "WWW-Authenticate", "Basic realm=\"hemolith\", charset=\"UTF-8\"") }
+    if status == 503 { let _ = http.push_header(mut tx, r, "Retry-After", "1") }
+    if !allow.is_empty() { let _ = http.push_header(mut tx, r, "Allow", allow) }
+    if !keep { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    http.finish_headers(mut tx, move r)
+}

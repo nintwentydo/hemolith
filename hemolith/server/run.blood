@@ -1,0 +1,128 @@
+// Running a request and sending its answer.
+namespace hemolith.server
+
+/// An answer on its way out.
+priv struct Sending {
+    priv deadline: u64,
+    priv row_limit: Option<u64>,
+    /// Whether all of the answer waits until `run` returns, because an earlier reply may take its place.
+    priv held: bool,
+    /// Whether the headers have gone. After that, an error can only cut the answer short.
+    priv begun: bool = false,
+    /// Whether nothing more can be sent.
+    priv cut: bool = false,
+    /// Why the request has to stop, once it does.
+    priv over: Option<hemolith.wire.Error> = .None,
+    priv next_look: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+/// How often `step` looks at whether the client is still there.
+priv const CLIENT_LOOK_NS: u64 = 50_000_000
+
+/// Runs a request and sends the answer. Says whether the connection can take another request.
+priv fn run_request(fd: std.os.Fd, mut c: Conn, ready: Ready, mut outcome: Outcome, shared: Shared) -> bool
+    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !shared.turns.acquire_timeout(1, std.time.millis(shared.settings.turn_wait_ms.to_i64())) {
+        let e = hemolith.wire.Error.new(.Busy, "too_busy",
+            "This server runs ${shared.settings.running} requests at once, and none finished in time for this one. Try again soon.")
+        outcome.status = 503
+        outcome.code = e.code.clone()
+        outcome.bytes = put_error(mut c, 503, e, "", ready.keep)
+        return finish_reply(fd, mut c, ready.keep, shared)
+    }
+    let s = Sending { deadline: ready.deadline, row_limit: ready.request.row_limit, held: ready.request.write_id.is_some() }
+    let answer = hemolith.wire.AnswerWriter.new()
+    let ran = try Database.run(ready.login, ready.request, mut answer) { mut a => step(fd, mut c, mut s, mut a, shared) }
+    // A small answer goes out after this, so a slow reader of one doesn't keep others waiting.
+    shared.turns.release(1)
+    match move ran {
+        .Err(e) => answer.finish_with_error(e),
+        // A write that can be sent again has ended its own answer, or put an earlier reply in its place.
+        .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) {
+            // The work is saved, so this mustn't read as if nothing happened.
+            answer.finish_with_error(hemolith.wire.Error.new(.Broken, "saved_without_answer",
+                "The request worked and any change is saved, but the server couldn't write its answer. This is a mistake in Hemolith."))
+        },
+    }
+    outcome.rows = answer.rows()
+    let worked = answer.refusal().is_none()
+    outcome.status = 200
+    if answer.refusal() is .Some(r) {
+        outcome.code = r.code.clone()
+        if !s.begun { outcome.status = status_of(r.kind) }
+    }
+    if s.cut {
+        if worked { outcome.code = "saved_but_client_left" }
+        outcome.bytes = s.bytes
+        return false
+    }
+    let length = answer.ready_len()
+    outcome.bytes = s.bytes + length
+    let keep = ready.keep && (worked || !s.begun)
+    if s.begun {
+        http.encode_chunk(mut c.tx, answer.ready())
+        // Without the last chunk, any HTTP library sees that an answer with an error is cut short.
+        if worked { http.encode_final_chunk(mut c.tx) }
+    } else {
+        push_head(mut c.tx, outcome.status, .Some(length), keep, "", std.sys.Clock.wall())
+        c.tx.push_bytes(answer.ready())
+    }
+    let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)
+    if send_all(fd, mut c, until, shared) != .All {
+        if worked { outcome.code = "saved_but_client_left" }
+        return false
+    }
+    if !keep { linger(fd, mut c, LINGER_MS, shared) }
+    keep
+}
+
+/// What `run` calls after each batch. It gives back an error once the request has to stop, and the same
+/// one every time after that.
+priv fn step(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemolith.wire.AnswerWriter, shared: Shared) -> Option<hemolith.wire.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.over is .None {
+        let why = reason_to_stop(fd, mut c, mut s, mut a, shared)
+        s.over = why
+    }
+    s.over.clone()
+}
+
+priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemolith.wire.AnswerWriter, shared: Shared) -> Option<hemolith.wire.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if phase(shared) >= STOPPING { return .Some(server_stopping()) }
+    let now = std.sys.Clock.now()
+    if now >= s.deadline { return .Some(out_of_time()) }
+    if s.row_limit is .Some(most) && a.rows() > most {
+        return .Some(hemolith.wire.Error.new(.Limit, "too_many_rows", "The answer has more than the $most rows that row_limit allows."))
+    }
+    if now >= s.next_look {
+        s.next_look = now + CLIENT_LOOK_NS
+        if has_left(fd, mut c) { s.cut = true; return .Some(client_left()) }
+    }
+    if s.held {
+        // It has to fit where it's saved, so there's no point in finishing one that's already too long.
+        return match try a.check_can_save() { .Ok(_) => .None, .Err(e) => .Some(e) }
+    }
+    // The ending waits for `run` to return, because the work can still fail.
+    if a.has_ended() { return .None }
+    if a.ready_len() < (if s.begun { shared.settings.piece_bytes } else { shared.settings.first_piece_bytes }) { return .None }
+    if !s.begun { push_head(mut c.tx, 200, .None, true, "", std.sys.Clock.wall()); s.begun = true }
+    http.encode_chunk(mut c.tx, a.ready())
+    s.bytes += a.ready_len()
+    a.clear_ready()
+    // Part of a chunk may have gone, so after a failure nothing else can follow it.
+    match send_all(fd, mut c, s.deadline, shared) {
+        .All => .None,
+        .Gone => { s.cut = true; .Some(client_left()) },
+        .Late => { s.cut = true; .Some(out_of_time()) },
+        .Stopping => { s.cut = true; .Some(server_stopping()) },
+    }
+}
+
+priv fn out_of_time() -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Limit, "out_of_time", "The request ran out of time. Nothing was changed. Set time_limit_ms to give it longer.")
+}
+
+/// Nobody reads this one, but the log has its code.
+priv fn client_left() -> hemolith.wire.Error { hemolith.wire.Error.new(.Limit, "client_left", "The client closed the connection.") }

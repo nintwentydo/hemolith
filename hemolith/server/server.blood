@@ -1,0 +1,206 @@
+/// Hemolith over HTTP: `POST /query` runs a request and `GET /health` says the server is up.
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `server.blood` | the service that runs requests, accepting connections, and stopping |
+/// | `settings.blood` | every limit, with what it starts at |
+/// | `head.blood` | who may ask: the checks made before a body is read |
+/// | `connection.blood` | one connection, on one thread, from start to end |
+/// | `socket.blood` | reading and writing with a time limit |
+/// | `reply.blood` | HTTP answers |
+/// | `log.blood` | one line for each request |
+/// | `setup.blood` | making the first admin |
+///
+/// **One thread owns each connection**, reads its requests, runs them and writes the answers. So a slow
+/// reader holds up its own query, and rows never pile up in memory.
+///
+/// **Every request carries a password**, which is checked before the body is read. Nothing is kept from
+/// one request to the next.
+///
+/// **An answer that stops part way can't pass for a whole one.** It ends with an error and no
+/// `"complete":true`, and the connection is cut without HTTP's own ending, so any HTTP library notices.
+namespace hemolith.server
+
+/// The database behind the server. Every operation is called from many threads at once.
+pub shareable service Database {
+    /// Whether anyone can manage this server. It's asked once, before the server starts.
+    fn has_admin() -> bool
+
+    /// Whose name and password these are. A wrong name and a wrong password have to look the same.
+    fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error }
+
+    /// Runs one request and writes its answer. The server calls this once for each request and never
+    /// tries again itself.
+    ///
+    /// **Returning means the work is saved.** The server then ends the answer, and nothing can turn it
+    /// into an error any more, not even the time limit. Failing means nothing was changed, and the
+    /// client gets the error.
+    ///
+    /// **Call `send` after each batch of rows, and at least every 100 ms while there are no rows.** It
+    /// costs about as much as reading a clock when there's nothing to do. It sends what's ready once
+    /// there's enough of it, and waits if the client reads slowly. If it gives back an error, undo
+    /// everything and fail with that error: the time is up, the client has gone, there are too many rows
+    /// or the server is stopping.
+    ///
+    /// **Call it once more after the last row, just before saving.** That's the last chance for any of
+    /// those to stop the request. After saving, don't call it.
+    ///
+    /// **Write nothing to `answer` until the work has really begun.** If the structure changes while a
+    /// request is starting, starting over happens in here, and the new try needs an empty answer. Check
+    /// permissions again on each try.
+    ///
+    /// **A write with a `write_id` gets its first reply again.** Its answer is never sent in pieces, so
+    /// until this returns an earlier reply can still take its place:
+    ///
+    /// - New: write the answer, call `answer.finish_to_save()`, and save those bytes in the same step as
+    ///   the work. If saving fails, fail with that error. It takes the place of the finished answer.
+    /// - Refused: save `error.to_saved()`, then fail with the error. If there turns out to be an earlier
+    ///   reply after all, do what the next line says instead.
+    /// - Seen before: call `answer.send_again(bytes)` with the saved reply and return. It goes out with
+    ///   the same status as the first time, whether it was an answer or a refusal.
+    ///
+    /// These come from running a write, and each has one error that every part of Hemolith uses:
+    ///
+    /// | What happened | What to give |
+    /// | --- | --- |
+    /// | `Earlier.Same`, from `earlier` or `keep_refusal` | the saved reply, with `answer.send_again` |
+    /// | `Earlier.Expired` | `wire.write_id_too_old()` |
+    /// | `ChangeError.BadWriteId` | `wire.write_id_too_new()`. An ID that isn't a UUIDv7 never gets this far. |
+    /// | `ChangeError.StructureChanged`, once there are no tries left | `wire.structure_changed()` |
+    ///
+    /// Rows can leave before the work is saved, unless there's a `write_id`. That's safe, because the client can't use any of them
+    /// until it sees that the answer is complete. Even so, what they were based on has to be saved first.
+    fn run(by: hemolith.access.Login, request: hemolith.wire.Request, mut answer: hemolith.wire.AnswerWriter,
+           send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error }
+}
+
+/// Why the server didn't start, in words for whoever started it.
+@derive(Show)
+pub struct StartError { pub message: str }
+
+/// Threads that tell a connection there's no room for it.
+priv const TURNING_AWAY: u64 = 4
+
+/// What every connection shares.
+priv struct Shared {
+    priv settings: Settings,
+    priv phase: std.sync.Atomic<u32>,
+    /// Connections that have a thread, or are about to.
+    priv open: std.sync.Atomic<u64>,
+    /// Bytes of request bodies held, or promised room.
+    priv bodies: std.sync.Atomic<u64>,
+    priv requests: std.sync.Atomic<u64>,
+    /// One for each request that may run at once.
+    priv turns: std.sync.Semaphore,
+}
+
+// The phases, in order.
+priv const SERVING: u32 = 0
+/// No new connections or requests. The ones that are running can finish.
+priv const FINISHING: u32 = 1
+/// Everything stops now.
+priv const STOPPING: u32 = 2
+
+priv fn phase(shared: Shared) -> u32 { shared.phase.load(.Acquire) }
+
+/// Serves until SIGINT or SIGTERM, then lets running requests finish and returns. A second signal stops
+/// them straight away.
+///
+/// It needs `settings.connections` threads and a few more, so give it `std.tasks.PoolTasks`.
+pub fn serve(settings: Settings)
+    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { StartError } {
+    let address = check_settings(settings)?
+    let threads = settings.connections + TURNING_AWAY + 2
+    if threads > std.tasks.Tasks.carrier_limit() {
+        fail StartError { message: "This machine allows ${std.tasks.Tasks.carrier_limit()} threads, and ${settings.connections} connections need $threads. Lower the number of connections." }
+    }
+    if !Database.has_admin() {
+        fail StartError { message: "There's no admin yet, so nobody could log in. Make one first: ${settings.setup_command}" }
+    }
+    // Before any threads start, so that they all leave these signals to this one.
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { e => fail cannot("watch for signals", e) }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail cannot("listen on ${address.text()}", e) }
+    let port = std.sys.Net.local_port(listener) ?? address.port()
+    std.sys.Stdio.eprintln("Listening on ${address.with_port(port).text()}")
+    if settings.unprotected_address is .Some(_) {
+        std.sys.Stdio.eprintln("Warning: passwords and data travel unprotected to this address. Only use it on a network you trust, or behind something that encrypts, such as Caddy.")
+    }
+    let shared = Shared {
+        settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
+        bodies: std.sync.Atomic.new(0u64), requests: std.sync.Atomic.new(0u64), turns: std.sync.Semaphore.new(settings.running),
+    }
+    let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
+    let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
+        for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
+        let accepting = try accept_until_told(listener, signals, waiting, extra, shared)
+        if accepting is .Err(e) { std.sys.Stdio.eprintln("Can't accept connections: ${e.kind.message()}") }
+        shared.phase.store(FINISHING, .Release)
+        // New clients get a refusal from the machine rather than a wait.
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Channel.close(waiting)
+        std.sync.Channel.close(extra)
+        std.sys.Stdio.eprintln("Stopping")
+        let until = std.sys.Clock.now() + settings.stop_time_ms * MS
+        while shared.open.load(.Acquire) > 0 && std.sys.Clock.now() < until {
+            if (std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None).is_some() { break }
+        }
+        shared.phase.store(STOPPING, .Release)
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Stdio.eprintln("Stopped")
+}
+
+priv const MS: u64 = 1_000_000
+
+priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { message: "Can't $what: ${e.kind.message()}" } }
+
+/// Hands each new connection to a thread until a signal comes. Nothing that goes wrong with one
+/// connection, or with accepting, ends this.
+priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
+                          extra: std.sync.Channel<std.os.Fd>, shared: Shared)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(watched) {
+        std.sys.Poll.register_fd(mut poll, watched, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        let pause = match move accepted {
+            .Ok(fd) => { hand_over(move fd, waiting, extra, shared); continue },
+            .Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },
+        }
+        // Too many files are open, or a client left before it was accepted. A new connection would wake
+        // the poller straight away, so this waits on the signals alone.
+        if pause == 0 { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(LOOK_NS)) ?? 0 }
+        if (std.sys.Signals.wait(signals, .Some(pause)) ?? .None).is_some() { return }
+    }
+}
+
+/// How long to wait after a connection couldn't be accepted.
+priv const ACCEPT_PAUSE_NS: u64 = 20_000_000
+
+/// Gives a connection to a thread, or to the ones that say there's no room.
+priv fn hand_over(move fd: std.os.Fd, waiting: std.sync.Channel<std.os.Fd>, extra: std.sync.Channel<std.os.Fd>, shared: Shared)
+    needs { std.sys.Net } {
+    let before = shared.open.fetch_add(1, .AcqRel)
+    let sent = if before < shared.settings.connections { waiting.try_send(move fd) } else {
+        let _ = shared.open.fetch_sub(1, .AcqRel)
+        extra.try_send(move fd)
+    }
+    // A flood of connections past the limit gets nothing but a close.
+    match move sent {
+        .Ok(_) => (),
+        .Err(e) => match move e { .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item) },
+    }
+}

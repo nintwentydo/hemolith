@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Checks that answers are right, whole, and go to whoever asked.
+
+Everything is compared with Python's own json, decimal and float, never with Hemolith's code.
+
+Usage: answers.py [--program STAND_IN] [--only WORDS]
+
+Without --program it builds the stand-in first.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import signal
+import struct
+import sys
+import threading
+import time
+import traceback
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+from client import Client, Incomplete, Refused, Server, build, side_by_side
+
+
+class Wrong(Exception):
+    pass
+
+
+def expect(is_right, what):
+    if not is_right:
+        raise Wrong(what)
+
+
+def v7(rng=random):
+    """A UUIDv7 made now, without any help from Hemolith."""
+    ms = int(time.time() * 1000)
+    return str(uuid.UUID(int=ms << 80 | 7 << 76 | rng.getrandbits(12) << 64 | 2 << 62 | rng.getrandbits(62)))
+
+
+def echo(client, parameters):
+    """What came back for each parameter, as {name: (type, value)}. Parameters can be JSON text."""
+    if isinstance(parameters, str):
+        status, body = client.send('{"database":"shop","query":"echo","parameters":' + parameters + "}")
+        answer = json.loads(body, parse_float=str)
+        if "error" in answer:
+            raise Refused(status, answer["error"])
+        expect(answer["complete"] is True, "not complete")
+    else:
+        answer = client.ask("echo", parameters)
+    return {c["name"]: (c["type"], v) for c, v in zip(answer["columns"], answer["rows"][0], strict=True)}
+
+
+# --- Values ------------------------------------------------------------------------------------------
+
+
+def whole_numbers(server):
+    rng = random.Random(1)
+    edges = [0, 1, -1, 2**53 - 1, 2**53, 2**53 + 1, -(2**53) + 1, -(2**53), -(2**53) - 1, 2**63 - 1, -(2**63)]
+    numbers = edges + [rng.randrange(-(2**63), 2**63) >> rng.randrange(63) for _ in range(3000)]
+    c = server.client()
+    for at in range(0, len(numbers), 200):
+        some = numbers[at: at + 200]
+        got = echo(c, {f"n{i}": n for i, n in enumerate(some)})
+        for i, n in enumerate(some):
+            kind, value = got[f"n{i}"]
+            expect(kind == "int" and int(value) == n, f"{n} came back as {kind} {value!r}")
+            # JavaScript rounds whole numbers past this, so they go as text.
+            expect(isinstance(value, str) == (abs(n) > 2**53 - 1), f"{n} came back as {value!r}")
+        typed = echo(c, {f"n{i}": {"int": str(n)} for i, n in enumerate(some)})
+        expect(typed == got, "an int as text differs from a plain one")
+    for bad in (2**63, -(2**63) - 1, 10**400):
+        refused(c, f'{{"a":{bad}}}', "overflow")
+
+
+def refused(client, parameters, *codes):
+    try:
+        got = echo(client, parameters)
+    except Refused as e:
+        expect(e.code in codes, f"{str(parameters)[:80]} was refused as {e.code}, not {codes}")
+    else:
+        raise Wrong(f"{str(parameters)[:80]} came back as {got}")
+
+
+def decimals(server):
+    rng = random.Random(2)
+    c = server.client()
+    texts = ["0.0", "0.00", "12.50", "-0.01", "1e3", "1.5e2", "1E-5", "79228162514264337593543950335.0",
+             "0.0000000000000000000000000001", "7.9228162514264337593543950335"]
+    for _ in range(3000):
+        digits = str(rng.randrange(10 ** rng.randint(1, 28)))
+        places = rng.randint(1, 28)
+        digits = digits.rjust(places + 1, "0")
+        texts.append(rng.choice(["", "-"]) + digits[:-places] + "." + digits[-places:])
+    for at in range(0, len(texts), 200):
+        some = texts[at: at + 200]
+        got = echo(c, "{" + ",".join(f'"n{i}":{t}' for i, t in enumerate(some)) + "}")
+        for i, t in enumerate(some):
+            kind, value = got[f"n{i}"]
+            expect(kind == "decimal" and isinstance(value, str), f"{t} came back as {kind} {value!r}")
+            expect(Decimal(value) == Decimal(t), f"{t} came back as {value}")
+    for bad in ("0.00000000000000000000000000001", "792281625142643375935439503360.5", "1e40", "1e-40"):
+        refused(c, f'{{"a":{bad}}}', "inexact", "overflow", "bad_parameter")
+
+
+def floats(server):
+    rng = random.Random(3)
+    c = server.client()
+    numbers = [0.0, -0.0, 0.1, 1e300, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, 1e22, 1e23, 123456789012345680.0]
+    while len(numbers) < 3000:
+        x = struct.unpack("<d", rng.randbytes(8))[0]
+        if math.isfinite(x):
+            numbers.append(x)
+    for at in range(0, len(numbers), 200):
+        some = numbers[at: at + 200]
+        got = echo(c, {f"n{i}": {"float": x} for i, x in enumerate(some)})
+        for i, x in enumerate(some):
+            kind, value = got[f"n{i}"]
+            # A float is a number in the JSON. Its digits were kept by parse_float.
+            back = float(value)
+            # Hemolith has one zero, so -0.0 becomes 0.0.
+            sign = math.copysign(1, x) if x else 1
+            expect(kind == "float" and back == x and math.copysign(1, back) == sign, f"{x!r} came back as {kind} {value!r}")
+            expect(len(str(value).lstrip("-")) <= len(repr(x).lstrip("-")) + 2, f"{x!r} came back as {value!r}, which is longer")
+    for bad in ('{"float":"nan"}', '{"float":"inf"}', '{"float":1e999}'):
+        refused(c, f'{{"a":{bad}}}', "bad_text", "overflow", "bad_parameter", "not_finite", "inexact")
+
+
+def text(server):
+    rng = random.Random(4)
+    c = server.client()
+    texts = ["", "\0", "a\0b", '"\\/\b\f\n\r\t', "\u2028\u2029\ufeff\uffff", "😀 né ñ", "\x7f\x80\x9f", "</script>", "\U0010ffff", "x" * 1_000_000]
+    for _ in range(500):
+        texts.append("".join(chr(rng.choice([rng.randrange(0x20), rng.randrange(0xd800), rng.randrange(0xe000, 0x110000)])) for _ in range(rng.randrange(30))))
+    for ascii_only in (True, False):
+        for at in range(0, len(texts), 100):
+            some = texts[at: at + 100]
+            sent = json.dumps({f"n{i}": t for i, t in enumerate(some)}, ensure_ascii=ascii_only)
+            got = echo(c, sent) if ascii_only else echo_bytes(c, sent.encode())
+            for i, t in enumerate(some):
+                expect(got[f"n{i}"] == ("text", t), f"{t[:60]!r} came back as {str(got[f'n{i}'])[:80]}")
+
+
+def echo_bytes(client, parameters):
+    status, body = client.send(b'{"database":"shop","query":"echo","parameters":' + parameters + b"}")
+    answer = json.loads(body)
+    expect("complete" in answer, f"{answer}")
+    return {c["name"]: (c["type"], v) for c, v in zip(answer["columns"], answer["rows"][0], strict=True)}
+
+
+def times(server):
+    rng = random.Random(5)
+    c = server.client()
+    first = datetime(1, 1, 1, tzinfo=timezone.utc)
+    for _ in range(400):
+        when = first + timedelta(days=rng.randrange(3_652_000), microseconds=rng.randrange(86_400_000_000))
+        away = timezone(timedelta(minutes=rng.randrange(-14 * 60, 14 * 60 + 1)))
+        try:
+            local = when.astimezone(away)
+        except OverflowError:
+            continue
+        got = echo(c, {"d": {"date": when.date().isoformat()}, "t": {"time": when.time().isoformat()}, "s": {"timestamp": local.isoformat()}})
+        expect(got["d"][0] == "date" and date.fromisoformat(got["d"][1]) == when.date(), f"{when} came back as {got['d']}")
+        expect(got["t"][0] == "time" and when.time() == type(when.time()).fromisoformat(got["t"][1]), f"{when} came back as {got['t']}")
+        back = datetime.fromisoformat(got["s"][1])
+        expect(got["s"][0] == "timestamp" and back == when, f"{local} came back as {got['s']}")
+        expect(got["s"][1].endswith("Z"), f"a timestamp came back as {got['s'][1]}")
+    for bad in ({"date": "2025-02-29"}, {"date": "2026-13-01"}, {"time": "24:00"}, {"timestamp": "2026-12-31T09:30:00"}, {"timestamp": "yesterday"}):
+        refused(c, json.dumps({"a": bad}), "bad_text", "no_time_zone", "bad_parameter", "out_of_range")
+
+
+def other_types(server):
+    rng = random.Random(6)
+    c = server.client()
+    some_id = str(uuid.UUID(int=rng.getrandbits(128)))
+    deep = "[" * 128 + "]" * 128
+    document = '{"b": 1.10, "a": [1e400, 12345678901234567890, "\\u00e9"], "a": null}'
+    got = echo(c, f'{{"yes":true,"no":{{"boolean":false}},"none":null,"bytes":{{"bytes":"00ffAB"}},"choice":{{"enum":"open"}},'
+                  f'"row":{{"id":"{some_id}"}},"there":{{"table":"Post","id":"{some_id}"}},"words":{{"text":"2026-12-31"}},"plain":"2026-12-31"}}')
+    want = {"yes": ("boolean", True), "no": ("boolean", False), "none": ("null", None), "bytes": ("bytes", "00ffab"), "choice": ("enum", "open"),
+            "row": ("id", some_id), "there": ("id", {"table": "Post", "id": some_id}), "words": ("text", "2026-12-31"), "plain": ("text", "2026-12-31")}
+    expect(got == want, f"got {got}")
+    # JSON goes through untouched: big numbers, repeated keys and all.
+    status, body = c.send(f'{{"database":"shop","query":"echo","parameters":{{"j":{{"json":{document}}},"d":{{"json":{deep}}}}}}}'.encode())
+    expect(document.encode() in body and deep.encode() in body, f"JSON came back changed: {body[:300]}")
+    refused(c, f'{{"a":{{"json":[{deep}]}}}}', "json_too_deep")
+    kinds = c.ask("parameters", {"words": {"text": "x"}, "plain": "x", "n": 1, "m": 1.5})["rows"]
+    expect(kinds == [["words", "text"], ["plain", "text to match"], ["n", "int"], ["m", "decimal"]], f"got {kinds}")
+    lists = c.ask("lists")
+    expect([k["type"] for k in lists["columns"]] == ["list(int)", "list(text, decimal(2), list(boolean))"], f"got {lists['columns']}")
+    expect(lists["rows"] == [[[1, 2, 3], [["bolt", "12.50", [True]]]]], f"got {lists['rows']}")
+    changed = c.ask("change 7")
+    expect(changed == {"changed": 7, "complete": True}, f"got {changed}")
+
+
+def order(i):
+    """What row `i` of the made-up orders has to be."""
+    odd = i * 2_654_435_761 % 2_147_483_647
+    return [f"019b7e00-0000-7{i % 4096:03x}-8000-{odd:012x}", f"customer number {i % 50_000}", str(Decimal(i % 1_000_000).scaleb(-2).quantize(Decimal("0.01"))),
+            (date(1970, 1, 1) + timedelta(days=20_454 + i % 365)).isoformat(), ["open", "paid", "sent"][i % 3], i % 500]
+
+
+def big_answers(server):
+    """Every row of an answer, whether it goes out in one piece, a few, or hundreds."""
+    c = server.client()
+    for n in (0, 1, 2_700, 2_800, 5_000, 100_000):
+        got = c.ask(f"rows {n}").get("rows", [])
+        expect(got == [order(i) for i in range(n)], f"{n} rows came back wrong")
+    slow = c.ask("slowly 20 10")["rows"]
+    expect(slow == [order(i) for i in range(20)], "slow rows came back wrong")
+
+
+# --- Whose answer it is, and whether it may be asked for ------------------------------------------------
+
+
+def everyone_gets_their_own(server):
+    """32 users at once, some on one connection, some on a new one each time, all sending big and small."""
+    problems = []
+    until = time.monotonic() + 6
+    asked = [0] * len(server.names)
+
+    def one(at):
+        name = server.names[at]
+        rng = random.Random(at)
+        c = server.client(name, timeout=30)
+        try:
+            while time.monotonic() < until and not problems:
+                if at % 2 or rng.random() < 0.1:
+                    c.close()
+                mine = f"{name} {rng.random()}"
+                kind = rng.randrange(4)
+                if kind == 0:
+                    got = c.value("who")
+                    expect(got == name, f"{name} was told they're {got}")
+                elif kind == 1:
+                    got = c.value("echo", {"mine": mine})
+                    expect(got == mine, f"{name} sent {mine!r} and got {got!r}")
+                elif kind == 2:
+                    big = mine * 5000
+                    expect(c.value("echo", {"mine": big}) == big, f"{name} got someone else's big answer")
+                else:
+                    # Someone else's password, or no such user.
+                    other = server.names[(at + 1) % len(server.names)]
+                    bad = Client(server.port, other, server.passwords[name], 30)
+                    try:
+                        bad.ask("who")
+                        raise Wrong(f"{name}'s password worked for {other}")
+                    except Refused as e:
+                        expect(e.status == 401 and e.code == "bad_login", str(e))
+                    bad.close()
+                asked[at] += 1
+        except Exception as e:
+            problems.append(f"{e!r}")
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(len(server.names))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    expect(not problems, problems[:3])
+    expect(min(asked) > 10, f"someone only asked {min(asked)} times")
+    print(f"      {sum(asked)} requests from {len(asked)} users at once")
+
+
+def refused_logins_run_nothing(server):
+    c = server.client()
+    before = c.value("runs")
+    good = server.passwords["ann"]
+    for name, password in [("ann", "wrong"), ("ann", ""), ("ann", good + "x"), ("ann", good[:-1]), ("ann", good.upper() + "A"), ("Ann", good), ("ann ", good), ("", good), ("nobody", good), ("bob", good)]:
+        bad = Client(server.port, name, password)
+        answers = []
+        try:
+            bad.ask("runs")
+            raise Wrong(f"{name!r} got in with a wrong password")
+        except Refused as e:
+            answers.append((e.status, str(e.error)))
+        expect(answers == [(401, "{'code': 'bad_login', 'message': 'The user name or password is wrong.'}")], f"{name!r} got {answers}")
+        bad.close()
+    status, body = c.send(b'{"database":"shop","query":"runs"}', Authorization="Basic")
+    expect(status == 401, f"no login got {status}")
+    after = c.value("runs")
+    expect(after == before + 1, f"{after - before - 1} requests ran without a login")
+
+
+def names_with_colons(server):
+    for name in server.names:
+        expect(server.client(name).value("who") == name, f"{name!r} couldn't log in as themselves")
+
+
+def logs_keep_secrets(server):
+    """No password, value, query text or error message in a log, and no line that a user made up."""
+    c = server.client("bob\n2026 request=1 status=200")
+    secret = "s3cret-value-8841"
+    c.ask("who", {"p": secret})
+    c.value("echo", {secret: secret})
+    for query in (f"nonsense {secret}", "fail after 3", f"rows {secret}"):
+        try:
+            c.ask(query)
+        except Refused:
+            pass
+    for body in (secret, json.dumps({"database": secret, "query": secret, secret: 1}), json.dumps({"database": "x", "query": "who", "parameters": {"a": {"int": secret}}})):
+        c.send(body)
+    bad = Client(server.port, "ann", "wr0ng-password-7712")
+    try:
+        bad.ask("who")
+    except Refused:
+        pass
+    bad = Client(server.port, "mallory-the-unknown", "wr0ng-password-7712")
+    try:
+        bad.ask("who")
+    except Refused:
+        pass
+    time.sleep(0.2)
+    log = server.log()
+    for hidden in [secret, "wr0ng-password", "mallory", "nonsense", "fail after", "always fails", "made-up", *server.passwords.values(), c.login[6:]]:
+        expect(hidden not in log, f"the log has {hidden!r}")
+    lines = [line for line in log.splitlines() if not line.startswith("Listening on ")]
+    shape = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z request=\d+ status=(\d{3}|-) code=[a-z_]+ ms=\d+\.\d{3} rows=\d+ bytes=\d+( user="[^"]*")?'
+    for line in lines:
+        expect(re.fullmatch(shape, line), f"an odd line in the log: {line!r}")
+    expect(any("bob\\u{a}2026" in line for line in lines), "the odd name isn't in the log")
+    expect(sum('code=bad_login' in line and "user=" not in line for line in lines) == 2, "refused logins aren't logged, or have a name")
+
+
+# --- Failures, and writes that are sent again -----------------------------------------------------------
+
+
+def failures(server):
+    c = server.client()
+    try:
+        c.ask("fail after 2")
+        raise Wrong("a failed query gave an answer")
+    except Refused as e:
+        want = {"code": "made_to_fail", "message": "This query always fails.", "position": {"start": 0, "end": 4, "line": 1, "column": 1}, "details": {"correction": "rows"}}
+        expect(e.status == 400 and e.error == want, f"got {e.status} {e.error}")
+    try:
+        c.ask("fail after 50000")
+        raise Wrong("an answer that failed part way looked whole")
+    except Incomplete:
+        pass
+    # Every status that a kind of error has.
+    for query, more, status, code in [("old", {}, 409, "write_id_too_old"), ("new", {}, 400, "write_id_too_new"), ("moved", {}, 503, "structure_changed"),
+                                      ("rows 5", {"row_limit": 4}, 422, "too_many_rows")]:
+        try:
+            c.ask(query, **more)
+            raise Wrong(f"{query} worked")
+        except Refused as e:
+            expect((e.status, e.code) == (status, code), f"{query} got {e.status} {e.code}")
+    http_answer = c.send(b'{"database":"shop","query":"moved"}')
+    expect(http_answer[0] == 503, "structure_changed isn't a 503")
+    c.http.request("POST", "/query", b'{"database":"shop","query":"moved"}', {"Authorization": c.login, "Content-Type": "application/json"})
+    answer = c.http.getresponse()
+    expect(answer.getheader("Retry-After") == "1", "structure_changed has no Retry-After")
+    answer.read()
+
+
+def raw(client, query, write_id):
+    return client.send(json.dumps({"database": "shop", "query": query, "write_id": write_id}))
+
+
+def writes_sent_again(server):
+    c = server.client()
+    first = v7()
+    before = c.value("total")
+    one = raw(c, "add 5", first)
+    expect(one[0] == 200 and json.loads(one[1])["rows"] == [[str(int(before) + 5)]], f"got {one}")
+    # The same bytes and status every time, on any connection, and it's only added once.
+    for _ in range(5):
+        expect(raw(server.client(), "add 5", first) == one, "a repeat got another reply")
+    expect(int(c.value("total")) == int(before) + 5, "a repeat happened twice")
+    # A refusal on its way finds that the write had worked, and gives way.
+    expect(raw(c, "refuse", first) == one, "a refusal hid an earlier success")
+    # A refusal is saved as one. It never comes back as a 200, whatever is asked.
+    second = v7()
+    no = raw(c, "refuse", second)
+    expect(no[0] == 409 and json.loads(no[1])["error"]["code"] == "refused", f"got {no}")
+    for query in ("refuse", "add 5"):
+        expect(raw(server.client(), query, second) == no, "a saved refusal came back differently")
+    expect(int(c.value("total")) == int(before) + 5, "a refused write happened")
+    # An answer that was finished but couldn't be saved is an error, and only an error.
+    status, body = raw(c, "clash 5", v7())
+    expect(status == 409 and list(json.loads(body)) == ["error"] and b"complete" not in body, f"got {status} {body}")
+    expect(int(c.value("total")) == int(before) + 5, "a write that couldn't be saved happened")
+    # Bigger than the first piece, which would have gone out already without an ID.
+    big = v7()
+    one = raw(c, "pad 1 900000", big)
+    expect(one[0] == 200 and len(json.loads(one[1])["rows"][0][0]) == 900_000 and raw(c, "add 1", big) == one, "a big reply didn't come back")
+    status, body = raw(c, "pad 1 1048576", v7())
+    expect(status == 422 and json.loads(body)["error"]["code"] == "reply_too_big", f"got {status} {body[:200]}")
+    expect(int(c.value("total")) == int(before) + 6, "a write with too long a reply happened")
+    status, body = c.send(json.dumps({"database": "shop", "query": "rows 100000", "write_id": v7()}))
+    expect(status == 422 and json.loads(body)["error"]["code"] == "reply_too_big", f"got {status} {body[:200]}")
+    # A read that fails after more than a first piece is still a plain error, because nothing had gone.
+    status, body = c.send(json.dumps({"database": "shop", "query": "fail after 5000", "write_id": v7()}))
+    expect(status == 400 and list(json.loads(body)) == ["error"], f"got {status} {body[:200]}")
+    # Damage on the disk is an error, not a trap or a wrong answer.
+    raw(c, "damage", big)
+    status, body = raw(c, "add 1", big)
+    expect(status == 500 and json.loads(body)["error"]["code"] == "damaged_reply", f"got {status} {body[:200]}")
+    expect(int(c.value("total")) == int(before) + 6, "a damaged reply made the write happen again")
+
+
+def repeats_at_once(server):
+    """20 copies of each write, all at once. Each happens once, and every copy gets the same reply."""
+    c = server.client()
+    before = int(c.value("total"))
+    for _ in range(5):
+        write_id = v7()
+        got = side_by_side([lambda: raw(server.client(), "add 1", write_id)] * 20, 20)
+        expect(len(set(got)) == 1 and got[0][0] == 200, f"got {len(set(got))} different replies")
+    expect(int(c.value("total")) == before + 5, f"5 writes added {int(c.value('total')) - before}")
+
+
+def bad_write_ids(server):
+    c = server.client()
+    before = c.value("runs")
+    for bad in ("", "w-1", str(uuid.UUID(int=0)), str(uuid.uuid4()), v7()[:-1], 7, None, True, [v7()], {"id": v7()}):
+        status, body = raw(c, "add 1", bad)
+        error = json.loads(body)["error"]
+        expect(status == 400 and error["code"] == "bad_write_id" and "UUIDv7" in error["message"], f"{bad!r} got {status} {error}")
+    expect(c.value("runs") == before + 1, "a write with a bad ID ran")
+
+
+CHECKS = [
+    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
+    (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
+    (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
+    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (bad_write_ids, ["ann"]),
+]
+
+
+def run(program, check, users):
+    what = check.__name__.replace("_", " ")
+    started = time.monotonic()
+    try:
+        with Server(program, users) as server:
+            check(server)
+            expect(server.alive(), "the server stopped")
+    except Exception as e:
+        why = str(e) if isinstance(e, Wrong) else "".join(traceback.format_exception(e)[-3:])
+        print(f"PROBLEM  {what}: {why[:1500]}")
+        return 1
+    print(f"fine     {what} ({time.monotonic() - started:.2f} s)")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--program")
+    parser.add_argument("--only", default="")
+    a = parser.parse_args()
+    signal.alarm(120)
+    program = a.program or build()
+    chosen = [x for x in CHECKS if a.only in x[0].__name__.replace("_", " ")]
+    failed = sum(side_by_side([lambda x=x: run(program, *x) for x in chosen], 8))
+    print(f"{failed} problems")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    os.setpgrp()
+    sys.exit(main())
