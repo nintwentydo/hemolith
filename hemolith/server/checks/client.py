@@ -161,16 +161,25 @@ class Server:
                 if made.returncode:
                     raise SystemExit(f"setup failed: {made.stderr}")
                 self.passwords[name] = made.stdout.strip()
-            self.log_path = self.folder / "log"
-            command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
-            command += [f"{k}={v}" for k, v in self.settings.items()]
-            with open(self.log_path, "wb") as log:
-                self.process = subprocess.Popen(command, stdout=log, stderr=log)
-            self.port = self.wait_for_port()
+            self.start()
         except BaseException:
             self.__exit__()
             raise
         return self
+
+    def start(self):
+        self.log_path = self.folder / "log"
+        command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
+        command += [f"{k}={v}" for k, v in self.settings.items()]
+        with open(self.log_path, "wb") as log:
+            self.process = subprocess.Popen(command, stdout=log, stderr=log)
+        self.port = self.wait_for_port()
+
+    def crash(self):
+        """Kills it with no warning, and starts it again with whatever it had saved."""
+        self.process.kill()
+        self.process.wait()
+        self.start()
 
     def wait_for_port(self):
         until = time.monotonic() + 10
