@@ -104,6 +104,18 @@ fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.F
     }
 }
 
+/// For measuring. See [[hemolith.store.Store.page_looks]]. `.None` if the database isn't open.
+pub fn Engine.page_looks(e: Engine, database: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    match move e.places.find(database) {
+        .Open(o) => {
+            let found = o.with { x => x.db.page_looks() }
+            let_go(move o)
+            .Some(found)
+        },
+        .Shut { .. } | .NotThere => .None,
+    }
+}
+
 fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs } fails { hemolith.wire.Error } {
     match move e.places.find_number(database) {
         .Open(o) => {

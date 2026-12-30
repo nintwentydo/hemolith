@@ -1,0 +1,75 @@
+/// Runs one request over and over, straight on the engine, to see what it costs without HTTP:
+///
+/// ```sh
+/// blood build hemolith.engine_bench.main --release -o straight
+/// ./straight FOLDER NAME PASSWORD REQUEST.json TIMES
+/// ```
+///
+/// `sample.py` shows which functions the time goes to. Build with `--symbols` for that.
+///
+/// FOLDER is a server's, and no server can be using it. REQUEST.json is what would be sent to `/query`, as `hemolith/wire/README.md`
+/// describes. It prints one line of figures. **Only use it on a copy:** a request that changes something changes it every time.
+namespace hemolith.engine_bench
+
+struct Failed { text: str }
+
+/// As much memory for pages as the baselines give a server.
+priv const CACHE_BYTES: u64 = 2_147_483_648
+/// Ten minutes, in nanoseconds.
+priv const LONG_ENOUGH: u64 = 600_000_000_000
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    if (try start()) is .Err(why) {
+        std.sys.Stdio.eprintln(why.text)
+        std.sys.Process.exit(1)
+    }
+}
+
+priv fn start() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failed } {
+    let (.Some(folder), .Some(name), .Some(password)) = (std.sys.Env.arg(0), std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail usage() }
+    let (.Some(file), .Some(count)) = (std.sys.Env.arg(3), std.sys.Env.arg(4)) else { fail usage() }
+    let times = std.text.parse_u64(count) catch { _ => fail usage() }
+    if times == 0 { fail usage() }
+    let body = std.sys.Fs.read(file) catch { e => fail Failed { text: "Can't read $file: $e" } }
+    let request = hemolith.wire.read_request(body) catch { e => fail Failed { text: "$file isn't a request: ${e.message}" } }
+
+    let options = hemolith.engine.Options {}
+    options.database.store.cache_bytes = CACHE_BYTES
+    options.limits.work = std.u64.MAX
+    let e = hemolith.engine.open(folder, options) catch { why => fail Failed { text: "Can't open $folder: $why" } }
+    let shared = std.sync.Shared.new(move e)
+    let done = provide { hemolith.engine.Databases(shared) } { try measure(shared, name, password, move request, times) }
+    std.sync.Shared.release_with(move shared) { move e => e.close() }
+    done?
+}
+
+priv fn usage() -> Failed { Failed { text: "Usage: straight FOLDER NAME PASSWORD REQUEST.json TIMES" } }
+
+priv fn measure(shared: std.sync.Shared<hemolith.engine.Engine>, name: str, password: str, move request: hemolith.wire.Request, times: u64)
+    needs { hemolith.server.Database, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let by = hemolith.server.Database.log_in(name, password) catch { _ => fail Failed { text: "Wrong name or password." } }
+    let database = request.database.clone()
+    let .Some(allowed) = hemolith.server.Database.allowed(by, database) else { fail Failed { text: "There's no database called $database." } }
+    let work = hemolith.server.Work { by, allowed, kind: .Query, request, once: .None, until: std.sys.Clock.now() + LONG_ENOUGH, place: 0 }
+    // The first one reads pages from the disk and learns the structure, so it doesn't count.
+    let _ = once(work)?
+    let before = shared.with { e => e.page_looks(database) } ?? (0, 0)
+    let took: Vec<u64> = Vec.with_capacity(times)
+    let bytes: u64 = 0
+    for _ in 0..times {
+        let started = std.sys.Clock.now()
+        bytes = once(work)?
+        took.push(std.sys.Clock.now() - started)
+    }
+    let after = shared.with { e => e.page_looks(database) } ?? (0, 0)
+    took.sort()
+    let looks = (after.0 + after.1 - before.0 - before.1) / times
+    std.sys.Stdio.write_out("times=$times best_us=${took[0] / 1_000} median_us=${took[times / 2] / 1_000} worst_us=${took[times - 1] / 1_000} page_looks=$looks not_in_memory=${after.1 - before.1} answer_bytes=$bytes\n") catch { _ => fail Failed { text: "Can't write the figures." } }
+}
+
+/// Gives how long the answer is.
+priv fn once(work: hemolith.server.Work) -> u64 needs { hemolith.server.Database } fails { Failed } {
+    let answer = hemolith.wire.AnswerWriter.new()
+    hemolith.server.Database.run(work, mut answer) { mut _ => .None } catch { e => fail Failed { text: "${e.code}: ${e.message}" } }
+    answer.ready_len()
+}
