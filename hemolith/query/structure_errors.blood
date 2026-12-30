@@ -61,7 +61,7 @@ priv fn no_fields(mut p: Parser, table: Name) -> Stop {
 @cold
 priv fn second_ends(mut p: Parser) -> Stop {
     let token = peek(p)
-    stop(mut p, .DuplicateName, span_of(token), "This table already has its two ends. A table can only be one kind of link.", .None)
+    stop(mut p, .BadEnds, span_of(token), "This table already has its two ends. A table can only be one kind of link.", .None)
 }
 
 @cold
@@ -104,12 +104,25 @@ priv fn field_twice(mut p: Parser, field: Name) -> Stop {
 
 @cold
 priv fn undeclared(mut p: Parser, table: Name, field: Name) -> Stop {
+    // Every row has an `id`, but it isn't a field, so adding it here wouldn't work.
+    if field.text == "id" { return stop(mut p, .UndeclaredField, field.span, "No field can be called id, because every row already has one. Use one of the fields in this command.", .None) }
     stop(mut p, .UndeclaredField, field.span, "${table.text} has no field called ${field.text}. Add it to this command, or check the spelling.", .None)
 }
 
+/// `unique (id)`, or `id` with other fields.
 @cold
-priv fn name_twice(mut p: Parser, again: Name, reason: str) -> Stop {
-    stop(mut p, .DuplicateName, again.span, "$reason ${again.text}. Take one of them out.", .None)
+priv fn unique_id(mut p: Parser, field: Name) -> Stop {
+    stop(mut p, .BadRule, field.span, "id is already unique on every row, so a rule with id in it never refuses anything. Take the rule out.", .None)
+}
+
+@cold
+priv fn field_twice_in(mut p: Parser, again: Name, what: str) -> Stop {
+    stop(mut p, .FieldTwice, again.span, "$what already has ${again.text}. Take one of them out.", .None)
+}
+
+@cold
+priv fn table_twice(mut p: Parser, again: Name) -> Stop {
+    stop(mut p, .DuplicateName, again.span, "The reference already names ${again.text}. Take one of them out.", .None)
 }
 
 @cold
@@ -119,7 +132,7 @@ priv fn value_twice(mut p: Parser, span: Span) -> Stop {
 
 @cold
 priv fn same_ends(mut p: Parser, second: Name) -> Stop {
-    stop(mut p, .DuplicateName, second.span, "The two ends have to be different fields, even if both refer to the same table.", .None)
+    stop(mut p, .SameEnds, second.span, "The two ends have to be different fields, even if both refer to the same table.", .None)
 }
 
 @cold

@@ -92,6 +92,26 @@ priv fn not_closed(mut p: Parser, expected: str) -> Stop {
     unexpected(mut p, expected, [.And, .Or, .Is, .From, .Where, .Order, .Limit, .Offset, .As, .Asc, .Desc])
 }
 
+/// Whether the next token is in a list of names or lines in a `create`, `alter` or `drop`. An
+/// expression in one, such as `sum(a from b where c)`, still has clauses.
+@cold
+priv fn takes_names(p: Parser) -> bool {
+    if current_clause(p) != .Name { return false }
+    let depth: u64 = 0
+    let i = p.at
+    while i > 0 && p.tokens[i - 1].kind != .Semicolon {
+        i -= 1
+        if p.tokens[i].kind == .Close { depth += 1 }
+        if p.tokens[i].kind != .Open { continue }
+        if depth > 0 {
+            depth -= 1
+        } else if i > 0 && p.tokens[i - 1].word is .Count | .Sum | .Min | .Max | .Avg | .List | .Exists | .One {
+            return false
+        }
+    }
+    p.tokens[i].word is .Create | .Alter | .Drop
+}
+
 /// What's wrong if the last thing read is a comma with nothing after it, or with another one after it.
 @cold
 priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
@@ -100,7 +120,9 @@ priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
     let more: u64 = 0
     while look(p, more).kind == .Comma { more += 1 }
     let next = look(p, more)
-    let closes = next.kind is .Close | .End | .Semicolon || next.word is .From | .Where | .Having
+    // In `create table T (a int, where int)`, somebody wants a field with that name.
+    let starts_clause = next.word is .From | .Where | .Having && !takes_names(p)
+    let closes = next.kind is .Close | .End | .Semicolon || starts_clause
         || (next.word is .Order | .Group | .Limit | .Offset && fits_after(p, next.word, look(p, more + 1)))
     if !closes && more == 0 { return .None }
     // In `a,, b` one of them has to stay.
@@ -382,7 +404,7 @@ priv fn sum_distinct(mut p: Parser, mark: Token, of: TotalKind) -> Stop {
     } else {
         "avg(distinct ...) would count two equal values once. Start from the table whose rows this is about, or write avg(all ...) if you want repeats."
     }
-    stop(mut p, .BadFunctionUse, span_of(mark), message, .None)
+    stop(mut p, .DistinctTotal, span_of(mark), message, .None)
 }
 
 @cold

@@ -60,7 +60,8 @@ priv fn check_declared(mut p: Parser, table: CreateTable) -> () fails { Stop } {
     for i in 0..table.rules.len() {
         if table.rules[i] is .Unique { fields, .. } {
             for j in 0..fields.len() {
-                if !has_label(labels, order, fields[j].text) { fail undeclared(mut p, table.name, fields[j]) }
+                if has_label(labels, order, fields[j].text) { continue }
+                fail if fields[j].text == "id" { unique_id(mut p, fields[j]) } else { undeclared(mut p, table.name, fields[j]) }
             }
         }
     }
@@ -153,7 +154,7 @@ priv fn referenced_tables(mut p: Parser) -> Vec<Name> fails { Stop } {
     tables.push(table_name(mut p, "the name of the table it points to")?)
     if at_kind(p, .Open) { fail no_key_column(mut p) }
     while eat(mut p, .Bar) { tables.push(table_name(mut p, "the name of the table it points to")?) }
-    if repeated_name(tables) is .Some(at) { fail name_twice(mut p, tables[at], "The reference already names") }
+    if repeated_name(tables) is .Some(at) { fail table_twice(mut p, tables[at]) }
     snug(move tables)
 }
 
@@ -285,7 +286,7 @@ priv fn name_list(mut p: Parser) -> Vec<Name> fails { Stop } {
         if !eat(mut p, .Comma) { break }
     }
     close_bracket(mut p, "a comma or )")?
-    if repeated_name(names) is .Some(at) { fail name_twice(mut p, names[at], "This list already has") }
+    if repeated_name(names) is .Some(at) { fail field_twice_in(mut p, names[at], "This list") }
     snug(move names)
 }
 
@@ -345,7 +346,7 @@ priv fn indexed(mut p: Parser) -> (Name, Vec<IndexField>) fails { Stop } {
     close_bracket(mut p, "a comma or )")?
     let labels = labels_for(fields.len())
     for i in 0..fields.len() { add_label(mut labels, fields[i].name.text) }
-    if first_repeat(labels) is .Some(at) { fail name_twice(mut p, fields[at].name, "This index already has") }
+    if first_repeat(labels) is .Some(at) { fail field_twice_in(mut p, fields[at].name, "This index") }
     (table, snug(move fields))
 }
 

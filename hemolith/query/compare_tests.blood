@@ -527,9 +527,12 @@ test "compare: a mistyped request is only corrected to what it was" {
 
 test "compare: a word that doesn't belong is the only thing a correction changes" {
     // People bring words from other databases, as in `from only Shipment where`. The rest of the request is
-    // what they meant, so a correction gives that back or puts something in place of the extra word.
+    // what they meant, so a correction gives that back or puts something in place of the extra word. Our own
+    // keywords can mean something where they land, as in `group by a, having b`, so they're left out.
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let words = all_words()?
+        let words: Vec<str> = []
+        for word in hint_words()? { if word_at(word, 0, word.len()) == .Name { words.push(word.clone()) } }
+        assert words.len() > 200 && words.contains("only")
         let mended: u64 = 0
         let left: u64 = 0
         let wrong: str = ""

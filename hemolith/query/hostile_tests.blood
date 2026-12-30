@@ -142,7 +142,7 @@ test "hostile: one thing over and over" {
         ("create table T (a S", "(", "", "unknown_type"),
         ("create table T (a S", "()", ")", "unknown_type"),
         ("create table T (a ", "S ", ")", "expected"),
-        ("create index on T (", "a desc, ", "a)", "duplicate_name"),
+        ("create index on T (", "a desc, ", "a)", "field_twice"),
         ("create type S as enum (", "'a', ", "'a')", "duplicate_name"),
         ("drop ", "type ", "", "expected"),
     ]
@@ -172,7 +172,7 @@ test "hostile: thousands of different things" {
         ("create table T (", "c# S#", ", ", ", named by c0)", "ok"),
         ("create table T (a S, ", "check (a = #), unique (a)", ", ", ")", "ok"),
         ("create index on T (", "c# desc", ", ", ")", "ok"),
-        ("create index on T (a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a desc)", "duplicate_name"),
+        ("create index on T (a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a desc)", "field_twice"),
         ("create type S as enum (", "'v#'", ", ", ")", "ok"),
         ("alter table T drop unique (a, ", "c#", ", ", ")", "ok"),
         ("", "alter type S# rename value 'a' to '#'", ";", "", "ok"),
