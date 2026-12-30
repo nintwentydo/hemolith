@@ -58,8 +58,8 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
     sp.pages = chosen.pages
     let now = read_map(s, chosen)?
     let (live, own) = now
-    for n in pages_in(live, .None) { let _ = sp.busy.add(n) }
-    for n in pages_in(own, .None) { let _ = sp.busy.add(n) }
+    sp.busy.add_all(live)
+    sp.busy.add_all(own)
     sp.live = live
     let _ = sp.hold(chosen.number)
     let needed: Vec<Old> = []
@@ -67,7 +67,7 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
         if r.number >= chosen.number { continue }
         let .Ok(pair) = (try read_map(s, r)) else { continue }
         let (used, map) = pair
-        for n in pages_in(map, .None) { let _ = used.add(n) }
+        used.add_all(map)
         needed.push(Old { number: r.number, used })
         sp.pages = std.num.max(sp.pages, r.pages)
     }

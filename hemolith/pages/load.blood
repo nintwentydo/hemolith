@@ -139,7 +139,7 @@ priv fn load_pieces(mut l: Loader, mut space: Space, value: [u8], mut out: Vec<N
 pub fn Write.adopt<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64, move loaded: Loaded) needs { std.sys.Fs } fails { Error } {
     if loaded.number != w.number { fail Error.OtherWritesLoad }
     // From here on the pages are this write's, and `seal` or `abandon` deals with them.
-    for n in pages_in(loaded.pages, .None) { let _ = w.loaded.add(n) }
+    w.loaded.add_all(loaded.pages)
     w.clear(tree)?
     let t = open_tree(mut w, tree)?
     w.trees[t].now = loaded.root

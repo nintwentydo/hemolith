@@ -62,6 +62,23 @@ fn Bits.remove(mut b: Bits, n: u64) -> bool {
     true
 }
 
+/// Adds everything in `more`. A whole file's pages go in 64 at a time, without ever making a list of them.
+fn Bits.add_all(mut b: Bits, more: Bits) {
+    if more.chunks.len() > 0 { b.reach(more.chunks.len() - 1) }
+    for c in 0u64..more.chunks.len() {
+        if more.counts[c] == 0 { continue }
+        if b.chunks[c].len() == 0 { b.chunks[c] = Vec.filled<u64>(CHUNK_WORDS, 0) }
+        let ones: u64 = 0
+        for i in 0u64..CHUNK_WORDS {
+            let word = b.chunks[c][i] | more.chunks[c][i]
+            b.chunks[c][i] = word
+            ones += word.popcount()
+        }
+        b.ones = b.ones - b.counts[c] + ones
+        b.counts[c] = ones
+    }
+}
+
 /// The first number from `n` up that isn't in the set.
 fn Bits.first_gap(b: Bits, n: u64) -> u64 {
     let at = n

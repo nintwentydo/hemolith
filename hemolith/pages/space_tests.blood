@@ -133,3 +133,27 @@ test "the first gap in a set is found, past parts that are full and parts that a
         assert b.ones == there.count({ x => x })
     }
 }
+
+test "adding one set to another gives everything that was in either" (seed: u64) {
+    let t = std.rand.seeded(seed + 1400)
+    let sets: Vec<Bits> = [Bits.new(), Bits.new()]
+    let there = Vec.filled<bool>(4 * CHUNK, false)
+    for s in 0u64..2 {
+        for c in 0u64..t.below(5) {
+            // Nothing, a few, or all of a part. A part can also have had something once, and be empty now.
+            let kind = t.below(4)
+            if kind == 0 { continue }
+            for _ in 0u64..50 { let n = c * CHUNK + t.below(CHUNK); let _ = sets[s].add(n); there[n] = true }
+            if kind == 1 { for n in c * CHUNK..(c + 1) * CHUNK { let _ = sets[s].add(n); there[n] = true } }
+            if kind == 2 && s == 0 { for n in c * CHUNK..(c + 1) * CHUNK { let _ = sets[s].remove(n); there[n] = false } }
+        }
+    }
+    let more = pages_in(sets[1], .None)
+    let one = std.mem.replace(mut sets[0], Bits.new())
+    one.add_all(sets[1])
+    assert one.ones == there.count({ x => x })
+    for c in 0u64..one.chunks.len() { assert one.counts[c] == there.view_of()[c * CHUNK..(c + 1) * CHUNK].to_vec().count({ x => x }) }
+    for n in 0u64..4 * CHUNK { assert one.has(n) == there[n] }
+    // The one that was added is as it was.
+    assert pages_in(sets[1], .None) == more
+}
