@@ -121,6 +121,23 @@ test "an enum type can't have a built-in type's name" {
     }
 }
 
+test "nothing on a table can be called id" {
+    // Every row has one already, so a query couldn't say which it meant.
+    let message = "Every row already has an id, so no field of T can be called that."
+    assert refusal([table("T", [field("a", .Int), field("id", .Int)])])? == "field_taken 0: $message"
+    assert refusal([.AddField { table: "Shipment", field: optional("id", .Text) }])?.starts_with("field_taken 0: Every row")
+    assert refusal([.RenameField { table: "Shipment", field: "number", to: "id" }])?.starts_with("field_taken 0: Every row")
+    assert refusal([.SetInverse { table: "Shipment", field: "origin", inverse: .Some("id") }])?
+        == "inverse_taken all: Shipment.origin can't be called id from Warehouse, because Warehouse already has that name."
+    assert refusal([near(.Some("id"))])?.starts_with("inverse_taken")
+    // Capitals make it another name. Tables, rules and indexes don't share names with fields.
+    assert refusal([table("id", [field("ID", .Int), field("Id", .Int), field("id_2", .Int)])])? == "allowed"
+    assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("id"), text: "cost > 1" } }])? == "allowed"
+    let s = shop()?
+    s.tables[1].fields[0].name = "id"
+    assert why_not_loaded(s)? == "field_taken id"
+}
+
 test "names that clash are refused" {
     assert refusal([table("Warehouse", [field("a", .Int)])])? == "table_taken 0: There's already a table or enum type called Warehouse."
     assert refusal([table("Status", [field("a", .Int)])])?.starts_with("table_taken")
@@ -179,13 +196,16 @@ test "ends have to be two different references that are required" {
         ends: .Some(.Between { a: "a", b: "b" }),
     })
     assert refusal([mixed])?.starts_with("ends_differ")
-    // The same tables in another order are still the same tables.
+    // An end is always a row of one table, whichever way the link goes.
+    let several = "end_several_tables all: Shipment.origin can't be an end, because it can point to more than one table."
+    assert refusal([to("origin", .Reference(["Warehouse", "Shipment"]))])? == several
+    assert refusal([to("destination", .Reference(["Shipment", "Warehouse"]))])?.starts_with("end_several_tables")
     let same: Change = .CreateTable(NewTable {
         name: "T",
-        fields: [field("a", .Reference(["Warehouse", "Shipment"])), field("b", .Reference(["Shipment", "Warehouse"]))],
+        fields: [field("a", .Reference(["Warehouse", "Shipment"])), field("b", .Reference(["Warehouse", "Shipment"]))],
         ends: .Some(.Between { a: "a", b: "b" }),
     })
-    assert refusal([same])? == "allowed"
+    assert refusal([same])?.starts_with("end_several_tables")
 }
 
 test "a rule on one end of a link that goes both ways is refused" {
@@ -238,14 +258,18 @@ test "a link that goes both ways has one inverse for the pair" {
     assert (try apply(s, list, 0)).is_ok()
     list = [was]
     assert (try apply(s, list, 0)).is_err()
-    // Moving an end to a new slot keeps the name.
+    // An end can move to a new slot after it's named, and that keeps the name.
+    let either = table("Trip", [field("a", .Reference(["Shipment", "Warehouse"])), field("b", .Reference(["Shipment", "Warehouse"]))])
+    let trips = apply(shop()?, [either], 0)?.schema
     list = [
-        .SetType { table: "Near", field: "a", kind: .Reference(["Shipment", "Warehouse"]) },
-        .SetType { table: "Near", field: "b", kind: .Reference(["Shipment", "Warehouse"]) },
+        .SetEnds { table: "Trip", ends: .Some(.Between { a: "a", b: "b", inverse: .Some("stops") }) },
+        .SetType { table: "Trip", field: "a", kind: .Reference(["Warehouse"]) },
+        .SetType { table: "Trip", field: "b", kind: .Reference(["Warehouse"]) },
     ]
-    let wider = apply(s, list, 0)?.schema
-    assert wider.inverse(warehouse.number, "neighbours") == .Some(.Pair { table: link.number, a: 3, b: 4 })
-    assert wider.inverse(shipment.number, "neighbours") == wider.inverse(warehouse.number, "neighbours")
+    let narrower = apply(trips, list, 0)?.schema
+    let .Some(trip) = narrower.table_named("Trip") else { assert false; return }
+    assert narrower.inverse(warehouse.number, "stops") == .Some(.Pair { table: trip.number, a: 2, b: 3 })
+    assert narrower.inverse(shipment.number, "stops").is_none()
 }
 
 test "a link that goes both ways can't have an inverse on one field" {

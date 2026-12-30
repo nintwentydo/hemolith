@@ -101,8 +101,8 @@ pub enum OnDelete {
 pub enum Ends {
     /// `from start to end`: one way.
     From { start: u16, end: u16 },
-    /// `between a and b inverse friends`: both ways, saved once. The inverse is what the tables at
-    /// the ends call the rows at the other end. It belongs to the pair, so neither field has its own.
+    /// `between a and b inverse friends`: both ways, saved once. The inverse is what the table at
+    /// both ends calls the rows at the other end. It belongs to the pair, so neither field has its own.
     Between { a: u16, b: u16, inverse: Option<str> },
 }
 
@@ -200,7 +200,7 @@ pub fn Schema.inverse(s: Schema, table: u32, name: str) -> Option<Inverse> {
     for i in 0..s.tables.len() {
         if s.tables[i].ends is .Some(.Between { a, b, inverse: .Some(own) }) {
             if own == name {
-                // Both ends point to the same tables, so either one will do.
+                // Both ends point to the same table, so either one will do.
                 if s.tables[i].field(a) is .Some(f) {
                     if points_at(f.kind, table) { return .Some(.Pair { table: s.tables[i].number, a, b }) }
                 }

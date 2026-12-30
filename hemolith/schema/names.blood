@@ -20,6 +20,9 @@ priv fn check_name(name: str) fails { Error } {
     for word in RESERVED { if word == lower { fail about(.ReservedName, "", name) } }
 }
 
+/// The field every row has without declaring it. Capitals matter in names, so `ID` is another one.
+priv const ROW_ID: str = "id"
+
 /// What `create table` reads as one of its own types, in any mix of capitals. They have to match
 /// `value_type` in the query package.
 priv const BUILT_IN_TYPES: [str; 11] = [
