@@ -588,3 +588,53 @@ priv fn watch_some_calls(watch: TablesWatch) needs { std.sys.Clock, std.sys.Rand
     reset_watch(watch)
     assert calls_of(watch, .Insert) == 0
 }
+
+/// Whoever uses the layer looks as well, so without this nothing would show that the layer does.
+test "every long call gives up when it's told to, and nothing's left of it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table A (n int, m int optional); create table B (a references A on delete cascade); insert into A set n = 1; insert into B set a = one(A)")?
+        defer MemoryStore.release(move store)
+        let (a, b) = (number_of_table(store.schema(), "A"), number_of_table(store.schema(), "B"))
+        let before = saved_rows(store, ["A", "B"])?
+        let stop = std.sync.Atomic.new(true)
+        let applied = hemolith.schema.apply(store.schema(), [.DropField { table: "A", field: "m" }], 0)?
+        let row = row_of(store.schema(), "A", [("n", .Int(2))])?
+        for (cutoff, wanted) in [(Cutoff { stop: .Some(stop) }, "ChangeError.Stopped"), (Cutoff { until: .Some(0) }, "ChangeError.OutOfTime")] {
+            for call in 0..4u64 {
+                provide { Tables.InMemory(store) } {
+                    let known = Structure.unknown()
+                    Rows.structure(mut known)?
+                    if call == 0 {
+                        assert failure_of(try Changes.begin(known.id, cutoff)) == wanted
+                        // It never began, so there's nothing to undo and the next one can.
+                        Changes.begin(known.id, Cutoff {})?
+                        Changes.undo()
+                        continue
+                    }
+                    Changes.begin(known.id, Cutoff {})?
+                    let cleared: Vec<RowAt> = []
+                    let said = if call == 1 {
+                        try Changes.delete(a, [1], 100, cutoff, mut cleared)
+                    } else if call == 2 {
+                        try Changes.restructure(applied.schema, applied.steps, cutoff)
+                    } else {
+                        let _ = Changes.insert(a, .None, row)?
+                        try Changes.finish(.None, cutoff)
+                    }
+                    if failure_of(said) != wanted { dbg("$call: ${failure_of(said)}") }
+                    assert failure_of(said) == wanted
+                    Changes.undo()
+                    Changes.settle()?
+                }
+                assert saved_rows(store, ["A", "B"])? == before && store.schema().table(b).is_some()
+            }
+        }
+    }
+}
+
+priv fn failure_of(r: Result<(), ChangeError>) -> str {
+    match r {
+        .Ok(_) => "fine",
+        .Err(e) => "$e",
+    }
+}

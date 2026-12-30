@@ -13,7 +13,6 @@ priv struct LoopState {
     priv numbers: NumberBatch,
     /// How many of `numbers` have had their rows read, and how many had before the batch in hand.
     priv fetched: u64,
-    priv fetched_before: u64,
     /// The next item to look at.
     priv at: u64,
     priv after: Option<u64>,
@@ -43,7 +42,7 @@ priv enum Coming {
     ScanFor(u32),
     Links,
     /// The other ends of the links that `target` has.
-    PairLinks { link: u32, a: u32, b: u32 },
+    PairLinks,
     PairScan { rows: u32, a: u32, b: u32 },
     Range,
     Routes,
@@ -60,7 +59,6 @@ priv fn new_state() -> LoopState {
         batch: RowBatch.new(),
         numbers: NumberBatch.new(),
         fetched: 0,
-        fetched_before: 0,
         at: 0,
         after: .None,
         more: false,
@@ -99,6 +97,7 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
             let found = eval(p, mut r, target)?
             reset(mut r, n, table, .InHand)
             let .Ref(to) = found else { return }
+            still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
             if l.way is .ByIndex(w) { if start_index(p, mut r, n, l, w, table)? { return } }
             start_links(mut r, n, to, index, table, .ScanFor(field))?
@@ -107,10 +106,11 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
             let found = eval(p, mut r, target)?
             reset(mut r, n, rows, .InHand)
             let .Ref(to) = found else { return }
+            still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
             let number: Option<u64> = if r.shortcuts { row_number(mut r, to)? } else { .None }
             if number is .Some(row) {
-                aim(mut r.states[n.to_u64()], .PairLinks { link: table, a, b }, index, RowAt { table: to.table, number: row })
+                aim(mut r.states[n.to_u64()], .PairLinks, index, RowAt { table: to.table, number: row })
             } else if !r.shortcuts || r.changed {
                 reset(mut r, n, table, .PairScan { rows, a, b })
             }
@@ -148,7 +148,6 @@ priv fn reset_state(mut s: LoopState, kept: u64, table: u32, coming: Coming) {
     s.batch.reset(0, 0)
     s.numbers.reset(0)
     s.fetched = 0
-    s.fetched_before = 0
     s.at = 0
     s.after = .None
     s.more = !(coming is .InHand)
@@ -163,6 +162,12 @@ priv fn aim(mut s: LoopState, coming: Coming, index: u32, target: RowAt) {
     s.more = true
     s.index = index
     s.target = target
+}
+
+/// Refuses to look back from a row that has gone, the same as reading any other field of it. Only one that a
+/// reference leads to can be, because a loop never stops at a row that isn't there.
+priv fn still_there(p: Plan, mut r: Runner, target: u32, to: hemolith.value.RowRef) needs { Rows, std.sys.Clock } fails { Stop } {
+    if r.changed && !(p.nodes[target.to_u64()].op is .Row(_)) { let _ = follow_row(mut r, to, p.nodes[target.to_u64()].at)? }
 }
 
 priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> needs { Rows } fails { Stop } {
@@ -196,6 +201,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32) needs {
                 .Ref(to) => {
                     if to.table != table { return }
                     spend(mut r, 1)?
+                    check_time(mut r, 1)?
                     r.states[n.to_u64()].batch.reset(1, BATCH_BYTES)
                     Rows.find(table, [to.id], mut r.states[n.to_u64()].batch) catch { e => fail read_failed(mut r, e) }
                     if r.states[n.to_u64()].batch.len() != 1 { fail broken_storage(mut r) }
@@ -349,6 +355,7 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
                 let wanted = r.states[n.to_u64()].target_id
                 let other = if x is .Ref(one) && one == wanted { y } else if y is .Ref(two) && two == wanted { x } else { continue }
                 let .Ref(id) = other else { continue }
+                if r.changed && row_number(mut r, id)? is .None { continue }
                 r.spots[l.level.to_u64()] = Spot { table: rows, number: 0, id: id.id, buffer: NOTHING, item: 0 }
                 return true
             },
@@ -356,18 +363,20 @@ priv fn advance(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, s
         }
         let table = r.states[n.to_u64()].table
         if !l.reads_rows && !(coming is .ScanFor(_)) {
+            if coming is .PairLinks && r.states[n.to_u64()].numbers.others()[i] == 0 {
+                if !r.changed { fail damaged(mut r) }
+                continue
+            }
             // Only how many there are matters, so there's nothing to know about the row but its number.
             let number = r.states[n.to_u64()].number_at(i)
             r.spots[l.level.to_u64()] = Spot { table, number, ..EMPTY_SPOT }
             return true
         }
         if !r.states[n.to_u64()].batch.is_here(i) {
-            let .PairLinks { link, a, b } = coming else { fail damaged(mut r) }
-            // The row at the other end has gone, so ask the link what its ID was.
-            let at = r.states[n.to_u64()].fetched_before + i
-            let number = r.states[n.to_u64()].numbers.numbers()[at]
-            r.spots[l.level.to_u64()] = other_end(p, mut r, n, link, a, b, number)?
-            return true
+            // A link that has lost an end leads nowhere, the same as in a walk. If it's still there at the end,
+            // the request is refused.
+            if coming is .PairLinks && r.changed { continue }
+            fail damaged(mut r)
         }
         let b: view RowBatch = r.states[n.to_u64()].batch
         r.spots[l.level.to_u64()] = Spot { table, number: b.number(i), id: b.id(i), buffer: n, item: i.to_u32() }
@@ -389,16 +398,6 @@ priv fn in_hand(s: LoopState, reads_rows: bool) -> u64 {
 
 priv fn LoopState.number_at(s: LoopState, i: u64) -> u64 {
     if i < s.numbers.len() { s.numbers.numbers()[i] } else { s.batch.number(i) }
-}
-
-/// The row at the far end of a link, when only its ID is left.
-priv fn other_end(p: Plan, mut r: Runner, n: u32, link: u32, a: u32, b: u32, number: u64) -> Spot needs { Rows } fails { Stop } {
-    let .Some(item) = numbered_row(mut r, link, number)? else { fail damaged(mut r) }
-    let x = read_field(p, mut r, FOLLOWED, item, a)?
-    let y = read_field(p, mut r, FOLLOWED, item, b)?
-    let other = if x is .Ref(one) && one == r.states[n.to_u64()].target_id { y } else { x }
-    let .Ref(id) = other else { fail damaged(mut r) }
-    Spot { table: id.table, number: 0, id: id.id, buffer: NOTHING, item: 0 }
 }
 
 /// Gets more rows. Gives false if there are none.
@@ -437,7 +436,7 @@ priv fn read_more(mut s: LoopState) -> u64 needs { Rows } fails { ReadError } {
             let got = s.batch.len()
             if got > 0 { s.after = .Some(s.batch.number(got - 1)) }
         },
-        .Links | .PairLinks { .. } => {
+        .Links | .PairLinks => {
             s.numbers.reset(s.room)
             s.batch.reset(0, 0)
             s.more = Rows.links(s.index, s.target, s.after, mut s.numbers)?
@@ -451,7 +450,6 @@ priv fn read_more(mut s: LoopState) -> u64 needs { Rows } fails { ReadError } {
         },
     }
     s.fetched = 0
-    s.fetched_before = 0
     s.room = std.num.min(s.room * 4, MOST_ROWS)
     std.num.max(s.batch.len(), s.numbers.len())
 }
@@ -461,11 +459,10 @@ priv fn fetch_rows(mut s: LoopState) needs { Rows } fails { ReadError } {
     s.at = 0
     s.batch.reset(MOST_ROWS, BATCH_BYTES)
     let from = s.fetched
-    if s.coming is .PairLinks { .. } {
+    if s.coming is .PairLinks {
         Rows.get(s.table, s.numbers.others()[from..], mut s.batch)?
     } else {
         Rows.get(s.table, s.numbers.numbers()[from..], mut s.batch)?
     }
-    s.fetched_before = from
     s.fetched = from + s.batch.len()
 }

@@ -165,7 +165,7 @@ priv fn say_plainly(store: MemoryStore, request: hemolith.query.Request, text: s
         Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
         let ready = check_plainly(request, text, known, params, 1_798_675_200_000_000, anything) catch { e => return error_text(e) }
         if ready.changes() {
-            match (try change(ready, PLENTY)) {
+            match (try change(ready, PLENTY) { move done => .Some(move done) }) {
                 .Ok(done) => "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}",
                 .Err(e) => error_text(e),
             }
@@ -176,6 +176,20 @@ priv fn say_plainly(store: MemoryStore, request: hemolith.query.Request, text: s
             }
         }
     }
+}
+
+/// The same as [[both_say]], for a request that changes something: each side gets a database of its own.
+priv fn both_say_afresh(setup: str, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let one = store_with(setup)?
+    defer MemoryStore.release(move one)
+    let plain = say_plainly(one, request, text, params)
+    let two = store_with(setup)?
+    defer MemoryStore.release(move two)
+    let fast = say(two, text, params, anything)
+    if fast != plain { dbg("$text\n$fast\n$plain") }
+    assert fast == plain
+    fast
 }
 
 /// What a request says, which has to be the same with every shortcut turned off.
@@ -297,28 +311,57 @@ test "a route never goes through a row that has gone" {
     }
 }
 
-test "the ID of a row that has gone is refused, whichever way a link to it is followed" {
+test "a link that has lost an end leads nowhere, and still counts as a row of its own table" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_with("create table Person (name text); create table Knows (a references Person, b references Person, between a and b inverse friends);
-            insert into Person set id = '${uid(7).text()}', name = 'Al'; insert into Person set name = 'Bo'; insert into Knows set a = one(Person where name = 'Bo'), b = one(Person where name = 'Al')")?
-        defer MemoryStore.release(move store)
+        let setup = "create table Person (name text, n int, seen int optional, known boolean optional); create table Knows (a references Person, b references Person, between a and b inverse friends);
+            insert into Person set id = '${uid(7).text()}', name = 'Al', n = 1; insert into Person set name = 'Bo', n = 2; insert into Person set name = 'Cy', n = 3;
+            insert into Knows set a = one(Person where name = 'Bo'), b = one(Person where name = 'Al'); insert into Knows set a = one(Person where name = 'Cy'), b = one(Person where name = 'Bo')"
         let params = Params.new()
         params.set("al", .Text(uid(7).text()))
-        for (columns, wanted) in [
-            ("list(id from friends)", "missing_row"),
-            ("exists(friends where id = $$al)", "missing_row"),
-            ("list(name from friends)", "missing_row"),
-            ("exists(friends where id = $$al limit 1)", "not read"),
-            // These need nothing from the row. The delete is only refused at the end, because of the link.
-            ("count(friends)", "delete_blocked"),
-            ("exists(friends as f where f = $$al)", "delete_blocked"),
+        // Bo knew Al and Cy. Cy only knows Bo.
+        for (set, wanted) in [
+            ("seen = count(friends)", "1, null | 1, null"),
+            ("seen = count(friends where name != 'x')", "1, null | 1, null"),
+            ("seen = count(friends where id != $$al)", "1, null | 1, null"),
+            ("seen = count(distinct id from friends)", "1, null | 1, null"),
+            ("seen = min(n from friends)", "3, null | 2, null"),
+            ("seen = count(Knows)", "2, null | 2, null"),
+            ("known = exists(friends where id = $$al)", "null, false | null, false"),
+            ("known = exists(friends as f where f = $$al)", "null, false | null, false"),
         ] {
-            let said = both_say(store, "delete one from Person where name = 'Al'; select $columns as x from Person", params)
-            if !said.starts_with(wanted) { dbg("$columns: $said") }
+            // Only the last answer is shown, and by then the links have to be gone.
+            let said = both_say_afresh(setup, "delete one from Person where name = 'Al'; update Person set $set where true; delete from Knows where true; select seen, known from Person order by name", params)?
+            if !said.ends_with("seen, known | $wanted") { dbg("$set: $said") }
+            assert said.ends_with("seen, known | $wanted")
+        }
+        assert both_say_afresh(setup, "delete one from Person where name = 'Al'; select count(friends) as n from Person", params)?.starts_with("delete_blocked")
+    }
+}
+
+test "the way back from a row that has gone is refused, however it's asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Post (t text); create table Pal (a references Post, b references Post, between a and b inverse pals); create table Note (post references Post optional inverse notes, n int, seen int optional);
+            insert into Post set t = 'x'; insert into Post set t = 'y'; insert into Note set post = one(Post where t = 'x'), n = 1; insert into Note set post = one(Post where t = 'y'), n = 2; insert into Note set n = 3"
+        for (what, wanted) in [
+            ("update Note set seen = count(post.notes) where true", "missing_row"),
+            ("update Note set seen = count(post.notes where n = 1) where true", "missing_row"),
+            ("update Note set seen = count(post.pals) where true", "missing_row"),
+            ("update Note set seen = min(n from post.notes) where n = 1", "missing_row"),
+            ("update Note set seen = 7 where exists(post.notes)", "missing_row"),
+            ("select list(n from post.notes) as ns from Note", "missing_row"),
+            // The order that conditions were written in decides whether it's asked for at all.
+            ("update Note set seen = 7 where count(post.notes) > 5 and n = 3", "missing_row"),
+            ("update Note set seen = 7 where count(post.pals) > 5 and n = 3", "missing_row"),
+            ("update Note set seen = 7 where n = 2 and count(post.notes) = 1", "changed"),
+            ("update Note set seen = 7 where n = 2 and count(post.pals) = 0", "changed"),
+            // A missing reference leads to no rows, and a reference can still be compared.
+            ("update Note set seen = count(post.notes) where n > 1", "changed"),
+            ("update Note set seen = 7 where post = one(Post)", "changed"),
+        ] {
+            let said = both_say_afresh(setup, "delete one from Post where t = 'x'; $what; delete from Note where n = 1; select seen from Note order by n", Params.new())?
+            if !said.starts_with(wanted) { dbg("$what: $said") }
             assert said.starts_with(wanted)
         }
-        let whole = "delete one from Person where name = 'Al'; select count(friends) as n from Person; delete from Knows where true"
-        assert say(store, whole, params, anything) == "changed 2 "
     }
 }
 
@@ -366,5 +409,23 @@ test "costs of many long links go to the right links" {
         // A dearer second link to the last place, so a cost on the wrong link would change the route.
         assert say(store, "insert into Road set a = one(Place where n = 0), b = one(Place where n = 59), words = '', cost = 50", Params.new(), anything).starts_with("changed 1")
         assert both_say(store, "select hops from cheapest(Road, cost) where start.n = -1 and end.n = 59", Params.new()) == "changed 0 hops | 2"
+    }
+}
+
+/// Rows that a reference led to are kept for later, but not past a change.
+test "a request sees its own changes through a reference it has followed before" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (between, column, wanted) in [
+            ("update Shop set size = 9 where true", "shop.size", "9"),
+            ("alter table Shop alter column size type float", "shop.size", "4.0"),
+            ("alter table Shop add column more int default 7", "shop.more", "7"),
+            ("insert into Shop set name = 'South', size = 1; update Person set shop = one(Shop where name = 'South') where true", "shop.size", "1"),
+        ] {
+            let store = store_with("create table Shop (name text, size int); create table Person (age int, shop references Shop); insert into Shop set name = 'North', size = 4; insert into Person set age = 1, shop = one(Shop where name = 'North')")?
+            defer MemoryStore.release(move store)
+            let said = say(store, "update Person set age = shop.size where true; $between; select age, $column as now from Person", Params.new(), anything)
+            if !said.ends_with("age, now | 4, $wanted") { dbg("$between: $said") }
+            assert said.ends_with("age, now | 4, $wanted")
+        }
     }
 }

@@ -255,7 +255,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     let level = c.levels.len().to_u32()
     let totals = c.totals
     c.totals = .InSmall
-    c.levels.push(Level { row: .Row(table.tables.clone()), alias: .None, may_be_gone: c.changed && table.source is .Pair { .. } })
+    c.levels.push(Level { row: .Row(table.tables.clone()), alias: .None })
     if alias is .Some(name) { add_alias(mut c, q, name)? }
     let filters: Vec<u32> = []
     if filter is .Some(where) {
@@ -308,7 +308,11 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     let can_fail = fails_itself
     let reads_rows = work is .One || ask.distinct
     let inside: Vec<u32> = filters.clone()
-    if source_target(table.source) is .Some(target) { inside.push(target) }
+    if source_target(table.source) is .Some(target) {
+        inside.push(target)
+        // After a change, the row that a reference leads to might be gone, and then it's refused.
+        can_fail = can_fail || (c.changed && !(c.plan.nodes[target.to_u64()].op is .Row(_)))
+    }
     for i in 0..nodes.len() { inside.push(nodes[i]) }
     for i in 0..order.len() { inside.push(order[i].value) }
     for i in 0..inside.len() {

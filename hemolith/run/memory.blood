@@ -427,6 +427,7 @@ priv fn mem_check_reply(reply: SavedReply) fails { ChangeError } {
 
 priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>, cutoff: MemCutoff) fails { ChangeError } {
     mem_start(mut s)?
+    mem_check_cutoff(cutoff)?
     if reply is .Some(r) {
         mem_check_reply(r)?
         // Whoever calls this asked `earlier` first. If it was missed, keeping either reply would hide

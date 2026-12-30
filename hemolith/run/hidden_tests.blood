@@ -369,3 +369,43 @@ priv fn hear_failure(store: MemoryStore, error: ChangeError, may: Need -> bool) 
         .Err(e) => error_text(e),
     }
 }
+
+/// A reference has the ID in it. After a change the row might be gone, and only someone who can read its table
+/// gets to know that.
+test "the ID in a reference never leads to a table that the login can't read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for secret in ["x", "x".repeat(50_000)] {
+            let store = store_with("create table Payroll (secret text); create table Person (name text, age int, badge references Payroll optional);
+                insert into Payroll set secret = '$secret'; insert into Person set name = 'Bo', age = 30, badge = one(Payroll where secret != '')")?
+            defer MemoryStore.release(move store)
+            let person = number_of_table(store.schema(), "Person")
+            let watch = new_watch()
+            defer end_watch(move watch)
+            let text = "update Person set age = 31 where name = 'Bo'; select badge.id as id, name from Person where badge.id is not null"
+            let limits = Limits { memory: 20_000, ..PLENTY }
+            let said = refused_code(try send_watched(store, watch, text, limits, { need => need.table == person }))
+            if said != "changed 1" { dbg("${secret.len()} bytes: $said") }
+            assert said == "changed 1"
+            assert calls_of(watch, .Find) == 0 && rows_of(watch, .Get) == 0
+        }
+    }
+}
+
+/// That login can still be told an ID that opens nothing, but only inside a request that can't succeed.
+test "the ID of a deleted row never gets out to someone who can't read its table" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Payroll (secret text); create table Person (name text, badge references Payroll optional);
+            insert into Payroll set id = '${uid(5).text()}', secret = 'x'; insert into Person set name = 'Bo', badge = one(Payroll)")?
+        defer MemoryStore.release(move store)
+        let person = number_of_table(store.schema(), "Person")
+        let before = saved_rows(store, ["Payroll", "Person"])?
+        let text = "delete from Payroll where true; select badge.id as id from Person"
+        // Someone who can read it hears about the ID, and someone who can't hears about the save.
+        for (reads, wanted) in [(true, "missing_row at 39..47:"), (false, "delete_blocked at nowhere:")] {
+            let said = say(store, text, Params.new(), { need => need.table == person || need.action is .Delete || reads })
+            if !said.starts_with(wanted) { dbg("$reads: $said") }
+            assert said.starts_with(wanted) && !said.contains(uid(5).text())
+            assert saved_rows(store, ["Payroll", "Person"])? == before
+        }
+    }
+}

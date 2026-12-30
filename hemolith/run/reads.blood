@@ -145,7 +145,39 @@ priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop }
         _ => {},
     }
     parts(c.plan, id, mut inside)
-    for i in 0..inside.len() { fixed(mut c, q, inside[i], group)? }
+    let from: u64 = 0
+    if node.op is .Every { first, count } | .Either { first, count } {
+        if key_at_start(mut c, node, first, count, group)? is .Some((key, covered)) {
+            // The rest of the run follows the key.
+            let start = c.plan.lists.len().to_u32()
+            let known = add_node(mut c, .Key(key), node.at, 0, false)
+            c.plan.lists.push(known)
+            for i in covered.to_u64()..inside.len() { c.plan.lists.push(inside[i]) }
+            let left = count - covered + 1
+            c.plan.nodes[id.to_u64()].op = if node.op is .Every { .. } { .Every { first: start, count: left } } else { .Either { first: start, count: left } }
+            from = covered.to_u64()
+        }
+    }
+    for i in from..inside.len() { fixed(mut c, q, inside[i], group)? }
+}
+
+/// The longest key that a run of `and`, or of `or`, starts with, and how many conditions it covers. `a and b`
+/// can be a key and the start of `a and b and c`. A sum needs nothing like this, because it's made of pairs
+/// and the first one is the start.
+priv fn key_at_start(mut c: Checker, run: Node, first: u32, count: u32, group: Vec<u32>) -> Option<(u32, u32)> fails { Stop } {
+    let best: Option<(u32, u32)> = .None
+    for i in 0..group.len() {
+        let (start, covered): (u32, u32) = match (run.op, c.plan.nodes[group[i].to_u64()].op) {
+            (.Every { .. }, .Every { first: s, count: n }) => (s, n),
+            (.Either { .. }, .Either { first: s, count: n }) => (s, n),
+            _ => continue,
+        }
+        if covered >= count { continue }
+        if best is .Some((_, longest)) { if covered <= longest { continue } }
+        take_effort(mut c, covered.to_u64(), run.at)?
+        if same_lists(c.plan, first, start, covered) { best = .Some((i.to_u32(), covered)) }
+    }
+    best
 }
 
 /// Which part of the key is the statement's whole row, if one is.

@@ -17,10 +17,7 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         .Either { first, count } => logic(p, mut r, first, count, false)?,
         .Row(level) | .OwnId(level) => {
             let spot = r.spots[level.to_u64()]
-            let found = hemolith.value.RowRef { table: spot.table, id: spot.id }
-            // Asking for the ID of a row that's gone is refused, the same as asking for a field.
-            if node.can_fail && spot.buffer == NOTHING { let _ = follow_row(mut r, found, node.at)? }
-            .Ref(found)
+            .Ref(hemolith.value.RowRef { table: spot.table, id: spot.id })
         },
         .Through { base, field } => {
             if node.depth > FEW_STEPS { return long_path(p, mut r, id)? }
@@ -30,8 +27,9 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         },
         .ThroughId(base) => {
             let found = eval(p, mut r, base)?
-            // It's the same ID that the reference has, so the row only matters if it might be gone.
-            if found is .Ref(to) { if node.can_fail && r.changed { let _ = follow_row(mut r, to, node.at)? } }
+            // It's the same ID that the reference has, so the row only matters if it might be gone. Someone who
+            // can't read its table doesn't get to know. If it is gone, the request can't be saved anyway.
+            if found is .Ref(to) { if node.can_fail && r.changed && !has_number(r.unseen, to.table) { let _ = follow_row(mut r, to, node.at)? } }
             found
         },
         .Part { part, .. } => route_part(p, mut r, part)?,
@@ -85,7 +83,7 @@ priv fn long_path(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys
 
 /// A field of the row at a level. The row's bytes might not have been read yet.
 @inline
-priv fn own(p: Plan, mut r: Runner, level: u32, field: u32, at: hemolith.query.Span) -> Cell needs { Rows } fails { Stop } {
+priv fn own(p: Plan, mut r: Runner, level: u32, field: u32, at: hemolith.query.Span) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
     let spot = r.spots[level.to_u64()]
     if spot.buffer != NOTHING { return read_field(p, mut r, spot.buffer, spot.item, field)? }
     let item = follow_row(mut r, hemolith.value.RowRef { table: spot.table, id: spot.id }, at)?

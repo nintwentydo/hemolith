@@ -18,8 +18,9 @@ priv struct Asking {
 /// one request.
 priv const EFFORT_PER_TABLE: u64 = 200
 
-/// A check written in this request, so that a mistake in it can be pointed at.
-priv struct NewCheck { priv table: str, priv condition: hemolith.query.ExprId }
+/// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table was
+/// called then.
+priv struct NewCheck { priv table: str, priv text: str, priv condition: hemolith.query.ExprId }
 
 priv fn is_structure(s: hemolith.query.Statement) -> bool { !(s is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) }
 
@@ -42,10 +43,12 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     let hemolith.schema.Applied { schema: next, steps } = move applied
 
     let after = Asked { request: q.request, text: q.text, everything: next, hidden: q.hidden, may_restructure: true, params: q.params, now: q.now }
-    for i in 0..a.checks.len() {
-        if next.table_named(a.checks[i].table) is .Some(t) { let _ = rule(mut c, after, t, a.checks[i].condition)? }
-    }
+    // Only the ones that are still there at the end count. A later command can drop one, or rename its table.
     for t in next.tables() {
+        for i in 0..t.checks.len() {
+            take_effort(mut c, a.checks.len(), NOWHERE)?
+            if written_here(a, t.name, t.checks[i].text) is .Some(condition) { let _ = rule(mut c, after, t, condition)? }
+        }
         if !t.checks.is_empty() { let _ = table_plan(mut c, after, t)? }
     }
     let again: Vec<TablePlan> = []
@@ -69,6 +72,18 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     }
     let Asking { places, .. } = move a
     StructureStep { next, steps, again, unsaid, places }
+}
+
+/// Where this request has a check, if it does. Two tables can have the same one, and then the name says
+/// which. If neither name fits, both were renamed, and a mistake in one is a mistake in the other's words.
+priv fn written_here(a: Asking, table: str, text: str) -> Option<hemolith.query.ExprId> {
+    let found: Option<hemolith.query.ExprId> = .None
+    for k in a.checks {
+        if k.text != text { continue }
+        if k.table == table { return .Some(k.condition) }
+        found = .Some(k.condition)
+    }
+    found
 }
 
 priv fn lost_thing(change: hemolith.schema.Change) -> str {
@@ -153,16 +168,14 @@ priv fn create_table(mut c: Checker, q: Asked, mut a: Asking, t: hemolith.query.
         fields.push(new_field(mut c, q, f)?)
         if f.unique is .Some(u) { uniques.push(hemolith.schema.NewUnique { name: optional_text(u.name), fields: [f.name.text.clone()] }) }
         if f.check is .Some(k) {
-            checks.push(new_check(q, k))
-            a.checks.push(NewCheck { table: t.name.text.clone(), condition: k.condition })
+            checks.push(new_check(q, mut a, t.name.text, k))
         }
     }
     for i in 0..t.rules.len() {
         match t.rules[i] {
             .Unique { name, fields: names } => uniques.push(hemolith.schema.NewUnique { name: optional_text(name), fields: [n.text.clone() for n in names] }),
             .Check(k) => {
-                checks.push(new_check(q, k))
-                a.checks.push(NewCheck { table: t.name.text.clone(), condition: k.condition })
+                checks.push(new_check(q, mut a, t.name.text, k))
             },
         }
     }
@@ -170,8 +183,10 @@ priv fn create_table(mut c: Checker, q: Asked, mut a: Asking, t: hemolith.query.
     add(mut a, .CreateTable(hemolith.schema.NewTable { name: t.name.text.clone(), fields, uniques, checks, ends, named_by: optional_text(t.named_by) }), t.name.span)
 }
 
-priv fn new_check(q: Asked, k: hemolith.query.Check) -> hemolith.schema.Check {
-    hemolith.schema.Check { name: optional_text(k.name), text: hemolith.query.print_expr(q.request, k.condition) }
+priv fn new_check(q: Asked, mut a: Asking, table: str, k: hemolith.query.Check) -> hemolith.schema.Check {
+    let text = hemolith.query.print_expr(q.request, k.condition)
+    a.checks.push(NewCheck { table: table.clone(), text: text.clone(), condition: k.condition })
+    hemolith.schema.Check { name: optional_text(k.name), text }
 }
 
 priv fn new_ends(e: hemolith.query.Ends) -> hemolith.schema.NewEnds {
@@ -266,6 +281,11 @@ priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.Exp
             let found = literal(mut c, q, l, at)?
             let .Some(cell) = constant_cell(c, found.node) else { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value.") }
             let .Some(v) = value_of(c.plan.constants, cell) else { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value.") }
+            // The same as setting the field to it.
+            if kind is .Some(.Int) && v is .Decimal(_) { fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a whole number without a decimal point.") }
+            if kind is .Some(.Float) && v is .Int(_) {
+                if (try hemolith.value.nearest_float(v)) is .Ok(near) { return .Value(near) }
+            }
             return .Value(move v)
         },
         _ => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value, or now() for a timestamp."),
@@ -355,8 +375,8 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
 }
 
 priv fn add_check(q: Asked, mut a: Asking, table: str, k: hemolith.query.Check) {
-    a.checks.push(NewCheck { table: table.clone(), condition: k.condition })
-    add(mut a, .AddCheck { table: table.clone(), check: new_check(q, k) }, q.request.span(k.condition))
+    let check = new_check(q, mut a, table, k)
+    add(mut a, .AddCheck { table: table.clone(), check }, q.request.span(k.condition))
 }
 
 /// Counts going back through the changes so far, because a request can have thousands that each do it.

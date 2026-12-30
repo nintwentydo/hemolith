@@ -270,7 +270,7 @@ priv fn read_ends(found: Routes, way: hemolith.graph.Way, after: Option<u64>, mu
 
 // --- Reading a route ---
 
-priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell needs { Rows } fails { Stop } {
+priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
     let i = r.routes.current
     let .Routes(found) = p.loops[r.route_loop.to_u64()].source else { fail wrong_kind(mut r) }
     let (table, number): (u32, u64) = match part {
@@ -284,9 +284,9 @@ priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell needs { Rows
     .Ref(r.followed.rows[item.to_u64()])
 }
 
-priv fn give_numbers(mut s: LoopState, list: Vec<u64>) {
-    s.numbers.reset(list.len())
-    for i in 0..list.len() { s.numbers.add(list[i]) }
+priv fn give_numbers(mut s: LoopState, list: Vec<u64>, from: u64, to: u64) {
+    s.numbers.reset(to - from)
+    for i in from..to { s.numbers.add(list[i]) }
 }
 
 /// Gives a loop the links or the rows of the current route, in travel order.
@@ -295,6 +295,5 @@ priv fn fill_from_route(mut r: Runner, n: u32, nodes: bool) {
     let ends: view Vec<u64> = if nodes { r.routes.row_ends } else { r.routes.link_ends }
     let from = if i == 0 { 0 } else { ends[i - 1] }
     let to = ends[i]
-    let list = (if nodes { r.routes.rows } else { r.routes.links })[from..to].to_vec()
-    give_numbers(mut r.states[n.to_u64()], list)
+    if nodes { give_numbers(mut r.states[n.to_u64()], r.routes.rows, from, to) } else { give_numbers(mut r.states[n.to_u64()], r.routes.links, from, to) }
 }

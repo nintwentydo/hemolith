@@ -81,13 +81,13 @@ priv fn order_cells(a: Cell, a_bytes: [u8], b: Cell, b_bytes: [u8]) -> Ordering 
     }
 }
 
-/// Whether two constants are the same, down to their decimal places.
+/// Whether two constants are the same. 1.0 and 1.00 are, but 1 isn't, because it's an int.
 priv fn same_cell(h: Held, a: Cell, b: Cell) -> bool {
     match (a, b) {
         (.Missing, .Missing) => true,
         (.Bool(x), .Bool(y)) => x == y,
         (.Int(x), .Int(y)) => x == y,
-        (.Decimal(x), .Decimal(y)) => x.exact_eq(y),
+        (.Decimal(x), .Decimal(y)) => x.cmp(y) is .Equal,
         (.Float(x), .Float(y)) => x == y,
         (.Date(x), .Date(y)) => x == y,
         (.Time(x), .Time(y)) => x == y,

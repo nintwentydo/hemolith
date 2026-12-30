@@ -22,7 +22,7 @@ priv fn send_watched(store: MemoryStore, watch: TablesWatch, text: str, limits: 
     let known = Structure.unknown()
     let q = Question { request, text, params: Params.new(), now: 0, limits }
     provide { Tables.InMemory(store), WatchedTables(watch) } {
-        if changes_anything(request) { change_request(q, mut known, may)? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
+        if changes_anything(request) { change_request(q, mut known, may) { move done => .Some(move done) }? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
     }
 }
 
@@ -197,7 +197,7 @@ test "a request that starts after a change to the structure always sees it" {
         // Each has a structure of its own, from before the change.
         let (once, plain, reads) = (Structure.unknown(), Structure.unknown(), Structure.unknown())
         let first = provide { Tables.InMemory(store) } {
-            assert refused_code(try change_request(write, mut plain, anything)) == "unknown_table"
+            assert refused_code(try change_request(write, mut plain, anything) { move done => .Some(move done) }) == "unknown_table"
             match (try read_request(ask, mut reads, anything)) { .Ok(_) => assert false, .Err(e) => assert e.code() == "unknown_table" }
             change_request_once(write, test_key(1, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
         }
@@ -206,7 +206,7 @@ test "a request that starts after a change to the structure always sees it" {
         provide { Tables.InMemory(store) } {
             let second = change_request_once(write, test_key(2, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
             assert std.text.from_utf8_lossy(second) == "changed 1"
-            assert refused_code(try change_request(write, mut plain, anything)) == "changed 1"
+            assert refused_code(try change_request(write, mut plain, anything) { move done => .Some(move done) }) == "changed 1"
             assert read_request(ask, mut reads, anything)?.row_count() == 1
             // The first write was told no, and every copy of it still is.
             let again = change_request_once(write, test_key(1, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
@@ -359,5 +359,35 @@ priv fn in_words(result: Result<Done, Error>) -> Vec<u8> {
     match result {
         .Ok(_) => std.bytes.of_str("fine"),
         .Err(e) => std.bytes.of_str("${if e.maybe_done { 1u8 } else { 0u8 }} ${e.message}"),
+    }
+}
+
+/// What a server would send back, made too long to keep on purpose.
+priv fn long_reply(result: Result<Done, Error>) -> Vec<u8> {
+    let is_long = match result {
+        .Ok(_) => true,
+        .Err(e) => e.code() == "check_failed",
+    }
+    if is_long { Vec.filled(MAX_REPLY_BYTES + 1, 0u8) } else { std.bytes.of_str(refused_code(result)) }
+}
+
+test "a reply that's too long to keep is a refusal, and stays one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let before = saved_rows(store, ["Shop"])?
+        // A write that works, and one that's refused, each with a reply that's too long.
+        for (n, text) in [(1u64, "update Shop set size = 5 where true"), (2, "update Shop set size = 500 where true")] {
+            let request = hemolith.query.parse(text)?
+            let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+            let known = Structure.unknown()
+            provide { Tables.InMemory(store) } {
+                for _ in 0..2 {
+                    let bytes = change_request_once(q, test_key(n, 1), mut known, anything) { result => long_reply(result) }?
+                    assert std.text.from_utf8_lossy(bytes) == "reply_too_long"
+                }
+            }
+            assert saved_rows(store, ["Shop"])? == before
+        }
     }
 }
