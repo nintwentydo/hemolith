@@ -64,6 +64,85 @@ priv fn whole_targets(index: u32, table: u32) -> Vec<u64> needs { hemolith.run.R
     all
 }
 
+/// Three rows, and the same three links between them in each table: 1 to 2, 3 to 1, and 2 to itself.
+priv fn put_linked(schema: hemolith.schema.Schema) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let p = number_of_table(schema, "P")
+    for i in 1..=3u64 { let _ = put_row(schema, "P", i, [])? }
+    for table in ["Follows", "Knows"] {
+        for (id, x, y) in [(11u64, 1u64, 2u64), (12, 3, 1), (13, 2, 2)] { let _ = put_row(schema, table, id, [("a", ref_to(p, x)), ("b", ref_to(p, y))])? }
+    }
+}
+
+/// Reads those links every way there is. The rows are numbered from `n` in each table. Row 2 has either been deleted or it hasn't.
+priv fn links_are_right(schema: hemolith.schema.Schema, n: u64, is_deleted: bool) needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let p = number_of_table(schema, "P")
+    let two = if is_deleted { 0 } else { n + 1 }
+    for most in [1u64, 2, 100] {
+        let (from, to) = (index_of(schema, "Follows", "a"), index_of(schema, "Follows", "b"))
+        assert links_by(most, from, p, n)? == [(n, two)]
+        assert links_by(most, to, p, n)? == [(n + 1, n + 2)]
+        assert links_by(most, from, p, n + 2)? == [(n + 1, n)]
+        // A row that isn't there has no links, not even the one to itself.
+        let own: Vec<(u64, u64)> = if is_deleted { [] } else { [(n + 2, n + 1)] }
+        let all: Vec<(u64, u64)> = if is_deleted { [] } else { [(n, n), (n + 2, n + 1)] }
+        assert links_by(most, from, p, n + 1)? == own
+        assert links_by(most, to, p, n + 1)? == all
+        for either in [index_of(schema, "Knows", "a"), index_of(schema, "Knows", "b")] {
+            assert links_by(most, either, p, n)? == [(n, two), (n + 1, n + 2)]
+            assert links_by(most, either, p, n + 2)? == [(n + 1, n)]
+            assert links_by(most, either, p, n + 1)? == all
+        }
+    }
+}
+
+test "rules: a link to a row that this request deleted has 0 at its other end, until that's undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("Follows", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.From { start: "a", end: "b" })),
+            new_table("Knows", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" })),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                // Links that this request made itself.
+                begin_now()?
+                put_linked(schema)?
+                links_are_right(schema, 1, false)?
+                let _ = remove(schema, "P", [2], 1)?
+                links_are_right(schema, 1, true)?
+                assert (try save_it()) is .Err(.DeleteBlocked(_))
+                hemolith.run.Changes.undo()
+                // The same again, to keep. Their numbers carry on from there.
+                begin_now()?
+                put_linked(schema)?
+                save_it()?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        provide { Tables.Stored(m) } {
+            // Links that were saved before it.
+            links_are_right(schema, 4, false)?
+            begin_now()?
+            let _ = remove(schema, "P", [5], 1)?
+            links_are_right(schema, 4, true)?
+            hemolith.run.Changes.undo()
+            links_are_right(schema, 4, false)?
+            begin_now()?
+            links_are_right(schema, 4, false)?
+            hemolith.run.Changes.undo()
+        }
+        check_database(db)?
+    }
+}
+
 test "rules: deleting the row at the restrict end of a two-way link is blocked, and a self-link counts as both ends" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([
