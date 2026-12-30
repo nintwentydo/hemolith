@@ -109,6 +109,13 @@ priv fn current<S: PageReader + std.Copy>(w: Write<S>, name: u64) -> Root needs 
 
 /// Looks up `key`, seeing what this write has changed. If it's there, `out` becomes its value. If not, `out` is left empty.
 pub fn Write.get<S: PageReader + std.Copy>(w: Write<S>, tree: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    let root = current(w, tree)?
+    get_from(source_of(w), root, key, mut out)?
+}
+
+/// Like `get_onto`, seeing what this write has changed.
+pub fn Write.get_onto<S: PageReader + std.Copy>(w: Write<S>, tree: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
     let root = current(w, tree)?
     get_from(source_of(w), root, key, mut out)?
 }
