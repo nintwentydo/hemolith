@@ -2,7 +2,8 @@
 namespace hemolith.tables
 
 /// What the pretend disk does next. `wrote` has what was there before each write since the last flush that worked.
-priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool }
+priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, failed: str }
+priv struct Opened { fd: i32, path: str }
 priv struct Wrote { fd: i32, at: u64, was: Vec<u8> }
 
 /// Which flush fails, and what becomes of what it should have saved.
@@ -20,10 +21,13 @@ priv shareable service Shaker {
     /// `.None` if the flush works. If it fails, this has what to put back.
     fn flush(fd: i32) -> Option<Vec<Wrote>>
     fn flushes() -> u64
+    fn opened(fd: i32, path: str)
+    /// The file that the failed flush was for.
+    fn failed() -> str
 }
 
 priv layer Shaking: Shaker {
-    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false })
+    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false, files: [], failed: "" })
     let begun: std.sync.Latch = std.sync.Latch.new(1)
     let gone: std.sync.Latch = std.sync.Latch.new(1)
 
@@ -43,14 +47,22 @@ priv layer Shaking: Shaker {
             let rest: Vec<Wrote> = []
             for w in move std.mem.take(mut s.wrote) { if w.fd == fd { own.push(move w) } else { rest.push(move w) } }
             s.wrote = rest
+            if s.flushes == s.fails_at { for f in s.files { if f.fd == fd { s.failed = f.path.clone() } } }
             if s.flushes != s.fails_at { Option<Vec<Wrote>>.None } else if s.keeps { .Some([]) } else { .Some(own) }
         }
     }
     fn flushes() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.flushes } }
+    fn opened(fd: i32, path: str) { std.sync.Shared.with_mutex(state) { mut s => s.files.retain { f => f.fd != fd }; s.files.push(Opened { fd, path: path.clone() }) } }
+    fn failed() -> str { std.sync.Shared.with_mutex(state) { mut s => s.failed.clone() } }
 }
 
 /// Files in memory whose flushes can fail.
 priv layer ShakyFs: std.sys.Fs needs { std.sys.Fs, Shaker } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        Shaker.opened(fd.borrow().raw_fd(), path)
+        fd
+    }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if Shaker.is_full() && at + bytes.len > std.sys.Fs.size(fd)? { fail std.sys.io(.Other { code: std.os.ENOSPC }, "write") }
         let was = std.bytes.Bytes.new()
@@ -120,17 +132,21 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
     let trouble: u64 = 0
     let maybe: u64 = 0
     let saved: u64 = 0
-    for keeps in [false, true] {
+    for (keeps, grows) in [(false, false), (false, true), (true, true)] {
+        let options = small()
+        if !grows { options.store.log.first_size = 2_097_152 }
         let at: u64 = 1
         while true {
             let ran_out = false
             provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
                 let all: Vec<Told> = []
                 {
-                    let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+                    create("/db", options)?
+                    let db = open("/db", options)?
                     defer db.close()
                     let s = db.open_session()?
                     defer s.close()
+                    restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
                     let m = s.start()?
                     defer m.close()
                     Shaker.plan(at, keeps)
@@ -139,7 +155,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                 }
                 Shaker.plan(0, false)
                 if !ran_out { trouble += 1 }
-                let db = open("/db", small())?
+                let db = open("/db", options)?
                 defer db.close()
                 check_database(db)?
                 let s = db.open_session()?
@@ -158,9 +174,13 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                             .NotSaved => { assert !has_reply },
                             .Maybe => {
                                 maybe += 1
-                                // This disk forgets everything that the failed flush was for. So if it's there, it was safe before
-                                // that, and the answer should have been yes.
-                                assert keeps || !has_reply
+                                // This disk forgets everything that the failed flush was for. So if the write is there, it was safe
+                                // before that, and the answer should have been yes.
+                                //
+                                // There's one exception. When the log's file has grown, the store saves its new length in the data
+                                // file once the write is safe, and says that it stopped if that fails. "Nobody knows" is always
+                                // allowed, so that's fine. A log that never grows never gets there.
+                                assert keeps || !has_reply || grows && Shaker.failed() == "/db/data"
                             },
                         }
                     }
@@ -171,4 +191,92 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
         }
     }
     assert trouble > 20 && maybe > 10 && saved > 100
+}
+
+@derive(Copy)
+priv enum Caller { Saves { id: u64 }, Settles, Begins, Refuses }
+
+/// One caller with a session of its own. It opens `begun` once its request has begun, then waits for `go`. One that has to wait for the
+/// turn opens `begun` just before it does.
+priv fn call(db: Database, who: Caller, begun: std.sync.Latch, go: std.sync.Latch) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done = try { call_once(db, who, begun, go)? }
+    match done { .Ok(answer) => answer, .Err(_) => .NotSaved }
+}
+
+priv fn call_once(db: Database, who: Caller, begun: std.sync.Latch, go: std.sync.Latch) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { told(try call_in(m.schema(), who, begun, go)) }
+}
+
+priv fn call_in(schema: hemolith.schema.Schema, who: Caller, begun: std.sync.Latch, go: std.sync.Latch) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    if who is .Begins | .Refuses { begun.count_down() }
+    if who is .Refuses {
+        let _ = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: write_key(0, 1, 1), reply: [1] })?
+        return
+    }
+    begin_now()?
+    if who is .Begins { return }
+    begun.count_down()
+    go.wait()
+    if who is .Saves { id } {
+        let _ = put_row(schema, "T", id, [])?
+        save_it()?
+        // Nothing reads from before it now, whatever the answer was.
+        return
+    }
+    hemolith.run.Changes.undo()
+    if who is .Settles { hemolith.run.Changes.settle()? }
+}
+
+test "saving: when the disk fails, everyone who was waiting hears it, and nobody waits for ever" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        {
+            let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+            defer db.close()
+            let (b_begun, c_begun, d_begun, any) = (std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1))
+            let (at_once, go, waiting) = (std.sync.Latch.new(0), std.sync.Latch.new(1), std.sync.Latch.new(2))
+            Shaker.plan(1, false)
+            Shaker.hold()
+            let answers: Vec<Told> = []
+            scope {
+                // The first is held in the middle of its flush.
+                let a = fork { call(db, .Saves { id: 1 }, any, at_once) }
+                Shaker.wait_for_hold()
+                // Two that wait for the next flush. One has a row to save, and one only wants to know that what it read is safe.
+                let b = fork { call(db, .Saves { id: 2 }, b_begun, at_once) }
+                b_begun.wait()
+                let c = fork { call(db, .Settles, c_begun, at_once) }
+                c_begun.wait()
+                // One that has the turn, and keeps it until those three have their answers.
+                let d = fork { call(db, .Saves { id: 3 }, d_begun, go) }
+                d_begun.wait()
+                // And two that wait for the turn.
+                let e = fork { call(db, .Begins, waiting, at_once) }
+                let f = fork { call(db, .Refuses, waiting, at_once) }
+                waiting.wait()
+                Shaker.let_go()
+                for t in [a.join_ok(), b.join_ok(), c.join_ok()] { answers.push(t) }
+                go.count_down()
+                for t in [d.join_ok(), e.join_ok(), f.join_ok()] { answers.push(t) }
+            }
+            assert answers.view_of()[..3] == [Told.Maybe, .Maybe, .Maybe]
+            // This one was only handed over after the store had stopped, so either answer is true.
+            assert answers[3] != .Saved
+            assert answers.view_of()[4..] == [Told.NotSaved, .NotSaved]
+            // It stays like that until the database is opened again.
+            assert call(db, .Begins, any, at_once) == .NotSaved
+        }
+        Shaker.plan(0, false)
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        check_all_is_well(mut s)?
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { assert rows_text(m.schema(), "T")?.is_empty() }
+    }
 }
