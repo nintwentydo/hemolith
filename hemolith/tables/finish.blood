@@ -2,16 +2,18 @@
 /// references to rows that were never there.
 namespace hemolith.tables
 
-fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+fn check_all(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    cutoff.check()?
     if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r)? }
-    check_unique(m, plan, mut d)?
-    check_references(m, plan, mut d)?
+    check_unique(m, plan, mut d, cutoff)?
+    check_references(m, plan, mut d, cutoff)?
 }
 
 /// Only a key that came into a rule during this request can clash, because every other one passed when it was saved.
-priv fn check_unique(m: Here, plan: Plan, mut d: Desk) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn check_unique(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let from: u64 = 0
     for n in 0..d.kit.ends.len() {
+        cutoff.check()?
         let end = d.kit.ends[n]
         let rule = std.bytes.load_u32_be(d.kit.suspects, from)
         d.from.clear()
@@ -19,7 +21,7 @@ priv fn check_unique(m: Here, plan: Plan, mut d: Desk) needs { std.sys.Fs } fail
         from = end
         // The rule could have been dropped since.
         let .Some(i) = plan.index_at(rule) else { continue }
-        if rows_with_key(m, plan, mut d, i)?.1 != 0 { fail first_clash(m, plan, mut d)? }
+        if rows_with_key(m, plan, mut d, i)?.1 != 0 { fail first_clash(m, plan, mut d, cutoff)? }
     }
 }
 
@@ -39,12 +41,13 @@ fn rows_with_key(m: Here, plan: Plan, mut d: Desk, i: u64) -> (u64, u64) needs {
 }
 
 /// Two rows clash, so the request is refused. This finds which clash to name: the first in order of table, then row, then rule.
-priv fn first_clash(m: Here, plan: Plan, mut d: Desk) -> hemolith.run.ChangeError needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn first_clash(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.Cutoff) -> hemolith.run.ChangeError needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let rows = d.work.earlier.clone()
     for row in d.work.changed.keys_view() { rows.push(row) }
-    rows.sort_by { a, b => by_row(a, b) }
+    sort_rows(mut rows, cutoff)?
     rows.dedup()
     for row in rows {
+        cutoff.check()?
         let .Some(t) = plan.table_at(row.table) else { continue }
         if !load_old(m, mut d, t, row)? { continue }
         work_out(plan, t, row.number, d.old, mut d.kit.now)?
@@ -65,6 +68,44 @@ priv fn first_clash(m: Here, plan: Plan, mut d: Desk) -> hemolith.run.ChangeErro
 }
 
 fn by_row(a: RowKey, b: RowKey) -> Ordering { if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }
+
+/// The most rows to sort without a look at the cutoff.
+priv const SORTED_AT_ONCE: u64 = 16_384
+
+/// Sorts rows by table and number. A request can change millions, and sorting them all in one go would take too long to stop.
+fn sort_rows(mut rows: Vec<RowKey>, cutoff: hemolith.run.Cutoff) needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
+    if rows.len() <= SORTED_AT_ONCE { rows.sort_by { a, b => by_row(a, b) }; return }
+    let count = rows.len()
+    let sorted: Vec<RowKey> = []
+    sorted.reserve(count)
+    let from: u64 = 0
+    while from < count {
+        cutoff.check()?
+        let some = rows.view_of()[from..std.num.min(from + SORTED_AT_ONCE, count)].to_vec()
+        some.sort_by { a, b => by_row(a, b) }
+        from += some.len()
+        sorted.append_copy(some)
+    }
+    // Then two sorted stretches at a time become one.
+    let width = SORTED_AT_ONCE
+    while width < count {
+        std.mem.swap(mut rows, mut sorted)
+        sorted.clear()
+        from = 0
+        while from < count {
+            let middle = std.num.min(from + width, count)
+            let end = std.num.min(middle + width, count)
+            let (a, b) = (from, middle)
+            while a < middle || b < end {
+                if sorted.len() % SORTED_AT_ONCE == 0 { cutoff.check()? }
+                if b == end || a < middle && !(by_row(rows[b], rows[a]) is .Less) { sorted.push(rows[a]); a += 1 } else { sorted.push(rows[b]); b += 1 }
+            }
+            from = end
+        }
+        width *= 2
+    }
+    std.mem.swap(mut rows, mut sorted)
+}
 
 /// The ID of a row that's there.
 fn id_of(m: Here, mut d: Desk, t: u64, row: RowKey) -> std.Uuid needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
@@ -89,7 +130,7 @@ priv fn InTheWay.add(mut w: InTheWay, number: u64) {
     w.lowest.truncate(hemolith.run.MOST_BLOCKERS_SHOWN)
 }
 
-priv fn check_references(m: Here, plan: Plan, mut d: Desk) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if d.work.gone.is_empty() && d.work.pending.is_empty() { return }
     // One for each index, though only references get any.
     let in_the_way: Vec<InTheWay> = [InTheWay { count: 0, lowest: [] } for _ in plan.indexes]
@@ -103,7 +144,8 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk) needs { std.sys.Fs } 
         for at in 0..d.work.gone.len() {
             let row = d.work.gone.keys_view()[at]
             if !can_point_at(plan.indexes[i], row.table) { continue }
-            let _ = find_users(m, plan, mut d, i, row) { x => in_the_way[i].add(x.number); true }?
+            cutoff.check()?
+            let _ = find_users(m, plan, mut d, i, row, cutoff) { x => in_the_way[i].add(x.number); true }?
         }
     }
     let missing: Option<(Waiting, hemolith.value.RowRef)> = .None
@@ -112,6 +154,7 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk) needs { std.sys.Fs } 
         let to = hemolith.value.RowRef { table: target.table, id: target.id }
         let was_deleted = d.work.gone_ids.contains(target)
         for each in d.work.pending.get_cloned(target) ?? [] {
+            cutoff.check()?
             if still_waiting(m, plan, mut d, each, to)?.is_none() { continue }
             if was_deleted {
                 if plan.index_at(each.index) is .Some(i) { in_the_way[i].add(each.row.number) }
@@ -152,7 +195,7 @@ priv fn refuse_blocked(m: Here, plan: Plan, mut d: Desk, in_the_way: Vec<InTheWa
 }
 
 /// Saves everything the request did, with its reply if it has one, and waits until it's safe.
-fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.SavedReply>, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if reply is .None && d.work.changed.is_empty() && d.work.record.is_empty() {
         // Nothing to save, but what it read still has to be safe before anyone hears about it.
         end_early(m, mut d)
@@ -167,15 +210,17 @@ fn save_request(m: Here, plan: Plan, mut d: Desk, reply: Option<hemolith.run.Sav
     }
     if d.work.is_limit_new { push_limit(mut r, d.work.limit ?? 0) }
     r.push_bytes(d.work.record)
-    push_rows(mut r, d.work)
+    push_rows(mut r, d.work, cutoff)?
     let room: hemolith.store.Room = if d.work.has_deletes && !d.work.has_inserts { .Frees } else { .Ordinary }
+    // This is the last look. From here on the save wins.
+    cutoff.check()?
     hand_over(m, mut d, now, r, room)?
 }
 
 /// Hands the write to the store. After this there's nothing left to undo, whether or not it worked.
 ///
 /// Once the store has saved it, nothing can turn that into an error. If the store stopped, nobody knows. After any other error, it isn't
-/// saved and never will be.
+/// saved and never will be. **Nothing here can look at a cutoff**, or a write that's there could be reported as one that was stopped.
 fn hand_over(m: Here, mut d: Desk, now: i64, record: [u8], room: hemolith.store.Room) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let w = d.trees.write.pop_linear() catch { std.NotFound => fail refused("not_begun", 2) }
     give_common(m, mut d)
