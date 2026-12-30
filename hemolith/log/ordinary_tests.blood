@@ -236,8 +236,10 @@ test "ordinary: making a log never goes over one that's there" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(1)
         fresh(mut a, small())?.close()
-        let made = try { create("/db", small()) { _ => {} }?; true } catch { std.sys.IoError { .. } => false }
-        assert !made
+        let asked = false
+        let made = try { create("/db", small()) { _ => asked = true }?; true } catch { std.sys.IoError { .. } => false }
+        // A new root here would point at a log that isn't its own.
+        assert !made && !asked
     }
 }
 

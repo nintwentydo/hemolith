@@ -243,11 +243,21 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
     }
     let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark)?; s.copy_root()? }
     if done.is_none() { store.stop(); fail Error.Stopped }
+    let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }
+    let state = State { logged: marked, ..state }
     store.with_desk { mut d =>
         d.newest = state
         show(store, mut d, state)
     }
     log.note() ?? {}
+}
+
+/// Puts a record of the store's own in the log. Every block of the log names the newest root that was safe, so if both copies of that
+/// root are damaged, opening from an older one is refused, even if nothing else is ever written.
+priv fn mark_root(log: hemolith.log.Log) -> u64 needs { std.sys.Fs } fails { hemolith.log.Error } {
+    let number = log.append_freeing(NO_TIME, [0])?
+    log.wait(number)?
+    number
 }
 
 /// What the store keeps in a root: the version of this layout, how many roots before it might not have reached the disk, and the

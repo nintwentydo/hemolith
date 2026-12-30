@@ -177,6 +177,8 @@ priv fn apply_some<E>(s: Session, mut opening: hemolith.log.Opening, base: State
         let next = opening.next() catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
         let .Some(record) = next else { break }
         last = .Some(record.number)
+        // One of ours, from `mark_root`. Being there was its whole job.
+        if record.time == NO_TIME { continue }
         apply(mut w, s, record)?
     }
     (move w, last)
