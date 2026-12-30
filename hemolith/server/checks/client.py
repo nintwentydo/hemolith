@@ -8,9 +8,11 @@ import base64
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import signal
+import string
 import subprocess
 import tempfile
 import time
@@ -26,6 +28,7 @@ class Refused(Exception):
     def __init__(self, status, error):
         super().__init__(f"{status} {error.get('code')}: {error.get('message')}")
         self.status, self.error, self.code = status, error, error.get("code")
+        self.settled, self.maybe_done = error.get("settled"), error.get("maybe_done")
 
 
 class Incomplete(Exception):
@@ -36,6 +39,29 @@ def basic(name, password):
     """HTTP Basic, with the name written the way Hemolith wants it."""
     plain = name.replace("%", "%25").replace(":", "%3A")
     return "Basic " + base64.b64encode(f"{plain}:{password}".encode()).decode()
+
+
+def check_marks(body, sent=b"write_id"):
+    """Every error has to say `settled` and `maybe_done`, never both true. Only a write with an ID can be settled."""
+    if not body.startswith(b'{"error"') and b',"error":' not in body:
+        return
+    # A cut-off answer has rows before its error.
+    error = json.loads(body if body.startswith(b'{"error"') else b"{" + body[body.rindex(b'"error":'):])["error"]
+    marks = [error.get("settled"), error.get("maybe_done")]
+    if any(type(mark) is not bool for mark in marks) or all(marks):
+        raise AssertionError(f"an error with bad marks: {error}")
+    if marks[0] and b"write_id" not in (sent.encode() if isinstance(sent, str) else sent):
+        raise AssertionError(f"settled, for something that wasn't a write with an ID: {error}")
+
+
+def check_status(status, retry_after, body):
+    """A 500 means that nobody knows what happened, and nothing else does."""
+    error = json.loads(body)["error"] if body.startswith(b'{"error"') else {}
+    unknown = error.get("maybe_done") is True and error["code"] != "write_id_too_old"
+    if (status == 500) != unknown:
+        raise AssertionError(f"a {status} for {error}")
+    if retry_after is not None and (status != 503 or unknown):
+        raise AssertionError(f"Retry-After on a {status} for {error}")
 
 
 class Client:
@@ -50,11 +76,20 @@ class Client:
         return self.post("/query", body, **headers)
 
     def post(self, path, body, **headers):
-        sent = {"Authorization": self.login, "Content-Type": "application/json"}
+        mine = "".join(random.choices(string.ascii_letters + string.digits + "-", k=random.randint(1, 64)))
+        sent = {"Authorization": self.login, "Content-Type": "application/json", "Hemolith-Request": mine}
         sent.update({k.replace("_", "-"): v for k, v in headers.items()})
         self.http.request("POST", path, body, sent)
         answer = self.http.getresponse()
-        return answer.status, answer.read()
+        got = answer.read()
+        check_marks(got, body)
+        check_status(answer.status, answer.getheader("Retry-After"), got)
+        named = answer.headers.get_all("Hemolith-Request")
+        # These can come before the headers have been read.
+        early = answer.status in (408, 431) or answer.status == 503 and (b'"stopping"' in got or b'"too_many_connections"' in got)
+        if named != [mine] and not (named is None and early):
+            raise AssertionError(f"asked as {mine}, and answered as {named}: {answer.status} {got[:200]}")
+        return answer.status, got
 
     def ask(self, query, parameters=None, **more):
         """A whole answer as JSON, with decimals and floats still as the digits that were sent."""
@@ -88,6 +123,7 @@ class Server:
     def __init__(self, program, users=("ann",), before=(), **settings):
         self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
         self.settings = settings
+        self.stopped = False
 
     def __enter__(self):
         self.folder = Path(tempfile.mkdtemp(prefix="hemolith-check-", dir=os.environ.get("CHECK_FOLDER")))
@@ -159,9 +195,15 @@ class Server:
     def stop(self, how=signal.SIGTERM, timeout=20):
         """Its exit code, and how long it took to stop."""
         started = time.monotonic()
+        self.stopped = True
         self.process.send_signal(how)
         code = self.process.wait(timeout)
-        return code, time.monotonic() - started
+        took = time.monotonic() - started
+        # Upkeep always runs on one thread, one at a time, and once more after the last request has ended.
+        saw = re.search(r"^Upkeep: calls=([1-9]\d*) wrong=(\d+) missed=(\d+)$", self.log(), re.M)
+        if code == 0 and not (saw and saw[2] == saw[3] == "0"):
+            raise AssertionError(f"upkeep went wrong: {saw and saw[0]}")
+        return code, took
 
     def __exit__(self, *_):
         process = getattr(self, "process", None)

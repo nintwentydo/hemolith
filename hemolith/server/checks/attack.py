@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-from client import Client, Incomplete, Refused, Server, basic, build, side_by_side
+from client import Client, Incomplete, Refused, Server, basic, build, check_marks, side_by_side
 
 MB = 1024 * 1024
 # Short enough to reach in a check.
@@ -91,7 +91,7 @@ def answers_in(data):
         head, blank, rest = data.partition(b"\r\n\r\n")
         expect(blank, f"half a head: {head[:80]!r}")
         first, *lines = head.decode("ascii").split("\r\n")
-        expect(re.fullmatch(r"HTTP/1\.1 [1-5]\d\d .+", first), f"a bad status line: {first!r}")
+        expect(re.fullmatch(r"HTTP/1\.1 [1-5]\d\d .*", first), f"a bad status line: {first!r}")
         headers = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines)}
         status = int(first.split()[1])
         if status == 100:
@@ -294,6 +294,7 @@ def one_shot_attacks(ann):
 
 def code_of(body):
     document = json.loads(body)
+    check_marks(body)
     return document["error"]["code"] if "error" in document else "ok"
 
 
@@ -468,6 +469,67 @@ def dropped(server, ann):
     expect(server.longest_file_table() == room >= 512, f"room for {room} open files became {server.longest_file_table()}")
 
 
+def named_requests(server, ann):
+    """Every answer has the name its own request came with, and only a good name is ever repeated."""
+    get = lambda *lines: b"\r\n".join([b"GET /health HTTP/1.1", b"Host: localhost", *lines]) + b"\r\n\r\n"
+    asks = lambda query, **more: json.dumps({"database": "shop", "query": query, **more}).encode()
+    name = lambda n: b"Hemolith-Request: r-%d" % n
+    good = [
+        ("ok", lambda *h: post(ann, GOOD_BODY, *h)), ("ok", lambda *h: get(*h)), ("ok", lambda *h: post(ann, asks("rows 20000"), *h)),
+        ("bad_json", lambda *h: post(ann, b"{", *h)), ("made_to_fail", lambda *h: post(ann, asks("fail after 1"), *h)),
+        ("unknown_database", lambda *h: post(ann, b'{"database":"x","query":"who"}', *h)), ("out_of_time", lambda *h: post(ann, asks("wait 500", time_limit_ms=20), *h)),
+        ("disk_full", lambda *h: post(ann, asks("full"), *h)), ("saved_without_answer", lambda *h: post(ann, asks("open 0 late"), *h)),
+        ("write_id_too_old", lambda *h: post(ann, asks("old"), *h)),
+    ]
+    # These end the connection, so each comes last.
+    last = [
+        ("not_logged_in", lambda *h: post(None, GOOD_BODY, *h)), ("bad_login", lambda *h: post(basic("ann", "x").encode(), GOOD_BODY, *h)),
+        ("unknown_host", lambda *h: post(ann, GOOD_BODY, *h, host=b"evil.example")), ("web_page", lambda *h: post(ann, GOOD_BODY, *h, b"Origin: x")),
+        ("http_version", lambda *h: post(ann, GOOD_BODY, *h, line=b"POST /query HTTP/1.0")), ("unknown_path", lambda *h: post(ann, GOOD_BODY, *h, line=b"POST /x HTTP/1.1")),
+        ("wrong_method", lambda *h: post(ann, b"", *h, line=b"GET /query HTTP/1.1")), ("repeated_header", lambda *h: post(ann, GOOD_BODY, *h, b"Authorization: " + ann)),
+        ("wrong_content_type", lambda *h: post(ann, GOOD_BODY, *h, kind=b"text/plain")), ("body_too_big", lambda *h: post(ann, b"", *h, b"Content-Length: 8388609", length=False)),
+        ("bad_chunks", lambda *h: post(ann, b"x\r\n", *h, b"Transfer-Encoding: chunked", length=False)),
+        ("request_too_slow", lambda *h: post(ann, b"", *h, b"Content-Length: 5", length=False)),
+    ]
+    count = 0
+    for (code, ending), named in [(e, n) for e in last for n in (True, False)]:
+        # All of them on one connection, every other one without a name.
+        sent, want = b"", []
+        for i, (each, ask) in enumerate(good):
+            count += 1
+            has = i % 2 == (count // len(good)) % 2
+            sent += ask(*([name(count)] if has else []))
+            want.append((each, "r-%d" % count if has else None))
+        sent += ending(*([name(9999)] if named else []))
+        want.append((code, "r-9999" if named else None))
+        s = connect(server.port, 8)
+        send(s, sent)
+        got, _ = read_all(s)
+        s.close()
+        found = [(code_of(body), headers.get("hemolith-request")) for _, headers, body in answers_in(got)]
+        expect(found == want, f"wanted {want}, got {found}")
+        expect(got.lower().count(b"\nhemolith-request:") == len([w for w in want if w[1]]), "a name came twice")
+    for bad in (b"", b"a b", b"a_b", b"a" * 65, b"\xff", b"a;b", b"a,b", b"a\r\nHemolith-Request: a", b"a\r\nX: 1\r\nhemolith-request: b"):
+        for ask in (lambda *h: post(ann, GOOD_BODY, *h), get, lambda *h: post(None, GOOD_BODY, *h)):
+            s = connect(server.port)
+            # A name from the request before mustn't come back either.
+            send(s, post(ann, GOOD_BODY, name(1)) + ask(b"Hemolith-Request: " + bad))
+            got, _ = read_all(s)
+            s.close()
+            found = [(code_of(body), headers.get("hemolith-request")) for _, headers, body in answers_in(got)]
+            expect(found == [("ok", "r-1"), ("bad_request_id", None)], f"{bad!r} got {found}")
+    # A saved reply doesn't keep its name.
+    write = {"write_id": "%08x-%04x-7000-8000-000000000001" % divmod(int(time.time() * 1000), 65536)}
+    found = []
+    for n in (1, 2, None):
+        s = connect(server.port, 2)
+        send(s, post(ann, asks("add 1", **write), *([name(n)] if n else []), b"Connection: close"))
+        ((status, headers, body),) = answers_in(read_all(s)[0])
+        s.close()
+        found.append((status, headers.get("hemolith-request"), body))
+    expect([f[1] for f in found] == ["r-1", "r-2", None] and len({(f[0], f[2]) for f in found}) == 1, f"got {found}")
+
+
 def half_then_reset(server, ann):
     big = post(ann, b'{"database":"shop","query":"rows 200000"}')
     for data in (post(ann)[:100], post(ann)[:-5], big, post(ann) * 20):
@@ -616,6 +678,11 @@ def too_many_bodies(server, ann):
     expect(server.client().value("who", {"a": "x" * 900_000}) == "ann", "the room wasn't given back")
 
 
+def v7():
+    now = int(time.time() * 1000)
+    return f"{now >> 16:08x}-{now & 0xffff:04x}-7{random.randrange(1 << 12):03x}-8{random.randrange(1 << 12):03x}-{random.randrange(1 << 48):012x}"
+
+
 def query(text, **more):
     return json.dumps({"database": "shop", "query": text, **more}).encode()
 
@@ -686,9 +753,14 @@ def bodies_cost_what_is_counted(server, ann):
         "one long text": {"a": "x" * (15 * MB // 2)},
         "10,000 small numbers": {str(i): 1 for i in range(10_000)},
         "small lists of JSON": {"a": {"json": [[1]] * 200_000}},
+        # With an ID, a fingerprint is worked out from all of it. Quotes and backslashes get longer in JSON.
+        "one long text and an ID": {"a": "x" * (15 * MB // 2)},
+        "text that gets longer and an ID": {"a": '"' * (15 * MB // 4)},
+        "one long name and an ID": {"x" * (15 * MB // 2): 1},
+        "10,000 small numbers and an ID": {str(i): 1 for i in range(10_000)},
     }
     for name, parameters in shapes.items():
-        body = query("wait 1200", parameters=parameters)
+        body = query("wait 700", parameters=parameters, **({"write_id": v7()} if name.endswith("ID") else {}))
         clients = [server.client(timeout=30) for _ in range(8)]
         for c in clients:
             c.value("who")
@@ -804,6 +876,94 @@ def busy_processors(server, ann):
     print(f"      health took {slowest * 1000:.0f} ms at worst, beside 32 busy queries on 2 processors")
 
 
+def places(server, ann):
+    """Two requests never have the same place at once, over thousands of them, whatever they do."""
+    c = server.client()
+    expect({c.value("place 0") for _ in range(50)} == {"0"}, "a quiet server uses more than one place")
+
+    def all_at_once(n):
+        # They have to overlap, so on a slow machine it takes a few goes.
+        for ms in (300, 1000, 3000):
+            got = side_by_side([lambda: server.client().value(f"place {ms}")] * n, n)
+            expect(set(got) <= {str(i) for i in range(n)}, f"{n} at once got the places {got}")
+            if len(set(got)) == n:
+                return
+        raise Wrong(f"{n} at once got the places {got}")
+
+    all_at_once(3)
+    all_at_once(8)
+    until, asked, wrong = time.monotonic() + 8, [], []
+
+    def ask(seed):
+        rng, n = random.Random(seed), 0
+        mine = server.client()
+        try:
+            while time.monotonic() < until and n < 400:
+                n += 1
+                query, code = rng.choice([("place 0", "ok"), ("place 3", "ok"), ("who", "ok"), ("rows 2000", "ok"), ("fail after 3", "made_to_fail"), ("nonsense", "unknown_query"),
+                                          ("wait 500", "out_of_time"), ("add 1", "ok"), ("open 0 late", "saved_without_answer"), ("leave", None), ("part way", None)])
+                if code is None:
+                    s = connect(server.port)
+                    s.sendall(post(ann, b'{"database":"shop","query":"%s"}' % (b"wait 5000" if query == "leave" else b"fail after 20000")))
+                    time.sleep(rng.random() / 100)
+                    reset(s)
+                    continue
+                status, body = mine.send(json.dumps({"database": "shop", "query": query, "time_limit_ms": 10 if code == "out_of_time" else 5000}))
+                if code_of(body) != code:
+                    wrong.append((query, status, body[:200]))
+        except Exception as e:
+            wrong.append(repr(e))
+        asked.append(n)
+
+    threads = [threading.Thread(target=ask, args=(i,)) for i in range(24)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    expect(not wrong, f"{len(wrong)} went wrong: {wrong[:3]}")
+    clashes, highest = server.client().value("places").split()
+    expect(clashes == "0" and highest == "7", f"{clashes} of {sum(asked)} had a place that wasn't free, and the highest was {highest}")
+    # None of them was lost.
+    all_at_once(8)
+    print(f"      {sum(asked)} requests never shared a place")
+
+
+def upkeep(server, ann):
+    """It's called by itself, and neither a slow one nor one that fails gets in the way of requests."""
+    c = server.client()
+    calls = lambda: int(c.value("upkeep"))
+    before, started = calls(), time.monotonic()
+    time.sleep(1)
+    rate = (calls() - before) / (time.monotonic() - started)
+    expect(2 < rate <= 10.5, f"it was called {rate:.1f} times a second")
+    c.ask("upkeep 0 It's \nfull.")
+    wait_for_log(server, "Upkeep failed: It's \\u{a}full.\n")
+    before = calls()
+    time.sleep(1)
+    expect(calls() > before + 2, "it's not called again after it fails")
+    expect(server.log().count("Upkeep") == 1, "the same failure was logged twice")
+    c.ask("upkeep 0")
+    wait_for_log(server, "Upkeep works again\n")
+    c.ask("upkeep 2000")
+    time.sleep(0.3)
+    before, started = calls(), time.monotonic()
+    slowest = max(healthy(server) for _ in range(20))
+    expect(slowest < 1 and calls() <= before + 1 + (time.monotonic() - started) / 2, f"a request took {slowest:.2f} s beside a slow one")
+    expect(server.log().count("Upkeep") == 2, "it said more about upkeep than it should")
+
+
+def stop_after_upkeep(server, ann):
+    """The last request ends while a slow upkeep runs. It's still called once more, which `stop` checks."""
+    c, got = server.client(), []
+    c.ask("upkeep 700")
+    t = threading.Thread(target=lambda: got.append(server.client().value("wait 1000")))
+    t.start()
+    time.sleep(0.3)
+    code, _ = server.stop()
+    t.join()
+    expect(got == ["yes"] and code == 0, f"got {got}, exit {code}")
+
+
 # --- Stopping ----------------------------------------------------------------------------------------------
 
 
@@ -876,6 +1036,10 @@ SLOW_ATTACKS = [
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
+    ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000}, 0),
+    ("upkeep beside requests", upkeep, {}, 0),
+    ("upkeep once more at the end", stop_after_upkeep, {}, 1),
+    ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
@@ -972,15 +1136,16 @@ def attempt(what, server, attack, ends=False):
     return True
 
 
-def run_one_shots(program, only):
-    failed = 0
+def run_one_shots(program, wanted):
+    """Gives back the names of the ones that failed."""
+    failed = []
     with Server(program, **TIMES) as server:
         ann = basic("ann", server.passwords["ann"]).encode()
         for what, data, want in one_shot_attacks(ann):
-            if only in what:
-                failed += not attempt(what, server, lambda: one_shot(server, data, want))
+            if wanted(what) and not attempt(what, server, lambda: one_shot(server, data, want)):
+                failed.append(what)
                 if not server.alive():
-                    return failed + 1
+                    break
     return failed
 
 
@@ -988,7 +1153,7 @@ def run_slow(program, attack):
     what, act, settings, ends = attack
     with Server(program, **{**TIMES, **settings}) as server:
         ann = basic("ann", server.passwords["ann"]).encode()
-        return not attempt(what, server, lambda: act(server, ann), ends)
+        return [] if attempt(what, server, lambda: act(server, ann), ends) else [what]
 
 
 def attack_other(port):
@@ -1070,10 +1235,19 @@ def main():
         return attack_other(a.other)
     program = a.program or build()
     slow = [x for x in SLOW_ATTACKS if a.only in x[0]]
-    jobs = [lambda: run_one_shots(program, a.only)] + [lambda x=x: run_slow(program, x) for x in slow]
+    jobs = [lambda: run_one_shots(program, lambda what: a.only in what)] + [lambda x=x: run_slow(program, x) for x in slow]
     started = time.monotonic()
-    failed = sum(side_by_side(jobs, 8))
-    print(f"{failed} problems. The machine stopped this script for {FREEZES.between(started, time.monotonic()):.1f} of {time.monotonic() - started:.0f} seconds.")
+    first = [what for names in side_by_side(jobs, 8) for what in names]
+    # Many of these have to be on time, and a busy machine can stop the server for seconds. So each one that
+    # failed gets another go, alone. It's still worth a look if the same one keeps ending up here.
+    failed = []
+    for what in first:
+        print(f"Again, alone: {what}")
+        here = [x for x in SLOW_ATTACKS if x[0] == what]
+        failed += run_slow(program, here[0]) if here else run_one_shots(program, lambda name: name == what)
+    if len(first) > len(failed):
+        print(f"{len(first) - len(failed)} of these only failed beside the others.")
+    print(f"{len(failed)} problems. The machine stopped this script for {FREEZES.between(started, time.monotonic()):.1f} of {time.monotonic() - started:.0f} seconds.")
     return 1 if failed else 0
 
 

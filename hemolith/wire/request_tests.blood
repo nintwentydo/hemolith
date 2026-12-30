@@ -12,19 +12,20 @@ priv fn given(json: str) -> Given fails { Error } {
 
 test "a whole request" {
     let r = read_request(r#"{"database": "shop", "query": "select number from Shipment where cost > $cost",
-        "parameters": {"cost": 500, "\u006eame": "A\u0000B"}, "write_id": "019B7E00-0000-7000-8000-000000000001", "time_limit_ms": 5000, "row_limit": 1000, "transaction": "t"}"#)?
+        "parameters": {"cost": 500, "\u006eame": "A\u0000B"}, "write_id": "019B7E00-0000-7000-8000-000000000001", "time_limit_ms": 5000, "row_limit": 1000, "read_only": true, "transaction": "t"}"#)?
     assert r.database == "shop"
     assert r.query == "select number from Shipment where cost > $$cost"
     assert r.parameters.len() == 2
     assert r.parameters[0].name == "cost" && r.parameters[0].value is .Value(.Int(500))
     assert r.parameters[1].name == "name" && r.parameters[1].value is .Plain(t) && t == "A\u{0}B"
     assert r.write_id == .Some(hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000001")?) && r.transaction == .Some("t")
-    assert r.time_limit_ms == .Some(5000) && r.row_limit == .Some(1000)
+    assert r.time_limit_ms == .Some(5000) && r.row_limit == .Some(1000) && r.read_only
 }
 
 test "only a database and a query are needed" {
     let r = read_request(r#"{"query":"","database":""}"#)?
-    assert r.parameters.is_empty() && r.write_id.is_none() && r.time_limit_ms.is_none() && r.row_limit.is_none() && r.transaction.is_none()
+    assert r.parameters.is_empty() && r.write_id.is_none() && r.time_limit_ms.is_none() && r.row_limit.is_none() && !r.read_only && r.transaction.is_none()
+    assert !read_request(r#"{"database":"d","query":"q","read_only":false}"#)?.read_only
 }
 
 test "a request that isn't right is refused, and says why" {
@@ -52,6 +53,10 @@ test "a request that isn't right is refused, and says why" {
         (r#"{"database":"d","query":"q","time_limit_ms":0}"#, "bad_request_field", "above 0"),
         (r#"{"database":"d","query":"q","time_limit_ms":-1}"#, "bad_request_field", "above 0"),
         (r#"{"database":"d","query":"q","row_limit":1.5}"#, "bad_request_field", "above 0"),
+        (r#"{"database":"d","query":"q","read_only":"true"}"#, "bad_request_field", "true or false"),
+        (r#"{"database":"d","query":"q","read_only":1}"#, "bad_request_field", "true or false"),
+        (r#"{"database":"d","query":"q","read_only":null}"#, "bad_request_field", "true or false"),
+        (r#"{"database":"d","query":"q","read_only":false,"read_only":true}"#, "repeated_request_field", "twice"),
         (r#"{"database":"d","query":"q","row_limit":"1"}"#, "bad_request_field", "above 0"),
         (r#"{"database":"d","query":"q","row_limit":9223372036854775808}"#, "bad_request_field", "above 0"),
         (r#"{"database":"d","query":"q","parameters":[]}"#, "bad_request_field", "an object"),
@@ -214,6 +219,7 @@ priv fn make_request(mut p: Picker) -> Request {
         write_id: if below(mut p, 2) == 0 { .None } else { .Some(std.Uuid { hi: 0x019b_7e00_0000_7000 + below(mut p, 4096), lo: 0x8000_0000_0000_0000 + below(mut p, 1_000_000) }) },
         time_limit_ms: if below(mut p, 2) == 0 { .None } else { .Some(below(mut p, 1000) + 1) },
         row_limit: if below(mut p, 2) == 0 { .None } else { .Some(std.i64.MAX.to_u64() - below(mut p, 3)) },
+        read_only: below(mut p, 3) == 0,
         transaction: if below(mut p, 4) > 0 { .None } else { .Some("t") },
     }
 }
@@ -228,7 +234,7 @@ test "random requests come back the same" (seed: u64) {
         let back = read_request(out.view_of()) catch { e => { std.test.fail_msg("$e in ${std.text.from_utf8_lossy(out.view_of())}"); return } }
         assert back.database == r.database && back.query == r.query
         assert back.write_id == r.write_id && back.transaction == r.transaction
-        assert back.time_limit_ms == r.time_limit_ms && back.row_limit == r.row_limit
+        assert back.time_limit_ms == r.time_limit_ms && back.row_limit == r.row_limit && back.read_only == r.read_only
         assert back.parameters.len() == r.parameters.len()
         for i in 0..r.parameters.len() {
             assert back.parameters[i].name == r.parameters[i].name
@@ -243,7 +249,7 @@ priv fn sent_again(mut p: Picker, r: Request) -> Request {
     for g in r.parameters { parameters.insert(below(mut p, parameters.len() + 1), Parameter { name: g.name.clone(), value: g.value.clone() }) ?? () }
     Request {
         database: r.database.clone(), query: r.query.clone(), parameters, write_id: .Some(std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 + below(mut p, 1_000_000) }),
-        time_limit_ms: .Some(below(mut p, 1000) + 1), row_limit: r.row_limit, transaction: r.transaction.clone(),
+        time_limit_ms: .Some(below(mut p, 1000) + 1), row_limit: r.row_limit, read_only: r.read_only, transaction: r.transaction.clone(),
     }
 }
 
@@ -275,6 +281,9 @@ test "a fingerprint stays the same when a write is sent again, and changes with 
         assert other.fingerprint(before)? != print
         let other = sent_again(mut p, r)
         other.row_limit = if r.row_limit.is_none() { .Some(1) } else { .None }
+        assert other.fingerprint(before)? != print
+        let other = sent_again(mut p, r)
+        other.read_only = !r.read_only
         assert other.fingerprint(before)? != print
         let other = sent_again(mut p, r)
         other.parameters.push(Parameter { name: "one more", value: .Plain("") })

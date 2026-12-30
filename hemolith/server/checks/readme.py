@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Checks that everything hemolith/wire/README.md tells people who write clients is true.
+
+  - every curl example is run, and has to print exactly the answer that follows it
+  - every request on its own is sent, and has to work
+  - every row of the table of types is sent as a parameter, and has to come back as it says
+  - the table of codes has to have exactly the codes and statuses that are in the source
+
+Usage: readme.py [--program STAND_IN]
+"""
+
+import argparse
+import json
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from client import Server, build
+
+HEMOLITH = Path(__file__).resolve().parents[2]
+STATUS = {"BadRequest": 400, "NotAllowed": 403, "NotFound": 404, "Conflict": 409, "Limit": 422, "Busy": 503, "Broken": 503, "Full": 507}
+# Only the log has this one, because the client has gone.
+NEVER_SENT = {"client_left"}
+# What reading a parameter can say, out of the codes in hemolith.value.
+FROM_VALUES = {"wrong_type", "bad_text", "overflow", "underflow", "inexact", "out_of_range", "no_time_zone", "too_long", "json_too_deep", "bad_json", "bad_utf8"}
+
+problems = 0
+
+
+def check(is_right, what):
+    global problems
+    if not is_right:
+        problems += 1
+        print(f"PROBLEM  {what}")
+
+
+def as_written(text):
+    """JSON where the order of the fields counts, and a number keeps its digits and isn't the same as text."""
+    number = lambda digits: ("number", digits)
+    return json.loads(text, object_pairs_hook=lambda pairs: ("object", pairs), parse_float=number, parse_int=number)
+
+
+def rows_under(text, heading):
+    """The cells of the first table under a heading."""
+    part = text.split(f"\n{heading}\n", 1)[1]
+    table = re.search(r"(?:^\|.*\n)+", part, re.M)[0]
+    return [[cell.strip() for cell in line.strip("|\n ").split("|")] for line in table.splitlines()[2:]]
+
+
+def codes_in_source():
+    """Each status and code, the codes that always have maybe_done, and the ones that go away by waiting."""
+    found, maybe_done, soon = set(), set(), {"head_too_slow", "request_too_slow"}
+    for path in [*HEMOLITH.glob("wire/*.blood"), *HEMOLITH.glob("server/*.blood")]:
+        if path.name.endswith("_tests.blood") or path.name == "setup.blood":
+            continue
+        text = path.read_text()
+        for status, kind, code in re.findall(r'\brefus(?:e|al)\((\d+), \.(\w+), "(\w+)"', text):
+            found.add((int(status), code))
+            if kind == "Busy":
+                soon.add(code)
+        for kind, code in re.findall(r'Error\.new\(\.(\w+), "(\w+)"', text):
+            found.add((STATUS[kind], code))
+            if kind == "Busy":
+                soon.add(code)
+        maybe_done |= set(re.findall(r'Error\.new\(\.\w+, "(\w+)",(?:(?!Error\.new).)*?\)\.with_maybe_done\(\)', text, re.S))
+        for code in re.findall(r'\bbusy\("(\w+)"', text):
+            found.add((503, code))
+            soon.add(code)
+        if path.parent.name == "wire":
+            for code in re.findall(r'\brefuse\("(\w+)"', text) + re.findall(r'=> \("(\w+)", "The request', text):
+                found.add((400, code))
+    # Nobody knowing what happened is a 500, apart from the one refusal that's about an earlier try.
+    found = {(500 if code in maybe_done and code != "write_id_too_old" else status, code) for status, code in found if code not in NEVER_SENT}
+    return found, maybe_done, soon
+
+
+def check_codes(text):
+    now = {(int(status), code.strip("`")): again for status, code, _, again in rows_under(text, "## Error codes")}
+    source, maybe_done, soon = codes_in_source()
+    source |= {(400, code) for code in FROM_VALUES}
+    value_codes = set(re.findall(r'=> "(\w+)",', (HEMOLITH / "value/error.blood").read_text()))
+    check(FROM_VALUES <= value_codes, f"hemolith.value has no {FROM_VALUES - value_codes}")
+    check(source - set(now) == set(), f"the README leaves out {sorted(source - set(now))}")
+    check(set(now) - source == set(), f"nothing sends {sorted(set(now) - source)}")
+    for (status, code), again in now.items():
+        check(again in ("soon", "fix it", "look first"), f"{code} says '{again}'")
+        # Only waiting helps with these, and nothing happened.
+        check((again == "soon") == (code in soon), f"{code} is a {status} and says '{again}'")
+        check((status == 500) == (code in maybe_done and code != "write_id_too_old"), f"{code} is a {status}")
+        # A mark that's always there, and the one refusal that's about another write.
+        check((again == "look first") == (code in maybe_done or code == "write_id_reused"), f"{code} says '{again}', and {'has' if code in maybe_done else 'never has'} maybe_done")
+    print(f"      {len(now)} codes in the README, {len(source)} in the source")
+
+
+def check_examples(text, server):
+    blocks = re.findall(r"^```(\w+)\n(.*?)^```$", text, re.M | re.S)
+    ran = 0
+    for i, (kind, body) in enumerate(blocks):
+        if kind == "sh":
+            for name in server.names:
+                sent = name.replace("%", "%25").replace(":", "%3A")
+                body = body.replace(f"'{sent}:PASSWORD'", f"'{sent}:{server.passwords[name]}'")
+            check("PASSWORD" not in body and ":7654/" in body, f"this example has a user or port I don't know:\n{body}")
+            said = subprocess.run(["bash", "-c", body.replace("curl ", "curl -sS ").replace(":7654/", f":{server.port}/")], capture_output=True, text=True, timeout=10).stdout
+            check(blocks[i + 1][0] == "json", "an example has no answer after it")
+            check(said == blocks[i + 1][1].strip(), f"this example:\n{body}said:\n{said}")
+            ran += 1
+        elif kind == "json" and '"query"' in body:
+            now = int(time.time() * 1000)
+            status, answer = server.client().send(body.replace("WRITE_ID", f"{now >> 16:08x}-{now & 0xffff:04x}-7000-8000-000000000001"))
+            check(status == 200 and answer.endswith(b'"complete":true}'), f"this request got {status} {answer[:300]}:\n{body}")
+            ran += 1
+        else:
+            check(kind == "json" and i > 0 and blocks[i - 1][0] == "sh", f"nothing checks this:\n{body}")
+    print(f"      {ran} examples ran")
+
+
+def check_types(text, server):
+    client, sent = server.client(), 0
+    seen = set()
+    for name, answer, parameters in rows_under(text, "## Values"):
+        for parameter in re.findall(r"`([^`]+)`", parameters):
+            status, body = client.send('{"database":"shop","query":"echo","parameters":{"v":%s}}' % parameter)
+            want = '{"columns":[{"name":"v","type":"%s"}],"rows":[[%s]],"changed":0,"complete":true}' % (name.strip("`"), answer.strip("`"))
+            check(status == 200 and as_written(body) == as_written(want), f"{parameter} came back as {status} {body.decode()}")
+            seen.add(name.strip("`"))
+            sent += 1
+    source = (HEMOLITH / "wire/types.blood").read_text().split("pub fn ColumnType.name", 1)[1].split("\n}\n", 1)[0]
+    known = set(re.findall(r'=> "(\w+)",', source))
+    check(seen == known, f"the README's types and the source's differ by {seen ^ known}")
+    print(f"      {sent} parameters sent, of {len(seen)} types")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--program")
+    a = parser.parse_args()
+    signal.alarm(60)
+    text = (HEMOLITH / "wire/README.md").read_text()
+    check_codes(text)
+    with Server(a.program or build(), ("ann", "sales:east")) as server:
+        check_examples(text, server)
+        check_types(text, server)
+    print(f"{problems} problems")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

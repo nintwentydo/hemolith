@@ -5,7 +5,9 @@ priv fn asked(request: [u8], settings: Settings) -> str {
     let scan: u64 = 0
     match http.next_head(request, mut scan, http.ConnLimits { max_head: 16_384, max_headers: 64, max_body: 1_000_000 }) {
         .Whole { head, .. } => {
-            let checked = try check_head(request, head, settings)
+            let h = read_headers(piece(request, head.headers))
+            if (try request_id(h)) is .Err(r) { return r.error.code.clone() }
+            let checked = try check_head(request, head, h, settings)
             match checked {
                 .Ok(.Health { .. }) => "health",
                 .Ok(.Query { name, password, .. }) => "$name/$password",
@@ -83,6 +85,26 @@ test "a header that decides something can't be there twice" {
     assert asked(query("${good}X-Other: 1\r\nX-Other: 2\r\n"), s) == "ann/p"
 }
 
+/// The name for a request in these header lines, or `refused!`.
+priv fn id_in(lines: [u8]) -> str {
+    let id = try request_id(read_headers(lines))
+    match move id { .Ok(x) => x, .Err(r) => if r.error.code == "bad_request_id" { "refused!" } else { r.error.code.clone() } }
+}
+
+test "what a client calls its request is only taken if it's safe to send back" {
+    let longest = std.text.repeat("a", MAX_REQUEST_ID_BYTES)
+    for (sent, want) in [("a", "a"), ("019b7e00-0000-7000-8000-000000000001", "019b7e00-0000-7000-8000-000000000001"), ("  Z9  ", "Z9"), ("-", "-"), (longest.clone(), longest.clone())] {
+        assert id_in("Host: x\r\nhemolith-request: $sent\r\n") == want
+    }
+    assert id_in("Host: x\r\n") == ""
+    for bad in ["", " ", "a b", "a_b", "a.b", "a\tb", "a:b", "é", "\u{0}", "a\"", "${longest}a"] { assert id_in("Hemolith-Request: $bad\r\n") == "refused!" }
+    // Two are refused even if they're the same, and even after another header that's there twice.
+    assert id_in("Hemolith-Request: a\r\nHemolith-Request: a\r\n") == "refused!"
+    assert id_in("Host: x\r\nHost: x\r\nHemolith-Request: a\r\nHEMOLITH-REQUEST: a\r\n") == "refused!"
+    assert id_in("Hemolith-Request: a\r\nHemolith-Request: a\r\nHost: x\r\nHost: x\r\n") == "refused!"
+    assert id_in("Host: x\r\nHost: x\r\nHemolith-Request: a\r\n") == "a"
+}
+
 /// Random numbers that are the same on every run.
 priv fn next(mut state: u64, below: u64) -> u64 {
     state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
@@ -103,7 +125,8 @@ test "no head can trap the checks" (seed: u64) {
         }
         if asked(bad.view_of(), s) != "more" { whole += 1 }
         // The same bytes as header lines, without the parser in front.
-        let _ = try read_headers(bad.view_of())
+        let id = try request_id(read_headers(bad.view_of()))
+        if id is .Ok(x) { assert x.is_empty() || is_request_id(x) }
         let _ = host_allowed(bad.view_of(), s.host_names)
         let _ = try read_login(bad.view_of())
         let _ = is_json(bad.view_of())

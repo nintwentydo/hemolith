@@ -4,7 +4,8 @@
 //
 // - **New:** write the answer, then `finish_to_save`, and save those bytes in the same step as the work.
 //   If that fails, give the error as usual. It takes the place of the finished answer.
-// - **Refused:** save `Error.to_saved` and give the error.
+// - **Refused:** save `Error.to_saved`, then `send_again` with the same bytes. Never give the error itself.
+//   It would go out without `settled`, and so differ from every reply after it.
 // - **Seen before:** `send_again` with the saved bytes, and return as if it had worked. It can also take
 //   the place of an answer or a refusal that was on its way.
 namespace hemolith.wire
@@ -28,10 +29,18 @@ pub fn AnswerWriter.finish_to_save(mut w: AnswerWriter) -> Vec<u8> fails { Error
 
 /// An error in the form it's saved in, with its kind, so that it gets the same HTTP status again. It
 /// fails with `reply_too_big` if the error is over [[MAX_SAVED_BYTES]].
+///
+/// **This is what makes an error [[Error.settled]].** Once a refusal is saved, every copy of that write gets it,
+/// so the write can never happen. An error with `maybe_done` never is, and neither are the ones about the ID
+/// itself: with those, the write that first came with the ID can still have happened.
 pub fn Error.to_saved(e: Error) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
-    push_error(mut out, e)
+    push_error(mut out, Error { says: says(!is_about_the_id(e.code), e.maybe_done()), ..e.clone() })
     to_saved(kind_number(e.kind), 0, out.view_of())?
+}
+
+priv fn is_about_the_id(code: str) -> bool {
+    code == "bad_write_id" || code == "write_id_too_new" || code == "write_id_too_old" || code == "write_id_reused"
 }
 
 /// Puts a saved reply in place of everything the answer holds, finished or not. Afterwards the answer has
@@ -46,7 +55,7 @@ pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error }
     if kind is .Some(kind) {
         let answer = try read_answer(reply)
         match answer {
-            .Err(.Refused(e)) => refusal = .Some(Refusal { kind, code: e.code.clone() }),
+            .Err(.Refused(e)) => refusal = .Some(Refusal { kind, ..e.refusal() }),
             _ => fail damaged(),
         }
     }
@@ -94,11 +103,11 @@ priv fn read_saved(saved: [u8]) -> (Option<Error.Kind>, u64) fails { Damaged } {
     fail Damaged {}
 }
 
-priv const KINDS: [Error.Kind; 8] = [.BadRequest, .NotAllowed, .NotFound, .Conflict, .Limit, .Busy, .Broken, .NotSent]
+priv const KINDS: [Error.Kind; 9] = [.BadRequest, .NotAllowed, .NotFound, .Conflict, .Limit, .Busy, .Broken, .NotSent, .Full]
 
 /// These numbers are on disk, so they never change. 0 is an answer that worked.
 priv fn kind_number(kind: Error.Kind) -> u8 {
-    match kind { .BadRequest => 1, .NotAllowed => 2, .NotFound => 3, .Conflict => 4, .Limit => 5, .Busy => 6, .Broken => 7, .NotSent => 8 }
+    match kind { .BadRequest => 1, .NotAllowed => 2, .NotFound => 3, .Conflict => 4, .Limit => 5, .Busy => 6, .Broken => 7, .NotSent => 8, .Full => 9 }
 }
 
 /// The answer to a write that has an ID is too long to save, so the write can't happen.
@@ -109,5 +118,5 @@ pub fn reply_too_big() -> Error {
 
 priv fn damaged() -> Error {
     Error.new(.Broken, "damaged_reply",
-        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id.")
+        "This write came before, but its saved reply is damaged, so Hemolith can't say how it went. Look at the data before you send it again with a new write_id.").with_maybe_done()
 }

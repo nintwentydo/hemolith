@@ -38,6 +38,10 @@ def answers(words):
     return ("answers.py", words)
 
 
+def rights(words):
+    return ("rights.py", words)
+
+
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
 MISTAKES = [
     # 1. A client can cause a trap or a hang
@@ -89,6 +93,14 @@ MISTAKES = [
      "    c.tx.clear()\n    end\n", "    end\n", attack("two at once")),
     ("the end of one request is left for the next", S + "connection.blood",
      "    c.rx.consume(length)\n", "", attack("two at once")),
+    ("the name of one request is left for the next", S + "connection.blood",
+     "    c.id = \"\"\n", "", attack("named requests")),
+    ("a bad name for a request is sent back", S + "head.blood",
+     "    if twice || !is_request_id(id) {", "    if twice || (false && !is_request_id(id)) {", BLOOD_SERVER),
+    ("a request can have two names", S + "head.blood",
+     "    if twice || !is_request_id(id) {", "    if (false && twice) || !is_request_id(id) {", attack("named requests")),
+    ("a refusal before the login has no name", S + "connection.blood",
+     ("    c.id = move id\n", "Ok(asked) => asked, .Err(r) => fail .Refused(r) }\n"), ("", "Ok(asked) => asked, .Err(r) => fail .Refused(r) }\n    c.id = move id\n"), attack("named requests")),
     # 5. A request runs without a valid login
     ("a second login is let through", S + "head.blood",
      "if before is .Some(_) { fail", "if false && before is .Some(_) { fail", BLOOD_SERVER),
@@ -129,6 +141,32 @@ MISTAKES = [
      "    if found != checksum(", "    if false && found != checksum(", BLOOD_WIRE),
     ("any UUID will do for a write", W + "request.blood",
      "    if !hemolith.value.is_v7(id) { fail bad_write_id() }\n    id\n", "    id\n", BLOOD_WIRE),
+    # What an error says about a write
+    ("both marks can be true", W + "error.blood",
+     "    if maybe_done { .NobodyKnows } else if settled { .ItNeverWillHappen }", "    if settled { .ItNeverWillHappen } else if maybe_done { .NobodyKnows }", BLOOD_WIRE),
+    ("a missing mark is taken to mean that nothing happened", W + "error.blood",
+     "maybe_done ?? true)", "maybe_done ?? false)", BLOOD_WIRE),
+    ("a reused ID settles the write", W + "reply.blood",
+     " || code == \"write_id_reused\"\n", "\n", BLOOD_WIRE),
+    ("a saved refusal isn't settled", W + "reply.blood",
+     "says(!is_about_the_id(e.code), e.maybe_done())", "says(false, e.maybe_done())", answers("writes sent again")),
+    ("the first reply differs from the next", S + "stand_in/stand_in.blood",
+     "        answer.send_again(saved.view_of())?\n        return\n", "        fail e.clone()\n", answers("writes sent again")),
+    ("a damaged reply reads as if nothing happened", W + "reply.blood",
+     "with a new write_id.\").with_maybe_done()", "with a new write_id.\")", answers("writes sent again")),
+    ("a late success turns into running out of time", S + "run.blood",
+     "        .Ok(_) => if !answer", "        .Ok(_) => if std.sys.Clock.now() >= s.deadline { answer.finish_with_error(out_of_time()) } else if !answer", answers("saving slowly")),
+    ("a full disk is a 500", S + "reply.blood", "        .Full => 507,", "        .Full => 500,", answers("saving slowly")),
+    ("a mistake that changed nothing is a 500", S + "reply.blood",
+     "        .Busy | .Broken | .NotSent => 503,", "        .Busy => 503,\n        .Broken | .NotSent => 500,", answers("saving slowly")),
+    ("the server's own reason to stop hides that nobody knows", S + "run.blood",
+     "        .Err(e) => answer.finish_with_error(e),", "        .Err(e) => answer.finish_with_error(s.over.clone() ?? e),", answers("saving slowly")),
+    ("stopping turns a success into an error", S + "run.blood",
+     "        .Ok(_) => if !answer", "        .Ok(_) => if phase(shared) >= STOPPING { answer.finish_with_error(server_stopping()) } else if !answer", answers("saving slowly")),
+    ("an answer that was never whole reads as if nothing happened", W + "error.blood",
+     "Look at the data.\").with_maybe_done()", "Look at the data.\")", answers("saving slowly")),
+    ("every 503 says to try again", S + "run.blood",
+     "again = r.kind is .Busy }", "again = true }", answers("failures")),
     # Memory that requests share
     ("memory isn't given back after an error", S + "run.blood",
      "    give_back(mut room, shared)\n    match move ran {", "    if ran is .Ok(_) { give_back(mut room, shared) } else { room.reading = 0 }\n    match move ran {", attack("every way out gives memory back")),
@@ -152,6 +190,24 @@ MISTAKES = [
      "    if cost > s.small_reading_bytes {", "    if cost > 0 {", attack("more memory than there is")),
     ("a total can be too small for one request", S + "settings.blood",
      "std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST", "1, LARGEST", BLOOD_SERVER),
+    # A place for each request, and work beside them
+    ("every request has the same place", S + "run.blood",
+     "ready.work.place = room.place ?? 0", "ready.work.place = 0", attack("places are never shared")),
+    ("a place isn't given back", S + "room.blood",
+     "        give_place(shared.free.places, place)\n", "", attack("places are never shared")),
+    ("a place is given back before the request ends", S + "run.blood",
+     "    let s = Sending {", "    give_place(shared.free.places, ready.work.place)\n    let s = Sending {", attack("places are never shared")),
+    ("upkeep isn't called at the end", S + "upkeep.blood",
+     "        if last { return }\n        last = shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS))\n", "        if shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS)) { return }\n        if last { return }\n", attack("upkeep once more")),
+    ("upkeep ends before the last request", S + "server.blood",
+     ("        for t in move tasks { std.tasks.Task.join_ok(move t) }\n        shared.over.release(1)\n        std.tasks.Task.join_ok(move upkeep)\n",),
+     ("        shared.over.release(1)\n        std.tasks.Task.join_ok(move upkeep)\n        for t in move tasks { std.tasks.Task.join_ok(move t) }\n",), attack("stopping ends a long request")),
+    ("two threads call upkeep", S + "server.blood",
+     ("        let upkeep = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n", "        shared.over.release(1)\n"),
+     ("        let upkeep = fork { keep_up(shared) }\n        let second = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n        std.tasks.Task.join_ok(move second)\n", "        shared.over.release(2)\n"),
+     attack("upkeep once more")),
+    ("upkeep ends when it fails", S + "upkeep.blood",
+     "        if last { return }\n", "        if last || trouble.said.is_some() { return }\n", attack("upkeep beside requests")),
     # Stopping
     # Who may do what, looked at once
     ("a dropped table's permissions still count", A,
@@ -162,6 +218,45 @@ MISTAKES = [
      ".Table { database, table } if database == a.database =>", ".Table { table, .. } =>", BLOOD_ALLOWED),
     ("being able to change rows isn't being able to change anything", A,
      "let changes = ADD | CHANGE | DELETE | STRUCTURE", "let changes = STRUCTURE", BLOOD_ALLOWED),
+
+    # Whose write it is, and who may write
+    ("the login is left out of the fingerprint", S + "rights.blood",
+     "    before.push_u64_le(number)\n", "", rights("replies stay with their login")),
+    ("a login's name is in the fingerprint, and not its number", S + "connection.blood",
+     "take_write_id(mut request, login.number(), kind)", "take_write_id(mut request, std.bytes.load_u64_le(std.crypto.sha256(outcome.user.clone() ?? \"\"), 0), kind)", rights("a new user with an old name")),
+    ("the database is left out of the fingerprint", W + "request.blood",
+     "    std.json.push_str(mut out, r.database)\n", "    if r.write_id.is_none() { std.json.push_str(mut out, r.database) }\n", rights("replies stay with their login")),
+    ("the path is left out of the fingerprint", S + "rights.blood",
+     "    before.push_byte(match kind { .Query => 0, .Structure => 1 })\n", "", rights("replies stay with their login")),
+    ("the row limit is left out of the fingerprint", W + "request.blood",
+     "    push_limit(mut out, \"row_limit\", r.row_limit)?\n", "    if r.write_id.is_none() { push_limit(mut out, \"row_limit\", r.row_limit)? }\n", rights("replies stay with their login")),
+    ("read_only is left out of the fingerprint", W + "request.blood",
+     "    if r.read_only { out", "    if r.read_only && r.write_id.is_none() { out", rights("replies stay with their login")),
+    ("read_only is lost on the way", W + "request.blood",
+     "read_only: read_only ?? false,", "read_only: false,", answers("only reading")),
+    ("the order of the parameters changes the fingerprint", W + "request.blood",
+     "    let order = name_order(r.parameters)\n    let hash", "    let order: Vec<u64> = [i for i in 0..r.parameters.len()]\n    let hash", rights("replies stay with their login")),
+    ("a login that only reads can send a write with an ID", S + "rights.blood",
+     "if request.write_id.is_some() && !allowed.can_change_any() {", "if request.write_id.is_some() && false {", rights("readers save nothing")),
+    ("a login that can't change the structure can use /structure", S + "rights.blood",
+     "if kind == .Structure && !allowed.can_change_structure() {", "if kind == .Structure && false {", rights("readers save nothing")),
+    ("a dropped table still lets a login write", A,
+     "        if !is_table(table) { continue }\n", "", rights("readers save nothing")),
+    ("a hidden database gets a refusal of its own", S + "rights.blood",
+     "    if !usable { fail unknown_database(name, earlier) }\n", "    if !usable { fail refuse(403, .NotAllowed, \"missing_permission\", \"This login can't use '$name'.$earlier\") }\n", rights("hidden looks missing")),
+    ("a refusal doesn't say that an earlier try may have happened", S + "rights.blood",
+     "\" If this write was sent before, it may have happened then.\"", "\"\"", rights("readers save nothing")),
+    ("the server looks at the permissions again before it runs the request", S + "run.blood",
+     "    try Database.run(ready.work, mut answer)", "    if Database.allowed(ready.work.by, ready.work.request.database) is .Some(now) { ready.work.allowed = now }\n    try Database.run(ready.work, mut answer)",
+     rights("one look for one request")),
+    ("permissions are asked for again half way", S + "stand_in/stand_in.blood",
+     ("may_now(work, need)\n", "may_now(work: hemolith.server.Work, need: hemolith.access.Need) -> bool { work.allowed.may(need) }"),
+     ("may_now(work, need, kept)\n", "may_now(work: hemolith.server.Work, need: hemolith.access.Need, kept: std.sync.Shared<Kept>) -> bool {\n"
+      "    kept.with() { k => k.users.with() { mut users => users.allowed(work.by, need_database(need), { _: u32 => true }).may(need) } }\n}\n"
+      "priv fn need_database(need: hemolith.access.Need) -> u32 { match need { .Rows { database, .. } => database, .Structure { database } => database, .Export { database } => database } }"),
+     rights("one look for one request")),
+    ("a blocked delete doesn't say that there's more", W + "error.blood",
+     "value: .Bool(hidden_blockers) }", "value: .Bool(false) }", rights("a blocked delete")),
 
     ("stopping doesn't wait for requests", S + "server.blood",
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
@@ -215,9 +310,12 @@ def plant(base, number, mistake):
     try:
         path = folder / file
         code = path.read_text()
-        if code.count(old) != 1:
-            return f"this code is there {code.count(old)} times", []
-        path.write_text(code.replace(old, new))
+        # Some mistakes need more than one change, so those have a list of each.
+        for before, after in [(old, new)] if isinstance(old, str) else zip(old, new, strict=True):
+            if code.count(before) != 1:
+                return f"this code is there {code.count(before)} times: {before.strip()}", []
+            code = code.replace(before, after)
+        path.write_text(code)
         passed, noticed, trouble = check(folder, which)
         if trouble:
             return trouble, []
