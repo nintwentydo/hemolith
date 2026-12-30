@@ -179,8 +179,8 @@ test "a default changes type the way the saved rows do, and not as if it was wri
     let half = hemolith.value.Value.Decimal(hemolith.value.read_decimal("5.50")?)
     // Changing the type asks for the conversion, so a whole decimal can become an int.
     assert after_new_type(.Decimal(2), whole, .Int)? == "5"
-    assert after_new_type(.Decimal(2), half.clone(), .Int)? == "refused: bad_default"
-    assert after_new_type(.Decimal(2), half.clone(), .Decimal(1))? == "5.5"
+    assert after_new_type(.Decimal(2), half, .Int)? == "refused: bad_default"
+    assert after_new_type(.Decimal(2), half, .Decimal(1))? == "5.5"
     assert after_new_type(.Decimal(2), half, .Decimal(0))? == "refused: bad_default"
     // A saved int is refused if a float can't hold it, so its default is too.
     assert after_new_type(.Int, .Int(9007199254740992), .Float)? == "9007199254740992"
