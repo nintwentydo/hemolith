@@ -266,6 +266,42 @@ test "a tree that says it's empty too soon isn't thrown away" {
     }
 }
 
+test "a page that splits into a branch is refused if its keys don't belong there" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // The branch leads to a page for keys from 10 on, one from 20 on, and one from 30 on. The page that the new key goes to
+        // is full, and splits before the fourth of its five keys.
+        let cases: Vec<(u8, Vec<u8>, bool)> = [
+            (5, [11, 12, 13, 14], true),
+            (25, [21, 22, 23, 24], true),
+            // The key it splits at is after the next page's first, or the same as that.
+            (5, [11, 12, 25, 26], false),
+            (5, [11, 12, 20, 21], false),
+            // It's before the first key that the branch is about to have, or before the one that led here.
+            (5, [1, 2, 3, 4], false),
+            (25, [5, 6, 7, 8], false),
+        ]
+        for c in cases {
+            let run = Run.new()
+            for k in c.1 { run.push([k], Vec.filled<u8>(1900, k), false) }
+            let toy = Toy.new()
+            let full = toy.place(20, page_of(run, 0, 5))
+            let other = toy.place(21, leaf(5, [if c.0 == 5 { 20u8 } else { 10u8 }]))
+            let last = toy.place(22, leaf(5, [30u8]))
+            let top = toy.place(23, branch(1, 5, [(10u8, if c.0 == 5 { full } else { other }), (20u8, if c.0 == 5 { other } else { full }), (30u8, last)]))
+            toy.name_it(24, Root { at: top, level: 1, entries: 6 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            assert (try w.put(1, [c.0], Vec.filled<u8>(1900, 0))) == (if c.2 { .Ok(()) } else { .Err(damaged(23)) })
+            if !c.2 { continue }
+            let sealed = w.seal(mut toy.space)?
+            assert sealed.pages.len() == 4
+            toy.accept(move sealed)
+            no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+        }
+    }
+}
+
 test "emptying a tree that leads to the same page twice stops at once" {
     provide { std.sys.MemFs } {
         let file = no_file()?
