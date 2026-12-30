@@ -190,8 +190,9 @@ priv fn prefix(mut p: Parser, min: u8) -> Parsed fails { Stop } {
 }
 
 priv fn number(mut p: Parser, token: Token, start: u32, negative: bool) -> Parsed fails { Stop } {
-    let literal = number_literal(mut p, token, negative)?
-    add(mut p, .Literal(move literal), Span { start, end: token.end }, 1, WHOLE)?
+    let at = Span { start, end: token.end }
+    let literal = number_literal(mut p, token, at, negative)?
+    add(mut p, .Literal(move literal), at, 1, WHOLE)?
 }
 
 priv fn bracketed(mut p: Parser) -> Parsed fails { Stop } {

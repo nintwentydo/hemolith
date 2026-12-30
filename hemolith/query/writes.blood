@@ -2,7 +2,7 @@ namespace hemolith.query
 
 priv fn insert(mut p: Parser) -> Statement fails { Stop } {
     p.at += 1
-    need_word(mut p, .Into)?
+    if !eat_word(mut p, .Into) { fail insert_needs_into(mut p) }
     let table = name(mut p, "a table")?
     if !eat_word(mut p, .Set) { fail insert_needs_set(mut p, table) }
     let sets = assignments(mut p)?

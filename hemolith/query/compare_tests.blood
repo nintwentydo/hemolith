@@ -71,7 +71,7 @@ priv fn explained(code: Code) -> Option<str> {
 
 /// Why Hemolith reads some queries that the trial's grammar refuses. Any other reason is a mistake.
 priv fn only_hemolith(tree: str) -> Option<str> {
-    if tree.contains("(structure") { return .Some("the trial had no structure commands") }
+    if tree.starts_with("(table ") || tree.starts_with("(alter ") || tree.contains(" (table ") { return .Some("the trial had no structure commands") }
     if tree.contains("(now)") { return .Some("the trial had no now()") }
     // The trial always took `one` as the keyword. An exact update has the table's name after it.
     if tree.ascii_lower_str().contains("(update one ((") { return .Some("update one set x = 1 changes a table called one") }
@@ -132,6 +132,28 @@ test "compare: the trial's grammar" {
         assert wrong.is_empty()
         // Without these, an empty file or a parser that refuses everything would pass.
         assert same > 500 && both_refuse > 100 && made > 300
+    }
+}
+
+test "compare: structure commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let same: u64 = 0
+        let wrong: str = ""
+        for line in case_lines("structure.txt")? {
+            let command = unescape(line[0])
+            match try hemolith.query.parse(command) {
+                .Ok(request) => {
+                    let got = neutral(request)
+                    if got == line[1] { same += 1 } else { wrong.push("\nDifferent trees for: $command\n  want ${line[1]}\n  got  $got") }
+                    if !round_trips(request) { wrong.push("\nDoesn't round trip: $command") }
+                },
+                .Err(e) => wrong.push("\nRefused a good command: $command\n  $e"),
+            }
+        }
+        let _ = dbg("same tree: $same")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        assert same > 500
     }
 }
 

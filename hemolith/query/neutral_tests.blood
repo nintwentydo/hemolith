@@ -31,7 +31,181 @@ priv fn neutral_statement(mut out: str, r: Request, statement: Statement) {
             out.push(if one { "(delete one ${table.text} " } else { "(delete ${table.text} " })
             neutral_expr(mut out, r, filter)
         },
-        _ => out.push("(structure"),
+        .CreateTable(table) => neutral_table(mut out, r, table),
+        .AlterTable { table, changes } => {
+            out.push("(alter ${table.text}")
+            for i in 0..changes.len() {
+                out.push(" ")
+                neutral_change(mut out, r, changes[i])
+            }
+        },
+        .DropTable { table, with_data } => out.push(if with_data { "(droptable ${table.text} data" } else { "(droptable ${table.text} _" }),
+        .CreateIndex { name, table, fields } => {
+            out.push("(index")
+            neutral_name(mut out, name)
+            out.push(" ${table.text} ")
+            neutral_names(mut out, fields)
+        },
+        .DropIndex { name } => out.push("(dropindex ${name.text}"),
+    }
+    out.push(")")
+}
+
+priv fn neutral_names(mut out: str, names: Vec<Name>) {
+    out.push("(")
+    for i in 0..names.len() {
+        if i > 0 { out.push(" ") }
+        out.push(names[i].text)
+    }
+    out.push(")")
+}
+
+priv fn neutral_table(mut out: str, r: Request, table: CreateTable) {
+    out.push("(table ${table.name.text} (")
+    for i in 0..table.fields.len() {
+        if i > 0 { out.push(" ") }
+        neutral_field(mut out, r, table.fields[i])
+    }
+    out.push(") (")
+    for i in 0..table.rules.len() {
+        if i > 0 { out.push(" ") }
+        neutral_rule(mut out, r, table.rules[i])
+    }
+    out.push(") ")
+    if table.ends is .Some(ends) { neutral_ends(mut out, ends) } else { out.push("_") }
+}
+
+priv fn neutral_ends(mut out: str, ends: Ends) {
+    match ends {
+        .From { start, end } => out.push("(from ${start.text} ${end.text})"),
+        .Between { a, b } => out.push("(between ${a.text} ${b.text})"),
+    }
+}
+
+priv fn neutral_rule(mut out: str, r: Request, rule: Rule) {
+    match rule {
+        .Unique { name, fields } => {
+            out.push("(unique")
+            neutral_name(mut out, name)
+            out.push(" ")
+            neutral_names(mut out, fields)
+            out.push(")")
+        },
+        .Check(check) => neutral_check(mut out, r, check),
+    }
+}
+
+priv fn neutral_check(mut out: str, r: Request, check: Check) {
+    out.push("(check")
+    neutral_name(mut out, check.name)
+    out.push(" ")
+    neutral_expr(mut out, r, check.condition)
+    out.push(")")
+}
+
+priv fn neutral_type(mut out: str, kind: ValueType) {
+    match kind {
+        .Text => out.push("text"),
+        .Boolean => out.push("boolean"),
+        .Bytes => out.push("bytes"),
+        .Json => out.push("json"),
+        .Enum(values) => {
+            out.push("(enum")
+            for i in 0..values.len() {
+                out.push(" ")
+                neutral_text(mut out, values[i].text)
+            }
+            out.push(")")
+        },
+        .Int => out.push("int"),
+        .Decimal(places) => out.push("(decimal $places)"),
+        .Float => out.push("float"),
+        .Date => out.push("date"),
+        .Time => out.push("time"),
+        .Timestamp => out.push("timestamp"),
+    }
+}
+
+priv fn neutral_delete_rule(rule: DeleteRule) -> str {
+    match rule {
+        .Restrict => "restrict",
+        .Cascade => "cascade",
+        .SetNull => "null",
+    }
+}
+
+priv fn neutral_field(mut out: str, r: Request, field: Field) {
+    out.push("(${field.name.text} ")
+    match field.kind {
+        .Value(kind) => neutral_type(mut out, kind),
+        .Reference { tables, inverse, on_delete } => {
+            out.push("(ref ")
+            neutral_names(mut out, tables)
+            neutral_name(mut out, inverse)
+            out.push(" ${neutral_delete_rule(on_delete)})")
+        },
+    }
+    if field.optional { out.push(" optional") }
+    if field.unique is .Some(unique) {
+        out.push(" (unique")
+        neutral_name(mut out, unique.name)
+        out.push(")")
+    }
+    if field.default is .Some(value) {
+        out.push(" (default ")
+        neutral_expr(mut out, r, value)
+        out.push(")")
+    }
+    if field.check is .Some(check) {
+        out.push(" ")
+        neutral_check(mut out, r, check)
+    }
+    out.push(")")
+}
+
+priv fn neutral_change(mut out: str, r: Request, change: Change) {
+    match change {
+        .AddColumn(field) => {
+            out.push("(add ")
+            neutral_field(mut out, r, field)
+        },
+        .DropColumn { column, with_data } => out.push(if with_data { "(drop ${column.text} data" } else { "(drop ${column.text} _" }),
+        .RenameTable(name) => out.push("(rename ${name.text}"),
+        .RenameColumn { from, to } => out.push("(rename ${from.text} ${to.text}"),
+        .SetType { column, kind } => {
+            out.push("(type ${column.text} ")
+            match kind {
+                .Value(value) => neutral_type(mut out, value),
+                .References(tables) => {
+                    out.push("(ref ")
+                    neutral_names(mut out, tables)
+                    out.push(")")
+                },
+            }
+        },
+        .SetDefault { column, value } => {
+            out.push("(default ${column.text} ")
+            neutral_expr(mut out, r, value)
+        },
+        .DropDefault(column) => out.push("(default ${column.text}"),
+        .SetOptional(column) => out.push("(optional ${column.text}"),
+        .DropOptional(column) => out.push("(required ${column.text}"),
+        .SetDeleteRule { column, rule } => out.push("(delete ${column.text} ${neutral_delete_rule(rule)}"),
+        .SetInverse { column, inverse } => out.push("(inverse ${column.text} ${inverse.text}"),
+        .DropInverse(column) => out.push("(inverse ${column.text}"),
+        .AddRule(rule) => {
+            out.push("(rule ")
+            neutral_rule(mut out, r, rule)
+        },
+        .DropConstraint(name) => out.push("(unrule ${name.text}"),
+        .AddEnds(ends) => {
+            out.push("(ends ")
+            neutral_ends(mut out, ends)
+        },
+        .DropEnds(ends) => {
+            out.push("(unends ")
+            neutral_ends(mut out, ends)
+        },
     }
     out.push(")")
 }
@@ -266,24 +440,30 @@ priv fn neutral_literal(mut out: str, literal: Literal) {
             let shown = "$n"
             if n < 0 { out.push("(- ${shown[1..]})") } else { out.push(shown) }
         },
-        .Text(text) => {
-            out.push("'")
-            for c in text.chars() {
-                let code: u32 = c
-                match code {
-                    92 => out.push("\\\\"),
-                    39 => out.push("\\'"),
-                    10 => out.push("\\n"),
-                    9 => out.push("\\t"),
-                    13 => out.push("\\r"),
-                    _ => out.push_char(c),
-                }
-            }
-            out.push("'")
+        .Text(text) => neutral_text(mut out, text),
+        .Json(text) => {
+            out.push("#json")
+            neutral_text(mut out, text)
         },
         other => {
             out.push("#")
-            put_literal(mut out, other)
+            out.push(plain(other))
         },
     }
+}
+
+priv fn neutral_text(mut out: str, text: str) {
+    out.push("'")
+    for c in text.chars() {
+        let code: u32 = c
+        match code {
+            92 => out.push("\\\\"),
+            39 => out.push("\\'"),
+            10 => out.push("\\n"),
+            9 => out.push("\\t"),
+            13 => out.push("\\r"),
+            _ => out.push_char(c),
+        }
+    }
+    out.push("'")
 }

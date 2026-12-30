@@ -1,0 +1,186 @@
+-- What each text means, worked out by hand from the language's rules and not from the parser.
+-- A line is a text, a tab and its tree, in the form neutral_tests.blood writes.
+-- An expression is read as `select ... from T`. A line that starts with ! is a whole request.
+
+-- Tightest first: brackets, dots and calls, then minus, * /, + -, comparisons and is null, not, and, or.
+a or b and c	(or a (and b c))
+a and b or c	(or (and a b) c)
+a or b and c or d	(or a (and b c) d)
+not a and b	(and (not a) b)
+not a or b	(or (not a) b)
+not (a and b)	(not (and a b))
+not a = b	(not (= a b))
+not a is null	(not (null a))
+not not a	(not (not a))
+a and not b or not c	(or (and a (not b)) (not c))
+a = b and c = d	(and (= a b) (= c d))
+a = b or c	(or (= a b) c)
+a + b = c - d	(= (+ a b) (- c d))
+a + b is null	(null (+ a b))
+-a is not null	(notnull (- a))
+a < b and b < c	(and (< a b) (< b c))
+a + b * c	(+ a (* b c))
+a * b + c	(+ (* a b) c)
+(a + b) * c	(* (+ a b) c)
+a - b - c	(- (- a b) c)
+a - (b - c)	(- a (- b c))
+a / b / c	(/ (/ a b) c)
+a / b * c	(* (/ a b) c)
+a / (b * c)	(/ a (* b c))
+a - b + c	(+ (- a b) c)
+-a * b	(* (- a) b)
+-a + b	(+ (- a) b)
+a * -b	(* a (- b))
+a - -b	(- a (- b))
+a - - -b	(- a (- (- b)))
+-(a + b)	(- (+ a b))
+-a.b	(- a.b)
+- -a	(- (- a))
+(a = b) = c	(= (= a b) c)
+(a = b) is null	(null (= a b))
+(a is null) = b	(= (null a) b)
+a = (not b)	(= a (not b))
+(not a) = b	(= (not a) b)
+not a = b and c or d	(or (and (not (= a b)) c) d)
+a = 1 or b != 2 and not c >= 3	(or (= a 1) (and (!= b 2) (not (>= c 3))))
+a > b	(> a b)
+a <= b	(<= a b)
+null is null	(null null)
+true and false	(and true false)
+
+-- A run of and or or is one flat list. Brackets at the front change nothing, and brackets later do.
+a and b and c	(and a b c)
+(a and b) and c	(and a b c)
+((a and b) and c) and d	(and a b c d)
+a and (b and c)	(and a (and b c))
+(a or b) or c	(or a b c)
+a or (b or c)	(or a (or b c))
+(a or b) and c	(and (or a b) c)
+((a))	a
+
+-- Dots, calls and names that are keywords elsewhere.
+a.b.c	a.b.c
+(a).b	a.b
+((a.b)).c	a.b.c
+one(P where a = 1).b.c	(get (one (from P _ (= a 1))) b.c)
+(one(P)).b	(get (one (from P _ _)) b)
+one(P)	(one (from P _ _))
+exists(a.b as x where x.c)	(exists (from a.b x x.c))
+count(*)	(count *)
+COUNT ( * )	(count *)
+count(a)	(count a)
+count(all a)	(count all a)
+count(distinct a)	(count distinct a)
+count(* from a)	(count * (from a _ _))
+count(a where b)	(count * (from a _ b))
+count(* from a where b)	(count * (from a _ b))
+count(a.b where c)	(count * (from a.b _ c))
+count(distinct a where b)	(count distinct * (from a _ b))
+count(a from b where c)	(count a (from b _ c))
+count(distinct a from b)	(count distinct a (from b _ _))
+sum(all a + 1 from b.c as d where e order by f desc, g limit 3 offset $n)	(sum all (+ a 1) (from b.c d e ((f desc) (g asc)) 3 $n))
+list(a, b from c order by a asc)	(list (a b) (from c _ _ ((a asc)) _ _))
+list(distinct a from c)	(list distinct (a) (from c _ _))
+min(a or b)	(min (or a b))
+now()	(now)
+now	now
+count + list	(+ count list)
+now() - now	(- (now) now)
+$a + $From	(+ $a $From)
+order + limit + data	(+ (+ order limit) data)
+date	date
+date + time	(+ date time)
+one	one
+one + 1	(+ one 1)
+exists and all_	(and exists all_)
+
+-- Values. A minus straight before a number is part of the number.
+0	0
+9223372036854775807	9223372036854775807
+-9223372036854775808	(- 9223372036854775808)
+1.50	#1.50
+-1.50	#-1.50
+-0.00	#0.00
+1e0	#3ff0000000000000
+-1.5E+1	#c02e000000000000
+-0e0	#0000000000000000
+'it''s'	'it\'s'
+'-- not a comment'	'-- not a comment'
+'\'	'\\'
+date '1970-01-02'	#1
+date '1969-12-31'	#-1
+DATE '1970-01-01'	#0
+time '00:00:01.5'	#1500000
+timestamp '1970-01-01T00:00:00Z'	#0
+timestamp '1970-01-01 11:00:00+11:00'	#0
+timestamp '1969-12-31T19:00:00-05:00'	#0
+timestamp '1970-01-01T01:00:00.000001Z'	#3600000001
+bytes '\x00fF'	#x00ff
+bytes '\x'	#x
+json '{"a": [1, null]}'	#json'{"a": [1, null]}'
+uuid '01912D68-783e-7a03-8467-5661c1243ad4'	#01912d68783e7a0384675661c1243ad4
+a -- a comment to the end of the line	a
+
+-- Whole requests. Keywords that can be names, in the places where that could go wrong.
+!select a from T	(select ((a a)) T _ _ () _)
+!SELECT DISTINCT a.b, a AS c FROM T AS t WHERE a GROUP BY a, b HAVING c ORDER BY a DESC, b LIMIT 1 OFFSET 0	(select distinct ((a.b b) (a c)) T t a (a b) c ((a desc) (b asc)) 1 0)
+!select a from T limit $n	(select ((a a)) T _ _ () _ () $n _)
+!select a from T;	(select ((a a)) T _ _ () _)
+!select a from T; select b from U	(select ((a a)) T _ _ () _) (select ((b b)) U _ _ () _)
+!select a from paths(T, 2)	(select ((a a)) (paths T 2) _ _ () _)
+!select a from PATHS(T, $n) as p	(select ((a a)) (paths T $n) p _ () _)
+!select a from reachable(T)	(select ((a a)) (reachable T) _ _ () _)
+!select a from shortest(T)	(select ((a a)) (shortest T) _ _ () _)
+!select a from cheapest(T, cost)	(select ((a a)) (cheapest T cost) _ _ () _)
+!select a from paths	(select ((a a)) paths _ _ () _)
+!select order from order order by order	(select ((order order)) order _ _ () _ ((order asc)) _ _)
+!select group from group group by group	(select ((group group)) group _ _ (group) _)
+!select limit from limit limit 1	(select ((limit limit)) limit _ _ () _ () 1 _)
+!select offset from offset offset 1	(select ((offset offset)) offset _ _ () _ () _ 1)
+!select asc from T order by asc asc, desc desc, desc	(select ((asc asc)) T _ _ () _ ((asc asc) (desc desc) (desc asc)) _ _)
+!select by from by order by by	(select ((by by)) by _ _ () _ ((by asc)) _ _)
+!select a from T where date = date '1970-01-01'	(select ((a a)) T _ (= date #0) () _)
+!insert into T set a = 1, b = c = d	(insert T ((a 1) (b (= c d))))
+!insert into into set set = set	(insert into ((set set)))
+!update T set a = 1 where true	(update T ((a 1)) true)
+!update one T set a = 1 where true	(update one T ((a 1)) true)
+!update one set a = 1 where true	(update one ((a 1)) true)
+!update one one set a = 1 where true	(update one one ((a 1)) true)
+!update one set set a = 1 where true	(update one set ((a 1)) true)
+!update one set set = 1 where true	(update one ((set 1)) true)
+!update set set set = 1 where true	(update set ((set 1)) true)
+!delete from T where a = 1	(delete T (= a 1))
+!delete one from T where a = 1	(delete one T (= a 1))
+!delete from one where true	(delete one true)
+!delete one from one where true	(delete one one true)
+!create index on T (a)	(index _ T (a))
+!create index x on T (a, b)	(index x T (a b))
+!create index on on (a)	(index _ on (a))
+!create index on on T (a)	(index on T (a))
+!create index on on on (a)	(index on on (a))
+!create index index on index (index)	(index index index (index))
+!drop table T	(droptable T _)
+!drop table T with data	(droptable T data)
+!drop table with with data	(droptable with data)
+!drop table with	(droptable with _)
+!drop index drop	(dropindex drop)
+!create table table (table text)	(table table ((table text)) () _)
+!create table T (a int, b int optional unique default 1 check (b > 0))	(table T ((a int) (b int optional (unique _) (default 1) (check _ (> b 0)))) () _)
+!create table T (a references A | B inverse c optional on delete set null, from a to b, b references a)	(table T ((a (ref (A B) c null) optional) (b (ref (a) _ restrict))) () (from a b))
+!create table T (a references A, b references B, between a and b, constraint n unique (a, b), constraint m check (a != b))	(table T ((a (ref (A) _ restrict)) (b (ref (B) _ restrict))) ((unique n (a b)) (check m (!= a b))) (between a b))
+!create table T (inverse references inverse inverse inverse)	(table T ((inverse (ref (inverse) inverse restrict))) () _)
+!create table T (on references on on delete cascade)	(table T ((on (ref (on) _ cascade))) () _)
+!create table T (default int default default)	(table T ((default int (default default))) () _)
+!create table T (type enum ('a', 'A', '') constraint c check (type != ''))	(table T ((type (enum 'a' 'A' '') (check c (!= type '')))) () _)
+!alter table T add column column int	(alter T (add (column int)))
+!alter table T drop column column with data, drop column with	(alter T (drop column data) (drop with _))
+!alter table T rename to to	(alter T (rename to))
+!alter table T rename column column to to	(alter T (rename column to))
+!alter table alter alter column alter type text	(alter alter (type alter text))
+!alter table T alter column c type references A | B	(alter T (type c (ref (A B))))
+!alter table T alter column c set default a + 1, alter column c drop default	(alter T (default c (+ a 1)) (default c))
+!alter table T alter column c set optional, alter column c drop optional	(alter T (optional c) (required c))
+!alter table T alter column c set on delete set null, alter column c set on delete restrict	(alter T (delete c null) (delete c restrict))
+!alter table T alter column c set inverse inverse, alter column c drop inverse	(alter T (inverse c inverse) (inverse c))
+!alter table T add unique (a), add constraint n check (a), drop constraint n	(alter T (rule (unique _ (a))) (rule (check n a)) (unrule n))
+!alter table T add from a to b, drop between a and b	(alter T (ends (from a b)) (unends (between a b)))

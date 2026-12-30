@@ -251,6 +251,15 @@ priv fn bad_type(mut p: Parser) -> Stop {
     let text = lower(p, token)
     if type_named(text) is .Some(found) {
         let (to, reason) = found
+        // A size such as `(50)` or `(10, 2)` goes with the type, so it's replaced too.
+        if look(p, 1).kind == .Open {
+            let places: Option<Token> = if look(p, 3).kind == .Comma && look(p, 5).kind == .Close { .Some(look(p, 4)) } else { .None }
+            if look(p, 3).kind == .Close { span = joined(span, span_of(look(p, 3))) }
+            if places is .Some(scale) {
+                span = joined(span, span_of(look(p, 5)))
+                if to == "decimal(2)" { to = "decimal(${shown(p, scale)})" }
+            }
+        }
         let fix: Option<str> = if to.is_empty() { .None } else { .Some(to) }
         return stop(mut p, .UnknownType, span, move reason, move fix)
     }

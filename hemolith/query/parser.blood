@@ -16,6 +16,8 @@ priv struct Parser {
     brackets: Vec<Token>,
     /// How many brackets, calls, `not`s and minus signs we're inside.
     nesting: u64,
+    /// The defaults and checks read so far in this structure command, in the order they were written.
+    written: Vec<Written>,
 }
 
 @inline

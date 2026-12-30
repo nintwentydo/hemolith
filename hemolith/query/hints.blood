@@ -101,6 +101,14 @@ priv fn misspelling(mut p: Parser, meant: Word) -> Stop {
     stop(mut p, .MisspeltKeyword, span_of(token), "Did you mean $word?", .Some(word))
 }
 
+/// Whether a join starts this many steps on, as in `join`, `left join` or `full outer join`.
+@cold
+priv fn starts_join(p: Parser, steps: u64) -> bool {
+    let text = lower(p, look(p, steps))
+    let is_kind = text == "inner" || text == "left" || text == "right" || text == "full" || text == "cross" || text == "natural"
+    text == "join" || (is_kind && (lower(p, look(p, steps + 1)) == "join" || lower(p, look(p, steps + 2)) == "join"))
+}
+
 /// A keyword from another database, where an operator or the next part of a statement should be.
 @cold
 priv fn foreign(mut p: Parser) -> Option<Stop> {
@@ -108,11 +116,8 @@ priv fn foreign(mut p: Parser) -> Option<Stop> {
     let text = lower(p, token)
     if text.is_empty() { return .None }
     let next = lower(p, look(p, 1))
-    let after = lower(p, look(p, 2))
     let span = span_of(token)
-    let joins = text == "join" || ((text == "inner" || text == "left" || text == "right" || text == "full" || text == "cross" || text == "natural")
-        && (next == "join" || after == "join"))
-    if joins {
+    if starts_join(p, 0) {
         let last = if text == "join" { span } else if next == "join" { span_of(look(p, 1)) } else { span_of(look(p, 2)) }
         return .Some(stop(mut p, .NotSupported, joined(span, last), "Hemolith has no join. Follow a reference with a dot, as in origin.name, or ask about related rows with exists(...), count(...) or list(...).", .None))
     }

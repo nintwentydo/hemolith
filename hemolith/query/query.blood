@@ -56,7 +56,7 @@ pub fn parse(source: [u8]) -> Request fails { Error } {
 priv fn parse_text(source: str, mut report: Report) -> Request fails { Stop } {
     let tokens = read_tokens(source, mut report)?
     let request = request_with_room(tokens.len())
-    let parser = Parser { source, tokens, at: 0, request, report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0 }
+    let parser = Parser { source, tokens, at: 0, request, report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0, written: [] }
     let result = try statements(mut parser)
     if result is .Err(_) {
         report.problem = parser.report.problem.take()

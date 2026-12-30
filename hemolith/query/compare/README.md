@@ -17,9 +17,10 @@ That takes a few seconds and leaves nothing behind. To remake the committed file
 | `grammar.py` | The Python parser from the trial that settled how the language reads. It's an unchanged copy, so it's a second opinion rather than a translation of Hemolith's parser. |
 | `corpus.txt` | The queries people and models wrote in that trial, one on each line. |
 | `reads.txt` | A query on each line, with the tree it should give, or `!` if it should be refused. |
+| `structure.txt` | A `create`, `alter` or `drop`, and the tree it was made from. `grammar.py` has none of these, so they come from the rules alone. |
 | `values.txt` | An expression, and what SQLite makes of it for five rows. Some values are missing. |
 | `literals.txt` | A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it. |
-| `cases.py` | Makes the three files above. |
+| `cases.py` | Makes the four files above. |
 | `neutral.py` | Writes `grammar.py`'s tree in the same plain form as `neutral_tests.blood`. |
 
 `reads.txt` has three kinds of line:
@@ -59,3 +60,5 @@ Hemolith reads these, and `grammar.py` refuses them:
 `neutral.py` smooths over one more. Hemolith reads `(a).b` as `a.b`, and the trial left that to a later step.
 
 One small thing doesn't show in the plain form. Hemolith reads `-5` as the number -5 and `-(5)` as 5 made negative. `grammar.py` can't tell them apart, so both are written `(- 5)`. A test in `tree_tests.blood` checks that difference.
+
+`../cases` holds more trees, and what the parser says about each kind of mistake. Those were written by hand.

@@ -3,9 +3,10 @@
     python3 cases.py write                     rewrite the committed files
     python3 cases.py run --count 20000 --seed 7   check a bigger, fresh set and leave no files behind
 
-There are three files, and nothing in them comes from Hemolith:
+There are four files, and nothing in them comes from Hemolith:
 
 reads.txt     A query and the tree grammar.py reads from it, or ! if it refuses. See README.md.
+structure.txt A create, alter or drop and the tree it was made from. grammar.py has none of these.
 values.txt    An expression and what SQLite makes of it for five rows, nulls included.
 literals.txt  A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it.
 """
@@ -34,6 +35,8 @@ OR, AND, NOT, COMPARE, ADD, MULTIPLY, NEGATE, WHOLE = range(1, 9)
 NAMES = ('a b c cost name origin weight Shipment Order x1 _y order group limit offset count date end first one set list on by '
          'text desc asc data type sum exists now table json').split()
 FUNCTIONS = 'count sum min max avg'.split()
+# More keywords that aren't reserved, from the structure commands.
+MORE_NAMES = NAMES + 'column to optional inverse default index add drop alter rename restrict cascade with enum int decimal create'.split()
 
 
 class Keyword(str):
@@ -303,6 +306,143 @@ class Maker:
             tree += ' ' + node[1]
         return out, tree + ')'
 
+    def field(self, name):
+        r = self.r
+        opts, optional = [], r.random() < .4
+        if r.random() < .3:
+            tables = r.sample(MORE_NAMES, r.choice([1, 1, 2, 3]))
+            out = [name, *k('references'), *commas(([t] for t in tables), '|')]
+            inverse = r.choice(['_', '_', r.choice(MORE_NAMES)])
+            rule = r.choice(['', 'restrict', 'cascade'] + ['set null'] * optional)
+            if inverse != '_':
+                opts.append([*k('inverse'), inverse])
+            if rule:
+                opts.append(k('on delete ' + rule))
+            tree = f'(ref ({" ".join(tables)}) {inverse} {rule.replace("set ", "") or "restrict"})'
+        else:
+            tokens, tree = self.type()
+            out = [name, *tokens]
+        if optional:
+            opts.append(k('optional'))
+            tree += ' optional'
+        if r.random() < .2:
+            tokens, constraint = self.constraint()
+            opts.append([*tokens, *k('unique')])
+            tree += f' (unique {constraint})'
+        if r.random() < .3:
+            tokens, node = self.slot(OR, r.choice([0, 0, 1, 2]))
+            opts.append([*k('default'), *tokens])
+            tree += f' (default {node[1]})'
+        if r.random() < .2:
+            tokens, node = self.check()
+            opts.append(tokens)
+            tree += ' ' + node
+        r.shuffle(opts)
+        return [*out, *(t for o in opts for t in o)], f'({name} {tree})'
+
+    def type(self):
+        r = self.r
+        kind = r.choice('text boolean bytes json int float date time timestamp decimal decimal enum enum'.split())
+        if kind == 'decimal':
+            places = r.choice([0, 2, 9, 28])
+            return [*k(kind), '(', str(places), ')'], f'(decimal {places})'
+        if kind == 'enum':
+            many = r.sample([("'a'", "'a'"), ("'A'", "'A'"), ("''", "''"), ("'it''s'", r"'it\'s'"), ("'é ☃'", "'é ☃'")], r.choice([1, 2, 3]))
+            return [*k(kind), '(', *commas([x] for x, _ in many), ')'], f'(enum {" ".join(t for _, t in many)})'
+        return k(kind), kind
+
+    def constraint(self):
+        name = self.r.choice(['_', self.r.choice(MORE_NAMES)])
+        return ([] if name == '_' else [*k('constraint'), name]), name
+
+    def check(self):
+        start, name = self.constraint()
+        tokens, node = self.slot(OR, self.r.choice([1, 2]))
+        return [*start, *k('check'), '(', *tokens, ')'], f'(check {name} {node[1]})'
+
+    def rule(self, fields):
+        if self.r.random() < .4:
+            return self.check()
+        start, name = self.constraint()
+        some = self.r.sample(fields, self.r.choice([1, min(2, len(fields))]))
+        return [*start, *k('unique'), '(', *commas([f] for f in some), ')'], f'(unique {name} ({" ".join(some)}))'
+
+    def ends(self, fields):
+        a, b = self.r.sample(fields, 2)
+        if self.r.random() < .5:
+            return [*k('from'), a, *k('to'), b], f'(from {a} {b})'
+        return [*k('between'), a, *k('and'), b], f'(between {a} {b})'
+
+    def change(self):
+        r = self.r
+        a, b = r.sample(MORE_NAMES, 2)
+        column = [*k('alter column'), a]
+        how = r.randrange(17)
+        if how in (0, 1):
+            tokens, tree = self.field(a)
+            return [*k('add column'), *tokens], f'(add {tree})'
+        if how == 2:
+            data = r.random() < .5
+            return [*k('drop column'), a, *k('with data' if data else '')], f'(drop {a} {"data" if data else "_"})'
+        if how == 3:
+            return [*k('rename to'), a], f'(rename {a})'
+        if how == 4:
+            return [*k('rename column'), a, *k('to'), b], f'(rename {a} {b})'
+        if how == 5:
+            tokens, tree = self.type()
+            return [*column, *k('type'), *tokens], f'(type {a} {tree})'
+        if how == 6:
+            tables = r.sample(MORE_NAMES, r.choice([1, 2]))
+            return [*column, *k('type references'), *commas(([t] for t in tables), '|')], f'(type {a} (ref ({" ".join(tables)})))'
+        if how == 7:
+            tokens, node = self.slot(OR, r.choice([0, 1, 2]))
+            return [*column, *k('set default'), *tokens], f'(default {a} {node[1]})'
+        if how == 8:
+            what = r.choice(['default', 'inverse'])
+            return [*column, *k('drop ' + what)], f'({what} {a})'
+        if how == 9:
+            verb, tree = r.choice([('set', 'optional'), ('drop', 'required')])
+            return [*column, *k(verb + ' optional')], f'({tree} {a})'
+        if how == 10:
+            rule = r.choice(['restrict', 'cascade', 'set null'])
+            return [*column, *k('set on delete ' + rule)], f'(delete {a} {rule.replace("set ", "")})'
+        if how == 11:
+            return [*column, *k('set inverse'), b], f'(inverse {a} {b})'
+        if how in (12, 13):
+            tokens, tree = self.rule(MORE_NAMES)
+            return [*k('add'), *tokens], f'(rule {tree})'
+        if how == 14:
+            return [*k('drop constraint'), a], f'(unrule {a})'
+        tokens, tree = self.ends(MORE_NAMES)
+        return [*k('add' if how == 15 else 'drop'), *tokens], f'({"ends" if how == 15 else "unends"} {tree})'
+
+    def structure(self):
+        r = self.r
+        kind, table = r.choice('create create create alter alter alter index drop drop'.split()), r.choice(MORE_NAMES)
+        if kind == 'create':
+            names = r.sample(MORE_NAMES, r.choice([1, 2, 3, 5]))
+            fields = [self.field(n) for n in names]
+            rules = [self.rule(names) for _ in range(r.choice([0, 0, 1, 2]))]
+            ends = [self.ends(names)] if len(names) > 1 and r.random() < .3 else []
+            # Lines can be mixed as long as fields stay in order, and rules do too.
+            order = [0] * len(fields) + [1] * len(rules) + [2] * len(ends)
+            r.shuffle(order)
+            left = [iter(fields), iter(rules), iter(ends)]
+            lines = [next(left[i])[0] for i in order]
+            return ([*k('create table'), table, '(', *commas(lines), ')'],
+                    f'(table {table} ({" ".join(t for _, t in fields)}) ({" ".join(t for _, t in rules)}) {ends[0][1] if ends else "_"})')
+        if kind == 'alter':
+            many = [self.change() for _ in range(r.choice([1, 1, 2, 3]))]
+            return [*k('alter table'), table, *commas(t for t, _ in many)], f'(alter {table} {" ".join(t for _, t in many)})'
+        if kind == 'index':
+            name, some = r.choice(['_', r.choice(MORE_NAMES)]), r.sample(MORE_NAMES, r.choice([1, 2]))
+            return ([*k('create index'), *([] if name == '_' else [name]), *k('on'), table, '(', *commas([f] for f in some), ')'],
+                    f'(index {name} {table} ({" ".join(some)}))')
+        if r.random() < .5:
+            return [*k('drop index'), table], f'(dropindex {table})'
+        data = r.random() < .5
+        return [*k('drop table'), table, *k('with data' if data else '')], f'(droptable {table} {"data" if data else "_"})'
+
     def request(self):
         many = [self.select(self.r.choice([1, 1, 2, 3])) if self.r.random() < .7 else self.write(self.r.choice([1, 2]))
                 for _ in range(self.r.choice([1, 1, 1, 1, 2]))]
@@ -373,6 +513,16 @@ def reads(seed, count, room=None, corpus=True):
         if room and used > room:
             break
         lines.append(line)
+    return lines
+
+
+def structures(seed, count):
+    """Lines of command and the tree it was made from."""
+    maker = Maker(seed)
+    lines = []
+    for _ in range(count):
+        many = [maker.structure() for _ in range(maker.r.choice([1, 1, 1, 2]))]
+        lines.append(f'{escape(maker.spell(commas((t for t, _ in many), ";")))}\t{" ".join(t for _, t in many)}')
     return lines
 
 
@@ -556,15 +706,17 @@ def one_uuid(r):
 
 
 def save(folder, seed, count, room=None):
-    """Writes the three files. Without a limit on room, the work is split between processes."""
+    """Writes the files. Without a limit on room, the work is split between processes."""
     if room:
-        parts = {'reads.txt': reads(seed, count, room), 'values.txt': values(seed, count // 2), 'literals.txt': literals(seed, count)}
+        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5),
+                 'values.txt': values(seed, count // 2), 'literals.txt': literals(seed, count)}
     else:
         pieces = 8
         each = count // pieces
         with ProcessPoolExecutor(pieces) as pool:
             many = {
                 'reads.txt': [pool.submit(reads, f'{seed}/{i}', each, corpus=i == 0) for i in range(pieces)],
+                'structure.txt': [pool.submit(structures, f'{seed}/{i}', each) for i in range(pieces)],
                 'values.txt': [pool.submit(values, f'{seed}/{i}', each // 2) for i in range(pieces)],
                 'literals.txt': [pool.submit(literals, f'{seed}/{i}', each) for i in range(pieces)],
             }

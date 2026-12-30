@@ -85,7 +85,7 @@ priv fn whole(mut p: Parser, word: Word, least: i64) -> Whole fails { Stop } {
         },
         .Integer => {
             p.at += 1
-            let value = whole_literal(mut p, token, false)?
+            let value = whole_literal(mut p, token, span_of(token), false)?
             if value < least { fail bad_whole(mut p, word, token) }
             .Number(value.to_u64())
         },
@@ -95,6 +95,7 @@ priv fn whole(mut p: Parser, word: Word, least: i64) -> Whole fails { Stop } {
 
 /// What a `select` reads from.
 priv fn source(mut p: Parser) -> Source fails { Stop } {
+    if at_kind(p, .Open) && look(p, 1).word == .Select { fail nested_select(mut p) }
     if !at_name(p) { fail no_name(mut p, "a table") }
     if look(p, 1).kind != .Open { return .Table(name(mut p, "a table")?) }
     let kind = peek(p).word

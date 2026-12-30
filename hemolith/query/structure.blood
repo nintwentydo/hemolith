@@ -10,6 +10,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     let own_name = name(mut p, "the new table")?
     if !at_kind(p, .Open) { fail table_needs_fields(mut p, own_name) }
     open_bracket(mut p, "")?
+    let start = begin_structure(mut p)
     let fields: Vec<Field> = Vec.with_capacity(8)
     let rules: Vec<Rule> = []
     let ends: Option<Ends> = .None
@@ -32,6 +33,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
     close_bracket(mut p, "a comma or )")?
     if fields.is_empty() { fail no_fields(mut p, own_name) }
     if !at_end(p) { fail unexpected(mut p, "; or the end of the request", []) }
+    settle(mut p, start, mut fields, mut rules)?
     let table = CreateTable { name: own_name, fields, rules, ends }
     check_declared(mut p, table)?
     .CreateTable(table)
@@ -108,7 +110,7 @@ priv fn field_line(mut p: Parser) -> Field fails { Stop } {
             .Default => {
                 if field.default.is_some() { fail option_twice(mut p) }
                 p.at += 1
-                field.default = .Some(any_expression(mut p)?)
+                field.default = .Some(structure_expression(mut p)?)
             },
             .Inverse => {
                 if !is_reference { fail reference_only(mut p, "inverse") }
@@ -157,7 +159,7 @@ priv fn delete_rule(mut p: Parser) -> DeleteRule fails { Stop } {
 priv fn check_after(mut p: Parser, move constraint: Option<Name>) -> Check fails { Stop } {
     p.at += 1
     open_bracket(mut p, "check")?
-    let condition = any_expression(mut p)?
+    let condition = structure_expression(mut p)?
     close_bracket(mut p, "an operator or )")?
     Check { name: constraint, condition }
 }
@@ -196,7 +198,7 @@ priv fn decimal_places(mut p: Parser) -> u8 fails { Stop } {
     open_bracket(mut p, "")?
     let token = peek(p)
     if token.kind != .Integer { fail bad_places(mut p) }
-    let places = whole_literal(mut p, token, false)?
+    let places = whole_literal(mut p, token, span_of(token), false)?
     if places < 0 || places > MAX_DECIMAL_PLACES.to_i64() { fail bad_places(mut p) }
     p.at += 1
     if at_kind(p, .Comma) { fail precision_and_scale(mut p) }
@@ -354,7 +356,11 @@ priv fn add_change(mut p: Parser) -> Change fails { Stop } {
         .Column => {
             p.at += 1
             if starts_if_exists(p) { fail no_if_exists(mut p) }
-            .AddColumn(field_line(mut p)?)
+            let start = begin_structure(mut p)
+            let fields: Vec<Field> = [field_line(mut p)?]
+            settle(mut p, start, mut fields, mut [])?
+            // There's always one, but if there weren't, this would be an error and not a trap.
+            .AddColumn(fields.remove(0) catch { std.NotFound => fail Stop.Refused })
         },
         .Unique | .Check | .Constraint => .AddRule(table_rule(mut p)?),
         .From | .Between => .AddEnds(table_ends(mut p)?),

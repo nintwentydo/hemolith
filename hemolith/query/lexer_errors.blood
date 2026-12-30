@@ -131,7 +131,7 @@ priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report)
         ("/*", .NotSupported, "Comments start with -- and run to the end of the line.", "--"),
         ("//", .NotSupported, "Comments start with -- and run to the end of the line.", "--"),
         ("#", .NotSupported, "Comments start with -- and run to the end of the line.", "--"),
-        ("||", .NotSupported, "Hemolith can't join texts together yet. Between conditions, write or.", "or"),
+        ("||", .NotSupported, "Hemolith can't join texts together yet. Between conditions, write or.", ""),
         ("&&", .BadOperator, "Write and between conditions.", "and"),
         ("%", .NotSupported, "Hemolith has no % operator.", ""),
         ("^", .NotSupported, "Hemolith has no ^ operator.", ""),

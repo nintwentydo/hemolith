@@ -299,7 +299,8 @@ priv fn list_all(mut p: Parser) -> Stop {
 priv fn list_needs_from(mut p: Parser, call: Token) -> Stop {
     if at_end(p) { return unclosed_bracket(mut p) }
     if at_kind(p, .Close) || at_word(p, .Where) {
-        let span = joined(span_of(call), span_of(previous(p)))
+        let last = if at_kind(p, .Close) { peek(p) } else { previous(p) }
+        let span = joined(span_of(call), span_of(last))
         return stop(mut p, .BadFunctionUse, span, "Say which rows to list, as in list(name from friends).", .None)
     }
     unexpected(mut p, "from, and the rows to list,", [.From, .And, .Or])
@@ -331,6 +332,12 @@ priv fn after_rows(mut p: Parser, call: Token, filtered: bool, renamed: bool) ->
 
 @cold
 priv fn implicit_alias(mut p: Parser) -> Stop {
+    // In `from A a join B b` and `from A a, B b`, the join is the bigger problem.
+    let next = look(p, 1)
+    if starts_join(p, 1) || (next.kind == .Comma && p.brackets.is_empty() && current_clause(p) == .From) {
+        p.at += 1
+        return after_select(mut p)
+    }
     let token = peek(p)
     let text = shown(p, token)
     stop(mut p, .ImplicitAlias, span_of(token), "To give this another name, put as before $text.", .Some("as $text"))
@@ -379,6 +386,10 @@ priv fn no_from(mut p: Parser) -> Stop {
         let clause = clause_name(token.word)
         let span = clause_span(p)
         return stop(mut p, .ClauseOrder, span, "from goes before $clause.", .Some("from ... $clause"))
+    }
+    if token.kind == .Integer && lower(p, previous(p)) == "top" {
+        let count = shown(p, token)
+        return stop(mut p, .NotSupported, joined(span_of(previous(p)), span_of(token)), "Hemolith has no top. Put limit $count at the end.", .Some(""))
     }
     if misspelt(p, [.From, .As, .And, .Or, .Is]) is .Some(word) { return misspelling(mut p, word) }
     if foreign(mut p) is .Some(found) { return found }
@@ -511,6 +522,17 @@ priv fn bad_start(mut p: Parser) -> Stop {
     }
     let start = shown(p, token)
     stop(mut p, .Expected, span, "A statement starts with select, insert, update, delete, create, alter or drop, not $start.", .None)
+}
+
+@cold
+priv fn insert_needs_into(mut p: Parser) -> Stop {
+    if misspelt(p, [.Into]) is .Some(word) { return misspelling(mut p, word) }
+    let token = peek(p)
+    if is_plain_name(token) {
+        let text = shown(p, token)
+        return stop(mut p, .Expected, span_of(token), "Write into before the table.", .Some("into $text"))
+    }
+    unexpected(mut p, "into", [])
 }
 
 @cold

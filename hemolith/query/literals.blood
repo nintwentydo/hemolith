@@ -16,25 +16,25 @@ priv fn unquote(p: Parser, token: Token) -> str {
     out
 }
 
-/// The value of a number token. `negative` is true after a minus sign.
-priv fn number_literal(mut p: Parser, token: Token, negative: bool) -> Literal fails { Stop } {
+/// The value of a number token. `negative` is true after a minus sign, and `at` includes the sign.
+priv fn number_literal(mut p: Parser, token: Token, at: Span, negative: bool) -> Literal fails { Stop } {
     match token.kind {
-        .Integer => .Int(whole_literal(mut p, token, negative)?),
-        .Decimal => .Decimal(decimal_literal(mut p, token, negative)?),
-        _ => .Float(float_literal(mut p, token, negative)?),
+        .Integer => .Int(whole_literal(mut p, token, at, negative)?),
+        .Decimal => .Decimal(decimal_literal(mut p, token, at, negative)?),
+        _ => .Float(float_literal(mut p, token, at, negative)?),
     }
 }
 
 priv const INT_LIMIT: u64 = 9_223_372_036_854_775_808
 
-priv fn whole_literal(mut p: Parser, token: Token, negative: bool) -> i64 fails { Stop } {
+priv fn whole_literal(mut p: Parser, token: Token, at: Span, negative: bool) -> i64 fails { Stop } {
     let digits = token_text(p, token)
     let size: Option<u64> = if digits.len() <= 19 { parsed_u64(digits) } else { .None }
     if size is .Some(found) {
         if negative && found <= INT_LIMIT { return negated(found) }
         if !negative && found < INT_LIMIT { return found.to_i64() }
     }
-    fail stop(mut p, .NumberOutOfRange, span_of(token), "This number doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807. A decimal can hold more digits.", .None)
+    fail stop(mut p, .NumberOutOfRange, at, "This number doesn't fit in an int, which goes from -9223372036854775808 to 9223372036854775807. A decimal can hold more digits.", .None)
 }
 
 /// `-size`, for a size of at most 2^63.
@@ -46,7 +46,7 @@ priv fn parsed_u64(digits: str) -> Option<u64> {
     .Some(value)
 }
 
-priv fn decimal_literal(mut p: Parser, token: Token, negative: bool) -> Decimal fails { Stop } {
+priv fn decimal_literal(mut p: Parser, token: Token, at: Span, negative: bool) -> Decimal fails { Stop } {
     let text = token_text(p, token)
     let dot = text.find(".") catch { NotFound => text.len() }
     let places = text.len() - dot - 1
@@ -56,24 +56,24 @@ priv fn decimal_literal(mut p: Parser, token: Token, negative: bool) -> Decimal 
         if b != '.' && (digits > 0 || b != '0') { digits += 1 }
     }
     if digits > MAX_DECIMAL_DIGITS || places > MAX_DECIMAL_PLACES {
-        fail stop(mut p, .NumberOutOfRange, span_of(token), "A decimal can have at most $MAX_DECIMAL_DIGITS digits, and at most $MAX_DECIMAL_PLACES after the point.", .None)
+        fail stop(mut p, .NumberOutOfRange, at, "A decimal can have at most $MAX_DECIMAL_DIGITS digits, and at most $MAX_DECIMAL_PLACES after the point.", .None)
     }
     // Zero has no sign, so `-0.00` is `0.00`.
     if negative && digits > 0 { Decimal { text: "-$text" } } else { Decimal { text: text.to_owned() } }
 }
 
-priv fn float_literal(mut p: Parser, token: Token, negative: bool) -> f64 fails { Stop } {
+priv fn float_literal(mut p: Parser, token: Token, at: Span, negative: bool) -> f64 fails { Stop } {
     let text = token_text(p, token)
     if text.len() > MAX_FLOAT_BYTES {
-        fail stop(mut p, .BadNumber, span_of(token), "This number is too long. A float keeps about 17 digits.", .None)
+        fail stop(mut p, .BadNumber, at, "This number is too long. A float keeps about 17 digits.", .None)
     }
-    let value = std.num.parse_f64(text) catch { _ => fail stop(mut p, .BadNumber, span_of(token), "Hemolith can't read this number.", .None) }
+    let value = std.num.parse_f64(text) catch { _ => fail stop(mut p, .BadNumber, at, "Hemolith can't read this number.", .None) }
     if !std.f64.is_finite(value) {
-        fail stop(mut p, .NumberOutOfRange, span_of(token), "This number is too big for a float, which goes up to about 1.8e308.", .None)
+        fail stop(mut p, .NumberOutOfRange, at, "This number is too big for a float, which goes up to about 1.8e308.", .None)
     }
     if value == 0.0 {
         if any_nonzero_digit(text) {
-            fail stop(mut p, .NumberOutOfRange, span_of(token), "This number is too close to zero for a float. Write 0e0 if you mean zero.", .Some("0e0"))
+            fail stop(mut p, .NumberOutOfRange, at, "This number is too close to zero for a float. Write 0e0 if you mean zero.", .Some("0e0"))
         }
         return 0.0
     }
