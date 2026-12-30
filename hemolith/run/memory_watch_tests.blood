@@ -55,8 +55,7 @@ priv fn end_watch(move watch: TablesWatch) {
 /// Makes a reading op fail on its `nth` call, counting from 1. That call never reaches the layer below.
 priv fn fail_read(watch: TablesWatch, op: TablesOp, nth: u64, error: ReadError) { fail_change(watch, op, nth, .Failed(error.clone())) }
 
-/// The same for an op that changes something. `Undo` and `Highest` can't fail, so a fault on them does
-/// nothing.
+/// The same for an op that changes something. `Undo` can't fail, so a fault on it does nothing.
 priv fn fail_change(watch: TablesWatch, op: TablesOp, nth: u64, error: ChangeError) {
     std.sync.Shared.with_mutex(watch.state) { mut s => s.faults.push(WatchFault { op, nth, error: error.clone() }) }
 }
@@ -222,9 +221,9 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_rows(watch, .Targets, batch.len() - had)
         more
     }
-    fn highest(table: u32) -> Option<u64> {
-        let _ = note_call(watch, .Highest)
-        Rows.highest(table)
+    fn highest(table: u32) -> Option<u64> fails { ReadError } {
+        note_read(watch, .Highest)?
+        Rows.highest(table)?
     }
     fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Begin)?
@@ -242,7 +241,7 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_change(watch, .Update)?
         Changes.update(table, number, row)?
     }
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) fails { ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } {
         note_change(watch, .Delete)?
         Changes.delete(table, numbers, most, cutoff, mut cleared)?
     }

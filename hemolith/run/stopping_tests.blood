@@ -27,10 +27,12 @@ priv const LONG_READ: str = "select end.name as last, hops, count(end.notes) as 
 priv fn until_late() -> Limits { Limits { until: .Some(1_000_000), ..PLENTY } }
 
 /// Sends a request that [[cut_short_at]] can stop.
-priv fn send_cut(store: MemoryStore, watch: TablesWatch, text: str, key: Option<WriteKey>) -> str needs { std.sys.Clock, std.sys.Random } {
+priv fn send_cut(store: MemoryStore, watch: TablesWatch, text: str, key: Option<WriteKey>) -> str needs { std.sys.Clock, std.sys.Random } { send_cut_within(store, watch, text, key, Params.new(), until_late()) }
+
+priv fn send_cut_within(store: MemoryStore, watch: TablesWatch, text: str, key: Option<WriteKey>, params: Params, limits: Limits) -> str needs { std.sys.Clock, std.sys.Random } {
     let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
     let known = Structure.unknown()
-    let q = Question { request, text, params: Params.new(), now: 0, limits: until_late(), stop: .Some(watch.stop) }
+    let q = Question { request, text, params, now: 0, limits, stop: .Some(watch.stop) }
     let said: Result<str, Error> = provide { Tables.InMemory(store), WatchedTables(watch) } {
         if key is .Some(k) {
             let bytes = try change_request_once(q, k, mut known, anything) { result => std.bytes.of_str(refused_code(result)) }
@@ -404,12 +406,21 @@ test "a walk that only finds links that lead nowhere can be stopped, and pays fo
         assert send_cut(other, watch, text, .None) == "nothing changed: stopped"
         if calls_of(watch, .Links) > 2 { dbg("${calls_of(watch, .Links)} of $calls calls") }
         assert calls_of(watch, .Links) <= 2
-        // 500 statements add a row each, and find the one that they start from. The walk has 500 links to go past.
-        for (work, wanted) in [(1_300u64, "work_limit"), (1_800, "changed 501 ")] {
-            let said = limited(other, text, Limits { work, ..PLENTY })
+        // 500 statements add a row each, and find the one that they start from. The walk has 500 links to go past, and
+        // they're still paid for when something else comes after it.
+        let more = "$text; select count(*) as n from Road"
+        for (asked, work, wanted) in [(text.clone(), 1_300u64, "work_limit"), (text.clone(), 1_800, "changed 501 "), (more.clone(), 1_800, "work_limit"), (more.clone(), 2_300, "changed 501 n | 500")] {
+            let fresh = store_with("create table Spot (n int); create table Road (a references Spot, b references Spot, from a to b); insert into Spot set n = 0")?
+            defer MemoryStore.release(move fresh)
+            let said = limited(fresh, asked, Limits { work, ..PLENTY })
             if said != wanted { dbg("$work: $said") }
             assert said == wanted
         }
+        // With work for only some of those links, it stops reading them on the way.
+        reset_watch(watch)
+        assert send_cut_within(other, watch, text, .None, Params.new(), Limits { work: 1_100, ..until_late() }) == "nothing changed: work_limit"
+        if calls_of(watch, .Links) > calls / 2 { dbg("${calls_of(watch, .Links)} of $calls calls with little work") }
+        assert calls_of(watch, .Links) <= calls / 2
     }
 }
 
@@ -428,5 +439,76 @@ test "links that come without their other ends are the storage's mistake" {
             if said != "nothing changed: broken_storage" { dbg("$text: $said") }
             assert said == "nothing changed: broken_storage"
         }
+    }
+}
+
+priv const ROADS: str = "create table Spot (n int); create table Road (a references Spot, b references Spot, far int check (far >= 0), words text, from a to b); insert into Spot set n = 0; insert into Spot set n = 1"
+
+test "a walk that reads costs can be stopped between any two reads" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with(ROADS)?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(65_536)))
+        // One link is as much as a read can hold, so finding the best of them takes a read for each.
+        for i in 0..100u64 { assert say(store, "insert into Road set a = one(Spot where n = 0), b = one(Spot where n = 1), far = ${200 - i}, words = $$words", params, anything) == "changed 1 " }
+        let text = "select sum(far from edges) as cost from cheapest(Road, far) where start.n = 0 and end.n = 1"
+        assert send_cut(store, watch, text, .None) == "cost | 101"
+        assert calls_of(watch, .Get) >= 100
+        for nth in [1u64, 20, 80] {
+            reset_watch(watch)
+            cut_short_at(watch, .Get, nth, .Stopped)
+            assert send_cut(store, watch, text, .None) == "nothing changed: stopped"
+            if calls_of(watch, .Get) > nth + 1 { dbg("It went on for ${calls_of(watch, .Get) - nth} reads") }
+            assert calls_of(watch, .Get) <= nth + 1
+        }
+    }
+}
+
+test "the cost of a link that leads nowhere isn't read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with(ROADS)?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(65_536)))
+        let later = uid(60).text()
+        // Links that lead somewhere come before, between and after the others, so none may get the wrong cost.
+        let roads: Vec<str> = []
+        for i in 0..30u64 {
+            let end = if i % 10 == 5 { "one(Spot where n = 1)" } else { "'$later'" }
+            // The last link that leads somewhere is the cheapest, and the first of the others would be.
+            roads.push("insert into Road set a = one(Spot where n = 0), b = $end, far = ${if i % 10 == 5 { 130 - i } else { 100 + i }}, words = $$words")
+        }
+        let (before, after) = (std.text.join(roads, "; "), "insert into Spot set id = '$later', n = 2")
+        let ask = "select 1 / (sum(far from edges) - 105) as x from cheapest(Road, far) where start.n = 0 and hops = 1"
+        assert send_cut_within(store, watch, "$before; select hops from cheapest(Road, far) where start.n = 0; $after", .None, params, until_late()) == "changed 31"
+        // Three costs, and the row at each end.
+        if calls_of(watch, .Get) > 8 { dbg("${calls_of(watch, .Get)} reads") }
+        assert calls_of(watch, .Get) <= 8
+        let other = store_with(ROADS)?
+        defer MemoryStore.release(move other)
+        // Links 5, 15 and 25 cost 125, 115 and 105. Nothing can be divided by 105 less 105.
+        assert say(other, "$before; $ask; $after", params, anything).starts_with("divide_by_zero")
+    }
+}
+
+test "the rows that a walk starts from are sorted in a way that can be stopped" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with(ROADS)?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into Spot set n = ${i + 2}" for i in 0..5_000u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 5000 "
+        let plain = looks_of(store, "select count(*) as c from Spot where n >= 0")
+        // It has read all the rows by then, and it's sorting them. The walk hasn't begun.
+        let limits = Limits { until: .Some(std.sys.Clock.now() + plain + 2), ..PLENTY }
+        assert send_cut_within(store, watch, "select end.n from reachable(Road) where start.n >= 0", .None, Params.new(), limits) == "nothing changed: time_limit"
+        if calls_of(watch, .Links) > 0 { dbg("It read links ${calls_of(watch, .Links)} times first") }
+        assert calls_of(watch, .Links) == 0
     }
 }

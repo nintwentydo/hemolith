@@ -61,7 +61,7 @@ priv fn check_rows(m: Plain, table: u32, mut d: PlainDice) needs { Rows } fails 
         for i in here { if m.rows[i].id == id { number = .Some(m.rows[i].number) } }
         assert Rows.number_of(table, id)? == number
     }
-    match Rows.highest(table) {
+    match Rows.highest(table)? {
         .Some(n) => assert !here.is_empty() && m.rows[here[here.len() - 1]].number == n,
         // It can give up if a lot of rows have gone from the end.
         .None => assert here.is_empty() || m.rows[here[here.len() - 1]].number + 64 <= plain_last(m, table),
@@ -342,14 +342,15 @@ priv fn change_rows(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bo
             let got = try Changes.delete(t.number, numbers, most, Cutoff {}, mut cleared)
             match plain_delete(mut m, t.number, numbers, most) {
                 .None => {
-                    assert got == Result<(), ChangeError>.Err(.TooManyRows)
+                    assert got == Result<u64, ChangeError>.Err(.TooManyRows)
                     tally.too_many += 1
                     false
                 },
                 .Some(want) => {
-                    assert got == Result<(), ChangeError>.Ok(())
                     tally.cleared += want.len()
                     for r in m.rows { if r.here { there -= 1 } }
+                    // It's how many went, cascades included.
+                    assert got == Result<u64, ChangeError>.Ok(there)
                     if there > numbers.len() { tally.cascaded += 1 }
                     assert cleared.len() == want.len()
                     for row in want { assert cleared.contains(row) }

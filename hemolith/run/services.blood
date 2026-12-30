@@ -70,8 +70,10 @@ pub service Rows {
     /// ascending row number. Links that go both ways follow the same rule as in [[Rows.links]].
     fn targets(index: u32, table: u32, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError }
 
-    /// The highest row number in the table, if that's quick to find. It only makes big walks faster.
-    fn highest(_table: u32) -> Option<u64> { .None }
+    /// The highest row number in the table, if that's quick to find. It makes big walks faster, and changes how
+    /// much memory they take. So it can't be `.None` one time and a number the next while the request sees the
+    /// same rows. If a read goes wrong, it fails like any other.
+    fn highest(_table: u32) -> Option<u64> fails { ReadError } { .None }
 }
 
 /// How a request changes things. One layer gives both this and [[Rows]], so each statement reads what
@@ -128,7 +130,11 @@ pub service Changes {
     /// Each row that had a reference cleared and is still there goes in `cleared` once, so that the
     /// caller can check it again. If more than `most` rows would be removed or cleared, it fails with
     /// `TooManyRows`.
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) fails { ChangeError }
+    ///
+    /// Gives how many rows it removed, so that the request pays for them all. Each counts once, and so do the
+    /// ones that went because of `on delete cascade`. Rows that were already gone don't count, and rows that
+    /// only had a reference cleared are in `cleared` instead.
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError }
 
     /// Moves the database to a new schema, doing every step in `steps`, which come from `schema.apply`.
     ///
