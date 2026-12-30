@@ -122,6 +122,8 @@ priv fn emit(mut l: Loader, mut space: Space, b: Vec<u8>, mut out: Vec<NewPage>)
     let number: Vec<u32> = []
     take_pages(mut space, 1, mut number)?
     let _ = l.pages.add(number[0].to_u64())
+    // As in `seal`: a mistake has to be found before the page gets a checksum.
+    if !is_whole(Plain { bytes: b }) { fail damaged(number[0]) }
     let at = PageRef { page: number[0], sum: checksum(b) }
     let .Some(words) = PageWords.from_bytes(b) else { fail damaged(at.page) }
     out.push(NewPage { at, words })

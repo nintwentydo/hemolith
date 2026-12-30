@@ -68,10 +68,14 @@ priv fn try_everything(mut t: std.rand.Rng, toy: Toy, s: Careless, n: u64) needs
             let key = if tree == 1 { even_key(i) } else { odd_key(i) }
             let _ = try get(s, root, key, mut val)
             let _ = try under(s, root, key.view_of()[..t.below(key.len())], mut got)
-            let c = Cursor.open(s, root, key, .None, if t.below(2) == 0 { .Backwards } else { .Forwards })
+            let way = if t.below(2) == 0 { Direction.Backwards } else { Direction.Forwards }
+            let c = Cursor.open(s, root, key, .None, way)
             let going = true
             let steps: u64 = 0
             while going && steps < 3 * n { going = (try c.next()) is .Ok(true); if going { let _ = try c.load(mut val) }; steps += 1 }
+            let end = if tree == 1 { even_key(t.below(n)) } else { odd_key(t.below(n)) }
+            let _ = try part(s, root, key, if t.below(3) == 0 { .None } else { .Some(end) }, way, t.below(2 * n), mut got)
+            for i in 0u64..got.len() { if got.value(i) is .Long { value } { let _ = try load(s, value, mut val) } }
         }
     }
     let w = Write.begin(s, toy.names, toy.number + 1)
@@ -175,6 +179,12 @@ priv fn flicker_is_right(toy: Toy, s: Flicker, calm: OnShelf) needs { std.sys.Fs
         under(calm, find_tree(calm, toy.names, 1)?, prefix, mut want)?
         assert got.len() == want.len() && got.len() == (if i < 150 { 20 } else { 0 })
         for j in 0u64..got.len() { assert got.key(j) == want.key(j) }
+        for way in [Direction.Forwards, .Backwards] {
+            let end = even_key(i * 20 + 1500)
+            let more = part(s, find_tree(s, toy.names, 1)?, prefix, .Some(end), way, i * 10, mut got)?
+            assert more == part(calm, find_tree(calm, toy.names, 1)?, prefix, .Some(end), way, i * 10, mut want)? && got.len() == want.len()
+            for j in 0u64..got.len() { assert got.key(j) == want.key(j) }
+        }
     }
     // The same write, with and without the wrong pages, seals to the same bytes.
     let sums: Vec<u32> = []
@@ -332,7 +342,7 @@ test "deleting most of a tree at random leaves it small" {
     }
 }
 
-test "a page that passes the check when it's read really is in order" (seed: u64) {
+test "a page that passes the check really is in order" (seed: u64) {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
@@ -385,6 +395,42 @@ test "damage with the right checksum is refused, and the error names the page" {
             assert (try get(s, root, odd_key(1), mut val)) == .Err(Error.Damaged { page: top.page, what: .Contents })
         }
         assert good.len() == PAGE
+    }
+}
+
+test "a wrong page with the right checksum is never copied into a new one" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(7)
+        let toy = stocked(mut t, file, 300)?
+        let .Some(top) = find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 2)?.top() else { return }
+        let good: Vec<u8> = []
+        if toy.shelf[top.page.to_u64()] is .Some(p) { assert p.words.as_view().copy_out(0, PAGE, mut good) }
+        let free = toy.space.free()
+        // The count, the level, the layout, the prefix's length, where the entries start, and the first slot's place and head.
+        for at in [6u64, 4, 5, 16, 18, 24, 29] {
+            let b = good.clone()
+            b[at] = b[at] ^ 0x55
+            // On the shelf nobody checks it, as if it had gone wrong in memory.
+            let root = Root { at: PageRef { page: top.page, sum: checksum(b) }, level: 1, entries: 300 }
+            let .Some(words) = PageWords.from_bytes(b) else { return }
+            toy.shelf[top.page.to_u64()] = .Some(NewPage { at: root.at, words })
+            let bad = Error.Damaged { page: top.page, what: .Contents }
+            let s = OnShelf { shelf: toy.shelf, file }
+            let k = Checker { seen: Bits.new(), problems: [] }
+            let none: Vec<Named> = []
+            k.tree(s, .Some(2), root, toy.number, false, mut none)
+            assert k.problems.len() > 0 && k.problems[0].page == top.page && k.problems[0].what == .Unreadable { error: bad }
+            // A write that changes it finds out while it's changing it, or when it's sealed.
+            let w = Write.begin(s, toy.names, toy.number + 1)
+            let t = open_tree(mut w, 2)?
+            w.trees[t].now = root
+            let put = try w.put(2, odd_key(1), [1u8])
+            let sealed = try w.seal(mut toy.space)
+            if put.is_err() { assert put == .Err(bad) && sealed is .Err(.WriteStopped) } else { assert sealed is .Err(e) && e == bad }
+            assert toy.space.free() == free
+        }
     }
 }
 
