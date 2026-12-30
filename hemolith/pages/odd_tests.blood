@@ -265,3 +265,49 @@ test "a tree that says it's empty too soon isn't thrown away" {
         assert (try w.seal(mut toy.space)) is .Err(.WriteStopped)
     }
 }
+
+test "emptying a tree that leads to the same page twice stops at once" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Following every pointer here would take 524,287 reads.
+        let toy = Toy.new()
+        let at = toy.place(20, leaf(5, [1u8]))
+        for level in 1u64..19 { at = toy.place(20 + level.to_u32(), branch(level, 5, [(1u8, at), (9u8, at)])) }
+        toy.name_it(50, Root { at, level: 18, entries: 2 })
+        clear_finds(toy, file, 1, 20)?
+        // The same long value in two entries.
+        clear_finds(build(.LongTwice), file, 2, 14)?
+        // The same page twice in one long value.
+        let toy = Toy.new()
+        let piece = long_page(PIECE, PER_PIECE, 5)
+        piece.resize_u8(PAGE, 9)
+        let part = word_of(toy.place(20, piece))
+        let list = long_page(LIST, 2, 5)
+        list.push_u64_le(part)
+        list.push_u64_le(part)
+        list.resize_u8(PAGE, 0)
+        let stub: Vec<u8> = []
+        push_long(LongValue { len: PER_PIECE * 2, at: toy.place(21, list), born: 5 }, mut stub)
+        let run = Run.new()
+        run.push([1u8], stub, true)
+        toy.name_it(50, Root { at: toy.place(22, page_of(run, 0, 5)), level: 0, entries: 1 })
+        clear_finds(toy, file, 1, 20)?
+    }
+}
+
+/// Whether both ways to empty a tree fail on page `twice`, and a load that was meant to replace it isn't lost.
+priv fn clear_finds(toy: Toy, file: std.os.Fd, tree: u64, twice: u32) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let s = OnShelf { shelf: toy.shelf, file }
+    let w = Write.begin(s, toy.names, 6)
+    assert (try w.clear(tree)) == .Err(damaged(twice))
+    // Nothing was let go of more than once on the way.
+    assert w.replaced.len() < 40
+    let w = Write.begin(s, toy.names, 6)
+    let space = Space.new()
+    let pages: Vec<NewPage> = []
+    let loaded = small_load(w, mut space, mut pages)?
+    assert (try w.adopt(tree, move loaded)) == .Err(damaged(twice))
+    w.abandon(mut space)
+    assert space.free() == pages.len()
+}

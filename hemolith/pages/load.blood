@@ -162,7 +162,8 @@ pub fn Write.adopt<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64, move lo
     w.trees[t].now = loaded.root
 }
 
-/// Empties a tree. It reads every page of it, to find out when each was made.
+/// Empties a tree. It reads every page of it, to find out when each was made. A tree that leads to the same page twice is
+/// damaged, and following it anyway could take forever.
 pub fn Write.clear<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64) needs { std.sys.Fs } fails { Error } {
     if w.stopped { fail Error.WriteStopped }
     w.stopped = true
@@ -172,8 +173,10 @@ pub fn Write.clear<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64) needs {
     if root.entries > 0 { todo.push((root.at, root.level)) }
     let below: Vec<PageRef> = []
     let longs: Vec<LongValue> = []
+    let seen = Bits.new()
     while todo.try_pop() is .Some(next) {
         let (at, level) = next
+        if !is_new(mut seen, at) { fail damaged(at.page) }
         let ok = false
         let born: u64 = 0
         below.clear()
@@ -186,11 +189,18 @@ pub fn Write.clear<S: PageReader + std.Copy>(mut w: Write<S>, tree: u64) needs {
         if !ok || born > w.number { fail damaged(source_of(w).name(at)) }
         let_go(mut w, at, born)
         for to in below { todo.push((to, level - 1)) }
-        for v in longs { let_go_value(mut w, v)? }
+        for v in longs {
+            let had = w.replaced.len()
+            let_go_value(mut w, v)?
+            for i in had..w.replaced.len() { if !seen.add(w.replaced[i].page.to_u64()) { fail damaged(w.replaced[i].page) } }
+        }
     }
     w.trees[t].now = EMPTY
     w.stopped = false
 }
+
+/// Whether this page hasn't come up before. A write's own pages have no number, and only ever one pointer to them.
+priv fn is_new(mut seen: Bits, at: PageRef) -> bool { at.page == 0 || seen.add(at.page.to_u64()) }
 
 /// Drops a write that was given a loaded tree, whether or not it took it, and gives back the load's page numbers. A write that
 /// wasn't can just be dropped.
