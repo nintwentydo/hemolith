@@ -72,6 +72,24 @@ class Translating(unittest.TestCase):
     def test_a_total_that_only_uses_the_row_outside_still_counts_the_rows_inside(self):
         self.assertEqual(self.ask("select count(s.cost from Trip) as a from Shop as s order by name"), [(3,), (0,), (3,)])
 
+    def test_counting_different_rows_counts_each_once(self):
+        # Shops 1 and 2 have three trips between them. Shop 3 has none.
+        schema = SCHEMA.replace("from src to dst)", "between src and dst inverse near)").replace("src references Shop inverse leaves", "src references Shop").replace(
+            "dst references Shop inverse arrives", "dst references Shop")
+        engine = SQLite()
+        self.addCleanup(engine.close)
+        engine.load("x", tables_from(schema), ROWS)
+        query = sql("select count(near) as a, count(distinct near) as b, count(distinct near as n where n.cost > 0) as c, count(distinct Trip) as d "
+                    "from Shop order by name", schema=schema)
+        self.assertEqual([tuple(r) for r in engine.run(query.sql)], [(3, 1, 0, 3), (3, 1, 1, 3), (0, 0, 0, 3)])
+
+    def test_a_group_key_can_start_a_longer_sum(self):
+        self.assertEqual(self.ask("select toll + toll + 1 as a, count(*) as n from Trip group by toll + toll order by a"), [(1, 1), (3, 1), (7, 1)])
+        self.assertEqual(self.ask("select toll * 2 * count(*) as a from Trip group by toll * 2 order by a"), [(0,), (2,), (6,)])
+        for text in ("select toll + 1 as a from Trip group by toll + 2", "select 1 + toll + 1 as a from Trip group by toll + 1"):
+            with self.subTest(text), self.assertRaises(Disagree):
+                sql(text)
+
     def test_routes(self):
         self.assertEqual(self.ask("select start.name as a, end.name as b, hops from reachable(Trip) order by a, b"),
                          [("B", "B", 2), ("B", "a", 1), ("a", "B", 1), ("a", "a", 2)])
@@ -162,7 +180,27 @@ class Making(unittest.TestCase):
                           "nodes", "edges", "first", "last", "a dot", "is null", "$parameters", "and", "or", "not", "arithmetic", "negative",
                           "one(… from …)", "exists(… from …)", "list(… from …)", "count(… from …)", "sum(… from …)", "min(… from …)",
                           "max(… from …)", "avg(… from …)", "count(…)", "sum(…)", "min(…)", "max(…)", "avg(…)", "sum(all …)",
-                          "count(distinct …)", "list(distinct …)", "order by in a list", "limit in a list"} - used, set())
+                          "count(distinct …)", "list(distinct …)", "order by in a list", "limit in a list",
+                          "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
+                          "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
+                          "enum default", "json default", "bytes default"} - used, set())
+
+    def test_a_cost_is_checked_in_several_ways(self):
+        beside, alone = set(), set()
+        for seed in range(80):
+            for table in Maker(seed).data()[0]:
+                alone |= {write(rule) for rule, _ in table.checks}
+                beside |= {write(rule) for f in table.fields for rule, _ in f.checks if f.name == "toll"}
+        ways = {"toll >= 0", "toll > -1", "0 <= toll", "-1 < toll", "toll != 4 and 0 <= toll"}
+        self.assertEqual(beside, ways)
+        self.assertTrue(alone & ways)       # The same rules, written on their own.
+
+    def test_a_longer_sum_that_starts_with_a_key_turns_up(self):
+        def longer(s):
+            keys = [k for k in getattr(s, "group", ()) if isinstance(k, t.Arithmetic)]
+            sums = [c.value for c in s.columns if isinstance(c.value, t.Arithmetic)] if keys else []
+            return any(len(c.rest) > len(k.rest) and write(c).startswith(write(k)) for c in sums for k in keys)
+        self.assertTrue(any(longer(s) for c in self.cases for s in c.request))
 
 
 class Noticing(unittest.TestCase):
@@ -240,7 +278,7 @@ class Noticing(unittest.TestCase):
                                                                                  "src references Shop inverse leaves on delete restrict,")))
 
         def caught(lie):
-            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}", timeout=2 if lie == "hang" else 60)
+            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}", timeout=2 if lie in ("hang", "skip-a-line") else 60)
             try:
                 return next((str(error) for error in map(partial(self.differs, checks), cases) if error), None)
             finally:
@@ -259,6 +297,25 @@ class Noticing(unittest.TestCase):
             checks.check(c)
         except Different as error:
             return str(error)
+
+    def test_the_rows_in_the_way_can_come_in_any_order(self):
+        def reply(change):
+            """Runs a delete that two trips block, and lets `change` rewrite the blockers in the reply."""
+            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing")
+            self.addCleanup(checks.close)
+            honest = checks.program.ask
+
+            def ask(*args):
+                got = honest(*args)
+                got["error"]["blockers"] = change(got["error"]["blockers"])
+                return got
+            checks.program.ask = ask
+            return self.differs(checks, case("delete from Shop where name = 'B'"))
+        self.assertIsNone(reply(lambda b: b))
+        self.assertIsNone(reply(lambda b: [dict(reversed(one.items())) for one in reversed(b)]))
+        for wrong in (lambda b: b[:1], lambda b: b + b[:1], lambda b: [{**one, "count": True} for one in b], lambda b: [], lambda b: None,
+                      lambda b: 5, lambda b: "x", lambda b: {"table": "Trip"}, lambda b: True, lambda b: [5, None], lambda b: [[b]]):
+            self.assertIn("rows in the way", reply(wrong) or "nothing")
 
     def test_a_program_can_use_other_names_for_errors(self):
         broken = case("select nothing from Shop")

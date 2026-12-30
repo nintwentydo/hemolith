@@ -9,6 +9,7 @@ A case is kept as a parse tree, so a failure can be made smaller by cutting part
 import argparse
 import dataclasses
 import json
+import operator
 import random
 import resource
 import sys
@@ -93,6 +94,9 @@ def write(tree):
             how = tree.how + " " if tree.how else ""
             if tree.small is None:
                 return f"{tree.name}({how}{', '.join(map(write, tree.args))})"
+            star = tree.args and isinstance(tree.args[0], t.Star)
+            if star and (how or tree.small.where and not tree.small.alias):     # count(* from s where c) is only another way
+                return f"{tree.name}({how}{write(tree.small)})"                 # to say count(s where c), so make both.
             args = how + ", ".join(map(write, tree.args)) + " from " if tree.args else ""
             return f"{tree.name}({args}{write(tree.small)})"
         case t.Small():
@@ -196,6 +200,7 @@ VALUES = {
 }
 RARE = {"int": ["9223372036854775807", "-9223372036854775808", 9007199254740991, "9007199254740992", "-9007199254740992"],
         "float": [0.1, 0.2, 0.7, 1e300, -1e300, 5e-324]}
+SIGNS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "!=": operator.ne}
 NUMBERS, ORDERED = ("int", "decimal"), ("int", "decimal", "float", "text", "boolean", "enum", "date", "time", "timestamp",
                                         "bytes", "id")
 
@@ -237,20 +242,23 @@ class Maker:
         """Some tables that can hold these rows, and the rows."""
         for tries in range(500):
             self.next_id, self.rare = 1, self.pick([0.02, 0.02, 0.02, 0.02, 0.4])
-            creates = self.tables()
+            creates = list(self.tables())
             self.model = tables_from(";\n".join(map(write, creates)))
             self.rows = {}
-            for c in creates:
+            for i, c in enumerate(creates):
                 self.rows[c.table] = self.some_rows(c)
+                creates[i] = self.with_check(c)
+            case = Case(tuple(creates), self.rows, (), {})
             try:
-                Database().open(";\n".join(map(write, creates)), self.rows)
-                return creates, self.rows
+                Database().open(case.schema, self.rows)
+                return tuple(creates), self.rows
             except Refused as error:
                 # Unique rules and checks sometimes don't suit the rows. Anything else is a mistake in here.
                 if error.code not in ("unique_clash", "check_failed", "duplicate_name") or tries == 499:
-                    raise Different(f"The tables and rows follow every rule, and the reference refuses them with {error.code}.") from None
+                    raise Different(f"The tables and rows follow every rule, and the reference refuses them with "
+                                    f"{error.code}. {error.message}\n{case.schema}\n{json.dumps(self.rows)}") from None
             except Exception as error:
-                raise Different(f"The reference broke on some tables and rows: {error!r}") from None
+                raise Different(f"The reference broke on some tables and rows: {error!r}\n{case.schema}\n{json.dumps(self.rows)}") from None
 
     def tables(self):
         names = self.rng.sample(["Shop", "Trip", "Person", "Note", "Item"], self.rng.randint(1, 4))
@@ -264,22 +272,48 @@ class Maker:
                 rule = self.pick(["cascade", "restrict", None, None] + (["set null"] * 2 if loose else []))
                 fields.append(self.new_field(w, "references", tuple((x, 0) for x in targets), optional=loose,
                                              inverse=next(ways, None) if self.chance(0.7) else None, on_delete=rule))
-            ends, uniques = (), ()
+            ends, uniques, rules = (), (), ()
             if self.chance(0.65):
                 other = self.pick(names[:i + 1]) if self.chance(0.85) else names[0]
-                both = self.chance(0.3)
+                both = self.chance(0.5)
                 start = self.pick(names[:i]) if i and self.chance(0.15) and not both else other
                 if table not in (start, other):     # A required reference to its own table can't have a first row.
                     fields += [self.new_field("src", "references", ((start, 0),), inverse=next(ways, None) if self.chance(0.6) else None,
                                               on_delete=self.pick(["cascade", None])),
                                self.new_field("dst", "references", ((other, 0),), inverse=next(ways, None) if self.chance(0.6) else None)]
-                    ends = (t.NewEnds("src", "dst", both, next(ways, None) if both and self.chance(0.7) else None, 0, 0),)
+                    ends = (t.NewEnds("src", "dst", both, next(ways, None) if both and self.chance(0.9) else None, 0, 0),)
+                    checks = ((self.cost_check(), 0),)
                     if self.chance(0.6) and "toll" not in words:
-                        fields.append(self.new_field("toll", "int", checks=((t.Compare(0, 0, ">=", name("toll"), lit("number", "0")), 0),)))
+                        beside = self.chance(0.7)       # The rule can stand beside the field or on its own.
+                        fields.append(self.new_field("toll", "int", checks=checks if beside else ()))
+                        rules = () if beside else checks
                     if self.chance(0.15):
                         uniques = ((("src", "dst"), 0),)
-            made.append(t.Create(0, 0, table, 0, tuple(fields), uniques, (), (), ends))
+            made.append(t.Create(0, 0, table, 0, tuple(fields), uniques, (), rules, ends))
         return tuple(made)
+
+    def cost_check(self):
+        """One of the ways to say a cost is never negative."""
+        def compare(left, sign, right):
+            return t.Compare(0, 0, sign, *(name(x) if x == "toll" else lit("number", x) for x in (left, right)))
+        return self.pick([compare("toll", ">=", "0"), compare("toll", ">=", "0"), compare("toll", ">", "-1"), compare("0", "<=", "toll"),
+                          compare("-1", "<", "toll"), t.Logic(0, 0, "and", (compare("toll", "!=", "4"), compare("0", "<=", "toll")))])
+
+    def with_check(self, create):
+        """Adds a check between two fields, if there are two alike. It's one the table's own rows pass."""
+        fields = self.model[create.table].fields
+        alike = [(a, b) for a, k in fields.items() for b, other in fields.items() if a != b and k == other
+                 and (k[0] in ("int", "float", "text", "date") or k[0] == "row" and len(k[1]) == 1)]
+        if not alike or self.chance(0.5):
+            return create
+        a, b = self.pick(alike)
+        read = int if fields[a][0] == "int" else lambda v: v
+        pairs = [(read(r[a]), read(r[b])) for r in self.rows[create.table] if None not in (r[a], r[b])]
+        signs = {"!=": operator.ne} if fields[a][0] == "row" else SIGNS
+        fits = [sign for sign, holds in signs.items() if all(holds(x, y) for x, y in pairs)]
+        if not fits:
+            return create
+        return replace(create, checks=(*create.checks, (t.Compare(0, 0, self.pick(fits), name(a), name(b)), 0)))
 
     def new_field(self, word, kind, details=(), optional=False, unique=False, default=None, checks=(), inverse=None, on_delete=None):
         return t.NewField(word, 0, kind, details, 0, optional, unique, default, checks, inverse, 0, on_delete, 0)
@@ -292,21 +326,37 @@ class Maker:
         checks = ()
         if kind == "int" and self.chance(0.2):
             checks = ((t.Compare(0, 0, self.pick([">=", ">", "!="]), name(word), lit("number", "-4")), 0),)
-        default = None
-        if kind == "int" and self.chance(0.2):
-            default = lit("number", self.pick(["3", "-1", "0"]))
+        default = self.starting_value(kind, details) if self.chance(0.2) else None
         return self.new_field(word, kind, details, self.chance(0.4), kind in ("int", "text") and self.chance(0.08), default, checks)
+
+    def starting_value(self, kind, details):
+        """A literal for `default`. Not now(), because no two programs would agree on it."""
+        if kind == "enum":
+            return lit("text", self.pick(details)[0])
+        if kind == "float":
+            return lit("number", self.pick(["0.5", "2", "-1.50", "-0.0", "0"]))
+        value = self.value((kind, int(details[0]) if details else ()))
+        if kind in ("int", "decimal"):
+            huge = "." not in str(value) and abs(int(value)) >= 2**63       # A whole number in the text has to fit an int.
+            return lit("number", "7" if huge else str(value))
+        return lit("boolean", value) if kind == "boolean" else lit("text", json.dumps(value) if kind == "json" else value)
 
     def some_rows(self, create):
         table, found = self.model[create.table], []
-        for _ in range(self.pick([0, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7])):
+        # Seven links from one row to itself make 13,699 routes, which is too much work. Five make 325.
+        for _ in range(self.pick([0, 1, 2, 2, 3, 3, 4, 4, 5, 5, *([5, 5] if create.ends else [6, 7])])):
             row = {"id": row_id(self.next_id)}
             for f, kind in table.fields.items():
                 row[f] = self.value(kind, found, create.table, f in table.optional)
+                while f == "toll" and int(row[f]) < 0:
+                    row[f] = self.value(kind)
                 if row[f] is None and f not in table.optional:
                     return found        # Nothing to point at.
             if create.ends and self.chance(0.2) and table.fields["src"] == table.fields["dst"]:
                 row["dst"] = row["src"]
+            elif create.ends and found and not create.uniques and self.chance(0.3):     # The same two ends again.
+                old, swap = self.pick(found), table.fields["src"] == table.fields["dst"] and self.chance(0.5)
+                row["src"], row["dst"] = (old["dst"], old["src"]) if swap else (old["src"], old["dst"])
             self.next_id += 1
             found.append(row)
         return found
@@ -370,14 +420,18 @@ class Maker:
 
     def small(self, place):
         """A small table to look in: its tree and the table its rows come from."""
+        def often(way, usual):      # Only a two-way link can lead to the same row twice, so go there more.
+            return usual if way[1] else usual * 6
         found = [(name(x), x) for x in self.model]
         bases = [(tree, kind[1][0]) for tree, kind in self.paths(place, deep=False) if kind[0] == "row" and len(kind[1]) == 1]
         if place.table:
-            found += [(name(w), self.rows_of(way, place.table)) for w, way in self.model[place.table].ways.items()] * 4
+            for w, way in self.model[place.table].ways.items():
+                found += [(name(w), self.rows_of(way, place.table))] * often(way, 4)
         if place.route and "edges" in place.route:
             found += [(name(w), place.route[w][0]) for w in ("nodes", "edges") if w in place.route] * 8
         for tree, table in bases:
-            found += [(dot(tree, w), self.rows_of(way, table)) for w, way in self.model[table].ways.items()] * 2
+            for w, way in self.model[table].ways.items():
+                found += [(dot(tree, w), self.rows_of(way, table))] * often(way, 2)
         return self.pick(found)
 
     def rows_of(self, way, owner):
@@ -427,20 +481,21 @@ class Maker:
             return t.Negative(0, 0, self.number(place, depth - 1))
         return self.little_total(place, depth)
 
-    def little_total(self, place, depth, floats=False):
-        """count, sum, min or max over a small table."""
+    def little_total(self, place, depth, floats=False, rows=False):
+        """count, sum, min or max over a small table. `rows` asks for a count of its rows."""
         source, table = self.small(place)
         inner = Place(table, self.alias(table, place), place)
         where = self.condition(inner, depth - 1) if self.chance(0.5) else None
-        fn = self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
+        fn = "count" if rows else self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
         how, args = "", (t.Star(0, 0),)
         if fn == "count":
-            roll = self.rng.random()
-            if roll < 0.5:
+            if not rows and self.chance(0.6):
                 tree, kind = self.pick(self.paths(inner))
                 args, how = (tree,), "distinct" if kind[0] == "row" or kind[0] != "json" and self.chance(0.4) else ""
-            elif roll < 0.6 and not where and not inner.alias:
-                return t.Call(0, 0, "count", "", (source,), None)
+            else:
+                how = "distinct" if self.chance(0.5) else ""        # each row once, or every match
+                if not where and not inner.alias:
+                    return t.Call(0, 0, "count", how, (source,), None)
         else:
             found = [x for x, k in self.paths(inner) if k[0] == "float"] if floats else []
             arg = self.pick(found) if found else self.number(inner, depth - 1)
@@ -580,10 +635,14 @@ class Maker:
         where = self.condition(place, 2) if self.chance(0.65) else None
         roll = self.rng.random()
         distinct, group, having = False, (), None
-        columns, unsorted = [], []
+        columns, unsorted, worked_out = [], [], []
         if roll < 0.3:
             keys = [(x, k) for x, k in self.paths(place) if k[0] in (*ORDERED, "row")]
-            if roll < 0.22 and keys:
+            if roll < 0.08:
+                key, *more = worked_out = self.group_key(place)
+                group = (key, *(x for x, k in self.rng.sample(keys, min(len(keys), self.pick([0, 0, 1]))) if k[0] != "row"))
+                columns += [self.pick(worked_out), *(x for x in (*more, *group[1:]) if self.chance(0.5))]
+            elif roll < 0.22 and keys:
                 group = tuple(x for x, _ in self.rng.sample(keys, min(len(keys), self.pick([1, 1, 2]))))
                 kinds = {x: k for x, k in keys}
                 for g in group:
@@ -602,6 +661,8 @@ class Maker:
         else:
             made = [self.any_value(place, 2) for _ in range(self.pick([1, 2, 2, 3]))]
             columns, unsorted = [x for x, _ in made], [x for x, k in made if not k or k[0] not in ORDERED]
+            if self.chance(0.2):
+                columns.append(self.little_total(place, 1, rows=True))
             distinct = self.chance(0.15)
             if distinct:
                 columns = [self.pick([x for x, k in self.paths(place) if k[0] in ORDERED] or [lit("number", "1")]) for _ in columns]
@@ -616,10 +677,28 @@ class Maker:
             keys = [name(c.heading) for c in named if c.value not in unsorted] * 2 + [c for c in columns if c not in unsorted]
             if not (distinct or roll < 0.3):
                 keys += [x for x, k in self.paths(place) if k[0] in ORDERED]
+            headings = {c.heading for c in named}       # One of these inside a key would make it something else.
+            keys = [k for k in keys if k not in worked_out or not bare_names(k) & headings]
             covered = {name(c.heading) for c in named if c.value in unsorted}   # A heading beats a field of the same name.
             keys = [k for k in keys if k not in covered and any(isinstance(x, t.Name) for x in nodes(k))]    # Not by a constant.
             order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2, 3]) if keys else 0))
         return t.Select(0, 0, distinct, tuple(named), source, place.alias, 0, where, group, having, order, *self.page(0.25))
+
+    def group_key(self, place):
+        """An expression to group by, then others that hold it."""
+        while True:
+            if self.chance(0.3):
+                key = self.condition(place, 1)
+                more = [t.Not(0, 0, key)]
+            else:
+                key = self.number(place, 2)
+                more = [t.Arithmetic(0, 0, key, ((self.pick("+-*"), lit("number", self.pick("123"))),))]
+                if isinstance(key, t.Arithmetic):       # `a + b` can also start a longer sum, such as `a + b + 1`.
+                    sign = self.pick("+-" if key.rest[0][0] in "+-" else "*")
+                    extra = self.pick([lit("number", self.pick("123")), t.Call(0, 0, "count", "", (t.Star(0, 0),), None)])
+                    more = [replace(key, rest=(*key.rest, (sign, extra)))]
+            if any(isinstance(x, t.Name) for x in nodes(key)):
+                return key, *more
 
     def total(self, place):
         fn = self.pick(["count", "count", "sum", "sum", "min", "max", "avg"])
@@ -650,7 +729,8 @@ class Maker:
             if kind != "reachable":
                 route |= {"edges": (table.name,), "first": (table.name,), "last": (table.name,)} | ({"nodes": start} if start == end else {})
             return t.Source(0, 0, kind, table.name, 0, extra), Place(None, None, None, route)
-        table = self.pick([x for x in self.model if self.rows[x] or self.chance(0.2)] or self.model)
+        both = [x for x, k in self.model.items() if any(not way[1] for way in k.ways.values())]    # Reached by a two-way link.
+        table = self.pick(both if both and self.chance(0.4) else [x for x in self.model if self.rows[x] or self.chance(0.2)] or self.model)
         return t.Source(0, 0, "table", table, 0), Place(table, self.alias(table, None))
 
     def change(self):
@@ -677,7 +757,8 @@ class Maker:
             table = self.pick(details)
             if len(details) == 1 and self.chance(0.3):
                 return self.constant(kind)
-            return self.only_one(table, place)
+            found = self.only_one(table, place)
+            return dot(found, "id") if self.chance(0.3) else found
         same = [x for x, k in self.paths(place) if k == kind]
         if word == "int" and self.chance(0.35):
             return t.Arithmetic(0, 0, self.pick(same) if same else lit("number", "1"), ((self.pick("+-*"), self.pick(same) if same else lit("number", "2")),))
@@ -705,6 +786,17 @@ def nodes(tree):
     elif isinstance(tree, tuple):
         for x in tree:
             yield from nodes(x)
+
+
+def bare_names(tree):
+    """The names in a tree that a heading could stand in for, which leaves out functions and dots."""
+    if isinstance(tree, t.Name):
+        return {tree.name}
+    if isinstance(tree, (t.Call, t.Dot)):
+        return set()
+    if dataclasses.is_dataclass(tree):
+        return set().union(*(bare_names(getattr(tree, f.name)) for f in dataclasses.fields(tree)))
+    return set().union(*map(bare_names, tree)) if isinstance(tree, tuple) else set()
 
 
 def swap(tree, old, new):
@@ -810,7 +902,7 @@ class Checks:
             return "skipped because the program hasn't built it"
         if code != asked.code:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
-        if sorted(map(str, error.get("blockers") or [])) != sorted(map(str, asked.blockers or [])):
+        if in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
         if saved(dump) != saved(asked.dump):
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
@@ -912,6 +1004,12 @@ def loose(answer):
 
 def show_answer(answer):
     return json.dumps(reply(answer, 0), ensure_ascii=False)[:600] if answer else "no error"
+
+
+def in_the_way(blockers):
+    """The rows that block a delete, whatever order they and their names come in. Anything but a list matches nothing."""
+    blockers = [] if blockers is None else blockers
+    return sorted(repr(key("", b)) for b in blockers) if isinstance(blockers, list) else "not a list"
 
 
 def saved(dump):
@@ -1063,18 +1161,25 @@ def could_repeat(case):
 def features(case):
     """Which parts of the language a case uses."""
     found = set()
+    for c in case.tables:
+        found |= {"a check between fields" for rule, _ in c.checks if isinstance(rule, t.Compare) and rule.left != name("toll")
+                  and isinstance(rule.left, t.Name)}
+        found |= {f"{f.type} default" for f in c.fields if f.default}
     for s in case.request:
         found.add(type(s).__name__.lower() + (" one" if getattr(s, "one", False) else ""))
         for word in ("where", "group", "having", "order", "limit", "offset", "distinct", "alias"):
             if getattr(s, word, None):
                 found.add(word)
+        if any(not isinstance(g, (t.Name, t.Dot)) for g in getattr(s, "group", ())):
+            found.add("group by an expression")
         if isinstance(s, t.Select):
             found.add(f"from {s.source.kind if s.source.kind != 'table' else 'a table'}")
         for x in nodes(s):
             if isinstance(x, t.Call):
                 found.add(f"{x.name}(… from …)" if x.small else f"{x.name}(…)")
                 if x.how:
-                    found.add(f"{x.name}({x.how} …)")
+                    rows = x.small and isinstance(x.args[0], t.Star)
+                    found.add("count(distinct rows …)" if rows else f"{x.name}({x.how} …)")
                 if x.small and x.small.order:
                     found.add("order by in a list")
                 if x.small and x.small.limit:
