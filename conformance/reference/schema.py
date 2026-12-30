@@ -130,8 +130,8 @@ class Declarer:
             names.append(name)
         if f.type == "enum":
             for name, at in f.details:
-                if len(name.encode()) > MOST_CHOICE or any(c < " " or c == "\x7f" for c in name):
-                    raise Refused("bad_rule", f"A choice can have {MOST_CHOICE} bytes, all on one line.", at)
+                if len(name.encode()) > MOST_CHOICE or any(c < " " or "\x7f" <= c <= "\x9f" for c in name):
+                    raise Refused("bad_rule", f"A choice can have {MOST_CHOICE} bytes, and no control characters such as a line break.", at)
             return Type("enum", choices=tuple(names))
         for name, at in f.details:
             if name not in self.schema.tables:

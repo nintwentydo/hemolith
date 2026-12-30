@@ -1,4 +1,5 @@
 """A sloppy question proves nothing, so the reader refuses it."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +65,14 @@ class Reading(unittest.TestCase):
 
     def test_good_ones(self):
         self.passes(GOOD + CHANGE)
+
+    def test_only_a_line_feed_ends_a_line(self):
+        """Python counts these four as the end of a line too, so a text that holds one could be cut in half."""
+        for c in "\x1e\x85\u2028\u2029":
+            said = f"x{c}y"
+            text = GOOD.replace("Thing order by number", f"Thing where note = '{said}'").replace("[2]\n", "")
+            with self.subTest(hex(ord(c))):
+                self.passes(text, rows=f'table Thing number note\na {json.dumps([1, said], ensure_ascii=False)}\nb [2, "x"]\n')
 
     def test_sloppy_ones(self):
         for name, old, new, why in [

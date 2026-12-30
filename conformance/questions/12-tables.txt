@@ -1190,14 +1190,31 @@ two'))
 create table Truck (size enum('one	two'))
 --- refuse bad_rule
 
-=== A choice with a delete character in it
-why: After the `n` is the character U+007F, which most editors don't show. It's a control character, like a tab.
+=== A choice with a control character you can't see
+why: After the `n` is a control character that most editors don't show. In order they're U+0001, U+007F, U+0080, U+0085 and U+009F. The last request has U+00A0, a space that keeps two words together, which isn't one.
 reading: choice-length
 --- schema
 create table Van (number int)
 --- ask
+create table Truck (size enum('one'))
+--- refuse bad_rule
+--- ask
 create table Truck (size enum('one'))
 --- refuse bad_rule
+--- ask
+create table Truck (size enum('one'))
+--- refuse bad_rule
+--- ask
+create table Truck (size enum('one'))
+--- refuse bad_rule
+--- ask
+create table Truck (size enum('one'))
+--- refuse bad_rule
+--- ask
+create table Truck (size enum('on e'))
+--- changed 0
+--- after
++ table Truck
 
 === The longest name for a parameter
 why: The `$` isn't part of the name. The first name is 63 letters long, and the second is 64. Two names further in are the same length.

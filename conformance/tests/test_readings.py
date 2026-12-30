@@ -189,7 +189,9 @@ class Readings(Case):
 
     def test_choice_length(self):
         self.table(None, f"create table A (a enum('{'é' * 127}x', ''))")
-        self.table("bad_rule", f"create table A (a enum('{'é' * 128}'))", "create table A (a enum('a\nb'))", "create table A (a enum('a\x7fb'))")
+        self.table("bad_rule", f"create table A (a enum('{'é' * 128}'))", "create table A (a enum('a\nb'))",
+                   *(f"create table A (a enum('a{chr(n)}b'))" for n in (*range(32), *range(127, 160))))
+        self.table(None, *(f"create table A (a enum('a{c}b'))" for c in " ~\xa0\xad\u2028"))
 
     def test_later_tables(self):
         self.works("create table Hen (first_egg references Egg optional inverse layer, n int); create table Egg (hen references Hen optional inverse eggs)")

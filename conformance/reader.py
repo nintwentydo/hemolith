@@ -88,7 +88,7 @@ class Data:
         self.labels = {}                                            # label to (table, ID)
         self.rows = {name: [] for name in self.schema.tables}       # in the form `open` uses
         found, table, names = [], None, []
-        for line in rows.splitlines():
+        for line in rows.split("\n"):
             if not line.strip() or line.startswith("#"):
                 continue
             first, _, rest = line.partition(" ")
@@ -185,7 +185,7 @@ class Reader:
 
     def load(self, rows, name=None, schema=None):
         """Rows can name the tables they use with a first line of `schema shop`."""
-        lines = [x for x in rows.splitlines() if x.strip() and not x.startswith("#")]
+        lines = [x for x in rows.split("\n") if x.strip() and not x.startswith("#")]
         if lines and lines[0].startswith("schema "):
             if schema is not None:
                 raise BadQuestion("The rows name a schema, and the question has its own as well.")
@@ -218,7 +218,7 @@ class Reader:
         return questions, problems
 
     def read_file(self, path):
-        lines = path.read_text().splitlines()
+        lines = path.read_text().rstrip("\n").split("\n")     # splitlines() would also cut at U+0085 and U+2028.
         starts = [i for i, line in enumerate(lines) if line.startswith("=== ")]
         head = self.head(lines[:starts[0]] if starts else lines)
         found = []
