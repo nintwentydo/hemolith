@@ -320,6 +320,8 @@ def clock_text(value):
 def from_json(value, type):
     """Reads a saved value in the form `open` uses. Unlike a parameter, it can only be this type."""
     def wrong():
+        if isinstance(value, Unkept):
+            return Refused("bad_value", f"A value for {type} {value.why}.")
         return Refused("bad_value", f"{shorten(str(value))} doesn't fit {type}.")
     kind = type.name
     if value is None:

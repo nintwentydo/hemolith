@@ -385,6 +385,17 @@ class SmallRules(Case):
         self.gives("select -9223372036854775808 as x from Post", [["-9223372036854775808"]])
         self.refuses("bad_value", "update Item set data = 'null' where true")
 
+    def test_text_beside_a_float(self):
+        for value in ("5", "hello", ""):
+            self.refuses("type_mismatch", "select rate + $x as a from Item", "select 1 - $x + rate as a from Item", x=value)
+
+    def test_a_number_that_never_fits_is_said_plainly(self):
+        reply = Server().answer(b'{"open": {"schema": "create table T (f float)", "rows": {"T": [{"id": "%s", "f": 1%s}]}}}'
+                                % (row_id(1).encode(), b"0" * 400))
+        self.assertEqual(reply["error"]["code"], "bad_value")
+        self.assertIn("too big", reply["error"]["message"])
+        self.assertNotIn("Unkept", reply["error"]["message"])
+
     def test_leading_zeros_never_matter(self):
         # Python won't read more than 4,300 digits, so these used to crash.
         zeros = "0" * 5000
@@ -411,7 +422,7 @@ class SmallRules(Case):
             self.assertEqual(error["code"], "type_mismatch")
             self.assertIn("$n is text", error["message"])
             self.assertIn("no quotes", error["message"])
-        self.refuses("bad_value", "select rate + $n as a from Item", n="ten")
+        self.refuses("type_mismatch", "select rate + $n as a from Item", n="ten")
 
     def test_uncertain_conditions(self):
         self.gives("select count(items where order != 1) as n from Customer where email = 'ana'", [[1]])
