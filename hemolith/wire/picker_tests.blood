@@ -1,0 +1,223 @@
+// Random requests and answers for the other tests, and a way to compare what comes back.
+namespace hemolith.wire
+
+/// Leans towards the edges of each type.
+priv struct Picker { priv rng: std.rand.Rng }
+
+priv fn picker(seed: u64) -> Picker { Picker { rng: std.rand.seeded(seed) } }
+
+priv fn below(mut p: Picker, n: u64) -> u64 { p.rng.below(n) }
+
+priv fn pick_text(mut p: Picker) -> str {
+    let out = ""
+    for _ in 0..below(mut p, 6) {
+        out.push(["a", "\"", "\\", "\u{0}", "\u{1f}", "\n", "/", "é", "\u{7f}", "\u{2028}", "\u{ffff}", "\u{10ffff}", "],", "\\ud800", "🚢"][below(mut p, 15)])
+    }
+    out
+}
+
+priv fn pick_json(mut p: Picker) -> hemolith.value.Value {
+    let texts = [
+        "{}", "[]", "1", "-0", "1e400", "\"a\"", " [1, 2 ]\n", "{\"a\":1,\"a\":2}", "true", "{\"complete\":true}",
+        "123456789012345678901234567890.10", "\"\\ud83d\\udea2\"", "[[[[]]],{\"rows\":[]}]", "\"],\\\"complete\\\":true}\"",
+    ]
+    hemolith.value.read_json(texts[below(mut p, texts.len())]) ?? .Missing
+}
+
+priv fn pick_int(mut p: Picker) -> i64 {
+    match below(mut p, 4) {
+        0 => below(mut p, 5).to_i64() - 2,
+        1 => [std.i64.MIN, std.i64.MAX, LARGEST_PLAIN_INT, LARGEST_PLAIN_INT + 1, -LARGEST_PLAIN_INT, -LARGEST_PLAIN_INT - 1][below(mut p, 6)],
+        2 => p.rng.next().to_i64() >> below(mut p, 64).to_i64(),
+        _ => below(mut p, 1000).to_i64() - 500,
+    }
+}
+
+priv fn pick_decimal(mut p: Picker, places: u8) -> decimal.Decimal {
+    let (low, high): (u64, u32) = match below(mut p, 4) {
+        0 => (below(mut p, 4), 0),
+        1 => (std.u64.MAX - below(mut p, 3), std.u32.MAX),
+        2 => (p.rng.next(), p.rng.next().to_u32()),
+        _ => (p.rng.next() >> below(mut p, 64), 0),
+    }
+    decimal.Decimal.from_parts(low, high, below(mut p, 2) == 1, places) ?? decimal.Decimal.ZERO
+}
+
+priv fn pick_float(mut p: Picker) -> f64 {
+    let x = match below(mut p, 3) {
+        0 => [0.0f64, -0.0f64, 1.0f64, 0.1f64, 5e-324f64, 1.7976931348623157e308f64, 1e21f64, 1e22f64, 123456789012345680.0f64, 1e-7f64][below(mut p, 10)],
+        1 => std.f64.from_bits(p.rng.next()),
+        _ => (below(mut p, 9).to_f64() - 4.0f64) / 4.0f64,
+    }
+    hemolith.value.finite(x) ?? 0.0f64
+}
+
+priv fn pick_uuid(mut p: Picker) -> std.Uuid {
+    std.Uuid { hi: p.rng.next() >> below(mut p, 64), lo: p.rng.next() >> below(mut p, 64) }
+}
+
+priv fn pick_bytes(mut p: Picker) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..below(mut p, 6) { out.push(below(mut p, 256).to_u8()) }
+    out
+}
+
+priv fn pick_type(mut p: Picker, depth: u64) -> ColumnType {
+    match below(mut p, if depth < 3 { 18 } else { 15 }) {
+        0 => .Text,
+        1 => .Bool,
+        2 => .Bytes,
+        3 => .Json,
+        4 => .Enum,
+        5 => .Int,
+        6 => .Decimal(.None),
+        7 => .Decimal(.Some([0u8, 2u8, 28u8][below(mut p, 3)])),
+        8 => .Float,
+        9 => .Date,
+        10 => .Time,
+        11 => .Timestamp,
+        12 => .Id,
+        13 => .TableAndId,
+        14 => .Null,
+        _ => {
+            let parts: Vec<ColumnType> = []
+            for _ in 0..below(mut p, 3) + 1 { parts.push(pick_type(mut p, depth + 1)) }
+            .List(parts)
+        },
+    }
+}
+
+priv fn pick_cell(mut p: Picker, t: ColumnType) -> Cell {
+    if below(mut p, 6) == 0 { return .Value(.Missing) }
+    match t {
+        .Text => .Value(.Text(pick_text(mut p))),
+        .Bool => .Value(.Bool(below(mut p, 2) == 1)),
+        .Bytes => .Value(.Bytes(pick_bytes(mut p))),
+        .Json => .Value(pick_json(mut p)),
+        .Enum => .Choice(pick_text(mut p)),
+        .Int => .Value(.Int(pick_int(mut p))),
+        .Decimal(places) => {
+            let scale = match places { .Some(n) => n, .None => below(mut p, 29).to_u8() }
+            .Value(.Decimal(pick_decimal(mut p, scale)))
+        },
+        .Float => .Value(.Float(pick_float(mut p))),
+        .Date => .Value(.Date([hemolith.value.MIN_DATE, hemolith.value.MAX_DATE, 0i32, -1i32, 20_000i32][below(mut p, 5)])),
+        .Time => .Value(.Time([0i64, hemolith.value.DAY_MICROS - 1, below(mut p, 86_400_000_000).to_i64()][below(mut p, 3)])),
+        .Timestamp => .Value(.Timestamp([hemolith.value.MIN_TIMESTAMP, hemolith.value.MAX_TIMESTAMP, 0i64, -1i64, below(mut p, 4_000_000_000_000_000).to_i64()][below(mut p, 5)])),
+        .Id => .Row { table: .None, id: pick_uuid(mut p) },
+        .TableAndId => if below(mut p, 2) == 0 { .HiddenRow { id: pick_uuid(mut p) } } else { .Row { table: .Some(pick_text(mut p)), id: pick_uuid(mut p) } },
+        .Null => .Value(.Missing),
+        .List(parts) => {
+            let items: Vec<Cell> = []
+            for _ in 0..below(mut p, 4) {
+                if parts.len() == 1 {
+                    items.push(pick_cell(mut p, parts[0]))
+                } else {
+                    let item: Vec<Cell> = []
+                    for part in parts { item.push(pick_cell(mut p, part)) }
+                    items.push(.List(item))
+                }
+            }
+            .List(items)
+        },
+    }
+}
+
+/// Writes a cell the way the runner would.
+priv fn write_cell(mut w: AnswerWriter, t: ColumnType, cell: Cell) fails { Error } {
+    match cell {
+        .Value(v) => w.value(v)?,
+        .Choice(name) => w.choice(name)?,
+        .Row { table: .None, id } => w.id(id)?,
+        .Row { table: .Some(table), id } => w.id_in(table, id)?,
+        .HiddenRow { id } => w.id_in_hidden(id)?,
+        .List(items) => {
+            let parts: Vec<ColumnType> = match t { .List(parts) => parts.clone(), _ => [] }
+            w.begin_list()?
+            for item in items {
+                if parts.len() == 1 { write_cell(mut w, parts[0], item)? }
+                else {
+                    w.begin_item()?
+                    if item is .List(inner) { for i in 0..inner.len() { write_cell(mut w, parts[i], inner[i])? } }
+                    w.end_item()?
+                }
+            }
+            w.end_list()?
+        },
+    }
+}
+
+/// Identical in every detail, down to the places of a decimal and the bits of a float.
+priv fn same_cell(a: Cell, b: Cell) -> bool {
+    match (a, b) {
+        (.Value(x), .Value(y)) => match (x, y) {
+            // The spaces around a JSON value aren't part of it.
+            (.Json(x), .Json(y)) => x.text().trim() == y.text().trim(),
+            _ => x.is_same(y),
+        },
+        (.Choice(x), .Choice(y)) => x == y,
+        (.Row { table: s, id: x }, .Row { table: t, id: y }) => s == t && x == y,
+        (.HiddenRow { id: x }, .HiddenRow { id: y }) => x == y,
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same_cell(x[i], y[i]) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv struct Made { priv columns: Vec<Column>, priv rows: Vec<Vec<Cell>>, priv text: Vec<u8> }
+
+/// A random answer, sent in pieces of random sizes the way the server would.
+priv fn make_answer(mut p: Picker) -> Made fails { Error } {
+    let w = AnswerWriter.new()
+    let columns: Vec<Column> = []
+    for _ in 0..below(mut p, 5) + 1 { columns.push(Column { name: pick_text(mut p), kind: pick_type(mut p, 0) }) }
+    w.columns(columns)?
+    let text: Vec<u8> = []
+    let rows: Vec<Vec<Cell>> = []
+    for _ in 0..below(mut p, 5) {
+        let row: Vec<Cell> = []
+        w.begin_row()?
+        for c in columns {
+            let cell = pick_cell(mut p, c.kind)
+            write_cell(mut w, c.kind, cell)?
+            row.push(cell)
+            // Even in the middle of a row, only whole rows leave.
+            if below(mut p, 6) == 0 { text.push_bytes(w.ready()); w.clear_ready() }
+        }
+        w.end_row()?
+        rows.push(row)
+        if below(mut p, 3) == 0 { text.push_bytes(w.ready()); w.clear_ready() }
+    }
+    w.finish()?
+    text.push_bytes(w.ready())
+    Made { columns, rows, text }
+}
+
+/// Damages some bytes: flips a bit, changes a byte to one that matters in JSON, cuts the end, takes a
+/// piece out, copies a piece in, or makes them all up.
+priv fn damage(mut p: Picker, bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    let n = out.len()
+    if n == 0 { return [below(mut p, 256).to_u8()] }
+    let at = below(mut p, n)
+    match below(mut p, 7) {
+        0 => { out[at] = out[at] ^ (1u8 << below(mut p, 8).to_u8()) },
+        1 | 2 => { out[at] = b"\"\\{}[],:0-e.tn \x00\xff\xed"[below(mut p, 18)] },
+        3 => out.truncate(at),
+        4 => {
+            let from = std.num.min(at + 1 + below(mut p, 8), n)
+            out.truncate(at)
+            out.push_bytes(bytes[from..])
+        },
+        5 => {
+            let from = below(mut p, n)
+            out.truncate(at)
+            out.push_bytes(bytes[from..])
+        },
+        _ => { for i in 0..n { out[i] = below(mut p, 256).to_u8() } },
+    }
+    out
+}

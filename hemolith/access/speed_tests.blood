@@ -64,6 +64,25 @@ pub fn bench_check_admin(mut b: std.perf.Bencher) -> u64 {
     allowed
 }
 
+/// Copying what a login may do, with two roles on whole databases. Every request does this.
+pub fn bench_allowed_two_roles(mut b: std.perf.Bencher) -> u64 {
+    let (s, login) = busy_server(1)
+    s.roles[0].grants = [Grant { place: .Database { database: d }, allowed: READ | ADD } for d in 0u32..4]
+    s.roles.push(Role { id: s.next_role, name: "second", grants: [Grant { place: .Database { database: d }, allowed: CHANGE } for d in 0u32..4] })
+    for u in mut s.users { if u.id == login.user { u.roles.push(s.next_role) } }
+    let allowed: u64 = 0
+    while b.step() { if s.allowed(login, 1, { t: u32 => t < 100 }).can_change_any() { allowed += 1 } }
+    allowed
+}
+
+/// The same with permissions on 5,000 single tables, all still there.
+pub fn bench_allowed_5000_tables(mut b: std.perf.Bencher) -> u64 {
+    let (s, login) = busy_server(1)
+    let allowed: u64 = 0
+    while b.step() { if s.allowed(login, 1, { t: u32 => t < 1_000_000 }).has_any() { allowed += 1 } }
+    allowed
+}
+
 /// Writing out all 10,000 users.
 pub fn bench_save_everything(mut b: std.perf.Bencher) -> u64 {
     let (s, _login) = busy_server(1)

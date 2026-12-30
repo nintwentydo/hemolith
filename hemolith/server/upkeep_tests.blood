@@ -1,0 +1,47 @@
+namespace hemolith.server
+
+priv const TENTH: u64 = 100_000_000
+
+test "a failure that goes on is logged once, then once a minute with a count" {
+    let t = Trouble {}
+    let lines: Vec<str> = []
+    for i in 0..1_250u64 { if note(mut t, .Some("The disk\nis full."), 5 + i * TENTH) is .Some(line) { lines.push(line) } }
+    let shown = "The disk\\u{a}is full."
+    assert lines == ["Upkeep failed: $shown", "Upkeep failed (and 599 more since the last line): $shown", "Upkeep failed (and 599 more since the last line): $shown"]
+}
+
+test "it's logged once when it works again, and a new failure is news again" {
+    let t = Trouble {}
+    let lines: Vec<str> = []
+    for i in 0..100u64 {
+        let failed: Option<str> = if i < 10 || i == 60 { .Some("No.") } else { .None }
+        if note(mut t, failed, i * TENTH) is .Some(line) { lines.push("$i $line") }
+    }
+    assert lines == ["0 Upkeep failed: No.", "14 Upkeep works again", "60 Upkeep failed: No.", "65 Upkeep works again"]
+}
+
+test "failures that take turns, or come and go, can't fill the log" {
+    let t = Trouble {}
+    let lines: u64 = 0
+    for i in 0..600u64 { if note(mut t, .Some(if i % 2 == 0 { "One." } else { "Another." }), i * TENTH) is .Some(_) { lines += 1 } }
+    assert lines <= 60
+    // The one that's there at the end was logged.
+    assert t.said.is_some()
+    let t = Trouble {}
+    let lines: u64 = 0
+    for i in 0..600u64 { if note(mut t, if i % 3 == 0 { .Some("Now and then.") } else { .None }, i * TENTH) is .Some(_) { lines += 1 } }
+    assert lines == 1
+}
+
+test "another failure is logged soon, even if it began just after the first" {
+    let t = Trouble {}
+    let lines: Vec<str> = []
+    for i in 0..30u64 { if note(mut t, .Some(if i == 0 { "One." } else { "Another." }), i * TENTH) is .Some(line) { lines.push("$i $line") } }
+    assert lines == ["0 Upkeep failed: One.", "10 Upkeep failed (and 9 more since the last line): Another."]
+}
+
+test "a long message is cut, between two characters" {
+    let t = Trouble {}
+    let line = note(mut t, .Some("x${std.text.repeat("é", 5_000)}"), 0) ?? ""
+    assert line.len() < 1_100 && line.ends_with("é")
+}

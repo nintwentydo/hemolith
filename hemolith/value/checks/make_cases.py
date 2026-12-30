@@ -399,7 +399,7 @@ def read(t, s):
     days, rest = read_date(s[:10]), s[10:]
     if not rest:
         raise Refused("no_time_zone")
-    m = re.match(r"[T ]([0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?)(.*)\Z", rest, re.S)
+    m = re.match(r"T([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?)(.*)\Z", rest, re.S)
     if not m:
         raise Refused("bad_text")
     clock, zone = read_time(m[1]), m[2]
@@ -407,14 +407,14 @@ def read(t, s):
         raise Refused("no_time_zone")
     offset = 0
     if zone != "Z":
-        z = re.match(r"([+-])([0-9]{2})(?::?([0-9]{2}))?(.*)\Z", zone, re.S)
-        if not z or z[4] and z[3] is None:
+        z = re.match(r"([+-])([0-9]{2}):([0-9]{2})(.*)\Z", zone, re.S)
+        if not z:
             raise Refused("bad_text")
-        if int(z[2]) > 15 or int(z[3] or 0) > 59:
+        if int(z[2]) > 15 or int(z[3]) > 59:
             raise Refused("out_of_range")
         if z[4]:
             raise Refused("bad_text")
-        offset = (int(z[2]) * 60 + int(z[3] or 0)) * 60_000_000 * (-1 if z[1] == "-" else 1)
+        offset = (int(z[2]) * 60 + int(z[3])) * 60_000_000 * (-1 if z[1] == "-" else 1)
     moment = days * DAY + clock - offset
     if not MIN_TS <= moment <= MAX_TS:
         raise Refused("out_of_range")
@@ -431,19 +431,16 @@ def read_date(s):
 
 
 def read_time(s):
-    m = re.match(r"([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(.*)\Z", s, re.S)
-    # A colon or a point has to have digits after it. Anything else left over is looked at last,
-    # because the problem nearest the start is the one that's reported.
-    if not m or m[5][:1] == ":" and m[3] is None or m[5][:1] == "." and m[3] and m[4] is None:
+    m = re.match(r"([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?(.*)\Z", s, re.S)
+    # A point has to have 1 to 6 digits after it. Anything else left over is looked at last, because the
+    # problem nearest the start is the one that's reported.
+    if not m or m[4] is not None and not 1 <= len(m[4]) <= 6:
         raise Refused("bad_text")
-    fraction = (m[4] or "").ljust(6, "0")
-    if fraction[6:].strip("0"):
-        raise Refused("inexact")
-    if int(m[1]) > 23 or int(m[2]) > 59 or int(m[3] or 0) > 59:
+    if int(m[1]) > 23 or int(m[2]) > 59 or int(m[3]) > 59:
         raise Refused("out_of_range")
     if m[5]:
         raise Refused("bad_text")
-    return ((int(m[1]) * 60 + int(m[2])) * 60 + int(m[3] or 0)) * 10**6 + int(fraction[:6])
+    return ((int(m[1]) * 60 + int(m[2])) * 60 + int(m[3])) * 10**6 + int((m[4] or "").ljust(6, "0"))
 
 
 def float_text(x):
@@ -709,6 +706,26 @@ def text_near(p, t):
         i = r.randrange(len(s))
         s = s[:i] + r.choice(" -.:e0Z٣") + s[i + 1 :]
     return s
+
+
+def time_near(p, t):
+    """A date, a time or a timestamp that's mostly written right, with one thing changed about half the time.
+    `text_near` makes stranger ones, and nearly all of those are refused."""
+    r = p.r
+    day, clock = date_text(p.days()), time_text(p.micros())
+    zone = r.choice(["Z", "Z", "%s%02d:%02d" % (r.choice("+-"), r.randrange(16), r.choice([0, 0, 30, 45, 59]))])
+    whole = {"date": day, "time": clock, "ts": day + "T" + clock + zone}[t]
+    if r.random() < 0.5:
+        return whole
+    short, odd_zones = clock[:5], ["", "z", " Z", "+10", "+1000", "+1:00", "+10:0", "+16:00", "-16:00", "+15:60", "+10:00:00", "UTC", "+", "Z0"]
+    changed = {
+        "date": [day + " ", " " + day, day.replace("-", "/"), day.replace("-", ""), day[1:], "0" + day, day[:8] + str(int(day[8:])), day + "T", day[:7]],
+        "time": [short, clock[1:], clock + "0", clock[:8] + ".", clock[:8] + ".1234560", clock[:8] + ".000000", clock[:8] + ",5", clock + "Z", " " + clock,
+                 "24:00:00", "12:60:00", "23:59:60", short + ":" + clock[7], clock.replace(":", "")],
+        "ts": [day + r.choice([" ", "t", "", "  ", "_"]) + clock + zone, day + "T" + short + zone, day + "T" + clock[:8] + ".1234567" + zone,
+               day + "T24:00:00" + zone, day + "T12:60:00" + zone, day + "T23:59:60" + zone] + [day + "T" + clock + z for z in odd_zones],
+    }[t]
+    return r.choice(changed)
 
 
 # In this order, `and` is the lower of the two and `or` is the higher.
@@ -1096,6 +1113,11 @@ def cases(seed, size):
         say("grow %s = %s" % (words, answer(lambda: grown_average(values))))
     # A kind of case that never came up would look like one that passed.
     assert len(counts) == 11 and min(counts.values()) > 1, counts
+    # At the end, so adding these left every case before them as it was.
+    for _ in range(150 * size):
+        t = r.choice(["date", "time", "ts", "ts"])
+        s = time_near(p, t)
+        say("read %s %s = %s" % (t, hexed(s), answer(lambda: read(t, s))))
     return out
 
 
