@@ -1,4 +1,5 @@
-/// A text index held in memory. It's for tests, and as the plainest example of a [[TextIndex]].
+/// A text index held in memory. It's for tests, and it's the plainest example of a
+/// [[TextIndex]] layer.
 namespace hemolith.search
 
 @derive(Eq, Show)
@@ -80,49 +81,49 @@ priv fn value_at(x: MemoryIndex, at: u64, key: [u8]) -> Option<[u8]> {
 
 priv fn get(x: MemoryIndex, key: [u8]) -> Option<[u8]> { value_at(x, seek_key(x, key, 0), key) }
 
-impl TextIndex for MemoryIndex {
-    fn settings(t: Self) -> Option<Vec<u8>> fails { Error } {
-        if get(t, Key.Settings.bytes()) is .Some(v) { .Some(v.to_vec()) } else { .None }
+pub layer TextIndex.InMemory(index: view MemoryIndex): TextIndex {
+    fn settings() -> Option<Vec<u8>> fails { Error } {
+        if get(index, Key.Settings.bytes()) is .Some(v) { .Some(v.to_vec()) } else { .None }
     }
 
-    fn totals(t: Self) -> Totals fails { Error } {
-        if get(t, Key.Totals.bytes()) is .Some(v) { read_totals(v)? } else { Totals { rows: 0, words: 0 } }
+    fn totals() -> Totals fails { Error } {
+        if get(index, Key.Totals.bytes()) is .Some(v) { read_totals(v)? } else { Totals { rows: 0, words: 0 } }
     }
 
-    fn rows_with(t: Self, word: str) -> u64 fails { Error } {
-        if get(t, rows_with_key(word)) is .Some(v) { read_rows_with(v)? } else { 0 }
+    fn rows_with(word: str) -> u64 fails { Error } {
+        if get(index, rows_with_key(word)) is .Some(v) { read_rows_with(v)? } else { 0 }
     }
 
-    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error } {
+    fn read_rows(word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error } {
         let prefix = rows_with_key(word)
         // The first key that can come next. The word's own count sorts before all its rows.
         let from = if after is .Some(row) { times_key(word, row) } else { prefix.clone() }
-        let at = seek_key(t, from, 0)
-        if value_at(t, at, from) is .Some(_) { at += 1 }
+        let at = seek_key(index, from, 0)
+        if value_at(index, at, from) is .Some(_) { at += 1 }
         let left = most
-        while left > 0 && at < t.entries.len() && std.bytes.starts_with(t.entries[at].key, prefix) {
-            out.rows.push(row_in_key(t.entries[at].key, prefix.len())?)
-            out.times.push(read_times(t.entries[at].value)?)
+        while left > 0 && at < index.entries.len() && std.bytes.starts_with(index.entries[at].key, prefix) {
+            out.rows.push(row_in_key(index.entries[at].key, prefix.len())?)
+            out.times.push(read_times(index.entries[at].value)?)
             at += 1
             left -= 1
         }
     }
 
-    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { Error } {
-        let at = seek_key(t, rows_with_key(word), 0)
+    fn times(word: str, rows: [u64], mut out: Vec<u64>) fails { Error } {
+        let at = seek_key(index, rows_with_key(word), 0)
         for row in rows {
             let key = times_key(word, row)
-            at = seek_key(t, key, at)
-            out.push(if value_at(t, at, key) is .Some(v) { read_times(v)? } else { 0 })
+            at = seek_key(index, key, at)
+            out.push(if value_at(index, at, key) is .Some(v) { read_times(v)? } else { 0 })
         }
     }
 
-    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { Error } {
+    fn row_words(rows: [u64], mut out: Vec<u64>) fails { Error } {
         let at: u64 = 0
         for row in rows {
             let key = row_words_key(row)
-            at = seek_key(t, key, at)
-            out.push(if value_at(t, at, key) is .Some(v) { read_row_words(v)? } else { 0 })
+            at = seek_key(index, key, at)
+            out.push(if value_at(index, at, key) is .Some(v) { read_row_words(v)? } else { 0 })
         }
     }
 }

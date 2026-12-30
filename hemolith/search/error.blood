@@ -33,9 +33,12 @@ pub enum Error.Kind {
     OldIndex
     /// The text index disagrees with itself, so it has to be built again.
     DamagedIndex
-    /// The text index couldn't be read. The code is the reader's own.
-    ReadFailed { code: u64 }
 }
+
+/// What a [[TextIndex]] layer fails with when it couldn't read something. It says nothing more,
+/// because the layer keeps the real error for whoever provided it.
+@derive(Copy, Eq, Show)
+pub struct ReadFailed {}
 
 /// A short code that stays the same between releases.
 pub fn Error.code(e: Error) -> str {
@@ -51,6 +54,5 @@ pub fn Error.code(e: Error) -> str {
         .NoWords => "no_words",
         .OldIndex => "text_index_old",
         .DamagedIndex => "text_index_damaged",
-        .ReadFailed { .. } => "text_index_read_failed",
     }
 }

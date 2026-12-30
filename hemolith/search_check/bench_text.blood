@@ -2,7 +2,7 @@
 namespace hemolith.search_check
 
 /// The first line of `input` says how many of the lines after it are texts. The rest are searches.
-priv fn bench_text(input: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error } {
+priv fn bench_text(input: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error, hemolith.search.ReadFailed } {
     let lines = input.lines()
     let count = std.num.parse_u64(lines[0])?
     let start = std.perf.now_ns()
@@ -36,19 +36,19 @@ priv fn bench_text(input: str) needs { std.sys.Stdio } fails { std.sys.IoError, 
     for (kind, name) in [(hemolith.search.Match.AnyWord, "any word"), (.EveryWord, "every word")] {
         for limit in [1u64, 10, 100, std.u64.MAX] {
             let best = if limit == std.u64.MAX { "all" } else { "$limit" }
-            time_searches(index, searches, kind, limit, "$name, best $best")?
-            time_searches(plain, searches, kind, limit, "$name, best $best, from plain arrays")?
+            provide { hemolith.search.TextIndex.InMemory(index) } { time_searches(searches, kind, limit, "$name, best $best")? }
+            provide { hemolith.search.TextIndex.Arrays(plain) } { time_searches(searches, kind, limit, "$name, best $best, from plain arrays")? }
         }
     }
 }
 
-priv fn time_searches<I: hemolith.search.TextIndex>(index: view I, searches: [hemolith.search.Search], kind: hemolith.search.Match, limit: u64, name: str) needs { std.sys.Stdio } fails { std.sys.IoError, hemolith.search.Error } {
+priv fn time_searches(searches: [hemolith.search.Search], kind: hemolith.search.Match, limit: u64, name: str) needs { std.sys.Stdio, hemolith.search.TextIndex } fails { std.sys.IoError, hemolith.search.Error, hemolith.search.ReadFailed } {
     let times: Vec<u64> = []
     let found: u64 = 0
     for round in 0u64..4 {
         for s in searches {
             let start = std.perf.now_ns()
-            found += hemolith.search.find_best(index, s, kind, limit, hemolith.search.AllRows {})?.len()
+            found += hemolith.search.find_best(s, kind, limit, hemolith.search.AllRows {})?.len()
             // The first round only warms up.
             if round > 0 { times.push(std.perf.now_ns() - start) }
         }
@@ -58,11 +58,11 @@ priv fn time_searches<I: hemolith.search.TextIndex>(index: view I, searches: [he
     for t in times { sum += t }
 
     // Reading is counted apart from the timing.
-    let counting = Counting { index, listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0) }
+    let counting = Counting { listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0) }
     let all: u64 = 0
     for s in searches {
-        let _ = hemolith.search.find_best(counting, s, kind, limit, hemolith.search.AllRows {})?
-        for w in s.words() { all += index.rows_with(w)? }
+        let _ = provide { hemolith.search.TextIndex.Counted(counting) } { hemolith.search.find_best(s, kind, limit, hemolith.search.AllRows {})? }
+        for w in s.words() { all += hemolith.search.TextIndex.rows_with(w)? }
     }
     let listed = counting.listed.load(.Relaxed)
     let looked_up = counting.looked_up.load(.Relaxed)
@@ -90,25 +90,25 @@ priv fn Plain.new(counted: [hemolith.search.CountedWords]) -> Plain {
     x
 }
 
-impl hemolith.search.TextIndex for Plain {
-    fn settings(_t: Self) -> Option<Vec<u8>> fails { hemolith.search.Error } { .Some(hemolith.search.settings_value()) }
-    fn totals(t: Self) -> hemolith.search.Totals fails { hemolith.search.Error } { t.totals }
-    fn rows_with(t: Self, word: str) -> u64 fails { hemolith.search.Error } { if t.lists.get_view(word) is .Some(list) { list.rows.len() } else { 0 } }
-    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error } {
-        let .Some(list) = t.lists.get_view(word) else { return }
+priv layer hemolith.search.TextIndex.Arrays(plain: view Plain): hemolith.search.TextIndex {
+    fn settings() -> Option<Vec<u8>> fails { hemolith.search.Error } { .Some(hemolith.search.settings_value()) }
+    fn totals() -> hemolith.search.Totals fails { hemolith.search.Error } { plain.totals }
+    fn rows_with(word: str) -> u64 fails { hemolith.search.Error } { if plain.lists.get_view(word) is .Some(list) { list.rows.len() } else { 0 } }
+    fn read_rows(word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error } {
+        let .Some(list) = plain.lists.get_view(word) else { return }
         let from = if after is .Some(row) { first_from(list.rows, row + 1) } else { 0 }
         let to = std.num.min(from + most, list.rows.len())
         out.rows.append_copy(list.rows[from..to].to_vec())
         out.times.append_copy(list.times[from..to].to_vec())
     }
-    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } {
-        let .Some(list) = t.lists.get_view(word) else { return }
+    fn times(word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } {
+        let .Some(list) = plain.lists.get_view(word) else { return }
         for row in rows {
             let at = first_from(list.rows, row)
             out.push(if at < list.rows.len() && list.rows[at] == row { list.times[at] } else { 0 })
         }
     }
-    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } { for row in rows { out.push(t.lengths[row]) } }
+    fn row_words(rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } { for row in rows { out.push(plain.lengths[row]) } }
 }
 
 /// The position of the first row that isn't below `row`.
@@ -123,24 +123,26 @@ priv fn first_from(rows: [u64], row: u64) -> u64 {
 }
 
 /// Counts the rows read.
-priv struct Counting<I> {
-    index: view I
+priv struct Counting {
     listed: std.sync.Atomic<u64>
     looked_up: std.sync.Atomic<u64>
 }
 
-impl<I: hemolith.search.TextIndex> hemolith.search.TextIndex for Counting<I> {
-    fn settings(t: Self) -> Option<Vec<u8>> fails { hemolith.search.Error } { t.index.settings()? }
-    fn totals(t: Self) -> hemolith.search.Totals fails { hemolith.search.Error } { t.index.totals()? }
-    fn rows_with(t: Self, word: str) -> u64 fails { hemolith.search.Error } { t.index.rows_with(word)? }
-    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error } {
+priv fn add(count: std.sync.Atomic<u64>, more: u64) { let _ = count.fetch_add(more, .Relaxed) }
+
+/// Goes around another layer.
+priv layer hemolith.search.TextIndex.Counted(counting: view Counting): hemolith.search.TextIndex needs { hemolith.search.TextIndex } {
+    fn settings() -> Option<Vec<u8>> fails { hemolith.search.Error, hemolith.search.ReadFailed } { hemolith.search.TextIndex.settings()? }
+    fn totals() -> hemolith.search.Totals fails { hemolith.search.Error, hemolith.search.ReadFailed } { hemolith.search.TextIndex.totals()? }
+    fn rows_with(word: str) -> u64 fails { hemolith.search.Error, hemolith.search.ReadFailed } { hemolith.search.TextIndex.rows_with(word)? }
+    fn read_rows(word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error, hemolith.search.ReadFailed } {
         let before = out.rows.len()
-        t.index.read_rows(word, after, most, mut out)?
-        let _ = t.listed.fetch_add(out.rows.len() - before, .Relaxed)
+        hemolith.search.TextIndex.read_rows(word, after, most, mut out)?
+        add(counting.listed, out.rows.len() - before)
     }
-    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } {
-        let _ = t.looked_up.fetch_add(rows.len(), .Relaxed)
-        t.index.times(word, rows, mut out)?
+    fn times(word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error, hemolith.search.ReadFailed } {
+        add(counting.looked_up, rows.len())
+        hemolith.search.TextIndex.times(word, rows, mut out)?
     }
-    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } { t.index.row_words(rows, mut out)? }
+    fn row_words(rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error, hemolith.search.ReadFailed } { hemolith.search.TextIndex.row_words(rows, mut out)? }
 }

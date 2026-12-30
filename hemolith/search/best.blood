@@ -20,7 +20,7 @@ priv struct Found {
 }
 
 /// Always holds the best `limit` rows, and rarely many more. Every row in it passes the filter.
-priv fn likely_with_any<I: TextIndex, F: Filter>(index: I, words: Lookup, limit: u64, filter: F) -> Table fails { Error } {
+priv fn likely_with_any<F: Filter>(words: Lookup, limit: u64, filter: F) -> Table needs { TextIndex } fails { Error, ReadFailed } {
     let order = [at for at in 0..words.words.len() if words.words[at].rows > 0]
     order.sort_by { a, b => words.words[a].rows.cmp(words.words[b].rows) }
     // The most that the words from each position on can add together.
@@ -52,14 +52,14 @@ priv fn likely_with_any<I: TextIndex, F: Filter>(index: I, words: Lookup, limit:
         if open {
             for at in some {
                 let list = RowTimes { rows: [], times: [] }
-                read_list(index, words, at, mut list)?
+                read_list(words, at, mut list)?
                 table.lists[at] = .Some(move list)
             }
-            add_new_rows(index, rows_in(table, some), filter, mut found)?
+            add_new_rows(rows_in(table, some), filter, mut found)?
         }
         table.rows = [f.row for f in found]
         for at in some {
-            for s in having(mut table, index, words, at)? {
+            for s in having(mut table, words, at)? {
                 let f = found[s.at]
                 if f.passes {
                     let gain = gain_of(words, at, f.row, s.times, f.length)?
@@ -93,7 +93,7 @@ priv fn rows_in(table: Table, some: [u64]) -> Vec<u64> {
 
 /// Afterwards `found` has all of `rows`. The filter sees each row once, and no row's length is read
 /// until it has passed.
-priv fn add_new_rows<I: TextIndex, F: Filter>(index: I, rows: [u64], filter: F, mut found: Vec<Found>) fails { Error } {
+priv fn add_new_rows<F: Filter>(rows: [u64], filter: F, mut found: Vec<Found>) needs { TextIndex } fails { Error, ReadFailed } {
     let new: Vec<Found> = []
     let n: u64 = 0
     for row in rows {
@@ -101,7 +101,7 @@ priv fn add_new_rows<I: TextIndex, F: Filter>(index: I, rows: [u64], filter: F, 
         if n < found.len() && found[n].row == row { continue }
         new.push(Found { row, so_far: 0.0, length: 0, passes: filter.passes(row) })
     }
-    let lengths = lengths_of(index, [f.row for f in new if f.passes])?
+    let lengths = lengths_of([f.row for f in new if f.passes])?
     let next: u64 = 0
     for i in 0..new.len() {
         if new[i].passes {

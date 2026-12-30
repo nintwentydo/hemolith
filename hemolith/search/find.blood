@@ -17,59 +17,79 @@ pub enum Match {
 /// Rows with one word, and how many times each has it. Both lists have the same length.
 pub struct RowTimes { pub rows: Vec<u64>, pub times: Vec<u64> }
 
-/// Where the entries of an index are read from.
+/// Where the entries of an index are read from. A search needs one, and whoever calls it provides it:
 ///
-/// An implementation has to give the same answers for as long as one search uses it. A search that
-/// catches it out fails with `DamagedIndex`. It never traps or runs forever.
-pub trait TextIndex {
+/// ```blood
+/// provide { TextIndex.InMemory(index) } { find_best(search, .AnyWord, 10, AllRows {})? }
+/// ```
+///
+/// It's a service so that a layer can read files: a trait's methods can't have `needs`.
+///
+/// When a layer can't read something, the caller has to get the layer's own error. So the layer keeps
+/// it in a cell, with `catch { e => { why.set(.Some(e)); fail ReadFailed {} } }`, and whoever provides
+/// the layer takes it out again:
+///
+/// ```blood
+/// let why: std.cell.Cell<Option<PageError>> = std.cell.Cell.new(.None)
+/// try { provide { TextIndex.Stored(tree, why) } { find_best(search, kind, limit, filter)? } } catch {
+///     ReadFailed {} => if why.get() is .Some(e) { fail e } else { fail Error { kind: .DamagedIndex } },
+///     _ => ?,
+/// }
+/// ```
+///
+/// The `else` is only for a layer that forgot to keep its error.
+///
+/// It has to give the same answers for as long as one search uses it. A search that catches it out
+/// fails with `DamagedIndex`. It never traps or runs forever.
+pub service TextIndex {
     /// The value of [[Key]]`.Settings`, or `.None` if there isn't one.
-    fn settings(t: Self) -> Option<Vec<u8>> fails { Error }
+    fn settings() -> Option<Vec<u8>> fails { Error, ReadFailed }
 
     /// Zeros if there's no entry.
-    fn totals(t: Self) -> Totals fails { Error }
+    fn totals() -> Totals fails { Error, ReadFailed }
 
     /// How many rows have the word. 0 if there's no entry.
-    fn rows_with(t: Self, word: str) -> u64 fails { Error }
+    fn rows_with(word: str) -> u64 fails { Error, ReadFailed }
 
     /// Adds the next `most` rows with the word, in row order, starting with the first one above
     /// `after`. Adding fewer means there are no more.
-    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error }
+    fn read_rows(word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error, ReadFailed }
 
     /// Adds how many times each of these rows has the word, or 0. The rows are in ascending order.
-    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { Error }
+    fn times(word: str, rows: [u64], mut out: Vec<u64>) fails { Error, ReadFailed }
 
     /// Adds how many words each of these rows has, or 0 if there's no entry. The rows are in
     /// ascending order.
-    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { Error }
+    fn row_words(rows: [u64], mut out: Vec<u64>) fails { Error, ReadFailed }
 }
 
 /// The best `limit` rows. A value is a score, so higher is better.
-pub fn find_best<I: TextIndex, F: Filter>(index: I, search: Search, kind: Match, limit: u64, filter: F) -> Vec<Hit> fails { Error } {
-    let words = look_up_words(index, search)?
+pub fn find_best<F: Filter>(search: Search, kind: Match, limit: u64, filter: F) -> Vec<Hit> needs { TextIndex } fails { Error, ReadFailed } {
+    let words = look_up_words(search)?
     if limit == 0 { return [] }
     let table = match kind {
-        .AnyWord => likely_with_any(index, words, limit, filter)?,
-        .EveryWord => rows_with_every(index, search, words, filter)?,
+        .AnyWord => likely_with_any(words, limit, filter)?,
+        .EveryWord => rows_with_every(search, words, filter)?,
     }
-    let scores = scores_of(mut table, index, words)?
+    let scores = scores_of(mut table, words)?
     let top = Top.new(limit, .Largest)
     for i in 0..scores.len() { top.offer(scores[i], table.rows[i])? }
     top.finish()
 }
 
 /// Every matching row, in row order, without scores.
-pub fn find_rows<I: TextIndex, F: Filter>(index: I, search: Search, kind: Match, filter: F) -> Vec<u64> fails { Error } {
-    let words = look_up_words(index, search)?
+pub fn find_rows<F: Filter>(search: Search, kind: Match, filter: F) -> Vec<u64> needs { TextIndex } fails { Error, ReadFailed } {
+    let words = look_up_words(search)?
     match kind {
         .AnyWord => {
             let found = RowTimes { rows: [], times: [] }
-            for at in 0..words.words.len() { read_list(index, words, at, mut found)? }
+            for at in 0..words.words.len() { read_list(words, at, mut found)? }
             let rows = std.mem.take(mut found.rows)
             tidy(mut rows, filter)
             rows
         },
         .EveryWord => {
-            let table = rows_with_every(index, search, words, filter)?
+            let table = rows_with_every(search, words, filter)?
             std.mem.take(mut table.rows)
         },
     }
@@ -77,12 +97,12 @@ pub fn find_rows<I: TextIndex, F: Filter>(index: I, search: Search, kind: Match,
 
 /// The score of each of these rows, in the order given, for when something else has already picked
 /// them. `.None` means the row doesn't match.
-pub fn score_rows<I: TextIndex>(index: I, search: Search, kind: Match, rows: [u64]) -> Vec<Option<f64>> fails { Error } {
-    let words = look_up_words(index, search)?
+pub fn score_rows(search: Search, kind: Match, rows: [u64]) -> Vec<Option<f64>> needs { TextIndex } fails { Error, ReadFailed } {
+    let words = look_up_words(search)?
     let table = new_table(rows.to_vec(), words.words.len())
     tidy(mut table.rows, AllRows {})
-    if kind == .EveryWord { keep_every(mut table, index, search, words)? }
-    let scores = scores_of(mut table, index, words)?
+    if kind == .EveryWord { keep_every(mut table, search, words)? }
+    let scores = scores_of(mut table, words)?
     let out: Vec<Option<f64>> = []
     for row in rows {
         let at = seek(table.rows, row, 0)
@@ -104,17 +124,17 @@ priv struct Sought {
     rarity: f64
 }
 
-priv fn look_up_words<I: TextIndex>(index: I, search: Search) -> Lookup fails { Error } {
-    let settings = index.settings()?
+priv fn look_up_words(search: Search) -> Lookup needs { TextIndex } fails { Error, ReadFailed } {
+    let settings = TextIndex.settings()?
     if settings is .Some(value) { check_settings(value)? } else { fail damaged(.None) }
-    let totals = index.totals()?
+    let totals = TextIndex.totals()?
     let words: Vec<Sought> = []
     for word in search.words() {
-        let rows = index.rows_with(word)?
+        let rows = TextIndex.rows_with(word)?
         if rows == 0 {
             // Without this, a lost count would look like a word no row has.
             let list = RowTimes { rows: [], times: [] }
-            index.read_rows(word, .None, 1, mut list)?
+            TextIndex.read_rows(word, .None, 1, mut list)?
             if !list.rows.is_empty() { fail damaged(.None) }
         }
         words.push(Sought { word: word.clone(), rows, rarity: if rows == 0 { 0.0 } else { totals.rarity(rows)? } })
@@ -126,14 +146,14 @@ priv fn look_up_words<I: TextIndex>(index: I, search: Search) -> Lookup fails { 
 priv const BATCH: u64 = 1024
 
 /// Adds every row with a word, and fails unless they're in order and as many as the index says.
-priv fn read_list<I: TextIndex>(index: I, words: Lookup, at: u64, mut out: RowTimes) fails { Error } {
+priv fn read_list(words: Lookup, at: u64, mut out: RowTimes) needs { TextIndex } fails { Error, ReadFailed } {
     let expected = words.words[at].rows
     if expected == 0 { return }
     let start = out.rows.len()
     let last: Option<u64> = .None
     loop {
         let from = out.rows.len()
-        index.read_rows(words.words[at].word, last, BATCH, mut out)?
+        TextIndex.read_rows(words.words[at].word, last, BATCH, mut out)?
         let to = out.rows.len()
         if to < from || out.times.len() != to { fail damaged(.None) }
         for i in from..to {
@@ -150,16 +170,16 @@ priv fn read_list<I: TextIndex>(index: I, words: Lookup, at: u64, mut out: RowTi
 
 /// Which of `rows` have a word, and how many times. It reads the whole list if that's quicker, so
 /// other rows can be in the answer too.
-priv fn read_for<I: TextIndex>(index: I, words: Lookup, at: u64, rows: [u64]) -> RowTimes fails { Error } {
+priv fn read_for(words: Lookup, at: u64, rows: [u64]) -> RowTimes needs { TextIndex } fails { Error, ReadFailed } {
     let out = RowTimes { rows: [], times: [] }
     let all = words.words[at].rows
     if all == 0 || rows.is_empty() { return out }
     if all / LOOK_COST <= rows.len() {
-        read_list(index, words, at, mut out)?
+        read_list(words, at, mut out)?
         return out
     }
     let times: Vec<u64> = Vec.with_capacity(rows.len())
-    index.times(words.words[at].word, rows, mut times)?
+    TextIndex.times(words.words[at].word, rows, mut times)?
     if times.len() != rows.len() { fail damaged(.None) }
     for i in 0..rows.len() {
         if times[i] > 0 {
@@ -238,39 +258,39 @@ priv fn new_table(move rows: Vec<u64>, words: u64) -> Table {
 }
 
 /// The rows in the running that have a word.
-priv fn having<I: TextIndex>(mut t: Table, index: I, words: Lookup, at: u64) -> Vec<Shared> fails { Error } {
-    if t.lists[at] is .None { t.lists[at] = .Some(read_for(index, words, at, t.rows)?) }
+priv fn having(mut t: Table, words: Lookup, at: u64) -> Vec<Shared> needs { TextIndex } fails { Error, ReadFailed } {
+    if t.lists[at] is .None { t.lists[at] = .Some(read_for(words, at, t.rows)?) }
     if t.lists[at] is .Some(list) { shared(t.rows, list) } else { [] }
 }
 
-priv fn keep_every<I: TextIndex>(mut t: Table, index: I, search: Search, words: Lookup) fails { Error } {
+priv fn keep_every(mut t: Table, search: Search, words: Lookup) needs { TextIndex } fails { Error, ReadFailed } {
     for g in by_cost(search, words) {
         if t.rows.is_empty() { return }
-        keep_group(mut t, index, words, search.groups[g])?
+        keep_group(mut t, words, search.groups[g])?
     }
 }
 
 /// Keeps the rows that have every part of a group, or its joined form.
-priv fn keep_group<I: TextIndex>(mut t: Table, index: I, words: Lookup, group: Group) fails { Error } {
-    let joined = if group.joined is .Some(at) { having(mut t, index, words, at)? } else { [] }
+priv fn keep_group(mut t: Table, words: Lookup, group: Group) needs { TextIndex } fails { Error, ReadFailed } {
+    let joined = if group.joined is .Some(at) { having(mut t, words, at)? } else { [] }
     if joined.is_empty() {
-        for at in group.parts { t.rows = [t.rows[s.at] for s in having(mut t, index, words, at)?] }
+        for at in group.parts { t.rows = [t.rows[s.at] for s in having(mut t, words, at)?] }
         return
     }
     let parts = Vec.filled(t.rows.len(), 0u64)
-    for at in group.parts { for s in having(mut t, index, words, at)? { parts[s.at] += 1 } }
+    for at in group.parts { for s in having(mut t, words, at)? { parts[s.at] += 1 } }
     for s in joined { parts[s.at] = group.parts.len() }
     t.rows = [t.rows[i] for i in 0..parts.len() if parts[i] == group.parts.len()]
 }
 
 /// Each row's score, or 0 for a row with none of the words. The words are added in byte order, so a
 /// score never depends on how its row was found.
-priv fn scores_of<I: TextIndex>(mut t: Table, index: I, words: Lookup) -> Vec<f64> fails { Error } {
+priv fn scores_of(mut t: Table, words: Lookup) -> Vec<f64> needs { TextIndex } fails { Error, ReadFailed } {
     let scores = Vec.filled(t.rows.len(), 0.0)
     if t.rows.is_empty() { return scores }
-    let lengths = lengths_of(index, t.rows)?
+    let lengths = lengths_of(t.rows)?
     for at in 0..words.words.len() {
-        for s in having(mut t, index, words, at)? {
+        for s in having(mut t, words, at)? {
             let gain = gain_of(words, at, t.rows[s.at], s.times, lengths[s.at])?
             scores[s.at] += gain
         }
@@ -279,9 +299,9 @@ priv fn scores_of<I: TextIndex>(mut t: Table, index: I, words: Lookup) -> Vec<f6
 }
 
 /// How many words each row has. A row the index doesn't know has 0, and so does an empty text.
-priv fn lengths_of<I: TextIndex>(index: I, rows: [u64]) -> Vec<u64> fails { Error } {
+priv fn lengths_of(rows: [u64]) -> Vec<u64> needs { TextIndex } fails { Error, ReadFailed } {
     let out: Vec<u64> = Vec.with_capacity(rows.len())
-    index.row_words(rows, mut out)?
+    TextIndex.row_words(rows, mut out)?
     if out.len() != rows.len() { fail damaged(.None) }
     out
 }
@@ -314,7 +334,7 @@ priv fn rarest_part(group: Group, words: Lookup) -> u64 {
 }
 
 /// The rows that pass the filter and have everything typed.
-priv fn rows_with_every<I: TextIndex, F: Filter>(index: I, search: Search, words: Lookup, filter: F) -> Table fails { Error } {
+priv fn rows_with_every<F: Filter>(search: Search, words: Lookup, filter: F) -> Table needs { TextIndex } fails { Error, ReadFailed } {
     let table = new_table([], words.words.len())
     let first = search.groups[by_cost(search, words)[0]]
     // Any row with this group has its rarest part or its joined form.
@@ -322,11 +342,11 @@ priv fn rows_with_every<I: TextIndex, F: Filter>(index: I, search: Search, words
     if first.joined is .Some(at) { ways.push(at) }
     for at in ways {
         let list = RowTimes { rows: [], times: [] }
-        read_list(index, words, at, mut list)?
+        read_list(words, at, mut list)?
         table.rows.append_copy(list.rows)
         table.lists[at] = .Some(move list)
     }
     tidy(mut table.rows, filter)
-    keep_every(mut table, index, search, words)?
+    keep_every(mut table, search, words)?
     table
 }

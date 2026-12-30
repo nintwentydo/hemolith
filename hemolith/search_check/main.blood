@@ -8,7 +8,7 @@
 /// - `text` indexes and searches stdin: how many texts, the texts, then searches, each on its own line.
 namespace hemolith.search_check
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error } {
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error, hemolith.search.ReadFailed } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "answer" {

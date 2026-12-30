@@ -11,6 +11,20 @@ priv fn index_of(rows: [Row]) -> MemoryIndex fails { Error } {
     index
 }
 
+// Nothing in memory can fail to be read, so these three stop the test if a search says so.
+
+priv fn best_in<F: Filter>(index: MemoryIndex, search: Search, kind: Match, limit: u64, filter: F) -> Vec<Hit> fails { Error } {
+    try { provide { TextIndex.InMemory(index) } { find_best(search, kind, limit, filter)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
+}
+
+priv fn rows_in_index<F: Filter>(index: MemoryIndex, search: Search, kind: Match, filter: F) -> Vec<u64> fails { Error } {
+    try { provide { TextIndex.InMemory(index) } { find_rows(search, kind, filter)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
+}
+
+priv fn scores_in(index: MemoryIndex, search: Search, kind: Match, rows: [u64]) -> Vec<Option<f64>> fails { Error } {
+    try { provide { TextIndex.InMemory(index) } { score_rows(search, kind, rows)? } } catch { ReadFailed {} => { assert false; [] }, _ => ? }
+}
+
 priv fn ref_times(text: CountedWords, word: str) -> u64 {
     for w in text.words() { if w.word == word { return w.times } }
     0
@@ -80,15 +94,15 @@ test "every way to find rows matches scoring each one" (seed: u64) {
                 let all = ref_scores(rows, search, kind)?
                 let some = [h for h in all if passing.passes(h.row)]
                 for limit in [0u64, 1, 2, 3, 10, std.u64.MAX] {
-                    assert same_hits(find_best(index, search, kind, limit, AllRows {})?, ref_top(all, limit, .Largest))
-                    assert same_hits(find_best(index, search, kind, limit, passing)?, ref_top(some, limit, .Largest))
+                    assert same_hits(best_in(index, search, kind, limit, AllRows {})?, ref_top(all, limit, .Largest))
+                    assert same_hits(best_in(index, search, kind, limit, passing)?, ref_top(some, limit, .Largest))
                 }
-                assert find_rows(index, search, kind, AllRows {})? == [h.row for h in all]
-                assert find_rows(index, search, kind, passing)? == [h.row for h in some]
+                assert rows_in_index(index, search, kind, AllRows {})? == [h.row for h in all]
+                assert rows_in_index(index, search, kind, passing)? == [h.row for h in some]
 
                 // Any rows, in any order, with repeats and some the index has never seen.
                 let picked = [r.below(200) for _ in 0u64..20]
-                let scores = score_rows(index, search, kind, picked)?
+                let scores = scores_in(index, search, kind, picked)?
                 assert scores.len() == picked.len()
                 for i in 0..picked.len() {
                     let expected: Option<f64> = .None
@@ -131,13 +145,12 @@ test "the last digit of a sum never decides which rows are kept" (seed: u64) {
     let best = ref_top(all, 30, .Largest)
     assert best[0].value != best[29].value && best[0].value - best[29].value < 1e-12
     for limit in [1u64, 2, 3, 5, 29, 30, 31] {
-        assert same_hits(find_best(index, search, .AnyWord, limit, AllRows {})?, ref_top(all, limit, .Largest))
+        assert same_hits(best_in(index, search, .AnyWord, limit, AllRows {})?, ref_top(all, limit, .Largest))
     }
 }
 
 /// Counts what's read, and can fail partway.
 priv struct Watched {
-    inner: MemoryIndex
     /// Rows read in a word's list.
     listed: std.sync.Atomic<u64>
     /// Rows looked up one by one.
@@ -147,41 +160,44 @@ priv struct Watched {
     fails_at: u64
 }
 
-priv fn Watched.new(move inner: MemoryIndex, fails_at: u64) -> Watched {
-    Watched { inner: move inner, listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0), reads: std.sync.Atomic.new(0), fails_at }
+priv fn Watched.new(fails_at: u64) -> Watched {
+    Watched { listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0), reads: std.sync.Atomic.new(0), fails_at }
 }
 
-priv fn step(w: Watched) fails { Error } {
-    if w.reads.fetch_add(1, .Relaxed) == w.fails_at { fail Error { kind: .ReadFailed { code: 77 } } }
+priv fn step(w: Watched) fails { ReadFailed } {
+    if w.reads.fetch_add(1, .Relaxed) == w.fails_at { fail ReadFailed {} }
 }
 
-impl TextIndex for Watched {
-    fn settings(t: Self) -> Option<Vec<u8>> fails { Error } {
-        step(t)?
-        t.inner.settings()?
+priv fn add(count: std.sync.Atomic<u64>, more: u64) { let _ = count.fetch_add(more, .Relaxed) }
+
+/// Goes around another layer.
+priv layer TextIndex.Watching(w: view Watched): TextIndex needs { TextIndex } {
+    fn settings() -> Option<Vec<u8>> fails { Error, ReadFailed } {
+        step(w)?
+        TextIndex.settings()?
     }
-    fn totals(t: Self) -> Totals fails { Error } {
-        step(t)?
-        t.inner.totals()?
+    fn totals() -> Totals fails { Error, ReadFailed } {
+        step(w)?
+        TextIndex.totals()?
     }
-    fn rows_with(t: Self, word: str) -> u64 fails { Error } {
-        step(t)?
-        t.inner.rows_with(word)?
+    fn rows_with(word: str) -> u64 fails { Error, ReadFailed } {
+        step(w)?
+        TextIndex.rows_with(word)?
     }
-    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error } {
-        step(t)?
+    fn read_rows(word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error, ReadFailed } {
+        step(w)?
         let before = out.rows.len()
-        t.inner.read_rows(word, after, most, mut out)?
-        let _ = t.listed.fetch_add(out.rows.len() - before, .Relaxed)
+        TextIndex.read_rows(word, after, most, mut out)?
+        add(w.listed, out.rows.len() - before)
     }
-    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { Error } {
-        step(t)?
-        t.inner.times(word, rows, mut out)?
-        let _ = t.looked_up.fetch_add(rows.len(), .Relaxed)
+    fn times(word: str, rows: [u64], mut out: Vec<u64>) fails { Error, ReadFailed } {
+        step(w)?
+        TextIndex.times(word, rows, mut out)?
+        add(w.looked_up, rows.len())
     }
-    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { Error } {
-        step(t)?
-        t.inner.row_words(rows, mut out)?
+    fn row_words(rows: [u64], mut out: Vec<u64>) fails { Error, ReadFailed } {
+        step(w)?
+        TextIndex.row_words(rows, mut out)?
     }
 }
 
@@ -194,28 +210,29 @@ priv fn big_rows() -> Vec<Row> {
 }
 
 test "a search with a rare word reads little of the common ones" {
-    let index = Watched.new(index_of(big_rows())?, std.u64.MAX)
+    let index = index_of(big_rows())?
+    let watched = Watched.new(std.u64.MAX)
     let search = read_search("the common rare")?
-    let hits = find_best(index, search, .AnyWord, 5, AllRows {})?
+    let hits = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_best(search, .AnyWord, 5, AllRows {})? }
     assert [h.row for h in hits] == [7, 507, 1007, 1507, 2007]
     // The 10 rows with `rare`, and then only those 10 for the two common words.
-    assert index.listed.load(.Relaxed) == 10
-    assert index.looked_up.load(.Relaxed) == 20
+    assert watched.listed.load(.Relaxed) == 10
+    assert watched.looked_up.load(.Relaxed) == 20
     // With more rows wanted than have `rare`, there's nothing to skip.
-    let _ = find_best(index, search, .AnyWord, 11, AllRows {})?
-    assert index.listed.load(.Relaxed) == 10 + 10 + 2_500 + 5_000
+    let _ = provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } { find_best(search, .AnyWord, 11, AllRows {})? }
+    assert watched.listed.load(.Relaxed) == 10 + 10 + 2_500 + 5_000
 }
 
 test "lists longer than one read come back whole" {
     let rows = big_rows()
     let index = index_of(rows)?
     let the = read_search("the")?
-    assert find_rows(index, the, .AnyWord, AllRows {})? == [r.row for r in rows]
-    assert find_rows(index, the, .EveryWord, AllRows {})? == [r.row for r in rows]
+    assert rows_in_index(index, the, .AnyWord, AllRows {})? == [r.row for r in rows]
+    assert rows_in_index(index, the, .EveryWord, AllRows {})? == [r.row for r in rows]
     // 1,024 rows is exactly one read, and so there's one more to see that it's the end.
     for count in [1_023u64, 1_024, 1_025, 2_048] {
         let some = index_of(rows[0..count])?
-        assert find_rows(some, the, .AnyWord, AllRows {})?.len() == count
+        assert rows_in_index(some, the, .AnyWord, AllRows {})?.len() == count
     }
 }
 
@@ -235,7 +252,7 @@ test "the filter sees each row once, and the best that pass are found behind bet
     let search = read_search("the other rare")?
     for kind in [Match.AnyWord, .EveryWord] {
         let filter = Asked { rows: [std.sync.Atomic.new(0) for _ in 0u64..5_000] }
-        let hits = find_best(index, search, kind, 3, filter)?
+        let hits = best_in(index, search, kind, 3, filter)?
         assert [h.row for h in hits] == [507, 2007, 3507]
         let asked: u64 = 0
         for row in 0..filter.rows.len() {
@@ -251,25 +268,27 @@ test "the filter sees each row once, and the best that pass are found behind bet
 test "a read that fails is always an error, never fewer rows" {
     let rows = big_rows()
     let search = read_search("the common rare w7 w-8 nothing")?
-    let index = Watched.new(index_of(rows)?, std.u64.MAX)
+    let index = index_of(rows)?
+    let watched = Watched.new(std.u64.MAX)
     let failures: u64 = 0
     for at in 0u64..60 {
-        index.fails_at = at
+        watched.fails_at = at
         for kind in [Match.AnyWord, .EveryWord] {
-            index.reads.store(0, .Relaxed)
-            let best = try find_best(index, search, kind, 5, AllRows {})
-            let reached = index.reads.load(.Relaxed) > at
-            assert (best is .Err(_)) == reached
-            if best is .Err(e) {
-                assert e == Error { kind: .ReadFailed { code: 77 } }
-                failures += 1
+            for way in 0u64..3 {
+                watched.reads.store(0, .Relaxed)
+                let failed = try {
+                    provide { TextIndex.InMemory(index), TextIndex.Watching(watched) } {
+                        match way {
+                            0 => { let _ = find_best(search, kind, 5, AllRows {})? },
+                            1 => { let _ = find_rows(search, kind, AllRows {})? },
+                            _ => { let _ = score_rows(search, kind, [7, 8, 9])? },
+                        }
+                        false
+                    }
+                } catch { ReadFailed {} => true, _ => ? }
+                assert failed == (watched.reads.load(.Relaxed) > at)
+                if failed && way == 0 { failures += 1 }
             }
-            index.reads.store(0, .Relaxed)
-            let found = try find_rows(index, search, kind, AllRows {})
-            assert (found is .Err(_)) == (index.reads.load(.Relaxed) > at)
-            index.reads.store(0, .Relaxed)
-            let scores = try score_rows(index, search, kind, [7, 8, 9])
-            assert (scores is .Err(_)) == (index.reads.load(.Relaxed) > at)
         }
     }
     assert failures > 20
@@ -291,13 +310,13 @@ test "an index made with other rules has to be built again" {
         entries[0].value = value.clone()
         let old = MemoryIndex.from_entries(move entries)
         for kind in [Match.AnyWord, .EveryWord] {
-            assert (try find_best(old, search, kind, 5, AllRows {})) == .Err(Error { kind: .OldIndex })
-            assert (try find_rows(old, search, kind, AllRows {})) == .Err(Error { kind: .OldIndex })
-            assert (try score_rows(old, search, kind, [1])) == .Err(Error { kind: .OldIndex })
+            assert (try best_in(old, search, kind, 5, AllRows {})) == .Err(Error { kind: .OldIndex })
+            assert (try rows_in_index(old, search, kind, AllRows {})) == .Err(Error { kind: .OldIndex })
+            assert (try scores_in(old, search, kind, [1])) == .Err(Error { kind: .OldIndex })
         }
     }
     let missing = MemoryIndex.from_entries(index.entries()[1..index.entries().len()].to_vec())
-    assert (try find_rows(missing, search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
+    assert (try rows_in_index(missing, search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
 }
 
 test "an index that lost or gained an entry is an error when the search reads it" {
@@ -316,7 +335,7 @@ test "an index that lost or gained an entry is an error when the search reads it
         let _ = entries.remove(at)?
         let lost = MemoryIndex.from_entries(move entries)
         for kind in [Match.AnyWord, .EveryWord] {
-            let answer = try find_best(lost, search, kind, 10, AllRows {})
+            let answer = try best_in(lost, search, kind, 10, AllRows {})
             if about_dog {
                 assert answer?.len() == 3
             } else {
@@ -329,7 +348,7 @@ test "an index that lost or gained an entry is an error when the search reads it
     assert changed == 16
     let extra = index.entries().to_vec()
     extra.push(Entry { key: times_key("cat", 3), value: count_value(1) })
-    assert (try find_rows(MemoryIndex.from_entries(move extra), search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
+    assert (try rows_in_index(MemoryIndex.from_entries(move extra), search, .AnyWord, AllRows {})) == .Err(Error { kind: .DamagedIndex })
 }
 
 test "any damage at all gives an answer or an error, never a trap" (seed: u64) {
@@ -356,13 +375,13 @@ test "any damage at all gives an answer or an error, never a trap" (seed: u64) {
         let search = random_search(mut r)
         for kind in [Match.AnyWord, .EveryWord] {
             for limit in [1u64, std.u64.MAX] {
-                match try find_best(damaged, search, kind, limit, AllRows {}) {
+                match try best_in(damaged, search, kind, limit, AllRows {}) {
                     .Ok(hits) => { for h in hits { assert h.value > 0.0 && h.value.is_finite() } },
                     .Err(_) => errors += 1,
                 }
             }
-            let _ = try find_rows(damaged, search, kind, AllRows {})
-            let _ = try score_rows(damaged, search, kind, [0, 1, 2, 3, 4, 5])
+            let _ = try rows_in_index(damaged, search, kind, AllRows {})
+            let _ = try scores_in(damaged, search, kind, [0, 1, 2, 3, 4, 5])
         }
     }
     assert errors > 100
@@ -372,15 +391,12 @@ test "any damage at all gives an answer or an error, never a trap" (seed: u64) {
 @derive(Copy, Eq)
 priv enum Lie { Backwards, Again, NeverEnds, OneMore, OneFewer, Zero }
 
-@derive(Copy)
-priv struct Liar { lie: Lie }
-
-impl TextIndex for Liar {
-    fn settings(_t: Self) -> Option<Vec<u8>> fails { Error } { .Some(settings_value()) }
-    fn totals(_t: Self) -> Totals fails { Error } { Totals { rows: 10, words: 100 } }
-    fn rows_with(_t: Self, _word: str) -> u64 fails { Error } { 3 }
-    fn read_rows(t: Self, _word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error } {
-        let rows: Vec<u64> = match t.lie {
+priv layer TextIndex.Lying(lie: Lie): TextIndex {
+    fn settings() -> Option<Vec<u8>> fails { Error } { .Some(settings_value()) }
+    fn totals() -> Totals fails { Error } { Totals { rows: 10, words: 100 } }
+    fn rows_with(_word: str) -> u64 fails { Error } { 3 }
+    fn read_rows(_word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error } {
+        let rows: Vec<u64> = match lie {
             .Backwards => [3, 2, 1],
             .Again => [1, 1, 2],
             .NeverEnds => [(after ?? 0) + n for n in 1..most + 1],
@@ -390,20 +406,20 @@ impl TextIndex for Liar {
         }
         for row in rows {
             out.rows.push(row)
-            out.times.push(if t.lie == .Zero { 0 } else { 1 })
+            out.times.push(if lie == .Zero { 0 } else { 1 })
         }
     }
-    fn times(_t: Self, _word: str, _rows: [u64], mut out: Vec<u64>) fails { Error } { out.push(1) }
-    fn row_words(_t: Self, _rows: [u64], mut _out: Vec<u64>) fails { Error } {}
+    fn times(_word: str, _rows: [u64], mut out: Vec<u64>) fails { Error } { out.push(1) }
+    fn row_words(_rows: [u64], mut _out: Vec<u64>) fails { Error } {}
 }
 
 test "an index that breaks its promises is caught" {
     let search = read_search("cat")?
     for lie in [Lie.Backwards, .Again, .NeverEnds, .OneMore, .OneFewer, .Zero] {
         for kind in [Match.AnyWord, .EveryWord] {
-            assert (try find_best(Liar { lie }, search, kind, 5, AllRows {})) is .Err(_)
-            assert (try find_rows(Liar { lie }, search, kind, AllRows {})) is .Err(_)
-            assert (try score_rows(Liar { lie }, search, kind, [1, 2])) is .Err(_)
+            assert try { provide { TextIndex.Lying(lie) } { let _ = find_best(search, kind, 5, AllRows {})?; false } } catch { ReadFailed {} => false, Error { .. } => true }
+            assert try { provide { TextIndex.Lying(lie) } { let _ = find_rows(search, kind, AllRows {})?; false } } catch { ReadFailed {} => false, Error { .. } => true }
+            assert try { provide { TextIndex.Lying(lie) } { let _ = score_rows(search, kind, [1, 2])?; false } } catch { ReadFailed {} => false, Error { .. } => true }
         }
     }
 }
@@ -426,7 +442,7 @@ test "every word means everything typed" {
         ("mug nothing", []),
     ]
     for (typed, expected) in cases {
-        assert find_rows(index, read_search(typed)?, .EveryWord, AllRows {})? == expected
+        assert rows_in_index(index, read_search(typed)?, .EveryWord, AllRows {})? == expected
     }
 }
 
@@ -434,9 +450,9 @@ test "an index with no rows finds nothing" {
     let index = MemoryIndex.new()
     let search = read_search("anything at all")?
     for kind in [Match.AnyWord, .EveryWord] {
-        assert find_best(index, search, kind, 5, AllRows {})?.is_empty()
-        assert find_rows(index, search, kind, AllRows {})?.is_empty()
-        assert score_rows(index, search, kind, [1])? == [.None]
+        assert best_in(index, search, kind, 5, AllRows {})?.is_empty()
+        assert rows_in_index(index, search, kind, AllRows {})?.is_empty()
+        assert scores_in(index, search, kind, [1])? == [.None]
     }
 }
 
@@ -445,7 +461,7 @@ test "a search with thousands of words takes no longer for each one" {
     let index = index_of(rows)?
     let typed = std.text.join(["w$n x${n / 2}" for n in 0u64..6_000], " ")
     let search = read_search(typed)?
-    assert find_best(index, search, .AnyWord, std.u64.MAX, AllRows {})?.len() == 6_000
-    assert find_best(index, search, .AnyWord, 3, AllRows {})?.len() == 3
-    assert find_rows(index, search, .EveryWord, AllRows {})?.is_empty()
+    assert best_in(index, search, .AnyWord, std.u64.MAX, AllRows {})?.len() == 6_000
+    assert best_in(index, search, .AnyWord, 3, AllRows {})?.len() == 3
+    assert rows_in_index(index, search, .EveryWord, AllRows {})?.is_empty()
 }

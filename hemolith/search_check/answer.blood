@@ -164,18 +164,31 @@ priv fn Index.change(mut x: Index, mut r: std.bytes.Reader, mut out: std.bytes.B
     if (try x.entries.apply(move changes)) is .Err(e) { show_error(mut out, e) }
 }
 
+// Nothing in memory can fail to be read, so these three stop the program if a search says so.
+
 priv fn Index.best(x: Index, typed: str, kind: hemolith.search.Match, filtered: bool, limit: u64) -> Vec<hemolith.search.Hit> fails { hemolith.search.Error } {
     let search = hemolith.search.read_search(typed)?
-    if filtered { hemolith.search.find_best(x.entries, search, kind, limit, x.passing)? } else { hemolith.search.find_best(x.entries, search, kind, limit, hemolith.search.AllRows {})? }
+    try {
+        provide { hemolith.search.TextIndex.InMemory(x.entries) } {
+            if filtered { hemolith.search.find_best(search, kind, limit, x.passing)? } else { hemolith.search.find_best(search, kind, limit, hemolith.search.AllRows {})? }
+        }
+    } catch { hemolith.search.ReadFailed {} => { assert false; [] }, _ => ? }
 }
 
 priv fn Index.rows(x: Index, typed: str, kind: hemolith.search.Match, filtered: bool) -> Vec<u64> fails { hemolith.search.Error } {
     let search = hemolith.search.read_search(typed)?
-    if filtered { hemolith.search.find_rows(x.entries, search, kind, x.passing)? } else { hemolith.search.find_rows(x.entries, search, kind, hemolith.search.AllRows {})? }
+    try {
+        provide { hemolith.search.TextIndex.InMemory(x.entries) } {
+            if filtered { hemolith.search.find_rows(search, kind, x.passing)? } else { hemolith.search.find_rows(search, kind, hemolith.search.AllRows {})? }
+        }
+    } catch { hemolith.search.ReadFailed {} => { assert false; [] }, _ => ? }
 }
 
 priv fn Index.scores(x: Index, typed: str, kind: hemolith.search.Match, rows: [u64]) -> Vec<Option<f64>> fails { hemolith.search.Error } {
-    hemolith.search.score_rows(x.entries, hemolith.search.read_search(typed)?, kind, rows)?
+    let search = hemolith.search.read_search(typed)?
+    try {
+        provide { hemolith.search.TextIndex.InMemory(x.entries) } { hemolith.search.score_rows(search, kind, rows)? }
+    } catch { hemolith.search.ReadFailed {} => { assert false; [] }, _ => ? }
 }
 
 priv fn match_kind(mut r: std.bytes.Reader) -> hemolith.search.Match fails { std.Malformed } {

@@ -301,11 +301,10 @@ test "every error has its own short code" {
         .NoWords,
         .OldIndex,
         .DamagedIndex,
-        .ReadFailed { code: 7 },
     ]
     assert [Error { kind }.code() for kind in kinds] == [
         "vector_declared_length", "vector_length", "vector_byte_count", "vector_not_finite",
         "vector_out_of_range", "vector_zero", "vector_block", "value_not_a_number", "no_words", "text_index_old",
-        "text_index_damaged", "text_index_read_failed",
+        "text_index_damaged",
     ]
 }

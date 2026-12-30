@@ -57,7 +57,7 @@ test "a missing text has no entries, and an empty one has a length of 0" {
     let index = MemoryIndex.new()
     let empty = count_words("")
     index.apply(index_changes(1, .None, .Some(empty)))?
-    assert index.totals()? == Totals { rows: 1, words: 0 }
+    assert provide { TextIndex.InMemory(index) } { TextIndex.totals()? } == Totals { rows: 1, words: 0 }
     assert index.entries().len() == 3
     index.apply(index_changes(1, .Some(empty), .None))?
     assert index.entries() == MemoryIndex.new().entries()
