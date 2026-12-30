@@ -171,6 +171,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         from = ends[i]
         check_new_row(p, mut r, s.table, found.numbers[i], found.ids[i])?
         spend(mut r, 1)?
+        check_time(mut r, 1)?
         Changes.update(s.table.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     }
     let_go(mut r, bytes.len() + ends.len() * 32)
@@ -217,7 +218,7 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     check_one(mut r, s.one, numbers.len(), "delete", table_name(schema, s.table), s.at)?
     if numbers.is_empty() { return 0 }
     let cleared: Vec<RowAt> = []
-    Changes.delete(s.table, numbers, r.work_left, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    Changes.delete(s.table, numbers, r.work_left, r.cutoff, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
     let_go(mut r, numbers.len() * 8)
     spend(mut r, numbers.len() + cleared.len())?
     mark_changed(mut r)
@@ -229,6 +230,7 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
 priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>) needs { Rows, std.sys.Clock } fails { Stop } {
     let batch = RowBatch.new()
     for i in 0..cleared.len() {
+        check_time(mut r, 1)?
         for j in 0..s.cleared.len() {
             let t: view TablePlan = s.cleared[j]
             if t.number != cleared[i].table { continue }
@@ -253,7 +255,7 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
             fail stop(mut r, .LosesData, s.unsaid[i].at, "This would lose ${s.unsaid[i].what}, and there's data in it. If that's what you want, add with data.")
         }
     }
-    Changes.restructure(s.next, s.steps) catch {
+    Changes.restructure(s.next, s.steps, r.cutoff) catch {
         e => {
             let at = step_place(s, e)
             if e is .DoesNotFit { step, slot, .. } {
@@ -308,6 +310,8 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
     let place: Option<hemolith.query.Span> = if at == NOWHERE { .None } else { .Some(at) }
     match e {
         .StructureChanged => refusal(.SchemaChanged, .None, "The structure of the database keeps changing. Nothing was changed. Try again."),
+        .Stopped => was_stopped(),
+        .OutOfTime => took_too_long(),
         .BadWriteId => refusal(.BadWriteId, .None, "A write's ID has to be a UUIDv7 made when it's first sent, by a clock that's right."),
         .IdTaken { table, id } => refusal(.IdTaken, place, "${table_name(schema, table)} has already used the ID $id."),
         .UniqueClash { table, index, ids: (first, second) } => {

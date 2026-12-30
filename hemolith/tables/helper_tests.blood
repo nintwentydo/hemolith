@@ -62,7 +62,7 @@ priv fn point_at(table: u32, id: std.Uuid) -> hemolith.value.Value { .Reference(
 priv fn begin_now() needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let known = hemolith.run.Structure.unknown()
     hemolith.run.Rows.structure(mut known) catch { e => fail .Failed(e) }
-    hemolith.run.Changes.begin(known.id)?
+    hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})?
 }
 
 /// Changes the structure in a request of its own.
@@ -72,8 +72,8 @@ priv fn restructure_now(mut s: Session, changes: [hemolith.schema.Change]) needs
     let applied = hemolith.schema.apply(m.schema(), changes, 777)?
     provide { Tables.Stored(m) } {
         begin_now()?
-        hemolith.run.Changes.restructure(applied.schema, applied.steps)?
-        hemolith.run.Changes.finish(.None)?
+        hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?
+        hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
     }
 }
 
@@ -232,8 +232,8 @@ priv fn change_it(schema: hemolith.schema.Schema, table: str, number: u64, given
 /// Deletes rows, and gives the numbers of those that had a reference cleared.
 priv fn remove(schema: hemolith.schema.Schema, table: str, numbers: [u64], most: u64) -> Vec<u64> needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let cleared: Vec<hemolith.run.RowAt> = []
-    hemolith.run.Changes.delete(number_of_table(schema, table), numbers, most, mut cleared)?
+    hemolith.run.Changes.delete(number_of_table(schema, table), numbers, most, hemolith.run.Cutoff {}, mut cleared)?
     [x.number for x in cleared]
 }
 
-priv fn save_it() needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.finish(.None)? }
+priv fn save_it() needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})? }

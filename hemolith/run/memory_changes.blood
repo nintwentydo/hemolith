@@ -67,11 +67,12 @@ priv fn mem_update(mut s: MemState, table: u32, number: u64, row: [u8]) fails { 
 @derive(Copy)
 priv struct MemClear { row: RowAt, slot: u16 }
 
-priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, mut cleared: Vec<RowAt>) fails { ChangeError } {
+priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, cutoff: MemCutoff) -> Vec<RowAt> fails { ChangeError } {
     mem_start(mut s)?
     let t = mem_change_table(s, table)?
     let gone: Vec<RowAt> = []
     for number in numbers {
+        mem_check_cutoff(cutoff)?
         // The same number can come twice, and by the second time the row is gone.
         if mem_row(s.tables[t], number).is_some() { mem_remove(mut s, RowAt { table, number }, most, mut gone)? }
     }
@@ -79,12 +80,16 @@ priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, mut c
     // that's gone has left every index, so a loop of them ends.
     let next: u64 = 0
     while next < gone.len() {
+        mem_check_cutoff(cutoff)?
         let pointing = mem_users(s, gone[next], .Cascade)?
         for user in pointing { if mem_is_here(s, user.row) { mem_remove(mut s, user.row, most, mut gone)? } }
         next += 1
     }
     let clears: Vec<MemClear> = []
-    for row in gone { clears.append_copy(mem_users(s, row, .SetNull)?) }
+    for row in gone {
+        mem_check_cutoff(cutoff)?
+        clears.append_copy(mem_users(s, row, .SetNull)?)
+    }
     clears.sort_by { a, b => mem_row_order(a.row, b.row) }
     let rows = gone.len()
     for i in 0..clears.len() { if i == 0 || clears[i].row != clears[i - 1].row { rows += 1 } }
@@ -92,6 +97,7 @@ priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, mut c
     let i: u64 = 0
     let done: Vec<RowAt> = []
     while i < clears.len() {
+        mem_check_cutoff(cutoff)?
         let row = clears[i].row
         let slots: Vec<u16> = []
         while i < clears.len() && clears[i].row == row {
@@ -102,8 +108,8 @@ priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, mut c
         mem_change_row(mut s, row.table, row.number, move bytes) catch { e => fail .Failed(e) }
         done.push(row)
     }
-    cleared.append_copy(done)
     s.phase = .Open
+    done
 }
 
 priv fn mem_row_order(a: RowAt, b: RowAt) -> Ordering { if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }
@@ -153,7 +159,7 @@ priv fn mem_without(s: MemState, row: RowAt, slots: Vec<u16>) -> Vec<u8> fails {
 
 /// The rules that take a look at more than one row. Only rows that the request changed can break them,
 /// because every row passed when the last request finished.
-priv fn mem_check_all(s: MemState) fails { ChangeError } {
+priv fn mem_check_all(s: MemState, cutoff: MemCutoff) fails { ChangeError } {
     let changed: Vec<RowAt> = []
     for i in 0..s.log.len() {
         match s.log[i] {
@@ -170,9 +176,15 @@ priv fn mem_check_all(s: MemState) fails { ChangeError } {
         if mem_table_at(s, row.table).is_none() { continue }
         if mem_is_here(s, row) { here.push(row) } else { gone.push(row) }
     }
-    for row in here { mem_check_unique(s, row)? }
-    mem_check_deletes(s, gone)?
-    for row in here { mem_check_references(s, row)? }
+    for row in here {
+        mem_check_cutoff(cutoff)?
+        mem_check_unique(s, row)?
+    }
+    mem_check_deletes(s, gone, cutoff)?
+    for row in here {
+        mem_check_cutoff(cutoff)?
+        mem_check_references(s, row)?
+    }
 }
 
 priv fn mem_check_unique(s: MemState, row: RowAt) fails { ChangeError } {
@@ -190,7 +202,7 @@ priv fn mem_check_unique(s: MemState, row: RowAt) fails { ChangeError } {
 
 /// Every reference counts, whatever its delete rule. A later statement can point a row at one that's
 /// already gone, and then no rule has dealt with it.
-priv fn mem_check_deletes(s: MemState, gone: [RowAt]) fails { ChangeError } {
+priv fn mem_check_deletes(s: MemState, gone: [RowAt], cutoff: MemCutoff) fails { ChangeError } {
     if gone.is_empty() { return }
     let blockers: Vec<Blocker> = []
     for table in s.schema.tables() {
@@ -199,6 +211,7 @@ priv fn mem_check_deletes(s: MemState, gone: [RowAt]) fails { ChangeError } {
             let .Some(i) = mem_index_at(s, number) else { fail .Failed(mem_fault("no_such_index", number.to_u64())) }
             let pointing: Vec<u64> = []
             for row in gone {
+                mem_check_cutoff(cutoff)?
                 let t = mem_change_table(s, row.table)?
                 mem_pointing(s.indexes[i], hemolith.value.RowRef { table: row.table, id: s.tables[t].rows[row.number - 1].id }, mut pointing)
             }

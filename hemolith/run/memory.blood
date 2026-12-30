@@ -19,7 +19,7 @@ namespace hemolith.run
 /// let known = Structure.unknown()
 /// provide { Tables.InMemory(store) } {
 ///     Rows.structure(mut known)?
-///     Changes.begin(known.id)?
+///     Changes.begin(known.id, Cutoff {})?
 /// }
 /// ```
 ///
@@ -27,8 +27,7 @@ namespace hemolith.run
 /// the store to itself for as long as it's set up, and a second one waits a few seconds for it to go.
 /// Then each of its calls fails with the code `busy`.
 ///
-/// Its time stands still until [[MemoryStore.read_clock]]. The layer can't look at a clock by itself,
-/// because then only a package that's allowed one could set it up, and `hemolith.run` isn't.
+/// Its time stands still until [[MemoryStore.read_clock]], so a test decides when a day has gone by.
 pub struct MemoryStore {
     priv state: std.sync.Shared<std.sync.Mutex<MemState>>,
     priv turn: std.sync.Shared<std.sync.Semaphore>,
@@ -209,8 +208,11 @@ priv fn mem_leave(store: MemoryStore, is_ours: bool) {
 /// - `finish` refuses a reply for a write ID that already has one, with `write_id_used`, and one that's
 ///   too old, with `write_id_expired`.
 /// - The structure's number can go up by more than one, because one that was undone isn't used again.
-/// - Time only moves when someone calls [[MemoryStore.read_clock]].
-pub layer Tables.InMemory(store: MemoryStore): Rows, Changes {
+/// - Time only moves when someone calls [[MemoryStore.read_clock]]. That's for the age of saved replies. A
+///   [[Cutoff]] goes by the clock itself.
+/// - A long call looks at a cutoff's flag all the way through, but at the clock only as it starts. Blood
+///   0.0.27 can't use a service while the store is locked.
+pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clock } {
     let is_ours: bool = mem_enter(store)
     defer mem_leave(store, is_ours)
 
@@ -270,9 +272,10 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes {
         std.sync.Shared.with_mutex(store.state) { mut s => mem_highest(s, table) }
     }
 
-    fn begin(structure: StructureId) fails { ChangeError } {
+    fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
-        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_begin(mut s, structure) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_begin(mut s, structure, seen) }
         r?
     }
 
@@ -294,21 +297,24 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes {
         r?
     }
 
-    fn delete(table: u32, numbers: [u64], most: u64, mut cleared: Vec<RowAt>) fails { ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
-        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_delete(mut s, table, numbers, most, mut cleared) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_delete(mut s, table, numbers, most, seen) }
+        cleared.append_copy(r?)
+    }
+
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } {
+        if !is_ours { fail .Failed(mem_busy()) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_restructure(mut s, next, steps, seen) }
         r?
     }
 
-    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError } {
+    fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
-        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_restructure(mut s, next, steps) }
-        r?
-    }
-
-    fn finish(reply: Option<SavedReply>) fails { ChangeError } {
-        if !is_ours { fail .Failed(mem_busy()) }
-        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_finish(mut s, reply) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_finish(mut s, reply, seen) }
         r?
     }
 
@@ -325,6 +331,17 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes {
 
     /// Everything's as safe as it gets the moment it's in memory.
     fn settle() fails { ChangeError } { if !is_ours { fail .Failed(mem_busy()) } }
+}
+
+/// A [[Cutoff]] for code that holds the lock, which can't use the clock.
+@derive(Copy)
+priv struct MemCutoff { is_late: bool, stop: Option<view std.sync.Atomic<bool>> }
+
+priv fn mem_look(cutoff: Cutoff) -> MemCutoff from { cutoff } needs { std.sys.Clock } { MemCutoff { is_late: is_late(cutoff), stop: cutoff.stop } }
+
+priv fn mem_check_cutoff(c: MemCutoff) fails { ChangeError } {
+    if is_stopped(Cutoff { stop: c.stop }) { fail .Stopped }
+    if c.is_late { fail .OutOfTime }
 }
 
 @cold
@@ -351,10 +368,11 @@ priv fn mem_need_open(s: MemState) fails { ChangeError } {
     }
 }
 
-priv fn mem_begin(mut s: MemState, structure: StructureId) fails { ChangeError } {
+priv fn mem_begin(mut s: MemState, structure: StructureId, cutoff: MemCutoff) fails { ChangeError } {
     if s.phase is .Lost { fail .Failed(mem_fault("undo_failed", 0)) }
     if !(s.phase is .Idle) { fail .Failed(mem_fault("already_begun", 0)) }
     if structure != s.structure { fail .StructureChanged }
+    mem_check_cutoff(cutoff)?
     s.phase = .Open
 }
 
@@ -407,7 +425,7 @@ priv fn mem_check_reply(reply: SavedReply) fails { ChangeError } {
     if reply.reply.len() > MAX_REPLY_BYTES { fail .Failed(mem_fault("reply_too_long", reply.reply.len())) }
 }
 
-priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>) fails { ChangeError } {
+priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>, cutoff: MemCutoff) fails { ChangeError } {
     mem_start(mut s)?
     if reply is .Some(r) {
         mem_check_reply(r)?
@@ -419,7 +437,7 @@ priv fn mem_finish(mut s: MemState, reply: Option<SavedReply>) fails { ChangeErr
             .Same(_) | .Different => fail .Failed(mem_fault("write_id_used", 0)),
         }
     }
-    mem_check_all(s)?
+    mem_check_all(s, cutoff)?
     if reply is .Some(r) { mem_keep(mut s, r) }
     s.log.clear()
     s.phase = .Idle

@@ -25,7 +25,7 @@ priv struct MemSource {
     rewrite: Option<(u64, Vec<hemolith.schema.ChoiceMove>)>,
 }
 
-priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError } {
+priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: MemCutoff) fails { ChangeError } {
     mem_start(mut s)?
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
@@ -36,7 +36,7 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
     for t in s.tables {
         let .Some(was) = s.schema.table(t.number) else { continue }
         let .Some(now) = next.table(t.number) else { continue }
-        if mem_new_bytes(t, was, now, next, steps)? is .Some(rows) { rewritten.push(MemRewritten { table: t.number, rows }) }
+        if mem_new_bytes(t, was, now, next, steps, cutoff)? is .Some(rows) { rewritten.push(MemRewritten { table: t.number, rows }) }
     }
     let before = MemBefore { schema: std.mem.replace(mut s.schema, next.clone()), id: s.structure, tables: [], indexes: [], rewritten: mem_swap_rows(mut s, move rewritten) }
     s.last_structure += 1
@@ -55,7 +55,7 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
     before.indexes = gone
     // In the log before anything else can fail, so an undo finds it.
     s.log.push(.Structure(before))
-    for number in new { mem_build(mut s, number)? }
+    for number in new { mem_build(mut s, number, cutoff)? }
     s.phase = .Open
 }
 
@@ -107,11 +107,12 @@ priv fn mem_match_indexes(mut s: MemState) -> (Vec<u32>, Vec<MemIndex>) {
 }
 
 /// Fills a new index from the rows, and refuses if it's for a unique rule and two of them clash.
-priv fn mem_build(mut s: MemState, number: u32) fails { ChangeError } {
+priv fn mem_build(mut s: MemState, number: u32, cutoff: MemCutoff) fails { ChangeError } {
     let .Some(i) = mem_index_at(s, number) else { fail .Failed(mem_fault("no_such_index", number.to_u64())) }
     let t = mem_change_table(s, s.indexes[i].table)?
     let all: Vec<MemEntry> = []
     for n in 0..s.tables[t].rows.len() {
+        mem_check_cutoff(cutoff)?
         if s.tables[t].rows[n].bytes.is_empty() { continue }
         let key = mem_key(s.indexes[i], s.tables[t].rows[n].bytes) catch { e => fail .Failed(e) }
         all.push(MemEntry { key: key.bytes, number: n + 1 })
@@ -132,7 +133,7 @@ priv fn mem_build(mut s: MemState, number: u32) fails { ChangeError } {
 
 /// The new bytes of every row of a table, or `.None` if they stay as they are. It refuses if a row
 /// doesn't fit what the steps say.
-priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.schema.Table, next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) -> Option<Vec<Vec<u8>>> fails { ChangeError } {
+priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.schema.Table, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: MemCutoff) -> Option<Vec<Vec<u8>>> fails { ChangeError } {
     let sources: Vec<MemSource> = [MemSource { part: mem_part(was.field(f.slot) ?? f, false), rewrite: .None } for f in now.fields]
     let first_rewrite: Option<u64> = .None
     let check: Option<u64> = .None
@@ -154,6 +155,7 @@ priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.sch
     let types = now.slots()
     let all: Vec<Vec<u8>> = Vec.with_capacity(t.rows.len())
     for row in t.rows {
+        mem_check_cutoff(cutoff)?
         if row.bytes.is_empty() {
             all.push([])
             continue

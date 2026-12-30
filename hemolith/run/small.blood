@@ -54,11 +54,13 @@ priv fn one_answer(p: Plan, mut r: Runner, s: Small, at: hemolith.query.Span) ->
     .Ref(hemolith.value.RowRef { table: first.table, id: first.id })
 }
 
+priv fn copy_row(mut to: RowBatch, spot: Spot, from_batch: RowBatch) { to.add(spot.number, spot.id, from_batch.row(spot.item.to_u64())) }
+
 /// Keeps a loop's row for whoever follows the answer, so it isn't read twice.
 priv fn keep_followed(mut r: Runner, spot: Spot) {
     if spot.buffer == NOTHING || spot.buffer == FOLLOWED { return }
     if find_followed(r.followed, hemolith.value.RowRef { table: spot.table, id: spot.id }) is .Some(_) { return }
-    r.followed.batch.add(spot.number, spot.id, r.states[spot.buffer.to_u64()].batch.row(spot.item.to_u64()))
+    copy_row(mut r.followed.batch, spot, r.states[spot.buffer.to_u64()].batch)
     let _ = note_followed(mut r.followed, spot.table)
 }
 

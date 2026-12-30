@@ -141,11 +141,11 @@ priv fn fill(store: hemolith.run.MemoryStore, text: str, rows: Option<std.json.C
     let ready = hemolith.run.check(request, text, empty, hemolith.run.Params.new(), now(), hemolith.run.anything) catch { e => fail refused(e) }
     let schema = ready.schema()
     provide { hemolith.run.Tables.InMemory(store) } {
-        hemolith.run.Changes.begin(empty.id) catch { e => fail stored(e) }
+        hemolith.run.Changes.begin(empty.id, hemolith.run.Cutoff {}) catch { e => fail stored(e) }
         // There are no rows yet, so there's nothing for the steps of a structure change to do.
-        hemolith.run.Changes.restructure(schema, []) catch { e => fail stored(e) }
+        hemolith.run.Changes.restructure(schema, [], hemolith.run.Cutoff {}) catch { e => fail stored(e) }
         if rows is .Some(tables) { insert_rows(schema, tables)? }
-        hemolith.run.Changes.finish(.None) catch { e => fail stored(e) }
+        hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {}) catch { e => fail stored(e) }
     }
 }
 
@@ -198,12 +198,12 @@ priv fn ask_plainly(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) 
 }
 
 /// Brings `known` up to date. Nothing else uses the store, so it's right until this line is answered.
-priv fn update(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure) fails { Refusal } {
+priv fn update(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure) needs { std.sys.Clock } fails { Refusal } {
     provide { hemolith.run.Tables.InMemory(store) } { hemolith.run.Rows.structure(mut known) catch { e => fail refused(run_error(e)) } }
 }
 
 /// Every row of every table, straight from the store.
-priv fn dump(store: hemolith.run.MemoryStore) -> std.bytes.Bytes fails { Refusal } {
+priv fn dump(store: hemolith.run.MemoryStore) -> std.bytes.Bytes needs { std.sys.Clock } fails { Refusal } {
     let schema = store.schema()
     let w = std.json.Writer.new()
     let batch = hemolith.run.RowBatch.new()

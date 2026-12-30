@@ -43,7 +43,7 @@ priv struct Runner {
     priv memory: u64,
     /// Bytes held by things that don't count their own.
     priv other_bytes: u64,
-    priv until: Option<u64>,
+    priv cutoff: Cutoff,
     /// Rows until the clock is looked at again.
     priv next_look: u64,
     /// Off for tests.
@@ -67,7 +67,7 @@ priv struct Spot {
 
 priv const EMPTY_SPOT: Spot = Spot { table: 0, number: 0, id: std.Uuid { hi: 0, lo: 0 }, buffer: NOTHING, item: 0 }
 
-priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } fails { Error } {
+priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<bool>>) -> Runner from { stop } needs { std.sys.Random } fails { Error } {
     let zero: [u8; 16] = [0u8; 16]
     let hash_key = std.crypto.SipKey.from_bytes(zero)
     if r.has_sets {
@@ -100,7 +100,7 @@ priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } 
         work_left: limits.work,
         memory: limits.memory,
         other_bytes: 0,
-        until: limits.until,
+        cutoff: Cutoff { until: limits.until, stop },
         next_look: 0,
         shortcuts: r.shortcuts,
         changed: false,
@@ -155,7 +155,7 @@ priv fn sum_refused(mut r: Runner, e: hemolith.value.Error, fixed: bool, at: hem
 
 /// Whether carrying on can't make sense of anything, so this beats every other reason.
 priv fn is_final(kind: Error.Kind) -> bool {
-    kind is .WorkLimit | .MemoryLimit | .TimeLimit | .RowLimit | .Damaged | .Storage(_)
+    kind is .WorkLimit | .MemoryLimit | .TimeLimit | .Stopped | .RowLimit | .Damaged | .Storage(_)
 }
 
 /// Takes the reason something was refused, to keep it until the steps before it are done for every row.
@@ -195,19 +195,35 @@ priv fn out_of_work(mut r: Runner) -> Stop {
 /// How many rows go by before the clock is looked at.
 priv const ROWS_PER_LOOK: u64 = 1_024
 
-/// Looks at the clock now and then. `rows` is how many have gone by since the last call.
+/// Sees whether the request has to give up. It looks at the clock only now and then. `rows` is how many have
+/// gone by since the last call.
 priv fn check_time(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Stop } {
-    let .Some(until) = r.until else { return }
+    if is_stopped(r.cutoff) { fail give_way(mut r) }
     if rows < r.next_look {
         r.next_look -= rows
         return
     }
     r.next_look = ROWS_PER_LOOK
-    if std.sys.Clock.now() >= until { fail out_of_time(mut r) }
+    if is_late(r.cutoff) { fail out_of_time(mut r) }
 }
 
 @cold
-priv fn out_of_time(mut r: Runner) -> Stop { stop(mut r, .TimeLimit, NOWHERE, "This request took too long. Nothing was changed or returned.") }
+priv fn took_too_long() -> Error { refusal(.TimeLimit, .None, "This request took too long. Nothing was changed or returned.") }
+
+@cold
+priv fn was_stopped() -> Error { refusal(.Stopped, .None, "This request was stopped. Nothing was changed or returned.") }
+
+@cold
+priv fn out_of_time(mut r: Runner) -> Stop {
+    r.problem = .Some(took_too_long())
+    .Refused
+}
+
+@cold
+priv fn give_way(mut r: Runner) -> Stop {
+    r.problem = .Some(was_stopped())
+    .Refused
+}
 
 @inline
 priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of<Cell>() }

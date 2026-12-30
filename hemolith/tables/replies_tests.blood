@@ -31,7 +31,7 @@ priv fn keep_now(mut s: Session, write: hemolith.run.WriteKey, reply: u8) needs 
     defer m.close()
     provide { Tables.Stored(m) } {
         begin_now()?
-        hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [reply] }))?
+        hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [reply] }), hemolith.run.Cutoff {})?
     }
 }
 
@@ -55,7 +55,7 @@ test "replies: a write gets its first reply back, refusals included" {
                 if round == 0 {
                     begin_now()?
                     assert hemolith.run.Changes.earlier(write)? == .New
-                    hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [7] }))?
+                    hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [7] }), hemolith.run.Cutoff {})?
                     begin_now()?
                     // A reply goes with its request, so undoing takes it away.
                     hemolith.run.Changes.undo()
@@ -69,17 +69,17 @@ test "replies: a write gets its first reply back, refusals included" {
                 assert hemolith.run.Changes.earlier(write)? == .Same([7])
                 assert hemolith.run.Changes.earlier(other)? == .Different
                 // Nobody asked first, so this would have hidden that the write happened twice.
-                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [1] }))) == Result<(), hemolith.run.ChangeError>.Err(refused("write_id_used", 0))
+                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [1] }), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused("write_id_used", 0))
                 hemolith.run.Changes.undo()
                 hemolith.run.Changes.settle()?
                 begin_now()?
                 let long = hemolith.run.SavedReply { write: write_key(0, 3, 0), reply: Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES + 1, 0) }
-                assert (try hemolith.run.Changes.finish(.Some(long))) == Result<(), hemolith.run.ChangeError>.Err(refused("reply_too_long", hemolith.run.MAX_REPLY_BYTES + 1))
+                assert (try hemolith.run.Changes.finish(.Some(long), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused("reply_too_long", hemolith.run.MAX_REPLY_BYTES + 1))
                 hemolith.run.Changes.undo()
                 // The longest there can be, saved and given back whole.
                 begin_now()?
                 if round == 0 {
-                    hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 4, 0), reply: Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES, 3) }))?
+                    hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 4, 0), reply: Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES, 3) }), hemolith.run.Cutoff {})?
                 } else { assert hemolith.run.Changes.earlier(write_key(0, 4, 0))? == .Same(Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES, 3)) }
             }
         }
@@ -111,7 +111,7 @@ test "replies: a write ID has to be a UUIDv7 from no more than a day ahead" {
                 assert (try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: [] })) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(.BadWriteId)
                 begin_now()?
                 assert (try hemolith.run.Changes.earlier(write)) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(.BadWriteId)
-                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [] }))) == Result<(), hemolith.run.ChangeError>.Err(.BadWriteId)
+                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [] }), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.BadWriteId)
                 hemolith.run.Changes.undo()
             }
         }

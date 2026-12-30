@@ -43,9 +43,9 @@ test "JSON that can't be saved again is refused, and never turns into a missing 
         let known = Structure.unknown()
         provide { Tables.InMemory(store) } {
             Rows.structure(mut known)?
-            Changes.begin(known.id)?
+            Changes.begin(known.id, Cutoff {})?
             let _ = Changes.insert(number_of_table(known.schema, "T"), .None, row)?
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
         }
         let before = saved_rows(store, ["T"])?
         for text in ["update T set b = a where true", "insert into T set a = one(T).a, n = 2", "insert into T set a = '1', b = one(T).a, n = 2"] {
@@ -55,5 +55,32 @@ test "JSON that can't be saved again is refused, and never turns into a missing 
             assert saved_rows(store, ["T"])? == before
         }
         assert say(store, "select count(*) as n from T where b is null", Params.new(), anything) == "changed 0 n | 1"
+    }
+}
+
+/// Inside a change that hasn't finished, a link can point at nothing. Nothing in this read could have done
+/// that, so to it the link is damage.
+test "a link to nothing is damage, unless this request could have made it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Spot (n int); create table Way (a references Spot, b references Spot, from a to b); insert into Spot set id = '${uid(1).text()}', n = 1")?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            let (spot, way) = (number_of_table(known.schema, "Spot"), number_of_table(known.schema, "Way"))
+            let row: Vec<u8> = []
+            let ends: hemolith.value.FieldType = .Reference([spot])
+            hemolith.value.push_row(mut row, 1, [.Some(ends.clone()), .Some(ends)], [.Reference(hemolith.value.RowRef { table: spot, id: uid(1) }), .Reference(hemolith.value.RowRef { table: spot, id: uid(2) })])?
+            Changes.begin(known.id, Cutoff {})?
+            let _ = Changes.insert(way, .None, row)?
+            let text = "select hops from paths(Way, 1)"
+            let request = hemolith.query.parse(text)?
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            match (try read(ready, PLENTY)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code() == "damaged",
+            }
+            Changes.undo()
+        }
     }
 }

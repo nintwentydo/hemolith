@@ -19,9 +19,23 @@ priv enum TablesOp {
 }
 
 /// What's been counted, and what's going to fail. It has to end with [[end_watch]].
-priv struct TablesWatch { state: std.sync.Shared<std.sync.Mutex<WatchState>> }
+priv struct TablesWatch {
+    state: std.sync.Shared<std.sync.Mutex<WatchState>>,
+    /// For [[Question.stop]].
+    stop: std.sync.Atomic<bool>,
+    /// Whether [[WatchClock]] is far ahead.
+    late: std.sync.Atomic<bool>,
+}
 
-priv struct WatchState { counts: Vec<WatchCount>, faults: Vec<WatchFault>, order: Vec<TablesOp> }
+priv struct WatchState { counts: Vec<WatchCount>, faults: Vec<WatchFault>, order: Vec<TablesOp>, cut: Option<WatchCut> }
+
+/// What happens to a request as one call starts, or as soon as its changes are saved. The call still reaches
+/// the layer below.
+@derive(Copy)
+priv struct WatchCut { op: TablesOp, nth: u64, what: CutShort, once_saved: bool }
+
+@derive(Copy, Eq, Show)
+priv enum CutShort { Stopped, OutOfTime }
 
 @derive(Copy)
 priv struct WatchCount { op: TablesOp, calls: u64, rows: u64 }
@@ -29,10 +43,10 @@ priv struct WatchCount { op: TablesOp, calls: u64, rows: u64 }
 /// `error` is a [[ChangeError]] for both services. A read can only fail with `Failed`.
 priv struct WatchFault { op: TablesOp, nth: u64, error: ChangeError }
 
-priv fn new_watch() -> TablesWatch { TablesWatch { state: std.sync.Shared.new_mutex(WatchState { counts: [], faults: [], order: [] }) } }
+priv fn new_watch() -> TablesWatch { TablesWatch { state: std.sync.Shared.new_mutex(WatchState { counts: [], faults: [], order: [], cut: .None }), stop: std.sync.Atomic.new(false), late: std.sync.Atomic.new(false) } }
 
 priv fn end_watch(move watch: TablesWatch) {
-    let TablesWatch { state } = move watch
+    let TablesWatch { state, .. } = move watch
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -45,6 +59,30 @@ priv fn fail_change(watch: TablesWatch, op: TablesOp, nth: u64, error: ChangeErr
     std.sync.Shared.with_mutex(watch.state) { mut s => s.faults.push(WatchFault { op, nth, error: error.clone() }) }
 }
 
+/// Stops the request, or uses up its time, just before an op's `nth` call.
+priv fn cut_short_at(watch: TablesWatch, op: TablesOp, nth: u64, what: CutShort) {
+    std.sync.Shared.with_mutex(watch.state) { mut s => s.cut = .Some(WatchCut { op, nth, what, once_saved: false }) }
+}
+
+/// The same as soon as the changes are saved, before `finish` returns.
+priv fn cut_short_once_saved(watch: TablesWatch, what: CutShort) {
+    std.sync.Shared.with_mutex(watch.state) { mut s => s.cut = .Some(WatchCut { op: .Finish, nth: 1, what, once_saved: true }) }
+}
+
+// Blood only stores to an atomic that it gets as itself.
+priv fn set_flag(flag: std.sync.Atomic<bool>, to: bool) { flag.store(to, .Relaxed) }
+
+/// The moment that [[WatchClock]] gets to when it jumps.
+priv const WATCH_LATE: u64 = 1_000_000_000_000
+
+/// A clock that stands still until [[cut_short_at]] makes it jump.
+priv layer WatchClock(watch: TablesWatch): std.sys.Clock {
+    fn now() -> u64 { if is_up(watch.late) { WATCH_LATE } else { 1_000 } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_675_200_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
 /// How often an op was called, the calls that were made to fail included.
 priv fn calls_of(watch: TablesWatch, op: TablesOp) -> u64 { count_of(watch, op).calls }
 
@@ -54,13 +92,16 @@ priv fn rows_of(watch: TablesWatch, op: TablesOp) -> u64 { count_of(watch, op).r
 /// Every call, in order.
 priv fn order_of(watch: TablesWatch) -> Vec<TablesOp> { std.sync.Shared.with_mutex(watch.state) { mut s => s.order.clone() } }
 
-/// Forgets the counts and the faults.
+/// Forgets the counts, the faults and the cut, and lets requests run again.
 priv fn reset_watch(watch: TablesWatch) {
     std.sync.Shared.with_mutex(watch.state) { mut s =>
         s.counts.clear()
         s.faults.clear()
         s.order.clear()
+        s.cut = .None
     }
+    set_flag(watch.stop, false)
+    set_flag(watch.late, false)
 }
 
 priv fn count_of(watch: TablesWatch, op: TablesOp) -> WatchCount {
@@ -73,7 +114,7 @@ priv fn count_of(watch: TablesWatch, op: TablesOp) -> WatchCount {
 
 /// Counts a call, and says how it has to fail, if it does.
 priv fn note_call(watch: TablesWatch, op: TablesOp) -> Option<ChangeError> {
-    std.sync.Shared.with_mutex(watch.state) { mut s =>
+    let (error, cut) = std.sync.Shared.with_mutex(watch.state) { mut s =>
         s.order.push(op)
         let at = s.counts.len()
         for i in 0..s.counts.len() { if s.counts[i].op == op { at = i } }
@@ -82,8 +123,19 @@ priv fn note_call(watch: TablesWatch, op: TablesOp) -> Option<ChangeError> {
         let nth = s.counts[at].calls
         let error: Option<ChangeError> = .None
         for f in s.faults { if f.op == op && f.nth == nth { error = .Some(f.error.clone()) } }
-        error
+        let cut: Option<CutShort> = .None
+        if s.cut is .Some(c) { if c.op == op && c.nth == nth && !c.once_saved { cut = .Some(c.what) } }
+        (error, cut)
     }
+    if cut is .Some(what) { cut_now(watch, what) }
+    error
+}
+
+priv fn cut_now(watch: TablesWatch, what: CutShort) { if what is .Stopped { set_flag(watch.stop, true) } else { set_flag(watch.late, true) } }
+
+priv fn note_saved(watch: TablesWatch) {
+    let cut: Option<WatchCut> = std.sync.Shared.with_mutex(watch.state) { mut s => s.cut }
+    if cut is .Some(c) { if c.once_saved { cut_now(watch, c.what) } }
 }
 
 priv fn note_read(watch: TablesWatch, op: TablesOp) fails { ReadError } {
@@ -161,9 +213,9 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         let _ = note_call(watch, .Highest)
         Rows.highest(table)
     }
-    fn begin(structure: StructureId) fails { ChangeError } {
+    fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Begin)?
-        Changes.begin(structure)?
+        Changes.begin(structure, cutoff)?
     }
     fn earlier(write: WriteKey) -> Earlier fails { ChangeError } {
         note_change(watch, .Earlier)?
@@ -177,17 +229,18 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_change(watch, .Update)?
         Changes.update(table, number, row)?
     }
-    fn delete(table: u32, numbers: [u64], most: u64, mut cleared: Vec<RowAt>) fails { ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) fails { ChangeError } {
         note_change(watch, .Delete)?
-        Changes.delete(table, numbers, most, mut cleared)?
+        Changes.delete(table, numbers, most, cutoff, mut cleared)?
     }
-    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError } {
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Restructure)?
-        Changes.restructure(next, steps)?
+        Changes.restructure(next, steps, cutoff)?
     }
-    fn finish(reply: Option<SavedReply>) fails { ChangeError } {
+    fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Finish)?
-        Changes.finish(reply)?
+        Changes.finish(reply, cutoff)?
+        note_saved(watch)
     }
     fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
         note_change(watch, .KeepRefusal)?

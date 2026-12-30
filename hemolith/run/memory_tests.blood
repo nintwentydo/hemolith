@@ -13,11 +13,11 @@ priv fn store_of(changes: [hemolith.schema.Change]) -> MemoryStore needs { std.s
 priv fn begin_now() needs { Rows, Changes } fails { ChangeError } {
     let known = Structure.unknown()
     Rows.structure(mut known) catch { e => fail .Failed(e) }
-    Changes.begin(known.id)?
+    Changes.begin(known.id, Cutoff {})?
 }
 
 /// Changes the structure in a request of its own.
-priv fn restructure_now(store: MemoryStore, changes: [hemolith.schema.Change]) fails { ChangeError, hemolith.schema.Error } {
+priv fn restructure_now(store: MemoryStore, changes: [hemolith.schema.Change]) needs { std.sys.Clock } fails { ChangeError, hemolith.schema.Error } {
     let applied = hemolith.schema.apply(store.schema(), changes, 777)?
     set_up(store, applied)?
 }
@@ -88,7 +88,7 @@ test "a link that goes both ways is found from both ends, and one from a row to 
             }
             // The same pair the other way round is the same pair.
             let _ = Changes.insert(knows, .None, row_of(s, "Knows", [("a", ref_to(person, 2)), ("b", ref_to(person, 1))])?)?
-            assert (try Changes.finish(.None)) is .Err(.UniqueClash { .. })
+            assert (try Changes.finish(.None, Cutoff {})) is .Err(.UniqueClash { .. })
         }
     }
 }
@@ -156,10 +156,10 @@ test "two rows can clash in the middle of a request, and a range gives both" {
             assert whole_range(index, everything())? == [1u64, 2, 3, 4]
             Changes.update(t, first.number, row_of(s, "T", [("n", .Int(6))])?)?
             assert whole_range(index, everything())? == [2u64, 1, 3, 4]
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
             begin_now()?
             Changes.update(t, first.number, row_of(s, "T", [("n", .Int(5))])?)?
-            assert (try Changes.finish(.None)) == Result<(), ChangeError>.Err(.UniqueClash { table: t, index, ids: (first.id, second.id) })
+            assert (try Changes.finish(.None, Cutoff {})) == Result<(), ChangeError>.Err(.UniqueClash { table: t, index, ids: (first.id, second.id) })
             Changes.undo()
             assert whole_range(index, everything())? == [2u64, 1, 3, 4]
         }
@@ -179,8 +179,8 @@ test "an ID is used for good once its request finishes, and not if it was undone
             begin_now()?
             let new = Changes.insert(t, .Some(uid(1)), row)?
             let cleared: Vec<RowAt> = []
-            Changes.delete(t, [new.number], 10, mut cleared)?
-            Changes.finish(.None)?
+            Changes.delete(t, [new.number], 10, Cutoff {}, mut cleared)?
+            Changes.finish(.None, Cutoff {})?
             assert Rows.number_of(t, uid(1))? == .None
             begin_now()?
             assert (try Changes.insert(t, .Some(uid(1)), row)) == Result<NewRow, ChangeError>.Err(.IdTaken { table: t, id: uid(1) })
@@ -202,25 +202,25 @@ test "finish refuses for a clash, then a delete, then a missing row" {
             begin_now()?
             let _ = Changes.insert(a, .Some(uid(1)), row_of(s, "A", [])?)?
             for i in 10..17u64 { let _ = Changes.insert(b, .Some(uid(i)), row_of(s, "B", [("a", ref_to(a, 1))])?)? }
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
             for problems in 1..=3u64 {
                 begin_now()?
                 let _ = Changes.insert(b, .None, row_of(s, "B", [("a", ref_to(a, 99))])?)?
                 if problems > 1 {
                     let cleared: Vec<RowAt> = []
-                    Changes.delete(a, [1], 10, mut cleared)?
+                    Changes.delete(a, [1], 10, Cutoff {}, mut cleared)?
                     // A row pointed at it after it went, and that's still in the way.
                     Changes.update(b, 1, row_of(s, "B", [("a", ref_to(a, 1))])?)?
                 }
                 if problems > 2 { for _ in 0..2 { let _ = Changes.insert(a, .None, row_of(s, "A", [("n", .Int(1))])?)? } }
-                let .Err(e) = try Changes.finish(.None) else { assert false; return }
+                let .Err(e) = try Changes.finish(.None, Cutoff {}) else { assert false; return }
                 match problems {
                     1 => assert e is .MissingRow { table, slot: 0, target, .. } && table == b && target.id == uid(99),
                     2 => assert e == .DeleteBlocked([Blocker { table: b, slot: 0, count: 7, first: [uid(i) for i in 10..15u64] }]),
                     _ => assert e is .UniqueClash { .. },
                 }
                 // Nothing but undoing is left after that.
-                assert (try Changes.finish(.None)) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "must_undo", at: 0 }))
+                assert (try Changes.finish(.None, Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "must_undo", at: 0 }))
                 Changes.undo()
             }
         }
@@ -243,17 +243,17 @@ test "a cascade can go round, and each cleared row comes once" {
             for (id, up) in [(1u64, 2u64), (2, 3), (3, 1)] { let _ = Changes.insert(n, .Some(uid(id)), row_of(s, "N", [("up", ref_to(n, up))])?)? }
             let _ = Changes.insert(n, .Some(uid(4)), row_of(s, "N", [("x", ref_to(n, 1)), ("y", ref_to(n, 2))])?)?
             let _ = Changes.insert(n, .Some(uid(5)), row_of(s, "N", [("x", ref_to(n, 1)), ("up", ref_to(n, 3))])?)?
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
             // Four go and one is cleared, so 5 is enough and 4 isn't.
             let cleared: Vec<RowAt> = []
             begin_now()?
-            assert (try Changes.delete(n, [1], 4, mut cleared)) == Result<(), ChangeError>.Err(.TooManyRows)
+            assert (try Changes.delete(n, [1], 4, Cutoff {}, mut cleared)) == Result<(), ChangeError>.Err(.TooManyRows)
             assert cleared.is_empty()
             Changes.undo()
             begin_now()?
-            Changes.delete(n, [1, 1], 5, mut cleared)?
+            Changes.delete(n, [1, 1], 5, Cutoff {}, mut cleared)?
             assert cleared == [RowAt { table: n, number: 4 }]
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
             let batch = RowBatch.new()
             batch.reset(10, 1_000)
             assert !Rows.scan(n, .None, mut batch)?
@@ -274,7 +274,7 @@ test "a request that ends with nothing leaves nothing, not even a table" {
             begin_now()?
             let _ = Changes.insert(t, .None, row_of(s, "T", [])?)?
             let applied = hemolith.schema.apply(s, [new_table("U", [int_field("n")], [], .None), .DropTable("T")], 0)?
-            Changes.restructure(applied.schema, applied.steps)?
+            Changes.restructure(applied.schema, applied.steps, Cutoff {})?
             // Nobody else sees it yet.
             assert store.schema().table_named("U").is_none()
         }
@@ -284,7 +284,7 @@ test "a request that ends with nothing leaves nothing, not even a table" {
             batch.reset(10, 10)
             assert !Rows.scan(t, .None, mut batch)?
             assert batch.len() == 0
-            assert (try Changes.finish(.None)) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "not_begun", at: 0 }))
+            assert (try Changes.finish(.None, Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "not_begun", at: 0 }))
         }
         store.clear()
         assert store.schema().tables().is_empty()
@@ -309,7 +309,7 @@ test "every kind of work on saved rows" {
             let price = hemolith.value.fit(.Int(3), .Decimal(2))?
             let _ = Changes.insert(t, .Some(uid(1)), row_of(s, "T", [("size", choice_of(s, "T", 0)), ("price", price), ("to", ref_to(t, 1))])?)?
             let _ = Changes.insert(t, .Some(uid(2)), row_of(s, "T", [("size", choice_of(s, "T", 2))])?)?
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
         }
         // The old rows don't have the new field, and an index has what they show for it.
         restructure_now(store, [
@@ -348,7 +348,7 @@ priv fn choice_of(s: hemolith.schema.Schema, table: str, choice: u16) -> hemolit
 }
 
 /// How a structure change is refused, in short.
-priv fn refusal_of(store: MemoryStore, change: hemolith.schema.Change) -> str fails { hemolith.schema.Error } {
+priv fn refusal_of(store: MemoryStore, change: hemolith.schema.Change) -> str needs { std.sys.Clock } fails { hemolith.schema.Error } {
     let applied = hemolith.schema.apply(store.schema(), [change.clone()], 0)?
     match (try set_up(store, applied)) {
         .Ok(_) => "it worked",
@@ -360,7 +360,7 @@ priv fn refusal_of(store: MemoryStore, change: hemolith.schema.Change) -> str fa
 }
 
 /// A table's rows as text, with the last digits of each ID.
-priv fn rows_text(store: MemoryStore, table: str) -> Vec<str> fails { ReadError } {
+priv fn rows_text(store: MemoryStore, table: str) -> Vec<str> needs { std.sys.Clock } fails { ReadError } {
     let s = store.schema()
     let out: Vec<str> = []
     let .Some(t) = s.table_named(table) else { return out }
@@ -396,12 +396,12 @@ test "a request has to be checked against the latest structure" {
         provide { Tables.InMemory(store) } { Rows.structure(mut old)? }
         restructure_now(store, [new_table("U", [int_field("n")], [], .None)])?
         provide { Tables.InMemory(store) } {
-            assert (try Changes.begin(old.id)) == Result<(), ChangeError>.Err(.StructureChanged)
+            assert (try Changes.begin(old.id, Cutoff {})) == Result<(), ChangeError>.Err(.StructureChanged)
             // Nothing was begun, so nothing else works and the next request can start.
             assert (try Changes.insert(number_of_table(old.schema, "T"), .None, [])) == Result<NewRow, ChangeError>.Err(.Failed(ReadError { code: "not_begun", at: 0 }))
             begin_now()?
             let applied = hemolith.schema.apply(store.schema(), [new_table("Undone", [int_field("n")], [], .None)], 0)?
-            Changes.restructure(applied.schema, applied.steps)?
+            Changes.restructure(applied.schema, applied.steps, Cutoff {})?
             Rows.structure(mut undone)?
             assert undone.schema.table_named("Undone").is_some()
             Changes.undo()
@@ -409,16 +409,16 @@ test "a request has to be checked against the latest structure" {
         // The structure that was undone can't pass for the one that comes next.
         restructure_now(store, [new_table("Next", [int_field("n")], [], .None)])?
         provide { Tables.InMemory(store) } {
-            assert (try Changes.begin(undone.id)) == Result<(), ChangeError>.Err(.StructureChanged)
+            assert (try Changes.begin(undone.id, Cutoff {})) == Result<(), ChangeError>.Err(.StructureChanged)
             Rows.structure(mut undone)?
             assert undone.schema.table_named("Undone").is_none() && undone.schema.table_named("Next").is_some()
-            Changes.begin(undone.id)?
-            Changes.finish(.None)?
+            Changes.begin(undone.id, Cutoff {})?
+            Changes.finish(.None, Cutoff {})?
         }
         // A new database in the same store isn't the old one either.
         store.clear()
         provide { Tables.InMemory(store) } {
-            assert (try Changes.begin(undone.id)) == Result<(), ChangeError>.Err(.StructureChanged)
+            assert (try Changes.begin(undone.id, Cutoff {})) == Result<(), ChangeError>.Err(.StructureChanged)
             Rows.structure(mut undone)?
             assert undone.schema.tables().is_empty() && undone.id.number == 1
         }
@@ -438,10 +438,10 @@ test "two databases with the same structure number don't get each other's struct
             assert known.schema.table_named("Left").is_some() && known.schema.table_named("Right").is_none()
             let id = known.id
             provide { Tables.InMemory(right) } {
-                assert (try Changes.begin(id)) == Result<(), ChangeError>.Err(.StructureChanged)
+                assert (try Changes.begin(id, Cutoff {})) == Result<(), ChangeError>.Err(.StructureChanged)
                 Rows.structure(mut known)?
-                Changes.begin(known.id)?
-                Changes.finish(.None)?
+                Changes.begin(known.id, Cutoff {})?
+                Changes.finish(.None, Cutoff {})?
             }
             assert known.schema.table_named("Right").is_some() && known.schema.table_named("Left").is_none()
             assert known.id.number == id.number
@@ -452,7 +452,7 @@ test "two databases with the same structure number don't get each other's struct
         left.clear()
         restructure_now(left, [new_table("Newer", [int_field("n")], [], .None)])?
         provide { Tables.InMemory(left) } {
-            assert (try Changes.begin(old)) == Result<(), ChangeError>.Err(.StructureChanged)
+            assert (try Changes.begin(old, Cutoff {})) == Result<(), ChangeError>.Err(.StructureChanged)
             Rows.structure(mut known)?
         }
         assert known.id.number == old.number && known.schema.table_named("Newer").is_some()
@@ -477,7 +477,7 @@ test "nothing a caller passes in makes it trap" {
         provide { Tables.InMemory(store) } {
             begin_now()?
             let _ = Changes.insert(person, .None, row)?
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
             for n in [0u64, 1, 2, u64.MAX - 1, u64.MAX] {
                 assert (try Rows.get(person, [n], mut rows)).is_ok()
                 assert (try Rows.scan(person, .Some(n), mut rows)).is_ok()
@@ -505,11 +505,11 @@ test "nothing a caller passes in makes it trap" {
             assert (try Rows.links(index, RowAt { table: person, number: 1 }, .None, mut numbers)) == Result<bool, ReadError>.Err(ReadError { code: "not_a_reference", at: index.to_u64() })
             // The number of a row there never was, or of one that's gone, is skipped.
             begin_now()?
-            Changes.delete(person, [0, 5, u64.MAX, 1, 1], 1, mut cleared)?
+            Changes.delete(person, [0, 5, u64.MAX, 1, 1], 1, Cutoff {}, mut cleared)?
             Changes.undo()
             for t in [0u32, 99, index] { for way in 0..3u64 {
                 begin_now()?
-                let r = match way { 0 => (try Changes.insert(t, .None, row)).is_ok(), 1 => (try Changes.update(t, 1, row)).is_ok(), _ => (try Changes.delete(t, [1], 9, mut cleared)).is_ok() }
+                let r = match way { 0 => (try Changes.insert(t, .None, row)).is_ok(), 1 => (try Changes.update(t, 1, row)).is_ok(), _ => (try Changes.delete(t, [1], 9, Cutoff {}, mut cleared)).is_ok() }
                 assert !r
                 Changes.undo()
             } }
@@ -529,7 +529,7 @@ test "nothing a caller passes in makes it trap" {
             let works: Vec<hemolith.schema.Work> = [.Rewrite { from: 9, to: 0, choices: [] }, .Rewrite { from: 0, to: 9, choices: [] }]
             for work in works {
                 begin_now()?
-                assert (try Changes.restructure(s, [hemolith.schema.Step { change: 0, table: person, work: work.clone() }])) is .Err(.Failed(_))
+                assert (try Changes.restructure(s, [hemolith.schema.Step { change: 0, table: person, work: work.clone() }], Cutoff {})) is .Err(.Failed(_))
                 Changes.undo()
             }
             assert Rows.highest(person) == .Some(1)
@@ -546,41 +546,45 @@ test "a second layer waits, and then says that the store is busy" {
             let r = provide { Tables.InMemory(store) } { try begin_now() }
             assert r is .Err(.Failed(ReadError { code, .. })) && code == "busy"
             // It never had its turn, so it can't have ended ours.
-            Changes.finish(.None)?
+            Changes.finish(.None, Cutoff {})?
         }
     }
 }
 
 test "the watching layer counts calls and rows, and fails the call it's told to" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let store = store_of([new_table("T", [int_field("n")], [], .None)])?
-        defer MemoryStore.release(move store)
-        let t = number_of_table(store.schema(), "T")
-        let row = row_of(store.schema(), "T", [])?
         let watch = new_watch()
         defer end_watch(move watch)
-        let torn = ReadError { code: "torn", at: 4 }
-        fail_change(watch, .Insert, 3, .TooManyRows)
-        fail_change(watch, .Settle, 1, .Failed(torn.clone()))
-        fail_read(watch, .Scan, 2, torn)
-        provide { Tables.InMemory(store), WatchedTables(watch) } {
-            begin_now()?
-            for _ in 0..2 { let _ = Changes.insert(t, .None, row)? }
-            assert (try Changes.insert(t, .None, row)) == Result<NewRow, ChangeError>.Err(.TooManyRows)
-            let batch = RowBatch.new()
-            batch.reset(10, 100)
-            assert !Rows.scan(t, .None, mut batch)?
-            Rows.get(t, [1, 9], mut batch)?
-            assert (try Rows.scan(t, .None, mut batch)) == Result<bool, ReadError>.Err(torn.clone())
-            Changes.undo()
-            assert (try Changes.settle()) == Result<(), ChangeError>.Err(.Failed(torn.clone()))
-            Changes.settle()?
-        }
-        assert calls_of(watch, .Insert) == 3 && calls_of(watch, .Scan) == 2 && calls_of(watch, .Settle) == 2
-        assert rows_of(watch, .Scan) == 2 && rows_of(watch, .Get) == 1
-        assert calls_of(watch, .Finish) == 0
-        assert order_of(watch) == [.Structure, .Begin, .Insert, .Insert, .Insert, .Scan, .Get, .Scan, .Undo, .Settle, .Settle]
-        reset_watch(watch)
-        assert calls_of(watch, .Insert) == 0
+        watch_some_calls(watch)?
     }
+}
+
+priv fn watch_some_calls(watch: TablesWatch) needs { std.sys.Clock, std.sys.Random } fails { ReadError, ChangeError, hemolith.schema.Error, hemolith.value.Error } {
+    let store = store_of([new_table("T", [int_field("n")], [], .None)])?
+    defer MemoryStore.release(move store)
+    let t = number_of_table(store.schema(), "T")
+    let row = row_of(store.schema(), "T", [])?
+    let torn = ReadError { code: "torn", at: 4 }
+    fail_change(watch, .Insert, 3, .TooManyRows)
+    fail_change(watch, .Settle, 1, .Failed(torn.clone()))
+    fail_read(watch, .Scan, 2, torn)
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        begin_now()?
+        for _ in 0..2 { let _ = Changes.insert(t, .None, row)? }
+        assert (try Changes.insert(t, .None, row)) == Result<NewRow, ChangeError>.Err(.TooManyRows)
+        let batch = RowBatch.new()
+        batch.reset(10, 100)
+        assert !Rows.scan(t, .None, mut batch)?
+        Rows.get(t, [1, 9], mut batch)?
+        assert (try Rows.scan(t, .None, mut batch)) == Result<bool, ReadError>.Err(torn.clone())
+        Changes.undo()
+        assert (try Changes.settle()) == Result<(), ChangeError>.Err(.Failed(torn.clone()))
+        Changes.settle()?
+    }
+    assert calls_of(watch, .Insert) == 3 && calls_of(watch, .Scan) == 2 && calls_of(watch, .Settle) == 2
+    assert rows_of(watch, .Scan) == 2 && rows_of(watch, .Get) == 1
+    assert calls_of(watch, .Finish) == 0
+    assert order_of(watch) == [.Structure, .Begin, .Insert, .Insert, .Insert, .Scan, .Get, .Scan, .Undo, .Settle, .Settle]
+    reset_watch(watch)
+    assert calls_of(watch, .Insert) == 0
 }

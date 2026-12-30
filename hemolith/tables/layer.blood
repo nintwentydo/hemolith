@@ -233,7 +233,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         match done { .Ok(last) => last, .Err(_) => .None }
     }
 
-    fn begin(structure: hemolith.run.StructureId) fails { hemolith.run.ChangeError } {
+    fn begin(structure: hemolith.run.StructureId, _cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let done = try begin_request(here, mut d[0], structure)
@@ -271,7 +271,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn delete(table: u32, numbers: [u64], most: u64, mut cleared: Vec<hemolith.run.RowAt>) fails { hemolith.run.ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, _cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
@@ -282,7 +282,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { hemolith.run.ChangeError } {
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], _cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
@@ -301,7 +301,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         }
     }
 
-    fn finish(reply: Option<hemolith.run.SavedReply>) fails { hemolith.run.ChangeError } {
+    fn finish(reply: Option<hemolith.run.SavedReply>, _cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
