@@ -337,17 +337,24 @@ priv fn is_alike(a: Heard, b: Heard) -> bool {
     }
 }
 
-priv fn write_of(i: u64) -> hemolith.run.WriteKey {
-    let print: [u8; 32] = [(i % 251).to_u8(); 32]
-    hemolith.run.WriteKey { id: std.Uuid { hi: hour(i) << 16 | 0x7000, lo: 0x8000_0000_0000_0000 | i }, fingerprint: print }
+/// The key of a write that an app made at this time.
+priv fn key_at(ms: u64, n: u64) -> hemolith.run.WriteKey {
+    let print: [u8; 32] = [(n % 251).to_u8(); 32]
+    hemolith.run.WriteKey { id: std.Uuid { hi: ms << 16 | 0x7000, lo: 0x8000_0000_0000_0000 | n }, fingerprint: print }
 }
 
-/// Sends request `i` of a day, in the order that a server does it.
-priv fn send(mut s: Session, day: u64, i: u64) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// What a request does: request `i` of a made-up day, or of one of the pairs that send at the same time.
+@derive(Copy)
+priv enum Asked { Day { day: u64, i: u64 }, Crowd { pair: u64, i: u64 } }
+
+priv fn key_of(j: Asked) -> hemolith.run.WriteKey { match j { .Day { i, .. } => key_at(hour(i), i), .Crowd { pair, i } => key_at(MORNING, 1_000_000 + pair * 1000 + i) } }
+
+/// Sends a request, in the order that a server does it.
+priv fn send(mut s: Session, j: Asked) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let m = s.start() catch { e => return .Failed(e.code()) }
     defer m.close()
     provide { Tables.Stored(m) } {
-        try { answer(m.schema(), write_of(i), day, i)? } catch { e => heard_error(e) }
+        try { answer(m.schema(), j)? } catch { e => heard_error(e) }
     }
 }
 
@@ -359,7 +366,8 @@ priv fn heard_error(e: hemolith.run.ChangeError) -> Heard {
     }
 }
 
-priv fn answer(schema: hemolith.schema.Schema, write: hemolith.run.WriteKey, day: u64, i: u64) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+priv fn answer(schema: hemolith.schema.Schema, j: Asked) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let write = key_of(j)
     begin_now()?
     let before = hemolith.run.Changes.earlier(write)?
     if !(before is .New) {
@@ -367,7 +375,7 @@ priv fn answer(schema: hemolith.schema.Schema, write: hemolith.run.WriteKey, day
         hemolith.run.Changes.settle()?
         return heard_before(before)
     }
-    let worked = try work(schema, day, i)
+    let worked = try { match j { .Day { day, i } => work(schema, day, i)?, .Crowd { pair, i } => crowd_work(schema, pair, i)? } }
     let why = match move worked {
         .Ok(reply) => match move (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: std.bytes.of_str(reply) }))) {
             .Ok(_) => return .Yes(reply),
@@ -551,7 +559,7 @@ priv const DAY_REQUESTS: u64 = 36
 /// the last. `empty` and `used` are how many bytes the files took at the start and at the end.
 priv struct Quiet { day: u64, heard: Vec<Heard>, pictures: Vec<str>, prints: Vec<Vec<(u64, u64, u64)>>, done: Done, empty: u64, used: u64 }
 
-priv fn send_at(mut s: Session, day: u64, i: u64) -> Heard needs { std.sys.Fs, std.sys.Random } { provide { At(hour(i)) } { send(mut s, day, i) } }
+priv fn send_at(mut s: Session, day: u64, i: u64) -> Heard needs { std.sys.Fs, std.sys.Random } { provide { At(hour(i)) } { send(mut s, .Day { day, i }) } }
 
 priv fn make_it() needs { std.sys.Fs, std.sys.Random } fails { Error } { provide { At(MORNING) } { create("/db", small())? } }
 
@@ -679,7 +687,7 @@ priv fn replies_of(heard: Vec<Heard>) -> Vec<str> { [match h { .Yes(x) | .No(x) 
 /// The first `k` requests get the reply they had. The rest run now, and end up as they did on the quiet day.
 priv fn send_all_again(q: Quiet, replies: Vec<str>, mut s: Session, k: u64) needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
     for i in 0..k {
-        let heard = provide { At(hour(k)) } { send(mut s, q.day, i) }
+        let heard = provide { At(hour(k)) } { send(mut s, .Day { day: q.day, i }) }
         // A reply that's more than a day old can have gone.
         if heard != .Again(replies[i].clone()) && !(heard is .TooOld && i + 24 < k) { fail wrong("request $i was sent again and heard $heard. The first time it was ${replies[i]}") }
     }
@@ -881,5 +889,450 @@ test "power: a disk that was full works again once there's room, without opening
         Disk.set_trouble(Trouble {})
         s.tidy()?
         assert send_at(mut s, 1, 0) is .Yes(_)
+    }
+}
+
+// Requests that depend on one that isn't safe yet
+
+/// What a second request does while the first one's flush is stuck. All but the last two see what the first one did, and would tell
+/// their app something that's only true if that's saved.
+@derive(Copy, Eq, Show)
+priv enum Second {
+    /// The same write again.
+    Repeat,
+    /// The same write again, but it was refused before it could see the first one, and now it keeps that refusal.
+    LateRefusal,
+    /// Another write with the first one's ID, which is a mistake in the app.
+    SameId,
+    /// A clash with the first one's row, which is refused. The refusal is kept, or it has no key.
+    Clash,
+    ClashWithNoKey,
+    /// It looks for the first one's row, then finishes with nothing to save, or undoes.
+    NothingToSave,
+    LookAndUndo,
+    /// A change to the first one's row.
+    BuildsOnIt,
+    /// It was checked against the structure from before the first one, so `begin` refuses it.
+    OldStructure,
+    /// It only reads. That never waits, so it can't show anything of the first one's.
+    JustReads,
+}
+
+priv const FIRST: u64 = 900
+
+/// Waits for a flag, for ten seconds at most.
+priv fn wait_for(flag: std.sync.Atomic<u64>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000u64 {
+        if flag.load(.Acquire) != 0 { return true }
+        std.tasks.sleep(std.time.millis(1)) ?? {}
+    }
+    false
+}
+
+/// Gives something that mustn't happen the time to happen. There's no event to wait for if it doesn't.
+priv fn give_it_time() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(30)) ?? {} }
+
+/// Saves a person, and a new table if that's asked for.
+priv fn go_first(db: Database, changes_structure: bool) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = db.open_session() catch { e => return .Failed(e.code()) }
+    defer s.close()
+    let m = s.start() catch { e => return .Failed(e.code()) }
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        try {
+            begin_now()?
+            let _ = put_row(m.schema(), "Person", 50, [("name", .Text("person 50"))])?
+            let now = m.schema().to_owned()
+            if changes_structure { reshape(mut now, [new_table("Late", [text_field("x")], [], .None)])? }
+            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: key_at(MORNING, FIRST), reply: std.bytes.of_str("first") }))?
+            Heard.Yes("first")
+        } catch { e => heard_error(e) }
+    }
+}
+
+/// `answered` goes up as soon as there's an answer. Closing the layer waits for things too, and would hide an answer that came early.
+priv fn go_second(db: Database, what: Second, saw: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = db.open_session() catch { e => return .Failed(e.code()) }
+    defer s.close()
+    let m = s.start() catch { e => return .Failed(e.code()) }
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        let heard = try { second_step(m.schema(), what, saw)? } catch { e => heard_error(e) }
+        let _ = answered.fetch_add(1, .Release)
+        heard
+    }
+}
+
+priv fn second_step(schema: hemolith.schema.Schema, what: Second, saw: std.sync.Atomic<u64>) -> Heard needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    if what == .JustReads { return .Yes(if number_here(schema, "Person", 50)? == 0 { "nobody" } else { "person 50" }) }
+    if (try begin_now()) is .Err(e) { return if e is .StructureChanged { .No("the structure changed") } else { heard_error(e) } }
+    let own = key_at(MORNING, FIRST + if what == .BuildsOnIt { 2 } else { 1 })
+    match what {
+        .LateRefusal => {
+            if number_here(schema, "Person", 50)? != 0 { saw.store(1, .Release) }
+            hemolith.run.Changes.undo()
+            heard_before(hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: key_at(MORNING, FIRST), reply: std.bytes.of_str("no") })?)
+        },
+        .Repeat | .SameId => {
+            let write = key_at(MORNING, FIRST)
+            if what == .SameId { write.fingerprint[0] = 1 }
+            let before = hemolith.run.Changes.earlier(write)?
+            if before is .Same(_) | .Different { saw.store(1, .Release) }
+            hemolith.run.Changes.undo()
+            hemolith.run.Changes.settle()?
+            heard_before(before)
+        },
+        .Clash | .ClashWithNoKey => {
+            let _ = put_row(schema, "Person", 51, [("name", .Text("person 50"))])?
+            let reply: Option<hemolith.run.SavedReply> = .None
+            if what == .Clash { reply = .Some(hemolith.run.SavedReply { write: own, reply: std.bytes.of_str("second") }) }
+            let done = try hemolith.run.Changes.finish(reply)
+            let .Err(why) = done else { return .Yes("two people have the same name") }
+            if why is .UniqueClash { .. } { saw.store(1, .Release) } else { fail why }
+            hemolith.run.Changes.undo()
+            if what == .Clash { return refuse(own, why)? }
+            hemolith.run.Changes.settle()?
+            .No("no, unique_clash")
+        },
+        .NothingToSave | .LookAndUndo | .OldStructure | .JustReads => {
+            if number_here(schema, "Person", 50)? != 0 { saw.store(1, .Release) }
+            if what == .LookAndUndo { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? } else { hemolith.run.Changes.finish(.None)? }
+            .Yes("looked")
+        },
+        .BuildsOnIt => {
+            let number = number_here(schema, "Person", 50)?
+            if number != 0 { saw.store(1, .Release) }
+            change_it(schema, "Person", number, [("name", .Text("fifty"))])?
+            hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: own, reply: std.bytes.of_str("second") }))?
+            .Yes("changed")
+        },
+    }
+}
+
+/// A few people to work with.
+priv fn some_people(db: Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    assert send(mut s, .Day { day: 0, i: 0 }) is .Yes(_)
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for id in 1..6u64 { let _ = put_row(m.schema(), "Person", id, [("name", .Text("person $id"))])? }
+        save_it()?
+    }
+}
+
+/// What a new request finds: the name of person 50, how many tables there are, and what became of each write.
+priv fn what_is_there(db: Database) -> (str, u64, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        let name = ""
+        for row in rows_text(m.schema(), "Person")? { if row.contains("fifty") { name = "fifty" } else if row.contains("person 50") { name = "person 50" } }
+        begin_now()?
+        let writes = [heard_before(hemolith.run.Changes.earlier(key_at(MORNING, FIRST + n))?) for n in 0..3u64]
+        (name, m.schema().tables().len(), ["$w" for w in writes])
+    }
+}
+
+/// Holds the first request's flush, sends the second, and then lets the flush work or fail.
+priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+        make_it()?
+        let saw = std.sync.Atomic.new<u64>(0)
+        let answered = std.sync.Atomic.new<u64>(0)
+        let first = Heard.TooOld
+        let second = Heard.TooOld
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            some_people(db)?
+            Disk.set_trouble(Trouble { hold: 1, flush: if fails { 1 } else { 0 }, shows_lost: mix % 2 == 0 })
+            let is_early = false
+            let has_seen = false
+            scope {
+                let a = fork { go_first(db, what == .OldStructure) }
+                Disk.wait_for_hold()
+                let b = fork { go_second(db, what, saw, answered) }
+                // A `begin` that's refused says nothing until it's over, so there's only time to go by.
+                has_seen = match what { .OldStructure => true, .JustReads => wait_for(answered), _ => wait_for(saw) }
+                give_it_time()
+                is_early = answered.load(.Acquire) != 0
+                Disk.let_go()
+                first = std.tasks.Task.join_ok(move a)
+                second = std.tasks.Task.join_ok(move b)
+            }
+            if !has_seen { fail wrong("${if what == .JustReads { "a read waited for a write" } else { "the second request never saw what the first one did, so this showed nothing" }}. It heard $second") }
+            if is_early && what != .JustReads { fail wrong("the second request was told $second before the first one was safe") }
+            check_answers(db, what, fails, first, second)?
+        }
+        Disk.cut(if fails { mix } else { mix % 8 * 8 })
+        let db = open("/db", small())?
+        defer db.close()
+        check_database(db)?
+        let (name, tables, writes) = what_is_there(db)?
+        let has_first = writes[0] == "${Heard.Again("first")}"
+        if has_first != (name != "") || what == .OldStructure && has_first != (tables == 4) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
+        if !fails && !has_first { fail wrong("the first request was told it was saved, and it's gone") }
+        let has_second = !writes[1].contains("new") || !writes[2].contains("new")
+        if has_second && !has_first { fail wrong("the second request is there without the first: $writes") }
+        if !fails && has_second != (what == .Clash || what == .BuildsOnIt) { fail wrong("the replies that were kept are $writes") }
+        if (name == "fifty") != (has_second && what == .BuildsOnIt) { fail wrong("the second request is partly there: $name, $writes") }
+    }
+}
+
+/// What the two were told, once the flush is over.
+priv fn check_answers(db: Database, what: Second, fails: bool, first: Heard, second: Heard) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+    if fails {
+        if !(first is .MaybeSaved(_)) { fail wrong("the first request's flush failed, and it heard $first") }
+        // `begin` can't say `MaybeSaved`. It changed nothing, so `Failed` is true, and "the structure changed" may not be.
+        let is_right = match what { .OldStructure => second is .Failed(_), .JustReads => second == .Yes("nobody"), _ => second is .MaybeSaved(_) }
+        if !is_right { fail wrong("the first request may be lost, and the second one heard $second") }
+        let s = db.open_session()?
+        defer s.close()
+        let after = send(mut s, .Day { day: 0, i: 0 })
+        if !(after is .Failed(_)) { fail wrong("a request after the failure heard $after") }
+        return
+    }
+    if first != .Yes("first") { fail wrong("the first request heard $first") }
+    if !is_right_answer(what, second) { fail wrong("the second request heard $second") }
+    // Whoever was told about it has to be able to see it.
+    let (name, tables, _) = what_is_there(db)?
+    if name == "" || what == .OldStructure && tables != 4 { fail wrong("a new request doesn't see what the first one did") }
+}
+
+/// Whether this is what the second request should hear once the first one is safe.
+priv fn is_right_answer(what: Second, heard: Heard) -> bool {
+    let want: Heard = match what {
+        .Repeat | .LateRefusal => .Again("first"),
+        .SameId => .Failed("different"),
+        .Clash | .ClashWithNoKey => .No("no, unique_clash"),
+        .NothingToSave | .LookAndUndo => .Yes("looked"),
+        .OldStructure => .No("the structure changed"),
+        .BuildsOnIt => .Yes("changed"),
+        .JustReads => .Yes("nobody"),
+    }
+    match (heard, want) { (.No(a), .No(b)) => lasting(a) == b, _ => heard == want }
+}
+
+test "power: no answer comes before what it depends on is safe" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for what in [Second.Repeat, Second.LateRefusal, Second.SameId, Second.Clash, Second.ClashWithNoKey, Second.NothingToSave, Second.LookAndUndo, Second.BuildsOnIt, Second.OldStructure, Second.JustReads] {
+            for fails in [false, true] {
+                for mix in 0..4u64 {
+                    one_behind(what, fails, mix) catch {
+                        Wrong { why } => say_wrong("$what, fails: $fails, mix $mix", why),
+                        e => fail e,
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Many at once
+
+/// Two threads send each of these. Half of the names are shared by everyone, so some of them clash.
+priv fn crowd_work(schema: hemolith.schema.Schema, pair: u64, i: u64) -> str needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let d = Dice { state: pair * 1000 + i }
+    let id = crowd_id(pair, i)
+    if d.chance(20) {
+        let _ = put_row(schema, "Friends", id, [("a", ref_to(number_of_table(schema, "Person"), 1 + d.pick(5))), ("b", ref_to(number_of_table(schema, "Person"), 1 + d.pick(5)))])?
+        return "friends"
+    }
+    let name = if d.chance(30) { "shared ${d.pick(20)}" } else { "pair $pair, $i" }
+    let _ = put_row(schema, "Person", id, [("name", .Text(name)), ("note", .Text(filler(mut d)))])?
+    "person"
+}
+
+priv fn crowd_id(pair: u64, i: u64) -> u64 { 10_000 + pair * 1000 + i }
+
+priv const PAIRS: u64 = 3
+priv const EACH: u64 = 12
+
+/// Sends its pair's requests until one fails, and then once more, because nobody can be left waiting.
+priv fn one_of_the_crowd(db: Database, who: u64) -> Vec<Heard> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let heard: Vec<Heard> = []
+    let s = db.open_session() catch { e => return [.Failed(e.code())] }
+    defer s.close()
+    for i in 0..EACH {
+        heard.push(send(mut s, .Crowd { pair: who / 2, i }))
+        if heard[i] is .Failed(_) | .MaybeSaved(_) {
+            let after = send(mut s, .Crowd { pair: who / 2, i: 999 })
+            if !(after is .Failed(_)) { heard.push(.Failed("after the end, it heard $after")) }
+            break
+        }
+    }
+    heard
+}
+
+/// Everyone sends at once while something goes wrong. Gives how many requests nobody knew about.
+priv fn crowd(t: Trouble, mix: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+    let maybe: u64 = 0
+    provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
+        make_it()?
+        let heard: Vec<Vec<Heard>> = []
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            some_people(db)?
+            Disk.set_trouble(t)
+            heard = std.tasks.par_map([who for who in 0..PAIRS * 2]) { who => one_of_the_crowd(db, who) }
+        }
+        if mix % 4 == 0 { Disk.drop_locks() } else { Disk.cut(mix) }
+        let db = open("/db", small())?
+        defer db.close()
+        check_database(db)?
+        let s = db.open_session()?
+        defer s.close()
+        for pair in 0..PAIRS {
+            for i in 0..EACH {
+                let told: Vec<str> = []
+                let is_maybe = false
+                for who in [pair * 2, pair * 2 + 1] {
+                    if heard[who].len() > i {
+                        match heard[who][i] {
+                            .Yes(x) | .No(x) | .Again(x) => told.push(x.clone()),
+                            .MaybeSaved(_) => is_maybe = true,
+                            .Failed(why) => if why.starts_with("after") { fail wrong(why) },
+                            .TooOld => fail wrong("a new write was too old"),
+                        }
+                    }
+                }
+                if is_maybe { maybe += 1 }
+                if told.len() == 2 && told[0] != told[1] { fail wrong("two copies of one write heard ${told[0]} and ${told[1]}") }
+                let has_row = is_there(mut s, pair, i)?
+                let again = send(mut s, .Crowd { pair, i })
+                match again {
+                    .Again(x) => {
+                        if told.is_empty() && !is_maybe { fail wrong("request $i of pair $pair is there, and nobody was told that it might be") }
+                        if !told.is_empty() && told[0] != x { fail wrong("request $i of pair $pair was told ${told[0]}, and now $x") }
+                        if has_row == x.starts_with("no, ") { fail wrong("request $i of pair $pair was told $x, and its row says otherwise") }
+                    },
+                    .Yes(_) | .No(_) => {
+                        if !told.is_empty() { fail wrong("request $i of pair $pair was told ${told[0]}, and it's gone") }
+                        if has_row { fail wrong("request $i of pair $pair left its row and not its reply") }
+                    },
+                    _ => fail wrong("request $i of pair $pair was sent again and heard $again"),
+                }
+            }
+        }
+        check_database(db)?
+    }
+    maybe
+}
+
+priv fn is_there(mut s: Session, pair: u64, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        for table in ["Person", "Friends"] { if hemolith.run.Rows.number_of(number_of_table(m.schema(), table), uid(crowd_id(pair, i)))?.is_some() { return true } }
+    }
+    false
+}
+
+test "power: many sessions at once all get an answer, and it's true" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let maybe: u64 = 0
+        for n in 0..12u64 {
+            let at = 1 + (seed * 12 + n) * 7 % 60
+            let t = match n % 4 { 0 => Trouble { flush: at / 2 + 1, shows_lost: n % 8 == 0 }, 1 => Trouble { power: at }, 2 => Trouble { write: at }, _ => Trouble {} }
+            maybe += crowd(t, seed * 12 + n) catch {
+                Wrong { why } => { say_wrong("trouble ${n % 4} at $at, mix ${seed * 12 + n}", why); 0 },
+                e => fail e,
+            }
+        }
+        let _ = dbg("nobody knew about $maybe requests")
+        assert maybe > 0
+    }
+}
+
+/// One session is stuck in its flush, one has the turn and hasn't finished, and the rest wait for that turn. Then the flush works or
+/// fails, before or after the turn ends.
+@timeout(ms: 60_000)
+test "power: everyone who waits for a turn gets the right answer" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for fails in [false, true] {
+            for turn_ends_first in [false, true] {
+                wait_for_a_turn(fails, turn_ends_first) catch {
+                    Wrong { why } => say_wrong("fails: $fails, turn ends first: $turn_ends_first", why),
+                    e => fail e,
+                }
+            }
+        }
+    }
+}
+
+priv fn wait_for_a_turn(fails: bool, turn_ends_first: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, Wrong } {
+    provide { DiskState, DiskFs, At(MORNING), Drawn(1) } {
+        make_it()?
+        let db = open("/db", small())?
+        defer db.close()
+        some_people(db)?
+        Disk.set_trouble(Trouble { hold: 1, flush: if fails { 1 } else { 0 } })
+        let has_turn = std.sync.Atomic.new<u64>(0)
+        let may_go = std.sync.Atomic.new<u64>(0)
+        let saw = std.sync.Atomic.new<u64>(0)
+        let answered = std.sync.Atomic.new<u64>(0)
+        let kinds = [Second.Repeat, Second.SameId, Second.Clash, Second.NothingToSave, Second.LookAndUndo, Second.BuildsOnIt]
+        let first = Heard.TooOld
+        let holder = Heard.TooOld
+        let others: Vec<Heard> = []
+        let is_early = false
+        let first_waited = false
+        scope {
+            let a = fork { go_first(db, false) }
+            Disk.wait_for_hold()
+            let b = fork { take_a_turn(db, has_turn, may_go) }
+            let _ = wait_for(has_turn)
+            let c = fork { std.tasks.par_map(kinds) { what => go_second(db, what, saw, answered) } }
+            give_it_time()
+            is_early = answered.load(.Acquire) != 0 || saw.load(.Acquire) != 0
+            if turn_ends_first { may_go.store(1, .Release); give_it_time() }
+            Disk.let_go()
+            first = std.tasks.Task.join_ok(move a)
+            // Once it's saved, it has nothing to wait for. Whoever has the turn gives up after a while, and says so.
+            first_waited = may_go.load(.Acquire) == GAVE_UP
+            may_go.store(1, .Release)
+            holder = std.tasks.Task.join_ok(move b)
+            others = std.tasks.Task.join_ok(move c)
+        }
+        if is_early { fail wrong("somebody didn't wait for the turn, so this showed nothing: $others") }
+        if first_waited { fail wrong("the first request was saved, and still waited for somebody else's turn to end") }
+        if fails {
+            if !(first is .MaybeSaved(_)) { fail wrong("the first request's flush failed, and it heard $first") }
+            others.push(holder.clone())
+            for h in others { if !(h is .Failed(_) | .MaybeSaved(_)) { fail wrong("the first request may be lost, and somebody who came later heard $h") } }
+            return
+        }
+        if first != .Yes("first") || holder != .Yes("saved") { fail wrong("the first request heard $first, and the next one $holder") }
+        for i in 0..kinds.len() {
+            // One of them changes the name that another one wants, and either can come first.
+            if kinds[i] == .Clash && others[i] is .Yes(_) { continue }
+            if !is_right_answer(kinds[i], others[i]) { fail wrong("${kinds[i]} heard ${others[i]}") }
+        }
+    }
+}
+
+priv const GAVE_UP: u64 = 2
+
+/// Begins, changes something, and keeps everyone waiting until it's told to go on, or for ten seconds.
+priv fn take_a_turn(db: Database, has_turn: std.sync.Atomic<u64>, may_go: std.sync.Atomic<u64>) -> Heard needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let s = db.open_session() catch { e => return .Failed(e.code()) }
+    defer s.close()
+    let m = s.start() catch { e => return .Failed(e.code()) }
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        try {
+            begin_now()?
+            let _ = put_row(m.schema(), "Person", 60, [("name", .Text("person 60"))])?
+            has_turn.store(1, .Release)
+            if !wait_for(may_go) { may_go.store(GAVE_UP, .Release) }
+            save_it()?
+            Heard.Yes("saved")
+        } catch { e => heard_error(e) }
     }
 }
