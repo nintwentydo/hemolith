@@ -1,0 +1,596 @@
+namespace hemolith.pages
+
+/// A small store on a file: what the real one does, without the log, the cache or the flushes.
+struct Shop {
+    space: Space,
+    names: Root,
+    map: Root,
+    number: u64,
+    generation: u64,
+    /// The number of the last saved root.
+    saved: u64,
+}
+
+priv fn put_down(file: std.os.Fd, pages: Vec<NewPage>) needs { std.sys.Fs } fails { Error } {
+    let placed = [Placed { page: pages[i].at.page, bytes: pages[i].words.as_view() } for i in 0u64..pages.len()]
+    write_pages(file, mut placed)?
+}
+
+/// Saves the map and then a root, the way a tidy-up does. `late` writes are published while it's going on, and aren't in it.
+priv fn save(mut shop: Shop, file: std.os.Fd, mut t: std.rand.Rng, late: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert shop.space.hold(shop.number)
+    if t.below(4) == 0 {
+        // A save that got as far as the map's pages, and was given up.
+        let changes = shop.space.map_changes()
+        let w = write_map(Uncached { file }, shop.map, changes)?
+        if t.below(2) == 0 { shop.space.forget(w.seal(mut shop.space)?) }
+        shop.space.undo_map_changes(changes)
+    }
+    let changes = shop.space.map_changes()
+    let root = SavedRoot { generation: shop.generation + 1, number: shop.number, names: shop.names, map: EMPTY, pages: 0, extra: [1u8, 2u8, 3u8] }
+    for _ in 0u64..late { some_write(mut shop, file, mut t)? }
+    let w = write_map(Uncached { file }, shop.map, changes)?
+    let sealed = w.seal(mut shop.space)?
+    put_down(file, sealed.pages)?
+    shop.space.publish_map(sealed)
+    shop.map = sealed.names
+    shop.generation += 1
+    let slots = read_slots(file)?
+    write_slot(file, next_slot(slots), SavedRoot { map: shop.map, pages: shop.space.pages(), ..root })?
+    if shop.saved > 0 { assert shop.space.release(shop.saved) }
+    shop.saved = root.number
+}
+
+/// Puts and deletes in three trees, then publishes that.
+priv fn some_write(mut shop: Shop, file: std.os.Fd, mut t: std.rand.Rng) needs { std.sys.Fs } fails { Error } {
+    let w = Write.begin(Uncached { file }, shop.names, shop.number + 1)
+    for _ in 0u64..t.below(60) + 1 {
+        let key: Vec<u8> = []
+        key.push_u64_be(t.below(2000))
+        let tree = t.below(3)
+        if t.below(4) == 0 { let _ = w.delete(tree, key)? } else {
+            let len = if t.below(10) == 0 { t.below(40_000) } else { t.below(300) }
+            w.put(tree, key, std.rand.stream_bytes(t.next(), len))?
+        }
+    }
+    let sealed = w.seal(mut shop.space)?
+    put_down(file, sealed.pages)?
+    shop.space.publish(sealed)
+    shop.names = sealed.names
+    shop.number += 1
+}
+
+/// Opens the file again, holding every root that's valid.
+priv fn reopen(file: std.os.Fd) -> (Shop, Vec<SavedRoot>) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let slots = read_slots(file)?
+    let .Some(best) = newest_slot(slots) else { std.test.fail_msg("no root"); fail Error.Full }
+    let chosen: Vec<SavedRoot> = []
+    let older: Vec<SavedRoot> = []
+    for i in 0u64..slots.len() {
+        if slots[i] is .Valid { root } {
+            let r = SavedRoot { extra: root.extra.clone(), ..root }
+            if i == best { chosen.push(r) } else { older.push(r) }
+        }
+    }
+    let (space, held) = Space.open(Uncached { file }, chosen[0], older)?
+    // Pages of the ones before the last may have been used again by now, so not all of them have to be.
+    for i in 0u64..older.len() { let number = older[i].number; assert held[i] == space.held.any({ h => h.number == number }) }
+    let shop = Shop { space, names: chosen[0].names, map: chosen[0].map, number: chosen[0].number, generation: chosen[0].generation, saved: chosen[0].number }
+    (shop, older)
+}
+
+test "a saved file opens again with the same trees and the same free pages" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        saved_matches(seed, file)?
+    }
+}
+
+priv fn saved_matches(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let t = std.rand.seeded(seed + 300)
+    create_file(file, [seed.to_u8(); 16])?
+    assert read_header(file)? == Vec.filled<u8>(16, seed.to_u8())
+    let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+    for _ in 0u64..25 {
+        for _ in 0u64..t.below(4) { some_write(mut shop, file, mut t)? }
+        if shop.number == shop.saved { continue }
+        let names = shop.names
+        let number = shop.number
+        let live = shop.space.live()
+        let late = if t.below(3) == 0 { t.below(3) + 1 } else { 0u64 }
+        save(mut shop, file, mut t, late)?
+        let (again, older) = reopen(file)?
+        assert again.names == names && again.map == shop.map && again.number == number
+        assert again.space.live() == live
+        let root = SavedRoot { generation: again.generation, number, names, map: again.map, pages: again.space.pages(), extra: [] }
+        no_problems(check_saved(Uncached { file }, root))
+        no_problems(check_space(Uncached { file }, shop.space, shop.names, [(names, number)]))
+        // The pages of the older roots are kept until those are released, and then only what the newest needs is.
+        // Pages of the ones before the last may have been used again by now, and then their maps can't be read.
+        let last: u64 = 0
+        for r in older { last = std.num.max(last, r.number) }
+        assert last == 0 || again.space.held.any({ h => h.number == last })
+        for r in older {
+            if !again.space.held.any({ h => h.number == r.number }) { continue }
+            let pages = Bits.new()
+            if (try tree_pages(Source { s: Uncached { file }, drafts: .None }, r.names, mut pages)) is .Ok(true) {
+                for n in pages_in(pages, .None) { assert !again.space.is_free(n.to_u32()) }
+            }
+        }
+        for r in older {
+            let kept = again.space.held.any({ h => h.number == r.number })
+            assert again.space.release(r.number) == kept
+        }
+        let own = Bits.new()
+        assert tree_pages(Source { s: Uncached { file }, drafts: .None }, again.map, mut own)?
+        assert again.space.free() == again.space.pages() - FIRST_FREE - again.space.live() - own.ones
+        // Carry on from the file, and not from what was in memory. That loses the late writes, so sometimes don't.
+        if late == 0 { assert shop.space.free() == again.space.free() }
+        if late == 0 || t.below(2) == 0 { shop = again }
+    }
+}
+
+test "the header says what's wrong with a file that isn't ours" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert (try read_header(file)) == .Err(Error.NotHemolith)
+        create_file(file, [7u8; 16])?
+        assert std.sys.Fs.size(file)? == PAGE * 9
+        let good = std.sys.Fs.read_exact_at(file, 0, HEADER)?
+        for bit in 0u64..HEADER * 8 {
+            let b = good.clone()
+            b[bit / 8] = b[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+            let _ = std.sys.Fs.write_at(file, 0, b)?
+            assert (try read_header(file)) == .Err(Error.Damaged { page: 0, what: .Checksum })
+        }
+        // A whole header, from another version or with other pages.
+        let b = good.clone()
+        b.put_u32_le(8, FORMAT + 1)
+        let _ = std.sys.Fs.write_at(file, 0, b)?
+        assert (try read_header(file)) == .Err(Error.Damaged { page: 0, what: .Checksum })
+        b.put_u32_le(HEADER - 4, checksum(b.view_of()[..HEADER - 4]))
+        let _ = std.sys.Fs.write_at(file, 0, b)?
+        assert (try read_header(file)) == .Err(Error.OtherFormat { found: FORMAT + 1 })
+        let b = good.clone()
+        b.put_u32_le(12, 4096)
+        b.put_u32_le(HEADER - 4, checksum(b.view_of()[..HEADER - 4]))
+        let _ = std.sys.Fs.write_at(file, 0, b)?
+        assert (try read_header(file)) == .Err(Error.OtherPageSize { found: 4096 })
+        let _ = std.sys.Fs.write_at(file, 0, Vec.filled<u8>(64, 0))?
+        assert (try read_header(file)) == .Err(Error.NotHemolith)
+        let _ = std.sys.Fs.write_at(file, 0, std.bytes.of_str("SQLite format 3, and then some more of it"))?
+        assert (try read_header(file)) == .Err(Error.NotHemolith)
+    }
+}
+
+test "root slots: the newest valid one is chosen, and never the next to be written over" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let slots = read_slots(file)?
+        assert slots.len() == 8 && newest_slot(slots).is_none() && next_slot(slots) == 0
+        for g in 1u64..=20 {
+            let slot = next_slot(read_slots(file)?)
+            assert slot == (g - 1) % 8
+            let extra = Vec.filled<u8>(if g % 2 == 0 { SLOT_EXTRA } else { g }, g.to_u8())
+            write_slot(file, slot, SavedRoot { generation: g, number: g * 10, names: EMPTY, map: EMPTY, pages: 9 + g, extra })?
+            let slots = read_slots(file)?
+            assert newest_slot(slots) == .Some(slot)
+            if slots[slot] is .Valid { root } {
+                assert root.generation == g && root.number == g * 10 && root.pages == 9 + g && root.extra.len() == (if g % 2 == 0 { SLOT_EXTRA } else { g })
+            } else { std.test.fail_msg("the slot isn't valid") }
+        }
+        // Generation 20 is in slot 3. Damage it, and 19 is the newest. The damaged one goes next.
+        let _ = std.sys.Fs.write_at(file, 4 * PAGE + 9, [1u8])?
+        let slots = read_slots(file)?
+        assert (slots[3] is .Damaged) && newest_slot(slots) == .Some(2u64) && next_slot(slots) == 3
+        // A slot that ended up in the wrong place doesn't count.
+        let two = std.sys.Fs.read_exact_at(file, 3 * PAGE, PAGE)?
+        let _ = std.sys.Fs.write_at(file, 6 * PAGE, two)?
+        assert read_slots(file)?[5] is .Damaged
+        assert (try write_slot(file, 3, SavedRoot { generation: 1, number: 1, names: EMPTY, map: EMPTY, pages: 9, extra: Vec.filled<u8>(SLOT_EXTRA + 1, 0) })) == .Err(Error.ExtraTooLong { len: SLOT_EXTRA + 1 })
+        // The file stops partway through the slots.
+        std.sys.Fs.truncate(file, 5 * PAGE)?
+        assert read_slots(file)?[7] is .Damaged
+    }
+}
+
+/// A file with one root saved, that has a map with `parts` in it.
+priv fn with_map(file: std.os.Fd, parts: [(Vec<u8>, Vec<u8>)]) -> SavedRoot needs { std.sys.Fs } fails { Error } {
+    let space = Space.new()
+    let w = Write.begin(Uncached { file }, EMPTY, 1)
+    for p in parts { put_in(mut w, 0, p.0, p.1)? }
+    let sealed = w.seal(mut space)?
+    put_down(file, sealed.pages)?
+    SavedRoot { generation: 1, number: 1, names: EMPTY, map: sealed.names, pages: space.pages(), extra: [] }
+}
+
+/// The value for a part of the map that has just these pages.
+priv fn bits_of(pages: [u64]) -> Vec<u8> {
+    let b = Vec.filled<u8>(CHUNK_WORDS * 8, 0)
+    for n in pages { b[n / 8] = b[n / 8] | (1u8 << (n % 8).to_u8()) }
+    b
+}
+
+test "a map that can't be right is refused when the file is opened" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        // The map's own pages are 9 (the value) and 10 (the leaf), so the file is 11 pages long.
+        let right = with_map(file, [(name_key(0), bits_of([]))])?
+        assert right.pages == 11
+        assert Space.open(Uncached { file }, right, [])?.0.free() == 0
+        let longer = SavedRoot { pages: 14, ..with_map(file, [(name_key(0), bits_of([11, 13]))])? }
+        let (sp, _) = Space.open(Uncached { file }, longer, [])?
+        assert sp.live() == 2 && sp.free() == 1 && sp.is_free(12) && !sp.is_free(9) && !sp.is_free(13)
+        let bad: Vec<(str, Vec<u8>, Vec<u8>)> = [
+            ("a page past the end", name_key(0), bits_of([11])),
+            ("the last page of the part", name_key(0), bits_of([CHUNK - 1])),
+            ("the header", name_key(0), bits_of([0])),
+            ("the last root slot", name_key(0), bits_of([8])),
+            ("the map's own page", name_key(0), bits_of([10])),
+            ("a part past the end", name_key(1), bits_of([0])),
+            ("a part past the last page number", name_key(std.u64.MAX), bits_of([])),
+            ("a short key", [1u8], bits_of([])),
+            ("a short value", name_key(0), [1u8]),
+            ("a long key", { let k = name_key(0); k.push(0); k }, bits_of([])),
+            ("a long value", name_key(0), { let b = bits_of([]); b.push(0); b }),
+        ]
+        for b in bad {
+            let root = with_map(file, [(b.1.clone(), b.2.clone())])?
+            let got = try Space.open(Uncached { file }, root, [])
+            if !(got is .Err(.Damaged { what: .Contents, .. })) { std.test.fail_msg("${b.0} was let through") }
+        }
+        // The same map as the first, but its top page is in the last root slot.
+        let root = with_map(file, [(name_key(0), bits_of([]))])?
+        let leaf = std.sys.Fs.read_exact_at(file, root.map.at.page.to_u64() * PAGE, PAGE)?
+        let _ = std.sys.Fs.write_at(file, 8 * PAGE, leaf)?
+        let moved = SavedRoot { map: Root { at: PageRef { page: 8, sum: root.map.at.sum }, ..root.map }, extra: [], ..root }
+        assert (try Space.open(Uncached { file }, moved, [])) is .Err(.Damaged { page: 8, what: .Contents })
+        assert check_saved(Uncached { file }, moved).len() > 0
+    }
+}
+
+priv fn hurt(file: std.os.Fd, page: u32) needs { std.sys.Fs } fails { Error } {
+    let _ = std.sys.Fs.write_at(file, page.to_u64() * PAGE + 100, [0xA5u8, 0x5A, 0xA5, 0x5A]) catch { e => fail disk_error(e, page) }
+}
+
+test "opening fails if the chosen root's map is damaged, and leaves out an older root if its is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let t = std.rand.seeded(1)
+        let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+        for _ in 0u64..2 { some_write(mut shop, file, mut t)?; save(mut shop, file, mut t, 0)? }
+        let roots: Vec<SavedRoot> = []
+        for s in read_slots(file)? { if s is .Valid { root } { roots.push(SavedRoot { extra: root.extra.clone(), ..root }) } }
+        assert roots.len() == 2 && roots[0].number == 1 && roots[1].number == 2
+        assert Space.open(Uncached { file }, roots[1], roots.view_of()[..1])?.0.held.len() == 2
+        hurt(file, roots[0].map.at.page)?
+        let (sp, held) = Space.open(Uncached { file }, roots[1], roots.view_of()[..1])?
+        assert held == [false]
+        assert sp.held.len() == 1 && sp.held[0].number == 2
+        // One that can't be read next to one that can, with the same number. Releasing only what's held keeps the good one's
+        // pages until its own turn.
+        let good = another_map(mut shop, file, SavedRoot { map: roots[1].map, extra: [], ..roots[1] }, 1)?
+        let bad = SavedRoot { extra: [], ..roots[0] }
+        for first in [false, true] {
+            let older = if first { [SavedRoot { extra: [], ..bad }, SavedRoot { extra: [], ..good }] } else { [SavedRoot { extra: [], ..good }, SavedRoot { extra: [], ..bad }] }
+            let (sp, held) = Space.open(Uncached { file }, SavedRoot { number: 9, extra: [], ..roots[1] }, older)?
+            assert held == [!first, first] && sp.held.len() == 2 && sp.held[0].holders == 1
+            assert !sp.is_free(good.map.at.page)
+            for i in 0u64..2 { if held[i] { assert sp.release(older[i].number) } }
+            assert sp.is_free(good.map.at.page)
+        }
+        hurt(file, roots[1].map.at.page)?
+        let page = roots[1].map.at.page
+        assert (try Space.open(Uncached { file }, roots[1], roots.view_of()[..1])) is .Err(.Damaged { page: p, what: .Checksum }) && p == page
+        let found = check_saved(Uncached { file }, roots[1])
+        assert found.len() > 0 && found.any({ p => p.page == page && p.what is .Unreadable { .. } })
+    }
+}
+
+test "the full check of a saved root compares its trees with its map" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        wrong_map_is_found(file)?
+    }
+}
+
+priv fn wrong_map_is_found(file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let t = std.rand.seeded(2)
+    let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+    some_write(mut shop, file, mut t)?
+    // The map leaves out a page that's used, and lists one that isn't.
+    let used = shop.names.at.page
+    let unused = shop.space.pages().to_u32()
+    assert shop.space.busy.add(unused.to_u64())
+    shop.space.pages += 1
+    assert shop.space.live.remove(used.to_u64()) && shop.space.live.add(unused.to_u64())
+    let changes = shop.space.map_changes()
+    let w = write_map(Uncached { file }, EMPTY, changes)?
+    let sealed = w.seal(mut shop.space)?
+    put_down(file, sealed.pages)?
+    let root = SavedRoot { generation: 1, number: 1, names: shop.names, map: sealed.names, pages: shop.space.pages(), extra: [] }
+    finds(check_saved(Uncached { file }, root), [anywhere(used, .MissingFromMap), anywhere(unused, .OnlyInMap)], "a wrong map")
+    // A tree and the map can't share a page either.
+    let found = check_saved(Uncached { file }, SavedRoot { map: shop.names, extra: [], ..root })
+    assert found.len() > 0 && found[0].page == used && found[0].what == .UsedTwice
+}
+
+test "a root slot with the right checksum never causes a trap, whatever is in it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let t = std.rand.seeded(seed + 700)
+        let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+        for _ in 0u64..3 { some_write(mut shop, file, mut t)?; save(mut shop, file, mut t, 0)? }
+        let good = std.sys.Fs.read_exact_at(file, PAGE, PAGE)?
+        let valid: u64 = 0
+        for _ in 0u64..400 {
+            let b = good.clone()
+            for _ in 0u64..1 + t.below(3) {
+                let i = t.below(SLOT_START)
+                b[i] = match t.below(3) { 0 => 0, 1 => 255, _ => t.below(256).to_u8() }
+            }
+            b.put_u32_le(PAGE - 4, checksum(b.view_of()[..PAGE - 4]))
+            let _ = std.sys.Fs.write_at(file, PAGE, b)?
+            let slots = read_slots(file)?
+            let _ = next_slot(slots)
+            if slots[0] is .Valid { root } {
+                valid += 1
+                let _ = try Space.open(Uncached { file }, root, [])
+                let _ = check_saved(Uncached { file }, root)
+                if slots[2] is .Valid { root: last } {
+                    let _ = try Space.open(Uncached { file }, last, [SavedRoot { extra: [], ..root }])
+                }
+            }
+        }
+        assert valid > 100
+    }
+}
+
+test "numbers too big to count on from are refused" {
+    for entries in [1u64, MAX_PAGES * PAGE, MAX_PAGES * PAGE + 1, std.u64.MAX] {
+        let b: Vec<u8> = []
+        Root { at: PageRef { page: 9, sum: 1 }, level: 0, entries }.push_to(mut b)
+        assert Root.from_bytes(b).is_some() == (entries <= MAX_PAGES * PAGE)
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let root = SavedRoot { generation: MOST, number: MOST, names: EMPTY, map: EMPTY, pages: 9, extra: [] }
+        write_slot(file, 0, root)?
+        write_slot(file, 1, SavedRoot { generation: MOST + 1, extra: [], ..root })?
+        write_slot(file, 2, SavedRoot { number: std.u64.MAX, extra: [], ..root })?
+        let slots = read_slots(file)?
+        assert (slots[0] is .Valid { .. }) && (slots[1] is .Damaged) && (slots[2] is .Damaged)
+    }
+}
+
+/// Every page that a saved root needs: its trees, and its map.
+priv fn pages_of(s: Uncached, r: SavedRoot, mut out: Bits) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let own = Bits.new()
+    assert tree_pages(Source { s, drafts: .None }, r.map, mut own)?
+    let k = Checker { seen: Bits.new(), problems: [] }
+    k.names(s, r.names, r.number)
+    no_problems(k.problems)
+    for n in pages_in(own, .None) { let _ = out.add(n) }
+    for n in pages_in(k.seen, .None) { let _ = out.add(n) }
+}
+
+test "after opening, a page is kept until every older root that needs it is released, in any order" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let t = std.rand.seeded(seed + 1100)
+        let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+        for _ in 0u64..5 {
+            for _ in 0u64..1 + t.below(2) { some_write(mut shop, file, mut t)? }
+            save(mut shop, file, mut t, 0)?
+            // Held once more, so that saving the next root doesn't let its pages go.
+            assert shop.space.hold(shop.number)
+        }
+        let (first, older) = reopen(file)?
+        assert older.len() == 4 && first.space.held.len() == 5
+        let newest = SavedRoot { generation: first.generation, number: first.number, names: first.names, map: first.map, pages: 0, extra: [] }
+        for _ in 0u64..6 {
+            let (shop, _) = reopen(file)?
+            let order = [i for i in 0u64..older.len()]
+            t.shuffle(mut order)
+            for go in 0u64..=order.len() {
+                if go > 0 { assert shop.space.release(older[order[go - 1]].number) }
+                let needed = Bits.new()
+                pages_of(Uncached { file }, newest, mut needed)?
+                for i in order.view_of()[go..] { pages_of(Uncached { file }, older[i], mut needed)? }
+                for n in FIRST_FREE..shop.space.pages() { assert shop.space.is_free(n.to_u32()) == !needed.has(n) }
+            }
+        }
+    }
+}
+
+test "a change is saved in every part of the map that it touches" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        // Everything in the first part looks used, so the first write goes in the second.
+        for n in FIRST_FREE..CHUNK { let _ = toy.space.busy.add(n) }
+        toy.space.pages = CHUNK
+        let map = EMPTY
+        for number in 1u64..=4 {
+            // After the first, the first part is free, and what a write replaces is in the other one.
+            if number == 2 { for n in FIRST_FREE..CHUNK { free_page(mut toy.space, n.to_u32()) } }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, number)
+            for i in 0u64..400 { if number == 1 || i % 100 == 0 { w.put(1, even_key(i), Vec.filled<u8>(100, number.to_u8()))? } }
+            if number == 4 { w.clear(1)? }
+            let sealed = w.seal(mut toy.space)?
+            for p in sealed.pages { assert (p.at.page.to_u64() >= CHUNK) == (number == 1) }
+            toy.accept(move sealed)
+            let changes = toy.space.map_changes()
+            let sealed = save_map(toy.shelf, file, map, changes, mut toy.space)?
+            toy.space.publish_map(sealed)
+            map = sealed.names
+            toy.shelve(std.mem.take(mut sealed.pages))
+            assert map.entries == (if number == 1 { 1 } else if number == 4 { 0 } else { 2 })
+            let root = SavedRoot { generation: number, number, names: toy.names, map, pages: toy.space.pages(), extra: [] }
+            no_problems(check_saved(OnShelf { shelf: toy.shelf, file }, root))
+        }
+    }
+}
+
+priv fn save_map(shelf: [Option<NewPage>], file: std.os.Fd, map: Root, changes: MapChanges, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
+    let w = write_map(OnShelf { shelf, file }, map, changes)?
+    w.seal(mut space)?
+}
+
+/// The same state, saved with a map of its own in other pages.
+priv fn another_map(mut shop: Shop, file: std.os.Fd, r: SavedRoot, number: u64) -> SavedRoot needs { std.sys.Fs } fails { Error } {
+    let w = Write.begin(Uncached { file }, EMPTY, number)
+    let c = Cursor.open(Uncached { file }, r.map, [], .None, .Forwards)
+    let bits: Vec<u8> = []
+    while c.next()? { c.load(mut bits)?; put_in(mut w, 0, c.key(), bits)? }
+    let sealed = w.seal(mut shop.space)?
+    put_down(file, sealed.pages)?
+    SavedRoot { number, map: sealed.names, pages: shop.space.pages(), extra: [], ..r }
+}
+
+priv fn root_of(shop: Shop) -> SavedRoot { SavedRoot { generation: shop.generation, number: shop.number, names: shop.names, map: shop.map, pages: shop.space.pages(), extra: [] } }
+
+test "a state that was saved more than once is kept until every one of its roots is released" (seed: u64) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        saved_twice(seed, file)?
+    }
+}
+
+priv fn saved_twice(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let t = std.rand.seeded(seed + 1500)
+    let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+    some_write(mut shop, file, mut t)?
+    save(mut shop, file, mut t, 0)?
+    assert shop.space.hold(shop.number)
+    let one = root_of(shop)
+    let one_again = another_map(mut shop, file, one, one.number)?
+    some_write(mut shop, file, mut t)?
+    save(mut shop, file, mut t, 0)?
+    let two = root_of(shop)
+    let two_again = another_map(mut shop, file, two, two.number)?
+    // Its number is higher than the chosen one's, so nothing of its own is kept.
+    let later = another_map(mut shop, file, two, two.number + 1)?
+    let s = Uncached { file }
+    for _ in 0u64..6 {
+        let older = [SavedRoot { extra: [], ..one }, SavedRoot { extra: [], ..two_again }, SavedRoot { extra: [], ..later }, SavedRoot { extra: [], ..one_again }]
+        let (sp, held) = Space.open(s, two, older)?
+        assert held == [true, true, false, true]
+        // The file has to be long enough for every root, not only for the chosen one.
+        assert two_again.pages > two.pages && sp.pages() == two_again.pages
+        assert sp.held.len() == 2
+        let left = [2u64, 2u64]
+        let order = [0u64, 0, 1, 1]
+        t.shuffle(mut order)
+        for go in 0u64..=4 {
+            if go > 0 {
+                let which = order[go - 1]
+                assert sp.release(if which == 0 { one.number } else { two.number })
+                left[which] -= 1
+            }
+            let needed = Bits.new()
+            pages_of(s, two, mut needed)?
+            if left[0] > 0 { pages_of(s, one, mut needed)?; pages_of(s, one_again, mut needed)? }
+            if left[1] > 0 { pages_of(s, two_again, mut needed)? }
+            let free: u64 = 0
+            for n in FIRST_FREE..sp.pages() {
+                assert sp.is_free(n.to_u32()) == !needed.has(n)
+                if sp.is_free(n.to_u32()) { free += 1 }
+            }
+            assert sp.free() == free
+        }
+        assert !sp.release(one.number) && !sp.release(two.number)
+    }
+}
+
+test "a file length that can't be right is refused, or its root left out" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        create_file(file, [7u8; 16])?
+        let t = std.rand.seeded(9)
+        let shop = Shop { space: Space.new(), names: EMPTY, map: EMPTY, number: 0, generation: 0, saved: 0 }
+        some_write(mut shop, file, mut t)?
+        save(mut shop, file, mut t, 0)?
+        let empty = SavedRoot { generation: 1, number: 1, names: EMPTY, map: EMPTY, pages: FIRST_FREE, extra: [] }
+        assert Space.open(Uncached { file }, empty, [])?.0.free() == 0
+        let chosen = SavedRoot { number: 9, ..root_of(shop) }
+        for pages in [0u64, 1, FIRST_FREE - 1, MAX_PAGES + 1, std.u64.MAX] {
+            let bad = SavedRoot { pages, extra: [], ..empty }
+            assert (try Space.open(Uncached { file }, bad, [])) is .Err(.Damaged { .. })
+            assert check_saved(Uncached { file }, SavedRoot { extra: [], ..bad }).len() > 0
+            let (sp, held) = Space.open(Uncached { file }, chosen, [bad])?
+            assert held == [false] && sp.held.len() == 1 && sp.pages() == chosen.pages
+        }
+        assert Space.open(Uncached { file }, chosen, [empty])?.0.held.len() == 2
+        // The same in a root slot, with the checksum put right. So is one with too many bytes for the store.
+        let good = std.sys.Fs.read_exact_at(file, PAGE, PAGE)?
+        assert slot_from(good, 0) is .Valid { .. }
+        for bad in [(24u64, 0u64), (24, FIRST_FREE - 1), (24, MAX_PAGES + 1), (SLOT_START - 2, SLOT_EXTRA + 1), (SLOT_START - 2, 65535)] {
+            let b = good.clone()
+            if bad.0 == 24 { b.put_u64_le(24, bad.1) } else { b.put_u16_le(bad.0, bad.1.to_u16()) }
+            b.put_u32_le(PAGE - 4, checksum(b.view_of()[..PAGE - 4]))
+            assert slot_from(b, 0) is .Damaged
+        }
+    }
+}
+
+/// Notes where each write goes and how long it is.
+priv layer NotedFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let notes = std.sys.Fs.read("/notes")?
+        notes.push_bytes(std.bytes.of_str("${at / PAGE}+${bytes.len() / PAGE} "))
+        std.sys.Fs.write("/notes", notes)?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "pages are written in order, and neighbours in one go" {
+    provide { std.sys.MemFs, NotedFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        std.sys.Fs.write("/notes", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        let numbers: Vec<u64> = [10, 11, 12, 20, 30, 31]
+        for n in 100u64..400 { numbers.push(n) }
+        let t = std.rand.seeded(1)
+        t.shuffle(mut numbers)
+        let words: Vec<PageWords> = []
+        for n in numbers { if PageWords.from_bytes(Vec.filled<u8>(PAGE, (n & 255).to_u8())) is .Some(w) { words.push(w) } }
+        let placed = [Placed { page: numbers[i].to_u32(), bytes: words[i].as_view() } for i in 0u64..numbers.len()]
+        write_pages(file, mut placed)?
+        assert std.sys.Fs.read_text("/notes")? == "10+3 20+1 30+2 100+128 228+128 356+44 "
+        for n in numbers { assert std.sys.Fs.read_exact_at(file, n * PAGE, PAGE)? == Vec.filled<u8>(PAGE, (n & 255).to_u8()) }
+    }
+}

@@ -1,0 +1,173 @@
+/// Runs the real cache code through every order of events, one thread at a time.
+///
+/// Each thread stops at every `Step`. There, `Turns` either lets it carry on or hands the turn to another thread,
+/// following a list of choices. `every_order` runs a scene again and again until it has tried every list with up to
+/// `most` forced switches. A thread that wants the mutex while another holds it gives up its turn, which isn't a forced
+/// switch.
+///
+/// Handing over a turn makes every earlier store visible, so these orders never have a store that arrives late.
+/// `model_tests.blood` covers those.
+namespace hemolith.cache
+
+priv const MOST_POINTS: u64 = 4096
+priv const EVENTS: u64 = 8
+priv const THREADS: u64 = 3
+
+struct Turns {
+    /// Whose turn it is, and one bit for each thread that hasn't finished and each that's waiting for the mutex.
+    turn: std.sync.Atomic<u64>,
+    /// One for each thread. Getting the turn is getting a permit.
+    wake: Vec<std.sync.Semaphore>,
+    alive: std.sync.Atomic<u64>,
+    waiting: std.sync.Atomic<u64>,
+    held: std.sync.Atomic<bool>,
+    /// The choice made at each point, and how many there were.
+    picked: Vec<std.sync.Atomic<u64>>,
+    choices: Vec<std.sync.Atomic<u64>>,
+    point: std.sync.Atomic<u64>,
+    planned: std.sync.Atomic<u64>,
+    switches: std.sync.Atomic<u64>,
+    most: u64,
+    /// Set when nobody could go on.
+    stuck: std.sync.Atomic<bool>,
+    seen: Vec<std.sync.Atomic<u64>>,
+    broken: Rule,
+}
+
+/// Which steps we count, to prove that a scene reached what it's about.
+priv fn event_of(step: Step) -> u64 {
+    match step {
+        .Pinned => 2, .StillUsed => 3, .Refused { .. } => 4, .Dropped { .. } => 5, .HalfFilled => 6,
+        .Announced => 7, _ => 0,
+    }
+}
+
+fn Turns.new(most: u64, broken: Rule) -> Turns {
+    Turns {
+        turn: std.sync.Atomic.new<u64>(0), wake: [std.sync.Semaphore.new(0) for _ in 0u64..THREADS], alive: std.sync.Atomic.new<u64>(0), waiting: std.sync.Atomic.new<u64>(0),
+        held: std.sync.Atomic.new<bool>(false), picked: [std.sync.Atomic.new<u64>(0) for _ in 0u64..MOST_POINTS],
+        choices: [std.sync.Atomic.new<u64>(0) for _ in 0u64..MOST_POINTS], point: std.sync.Atomic.new<u64>(0),
+        planned: std.sync.Atomic.new<u64>(0), switches: std.sync.Atomic.new<u64>(0), most,
+        stuck: std.sync.Atomic.new<bool>(false), seen: [std.sync.Atomic.new<u64>(0) for _ in 0u64..EVENTS], broken,
+    }
+}
+
+/// Gets ready for another run with this many threads. Who goes first is the first choice.
+fn Turns.reset(t: Turns, threads: u64) {
+    t.turn.store(0, .Relaxed)
+    t.alive.store((1u64 << threads) - 1, .Relaxed)
+    t.waiting.store(0, .Relaxed)
+    t.held.store(false, .Relaxed)
+    t.point.store(0, .Relaxed)
+    t.switches.store(0, .Relaxed)
+    t.stuck.store(false, .Relaxed)
+    t.give_to(t.pick(threads))
+}
+
+/// The next list of choices, or false if that was the last one.
+fn Turns.advance(t: Turns) -> bool {
+    let i = t.point.load(.Relaxed)
+    while i > 0 {
+        i -= 1
+        let next = t.picked[i].load(.Relaxed) + 1
+        if next < t.choices[i].load(.Relaxed) {
+            t.picked[i].store(next, .Relaxed)
+            t.planned.store(i + 1, .Relaxed)
+            return true
+        }
+    }
+    false
+}
+
+fn Turns.pick(t: Turns, of: u64) -> u64 {
+    if of < 2 { return 0 }
+    let i = t.point.load(.Relaxed)
+    assert i < MOST_POINTS
+    t.point.store(i + 1, .Relaxed)
+    t.choices[i].store(of, .Relaxed)
+    if i >= t.planned.load(.Relaxed) { t.picked[i].store(0, .Relaxed) }
+    t.picked[i].load(.Relaxed)
+}
+
+/// The threads that could go on, other than `me`.
+fn Turns.ready(t: Turns, me: u64) -> u64 {
+    let r = t.alive.load(.Relaxed) & ~(1u64 << me)
+    if t.held.load(.Relaxed) { r & ~t.waiting.load(.Relaxed) } else { r }
+}
+
+fn Turns.give_to(t: Turns, i: u64) {
+    t.turn.store(i, .Relaxed)
+    release(t.wake[i])
+}
+
+fn Turns.hand_to(t: Turns, ready: u64, which: u64) {
+    let left = which
+    for i in 0u64..THREADS {
+        if (ready >> i) & 1 == 1 {
+            if left == 0 { t.give_to(i); return }
+            left -= 1
+        }
+    }
+}
+
+fn Turns.wait_for_turn(t: Turns, me: u64) { if !t.stuck.load(.Relaxed) { acquire(t.wake[me]) } }
+
+priv fn release(s: std.sync.Semaphore) { s.release(1) }
+priv fn acquire(s: std.sync.Semaphore) { s.acquire(1) }
+
+/// Carries on, or switches if there are forced switches left.
+fn Turns.pause(t: Turns, me: u64) {
+    if t.switches.load(.Relaxed) >= t.most { return }
+    let ready = t.ready(me)
+    let pick = t.pick(1 + ready.popcount())
+    if pick == 0 { return }
+    t.switches.store(t.switches.load(.Relaxed) + 1, .Relaxed)
+    t.hand_to(ready, pick - 1)
+    t.wait_for_turn(me)
+}
+
+/// Hands the turn on because this thread can't use it.
+fn Turns.give_up(t: Turns, me: u64) {
+    let ready = t.ready(me)
+    if ready == 0 {
+        if t.alive.load(.Relaxed) != 0 {
+            t.stuck.store(true, .Relaxed)
+            for i in 0u64..THREADS { release(t.wake[i]) }
+        }
+        return
+    }
+    let pick = t.pick(ready.popcount())
+    t.hand_to(ready, pick)
+}
+
+fn Turns.finish(t: Turns, me: u64) {
+    t.alive.store(t.alive.load(.Relaxed) & ~(1u64 << me), .Relaxed)
+    t.give_up(me)
+}
+
+fn Turns.end(t: Turns) { t.alive.store(0, .Relaxed) }
+fn Turns.is_stuck(t: Turns) -> bool { t.stuck.load(.Relaxed) }
+
+fn Turns.step(t: Turns, step: Step) {
+    // Outside a run, such as while a scene is being set up, nobody else is there.
+    if t.alive.load(.Relaxed) == 0 || t.stuck.load(.Relaxed) { return }
+    let me = t.turn.load(.Relaxed)
+    let event = event_of(step)
+    if event > 0 { t.seen[event].store(t.seen[event].load(.Relaxed) + 1, .Relaxed) }
+    if step == .LetGo { t.held.store(false, .Relaxed) }
+    t.pause(me)
+    if step == .WantLock {
+        while t.held.load(.Relaxed) && !t.stuck.load(.Relaxed) {
+            t.waiting.store(t.waiting.load(.Relaxed) | (1u64 << me), .Relaxed)
+            t.give_up(me)
+            t.wait_for_turn(me)
+        }
+        t.waiting.store(t.waiting.load(.Relaxed) & ~(1u64 << me), .Relaxed)
+        t.held.store(true, .Relaxed)
+    }
+}
+
+impl Steps for Turns {
+    fn at(s: Self, step: Step) { s.step(step) }
+    fn skips(s: Self, rule: Rule) -> bool { s.broken == rule }
+}

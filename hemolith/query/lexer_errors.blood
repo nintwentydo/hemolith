@@ -19,7 +19,7 @@ priv fn bad_number(source: str, tokens: Vec<Token>, start: u64, mut report: Repo
         return refuse(mut report, .BadNumber, start, end, "Write a digit after the point.", .Some("${without_zeros(source[start..whole_end])}.0"))
     }
     let plain = without_zeros(without(written, '_'))
-    if next == '_' && is_number(plain) && is_digit(bytes[end - 1]) {
+    if written.contains("_") && is_number(plain) && is_digit(bytes[end - 1]) {
         return refuse(mut report, .BadNumber, start, end, "Write numbers without _ between the digits.", .Some(plain))
     }
     if bytes[start] == '0' && whole_end > start + 1 {
@@ -229,7 +229,7 @@ priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report)
         '!' => {
             // Only where a condition can start. `a ! = b` is a different mistake.
             let last = if tokens.len() > 0 { tokens[tokens.len() - 1] } else { Token { kind: .End, word: .Name, start: 0, end: 0 } }
-            let fits = last.kind is .Open | .Comma || last.word is .Where | .Having | .And | .Or | .Not | .Select | .Distinct
+            let fits = (last.kind is .Open | .Comma || last.word is .Where | .Having | .And | .Or | .Not | .Select | .Distinct) && before_one_thing(source, start + 1)
             return refuse(mut report, .BadOperator, start, start + 1, "Write not in front of a condition, or != between two values.", if fits { .Some("not") } else { .None })
         },
         '[' | ']' => {
@@ -265,6 +265,46 @@ priv fn strange(source: str, tokens: Vec<Token>, start: u64, mut report: Report)
     refuse(mut report, .UnexpectedCharacter, start, end, "Hemolith doesn't use this character. Text goes in single quotes.", .None)
 }
 
+/// Whether what follows `from` is one field, call or bracket, and then nothing that `not` would take in
+/// as well. `!a = b` means `(not a) = b`, and `not a = b` means `not (a = b)`.
+@cold
+priv fn before_one_thing(source: str, from: u64) -> bool {
+    let bytes: [u8] = source
+    let at = spaces_end(bytes, from)
+    let end = word_end(bytes, at)
+    let first = word_at(bytes, at, end)
+    if end > at && (is_digit(bytes[at]) || (is_reserved(first) && !(first is .True | .False))) { return false }
+    let start = at
+    at = end
+    while at > start && byte_is(bytes, at, '.') { at = word_end(bytes, at + 1) }
+    if byte_is(bytes, at, '(') {
+        let depth: u64 = 0
+        let in_text = false
+        while at < bytes.len() {
+            // A quote inside a text is written twice, so it ends the text and starts it again.
+            if bytes[at] == '\'' { in_text = !in_text }
+            // A comment could hide a bracket or a quote, so don't look past one.
+            if bytes[at] == '-' && !in_text && byte_is(bytes, at + 1, '-') { return false }
+            if bytes[at] == '(' && !in_text { depth += 1 }
+            if bytes[at] == ')' && !in_text { depth -= 1 }
+            at += 1
+            if depth == 0 { break }
+        }
+        if depth > 0 { return false }
+        while byte_is(bytes, at, '.') { at = word_end(bytes, at + 1) }
+    }
+    if at == start { return false }
+    let next = spaces_end(bytes, at)
+    if next == bytes.len() || bytes[next] == ')' || bytes[next] == ';' || bytes[next] == ',' { return true }
+    word_at(bytes, next, word_end(bytes, next)) is .As | .And | .Or | .From | .Where | .Having | .Group | .Order | .Limit | .Offset
+}
+
+priv fn spaces_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && std.text.is_ascii_space(bytes[at]) { at += 1 }
+    at
+}
+
 /// `/* ... */`, `// ...` and `# ...`.
 @cold
 priv fn strange_comment(source: str, start: u64, mut report: Report) -> Stop {
@@ -281,9 +321,8 @@ priv fn strange_comment(source: str, start: u64, mut report: Report) -> Stop {
     let before = start
     while before > 0 && (bytes[before - 1] == ' ' || bytes[before - 1] == '\t') { before -= 1 }
     let starts_line = before == 0 || bytes[before - 1] == '\n' || bytes[before - 1] == '\r'
-    // In the middle of a line, `//` could be a division and `#name` a name.
-    let is_comment = starts_line || (size == 1 && start + 1 < bytes.len() && bytes[start + 1] == ' ')
-    refuse(mut report, .NotSupported, start, start + size, message, if is_comment { .Some("--") } else { .None })
+    // In the middle of a line it could be an operator or part of a name, and `--` would hide the rest.
+    refuse(mut report, .NotSupported, start, start + size, message, if starts_line { .Some("--") } else { .None })
 }
 
 /// Where the thing in double, curly or back quotes that opens at `start` ends. It's `start` if it
