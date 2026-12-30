@@ -77,7 +77,8 @@ priv fn new_state() -> LoopState {
 /// Counts what a loop's buffers have grown by. They're kept for the next time it runs, so they never shrink.
 priv fn count_buffers(mut r: Runner, n: u32) fails { Stop } {
     let s: view LoopState = r.states[n.to_u64()]
-    let size = s.batch.bytes.len() + s.batch.len() * ROW_EXTRA + s.numbers.len() * ROW_EXTRA
+    let keys = s.keys.from.len() + s.place.bytes.len() + if s.keys.to is .Some(to) { to.len() } else { 0 }
+    let size = s.batch.bytes.len() + s.batch.len() * ROW_EXTRA + s.numbers.len() * ROW_EXTRA + keys
     let counted = s.counted
     if size <= counted { return }
     if counted == 0 { r.counted.push(n) }

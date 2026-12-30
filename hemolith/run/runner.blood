@@ -338,10 +338,12 @@ priv fn field_bytes(row: [u8], slot: u64) -> [u8] from { row } {
 
 /// Reads a field of a row. A row that's older than the field has what the field's `before` says.
 @inline
-priv fn read_field(p: Plan, mut r: Runner, buffer: u32, item: u32, field: u32) -> Cell fails { Stop } {
+priv fn read_field(p: Plan, mut r: Runner, buffer: u32, item: u32, field: u32) -> Cell needs { std.sys.Clock } fails { Stop } {
     let f: view PlanField = p.fields[field.to_u64()]
     let slot = f.slot.to_u64()
-    let found = cell_in(row_at(r, buffer, item), f, slot, Stretch { buffer, start: item, end: slot.to_u32() })
+    let looked_at: u64 = 0
+    let found = cell_in(row_at(r, buffer, item), f, slot, Stretch { buffer, start: item, end: slot.to_u32() }, mut looked_at)
+    if looked_at > 0 { pay_for_bytes(mut r, looked_at)? }
     match found {
         .Here(cell) => cell,
         .Missing => .Missing,
@@ -350,12 +352,17 @@ priv fn read_field(p: Plan, mut r: Runner, buffer: u32, item: u32, field: u32) -
     }
 }
 
+/// `looked_at` is how many bytes it had to go through. Text is checked each time, and it can be long.
 @inline
-priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch) -> hemolith.value.Read<Cell> {
+priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch, mut looked_at: u64) -> hemolith.value.Read<Cell> {
     let .Some(row) = hemolith.value.Row.open(bytes) else { return .Damaged }
     match f.kind {
         .Int => row.int(slot).map { x => Cell.Int(x) },
-        .Text => row.text(slot).map { _ => Cell.Text(at) },
+        .Text => {
+            let read = row.text(slot)
+            if read is .Here(b) { looked_at = b.len() }
+            read.map { _ => Cell.Text(at) }
+        },
         .Reference(targets) => row.reference(slot, targets).map { x => Cell.Ref(x) },
         .Bool => row.bool(slot).map { x => Cell.Bool(x) },
         .Enum(number) => row.choice(slot).map { x => Cell.Enum(hemolith.value.EnumChoice { enum_type: number, choice: x }) },
@@ -365,7 +372,11 @@ priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch) -> hemolith.v
         .Time => row.time(slot).map { x => Cell.Time(x) },
         .Float => row.float(slot).map { x => Cell.Float(x) },
         .Bytes => row.bytes(slot).map { _ => Cell.Bytes(at) },
-        .Json => row.text(slot).map { _ => Cell.Json(at) },
+        .Json => {
+            let read = row.text(slot)
+            if read is .Here(b) { looked_at = b.len() }
+            read.map { _ => Cell.Json(at) }
+        },
     }
 }
 

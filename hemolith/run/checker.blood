@@ -44,7 +44,22 @@ priv struct Checker {
     priv shortcuts: bool,
     /// How much of [[MOST_EFFORT]] is left.
     priv effort_left: u64,
+    /// Long constants that something else in the request could need again.
+    priv copies: Vec<Copied>,
+    /// The tables that have a plan, with the structure as it is for this statement.
+    priv planned: Vec<PlannedTable>,
 }
+
+/// A long constant that was made from a parameter, or by reading another constant as another type.
+@derive(Copy)
+priv struct Copied { priv from: u32, priv how: Making, priv constant: u32 }
+
+@derive(Copy, Eq)
+priv enum Making { Param, Json, Bytes }
+
+/// A table's number, and where its plan is in `Plan.tables`.
+@derive(Copy)
+priv struct PlannedTable { priv number: u32, priv plan: u32 }
 
 priv struct Level {
     priv row: LevelRow,
@@ -116,6 +131,8 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         problem: .None,
         shortcuts,
         effort_left: MOST_EFFORT,
+        copies: [],
+        planned: [],
     }
 }
 
@@ -136,6 +153,9 @@ priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) fails {
     if units > c.effort_left { fail refuse(mut c, .WorkLimit, at, "There's too much in this request to check at once. Nothing was changed or returned. Split it into smaller ones.") }
     c.effort_left -= units
 }
+
+/// How many bytes of a value count as one comparison, when a check has to read them all.
+priv const BYTES_PER_EFFORT: u64 = 16
 
 /// The words of the request between two places.
 priv fn said(q: Asked, at: hemolith.query.Span) -> str {
@@ -198,6 +218,32 @@ priv fn constant(mut c: Checker, v: hemolith.value.Value, move kind: Type, soft:
     let held = add_constant(mut c, v)
     let node = add_node(mut c, .Constant(held), at, NOTHING, false)
     Found { node, kind, is_route: false, soft, at }
+}
+
+/// Constants no longer than this aren't worth remembering.
+priv const SHORT_BYTES: u64 = 64
+
+/// Remembers a constant that was just made, so that the next mention doesn't copy or read it all again. A
+/// request can name one parameter tens of thousands of times, and each value can be a megabyte.
+priv fn note_copy(mut c: Checker, from: u32, how: Making, node: u32) {
+    let .Constant(constant) = c.plan.nodes[node.to_u64()].op else { return }
+    let size = match c.plan.constants.items[constant.to_u64()] {
+        .Text(at) => at.end - at.start,
+        .Bytes(at) => at.end - at.start,
+        .Json(at) => at.end - at.start,
+        _ => 0,
+    }
+    if size.to_u64() > SHORT_BYTES { c.copies.push(Copied { from, how, constant }) }
+}
+
+/// Another mention of a constant that was remembered, or `.None` if there isn't one.
+priv fn made_before(mut c: Checker, from: u32, how: Making, kind: Type, soft: Soft, at: hemolith.query.Span) -> Option<Found> {
+    for i in 0..c.copies.len() {
+        if c.copies[i].from != from || c.copies[i].how != how { continue }
+        let held = c.copies[i].constant
+        return .Some(Found { node: add_node(mut c, .Constant(held), at, NOTHING, false), kind: kind.clone(), is_route: false, soft, at })
+    }
+    .None
 }
 
 /// Copies a value into a list of kept ones, without adding it to the list's items.

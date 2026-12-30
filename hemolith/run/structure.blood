@@ -46,6 +46,8 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     let hemolith.schema.Applied { schema: next, steps } = move applied
 
     let after = Asked { request: q.request, text: q.text, everything: next, hidden: q.hidden, may_restructure: true, params: q.params, now: q.now }
+    // The plans so far are for the tables as they were.
+    c.planned.clear()
     // Only the ones that are still there at the end count. A later command can drop one, or rename its table.
     for t in next.tables() {
         for i in 0..t.checks.len() {
@@ -54,7 +56,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
         }
         if !t.checks.is_empty() { let _ = table_plan(mut c, after, t)? }
     }
-    let again: Vec<TablePlan> = []
+    let again: Vec<u32> = []
     let unsaid: Vec<Unsaid> = []
     for i in 0..steps.len() {
         let step: view hemolith.schema.Step = steps[i]
@@ -62,7 +64,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
         match step.work {
             .CheckRows => {
                 let listed = false
-                for j in 0..again.len() { if again[j].number == step.table { listed = true } }
+                for j in 0..again.len() { if c.plan.tables[again[j].to_u64()].number == step.table { listed = true } }
                 if !listed { if next.table(step.table) is .Some(t) { again.push(table_plan(mut c, after, t)?) } }
             },
             .LosesData => {

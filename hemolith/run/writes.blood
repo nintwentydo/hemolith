@@ -9,24 +9,18 @@ priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<he
     c.totals = .InChange
     let (id, given, order) = assignments(mut c, q, t, sets, true)?
     let ones = early_ones(c.plan, first_node)
+    let table = table_plan(mut c, q, t)?
     let values: Vec<u32> = Vec.filled(given.len(), NOTHING)
     for i in 0..t.fields.len() {
-        let f: view hemolith.schema.Field = t.fields[i]
-        let slot = f.slot.to_u64()
+        let slot = t.fields[i].slot.to_u64()
         if given[slot] != NOTHING {
             values[slot] = given[slot]
             continue
         }
-        let start: hemolith.value.Value = match f.default {
-            .Some(.Now) => .Timestamp(q.now),
-            .Some(.Value(v)) => v.clone(),
-            .None => .Missing,
-        }
-        let held = add_constant(mut c, start)
-        values[slot] = add_node(mut c, .Constant(held), name.span, NOTHING, false)
+        values[slot] = c.plan.tables[table.to_u64()].starts[slot]
         order.push(slot.to_u32())
     }
-    InsertStep { ones, table: table_plan(mut c, q, t)?, id, values, order, at: name.span }
+    InsertStep { ones, table, id, values, order, at: name.span }
 }
 
 priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>, filter: hemolith.query.ExprId) -> UpdateStep fails { Stop } {
@@ -66,6 +60,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
             let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
             might_name(mut c, link.table)
+            take_effort(mut c, c.needs.len() + c.named.len() + reached.len() + cleared.len(), name.span)?
             if hides(q, link.table) {
                 // This need can't be met, so it stops here. Any other refusal comes first, because this one
                 // says that there's a table.
@@ -83,7 +78,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
         }
         at += 1
     }
-    let plans: Vec<TablePlan> = []
+    let plans: Vec<u32> = []
     for i in 0..cleared.len() {
         if seen_table(q, cleared[i]) is .Some(from) { plans.push(table_plan(mut c, q, from)?) }
     }
@@ -93,7 +88,10 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
 /// Checks what each field is set to. Gives the row's ID, if it's set, one node for each slot, and the
 /// slots in the order they were written.
 priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>, Vec<u32>) fails { Stop } {
-    let values: Vec<u32> = Vec.filled(t.slots().len(), NOTHING)
+    let size = t.slots().len()
+    // Each statement has a list this long. There can be thousands of them, for a table with thousands of fields.
+    if inserting || !sets.is_empty() { take_effort(mut c, size, NOWHERE)? }
+    let values: Vec<u32> = Vec.filled(size, NOTHING)
     let id: Option<u32> = .None
     let order: Vec<u32> = []
     for i in 0..sets.len() {
@@ -181,10 +179,7 @@ priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
 
 /// Text sent to a JSON field is JSON text. Any other parameter stands for itself.
 priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fails { Stop } {
-    if constant_text(c, f.node) is .Some(text) {
-        no_bare_null(mut c, text, f.at)?
-        return read_as(mut c, q, text, .Json, f.at)?.node
-    }
+    if is_text(c, f.node) { return read_constant(mut c, q, f.node, .Json, f.at)?.node }
     if is_param(q, f.at) {
         if f.kind is .Json { return f.node }
         // JSON keeps the minus of -0.0, and nothing else in Hemolith does.
@@ -207,27 +202,46 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fai
 
 // --- What it takes to write a row ---
 
-priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TablePlan fails { Stop } {
+/// Makes the plan for writing a table, or finds the one that an earlier statement made. A request can have
+/// thousands of statements, and a table can have long checks and long starting values.
+priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> u32 fails { Stop } {
+    for i in 0..c.planned.len() { if c.planned[i].number == t.number { return c.planned[i].plan } }
+    let made = new_table_plan(mut c, q, t)?
+    let plan = c.plan.tables.len().to_u32()
+    c.plan.tables.push(made)
+    c.planned.push(PlannedTable { number: t.number, plan })
+    plan
+}
+
+priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TablePlan fails { Stop } {
     might_name(mut c, t.number)
     for i in 0..t.fields.len() { if t.fields[i].kind is .Reference(targets) { for to in targets { might_name(mut c, to) } } }
     let slots = t.slots()
     let before: Vec<hemolith.value.Value> = Vec.with_capacity(slots.len())
     for _ in 0..slots.len() { before.push(.Missing) }
+    let starts: Vec<u32> = Vec.filled(slots.len(), NOTHING)
     let required: Vec<RequiredField> = []
     for i in 0..t.fields.len() {
         let f: view hemolith.schema.Field = t.fields[i]
         before[f.slot.to_u64()] = f.before.clone()
+        let start: hemolith.value.Value = match f.default {
+            .Some(.Now) => .Timestamp(q.now),
+            .Some(.Value(v)) => v.clone(),
+            .None => .Missing,
+        }
+        starts[f.slot.to_u64()] = constant(mut c, start, .Null, .No, NOWHERE).node
         if !f.optional { required.push(RequiredField { slot: f.slot, name: f.name.clone() }) }
     }
     let checks: Vec<PlanCheck> = []
     for i in 0..t.checks.len() {
         let text: view str = t.checks[i].text
+        take_effort(mut c, text.len(), NOWHERE)?
         let .Some(request) = parse_condition(text) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
         let .Some(id) = only_filter(request) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
         let condition = rule(mut c, Asked { request, text, everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id)?
         checks.push(PlanCheck { condition, text: text.to_owned() })
     }
-    TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, required, checks }
+    TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, starts, required, checks }
 }
 
 /// Checks a `check`, which is a condition on one row of its table and nothing else.

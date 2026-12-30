@@ -58,7 +58,8 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.s
             }
             a.best = cell
             let_go(mut r, a.best_bytes.len())
-            a.best_bytes.clear()
+            // A long value's room isn't kept for a short one, because only the length is counted.
+            if a.best_bytes.cap() / 2 > size { a.best_bytes = Vec.with_capacity(size) } else { a.best_bytes.clear() }
             a.best_bytes.push_bytes(bytes_of(p, r, cell))
             hold_other(mut r, a.best_bytes.len())?
         },
