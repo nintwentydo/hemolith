@@ -12,6 +12,15 @@ pub struct Work {
     pub request: hemolith.wire.Request,
     /// `.Some` for a write that gets its first reply again when it's sent again.
     pub once: Option<Once>,
+    /// When its time is up, on the clock of [[std.sys.Clock.now]]. `send` looks at this too, so it's only for
+    /// work that can't call `send`.
+    pub until: u64,
+    /// The place it runs in, from 0 to the setting `running` - 1. **No other request that's running has the same
+    /// one,** in any database. It's the lowest that was free, so a quiet server only ever uses a few.
+    ///
+    /// So what's costly to make, such as a session, can be kept for each place and database, and used by the next
+    /// request that has them. Whatever one leaves behind is there for the next, which can be another login's.
+    pub place: u64,
 }
 
 /// The ID of a write, and a fingerprint of everything that makes it that write and no other: the login, the

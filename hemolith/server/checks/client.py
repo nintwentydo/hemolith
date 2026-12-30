@@ -198,7 +198,12 @@ class Server:
         self.stopped = True
         self.process.send_signal(how)
         code = self.process.wait(timeout)
-        return code, time.monotonic() - started
+        took = time.monotonic() - started
+        # Upkeep always runs on one thread, one at a time, and once more after the last request has ended.
+        saw = re.search(r"^Upkeep: calls=([1-9]\d*) wrong=(\d+) missed=(\d+)$", self.log(), re.M)
+        if code == 0 and not (saw and saw[2] == saw[3] == "0"):
+            raise AssertionError(f"upkeep went wrong: {saw and saw[0]}")
+        return code, took
 
     def __exit__(self, *_):
         process = getattr(self, "process", None)

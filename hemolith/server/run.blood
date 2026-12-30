@@ -31,7 +31,8 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         outcome.bytes = put_error(mut c, outcome.status, e, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
     }
-    let s = Sending { deadline: ready.deadline, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some() }
+    ready.work.place = room.place ?? 0
+    let s = Sending { deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some() }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = run_it(fd, mut c, move ready, mut s, mut answer, shared)
     // The request itself has gone now. A small answer goes out after this, so a slow reader of one doesn't

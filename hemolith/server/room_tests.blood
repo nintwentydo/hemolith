@@ -20,3 +20,16 @@ test "a body counts for more than its bytes, and most of all when it's full of s
     assert body_cost(8_388_608) == 26_765_824
     assert body_cost(std.u64.MAX) == std.u64.MAX
 }
+
+test "each place is given out once, the lowest free one first" {
+    for n in [1u64, 5, 63, 64, 65, 130] {
+        let places = all_places(n)
+        for i in 0..n { assert take_place(places) == i }
+        // Whichever ones come back, the lowest is next.
+        for i in [n - 1, n / 2] { give_place(places, i) }
+        assert take_place(places) == n / 2
+        if n / 2 != n - 1 { assert take_place(places) == n - 1 }
+        for i in 0..n { give_place(places, i) }
+        assert take_place(places) == 0
+    }
+}

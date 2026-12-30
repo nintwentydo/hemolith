@@ -876,6 +876,94 @@ def busy_processors(server, ann):
     print(f"      health took {slowest * 1000:.0f} ms at worst, beside 32 busy queries on 2 processors")
 
 
+def places(server, ann):
+    """Two requests never have the same place at once, over thousands of them, whatever they do."""
+    c = server.client()
+    expect({c.value("place 0") for _ in range(50)} == {"0"}, "a quiet server uses more than one place")
+
+    def all_at_once(n):
+        # They have to overlap, so on a slow machine it takes a few goes.
+        for ms in (300, 1000, 3000):
+            got = side_by_side([lambda: server.client().value(f"place {ms}")] * n, n)
+            expect(set(got) <= {str(i) for i in range(n)}, f"{n} at once got the places {got}")
+            if len(set(got)) == n:
+                return
+        raise Wrong(f"{n} at once got the places {got}")
+
+    all_at_once(3)
+    all_at_once(8)
+    until, asked, wrong = time.monotonic() + 8, [], []
+
+    def ask(seed):
+        rng, n = random.Random(seed), 0
+        mine = server.client()
+        try:
+            while time.monotonic() < until and n < 400:
+                n += 1
+                query, code = rng.choice([("place 0", "ok"), ("place 3", "ok"), ("who", "ok"), ("rows 2000", "ok"), ("fail after 3", "made_to_fail"), ("nonsense", "unknown_query"),
+                                          ("wait 500", "out_of_time"), ("add 1", "ok"), ("open 0 late", "saved_without_answer"), ("leave", None), ("part way", None)])
+                if code is None:
+                    s = connect(server.port)
+                    s.sendall(post(ann, b'{"database":"shop","query":"%s"}' % (b"wait 5000" if query == "leave" else b"fail after 20000")))
+                    time.sleep(rng.random() / 100)
+                    reset(s)
+                    continue
+                status, body = mine.send(json.dumps({"database": "shop", "query": query, "time_limit_ms": 10 if code == "out_of_time" else 5000}))
+                if code_of(body) != code:
+                    wrong.append((query, status, body[:200]))
+        except Exception as e:
+            wrong.append(repr(e))
+        asked.append(n)
+
+    threads = [threading.Thread(target=ask, args=(i,)) for i in range(24)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    expect(not wrong, f"{len(wrong)} went wrong: {wrong[:3]}")
+    clashes, highest = server.client().value("places").split()
+    expect(clashes == "0" and highest == "7", f"{clashes} of {sum(asked)} had a place that wasn't free, and the highest was {highest}")
+    # None of them was lost.
+    all_at_once(8)
+    print(f"      {sum(asked)} requests never shared a place")
+
+
+def upkeep(server, ann):
+    """It's called by itself, and neither a slow one nor one that fails gets in the way of requests."""
+    c = server.client()
+    calls = lambda: int(c.value("upkeep"))
+    before, started = calls(), time.monotonic()
+    time.sleep(1)
+    rate = (calls() - before) / (time.monotonic() - started)
+    expect(2 < rate <= 10.5, f"it was called {rate:.1f} times a second")
+    c.ask("upkeep 0 It's \nfull.")
+    wait_for_log(server, "Upkeep failed: It's \\u{a}full.\n")
+    before = calls()
+    time.sleep(1)
+    expect(calls() > before + 2, "it's not called again after it fails")
+    expect(server.log().count("Upkeep") == 1, "the same failure was logged twice")
+    c.ask("upkeep 0")
+    wait_for_log(server, "Upkeep works again\n")
+    c.ask("upkeep 2000")
+    time.sleep(0.3)
+    before, started = calls(), time.monotonic()
+    slowest = max(healthy(server) for _ in range(20))
+    expect(slowest < 1 and calls() <= before + 1 + (time.monotonic() - started) / 2, f"a request took {slowest:.2f} s beside a slow one")
+    expect(server.log().count("Upkeep") == 2, "it said more about upkeep than it should")
+
+
+def stop_after_upkeep(server, ann):
+    """The last request ends while a slow upkeep runs. It's still called once more, which `stop` checks."""
+    c, got = server.client(), []
+    c.ask("upkeep 700")
+    t = threading.Thread(target=lambda: got.append(server.client().value("wait 1000")))
+    t.start()
+    time.sleep(0.3)
+    code, _ = server.stop()
+    t.join()
+    expect(got == ["yes"] and code == 0, f"got {got}, exit {code}")
+
+
 # --- Stopping ----------------------------------------------------------------------------------------------
 
 
@@ -948,6 +1036,9 @@ SLOW_ATTACKS = [
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
+    ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000}, 0),
+    ("upkeep beside requests", upkeep, {}, 0),
+    ("upkeep once more at the end", stop_after_upkeep, {}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
