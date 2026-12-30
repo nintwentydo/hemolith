@@ -294,3 +294,31 @@ test "rows have limits, and say so" {
     let .Some(wide) = Row.open(full) else { assert false; return }
     assert wide.int(MAX_SLOTS - 1) is .Here(last) && last == 0
 }
+
+test "reading a field doesn't allocate" {
+    let bytes = sample_row()
+    let targets: Vec<u32> = [7u32]
+    let long = "text that is much too long to be kept inline by Blood"
+    let wide: Vec<u8> = []
+    push_row(mut wide, 1, [.Some(.Text)], [.Text(long.clone())])?
+    let before = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let found: u64 = 0
+    for _ in 0..100 {
+        if Row.open(bytes) is .Some(row) {
+            if row.int(0) is .Here(x) && x == 1_234_567 { found += 1 }
+            if row.reference(2, targets) is .Here(x) && x.table == 7 { found += 1 }
+            if row.text(1) is .Here(x) && x.len() == 16 { found += 1 }
+            if row.decimal(3, 2u8) is .Here(x) && x.mantissa_lo() == 1250 { found += 1 }
+            if row.timestamp(4) is .Here(_) { found += 1 }
+            if row.float(9) is .Here(x) && x == 12.75f64 { found += 1 }
+        }
+        if Row.open(wide) is .Some(row) && row.text(0) is .Here(x) && x.len() == long.len() { found += 1 }
+    }
+    assert std.perf.heap_allocs() == before
+    assert std.perf.buffer_copies() == copies
+    assert found == 700
+    // The counter does count: a copy of the text shows up.
+    if Row.open(wide) is .Some(row) { let _ = row.value(0, .Text) }
+    assert std.perf.heap_allocs() > before
+}
