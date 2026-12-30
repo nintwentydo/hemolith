@@ -750,6 +750,7 @@ unknown_function	select ‹map›(a) from T
 unknown_function	select ‹sub›(a) from T	
 unknown_function	select ‹num›(a) from T	
 unknown_function	select ‹mix›(a) from T	
+unknown_function	select ‹mint›(a) from T	
 unknown_function	select ‹smu›(a) from T	sum
 unknown_function	select ‹maxx›(a) from T	max
 unknown_function	select ‹exist›(a) from T	exists
