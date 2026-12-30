@@ -124,7 +124,7 @@ pub fn Error.message(e: Error) -> str {
         .CannotConvert => "The values in $owner.$name can't all become the new type. Add a new field, copy them across, then drop the old one.",
         .ConvertedTwice => "$owner.$name can't change type more than once in one request, or in the request that adds it.",
         .BadDefault(why) => "The default for $owner.$name doesn't fit. ${why_not(why)}",
-        .DefaultNotAllowed => "$owner.$name can't have a default. Leave the default out.",
+        .DefaultNotAllowed => "$owner.$name can't have that default. Leave the default out, and mark the field optional if it can be missing.",
         .NowNeedsTimestamp => "Only a timestamp can start as now(), and $owner.$name isn't one.",
         .NoChoices => "$owner needs at least one choice.",
         .BadChoice => "A choice can have at most $MAX_CHOICE_BYTES bytes and no control characters, such as a new line.",
