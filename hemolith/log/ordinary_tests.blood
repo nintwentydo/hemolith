@@ -346,6 +346,11 @@ test "ordinary: starting writes one note that says where everything begins" {
         Drive.set_faults(Faults {})
         log.note()?
         assert Drive.counts().writes == 0
+        // The first records say that note is safe, or damage to it would look like a power cut and lose them.
+        app_adds(mut a, log, 300, false)?
+        app_waits(mut a, log, 2)?
+        let second = read_block(Drive.bytes(1, true).view_of()[BLOCK..2 * BLOCK])
+        assert second is .Whole { header: h } && h == Header { kind: .Records, used: 300 + PREFIX, generation: 5, index: 1, safe_blocks: 1, previous_blocks: 0, base: 1, root: 5 }
     }
 }
 
