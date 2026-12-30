@@ -49,13 +49,20 @@ pub fn Space.publish_map(mut sp: Space, s: Sealed) { for r in s.replaced { keep_
 
 /// Works out which pages are free in a file that's just been opened.
 ///
-/// `chosen` is the root to carry on from, and `older` are the other valid ones. All of them are held, as if by `hold`, so
-/// call `release` with each one's number once it can go. If several have the same number, that's once for each, and their
-/// pages are all kept until the last.
+/// `chosen` is the root to carry on from, and `older` are the other valid ones. The answer also says, for each of `older`,
+/// whether it's held. The chosen one always is.
 ///
-/// An older root is left out, and nothing of it is kept, if its map can't be read or its length can't be right. The same goes
+/// Once a root that's held can go, call `release` with its number. **Never do that for one that isn't held.** Another root may
+/// have the same number, now or later, and its pages would be written over. If several that are held have the same number,
+/// release it once for each. Their pages are all kept until the last.
+///
+/// An older root isn't held, and nothing of it is kept, if its map can't be read or its length can't be right. The same goes
 /// for one with a higher number than the chosen root's, because the next writes will use those numbers again.
-pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [SavedRoot]) -> Space needs { std.sys.Fs } fails { Error } {
+///
+/// Being held here doesn't mean that an older root can still be read. That's only so if its number was held until its slot was
+/// written over. If not, some of its pages may have been used again before the file was opened, and reading those gives an
+/// error.
+pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [SavedRoot]) -> (Space, Vec<bool>) needs { std.sys.Fs } fails { Error } {
     let sp = Space.new()
     sp.newest = chosen.number
     sp.pages = chosen.pages
@@ -66,9 +73,12 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
     sp.live = live
     // The last one is for the chosen root. It gets the pages of other roots with the same number, without its own.
     let needed: Vec<Old> = [Old { number: chosen.number, holders: 1, used: Bits.new() }]
-    for r in older {
+    let held = Vec.filled<bool>(older.len(), false)
+    for k in 0u64..older.len() {
+        let r = older[k]
         if r.number > chosen.number { continue }
         let .Ok(pair) = (try read_map(s, r)) else { continue }
+        held[k] = true
         let (used, map) = pair
         used.add_all(map)
         sp.pages = std.num.max(sp.pages, r.pages)
@@ -90,7 +100,7 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
         }
         for r in sp.held[i].waiting { let _ = sp.busy.add(r.page.to_u64()) }
     }
-    sp
+    (sp, held)
 }
 
 priv struct Old { number: u64, holders: u64, used: Bits }

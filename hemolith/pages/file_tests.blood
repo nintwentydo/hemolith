@@ -72,7 +72,9 @@ priv fn reopen(file: std.os.Fd) -> (Shop, Vec<SavedRoot>) needs { std.sys.Fs, st
             if i == best { chosen.push(r) } else { older.push(r) }
         }
     }
-    let space = Space.open(Uncached { file }, chosen[0], older)?
+    let (space, held) = Space.open(Uncached { file }, chosen[0], older)?
+    // Pages of the ones before the last may have been used again by now, so not all of them have to be.
+    for i in 0u64..older.len() { let number = older[i].number; assert held[i] == space.held.any({ h => h.number == number }) }
     let shop = Shop { space, names: chosen[0].names, map: chosen[0].map, number: chosen[0].number, generation: chosen[0].generation, saved: chosen[0].number }
     (shop, older)
 }
@@ -225,9 +227,9 @@ test "a map that can't be right is refused when the file is opened" {
         // The map's own pages are 9 (the value) and 10 (the leaf), so the file is 11 pages long.
         let right = with_map(file, [(name_key(0), bits_of([]))])?
         assert right.pages == 11
-        assert Space.open(Uncached { file }, right, [])?.free() == 0
+        assert Space.open(Uncached { file }, right, [])?.0.free() == 0
         let longer = SavedRoot { pages: 14, ..with_map(file, [(name_key(0), bits_of([11, 13]))])? }
-        let sp = Space.open(Uncached { file }, longer, [])?
+        let (sp, _) = Space.open(Uncached { file }, longer, [])?
         assert sp.live() == 2 && sp.free() == 1 && sp.is_free(12) && !sp.is_free(9) && !sp.is_free(13)
         let bad: Vec<(str, Vec<u8>, Vec<u8>)> = [
             ("a page past the end", name_key(0), bits_of([11])),
@@ -239,6 +241,8 @@ test "a map that can't be right is refused when the file is opened" {
             ("a part past the last page number", name_key(std.u64.MAX), bits_of([])),
             ("a short key", [1u8], bits_of([])),
             ("a short value", name_key(0), [1u8]),
+            ("a long key", { let k = name_key(0); k.push(0); k }, bits_of([])),
+            ("a long value", name_key(0), { let b = bits_of([]); b.push(0); b }),
         ]
         for b in bad {
             let root = with_map(file, [(b.1.clone(), b.2.clone())])?
@@ -271,10 +275,23 @@ test "opening fails if the chosen root's map is damaged, and leaves out an older
         let roots: Vec<SavedRoot> = []
         for s in read_slots(file)? { if s is .Valid { root } { roots.push(SavedRoot { extra: root.extra.clone(), ..root }) } }
         assert roots.len() == 2 && roots[0].number == 1 && roots[1].number == 2
-        assert Space.open(Uncached { file }, roots[1], roots.view_of()[..1])?.held.len() == 2
+        assert Space.open(Uncached { file }, roots[1], roots.view_of()[..1])?.0.held.len() == 2
         hurt(file, roots[0].map.at.page)?
-        let sp = Space.open(Uncached { file }, roots[1], roots.view_of()[..1])?
+        let (sp, held) = Space.open(Uncached { file }, roots[1], roots.view_of()[..1])?
+        assert held == [false]
         assert sp.held.len() == 1 && sp.held[0].number == 2
+        // One that can't be read next to one that can, with the same number. Releasing only what's held keeps the good one's
+        // pages until its own turn.
+        let good = another_map(mut shop, file, SavedRoot { map: roots[1].map, extra: [], ..roots[1] }, 1)?
+        let bad = SavedRoot { extra: [], ..roots[0] }
+        for first in [false, true] {
+            let older = if first { [SavedRoot { extra: [], ..bad }, SavedRoot { extra: [], ..good }] } else { [SavedRoot { extra: [], ..good }, SavedRoot { extra: [], ..bad }] }
+            let (sp, held) = Space.open(Uncached { file }, SavedRoot { number: 9, extra: [], ..roots[1] }, older)?
+            assert held == [!first, first] && sp.held.len() == 2 && sp.held[0].holders == 1
+            assert !sp.is_free(good.map.at.page)
+            for i in 0u64..2 { if held[i] { assert sp.release(older[i].number) } }
+            assert sp.is_free(good.map.at.page)
+        }
         hurt(file, roots[1].map.at.page)?
         let page = roots[1].map.at.page
         assert (try Space.open(Uncached { file }, roots[1], roots.view_of()[..1])) is .Err(.Damaged { page: p, what: .Checksum }) && p == page
@@ -486,7 +503,8 @@ priv fn saved_twice(seed: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Ass
     let s = Uncached { file }
     for _ in 0u64..6 {
         let older = [SavedRoot { extra: [], ..one }, SavedRoot { extra: [], ..two_again }, SavedRoot { extra: [], ..later }, SavedRoot { extra: [], ..one_again }]
-        let sp = Space.open(s, two, older)?
+        let (sp, held) = Space.open(s, two, older)?
+        assert held == [true, true, false, true]
         // The file has to be long enough for every root, not only for the chosen one.
         assert two_again.pages > two.pages && sp.pages() == two_again.pages
         assert sp.held.len() == 2
@@ -525,16 +543,16 @@ test "a file length that can't be right is refused, or its root left out" {
         some_write(mut shop, file, mut t)?
         save(mut shop, file, mut t, 0)?
         let empty = SavedRoot { generation: 1, number: 1, names: EMPTY, map: EMPTY, pages: FIRST_FREE, extra: [] }
-        assert Space.open(Uncached { file }, empty, [])?.free() == 0
+        assert Space.open(Uncached { file }, empty, [])?.0.free() == 0
         let chosen = SavedRoot { number: 9, ..root_of(shop) }
         for pages in [0u64, 1, FIRST_FREE - 1, MAX_PAGES + 1, std.u64.MAX] {
             let bad = SavedRoot { pages, extra: [], ..empty }
             assert (try Space.open(Uncached { file }, bad, [])) is .Err(.Damaged { .. })
             assert check_saved(Uncached { file }, SavedRoot { extra: [], ..bad }).len() > 0
-            let sp = Space.open(Uncached { file }, chosen, [bad])?
-            assert sp.held.len() == 1 && sp.pages() == chosen.pages
+            let (sp, held) = Space.open(Uncached { file }, chosen, [bad])?
+            assert held == [false] && sp.held.len() == 1 && sp.pages() == chosen.pages
         }
-        assert Space.open(Uncached { file }, chosen, [empty])?.held.len() == 2
+        assert Space.open(Uncached { file }, chosen, [empty])?.0.held.len() == 2
         // The same in a root slot, with the checksum put right. So is one with too many bytes for the store.
         let good = std.sys.Fs.read_exact_at(file, PAGE, PAGE)?
         assert slot_from(good, 0) is .Valid { .. }
