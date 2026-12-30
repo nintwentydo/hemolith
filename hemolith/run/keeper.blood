@@ -1,0 +1,135 @@
+// Rows of an answer or a list while they're being chosen: their values, and what to sort them by.
+namespace hemolith.run
+
+priv struct Keeper {
+    /// The values of the first row, then what to sort it by, then the second row, and so on.
+    priv cells: Vec<Cell>,
+    priv width: u64,
+    priv stride: u64,
+    /// How many could be wanted: `offset` and `limit` together.
+    priv most: u64,
+    priv count: u64,
+    /// Once there have been enough rows, the last one that's still wanted. Anything after it isn't.
+    priv last: Option<u64>,
+}
+
+priv fn new_keeper(width: u64, keys: u64, limit: Option<u64>, offset: u64) -> Keeper {
+    let most: u64 = if limit is .Some(n) { n.saturating_add(offset) } else { std.u64.MAX }
+    Keeper { cells: [], width, stride: width + keys, most, count: 0, last: .None }
+}
+
+/// Whether a row with these values could be in the answer. `row` has its sort keys after its values.
+priv fn is_wanted(k: Keeper, p: Plan, r: Runner, order: [SortKey], row: [Cell]) -> bool {
+    if order.is_empty() { return k.count < k.most }
+    if k.most == 0 { return false }
+    let .Some(last) = k.last else { return true }
+    let there = last * k.stride + k.width
+    for i in 0..order.len() {
+        let a = row[k.width + i]
+        let b = k.cells[there + i]
+        let o = order_way(order_cells(a, bytes_of(p, r, a), b, bytes_of(p, r, b)), a, b, order[i].descending)
+        if o is .Less { return true }
+        if o is .Greater { return false }
+    }
+    false
+}
+
+/// Missing values come last whichever way it sorts.
+@inline
+priv fn order_way(o: Ordering, a: Cell, b: Cell, descending: bool) -> Ordering {
+    if !descending || a is .Missing || b is .Missing { return o }
+    match o {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+/// Adds a row, and copies whatever it needs. Every so often it drops the rows that are out of the running.
+priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell], place: Keep, from: Mark) fails { Stop } {
+    for i in 0..k.stride {
+        let cell = row[i]
+        // Sorting by a column needs no second copy of it.
+        if i >= k.width && p.nodes[order[i - k.width].value.to_u64()].op is .Heading(at) {
+            let kept = k.cells[k.count * k.stride + at.to_u64()]
+            k.cells.push(kept)
+            continue
+        }
+        k.cells.push(keep(p, mut r, cell, place)?)
+    }
+    k.count += 1
+    hold_other(mut r, k.stride * std.mem.size_of<Cell>())?
+    if order.is_empty() || k.most == std.u64.MAX { return }
+    if k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
+}
+
+/// The numbers of the rows in order, best first. Rows that tie stay in the order they came.
+priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<u32> fails { Stop } {
+    let rows: Vec<u32> = Vec.with_capacity(k.count)
+    for i in 0..k.count { rows.push(i.to_u32()) }
+    if order.is_empty() { return rows }
+    spend(mut r, k.count)?
+    rows.sort_unstable_by { a, b => compare_rows(k, p, r, order, a, b) }
+    rows
+}
+
+priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b: u32) -> Ordering {
+    let x = a.to_u64() * k.stride + k.width
+    let y = b.to_u64() * k.stride + k.width
+    for i in 0..order.len() {
+        let left = k.cells[x + i]
+        let right = k.cells[y + i]
+        let o = order_way(order_cells(left, bytes_of(p, r, left), right, bytes_of(p, r, right)), left, right, order[i].descending)
+        if !(o is .Equal) { return o }
+    }
+    a.cmp(b)
+}
+
+/// Keeps the best `most` rows, and packs together what they hold.
+priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) fails { Stop } {
+    let rows = sorted_rows(k, p, mut r, order)?
+    rows.truncate(k.most)
+    let h = take_held(mut r, place)
+    let packed = new_held(h.number)
+    let cells: Vec<Cell> = Vec.with_capacity(k.cells.len())
+    for row in rows {
+        let at = row.to_u64() * k.stride
+        for i in at..at + k.stride { cells.push(pack(h, mut packed, from, k.cells[i])) }
+    }
+    h.bytes.truncate(from.bytes)
+    h.bytes.push_bytes(packed.bytes)
+    h.items.truncate(from.items)
+    h.items.append_cloned(packed.items)
+    put_held(mut r, place, move h)
+    let_go(mut r, (k.count - rows.len()) * k.stride * std.mem.size_of<Cell>())
+    k.count = rows.len()
+    k.cells = move cells
+    k.last = if k.count == k.most { .Some(k.count - 1) } else { .None }
+}
+
+/// Copies a kept value to where it'll be once everything before `from` is followed by what's packed.
+priv fn pack(h: Held, mut packed: Held, from: Mark, cell: Cell) -> Cell {
+    match cell {
+        .Text(at) => .Text(pack_bytes(h, mut packed, from, at)),
+        .Bytes(at) => .Bytes(pack_bytes(h, mut packed, from, at)),
+        .Json(at) => .Json(pack_bytes(h, mut packed, from, at)),
+        .List(at) => {
+            if at.first < from.items || at.count == 0 { return cell }
+            let items: Vec<Cell> = Vec.with_capacity(at.count * at.width)
+            for i in at.first..at.first + at.count * at.width { items.push(pack(h, mut packed, from, h.items[i])) }
+            let first = from.items + packed.items.len()
+            packed.items.append_cloned(items)
+            .List(ListPlace { first, count: at.count, width: at.width, buffer: at.buffer })
+        },
+        _ => cell,
+    }
+}
+
+priv fn pack_bytes(h: Held, mut packed: Held, from: Mark, at: Stretch) -> Stretch {
+    if at.start.to_u64() < from.bytes { return at }
+    let start = from.bytes + packed.bytes.len()
+    packed.bytes.push_bytes(lend(h, at))
+    Stretch { buffer: at.buffer, start: start.to_u32(), end: (from.bytes + packed.bytes.len()).to_u32() }
+}
+
+priv fn keeper_weight(k: Keeper) -> u64 { k.count * k.stride * std.mem.size_of<Cell>() }

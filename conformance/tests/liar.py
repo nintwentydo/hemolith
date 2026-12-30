@@ -76,8 +76,26 @@ def say_twice(reply):
     return reply
 
 
-LIES = {
+def when(key, change):
+    def lie(line, reply):
+        return {**reply, **change} if key in line else reply
+    return lie
+
+
+def without_points(value):
+    """0.0 as 0, which format.md allows for a float."""
+    if isinstance(value, dict):
+        return {k: without_points(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [without_points(v) for v in value]
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+TRUE = {
     "nothing": lambda line, reply: reply,
+    "no-points": lambda line, reply: without_points(reply),
+}
+LIES = {
     "backwards": change_rows(lambda rows: rows[::-1]),
     "drop-a-repeat": change_rows(drop_repeats),
     "drop-the-last-row": change_rows(lambda rows: rows[:-1]),
@@ -101,6 +119,8 @@ LIES = {
     "a-new-id-is-random": in_dump(lambda tables: [r.update(id=r["id"][:14] + "4" + r["id"][15:]) for r in tables["Parcel"]
                                                   if not r["id"].startswith("019b0000-0000-7")]),
     "a-field-goes": in_dump(lambda tables: [r.pop("weight") for r in tables["Parcel"]]),
+    "fractions-in-a-dump": in_dump(lambda tables: [r.update({k: float(v)}) for rows in tables.values() for r in rows
+                                                   for k, v in r.items() if type(v) is int]),
     "a-table-appears": in_dump(lambda tables: tables.update(Extra=[])),
     "nothing-is-saved": None,
     "crash": when_asked(crash),
@@ -109,12 +129,24 @@ LIES = {
     "say-it-twice": when_asked(say_twice),
     "not-json": when_asked(lambda reply: "sorry"),
     "not-built": when_asked(lambda reply: {"error": {"code": "not_built"}}),
+    "says-more": when_asked(lambda reply: {**reply, "partial": True}),
+    "rows-after-a-change": when_asked(lambda reply: reply if {"columns", "error"} & set(reply) else {**reply, "rows": []}),
+    "warns": when_asked(lambda reply: {**reply, "warnings": []}),
+    "null-error": when_asked(lambda reply: {**reply, "error": None}),
+    "ok-is-one": when("open", {"ok": 1}),
+    "opens-and-says-more": when("open", {"partial": True}),
+    "dumps-and-says-more": when("dump", {"partial": True}),
+    "half-a-character": when_asked(lambda reply: {**reply, "\ud800": 1}),
+    "half-a-character-in-a-row": change_rows(lambda rows: [["\ud800"] * len(row) for row in rows]),
+    "refuses-and-counts": when_asked(lambda reply: {**reply, "changed": 0}),
+    "refuses-and-answers": when_asked(lambda reply: {**reply, "error": {"code": "check_failed", "message": "cost"}}),
+    "error-in-words": when_asked(lambda reply: {"error": "check_failed"}),
     "error-for-everything": when_asked(lambda reply: {"error": {"code": "syntax", "message": "No."}}),
 }
 
 
 def main():
-    lie, server = LIES[sys.argv[1]], Server()
+    lie, server = (TRUE | LIES)[sys.argv[1]], Server()
     for raw in sys.stdin.buffer:
         line = json.loads(raw)
         if sys.argv[1] == "nothing-is-saved" and "ask" in line:

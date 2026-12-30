@@ -99,10 +99,12 @@ priv fn fits_after(p: Parser, word: Word, next: Token) -> bool {
         .Where | .Having | .And | .Or | .By | .Default => starts_value(next),
         .Is => next.word is .Null | .Not,
         .Limit | .Offset => next.kind is .Integer | .Parameter,
-        .From | .As | .Into | .Table | .Column | .To | .References | .Inverse | .Rename | .Type => named,
+        .From | .As | .Into | .Table | .Column | .To | .References | .Rename | .Type => named,
+        // `drop inverse` has nothing after it. If a name follows, the correction doesn't read, so it's not offered.
+        .Inverse => named || next.kind is .End | .Semicolon | .Comma,
         .Value => next.kind is .Text | .Quoted,
         .Named => next.word == .By,
-        .Set => named && look(p, 2).kind is .Equal | .Dot | .End,
+        .Set => named && look(p, 2).kind is .Equal | .Dot | .End || next.word == .Inverse && is_plain_name(look(p, 2)),
         .Select => next.kind != .End,
         .Insert => next.word == .Into || named,
         .Delete => next.word is .From | .One || named,
@@ -153,7 +155,11 @@ priv fn case_before(p: Parser) -> Option<Token> {
                 depth -= 1
             },
             .Comma | .Semicolon => if depth == 0 { return .None },
-            .Word => if depth == 0 && lower(p, token) == "when" { return .Some(last) },
+            // Another clause ends it, so any `when` after that is a name.
+            .Word if depth == 0 => {
+                if clause_rank(token.word) > 0 && (is_reserved(token.word) || fits_after(p, token.word, p.tokens[i + 1])) { return .None }
+                if lower(p, token) == "when" { return .Some(last) }
+            },
             _ => (),
         }
         i += 1
@@ -163,10 +169,16 @@ priv fn case_before(p: Parser) -> Option<Token> {
 
 /// What could go where something is in the wrong quotes.
 @derive(Copy)
-priv enum QuotedAs { Name, Text, Either }
+priv enum QuotedAs {
+    Name,
+    Text,
+    /// Something to compare with, after `=` and the like.
+    Compared,
+    Either,
+}
 
-/// Something in double, curly or back quotes. In SQL, double quotes and backticks are for names.
-/// But many people write text in double quotes, so where both would fit it doesn't guess.
+/// Something in double, curly or back quotes. Backticks are always for names. In SQL double quotes are
+/// too, but many people write text in them, so where both would fit it doesn't guess.
 @cold
 priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
     let token = peek(p)
@@ -175,8 +187,9 @@ priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
     let mark = p.source.byte(token.start.to_u64())
     let is_text = mark == 0xe2 && curly_at(p.source, token.start.to_u64()) is .Some('\'')
     let one: QuotedAs = match fits {
-        .Either if mark == '`' => .Name,
-        .Either if is_text => .Text,
+        .Either | .Compared if mark == '`' => .Name,
+        .Either | .Compared if is_text => .Text,
+        .Compared => if is_legal_name(inside) { .Either } else { .Text },
         _ => fits,
     }
     match one {
@@ -187,9 +200,9 @@ priv fn wrong_quotes(mut p: Parser, fits: QuotedAs) -> Stop {
         .Text => {
             let fix: str = ""
             put_text(mut fix, inside)
-            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", .Some(fix))
+            stop(mut p, .WrongQuotes, span, "Put text in single quotes.", if mark == '`' { .None } else { .Some(fix) })
         },
-        .Either => {
+        .Either | .Compared => {
             // `select cost "total" from ...` gives the column another name.
             if is_legal_name(inside) && ends_value(previous(p)) && current_clause(p) is .Select | .From {
                 return stop(mut p, .WrongQuotes, span, "Names don't need quotes. To give this another name, put as before it.", .Some("as $inside"))

@@ -40,6 +40,11 @@ provide { Links.Sorted(table) } {
 An answer borrows from the walk, so read it before you ask for the next one.
 Costs are exact whole numbers up to 128 bits, in the cost field's smallest unit.
 
+Before you ask for `Cheapest`, make sure the cost field is required and can't be
+below zero. A walk only notices a bad cost on a link whose cost it reads. A negative
+cost anywhere else could make a cheaper route that the walk never sees, and nothing
+will say so.
+
 ## Keep one layer open
 
 Set up the `Links` layer once and keep it open until the question is finished, as
@@ -60,7 +65,7 @@ gives the same error. `next` only returns `false` when the answer is complete.
 | Code | Meaning |
 | --- | --- |
 | `work_limit`, `memory_limit` | the walk needed more than its limits allow |
-| `negative_cost`, `missing_cost` | a link the walk read has a bad cost, and the error names it |
+| `negative_cost`, `missing_cost` | the walk read a bad cost, and the error names its link |
 | `cost_overflow` | the lowest total for a wanted pair is 2^128 - 1 or more |
 | `no_steps` | someone asked for a route with no steps |
 | `broken_source` | the source broke one of the promises below |
@@ -70,6 +75,9 @@ If the source couldn't read, the error is `SourceFailed`. It holds the source's 
 page, and any detail for a person to read. `error.code()` then gives the source's
 code. To tell the two kinds of error apart, look for `SourceFailed`, because a
 source could use the same code as a walk.
+
+`Walk.new` can fail too. It pays for sorting the pinned rows, so a long list can hit
+`work_limit` or `memory_limit` before the walk begins.
 
 ## Order
 
@@ -120,19 +128,38 @@ The limits cover the whole walk, not each answer.
 **Work** is one unit for each link or row read, each row opened, and each step
 taken to put a route together or check for a dead end. Unusually long searches
 in the table of visited rows cost work too, so awkward row numbers can't slow a
-walk down for free. Sorting costs only one unit for each item sorted.
+walk down for free. Sorting costs only one unit for each item sorted. A pinned row
+costs one, and one more if it's on the far side.
 
 **Memory** is every byte held in the walk's buffers. The walk checks before a
 buffer grows, and counts the old and new copies together. Once the buffers are
 big enough, a walk allocates nothing.
 
-Two cases can use a lot of work for few answers:
+With one row pinned on each side, a walk starts from the end with fewer links. It
+finds that end by counting some links at each, which can read a few times as many
+links as the quieter row has. So a pair with one very busy row is cheap if the
+other row is quiet. If both are busy, the counting can double the cost. `Reachable`
+stops counting if it finds a link straight from one row to the other.
+
+`Paths` of more than 16 steps also checks that both ends can reach enough links. A
+route can't use a link twice, so if one end can't, there's no route.
+
+Five cases can use a lot of work for few answers:
 
 - `Paths` with both sides pinned can try many routes that fail because they'd
   use a link twice. Only the work limit stops this.
+- `Paths` with both sides pinned finds the rows for every step before it can tell
+  that no route fits. One example is an odd number of steps between two rows that
+  only even routes join.
 - `Cheapest` checks for a way out each time it follows a link that costs
   nothing. In a large group of rows joined by free links, each check can read
   the whole group.
+- `Cheapest` for a pair can read every link that leads into the start or out of
+  the end, even if there are a lot. It has to look for free links that lead back
+  to the row, because those make more routes that tie. In a two-way table, that's
+  every link the row has.
+- `Paths` with several rows pinned on one side doesn't check each of them for a
+  very busy row.
 
 ## Speed
 
@@ -163,6 +190,11 @@ little.
 The in-memory source finds a row almost at once. Real tables will be slower. In a
 whole-table walk here, most of the time goes on waiting for memory: the lists of
 links, and the table of visited rows.
+
+The pair lines are from before walks chose the quieter end to start from. A
+comparison since then found random pairs within 3% of the old times. When one row
+was the busiest in the graph, `Reachable`, `Shortest` and `Paths` were 6 to 190
+times faster in total. `Cheapest` was up to 6% slower.
 
 To run it again:
 

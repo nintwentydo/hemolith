@@ -103,7 +103,7 @@ pub struct Limits {
     /// Rows in the answer.
     pub rows: u64,
     /// When to give up, on the clock of `std.sys.Clock.now()`. `.None` means never.
-    pub until: Option<i64>,
+    pub until: Option<u64>,
 }
 
 /// The rows a request asked for. Everything is in three flat lists, so a row costs no allocation of its
@@ -151,7 +151,7 @@ pub enum Shown {
 
 /// Where a list's items are. `width` is how many values each item has.
 @derive(Copy, Eq, Show)
-pub struct ListPlace { priv first: u64, pub count: u64, pub width: u64 }
+pub struct ListPlace { priv first: u64, pub count: u64, pub width: u64, priv buffer: u32 }
 
 pub fn Answer.row_count(a: Answer) -> u64 { a.rows }
 

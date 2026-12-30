@@ -7,7 +7,8 @@ namespace hemolith.query
 /// for lists of things. An id only means something in the request it came from.
 ///
 /// `==` compares what two requests mean and ignores where things were in the text. `(a and b) and c`
-/// equals `a and b and c`, and `COUNT(x)` equals `count(x)`.
+/// equals `a and b and c`, and `COUNT(x)` equals `count(x)`. In a `select` without `as`, those are
+/// also headings, so there they have to be written the same.
 pub struct Request {
     pub statements: Vec<Statement>,
     priv exprs: Vec<Expr>,
@@ -129,7 +130,12 @@ pub struct Select {
 
 /// [[Request.heading]] says what the column is called.
 @derive(Eq)
-pub struct Column { pub value: ExprId, pub alias: Option<Name> }
+pub struct Column {
+    pub value: ExprId,
+    pub alias: Option<Name>,
+    /// The column as it was written, if that's its heading.
+    priv text: Option<str>,
+}
 
 @derive(Eq)
 pub struct Assignment { pub field: Name, pub value: ExprId }

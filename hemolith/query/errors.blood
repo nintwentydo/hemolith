@@ -7,7 +7,8 @@ namespace hemolith.query
 ///
 /// `correction` is what to put in place of `start..end`, exactly as it's written. An empty text means
 /// take it out. There's only one when it's clear what the writer meant and the result means that.
-/// It holds `...` where only the writer knows what goes in, so a tool can use any that doesn't.
+/// It holds `...` where only the writer knows what goes in. Without `...`, a tool can put it in and the
+/// whole request can be read. If something else is wrong too, there's no correction.
 pub struct Error {
     pub code: Code,
     pub start: u64,
@@ -159,9 +160,11 @@ priv fn explain(source: str, move report: Report) -> Error {
     let fix: Option<str> = match move correction {
         // It's meant to be typed in, so a very long one is no help.
         .Some(text) if text.len() > MAX_ERROR_TEXT_BYTES * 2 => .None,
-        // An invisible character is taken out so that what's around it does join up.
-        .Some(text) if code != .UnexpectedCharacter => .Some(spaced(source, from, to, move text)),
-        other => other,
+        // What's around an invisible or full-width character does join up, as in `>＝`. But two minus
+        // signs would hide the rest of the line, and two quotes would make two texts into one.
+        .Some(text) if code == .UnexpectedCharacter => if hides(source, from, to, text) { .None } else { .Some(move text) },
+        .Some(text) => .Some(spaced(source, from, to, move text)),
+        .None => .None,
     }
     Error { code, start: from, end: to, line, column, text: shorten(source, from, to), message, correction: fix }
 }
@@ -178,6 +181,16 @@ priv fn spaced(source: str, start: u64, end: u64, move text: str) -> str {
     out.push(text)
     if sticks(text.byte(text.len() - 1), after) { out.push(" ") }
     out
+}
+
+/// Whether a correction would put two minus signs or two quotes side by side.
+@cold
+priv fn hides(source: str, start: u64, end: u64, text: str) -> bool {
+    let bytes: [u8] = source
+    let before: u8 = if start > 0 { bytes[start - 1] } else { ' ' }
+    let after: u8 = if end < bytes.len() { bytes[end] } else { ' ' }
+    if text.is_empty() { return before == after && (before == '-' || before == '\'') }
+    (before == '-' && text.byte(0) == '-') || (after == '-' && text.byte(text.len() - 1) == '-')
 }
 
 /// Whether two characters mean something else side by side than they do apart, as in `ab`, `--`,

@@ -229,8 +229,9 @@ priv fn remove_last(mut t: RowTable, key: u64, mut meter: Meter) fails { Stop } 
     }
 }
 
-/// Fills an empty table with a list of different keys.
+/// Fills an empty table with a list of different keys. Each one costs a unit of work.
 priv fn load_table(mut t: RowTable, keys: Vec<u64>, mut meter: Meter) fails { Stop } {
+    spend(mut meter, keys.len())?
     clear_table(mut t)
     while keys.len() > t.most { grow_table(mut t, [], 0, mut meter)? }
     for i in 0..keys.len() {

@@ -20,10 +20,12 @@ priv struct NewCheck { priv table: str, priv condition: hemolith.query.ExprId }
 priv fn is_structure(s: hemolith.query.Statement) -> bool { !(s is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) }
 
 priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statement]) -> StructureStep fails { Stop } {
+    // Someone who can't do this isn't told what's wrong with it, because that could say what's there.
+    if !q.may_restructure { fail refuse(mut c, .MissingPermission, NOWHERE, "This request would change the structure of this database, and this login isn't allowed to. Nothing was changed.") }
     need(mut c, .Structure, 0)
     let a = Asking { changes: [], places: [], agreed: [], checks: [] }
     for i in 0..statements.len() { ask(mut c, q, mut a, statements[i])? }
-    let made = try hemolith.schema.apply(q.schema, a.changes, q.now)
+    let made = try hemolith.schema.apply(q.everything, a.changes, q.now)
     let applied = match move made {
         .Ok(done) => move done,
         .Err(e) => {
@@ -33,7 +35,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     }
     let hemolith.schema.Applied { schema: next, steps } = move applied
 
-    let after = Asked { request: q.request, text: q.text, schema: next, params: q.params, now: q.now }
+    let after = Asked { request: q.request, text: q.text, everything: next, hidden: q.hidden, may_restructure: true, params: q.params, now: q.now }
     for i in 0..a.checks.len() {
         if next.table_named(a.checks[i].table) is .Some(t) { let _ = rule(mut c, after, t, a.checks[i].condition)? }
     }
@@ -332,7 +334,7 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
         .DropPairInverse => set_pair(mut c, q, mut a, t, .None, at)?,
         .AddNamedBy(field) => add(mut a, .SetNamedBy { table: t, field: .Some(field.text.clone()) }, field.span),
         .DropNamedBy(field) => {
-            if q.schema.table_named(t) is .Some(old) {
+            if q.everything.table_named(t) is .Some(old) {
                 let same_field = if old.named_by is .Some(slot) { if old.field(slot) is .Some(f) { f.name == field.text } else { false } } else { false }
                 if !same_field && a.changes.is_empty() { fail refuse(mut c, .BadRule, field.span, "$t isn't named by '${field.text}'.") }
             }
@@ -358,7 +360,7 @@ priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemol
             _ => {},
         }
     }
-    let .Some(t) = q.schema.table_named(table) else { return .None }
+    let .Some(t) = q.everything.table_named(table) else { return .None }
     let .Some(f) = t.field_named(field) else { return .None }
     match f.kind {
         .Enum(_) | .Reference(_) => .None,
@@ -377,7 +379,7 @@ priv fn ends_so_far(q: Asked, a: Asking, table: str) -> Option<hemolith.schema.N
             _ => {},
         }
     }
-    let .Some(t) = q.schema.table_named(table) else { return .None }
+    let .Some(t) = q.everything.table_named(table) else { return .None }
     match t.ends {
         .Some(.From { start, end }) => .Some(.From { start: field_name(t, start), end: field_name(t, end) }),
         .Some(.Between { a: x, b: y, inverse }) => .Some(.Between { a: field_name(t, x), b: field_name(t, y), inverse: inverse.clone() }),

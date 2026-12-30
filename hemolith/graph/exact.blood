@@ -11,8 +11,8 @@ priv struct Layers {
     priv from: u64,
 }
 
-/// Works out which rows lie on a route before listing any. It grows layers from both ends, always
-/// the smaller side, until together they cover every step.
+/// Works out which rows lie on a route before listing any. It grows layers from both ends until
+/// together they cover every step.
 priv struct Exact {
     priv steps: u64,
     priv near: Layers,
@@ -73,7 +73,10 @@ priv fn grow_layer(mut l: Layers, mut kit: Kit, way: Way) needs { Links } fails 
 
 priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Links } fails { Stop } {
     e.unwind.frames.clear()
-    if e.steps > FEW_STEPS && !has_enough_links(mut e.near, mut kit, plan, e.steps)? { return }
+    let ends = new_ends(plan)
+    // Several far rows count as rows that are waiting. Only a single one gets its links counted.
+    ends.far = new_first_row(far.rows[0], reversed(plan.way), far.rows.len() == 1)
+    if e.steps > FEW_STEPS && !can_be_long(mut e, mut kit, plan, ends)? { return }
     restart_layers(mut e.near, .Some(plan.anchor), mut kit.meter)?
     restart_layers(mut e.far, .None, mut kit.meter)?
     let covered: u64 = 0
@@ -82,7 +85,7 @@ priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Li
         let near_size = e.near.nodes.rows.len() - e.near.from
         let far_size = if has_far { e.far.nodes.rows.len() - e.far.from } else { far.rows.len() }
         if near_size == 0 || far_size == 0 { return }
-        if near_size <= far_size {
+        if is_near_next(mut ends, mut kit, near_size, far_size)? {
             grow_layer(mut e.near, mut kit, plan.way)?
         } else {
             if !has_far {
@@ -131,12 +134,29 @@ priv fn next_exact(mut e: Exact, mut kit: Kit, plan: Plan) -> bool fails { Stop 
 /// Shorter routes than this aren't worth counting links for.
 priv const FEW_STEPS: u64 = 16
 
-/// Whether the anchor can reach at least `steps` different links. A route can't use a link twice,
-/// so without that many there's no answer, however many ways round there are.
-priv fn has_enough_links(mut l: Layers, mut kit: Kit, plan: Plan, steps: u64) -> bool needs { Links } fails { Stop } {
-    restart_layers(mut l, .Some(plan.anchor), mut kit.meter)?
+/// Whether both ends of a pair can reach enough links for a route this long. They count in turn,
+/// four times as many each round. So if either end can reach only a few links, neither reads much.
+/// Several far rows aren't counted.
+priv fn can_be_long(mut e: Exact, mut kit: Kit, plan: Plan, ends: Ends) -> bool needs { Links } fails { Stop } {
+    if !ends.far.is_waiting { return has_enough_links(mut e.near, mut kit, ends.near, plan.both_ways, e.steps)? }
+    let steps = FEW_STEPS
+    while true {
+        for first in [ends.near, ends.far] {
+            if !has_enough_links(mut e.near, mut kit, first, plan.both_ways, steps)? { return false }
+        }
+        if steps == e.steps { return true }
+        steps = std.num.min(steps.saturating_mul(4), e.steps)
+    }
+    true
+}
+
+/// Whether `first` can reach at least `steps` different links. A route can't use a link twice, so
+/// without that many there's no answer, however many ways round there are. That goes for either
+/// end of the route.
+priv fn has_enough_links(mut l: Layers, mut kit: Kit, first: FirstRow, both_ways: bool, steps: u64) -> bool needs { Links } fails { Stop } {
+    restart_layers(mut l, .Some(first.row), mut kit.meter)?
     // A two-way link is read once from each side, and a loop only once.
-    let need = if plan.both_ways { steps.saturating_mul(2) } else { steps }
+    let need = if both_ways { steps.saturating_mul(2) } else { steps }
     let seen: u64 = 0
     let node: u64 = 0
     while node < l.nodes.rows.len() {
@@ -146,14 +166,15 @@ priv fn has_enough_links(mut l: Layers, mut kit: Kit, plan: Plan, steps: u64) ->
         let after: Option<u64> = .None
         while true {
             keep_links(mut kit.batch, 0)
-            let more = read_links(mut kit, row, plan.way, after, kit.room)?
+            let more = read_links(mut kit, row, first.way, after, std.num.min(kit.room, need - seen))?
             for other in kit.batch.rows {
-                seen = seen + if plan.both_ways && other == row { 2 } else { 1 }
+                seen = seen + if both_ways && other == row { 2 } else { 1 }
             }
             if seen >= need { return true }
             for i in 0..kit.batch.rows.len() { let _ = add_to_layer(mut l, kit.batch.rows[i], mut kit.meter)? }
             if !more { break }
             after = .Some(kit.batch.links[kit.batch.links.len() - 1])
+            kit.room = std.num.min(kit.room * 4, MOST_ROOM)
         }
     }
     false

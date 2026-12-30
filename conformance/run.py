@@ -74,14 +74,14 @@ class Expected:
         self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
 
     def add_rows(self, new, before, actual):
-        pending = [label for _, label, _ in new if label]
+        pending = {label: table for table, label, _ in new if label}
         for label in pending:
             self.labels.pop(label, None)
         wanted = []
         for table, label, given in new:
             if table not in self.schema.tables:
                 raise BadQuestion(f"--- after adds a row to {table}, which isn't there.")
-            blank = {name: None for name in self.schema.tables[table].fields}
+            blank = dict.fromkeys(self.schema.tables[table].fields)
             wanted.append((table, label, blank | self.values(table, given, pending)))
         fresh = {table: [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)
                          and row["id"] not in self.used.get(table, ())]
@@ -109,16 +109,24 @@ class Expected:
             guess = dict(names)
             if label and guess.setdefault(label, actual["id"]) != actual["id"]:
                 continue
-            if all(self.same(value, actual[name], guess) for name, value in row.items()):
+            types = self.types(table)
+            if all(self.same(value, actual[name], guess, types.get(name, "")) for name, value in row.items()):
                 rest = self.match(wanted[1:], fresh, guess, taken | {(table, actual["id"])})
                 if rest is not None:
                     return [(wanted[0], {"id": actual["id"], **{n: actual[n] for n in row if n != "id"}}), *rest]
         return None
 
-    def same(self, value, actual, names):
+    def types(self, table):
+        """The fields that hold floats. They're the only ones where 5 and 5.0 are the same."""
+        return {f.name: "float" for f in self.schema.tables[table].fields.values() if str(f.type) == "float"}
+
+    def same(self, value, actual, names, type=""):
         if isinstance(value, Label):
             return isinstance(actual, str) and names.setdefault(value.name, actual) == actual
-        return key("", value) == key("", actual)
+        if isinstance(value, dict) and isinstance(value.get("id"), Label):      # A reference that can name several tables.
+            return (isinstance(actual, dict) and set(actual) == set(value) and actual["table"] == value["table"]
+                    and self.same(value["id"], actual["id"], names))
+        return key(type, value) == key(type, actual)
 
     def check(self, actual):
         """Compares every row of every table."""
@@ -129,7 +137,7 @@ class Expected:
             if name not in self.tables:
                 raise Wrong(f"There's a table called {name} that shouldn't be there.")
         for name, rows in self.tables.items():
-            types = {f.name: str(f.type) for f in self.schema.tables[name].fields.values()}
+            types = self.types(name)
             seen = {}
             for row in actual[name]:
                 id = row.get("id") if isinstance(row, dict) else None
@@ -145,7 +153,7 @@ class Expected:
                     odd = ", ".join(sorted(set(seen[id]) ^ set(row)))
                     raise Wrong(f"The row {self.said(id)} of {name} has the wrong fields. Look at {odd}.")
                 for field, value in row.items():
-                    type = "float" if types.get(field) == "float" else ""
+                    type = types.get(field, "")
                     if key(type, value) != key(type, seen[id][field]):
                         raise Wrong(f"The row {self.said(id)} of {name} should have {field} = {self.show(value)}, and "
                                     f"it has {self.show(seen[id][field])}.")
@@ -158,7 +166,7 @@ class Expected:
 
 
 def plain(row):
-    return json.dumps({k: f"@{v.name}" if isinstance(v, Label) else v for k, v in row.items()}, ensure_ascii=False)
+    return json.dumps(row, ensure_ascii=False, default=lambda label: f"@{label.name}")
 
 
 def relabel(value, labels):
@@ -180,11 +188,11 @@ def check_reply(step, reply, expected, codes):
     """Compares one reply. Whether the data changed is looked at separately."""
     error = reply.get("error")
     if error is not None:
-        code = error.get("code") if isinstance(error, dict) else None
+        code = error["code"]
         if code == "not_built":
             raise NotBuilt
-        ours = codes.get(code, code) if isinstance(code, str) else None
-        said = f"{code}: {error.get('message', '')}" if isinstance(error, dict) else json.dumps(error)
+        ours = codes.get(code, code)
+        said = f"{code}: {error.get('message', '')}"
         if step.code is None:
             raise Wrong(f"It was refused with {said}")
         if ours != step.code:

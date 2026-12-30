@@ -1,0 +1,169 @@
+/// What happens when the storage fails, the structure changes, or a write is sent twice.
+namespace hemolith.run
+
+priv const FAILING_SETUP: str = "
+    create table Shop (name text unique, size int check (size < 100) optional);
+    create table Person (name text, shop references Shop optional inverse staff on delete set null);
+    insert into Shop set name = 'North', size = 3; insert into Shop set name = 'South';
+    insert into Person set name = 'Ann', shop = one(Shop where name = 'North')"
+
+/// It uses most of what the storage can do.
+priv const FAILING_REQUEST: str = "
+    insert into Shop set name = 'West', size = 5;
+    update Person set shop = one(Shop where name = 'West') where shop.name = 'North';
+    insert into Person set name = 'Bo', shop = one(Shop where name = 'South');
+    delete from Shop where name = 'South';
+    create table Late (n int);
+    insert into Late set n = 1;
+    select name, count(staff) as people, list(name from staff) as names from Shop order by name"
+
+priv fn send_watched(store: MemoryStore, watch: TablesWatch, text: str, limits: Limits, may: Need -> bool) -> Done needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits }
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        if changes_anything(request) { change_request(q, mut known, may)? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
+    }
+}
+
+priv const EVERY_OP: [TablesOp; 18] = [.Structure, .Scan, .Get, .Find, .NumberOf, .Range, .Links, .Targets, .Begin, .Earlier, .Insert, .Update, .Delete, .Restructure, .Finish, .KeepRefusal, .Settle, .Undo]
+
+test "whichever call to the storage fails, the request fails with that error and leaves nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let count = new_watch()
+        defer end_watch(move count)
+        {
+            let store = store_with(FAILING_SETUP)?
+            defer MemoryStore.release(move store)
+            let done = send_watched(store, count, FAILING_REQUEST, PLENTY, anything)?
+            assert if done.answer is .Some(a) { answer_text(a) } else { "" } == "name, people, names | 'North', 0, [] | 'West', 1, ['Ann']"
+        }
+        let failed: u64 = 0
+        for op in EVERY_OP {
+            if op is .Undo { continue }
+            for nth in 1..=calls_of(count, op) {
+                let store = store_with(FAILING_SETUP)?
+                defer MemoryStore.release(move store)
+                let before = saved_rows(store, ["Shop", "Person"])?
+                let watch = new_watch()
+                defer end_watch(move watch)
+                fail_change(watch, op, nth, .Failed(ReadError { code: "torn", at: 4 }))
+                match (try send_watched(store, watch, FAILING_REQUEST, PLENTY, anything)) {
+                    .Ok(_) => { dbg("$op $nth did nothing"); assert false },
+                    .Err(e) => assert e.code() == "torn",
+                }
+                assert saved_rows(store, ["Shop", "Person"])? == before
+                assert store.schema().table_named("Late") is .None
+                // Once it has begun, it's undone, and then it waits for what it read.
+                if calls_of(watch, .Begin) > 0 && !(op is .Begin) {
+                    let order = order_of(watch)
+                    assert order[order.len() - 2] is .Undo && order[order.len() - 1] is .Settle
+                }
+                failed += 1
+            }
+        }
+        assert failed > 20
+    }
+}
+
+test "nobody hears a refusal until what it was based on is saved" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let bad = "update Shop set size = 500 where true"
+        assert refused_code(try send_watched(store, watch, bad, PLENTY, anything)) == "check_failed"
+        assert calls_of(watch, .Settle) == 1
+        reset_watch(watch)
+        // If it can't be saved, the refusal might be about something that never happened.
+        fail_change(watch, .Settle, 1, .Failed(ReadError { code: "disk_full", at: 0 }))
+        assert refused_code(try send_watched(store, watch, bad, PLENTY, anything)) == "disk_full"
+    }
+}
+
+priv fn refused_code(result: Result<Done, Error>) -> str {
+    match result {
+        .Ok(done) => "changed ${done.changed}",
+        .Err(e) => e.code(),
+    }
+}
+
+test "a request is checked again if the structure changes, and gives up after five tries" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for nth in 1..=4u64 { fail_change(watch, .Begin, nth, .StructureChanged) }
+        assert refused_code(try send_watched(store, watch, "update Shop set size = 5 where true", PLENTY, anything)) == "changed 2"
+        // It asks for the structure each time, so it can't go on using an old one.
+        assert calls_of(watch, .Structure) == 5 && calls_of(watch, .Begin) == 5 && calls_of(watch, .Finish) == 1
+        reset_watch(watch)
+        for nth in 1..=9u64 { fail_change(watch, .Begin, nth, .StructureChanged) }
+        assert refused_code(try send_watched(store, watch, "update Shop set size = 6 where true", PLENTY, anything)) == "schema_changed"
+        assert calls_of(watch, .Begin) == 5 && calls_of(watch, .Update) == 0
+    }
+}
+
+/// Sends a write with an ID, and gives the reply as text.
+priv fn say_once(store: MemoryStore, watch: TablesWatch, key: WriteKey, text: str, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        match (try change_request_once(q, key, mut known, may) { result => std.bytes.of_str(refused_code(result)) }) {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+            .Err(e) => "nothing: ${e.code()}",
+        }
+    }
+}
+
+priv fn test_key(n: u64, says: u8) -> WriteKey { WriteKey { id: write_id(0, n), fingerprint: [says; 32] } }
+
+test "a write with an ID runs once, and every reply to it is kept" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let more = "update Shop set size = size + 1 where name = 'North'"
+        assert say_once(store, watch, test_key(1, 1), more, anything) == "changed 1"
+        assert say_once(store, watch, test_key(1, 1), more, anything) == "changed 1"
+        assert calls_of(watch, .Update) == 1
+        // Another write that has the same ID by mistake.
+        assert say_once(store, watch, test_key(1, 2), "delete from Person where true", anything) == "write_id_reused"
+        // Refusals are kept too, whoever makes them: the storage, the rules, the check or the permissions.
+        assert say_once(store, watch, test_key(2, 1), "insert into Shop set name = 'North'", anything) == "unique_clash"
+        assert say_once(store, watch, test_key(3, 1), "update Shop set size = 100 where true", anything) == "check_failed"
+        assert say_once(store, watch, test_key(4, 1), "update Shop set height = 1 where true", anything) == "unknown_field"
+        assert say_once(store, watch, test_key(5, 1), more, { need => need.action is .Read }) == "missing_permission"
+        assert say(store, "delete from Shop where name = 'North'; alter table Shop add column height int optional", Params.new(), anything).starts_with("changed 1")
+        // Every one of these would do something else by now.
+        assert say_once(store, watch, test_key(2, 1), "insert into Shop set name = 'North'", anything) == "unique_clash"
+        assert say_once(store, watch, test_key(3, 1), "update Shop set size = 100 where true", anything) == "check_failed"
+        assert say_once(store, watch, test_key(4, 1), "update Shop set height = 1 where true", anything) == "unknown_field"
+        assert say_once(store, watch, test_key(5, 1), more, anything) == "missing_permission"
+        assert say_once(store, watch, test_key(1, 1), more, anything) == "changed 1"
+        assert say_once(store, watch, WriteKey { id: std.Uuid.nil(), fingerprint: [0; 32] }, more, anything) == "bad_write_id"
+    }
+}
+
+test "a write with an ID says nothing if its reply couldn't be kept" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let torn = ChangeError.Failed(ReadError { code: "torn", at: 4 })
+        let key = WriteKey { id: write_id(0, 1), fingerprint: [1; 32] }
+        // A refusal first, then a write that works, then a repeat.
+        for (op, text) in [(TablesOp.KeepRefusal, "insert into Shop set name = 'North'"), (.Finish, "insert into Shop set name = 'East'"), (.Earlier, "insert into Shop set name = 'East'"), (.Insert, "insert into Shop set name = 'East'")] {
+            let store = store_with(FAILING_SETUP)?
+            defer MemoryStore.release(move store)
+            let watch = new_watch()
+            defer end_watch(move watch)
+            fail_change(watch, op, 1, torn)
+            assert say_once(store, watch, key, text, anything) == "nothing: torn"
+            // It isn't on record, so a repeat really does run.
+            let again = say_once(store, watch, key, text, anything)
+            assert again == if op is .KeepRefusal { "unique_clash" } else { "changed 1" }
+        }
+    }
+}

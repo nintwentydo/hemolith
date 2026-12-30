@@ -160,9 +160,8 @@ priv fn varies(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
 
 /// A table by name, or a refusal that suggests one.
 priv fn table_at(mut c: Checker, q: Asked, name: hemolith.query.Name) -> view hemolith.schema.Table from { q } fails { Stop } {
-    if q.schema.table_named(name.text) is .Some(t) { return t }
-    let names: Vec<str> = [t.name.clone() for t in q.schema.tables()]
-    fail refuse(mut c, .UnknownTable, name.span, "There's no table called '${name.text}'. ${suggest(name.text, names)}")
+    if seen_table_named(q, name.text) is .Some(t) { return t }
+    fail refuse(mut c, .UnknownTable, name.span, "There's no table called '${name.text}'. ${suggest(name.text, seen_tables(q))}")
 }
 
 priv fn statement_source(mut c: Checker, q: Asked, from: hemolith.query.Source) -> Source fails { Stop } {
@@ -193,8 +192,9 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
     let (.Some(start), .Some(end)) = (link_end(mut c, q, t.number, first), link_end(mut c, q, t.number, second)) else {
         fail refuse(mut c, .BadEnds, name.span, "${t.name} has an end that isn't a reference to one table.")
     }
+    if hides(q, start.table) || hides(q, end.table) { fail out_of_sight(mut c, q, name.span) }
     if start.table != end.table && !(ask is .Paths { steps: 1 }) {
-        fail refuse(mut c, .BadEnds, name.span, "A ${t.name} goes from a ${table_name(q.schema, start.table)} to a ${table_name(q.schema, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
+        fail refuse(mut c, .BadEnds, name.span, "A ${t.name} goes from a ${seen_name(q, start.table)} to a ${seen_name(q, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
     }
     need(mut c, .Read, t.number)
     need(mut c, .Read, start.table)

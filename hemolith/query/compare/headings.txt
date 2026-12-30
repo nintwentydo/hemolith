@@ -1,0 +1,800 @@
+select now, b.text from T	now	text
+select (- null) as a, $b / true or true - weight.order or $list + $table, (avg (desc.asc.order is null)) as _y, - c.one <= ('''' and '-- (no') from T	a	$b / true or true - weight.order or $list + $table	_y	- c.one <= ('''' and '-- (no')
+SELECT\r\na\r\n.\ntext -- it's (a; note\n.table is null\r\n,  a.text.table Is NULL  ,a .\ntext  .table is\r\nNULL  from  T	a\r\n.\ntext -- it's (a; note\n.table is null	a.text.table Is NULL	a .\ntext  .table is\r\nNULL
+\tselect (\n0)\tis -- it's (a; note\nnot\tnull\r\nAS -- it's (a; note\ntable,\tEXISTS  (b where\n500 )\n,\t( 'é ☃'  >=0\t)\r\n+\n(\r\nname -- it's (a; note\n+\r\n_y .asc.date ) , (\r\n'é ☃' >=  0\n)\r\n+  (\nname\n+\n_y.  asc . -- it's (a; note\ndate )\nfrom T	table	EXISTS  (b where\n500 )	( 'é ☃'  >=0\t)\r\n+\n(\r\nname -- it's (a; note\n+\r\n_y .asc.date )	(\r\n'é ☃' >=  0\n)\r\n+  (\nname\n+\n_y.  asc . -- it's (a; note\ndate )
+select 9223372036854775807 as Order, '-- (no', '' and (first) and Shipment.c, '-- (no' from T	!
+select ((count (distinct exists where limit order by true asc)) > ((0 and $on and '-- (no' and origin))) from T	((count (distinct exists where limit order by true asc)) > ((0 and $on and '-- (no' and origin)))
+select\r\nset\n,origin as count ,\n(  (\r\nnot NULL ) )\nfrom\r\nT	set	count	(  (\r\nnot NULL ) )
+\r\nSelect  _y\r\n. -- it's (a; note\ncost\r\n, -- it's (a; note\n_y.\tcost FROM  T	!
+ Select\nfalse -- it's (a; note\n, False\t,\ndesc\r\n, FALSE as\r\njson FROM\r\nT	false	False	desc	json
+ -- it's (a; note\nselect\nFalse\t*\r\n$sum ,\r\ndata\r\nfrom T	False\t*\r\n$sum	data
+select\r\norigin\n.  Order\t.\r\norigin\n,MAX( -- it's (a; note\n( -- it's (a; note\nnow\n.  limit\r\n)\t<=\n0 From\ta\t. group  order -- it's (a; note\nby\r\nfirst\t*  one -- it's (a; note\ndesc\r\n,\nnull\tis\tNot NULL -- it's (a; note\n)  as b\t, origin\t.  Order .origin\nfrom  T	!
+\nSELECT 9223372036854775807\t, Not -- it's (a; note\n(  data\n. name  . on)\t,\n9223372036854775807\t, (  end )- 'é ☃' As  one\r\nFrom T	!
+ select\t$type\n, -- it's (a; note\n$type from T	!
+\nSelect NULL from T	NULL
+select 7, 7, 500, 7 from T	!
+ -- it's (a; note\nselect\t(  COUNT  ( _y .x1\nwhere\t(\nnull\r\n)\r\nLimit 3\r\n)\t)<=  cost.  json +Shipment as end From T	end
+select not Order = 500 from T	not Order = 500
+SELECT\torigin ,\r\norigin\r\n, origin\nFROM\r\nT	!
+select type.json.json, - by, type.json.json as set, json.table.a < set from T	json	- by	set	json.table.a < set
+Select\n( -- it's (a; note\n-  9223372036854775807 ) -- it's (a; note\nas cost\t,\nCount\r\n( *From  list\t. by.\r\nby\r\nWhere -- it's (a; note\n(table\t.\r\n_y\t)\norder By asc DESC  limit\r\n0\n)\r\n,\r\n(  -\r\n9223372036854775807\t)\r\n,  Null  From T	cost	Count\r\n( *From  list\t. by.\r\nby\r\nWhere -- it's (a; note\n(table\t.\r\n_y\t)\norder By asc DESC  limit\r\n0\n)	(  -\r\n9223372036854775807\t)	Null
+\tSELECT\n'it''s' As -- it's (a; note\ndata\t,\tdesc.first , text ,max( DISTINCT One\t( on.x1 Where\r\nby )\r\n)\nFrom T	data	first	text	max( DISTINCT One\t( on.x1 Where\r\nby )\r\n)
+select (one (end as cost)) from T	(one (end as cost))
+  SELECT -- it's (a; note\n(  'a\nb'  ) -- it's (a; note\n, ( -- it's (a; note\n'a\nb'\n) -- it's (a; note\n,\navg ( -- it's (a; note\nfalse from\r\non\r\nORDER by\n$type -- it's (a; note\n, -- it's (a; note\nend\n.end asc LIMIT 3 offset $n ) ,\tAVG\n(false FROM on  order  BY\r\n$type\t,end.\nend ASC  limit 3\noffset $n)  from\nT	(  'a\nb'  )	( -- it's (a; note\n'a\nb'\n)	avg ( -- it's (a; note\nfalse from\r\non\r\nORDER by\n$type -- it's (a; note\n, -- it's (a; note\nend\n.end asc LIMIT 3 offset $n )	AVG\n(false FROM on  order  BY\r\n$type\t,end.\nend ASC  limit 3\noffset $n)
+\nselect  not\t(b\r\n) -- it's (a; note\n,\t$list  From T	not\t(b\r\n)	$list
+  select -- it's (a; note\ntable . Shipment, end . -- it's (a; note\njson\nAS  weight , $by -- it's (a; note\nFrom\tT	Shipment	weight	$by
+ -- it's (a; note\nselect a\tAs  Order\tFROM\tT	Order
+  SELECT c\t.\ta\t,  NOT\non -- it's (a; note\n. exists\r\n,not\non.\r\nexists ,\r\nc -- it's (a; note\n.\na from -- it's (a; note\nT	!
+\tselect List(\t($offset\r\n), -- it's (a; note\ncount.\r\nsum .exists,  $group  From\tShipment . now\r\nORDER\r\nBy\t0\tdesc Limit -- it's (a; note\n0  ) OR  (  weight .date\n) OR  (  $offset\nOR\tcount  . -- it's (a; note\ndata or $order OR _y)\r\n, $table From T	List(\t($offset\r\n), -- it's (a; note\ncount.\r\nsum .exists,  $group  From\tShipment . now\r\nORDER\r\nBy\t0\tdesc Limit -- it's (a; note\n0  ) OR  (  weight .date\n) OR  (  $offset\nOR\tcount  . -- it's (a; note\ndata or $order OR _y)	$table
+SELECT\n- -- it's (a; note\n(  $name+(\n$cost ) ),Order\t. first ,\r\nx1\r\n,\tOrder. first\r\nFrom T	!
+select $Shipment, not (c and true), $Shipment from T	!
+select sum (c.data.type from group.table where name order by false) / ('' and table.one and (cost.exists) and $set) from T	sum (c.data.type from group.table where name order by false) / ('' and table.one and (cost.exists) and $set)
+\r\nselect(\nEXISTS  (\r\nShipment .c\nWhere by)\n)\t> (\r\n500)\r\n,\tlimit , ( (( (\r\nby)  ) -- it's (a; note\n<true\n) -- it's (a; note\n>\n(\n( _y.end -- it's (a; note\n.asc )  +\r\n$date))from\r\nT	(\nEXISTS  (\r\nShipment .c\nWhere by)\n)\t> (\r\n500)	limit	( (( (\r\nby)  ) -- it's (a; note\n<true\n) -- it's (a; note\n>\n(\n( _y.end -- it's (a; note\n.asc )  +\r\n$date))
+Select'-- (no'\t,\n$name\n<=one From\r\nT	'-- (no'	$name\n<=one
+\tSelect\r\n( -- it's (a; note\n$type or True) and (\t'\\' And 'A'  )AND  'a\nb' -- it's (a; note\n!= -- it's (a; note\n2 and(\nShipment\t.\r\non\n.\r\na -- it's (a; note\n<=\n'A')  ,\r\n$origin  ,\tfirst.  asc. -- it's (a; note\nlist,  false\nFrom T	( -- it's (a; note\n$type or True) and (\t'\\' And 'A'  )AND  'a\nb' -- it's (a; note\n!= -- it's (a; note\n2 and(\nShipment\t.\r\non\n.\r\na -- it's (a; note\n<=\n'A')	$origin	list	false
+ select'it''s'\tfrom T	'it''s'
+ Select  list\r\nAS\r\na FROM T	a
+select type.c, type.c from T	!
+ Select one as set ,(x1. offset  )\r\nFROM\tT	set	(x1. offset  )
+\nSelect\n$date\n, -- it's (a; note\nCount\r\n(\ndistinct Shipment  /  true ) from -- it's (a; note\nT	$date	Count\r\n(\ndistinct Shipment  /  true )
+ -- it's (a; note\nSELECT date ,\ndate from -- it's (a; note\nT	!
+\r\nSELECT\n$group FROM T	$group
+\nselect limit . cost, Exists\n( first where\noffset -- it's (a; note\n)\r\n*name, -- it's (a; note\nAVG\r\n( DISTINCT -- it's (a; note\n'é ☃')\r\n,\nlimit  .\ncost -- it's (a; note\nas\nnow From  T	cost	Exists\n( first where\noffset -- it's (a; note\n)\r\n*name	AVG\r\n( DISTINCT -- it's (a; note\n'é ☃')	now
+select offset from T	offset
+ Select\r\n( $first\t) -- it's (a; note\n-'-- (no'\n=  - 'a\nb' ,\n- '-- (no' > SUM\r\n(\t( -- it's (a; note\n( -- it's (a; note\n$count\r\n)\r\n) FROM\r\nset\r\n.  json  limit $n)\n,\tmax\t(\r\n$one -- it's (a; note\nfrom -- it's (a; note\ngroup\nAs type order by\r\n'é ☃'\t) -- it's (a; note\nfrom\tT	( $first\t) -- it's (a; note\n-'-- (no'\n=  - 'a\nb'	- '-- (no' > SUM\r\n(\t( -- it's (a; note\n( -- it's (a; note\n$count\r\n)\r\n) FROM\r\nset\r\n.  json  limit $n)	max\t(\r\n$one -- it's (a; note\nfrom -- it's (a; note\ngroup\nAs type order by\r\n'é ☃'\t)
+select (not (false)) is not null, false from T	(not (false)) is not null	false
+\tselect'-- (no'  From\tT	'-- (no'
+  SELECT\nNot  desc , -- it's (a; note\nnot on -- it's (a; note\n, 500 As\r\nweight,\r\nset\n.\nend\r\nFrom\nT	Not  desc	not on	weight	end
+select - 9223372036854775807 <= false - cost, 500 * (null) * (false > name), - 9223372036854775807 <= false - cost from T	!
+select order.list, _y - type as list, (on and now.now.c), _y - type from T	!
+SELECT -- it's (a; note\n(\r\n7 -- it's (a; note\n)  , (\t7\n)\n,\t(\tCount\n(\r\n* ) ) from T	(\r\n7 -- it's (a; note\n)	(\t7\n)	(\tCount\n(\r\n* ) )
+select desc.sum.type as json, desc.sum.type from T	json	type
+\nselect $by ,'a\nb' From T	$by	'a\nb'
+\tselect\r\nb\tAS name,  10 -- it's (a; note\nAs desc  ,\n( -- it's (a; note\nFalse  is -- it's (a; note\nnot  Null )\n/\r\n(\t(\r\nFalse -- it's (a; note\nAnd (  group)) )From\nT	name	desc	( -- it's (a; note\nFalse  is -- it's (a; note\nnot  Null )\n/\r\n(\t(\r\nFalse -- it's (a; note\nAnd (  group)) )
+Select\r\nCount\n(table where c.type) AS group\r\n, true ,(\r\n''''\n)  From T	group	true	(\r\n''''\n)
+  Select  date  . cost\tas first\t, -- it's (a; note\nc\r\n.data . asc -- it's (a; note\n=(  offset\t> name\r\n)\n,500 from -- it's (a; note\nT	first	c\r\n.data . asc -- it's (a; note\n=(  offset\t> name\r\n)	500
+\tSelect\r\n2 From\tT	2
+\nselect text\r\n,\r\ntext FROM\r\nT	!
+\r\nselect\tfirst Is\tnot\tnull from T	first Is\tnot\tnull
+  select\tc . on\r\nas c\n,\t'a\nb' +true -- it's (a; note\n, offset\t.count  ,  min\r\n( -- it's (a; note\n$exists\n)from T	c	'a\nb' +true	count	min\r\n( -- it's (a; note\n$exists\n)
+select 'a\nb'  , 'a\nb'  FROM  T	!
+select ((((type)) + count)) as b, '-- (no', (name) from T	b	'-- (no'	(name)
+ select 0 , Avg(  Distinct desc .Order+\t( -- it's (a; note\nb . json -- it's (a; note\n)\tfrom exists. table\r\nWHERE -- it's (a; note\n- -- it's (a; note\nasc\tLIMIT 3 -- it's (a; note\n)  ,\nAvg\t(\tdistinct desc .\nOrder+(\tb -- it's (a; note\n.json -- it's (a; note\n) from -- it's (a; note\nexists\n.\r\ntable\nwhere-  asc LIMIT 3\t) -- it's (a; note\nFROM T	0	Avg(  Distinct desc .Order+\t( -- it's (a; note\nb . json -- it's (a; note\n)\tfrom exists. table\r\nWHERE -- it's (a; note\n- -- it's (a; note\nasc\tLIMIT 3 -- it's (a; note\n)	Avg\t(\tdistinct desc .\nOrder+(\tb -- it's (a; note\n.json -- it's (a; note\n) from -- it's (a; note\nexists\n.\r\ntable\nwhere-  asc LIMIT 3\t)
+select\t'\\', 'it''s'OR -- it's (a; note\nby\r\n.\r\ndesc ,( Null\r\nOR -- it's (a; note\n( $c)\t)\tOr  Not -- it's (a; note\n10\n,cost. -- it's (a; note\nb\t. type From\r\nT	'\\'	'it''s'OR -- it's (a; note\nby\r\n.\r\ndesc	( Null\r\nOR -- it's (a; note\n( $c)\t)\tOr  Not -- it's (a; note\n10	type
+select 2 >= $sum, name from T	2 >= $sum	name
+\nSELECT\tShipment\t.  offset, Shipment -- it's (a; note\n.\r\noffset\n,\tExists\t(  end as exists\n)\tFROM T	!
+\r\nselect Shipment.\nlimit . exists , -- it's (a; note\nNull\r\n,\tNULL -- it's (a; note\nFROM\nT	exists	Null	NULL
+select null from  T	null
+ -- it's (a; note\nselect(\tNot'\\')>=\r\n(\ttext\n. weight Or set\r\nOR\t'A' -- it's (a; note\nor  (  500)\t) As\ntype ,\tFalse\r\nfrom T	type	False
+select  $c\t<= $first\n,$c<=\t$first , 1\r\n, -- it's (a; note\n$c <=\n$first\r\nAs weight\r\nFROM T	$c\t<= $first	$c<=\t$first	1	weight
+select false from T	false
+\r\nselect\nnot -- it's (a; note\ndate.\tsum  from T	not -- it's (a; note\ndate.\tsum
+select count (*), exists.on.Order, json from T	count (*)	Order	json
+\tselect\r\nFALSE\n,  list(\r\nCOUNT  (  All  weight  from  type\n. json  .\tlimit -- it's (a; note\nAs end Where $set\norder\r\nby  date\tdesc)\n,list\n(\ndistinct\r\noffset\t. name\r\n.data\nfrom group As a ORDER  By $asc desc -- it's (a; note\n)\t,\r\nname\tand  exists\t.on\nand\t( -- it's (a; note\n$b )\nand\toffset from\r\ndesc -- it's (a; note\n.a\tAs x1 ORDER BY  (7 ) -- it's (a; note\nOR\t$now DESC  ) -- it's (a; note\nas table\r\nFROM T	FALSE	table
+select $desc, $desc from T	!
+select\ttext\t. json . b, -- it's (a; note\ntext\r\n.\r\njson\n.  b\r\nfrom  T	!
+\nSELECT\t$first\n, $end  >  (  b -- it's (a; note\n) ,\n'-- (no' ,Null  from T	$first	$end  >  (  b -- it's (a; note\n)	'-- (no'	Null
+select 9223372036854775807, max (distinct avg (distinct null) from _y.list.by order by 10) as weight, not 9223372036854775807, group.count as a from T	9223372036854775807	weight	not 9223372036854775807	a
+ SELECT -- it's (a; note\nx1\t, list\r\n(asc\tFrom\nnow . -- it's (a; note\norder\nOrder by $x1\n) -- it's (a; note\n, -- it's (a; note\nlist\n(\nasc -- it's (a; note\nfrom now\r\n. -- it's (a; note\norder ORDER by  $x1) from\tT	x1	list\r\n(asc\tFrom\nnow . -- it's (a; note\norder\nOrder by $x1\n)	list\n(\nasc -- it's (a; note\nfrom now\r\n. -- it's (a; note\norder ORDER by  $x1)
+select ($cost is null), cost.text + null <= ((true) > $data) from T	($cost is null)	cost.text + null <= ((true) > $data)
+ SELECT\r\nnull\t, text -- it's (a; note\n. origin as text  FROM -- it's (a; note\nT	null	text
+select a, a from T	!
+ SELECT\nFALSE,$group\tIs NOT NULL\nFROM T	FALSE	$group\tIs NOT NULL
+SELECT order. sum\t.\nset -- it's (a; note\nAS json From  T	json
+select -- it's (a; note\n(\tdata\t.  date )\t,\tcount\n, -- it's (a; note\n(\ndata  . -- it's (a; note\ndate )  ,Shipment  . Order- -- it's (a; note\n'\\'from T	(\tdata\t.  date )	count	(\ndata  . -- it's (a; note\ndate )	Shipment  . Order- -- it's (a; note\n'\\'
+\nSELECT\r\nFalse, $limit\t*\n(\r\noffset -- it's (a; note\n<FALSE -- it's (a; note\n)\n,weight .  on\t, 7  as\r\ndate from  T	False	$limit\t*\n(\r\noffset -- it's (a; note\n<FALSE -- it's (a; note\n)	on	date
+ select -- it's (a; note\nShipment\n.\r\norder  .\ttype\tfrom T	type
+select 'é ☃' is not\r\nnull  , $json\nFROM T	'é ☃' is not\r\nnull	$json
+  Select\t'A' -- it's (a; note\n<FALSE from\tT	'A' -- it's (a; note\n<FALSE
+  select  a -- it's (a; note\n. -- it's (a; note\ncount\r\n.\r\nexists -- it's (a; note\nfrom\tT	exists
+\tselect\ttype From T	type
+ SELECT -- it's (a; note\nexists -- it's (a; note\n,  ''\t,  exists  , -- it's (a; note\n((\nnot -- it's (a; note\ntable  )\r\n) < MIN (  all (\t1)\t) From T	!
+select text.offset from T	offset
+select\n$data\n,  ($x1  )From\nT	$data	($x1  )
+Select\r\nend\t._y.first\t,text -- it's (a; note\n, (TRUE\t)\r\nFrom\nT	first	text	(TRUE\t)
+select exists.date, one (data as on) as by from T	date	by
+ Select null , NULL , 10 from -- it's (a; note\nT	null	NULL	10
+select 10, not ('''' or group.text.c or Order.type or 7) from T	10	not ('''' or group.text.c or Order.type or 7)
+\nSELECT false\t,\nfalse,\tname -- it's (a; note\n,\r\nFALSE as data\tfrom T	!
+\nselect false  ,first .  one -- it's (a; note\n. -- it's (a; note\nx1 as _y FROM T	false	_y
+  select (  sum\r\n.weight  )\r\n,origin -- it's (a; note\nfrom\tT	(  sum\r\n.weight  )	origin
+ -- it's (a; note\nSelect TRUE -- it's (a; note\nfrom\r\nT	TRUE
+ -- it's (a; note\nSelect -- it's (a; note\ngroup\n.by  as Shipment\r\n,$c From\nT	Shipment	$c
+ Select  FALSE FROM T	FALSE
+\nSelect false\r\n- -- it's (a; note\nx1\n,  (\non\n.\ncost)\tfrom  T	false\r\n- -- it's (a; note\nx1	(\non\n.\ncost)
+\tselect $table\tAS -- it's (a; note\nset,\r\n-\t(\t'-- (no'  is  not\nNULL\r\n), (\r\ncount- order\n.sum )  >\tc\r\n. sum\r\nfrom -- it's (a; note\nT	set	-\t(\t'-- (no'  is  not\nNULL\r\n)	(\r\ncount- order\n.sum )  >\tc\r\n. sum
+select list (10, name.json, $origin from by.exists order by c.name desc, $one desc) >= (2 is null) as exists from T	exists
+ -- it's (a; note\nselect 'A' is\nNull -- it's (a; note\nAND  exists.\tx1. offset\nis  Not  null\t,\n(\nFalse  +now\n)*  2 as  text,  (FALSE\t+ -- it's (a; note\nnow  )\r\n*  2 AS -- it's (a; note\njson from\tT	'A' is\nNull -- it's (a; note\nAND  exists.\tx1. offset\nis  Not  null	text	json
+ SELECT true -- it's (a; note\nAS -- it's (a; note\nx1 -- it's (a; note\n, -- it's (a; note\nTRUE\r\n,'A' -- it's (a; note\n,  (\r\ndata. name Is\tnot\tnull\r\n) is\r\nnot null\nfrom T	x1	TRUE	'A'	(\r\ndata. name Is\tnot\tnull\r\n) is\r\nnot null
+  select 9223372036854775807 = false or 10 -- it's (a; note\nis\nNot\tNull\tor x1\t=  ($c\r\n)OR\r\n( list\t) AS\r\ndesc -- it's (a; note\n,\r\n9223372036854775807\n=FALSE\nor\t10\nIs\r\nNot -- it's (a; note\nNull\r\nOr x1= -- it's (a; note\n(\n$c )or\n(list )As Order , -- it's (a; note\n9223372036854775807=  false\nOr 10 is -- it's (a; note\nNOT  Null or  x1 -- it's (a; note\n= ( $c )  or(  list )  From T	desc	Order	9223372036854775807=  false\nOr 10 is -- it's (a; note\nNOT  Null or  x1 -- it's (a; note\n= ( $c )  or(  list )
+select true or false, date, true or false, true or false as sum from T	!
+ Select 'it''s'\nFrom T	'it''s'
+\nselect -((Order  . json)  ) -- it's (a; note\n, -- it's (a; note\n-\n(( Order .\njson)\n) ,\n- ( -- it's (a; note\n(\tOrder -- it's (a; note\n.\njson) ) ,- ((  Order\r\n.\njson)) FROM\r\nT	-((Order  . json)  )	-\n(( Order .\njson)\n)	- ( -- it's (a; note\n(\tOrder -- it's (a; note\n.\njson) )	- ((  Order\r\n.\njson))
+ -- it's (a; note\nselect -- it's (a; note\none -- it's (a; note\n(\r\nasc  as  Order )  ,( TRUE\n)\n/ exists.\tdesc ,\tc .\r\ndesc\tor $Order From\tT	one -- it's (a; note\n(\r\nasc  as  Order )	( TRUE\n)\n/ exists.\tdesc	c .\r\ndesc\tor $Order
+Select -- it's (a; note\n$origin and\ncount\t(\n*\n)  , (\t'\\' ) ,\t('\\' ) as\nShipment from T	$origin and\ncount\t(\n*\n)	(\t'\\' )	Shipment
+\nSelect\n'é ☃',\tcount\r\n(\nTRUE\r\n)\t*  (\r\n'''' -- it's (a; note\nIS not\r\nnull  )  ,\tfalse\r\n, (  max(\tFalse\r\n)  ) -- it's (a; note\nFROM T	'é ☃'	count\r\n(\nTRUE\r\n)\t*  (\r\n'''' -- it's (a; note\nIS not\r\nnull  )	false	(  max(\tFalse\r\n)  )
+select $group, set, $group, set as cost from T	!
+ select -- it's (a; note\n( -- it's (a; note\n2\n= (\r\n7) )  <=\r\n$weight+ -- it's (a; note\nNull as\norigin\t, -- it's (a; note\n9223372036854775807 -- it's (a; note\nFROM\nT	origin	9223372036854775807
+\nSELECT\toffset\n, offset, -- it's (a; note\n'it''s' , 'it''s'From T	!
+select (500 != group.asc) as limit from T	limit
+ select ''''  , x1\t.  now\nas -- it's (a; note\ntype\t, x1 -- it's (a; note\n.\r\nnow FROM T	''''	type	now
+select 0, cost is null and count (distinct $first) and true and (not name) from T	0	cost is null and count (distinct $first) and true and (not name)
+select ( (\n1 )\tIs NOT\nNull )\n<=(\tfalse\tor\r\n'a\nb' -- it's (a; note\nor set)\tfrom T	( (\n1 )\tIs NOT\nNull )\n<=(\tfalse\tor\r\n'a\nb' -- it's (a; note\nor set)
+  select 9223372036854775807  as\r\na ,  'a\nb' -- it's (a; note\n, 9223372036854775807\r\n, ( not\t10\n)\n-\ta\tas b -- it's (a; note\nfrom T	a	'a\nb'	9223372036854775807	b
+ -- it's (a; note\nselect -- it's (a; note\nexists .sum\t.\ton ,\r\nFALSE\t, sum From T	on	FALSE	sum
+select cost <= (Order), (null), first / data, (null) as sum from T	cost <= (Order)	(null)	first / data	sum
+  Select\r\nCOUNT\n(ALL sum\t) , -- it's (a; note\n(\non  . date)  ,  (\r\n$name)  != -- it's (a; note\n10 As one from\r\nT	COUNT\n(ALL sum\t)	(\non  . date)	one
+\tselect\t'-- (no' , group\n. sum . -- it's (a; note\norder\nAnd name\nOR\n(c\t. count) -Order  OR\n$set or 1 , first\n. offset -- it's (a; note\nfrom T	'-- (no'	group\n. sum . -- it's (a; note\norder\nAnd name\nOR\n(c\t. count) -Order  OR\n$set or 1	offset
+select (order.sum), (order.sum), (order.sum) as name, - (('a\nb' / '')) from T	!
+  select\r\nsum -- it's (a; note\n(\nall 9223372036854775807  -\r\n$x1  ) ,\nsum(\r\nall 9223372036854775807 -$x1\r\n)from T	sum -- it's (a; note\n(\nall 9223372036854775807  -\r\n$x1  )	sum(\r\nall 9223372036854775807 -$x1\r\n)
+Select\r\n$json ,\r\n(  (type  )),\n'-- (no'  From -- it's (a; note\nT	$json	(  (type  ))	'-- (no'
+SELECT\tAVG( null -- it's (a; note\n*\ndesc -- it's (a; note\n)\t,'\\'\r\n, -- it's (a; note\n500\tas date  From T	AVG( null -- it's (a; note\n*\ndesc -- it's (a; note\n)	'\\'	date
+select cost.type.a, $limit from T	a	$limit
+select (_y is not null) >= (not (exists.count)), true + null and exists (text as x1) and name.Shipment is null as on from T	(_y is not null) >= (not (exists.count))	on
+ -- it's (a; note\nSelect  - -- it's (a; note\n($_y Or  500\nor 0\n) , - ($_y or 500\nOR -- it's (a; note\n0 -- it's (a; note\n),\t(\r\n( True\r\n) )\tas\r\norder\t,\r\ncount(\r\nc\n.\tasc\r\nWhere - (\t_y .one) OFFSET\n0 -- it's (a; note\n)\r\nFrom T	- -- it's (a; note\n($_y Or  500\nor 0\n)	- ($_y or 500\nOR -- it's (a; note\n0 -- it's (a; note\n)	order	count(\r\nc\n.\tasc\r\nWhere - (\t_y .one) OFFSET\n0 -- it's (a; note\n)
+\nSelect  table  , (\nOrder\r\n)\n,-\ttype .\nnow\nfrom T	table	(\nOrder\r\n)	-\ttype .\nnow
+Select\r\n(  ( -- it's (a; note\n'\\' ) OR( ((\t500 ) ) )  )from T	(  ( -- it's (a; note\n'\\' ) OR( ((\t500 ) ) )  )
+Select type\n.group\t. -- it's (a; note\ntext from T	text
+select Order.count + - false, Order.count + - false, Order.count + - false from T	!
+\nSELECT  false from\r\nT	false
+\nselect -- it's (a; note\n$Order- '\\'From -- it's (a; note\nT	$Order- '\\'
+ -- it's (a; note\nSelect\r\nnot not\nweight  .\tgroup , text  .  b\r\n.\ngroup,\tNOT\r\n0 -- it's (a; note\nAs -- it's (a; note\ncost , not -- it's (a; note\nNot weight.group\tFrom  T	not not\nweight  .\tgroup	group	cost	not -- it's (a; note\nNot weight.group
+select ((($on or '' or text.date or _y))) and true, false - (list > c) from T	((($on or '' or text.date or _y))) and true	false - (list > c)
+\r\nselect(\tend .  order\r\n)\r\n, ( 7)\n>type -- it's (a; note\n,  (7) >type\n, true / on from\r\nT	(\tend .  order\r\n)	( 7)\n>type	(7) >type	true / on
+\tSELECT -- it's (a; note\nExists -- it's (a; note\n(\ncount .\tjson\r\nwhere\ndata  )is Null From\tT	Exists -- it's (a; note\n(\ncount .\tjson\r\nwhere\ndata  )is Null
+\tselect  cost\t.  _y\r\n, ( desc\r\n) ,$desc\tas text , -- it's (a; note\n''from\tT	_y	( desc\r\n)	text	''
+  select not $sum\t,\t(\r\n$Shipment=\t0\n)\r\n* ( -- it's (a; note\n(\r\nNot\tsum  ) -- it's (a; note\n) From T	not $sum	(\r\n$Shipment=\t0\n)\r\n* ( -- it's (a; note\n(\r\nNot\tsum  ) -- it's (a; note\n)
+select a, one from T	a	one
+\r\nselect _y\t.\nlimit from T	limit
+ -- it's (a; note\nSELECT  b as\tc\t, -- it's (a; note\nb ,\t( -- it's (a; note\noffset\t. now\r\nOr(\r\n'\\'\t) Or exists( cost\nAs\non  where 'a\nb'\n)  )  from\tT	c	b	( -- it's (a; note\noffset\t. now\r\nOr(\r\n'\\'\t) Or exists( cost\nAs\non  where 'a\nb'\n)  )
+select origin .\na.\tend\nor\tby  . text  ,  origin  .\na . end\tor by\n.  text\n,\r\noffset\n.c\r\n.asc,\t500\r\nFROM\nT	origin .\na.\tend\nor\tby  . text	origin  .\na . end\tor by\n.  text	asc	500
+\r\nSELECT  NOT -- it's (a; note\nTrue, -- it's (a; note\n$offset From T	NOT -- it's (a; note\nTrue	$offset
+select ($name), weight.Order.now, ($name) as Shipment from T	($name)	now	Shipment
+SELECT -- it's (a; note\n0 As one -- it's (a; note\n, 0\t,  Order.desc\r\n.Order , Order  .\r\ndesc.  Order from T	!
+ -- it's (a; note\nselect\ntrue\r\nAS\torigin -- it's (a; note\n,\nNull\t,'',$by\nfrom T	origin	Null	''	$by
+\tSelect'é ☃'\tfrom  T	'é ☃'
+\tselect  order\t, - -- it's (a; note\n(( null )is\tnull -- it's (a; note\n) -- it's (a; note\n,\norder as\ttype\tfrom\nT	order	- -- it's (a; note\n(( null )is\tnull -- it's (a; note\n)	type
+\r\nselect'a\nb' ,\n'a\nb',\tset  . by  from T	!
+\nSelect -- it's (a; note\nTrue\r\nAS\none ,\r\ntrue  ,\r\nset -- it's (a; note\nas\ntext From T	one	true	text
+ Select\t1 OR\n''  from  T	1 OR\n''
+select (c.end) as name, (1 and (1)) is not null, (c.end) from T	name	(1 and (1)) is not null	(c.end)
+select true, $list > _y.origin, json.asc, $list > _y.origin as sum from T	true	$list > _y.origin	asc	sum
+Select\r\n(desc\r\n) = -- it's (a; note\n$end from\r\nT	(desc\r\n) = -- it's (a; note\n$end
+\tselect c\nFrom\nT	c
+ SELECT ( null\t),\nlimit\r\n.\r\nOrder .name  from T	( null\t)	name
+SELECT(\r\ntable . -- it's (a; note\ndate >= -- it's (a; note\n'\\'\n)+ (((\t'é ☃'  IS\nnull )) ), x1\n.\ttype  . table > '\\'\t,\r\n( table . date -- it's (a; note\n>= '\\'  )\n+ (\n(\r\n(  'é ☃' is  null) ) ),\tShipment.\n_y -- it's (a; note\n+ 'a\nb' As list FROM T	(\r\ntable . -- it's (a; note\ndate >= -- it's (a; note\n'\\'\n)+ (((\t'é ☃'  IS\nnull )) )	x1\n.\ttype  . table > '\\'	( table . date -- it's (a; note\n>= '\\'  )\n+ (\n(\r\n(  'é ☃' is  null) ) )	list
+ select '\\'\n=\r\n$exists , (c\n) ,\r\n$cost -- it's (a; note\nFrom T	'\\'\n=\r\n$exists	(c\n)	$cost
+\tSelect set .on\t,\r\nset\r\n.on AS set ,\r\n$name\t,  (\none)\tfrom T	on	set	$name	(\none)
+ -- it's (a; note\nselect\nend  .  c -- it's (a; note\n, 10\r\nAS now , end.\tc as  sum,  10 from\nT	c	now	sum	10
+  Select\tname -- it's (a; note\n. -- it's (a; note\ntype\tAs Shipment\nFrom T	Shipment
+SELECT\r\ntrue -- it's (a; note\nas\r\ntext -- it's (a; note\nfrom  T	text
+select '-- (no', (json.weight or 'it''s' or now or (weight._y.now)) or $_y / first, 'it''s', 'a\nb' from T	'-- (no'	(json.weight or 'it''s' or now or (weight._y.now)) or $_y / first	'it''s'	'a\nb'
+select\t7 , TRUE -- it's (a; note\nfrom  T	7	TRUE
+select - count.sum - (- null), 2, text.data.group from T	- count.sum - (- null)	2	group
+ Select NULL -- it's (a; note\n,\nNull  ,\ngroup\r\n.one\r\n.count as list from T	NULL	Null	list
+ -- it's (a; note\nSelect\ttext -- it's (a; note\nor\n( -- it's (a; note\n'-- (no'\n), -- it's (a; note\ndesc -- it's (a; note\nAs -- it's (a; note\nsum  ,text Or(  '-- (no' ) -- it's (a; note\n, desc FROM\r\nT	text -- it's (a; note\nor\n( -- it's (a; note\n'-- (no'\n)	sum	text Or(  '-- (no' )	desc
+select exists (exists as date), 'A', 2 from T	exists (exists as date)	'A'	2
+select 7, type.name, 7 from T	!
+select count (*) as table from T	table
+Select\nnot\r\n'it''s' as a -- it's (a; note\n, -- it's (a; note\n'-- (no' from  T	a	'-- (no'
+select count (distinct group.order where $first = $one order by '-- (no' - exists.weight asc offset 3) from T	count (distinct group.order where $first = $one order by '-- (no' - exists.weight asc offset 3)
+\nSelect\tone as  weight\n, one, 0\n,\t0\r\nFROM\nT	!
+ -- it's (a; note\nselect'-- (no' -- it's (a; note\nas\norigin\t, (\n$b ) ,\t'-- (no' FROM\r\nT	origin	(\n$b )	'-- (no'
+select\tsum\n. -- it's (a; note\nx1 Is null from -- it's (a; note\nT	sum\n. -- it's (a; note\nx1 Is null
+Select\n(''\n)/ (\n2\r\nor -- it's (a; note\nFALSE\tor\n(\nasc. c )\n) -- it's (a; note\n, -- it's (a; note\ndata\r\n. on.\nby\tfrom T	(''\n)/ (\n2\r\nor -- it's (a; note\nFALSE\tor\n(\nasc. c )\n)	by
+select ((group.type)) < (offset.count), ((group.type)) < (offset.count), data.list, 1 from T	!
+\tselect\t'\\'*_y. data -- it's (a; note\n,\t'\\'  * _y . -- it's (a; note\ndata , (\r\nNULL\t- -- it's (a; note\n$name  )\r\nfrom T	'\\'*_y. data	'\\'  * _y . -- it's (a; note\ndata	(\r\nNULL\t- -- it's (a; note\n$name  )
+select\n$x1\r\nFrom T	$x1
+ SELECT false or  $order -- it's (a; note\n,table  from\nT	false or  $order	table
+\tselect\tgroup\n,\torder =  1 ,  false\tis -- it's (a; note\nnull\tfrom T	group	order =  1	false\tis -- it's (a; note\nnull
+select exists (limit.offset where false), (0 or (count)) + (limit is null), $offset as end, - $set from T	exists (limit.offset where false)	(0 or (count)) + (limit is null)	end	- $set
+select (set.group or '\\' or on.set.end), exists from T	(set.group or '\\' or on.set.end)	exists
+\tSELECT -- it's (a; note\nOrder\t.\tset, True\r\n, table .on\nAs exists ,\tdata\n.\nweight\r\nfrom T	set	True	exists	weight
+\nselect -- it's (a; note\nnot name\n. origin  . group -- it's (a; note\n,not name  .\r\norigin  .group FROM -- it's (a; note\nT	not name\n. origin  . group	not name  .\r\norigin  .group
+select (9223372036854775807), 2 from T	(9223372036854775807)	2
+  select on,  $limit\nAs\r\nlimit\n, on\r\n, -- it's (a; note\n2\nfrom T	!
+  Select'it''s' -- it's (a; note\n, -- it's (a; note\nc -- it's (a; note\n.\r\nasc\t. by\n, Not desc -- it's (a; note\n.\r\ndesc\r\nOR( set)OR -- it's (a; note\n$text\nor 1-\r\noffset FROM T	'it''s'	by	Not desc -- it's (a; note\n.\r\ndesc\r\nOR( set)OR -- it's (a; note\n$text\nor 1-\r\noffset
+ SELECT\tcount\t, end\n.now\r\n. -- it's (a; note\nShipment  , -- it's (a; note\ncount FROM\nT	!
+select 2, 2, Order as Order, 2 from T	!
+Select ($Order)\r\n,$weight OR\t'A'\r\nfrom  T	($Order)	$weight OR\t'A'
+select group.group, group.group as one from T	group	one
+ -- it's (a; note\nSELECT\r\noffset\n,\n'a\nb'\tAs x1 -- it's (a; note\nFROM -- it's (a; note\nT	offset	x1
+  SELECT  (\ngroup\t) AS order -- it's (a; note\n, (\ngroup\r\n) ,\r\n'A', -- it's (a; note\nNot\njson FROM\r\nT	order	(\ngroup\r\n)	'A'	Not\njson
+\tSelect\n$x1,\ngroup . limit .\tlimit From\r\nT	$x1	limit
+select (false) from T	(false)
+\nselect -- it's (a; note\n$a -- it's (a; note\nFrom -- it's (a; note\nT	$a
+\nselect\nname\t,b . x1 . order -- it's (a; note\n- 9223372036854775807\r\n= $first -- it's (a; note\n,  b -- it's (a; note\n. x1\t.order-9223372036854775807 =$first ,\nname FROM\tT	!
+select (false), first.b.by as offset, (false), true as Shipment from T	!
+ select\r\n'it''s' from  T	'it''s'
+ -- it's (a; note\nselect -- it's (a; note\nfalse ,\r\n$order\r\n,\t'it''s'\t,false from T	!
+select 7 + true, b.count.x1, group.end or true from T	7 + true	x1	group.end or true
+ Select Shipment\n. -- it's (a; note\non ,  'A' , $x1 -- it's (a; note\nFrom T	on	'A'	$x1
+select(( data -- it's (a; note\n.\norder\t.type -- it's (a; note\n)) -- it's (a; note\n,  ( (\tdata .\torder .\ntype\t)) -- it's (a; note\n,\t( FALSE>=$group  ), (\t( data\r\n. order.type  ))\r\nfrom T	(( data -- it's (a; note\n.\norder\t.type -- it's (a; note\n))	( (\tdata .\torder .\ntype\t))	( FALSE>=$group  )	(\t( data\r\n. order.type  ))
+select c.count.offset as count, json from T	count	json
+ select desc . limit -- it's (a; note\n, a or '''' OR\nfalse OR _y as first ,desc  . limit from -- it's (a; note\nT	!
+ -- it's (a; note\nSELECT\r\n((\r\norigin\r\n) )  from\r\nT	((\r\norigin\r\n) )
+\r\nselect\nexists .\ntype ,\t( Null\t)\n,\n(  NULL )\n,'é ☃' FROM T	type	( Null\t)	(  NULL )	'é ☃'
+ -- it's (a; note\nSELECT\t'\\',\r\nnow\n. -- it's (a; note\nset\t._y OR\na -- it's (a; note\n.  json.\ttext -- it's (a; note\nOR\ton -- it's (a; note\n. x1 .\nOrder\tas origin\r\n,\ncost from\r\nT	'\\'	origin	cost
+ Select\n( $limit)FROM T	( $limit)
+ select  $type\r\nFROM T	$type
+ -- it's (a; note\nselect( $set\nIS null ) -- it's (a; note\nas limit -- it's (a; note\n,  ( $set  IS Null  )\n, -- it's (a; note\ncount -- it's (a; note\n( -- it's (a; note\nweight\nwhere -- it's (a; note\n$type -- it's (a; note\n<=\nlist.\na order by  (\t500\t/\n7  )ASC\t, name. -- it's (a; note\nx1 is NOT NULL -- it's (a; note\ndesc\n) -- it's (a; note\n,\ttrue  as  data\nfrom T	limit	( $set  IS Null  )	count -- it's (a; note\n( -- it's (a; note\nweight\nwhere -- it's (a; note\n$type -- it's (a; note\n<=\nlist.\na order by  (\t500\t/\n7  )ASC\t, name. -- it's (a; note\nx1 is NOT NULL -- it's (a; note\ndesc\n)	data
+ -- it's (a; note\nSELECT  $now\t*  $date-\r\n(\r\n( ( text\r\n) -- it's (a; note\n)  -on\t.\r\noffset)\n,\nmin(\tall False -- it's (a; note\n)\r\n,\nexists\t( end\r\n.\nc)AS text from T	$now\t*  $date-\r\n(\r\n( ( text\r\n) -- it's (a; note\n)  -on\t.\r\noffset)	min(\tall False -- it's (a; note\n)	text
+ -- it's (a; note\nselect 'é ☃' -- it's (a; note\nAS\r\ntext -- it's (a; note\nFrom -- it's (a; note\nT	text
+  select on  . Order  ,\non  .\nOrder  as\r\non ,\ton .\tOrder , (\tc\nor False\t)\r\nor -- it's (a; note\n( ( -- it's (a; note\n('é ☃' )  )  )\n<=\n''\r\nor One  ( asc\tWHERE\r\n$count -- it's (a; note\n)\r\nFROM T	!
+ select\tfalse -- it's (a; note\n,\r\nnull from T	false	null
+ -- it's (a; note\nSelect  c, -- it's (a; note\nOrder  .\nsum\r\n. c\t,Order  . sum\t.  c, Order .  sum\t.\nc from -- it's (a; note\nT	!
+\r\nSelect -- it's (a; note\n(\tcount .name. weight),\nFalse as -- it's (a; note\norder,\t( -- it's (a; note\n0  OR 0 ) -- it's (a; note\n= ( -- it's (a; note\n'' OR 7 or text)\r\nFrom T	(\tcount .name. weight)	order	( -- it's (a; note\n0  OR 0 ) -- it's (a; note\n= ( -- it's (a; note\n'' OR 7 or text)
+\tselect 2/ (\n'''' OR\ndata -- it's (a; note\n. c\r\n. cost or  (\ttype\t.  data . list  ) OR 2),\n2\r\n/ (''''\nOr  data. c  .\tcost OR (  type . data . list -- it's (a; note\n)\nOr 2\n)As\nset\nfrom -- it's (a; note\nT	2/ (\n'''' OR\ndata -- it's (a; note\n. c\r\n. cost or  (\ttype\t.  data . list  ) OR 2)	set
+ -- it's (a; note\nselect\ncost\r\n>\tdate .  count\t. -- it's (a; note\nx1 from T	cost\r\n>\tdate .  count\t. -- it's (a; note\nx1
+\tselect\r\nnow, now\n, order . order From T	!
+ -- it's (a; note\nselect\r\n-  2\t,\n'é ☃'-\n'a\nb'  , $set,2  from T	-  2	'é ☃'-\n'a\nb'	$set	2
+select '' is not null from T	'' is not null
+select null, ((by)) from T	null	((by))
+ SELECT'-- (no'\n, False  >( -- it's (a; note\n((\ttext)\n)\r\n>  9223372036854775807\t)\tAS\r\ndesc  ,\tfalse >( ((text)\n) >  9223372036854775807\t) -- it's (a; note\n,\nfalse>((\n(\r\ntext\n)) >\t9223372036854775807 )  from\tT	'-- (no'	desc	false >( ((text)\n) >  9223372036854775807\t)	false>((\n(\r\ntext\n)) >\t9223372036854775807 )
+  SELECT\r\nasc . -- it's (a; note\ndata , (-  ''\r\n)FROM T	data	(-  ''\r\n)
+select name\n.\r\na\t.  on , 7 -- it's (a; note\nas asc from\r\nT	on	asc
+select ((first.limit)), '''' from T	((first.limit))	''''
+ -- it's (a; note\nSELECT  desc!=json  FROM T	desc!=json
+  select\n('A'IS not  null\r\n)<=\r\n(\r\nasc.\r\ndata\n+ $on ),  (\t'a\nb'\t)\t,\t$desc as -- it's (a; note\njson ,$group as\r\ncost\r\nfrom T	('A'IS not  null\r\n)<=\r\n(\r\nasc.\r\ndata\n+ $on )	(\t'a\nb'\t)	json	cost
+ SELECT (\n('it''s' AND('a\nb'\n) -- it's (a; note\nOR -- it's (a; note\n(\n'a\nb') -- it's (a; note\n+\t'A'\tor count\r\n-  list\nor\tfalse!=\texists -- it's (a; note\n.\tsum  . -- it's (a; note\n_y )\t)  ,( list. type -- it's (a; note\n)\nAS _y FROM T	(\n('it''s' AND('a\nb'\n) -- it's (a; note\nOR -- it's (a; note\n(\n'a\nb') -- it's (a; note\n+\t'A'\tor count\r\n-  list\nor\tfalse!=\texists -- it's (a; note\n.\tsum  . -- it's (a; note\n_y )\t)	_y
+select 'A' from T	'A'
+\nSelect  end.\ttext>=  list , -- it's (a; note\n$a,  end\nfrom T	end.\ttext>=  list	$a	end
+select by  From T	by
+ -- it's (a; note\nselect\tCount\r\n( *\tfrom\tasc\noffset  3\n),$by\nAs -- it's (a; note\nlimit\nfrom T	Count\r\n( *\tfrom\tasc\noffset  3\n)	limit
+select asc.desc.desc, asc.desc.desc, asc.desc.desc, date.table.group from T	!
+select  null -- it's (a; note\n, -- it's (a; note\n-\r\n(Order -- it's (a; note\n. end ),c\t. b.type\r\n=  '-- (no'\n,- (Order\r\n. end) FROM  T	null	-\r\n(Order -- it's (a; note\n. end )	c\t. b.type\r\n=  '-- (no'	- (Order\r\n. end)
+\tselect FALSE\r\n,\n10,\r\n1 IS\tnot null, -- it's (a; note\nfalse\nFrom T	FALSE	10	1 IS\tnot null	false
+\tSelect\r\norigin  as\r\nx1 ,\tgroup\tas asc\nfrom T	x1	asc
+  select\nby\t. c\n,\nby -- it's (a; note\n, by\r\n.c -- it's (a; note\n, now from\tT	!
+SELECT limit  .  Shipment  ,\r\n'''' FROM\tT	Shipment	''''
+Select  min\n(\r\nDISTINCT on.\tname  ),Shipment ,  'A','A'FROM -- it's (a; note\nT	!
+ select cost\n, now as\tOrder\n,\r\ncost\t, group FROM T	!
+\tSELECT- 9223372036854775807 -- it's (a; note\nas\nset  , -  7 As\tcost , -- it's (a; note\norder  ,\n-9223372036854775807\tFROM T	set	cost	order	-9223372036854775807
+select\r\n0\r\nfrom  T	0
+ SELECT\tgroup ._y\r\n,  group\r\n._y As\r\na  ,\tdata .\non\t, group\r\n._y\nfrom\r\nT	!
+select true as  desc\t,(max ( -- it's (a; note\nall( - ( ( set ))\n)\r\n)) ,( max(\tall ( -\n((set\n)  )  )) ) -- it's (a; note\n,min\r\n(all False)from T	desc	(max ( -- it's (a; note\nall( - ( ( set ))\n)\r\n))	( max(\tall ( -\n((set\n)  )  )) )	min\r\n(all False)
+ select a\t,  (  true)\r\n,'\\'\r\nAS  type -- it's (a; note\n, -- it's (a; note\na\tFROM\tT	!
+\r\nSELECT -- it's (a; note\n_y  ,1 from T	_y	1
+select $now as end, $now from T	end	$now
+ Select  $weight ,  TRUE -- it's (a; note\nfrom\r\nT	$weight	TRUE
+ SELECT\r\n((\t$end\r\nOr\n7  OR -- it's (a; note\n'A' )AND\tMax\r\n(\n$text From json\n. -- it's (a; note\nset\r\nAs text ORDER by -- it's (a; note\n0 desc )\r\nand weight.table -- it's (a; note\nAnd\t(\ndata Or offset )) , min ( desc. -- it's (a; note\ndesc\n) from\tT	((\t$end\r\nOr\n7  OR -- it's (a; note\n'A' )AND\tMax\r\n(\n$text From json\n. -- it's (a; note\nset\r\nAs text ORDER by -- it's (a; note\n0 desc )\r\nand weight.table -- it's (a; note\nAnd\t(\ndata Or offset ))	min ( desc. -- it's (a; note\ndesc\n)
+select null * (true) / - order, null * (true) / - order, null * (true) / - order, null * (true) / - order from T	!
+\tSelect\tc\n. -- it's (a; note\ntable\nFROM -- it's (a; note\nT	table
+\r\nSELECT False\n, false\n,  False From\r\nT	!
+\tSELECT\nlist.limit\r\n. -- it's (a; note\ncount\n,\nlist . limit -- it's (a; note\n.count As  limit\r\n,\t-(  table ) ,False -- it's (a; note\nFrom T	count	limit	-(  table )	False
+\r\nselect\tnow\t.\tdata -- it's (a; note\n. -- it's (a; note\nname ,\t''''as asc\nFROM T	name	asc
+Select sum -- it's (a; note\n(\t'it''s' -- it's (a; note\n- offset From by -- it's (a; note\n.  list)\t,  $x1 , $x1  From  T	!
+\tSELECT\n'a\nb'*order -- it's (a; note\n.\r\nsum\nIs  Null  From T	'a\nb'*order -- it's (a; note\n.\r\nsum\nIs  Null
+\tSELECT\r\nb as data\nFrom\r\nT	data
+ select\r\nOrder , -- it's (a; note\na\n,b .  table\t,\t(False Or\r\nNull  )\nFrom  T	Order	a	table	(False Or\r\nNull  )
+  Select-\r\n(''\tAND -- it's (a; note\none),- -- it's (a; note\n(\n''\tAND one\n) , -- it's (a; note\n'a\nb',9223372036854775807\nIs  NOT\tnull from -- it's (a; note\nT	-\r\n(''\tAND -- it's (a; note\none)	- -- it's (a; note\n(\n''\tAND one\n)	'a\nb'	9223372036854775807\nIs  NOT\tnull
+  select ( -- it's (a; note\ncount ) as b\t, -- it's (a; note\n(count) , -- it's (a; note\n(\ncount  ),  ( count\r\n)\r\nfrom\r\nT	b	(count)	(\ncount  )	( count\r\n)
+select '''' as count, '''' from T	count	''''
+select  $json,\nweight,\n(\nMin -- it's (a; note\n(\ta FROM  text -- it's (a; note\n. -- it's (a; note\nlimit Offset -- it's (a; note\n$n  )  ) ,\r\norder\t.sum from -- it's (a; note\nT	$json	weight	(\nMin -- it's (a; note\n(\ta FROM  text -- it's (a; note\n. -- it's (a; note\nlimit Offset -- it's (a; note\n$n  )  )	sum
+select 2, 2 from T	!
+select date.list.asc and '-- (no', date.list.asc and '-- (no', false from T	!
+select (data.set) = (2) from T	(data.set) = (2)
+select - text.cost, null, Order.offset.by from T	- text.cost	null	by
+select (0 * weight), group.a, false / (json) is null, null as sum from T	(0 * weight)	a	false / (json) is null	sum
+select $a From  T	$a
+select - by.name as date, - by.name, c.group, avg (by.weight.offset from by.on order by 'é ☃' desc) from T	date	- by.name	group	avg (by.weight.offset from by.on order by 'é ☃' desc)
+select origin.weight, ((not $date) != ((count (*)))), ((not $date) != ((count (*)))) as group from T	weight	((not $date) != ((count (*))))	group
+select 'it''s', - on, 'it''s' from T	!
+  Select $first -- it's (a; note\n,\r\n10\t,\t1\r\n,\t'é ☃'FROM  T	$first	10	1	'é ☃'
+\r\nSELECT end . -- it's (a; note\nfirst\n*$by\n+ Min\t(one\r\nFrom offset where\t'it''s' order\nby\tfalse -- it's (a; note\nDesc\r\n, 'a\nb'\r\nAsc limit\t3  )\r\n, -- it's (a; note\ngroup-list\t.  limit, Avg (text\r\n) from T	end . -- it's (a; note\nfirst\n*$by\n+ Min\t(one\r\nFrom offset where\t'it''s' order\nby\tfalse -- it's (a; note\nDesc\r\n, 'a\nb'\r\nAsc limit\t3  )	group-list\t.  limit	Avg (text\r\n)
+ select -- it's (a; note\ncount (\r\nset\r\n.origin where\r\nlimit ORDER\r\nBY offset . order  .\tfirst\nasc\r\noffset 3 )\r\n!= (exists\n. count  is\r\nNot NULL )\n, -- it's (a; note\n'a\nb'\nFrom T	count (\r\nset\r\n.origin where\r\nlimit ORDER\r\nBY offset . order  .\tfirst\nasc\r\noffset 3 )\r\n!= (exists\n. count  is\r\nNot NULL )	'a\nb'
+\r\nSELECT'é ☃',\n7 As data FROM T	'é ☃'	data
+\r\nselect $json From  T	$json
+\tselect -- it's (a; note\nShipment,  Shipment, Shipment,  Shipment as set from\nT	!
+select sum (all one or type or '\\') from T	sum (all one or type or '\\')
+Select\t-FALSE  ,\r\n- false ,x1  As\toffset\r\nfrom T	-FALSE	- false	offset
+\nselect -- it's (a; note\n'é ☃'\n,  'é ☃' ,  'é ☃'\tfrom T	!
+  SELECT not\r\n( true And end .table\n)\nas -- it's (a; note\norder -- it's (a; note\nFROM T	order
+select 0, 0 from T	!
+ Select NOT(false\n) from T	NOT(false\n)
+\r\nSELECT\na  .\r\ndata  / -- it's (a; note\n( 'A' )\r\n,  table\n.\nset\n,\r\ntable  .set\r\n, Order.offset.\tby  From T	!
+  select( 'a\nb'\r\nis NOT  null ) -- it's (a; note\n< $json -- it's (a; note\n,\t((false or\r\nnow OR  '-- (no'Or\nname  ) -- it's (a; note\n+\r\n(\nlist\r\nis not -- it's (a; note\nnull -- it's (a; note\n) )\t, -- it's (a; note\n$Shipment\n>'A'  AND  not (\r\nname\r\n)  from T	( 'a\nb'\r\nis NOT  null ) -- it's (a; note\n< $json	((false or\r\nnow OR  '-- (no'Or\nname  ) -- it's (a; note\n+\r\n(\nlist\r\nis not -- it's (a; note\nnull -- it's (a; note\n) )	$Shipment\n>'A'  AND  not (\r\nname\r\n)
+\r\nSELECT''\tas\r\nby\n,\t''\r\n, -- it's (a; note\n($a\nand 2\n)\r\n<= 9223372036854775807\r\nFROM T	by	''	($a\nand 2\n)\r\n<= 9223372036854775807
+ Select $a as end -- it's (a; note\n,\r\n( -- it's (a; note\nset >text\t.  exists\r\n)+ -- it's (a; note\nTrue/  Shipment FROM\tT	end	( -- it's (a; note\nset >text\t.  exists\r\n)+ -- it's (a; note\nTrue/  Shipment
+\nSelect\n$exists as\nlist from T	list
+\r\nselect null  or  text . desc As desc\n, Shipment  . -- it's (a; note\noffset  . set  from  T	desc	set
+\tselect -- it's (a; note\nlist  . x1\r\n.  origin, TRUE -- it's (a; note\nAND asc -- it's (a; note\nAND one\t.  c  . text and first\t.Shipment -- it's (a; note\n, list\t.  x1 .\norigin from\r\nT	!
+\nselect\t(\nnot\n2 )!=\r\nMAX ( All\r\nby  .\nb from count -- it's (a; note\nLIMIT 3),\t( (  type\r\n. -- it's (a; note\ngroup\r\n. exists\t)\r\n) , -- it's (a; note\nnot 9223372036854775807, -- it's (a; note\nnot 9223372036854775807\r\nfrom T	!
+  Select\ntype -- it's (a; note\nfrom  T	type
+select - ($desc = ''''), - ($desc = '''') from T	!
+select 1, 'é ☃' from T	1	'é ☃'
+select 2, ($name) * false, type, ($name) * false as c from T	2	($name) * false	type	c
+select (true) from T	(true)
+select null from T	null
+select list ('a\nb' / (false), json.Shipment.weight from Order as name where set offset 3), list ('a\nb' / (false), json.Shipment.weight from Order as name where set offset 3), json.a.group from T	!
+select - count (distinct 7 from limit.date), 'a\nb' from T	- count (distinct 7 from limit.date)	'a\nb'
+ Select\r\norder  .a\t. -- it's (a; note\ndata ,  order  . a -- it's (a; note\n.\ndata  from T	!
+select -- it's (a; note\n0\n,\r\norder.  set as type\r\n,(\tnot -- it's (a; note\ntype)\n-(\r\n1 OR\t$group\n) FROM\tT	0	type	(\tnot -- it's (a; note\ntype)\n-(\r\n1 OR\t$group\n)
+select\texists. -- it's (a; note\nexists!= -- it's (a; note\n7 ,  $x1 and table\r\nfrom T	exists. -- it's (a; note\nexists!= -- it's (a; note\n7	$x1 and table
+select 'A' from T	'A'
+select $b, 'it''s', (on.offset.table) from T	$b	'it''s'	(on.offset.table)
+\nSELECT  FALSE  from\tT	FALSE
+  select\tFALSE\n,exists( one\n.name where NOT sum )\n,count (\r\nlimit where 2 ) -- it's (a; note\n,  name\nFrom\r\nT	FALSE	exists( one\n.name where NOT sum )	count (\r\nlimit where 2 )	name
+ -- it's (a; note\nselect-'A'\tfrom  T	-'A'
+select (first), 1, 1 from T	!
+Select\n$cost\nFROM T	$cost
+\r\nselect List (origin,\r\ntype\r\n,\n$origin FROM -- it's (a; note\ntext  .\ncount -- it's (a; note\nwhere''''limit 0\r\noffset  3 )from\tT	List (origin,\r\ntype\r\n,\n$origin FROM -- it's (a; note\ntext  .\ncount -- it's (a; note\nwhere''''limit 0\r\noffset  3 )
+select - group.b as json from T	json
+select by and null, (('-- (no')), one (text).list, null from T	by and null	(('-- (no'))	list	null
+ SELECT 7 ,\ntext\n. -- it's (a; note\nsum\n.now\r\n,text.\tsum\t.now\tas limit\r\n,\r\n( -- it's (a; note\n$offset\t) from T	7	now	limit	( -- it's (a; note\n$offset\t)
+select ($order), ($order), data.date from T	!
+select null, null, $table, sum (all $date from sum where 'é ☃' order by false asc, limit.a.cost limit 0 offset 3) from T	!
+\r\nselect by .\nset  . table ,$cost  ,\tlimit\t.\nname\tIs\tnull -- it's (a; note\nfrom T	table	$cost	limit\t.\nname\tIs\tnull
+select $group + offset.date, 0, count (a.limit where $desc order by $data limit 0) from T	$group + offset.date	0	count (a.limit where $desc order by $data limit 0)
+select a from T	a
+select '\\' >= $b, ($b) != text.offset, Shipment, Shipment from T	!
+select  cost\r\n.order -- it's (a; note\n, -- it's (a; note\ncost\n. order\t, 'é ☃' from T	!
+select group.by, (b.end), $a, (c.asc.asc > false) * - date from T	by	(b.end)	$a	(c.asc.asc > false) * - date
+  Select  ( True) -- it's (a; note\nAs -- it's (a; note\nShipment,\r\nb from\r\nT	Shipment	b
+select offset.Shipment, 9223372036854775807 * $_y, $b from T	Shipment	9223372036854775807 * $_y	$b
+  select $Order ,\r\n$first from\r\nT	$Order	$first
+select exists (first where 10), 500 = $on, exists (first where 10), type.b from T	!
+\tSelect\r\n'',\n7 -- it's (a; note\nfrom T	''	7
+  SELECT text -- it's (a; note\n.\tweight\t,\tdata\r\n.c. -- it's (a; note\nby  ,text From  T	weight	by	text
+select (true), (('é ☃' / desc)) <= (not (desc)) from T	(true)	(('é ☃' / desc)) <= (not (desc))
+select cost, not (a.a or table) as by from T	cost	by
+ select 10 -- it's (a; note\nFrom T	10
+select -- it's (a; note\n-\r\nasc\t. asc -- it's (a; note\n>= 0-null\n,\t-\nasc\t.\nasc\t>=\r\n0  - -- it's (a; note\nnull\t,  date  !=\nfirst .origin  From T	-\r\nasc\t. asc -- it's (a; note\n>= 0-null	-\nasc\t.\nasc\t>=\r\n0  - -- it's (a; note\nnull	date  !=\nfirst .origin
+SELECT  json\t.\nend  .\nnow\r\n, -- it's (a; note\n(\ntext\t) from\r\nT	now	(\ntext\t)
+select $b, null or null or (end._y) from T	$b	null or null or (end._y)
+  select -- it's (a; note\n(\r\n$origin -- it's (a; note\n) -- it's (a; note\n,\r\n( -- it's (a; note\n$origin )  FROM T	(\r\n$origin -- it's (a; note\n)	( -- it's (a; note\n$origin )
+ Select -- it's (a; note\nfirst.table\t.\toffset  from T	offset
+select 'A', not 2 * '-- (no' as set from T	'A'	set
+ SELECT 2\r\nAs  now from -- it's (a; note\nT	now
+select ((set.b)), true, text.order from T	((set.b))	true	order
+\nselect\n$offset\tFrom T	$offset
+select first, first from T	!
+\r\nSELECT -(  (\r\ntrue)+\t(( -- it's (a; note\nNull -- it's (a; note\n)))as by From T	by
+select - ($c is not null), $desc, weight from T	- ($c is not null)	$desc	weight
+select (null + 1), origin.a is not null, (1 <= false) != ((set.a = _y)) from T	(null + 1)	origin.a is not null	(1 <= false) != ((set.a = _y))
+ select(- -- it's (a; note\nnull  )\r\nas\r\ncost,\tlist\r\n.\r\nx1\n>=now\r\n, c\t>=\nTRUE From T	cost	list\r\n.\r\nx1\n>=now	c\t>=\nTRUE
+ -- it's (a; note\nselect  ( ( Order.list) -- it's (a; note\n) ,\n2 ,\r\n( (Order\r\n.\r\nlist\r\n)  ) -- it's (a; note\nfrom\r\nT	( ( Order.list) -- it's (a; note\n)	2	( (Order\r\n.\r\nlist\r\n)  )
+select type from T	type
+select b, 9223372036854775807 from T	b	9223372036854775807
+\tselect\t''  ,\ndata .\tcost -- it's (a; note\nFROM\tT	''	cost
+select  10 -- it's (a; note\n,sum  (  ALL ( -- it's (a; note\ncount\n( -- it's (a; note\ndistinct offset -- it's (a; note\n.\tjson Where\t(( 'é ☃' -- it's (a; note\n))  )  )\n)\tFrom  T	10	sum  (  ALL ( -- it's (a; note\ncount\n( -- it's (a; note\ndistinct offset -- it's (a; note\n.\tjson Where\t(( 'é ☃' -- it's (a; note\n))  )  )\n)
+select (- null is not null), (- null is not null), (- null is not null), (- null is not null) as type from T	!
+select Shipment.origin, (2), 'A' as c, Shipment.origin from T	!
+\nselect  TRUE,\n$sum\r\nAS\nsum From\nT	TRUE	sum
+ SELECT 7\t> 10 , 7 As Order -- it's (a; note\nfrom T	7\t> 10	Order
+ Select  1 From T	1
+select 500, (not sum ($name)) from T	500	(not sum ($name))
+\r\nselect(Avg\t(  'it''s')\t)\t,  (\tavg\n(  'it''s')  )\r\n,min (DISTINCT limit  Is not -- it's (a; note\nnull)\nFROM\r\nT	(Avg\t(  'it''s')\t)	(\tavg\n(  'it''s')  )	min (DISTINCT limit  Is not -- it's (a; note\nnull)
+ SELECT $one,\n$one\nfrom\r\nT	!
+ -- it's (a; note\nselect true ,\n0 !=  $offset ,exists\r\n, false\tFROM  T	true	0 !=  $offset	exists	false
+\tSelect\toffset,  offset from\nT	!
+select 10 > text.b.offset, 10 > text.b.offset as asc, 10 > text.b.offset, json from T	!
+select one (Order where sum or false or list.count) from T	one (Order where sum or false or list.count)
+select 1, $json * (2 > data.desc) from T	1	$json * (2 > data.desc)
+select one (sum.data where 500), end.data from T	one (sum.data where 500)	data
+select\r\nnot\r\n'A' and(False  )  /  0 -- it's (a; note\nand (\r\nFalse AND\n'it''s' )\tAnd -- it's (a; note\nTrue *\na -- it's (a; note\n, ( on  > (\t(\r\nfalse  ) -($Order )\r\n) ) from -- it's (a; note\nT	not\r\n'A' and(False  )  /  0 -- it's (a; note\nand (\r\nFalse AND\n'it''s' )\tAnd -- it's (a; note\nTrue *\na	( on  > (\t(\r\nfalse  ) -($Order )\r\n) )
+ select ''\r\n, Sum\t(\r\n0 from _y\t.\njson as json\r\nWhere\tfalse\t)\t<\r\n- 'a\nb' ,\tTrue\n, not\r\n( -- it's (a; note\n0\n+\t0 )from T	''	Sum\t(\r\n0 from _y\t.\njson as json\r\nWhere\tfalse\t)\t<\r\n- 'a\nb'	True	not\r\n( -- it's (a; note\n0\n+\t0 )
+select exists (cost), 'é ☃' >= 500 as type, 'é ☃' >= 500, exists (cost) from T	!
+select\tExists\t(x1. json AS -- it's (a; note\nby\n)  , (\r\none .\r\ndesc -- it's (a; note\n='\\' -- it's (a; note\n) -- it's (a; note\nis\tNull -- it's (a; note\nAs -- it's (a; note\nend From T	Exists\t(x1. json AS -- it's (a; note\nby\n)	end
+select\t_y\nas a\n,\n'A' /\n'é ☃'- -  table\r\n. -- it's (a; note\nasc\t, -- it's (a; note\ntype,\nasc  AND now  .\nname\nAND  first\r\n. asc -- it's (a; note\nOr json .\r\ncost <\t1 OR\r\nexists ( type)from -- it's (a; note\nT	a	'A' /\n'é ☃'- -  table\r\n. -- it's (a; note\nasc	type	asc  AND now  .\nname\nAND  first\r\n. asc -- it's (a; note\nOr json .\r\ncost <\t1 OR\r\nexists ( type)
+select null, one (a.date.Order as count) as x1, false < true, - cost.order as data from T	null	x1	false < true	data
+  select\r\n(\r\n''''OR data\r\nor -- it's (a; note\nOrder -- it's (a; note\nOR\nFALSE)>\ta\t. data.  desc\r\nas\tdesc\n,  ''\t-  text\t,a.text -- it's (a; note\n.  origin  ,\na  . text\r\n. -- it's (a; note\norigin\r\nFROM\nT	!
+select (($origin)), $weight and 500 = (limit.date) from T	(($origin))	$weight and 500 = (limit.date)
+ select null+\r\nShipment +\nTRUE  * -- it's (a; note\ngroup .\ttable,\t'\\' -- it's (a; note\nor 0*\r\nFALSE  , null + Shipment  + True* group -- it's (a; note\n. -- it's (a; note\ntable From\tT	null+\r\nShipment +\nTRUE  * -- it's (a; note\ngroup .\ttable	'\\' -- it's (a; note\nor 0*\r\nFALSE	null + Shipment  + True* group -- it's (a; note\n. -- it's (a; note\ntable
+select false from T	false
+\nselect\r\n(\n$set -- it's (a; note\n)\n>\tgroup\r\nAs\nasc -- it's (a; note\nfrom -- it's (a; note\nT	asc
+ select  $desc -- it's (a; note\n,\r\n$desc As Order -- it's (a; note\nFROM  T	$desc	Order
+ Select NULL  + False\nfrom T	NULL  + False
+select FALSE AS  order ,\tFALSE,false  from\r\nT	order	FALSE	false
+select json, one -- it's (a; note\nFROM  T	json	one
+select order.name as x1 from T	x1
+\tSelect -- it's (a; note\ncount.\tlimit  + -- it's (a; note\n$by And AVG\t( -- it's (a; note\nall -- it's (a; note\n9223372036854775807)\n, ( (\r\nx1) -- it's (a; note\n)  from  T	count.\tlimit  + -- it's (a; note\n$by And AVG\t( -- it's (a; note\nall -- it's (a; note\n9223372036854775807)	( (\r\nx1) -- it's (a; note\n)
+ -- it's (a; note\nselect\r\ntype\r\n. list or -- it's (a; note\n'é ☃' ,\n$name as\nShipment  ,exists\r\n( set. x1 -- it's (a; note\nWHERE  on )\r\n,\t(\tnow .\r\ndate )\nfrom\nT	type\r\n. list or -- it's (a; note\n'é ☃'	Shipment	exists\r\n( set. x1 -- it's (a; note\nWHERE  on )	(\tnow .\r\ndate )
+ select origin -- it's (a; note\n. -- it's (a; note\non\r\n.\tx1 as\tcost,$c  AS  json\nFrom T	cost	json
+Select -- it's (a; note\n(\r\n( ($count) )  )  from\nT	(\r\n( ($count) )  )
+select text.desc from T	desc
+select not date.type as _y from T	_y
+select true, Order.by != a, Order.by != a from T	!
+select c.cost, list (2, origin from weight as b where weight offset 0), null from T	cost	list (2, origin from weight as b where weight offset 0)	null
+select - '-- (no', - '-- (no', now from T	!
+\tSelect\tweight\n,\nweight -- it's (a; note\nFROM T	!
+select date.text.order as date from T	date
+\r\nselect\ndata.\nnow , data\r\n.\nnow\t,  false\tFrom T	!
+ select  ''  ,\t(\r\n-( (\t(  first or\tdata -- it's (a; note\nor\ttype.by -- it's (a; note\nor -- it's (a; note\ngroup\n)\r\n)\n) ) -- it's (a; note\n,\tMAX( distinct'é ☃'\r\n)\r\nfrom -- it's (a; note\nT	''	(\r\n-( (\t(  first or\tdata -- it's (a; note\nor\ttype.by -- it's (a; note\nor -- it's (a; note\ngroup\n)\r\n)\n) )	MAX( distinct'é ☃'\r\n)
+select (a), (count (*)) or $set < $end or sum (all $_y) as exists, - 'é ☃', (($end)) from T	(a)	exists	- 'é ☃'	(($end))
+select $Shipment, limit.by, $Shipment, limit.by from T	!
+ SELECT -- it's (a; note\ntype\t.\nlimit\r\n. -- it's (a; note\nname\t,  type. limit -- it's (a; note\n.\nname  , (\t10) -- it's (a; note\nAs origin\n,  type\t.limit.name  FROM -- it's (a; note\nT	!
+\nSelect 2\r\n, 2\nFROM\nT	!
+select (a.on and 'A') - (false is null) as now, group or group.now <= data, group or group.now <= data, exists from T	!
+select json  , json As\tjson  From T	!
+select 2 as group from T	group
+select true, true from T	!
+select on\n.\tlist  from T	list
+select '-- (no' from T	'-- (no'
+ Select $c\t, -- it's (a; note\n$c -- it's (a; note\n,( $on\nIS Not null ) and ( ''\r\n<\r\n$data\n)FROM T	!
+select not (1 and null and count and ((_y))), x1 from T	not (1 and null and count and ((_y)))	x1
+Select x1 -- it's (a; note\n.\r\nby from T	by
+SELECT\na\n+ -- it's (a; note\n'\\'\nIS\r\nnot -- it's (a; note\nnull , -- it's (a; note\nsum -- it's (a; note\n.\ttable <\nset\nfrom\r\nT	a\n+ -- it's (a; note\n'\\'\nIS\r\nnot -- it's (a; note\nnull	sum -- it's (a; note\n.\ttable <\nset
+SELECT -- it's (a; note\nlist\r\n.on\n* -- it's (a; note\ndesc . sum -- it's (a; note\n,  $limit FROM T	list\r\n.on\n* -- it's (a; note\ndesc . sum	$limit
+select 'é ☃', (on.one.one), '''' from T	'é ☃'	(on.one.one)	''''
+\nSELECT  name -- it's (a; note\n,\r\nname  ,$Order , -- it's (a; note\n$b  from T	!
+ select\r\ndata\r\n, -- it's (a; note\nTrue\tFrom T	data	True
+ select $list -- it's (a; note\n* 7 -- it's (a; note\nIs Not\tnull,\n$list *7 is not  Null -- it's (a; note\n,\t$list  * 7\nIS not -- it's (a; note\nNull from T	$list -- it's (a; note\n* 7 -- it's (a; note\nIs Not\tnull	$list *7 is not  Null	$list  * 7\nIS not -- it's (a; note\nNull
+\tSelect\tby As now , by AS -- it's (a; note\nname\t,\tmax  ( name. -- it's (a; note\nx1  From\r\nexists .\r\nnow\nas -- it's (a; note\nOrder  Where  1 -- it's (a; note\n)\t/  ( 0 or\toffset\n. first .  exists )\t, by from -- it's (a; note\nT	now	name	max  ( name. -- it's (a; note\nx1  From\r\nexists .\r\nnow\nas -- it's (a; note\nOrder  Where  1 -- it's (a; note\n)\t/  ( 0 or\toffset\n. first .  exists )	by
+\tselect  7>= (\r\nTrue) -- it's (a; note\n, sum .\r\nc -- it's (a; note\n, asc ,\r\n(\r\ndate .  json\n=\r\na\n)<='A'\tFROM\r\nT	7>= (\r\nTrue)	c	asc	(\r\ndate .  json\n=\r\na\n)<='A'
+\tselect -- it's (a; note\n'''' ,'''',(\t'it''s'  >= list( -- it's (a; note\nNull\r\n,json from json order -- it's (a; note\nby\n''\r\ndesc ,''\r\ndesc\r\nlimit $n )\n) -- it's (a; note\n, count\r\n(\na WHERE end limit\r\n3 -- it's (a; note\n) and '''' from\nT	!
+select true is null, now as asc from T	true is null	asc
+ select  ( -- it's (a; note\nnot\r\na. limit\t. Order ) -- it's (a; note\n>avg(  all offset FROM Order\nORDER\nBY 2\tDESC\t),\t(Not -- it's (a; note\na.\r\nlimit .\r\nOrder )\n>\tavg  (\nall\noffset FROM\tOrder ORDER\r\nBY\n2 desc )\tfrom T	( -- it's (a; note\nnot\r\na. limit\t. Order ) -- it's (a; note\n>avg(  all offset FROM Order\nORDER\nBY 2\tDESC\t)	(Not -- it's (a; note\na.\r\nlimit .\r\nOrder )\n>\tavg  (\nall\noffset FROM\tOrder ORDER\r\nBY\n2 desc )
+\nselect\t'a\nb'\t,_y, type\r\n.text\r\n. by\tAs  Order from T	'a\nb'	_y	Order
+ -- it's (a; note\nselect(\tsum  .one),( -- it's (a; note\nsum .\tone\n)\r\nFrom\r\nT	(\tsum  .one)	( -- it's (a; note\nsum .\tone\n)
+\tSelect\r\n'\\'\n,  text>\r\nCount -- it's (a; note\n( *\tFROM  limit\t. name as order -- it's (a; note\nOFFSET\r\n$n) ,\r\n$offset as  order from T	'\\'	text>\r\nCount -- it's (a; note\n( *\tFROM  limit\t. name as order -- it's (a; note\nOFFSET\r\n$n)	order
+select sum (all $group from end offset 3) + (- (cost.desc)), exists (_y as _y) as Order, a.one from T	sum (all $group from end offset 3) + (- (cost.desc))	Order	one
+\tSelect FALSE\n,type\t.\non ,\t'a\nb'/ ''''  As origin ,''\t+ $exists  FROM  T	FALSE	on	origin	''\t+ $exists
+ SELECT LIST ( (1 )  FROM -- it's (a; note\nset\t. b )\t-\r\n7\nfrom\nT	LIST ( (1 )  FROM -- it's (a; note\nset\t. b )\t-\r\n7
+select (cost.sum.a is null) + (true >= count.type), $type, ($sum), data >= Order.date.exists as list from T	(cost.sum.a is null) + (true >= count.type)	$type	($sum)	list
+select 0, $on as now, desc as date from T	0	now	date
+  select -- it's (a; note\n( (\r\n( 2\t)) -- it's (a; note\n)  ,(\r\n(\r\n(\n2\n)\n)  )\tas\ttable\r\nfrom\tT	( (\r\n( 2\t)) -- it's (a; note\n)	table
+ SELECT name  From T	name
+\r\nselect\r\n'it''s' ,(  not -- it's (a; note\n_y\t) -- it's (a; note\n>=  $x1 -- it's (a; note\n+\tlimit .\nname  from T	'it''s'	(  not -- it's (a; note\n_y\t) -- it's (a; note\n>=  $x1 -- it's (a; note\n+\tlimit .\nname
+select 7, 7 from T	!
+select date from T	date
+\r\nSelect  origin From -- it's (a; note\nT	origin
+\tSELECT -- it's (a; note\ncount(\ndistinct  not -- it's (a; note\nset\r\n.\tShipment -- it's (a; note\nFrom a\r\n.\tend  AS\tname\toffset\r\n$n)  as by -- it's (a; note\n, -- it's (a; note\nweight  .date  From T	by	date
+select count.sum, count.sum, order from T	!
+\tSELECT -- it's (a; note\ntype -- it's (a; note\n.\nasc,  1 from\nT	asc	1
+ select\t500/ count\t(\n( -- it's (a; note\n$origin\t)from one\nas end\r\nWHERE\ndesc -- it's (a; note\noffset\r\n3  ) , -- it's (a; note\n500\t/ -- it's (a; note\ncount(( $origin\n)from one\r\nas end\r\nWHERE desc Offset  3)FROM\tT	500/ count\t(\n( -- it's (a; note\n$origin\t)from one\nas end\r\nWHERE\ndesc -- it's (a; note\noffset\r\n3  )	500\t/ -- it's (a; note\ncount(( $origin\n)from one\r\nas end\r\nWHERE desc Offset  3)
+select -- it's (a; note\non\t*\r\non .list\n-  ( not limit\n. text\t)\nfrom  T	on\t*\r\non .list\n-  ( not limit\n. text\t)
+select $Order, true from T	$Order	true
+\r\nSelect\torder.\tOrder  from T	Order
+select 'é ☃', 500, 'A', b or 0 or group.group or $data from T	'é ☃'	500	'A'	b or 0 or group.group or $data
+\nSELECT one -- it's (a; note\n( group -- it's (a; note\n.b )  from T	one -- it's (a; note\n( group -- it's (a; note\n.b )
+ select -- it's (a; note\n( (1  )  ) as one,\t'it''s' -- it's (a; note\n, 'it''s' -- it's (a; note\nFROM\nT	!
+select asc, true, order.first.origin / true from T	asc	true	order.first.origin / true
+select (_y) from T	(_y)
+ SELECT cost  , 1 ,\r\ndesc\n, -- it's (a; note\n7 from -- it's (a; note\nT	cost	1	desc	7
+ select true,Null\r\n,(group) FROM -- it's (a; note\nT	true	Null	(group)
+\nselect\r\n( -- it's (a; note\n(\t$Shipment> 'it''s' -- it's (a; note\n) -- it's (a; note\n* ($set is NOT NULL)),(offset)  = type\t. sum. table From\tT	( -- it's (a; note\n(\t$Shipment> 'it''s' -- it's (a; note\n) -- it's (a; note\n* ($set is NOT NULL))	(offset)  = type\t. sum. table
+\r\nselect\r\n$a\t,\t(  text\r\n. -- it's (a; note\nb .Shipment\n/(  null ) )  ,\r\nweight.\tdesc,\r\nweight\r\n.desc AS origin\nfrom T	$a	(  text\r\n. -- it's (a; note\nb .Shipment\n/(  null ) )	desc	origin
+select b, b from T	!
+ -- it's (a; note\nSelect\n1 -- it's (a; note\n, 1\r\n,500 From T	!
+select one (Shipment.one.json).origin.group.name != exists (text.on.b), one (Shipment.one.json).origin.group.name != exists (text.on.b), ((offset.table.type)) - $exists or false * set as Shipment from T	!
+select 7 -- it's (a; note\nFrom T	7
+\nSelect\t'\\'From\nT	'\\'
+select (exists.first) as text, $group, (exists.first) as one from T	text	$group	one
+  select(\nlist And\n'-- (no'\tand\tend) Is\tNot null,origin\n.type\tFROM T	(\nlist And\n'-- (no'\tand\tend) Is\tNot null	type
+\nSELECT  ((\n500  + data -- it's (a; note\n.  name .b  )\n+ MAX\t(\tlimit ) ),\t'A'  , -- it's (a; note\ntype.\tlimit From T	((\n500  + data -- it's (a; note\n.  name .b  )\n+ MAX\t(\tlimit ) )	'A'	limit
+  SELECT -- it's (a; note\n'a\nb' OR\t$origin  ,\r\n'a\nb'\tOR $origin\r\nAS b\n,\n'a\nb'\tOr $origin\r\n,  500\tfrom T	'a\nb' OR\t$origin	b	'a\nb'\tOr $origin	500
+select (one.asc.type) from T	(one.asc.type)
+Select (\tend -- it's (a; note\n)from\tT	(\tend -- it's (a; note\n)
+\r\nSelect\r\n2\n,EXISTS\t(  date  )\tas first -- it's (a; note\n, 2\n, 2  From\r\nT	!
+\tselect 2 ,\n2 -- it's (a; note\nfrom T	!
+select offset and false as first, (not cost), table from T	first	(not cost)	table
+select false, (not 500) is null, 9223372036854775807 from T	false	(not 500) is null	9223372036854775807
+ select\t2 , origin  FROM\tT	2	origin
+Select 'it''s' -- it's (a; note\nfrom T	'it''s'
+select _y.by.date is null, $end, 1, (set) from T	_y.by.date is null	$end	1	(set)
+ -- it's (a; note\nSELECT\n( -- it's (a; note\n(\n'\\'\n)\r\n<= 2 )  * (\n''or\t(\t(\t( -- it's (a; note\nnow\n)  ) )), list from  T	( -- it's (a; note\n(\n'\\'\n)\r\n<= 2 )  * (\n''or\t(\t(\t( -- it's (a; note\nnow\n)  ) ))	list
+Select(\tAvg(\tdistinct  _y.\nset FROM\r\na\r\nwhere\r\nfirst\t.\ta\n.by order By 7  Asc  ,asc\t.\tasc ASC -- it's (a; note\nOFFSET\t0 ))\tis\r\nnull  FROM\r\nT	(\tAvg(\tdistinct  _y.\nset FROM\r\na\r\nwhere\r\nfirst\t.\ta\n.by order By 7  Asc  ,asc\t.\tasc ASC -- it's (a; note\nOFFSET\t0 ))\tis\r\nnull
+select false - 9223372036854775807, ((null)) / $type > ('it''s' / data), '-- (no', (- (((desc.origin) / x1.count.c))) from T	false - 9223372036854775807	((null)) / $type > ('it''s' / data)	'-- (no'	(- (((desc.origin) / x1.count.c)))
+select 500 as date, (_y or json or 1 or date.one) = count (date where $c order by cost, 'a\nb' asc) from T	date	(_y or json or 1 or date.one) = count (date where $c order by cost, 'a\nb' asc)
+ -- it's (a; note\nSELECT Order\n,\n10\tAs -- it's (a; note\nx1\r\n, group  ,\nnow  IS not\r\nNULL FROM T	Order	x1	group	now  IS not\r\nNULL
+select '\\', not 500 as weight, (0) * 500 from T	'\\'	weight	(0) * 500
+ SELECT  (sum  .\ndata /\ndata\n. cost )\r\nOR'é ☃'  and\t'a\nb'\nand TRUE and -- it's (a; note\nset ,\r\n(\r\nby\r\n.  json AND'it''s'\r\n)  Is\r\nNull FROM T	(sum  .\ndata /\ndata\n. cost )\r\nOR'é ☃'  and\t'a\nb'\nand TRUE and -- it's (a; note\nset	(\r\nby\r\n.  json AND'it''s'\r\n)  Is\r\nNull
+ -- it's (a; note\nselect (  (by\nOR $a\nor\r\n_y\n.\tOrder  .offset\t)\tor\none (origin where'A' -- it's (a; note\n) -- it's (a; note\n.\ttable ) FROM T	(  (by\nOR $a\nor\r\n_y\n.\tOrder  .offset\t)\tor\none (origin where'A' -- it's (a; note\n) -- it's (a; note\n.\ttable )
+select null, $list, set, $list from T	!
+ SELECT\r\ndate -- it's (a; note\nfrom T	date
+ -- it's (a; note\nselect set  . list .\r\nOrder\r\n-'-- (no'\r\n, -- it's (a; note\n'-- (no'/\n(\tnot (\r\nlist\n)  ),\r\n'-- (no' /\r\n( not -- it's (a; note\n( list\r\n)) , -- it's (a; note\n2 from\nT	set  . list .\r\nOrder\r\n-'-- (no'	'-- (no'/\n(\tnot (\r\nlist\n)  )	'-- (no' /\r\n( not -- it's (a; note\n( list\r\n))	2
+select(\n( ( False -- it's (a; note\n)) )/  ( by\t)  as name -- it's (a; note\n,cost ,\tcost FROM T	!
+Select -- it's (a; note\nShipment -- it's (a; note\n,\tdate .sum\r\n, 'it''s'  <=count from T	Shipment	sum	'it''s'  <=count
+\r\nSelect -- it's (a; note\n(\ncost\r\n) !=\nTRUE  And List\n(a .  origin,\ta .a .cost From one -- it's (a; note\nORDER by\r\n'é ☃'\r\nDesc -- it's (a; note\n) -- it's (a; note\nAs\tone\tfrom -- it's (a; note\nT	one
+\nSelect\r\nFALSE,\tFalse\nAS -- it's (a; note\nShipment  ,  False\r\nFrom T	FALSE	Shipment	False
+  select\r\n9223372036854775807 *\n_y  .  cost,9223372036854775807\r\n*_y\r\n.\tcost\n, $Order\r\nfrom T	9223372036854775807 *\n_y  .  cost	9223372036854775807\r\n*_y\r\n.\tcost	$Order
+\r\nselect sum ( -- it's (a; note\n10\r\n)as c -- it's (a; note\nfrom T	c
+select null is null from T	null is null
+select exists (limit as one), a.Shipment.b * $Shipment, 10, 10 from T	!
+Select  $table,Shipment\n, min  ( (\tShipment )From\r\nsum\n.\nweight . -- it's (a; note\ncost  as -- it's (a; note\norigin Offset 0  ) + -- it's (a; note\nEXISTS\r\n(\r\nend where data\n.  on.  set)from\nT	$table	Shipment	min  ( (\tShipment )From\r\nsum\n.\nweight . -- it's (a; note\ncost  as -- it's (a; note\norigin Offset 0  ) + -- it's (a; note\nEXISTS\r\n(\r\nend where data\n.  on.  set)
+\r\nSELECT\tTrue\nis -- it's (a; note\nNot null -- it's (a; note\n, true -- it's (a; note\nIS not\r\nNull\t, on  .group as data from\r\nT	True\nis -- it's (a; note\nNot null	true -- it's (a; note\nIS not\r\nNull	data
+\r\nSELECT\r\n(\n( -- it's (a; note\nweight ) and\nsum  .\nnow\n)>=( -- it's (a; note\n'-- (no'\r\nOr -- it's (a; note\n500\n)\t,\r\none\n(\tgroup ).\norigin*\r\n( data <\r\n$name\r\n)\nFrom T	(\n( -- it's (a; note\nweight ) and\nsum  .\nnow\n)>=( -- it's (a; note\n'-- (no'\r\nOr -- it's (a; note\n500\n)	one\n(\tgroup ).\norigin*\r\n( data <\r\n$name\r\n)
+ -- it's (a; note\nSelect\nx1\t. -- it's (a; note\nname .  offset , Count\t(\ncount where -- it's (a; note\n'A'\r\n+$Shipment )as a  From\r\nT	offset	a
+select 'A' + '-- (no' as _y, max (all ((not $end)) from first) from T	_y	max (all ((not $end)) from first)
+\tselect -- it's (a; note\nc -- it's (a; note\n.\nlist  .\na\r\n+ (\r\nby ) -- it's (a; note\n, NOT\r\n500\r\nFrom T	c -- it's (a; note\n.\nlist  .\na\r\n+ (\r\nby )	NOT\r\n500
+\nselect count  , -- it's (a; note\n( (  $origin\n)\r\n) ,\ncount\r\nas Shipment, -- it's (a; note\n(\n($origin\n)\r\n) From  T	count	( (  $origin\n)\r\n)	Shipment	(\n($origin\n)\r\n)
+ Select name\n.offset .  by ,  (  'a\nb'\nOr\t(\t$limit) ) And  -'a\nb' and\n''\t+\t'é ☃'\nand\tnow  , Null FROM -- it's (a; note\nT	by	(  'a\nb'\nOr\t(\t$limit) ) And  -'a\nb' and\n''\t+\t'é ☃'\nand\tnow	Null
+\tSelect NULL -- it's (a; note\n, 0  , -- it's (a; note\n(\r\n$list) -- it's (a; note\n, -- it's (a; note\n('-- (no'\t)\tFrom T	NULL	0	(\r\n$list)	('-- (no'\t)
+select 0 from T	0
+select $list, offset.Shipment, offset.Shipment from T	!
+ -- it's (a; note\nselect\nnot 'it''s' from T	not 'it''s'
+select first, $Shipment * exists.Order from T	first	$Shipment * exists.Order
+ SELECT  0\r\nOr\tweight .\r\nc. json is null  ,  500 or  name.\r\non=\n500 or -- it's (a; note\nlist.\nc  /\r\n500 -- it's (a; note\nfrom\nT	0\r\nOr\tweight .\r\nc. json is null	500 or  name.\r\non=\n500 or -- it's (a; note\nlist.\nc  /\r\n500
+select json, json from T	!
+select ($now), 7 as json, Shipment.data.sum from T	($now)	json	sum
+ Select 7 , (null\t)from T	7	(null\t)
+ -- it's (a; note\nSELECT  '-- (no'from\nT	'-- (no'
+SELECT\r\ndata\n.\tsum!=\t'a\nb' -- it's (a; note\n* a\nas\tc\n,data .\r\nsum\t!=  'a\nb'* a ,0\tFrom\nT	c	data .\r\nsum\t!=  'a\nb'* a	0
+ -- it's (a; note\nselect\t($asc\r\n- list\r\n((desc.\ndesc  )\nfrom\ntable\tas one -- it's (a; note\nWHERE\tcost -- it's (a; note\nORDER -- it's (a; note\nby\r\nname . exists.\na Asc\t, (\ton  .\r\nb) ) -- it's (a; note\n) , ( $asc  -\tlist(( desc  . desc)\tfrom\r\ntable -- it's (a; note\nas  one WHERE cost -- it's (a; note\norder\tby  name .\nexists\t.a -- it's (a; note\nasc\t,(on\n.b  ) )) from -- it's (a; note\nT	($asc\r\n- list\r\n((desc.\ndesc  )\nfrom\ntable\tas one -- it's (a; note\nWHERE\tcost -- it's (a; note\nORDER -- it's (a; note\nby\r\nname . exists.\na Asc\t, (\ton  .\r\nb) ) -- it's (a; note\n)	( $asc  -\tlist(( desc  . desc)\tfrom\r\ntable -- it's (a; note\nas  one WHERE cost -- it's (a; note\norder\tby  name .\nexists\t.a -- it's (a; note\nasc\t,(on\n.b  ) ))
+  Select\t'A'from -- it's (a; note\nT	'A'
+  select count( Order -- it's (a; note\nWHERE\r\nEXISTS  (asc\tAs -- it's (a; note\nexists\r\nWHERE\r\nTRUE\r\n)\r\n)\r\n, Count (Order\tWhere exists -- it's (a; note\n(\r\nasc\r\nAS  exists\r\nWhere true -- it's (a; note\n) )\r\n, -- it's (a; note\n'a\nb'\nFrom T	count( Order -- it's (a; note\nWHERE\r\nEXISTS  (asc\tAs -- it's (a; note\nexists\r\nWHERE\r\nTRUE\r\n)\r\n)	Count (Order\tWhere exists -- it's (a; note\n(\r\nasc\r\nAS  exists\r\nWhere true -- it's (a; note\n) )	'a\nb'
+  Select -- it's (a; note\n$weight -- it's (a; note\n,\t$weight From T	!
+select -- it's (a; note\n(\tnot set. name) Is null as\ndesc ,  by  ,(  not set.name -- it's (a; note\n)\nis NULL -- it's (a; note\n, $Order From  T	desc	by	(  not set.name -- it's (a; note\n)\nis NULL	$Order
+\tSelect false FROM  T	false
+select data as exists, c.one from T	exists	one
+ SELECT\r\n$group\t, NOT\tOrder\n.now\nand\n-\n''\nand exists (date -- it's (a; note\nWHERE true\t) ,$group -- it's (a; note\n,\nCOUNT\r\n(\t*From b  . c -- it's (a; note\n.\ton -- it's (a; note\nWhere Shipment limit\r\n3 OFFSET\t3\t)\r\nFrom\r\nT	!
+\tSelect group\n. -- it's (a; note\nby.\r\nweight\t+ False,group\r\n.\r\nby.weight -- it's (a; note\n+FALSE\tfrom T	group\n. -- it's (a; note\nby.\r\nweight\t+ False	group\r\n.\r\nby.weight -- it's (a; note\n+FALSE
+ select(\r\n'A'  )\nFrom\tT	(\r\n'A'  )
+\nSelect ''  , ''\r\n,\n'' ,min( distinct\n$list\t)From -- it's (a; note\nT	!
+ Select\n- 7\t, - -- it's (a; note\n7\tfrom\nT	- 7	- -- it's (a; note\n7
+Select  ( limit  and $json\r\nAnd -- it's (a; note\n$limit and\n(\r\ndate ) -- it's (a; note\n)+  -\t'it''s'\r\n,  ($limit\n) ,\tdesc\r\n.limit\r\n,\n(\r\n$limit) From  T	( limit  and $json\r\nAnd -- it's (a; note\n$limit and\n(\r\ndate ) -- it's (a; note\n)+  -\t'it''s'	($limit\n)	limit	(\r\n$limit)
+select (cost.by), false as origin, _y, one - $order as on from T	(cost.by)	origin	_y	on
+\r\nSelect\r\n(  ( 500 )) ,\tcount(\r\ncount -- it's (a; note\nwhere offset -- it's (a; note\n. -- it's (a; note\ntype.  weight order\nby\r\n$now ASC\r\n, -- it's (a; note\n'it''s'\n) ,  1\nAS first\r\n, sum\t($sum\nFrom  list .\nset. _y WHERE cost .table. first\r\n) or\t$sum =\r\n$Order Or\r\nTrue =\r\n'A'\r\nFrom T	(  ( 500 ))	count(\r\ncount -- it's (a; note\nwhere offset -- it's (a; note\n. -- it's (a; note\ntype.  weight order\nby\r\n$now ASC\r\n, -- it's (a; note\n'it''s'\n)	first	sum\t($sum\nFrom  list .\nset. _y WHERE cost .table. first\r\n) or\t$sum =\r\n$Order Or\r\nTrue =\r\n'A'
+\tSelect( limit -- it's (a; note\n*\r\n'''' )\n,\r\n(limit * '''' ) -- it's (a; note\n,\r\nNot c From\nT	( limit -- it's (a; note\n*\r\n'''' )	(limit * '''' )	Not c
+select list.date, group, list.date from T	!
+select $weight ,\noffset\t,\toffset\tfrom T	!
+select true from T	true
+select ('a\nb'), not c, not c from T	!
+ SELECT count  From  T	count
+ Select\r\nfalse\t,$origin\nFrom T	false	$origin
+select one (count where true).asc.first.a, $desc, one (count where true).asc.first.a from T	!
+\nselect\r\norder,order\n, -- it's (a; note\nnot $exists FROM\nT	!
+select (min (json from x1 as Order) and count (* from count.group as set where ($c) limit 3 offset $n)), 500 from T	(min (json from x1 as Order) and count (* from count.group as set where ($c) limit 3 offset $n))	500
+  Select\n'A' +7 >= -- it's (a; note\n(\r\nexists . b\n/  true\t)\t,FALSE From -- it's (a; note\nT	'A' +7 >= -- it's (a; note\n(\r\nexists . b\n/  true\t)	FALSE
+\tselect origin.\r\nb != -- it's (a; note\n(7 or -- it's (a; note\n10 or $by -- it's (a; note\n) -- it's (a; note\n,\r\n'a\nb'  OR table.\r\ntable or -- it's (a; note\n'A' or\n'-- (no'  , origin -- it's (a; note\n.\r\nb\t!= (7\tOr\n10\r\nor $by  )  as order -- it's (a; note\nFROM T	origin.\r\nb != -- it's (a; note\n(7 or -- it's (a; note\n10 or $by -- it's (a; note\n)	'a\nb'  OR table.\r\ntable or -- it's (a; note\n'A' or\n'-- (no'	order
+select not (type and one and text), list (distinct first from x1.date offset 0) > 1 / 2 from T	not (type and one and text)	list (distinct first from x1.date offset 0) > 1 / 2
+select not name, $set, cost.on from T	not name	$set	on
+select date.table, (true), data.json.date is null from T	table	(true)	data.json.date is null
+\tselect\t$name,  _y\r\n, -- it's (a; note\n$origin *$origin\tFROM T	$name	_y	$origin *$origin
+select '''', null or json.data.sum or false or null, ($cost), '' from T	''''	null or json.data.sum or false or null	($cost)	''
+select x1.x1 from T	x1
+select cost\n,1 OR'A',\r\ncount . Order is not\nNull FROM T	cost	1 OR'A'	count . Order is not\nNull
+\r\nSelect origin.name =\r\n0  +\tFALSE\t, ('-- (no'\tor\r\nfalse OR count  or\n( ''''\r\n)\n)  / -\torigin . origin ,LIST -- it's (a; note\n( ( $Order )\t,\r\n500 ,7 from Shipment\n. list  limit 3 ) and  (a AND FALSE and  'A'\r\n)  and\r\nnot $Order And $one -- it's (a; note\n, LIST(( $Order  ) , 500\n,\r\n7\tfrom\r\nShipment\r\n. -- it's (a; note\nlist\tLIMIT  3\t)  And\r\n(  a and  FALSE\tAnd\r\n'A'\t)\r\nand\r\nNot\r\n$Order And -- it's (a; note\n$one FROM -- it's (a; note\nT	origin.name =\r\n0  +\tFALSE	('-- (no'\tor\r\nfalse OR count  or\n( ''''\r\n)\n)  / -\torigin . origin	LIST -- it's (a; note\n( ( $Order )\t,\r\n500 ,7 from Shipment\n. list  limit 3 ) and  (a AND FALSE and  'A'\r\n)  and\r\nnot $Order And $one	LIST(( $Order  ) , 500\n,\r\n7\tfrom\r\nShipment\r\n. -- it's (a; note\nlist\tLIMIT  3\t)  And\r\n(  a and  FALSE\tAnd\r\n'A'\t)\r\nand\r\nNot\r\n$Order And -- it's (a; note\n$one
+select exists (asc where (7 or '''' or order.table)) from T	exists (asc where (7 or '''' or order.table))
+select -- it's (a; note\ncount (\tdistinct order\t. Order -- it's (a; note\n.  end where\t''''ORDER by -- it's (a; note\n$first limit -- it's (a; note\n3)\r\nIs Not\nnull\r\nAs -- it's (a; note\nfirst\n,  count(\ndistinct order .\nOrder.\r\nend Where''''\norder By\r\n$first LIMIT 3) IS not null -- it's (a; note\n,TRUE , -- it's (a; note\nFalse From T	first	count(\ndistinct order .\nOrder.\r\nend Where''''\norder By\r\n$first LIMIT 3) IS not null	TRUE	False
+SELECT text as  set\r\n,text\t, text\tfrom\r\nT	!
+ SELECT\r\n$by as  a -- it's (a; note\n, $Order\t, $Order\nFrom  T	!
+ select a -- it's (a; note\n.\nlimit\r\n,$Shipment-\nlist\tas text\r\n, one -- it's (a; note\n, (( type -- it's (a; note\n)\n)\tFROM\tT	limit	text	one	(( type -- it's (a; note\n)\n)
+select TRUE  ,json\n,  (\nNull\r\n) from T	TRUE	json	(\nNull\r\n)
+\nSelect 'it''s'  - -- it's (a; note\n'A'\n,True  ,\t'it''s'  -'A' -- it's (a; note\nFROM T	'it''s'  - -- it's (a; note\n'A'	True	'it''s'  -'A'
+\nselect\r\n( not ( -- it's (a; note\nx1.text\n)),\tend  OR\t$desc  Or\nc -- it's (a; note\n.\torder  OR ( -- it's (a; note\n''\t)  AS by\n,\r\n( 500 ) -- it's (a; note\nAS\non , end\nor  $desc  or -- it's (a; note\nc . -- it's (a; note\norder\tor ( -- it's (a; note\n''\n)from T	( not ( -- it's (a; note\nx1.text\n))	by	on	end\nor  $desc  or -- it's (a; note\nc . -- it's (a; note\norder\tor ( -- it's (a; note\n''\n)
+  select  500 -- it's (a; note\n*  ( Not 2 ) FROM T	500 -- it's (a; note\n*  ( Not 2 )
+select null, null as x1 from T	null	x1
+select(end Or (text\n.  order\t))\n< exists\r\n.\nb .  b\r\n,true as\nlist\r\n,$Shipment\r\nfrom T	(end Or (text\n.  order\t))\n< exists\r\n.\nb .  b	list	$Shipment
+ Select  ( 0\t) -- it's (a; note\n, ( -- it's (a; note\ncost\t.\tdate\n.\nend>=  9223372036854775807  )* ( desc -- it's (a; note\n. end\t!=\n(\tc\n) ) , one\r\nFROM\tT	( 0\t)	( -- it's (a; note\ncost\t.\tdate\n.\nend>=  9223372036854775807  )* ( desc -- it's (a; note\n. end\t!=\n(\tc\n) )	one
+\nselect( ( (\r\nasc -- it's (a; note\n.\r\nset\r\n)\t) )\nOR\ndate\n.\ton .on or\t((\tfalse  ))\r\nor -- it's (a; note\nTrue\tfrom  T	( ( (\r\nasc -- it's (a; note\n.\r\nset\r\n)\t) )\nOR\ndate\n.\ton .on or\t((\tfalse  ))\r\nor -- it's (a; note\nTrue
+select''  FROM\r\nT	''
+select not $desc, b, true from T	not $desc	b	true
+\nSELECT\t1\tas _y\r\n, - set , date As limit FROM\tT	_y	- set	limit
+select count (end where '\\' order by '\\') * c.origin from T	count (end where '\\' order by '\\') * c.origin
+\tSELECT first -- it's (a; note\n.\r\nby\r\n.\r\ndate -- it's (a; note\nFROM T	date
+\nselect  ( 500 -- it's (a; note\nand\r\n'a\nb'\nAND -- it's (a; note\nname . -- it's (a; note\ntype) <=( end\tand -- it's (a; note\n'it''s'and( '-- (no'  )\r\n) ,\r\n(\n500 AND  'a\nb'\tAnd name -- it's (a; note\n.\r\ntype\n)<= (end\nand  'it''s' and -- it's (a; note\n('-- (no') -- it's (a; note\n)\tas count\tfrom\nT	( 500 -- it's (a; note\nand\r\n'a\nb'\nAND -- it's (a; note\nname . -- it's (a; note\ntype) <=( end\tand -- it's (a; note\n'it''s'and( '-- (no'  )\r\n)	count
+select not order.count * $order, not order.count * $order, (10 >= origin) / (not true) from T	!
+ -- it's (a; note\nselect (null)\nis\r\nnull as offset\r\nFrom\tT	offset
+\tselect\r\nnot\r\ncost .end -- it's (a; note\n. weight- null as exists from T	exists
+select $a, $a from T	!
+select 500 > list, (not $Shipment) <= (weight = true) from T	500 > list	(not $Shipment) <= (weight = true)
+select not exists (table), not exists (table) from T	!
+select exists.on, exists.on, not $asc, ($Shipment or first or b) <= max (all count.name from order where sum.list offset $n) from T	!
+ -- it's (a; note\nselect _y,\t_y\n,\r\none -- it's (a; note\n(\tasc . now\n) from\r\nT	!
+\tselect group From\nT	group
+select count (Shipment where '''') = count (all type.weight.now), count (Shipment where '''') = count (all type.weight.now) from T	!
+ -- it's (a; note\nselect text\r\nOR 9223372036854775807,\r\n( '\\'),(  '\\')\tFROM\r\nT	text\r\nOR 9223372036854775807	( '\\')	(  '\\')
+select one.now is not null, (- weight._y.c), not text.date from T	one.now is not null	(- weight._y.c)	not text.date
+select SUM\n(\n$asc)\r\nAS data , -- it's (a; note\nsum\t( $asc )\n,sum  ( -- it's (a; note\n$asc\t) ,\ttrue as first\r\nFrom T	data	sum\t( $asc )	sum  ( -- it's (a; note\n$asc\t)	first
+ select LIST\r\n( desc\r\n, -- it's (a; note\n500 -- it's (a; note\nFROM -- it's (a; note\nfirst\n.\nnow -- it's (a; note\n. desc offset -- it's (a; note\n3\n)\r\nfrom\r\nT	LIST\r\n( desc\r\n, -- it's (a; note\n500 -- it's (a; note\nFROM -- it's (a; note\nfirst\n.\nnow -- it's (a; note\n. desc offset -- it's (a; note\n3\n)
+\nSelect  weight ,\nweight\nAS  count\t,cost\r\n.\r\na\n,weight -- it's (a; note\nFrom T	!
+ -- it's (a; note\nselect\r\ndate\r\n-  7 -- it's (a; note\n, -- it's (a; note\ndate -\t7\r\nFrom\r\nT	date\r\n-  7	date -\t7
+  select\ta -- it's (a; note\n, TRUE from T	a	TRUE
+select list / '' and 1 and ('') <= c and null as set from T	set
+ -- it's (a; note\nSELECT 10 -- it's (a; note\n,\nNot order from -- it's (a; note\nT	10	Not order
+\tSelect 9223372036854775807\r\n, -- it's (a; note\nnow\r\n,\t9223372036854775807\n,  c\r\nFROM -- it's (a; note\nT	!
+select exists (b), exists (b), first.data.count, by.type from T	!
+select (($end)), asc.a, null, $date from T	(($end))	a	null	$date
+Select  10 As\r\norigin FROM\r\nT	origin
+ select _y , _y  ,cost FROM T	!
+select limit from T	limit
+select 0 as sum from T	sum
+select 'A', desc.name.list as c, 'A' from T	!
+SELECT\n(\tname\n)\r\n, -- it's (a; note\nend FROM\r\nT	(\tname\n)	end
+select 7, count (text.x1 where first.offset order by 9223372036854775807 desc offset 3), 'a\nb' from T	7	count (text.x1 where first.offset order by 9223372036854775807 desc offset 3)	'a\nb'
+select - (group - c), (null) is not null or offset or set.offset or 9223372036854775807 >= $by from T	- (group - c)	(null) is not null or offset or set.offset or 9223372036854775807 >= $by
+SELECT (on)\tAS b  ,''''  from T	b	''''
+ -- it's (a; note\nselect Avg(  ALL (data.\toffset -- it's (a; note\nor 2\t)\nfrom\nlist\r\n.\tset . -- it's (a; note\nfirst\r\n) ,\ncount (\n*\tfrom\nasc . -- it's (a; note\nsum.\ta -- it's (a; note\nAS list WHERE\r\ndesc  ) ,  (\n(group .sum  )  )  FROM -- it's (a; note\nT	Avg(  ALL (data.\toffset -- it's (a; note\nor 2\t)\nfrom\nlist\r\n.\tset . -- it's (a; note\nfirst\r\n)	count (\n*\tfrom\nasc . -- it's (a; note\nsum.\ta -- it's (a; note\nAS list WHERE\r\ndesc  )	(\n(group .sum  )  )
+ Select  10\n,\t10 ,\ncount\n(\ndistinct\norigin.\r\ndesc Where -- it's (a; note\nfirst\nORDER\tby $origin  , -- it's (a; note\n$b asc )from\nT	!
+select  $c and 'é ☃' -- it's (a; note\nas\nname\nFrom T	name
+SELECT false and\nnot\r\nname -- it's (a; note\n.\r\norigin\n,\tnull\t, False -- it's (a; note\nAND Not name\t.origin  As date FROM T	false and\nnot\r\nname -- it's (a; note\n.\r\norigin	null	date
+ select (\nNULL)\nfrom\tT	(\nNULL)
+select 'it''s', list ($origin and offset.count.first from x1 where 500), (end.date) from T	'it''s'	list ($origin and offset.count.first from x1 where 500)	(end.date)
+select list (not data.json, 1 + end.x1 from x1.table where not 9223372036854775807 limit 0), null as a, null from T	list (not data.json, 1 + end.x1 from x1.table where not 9223372036854775807 limit 0)	a	null
+ Select -- it's (a; note\n0,\r\nFALSE\r\n,  true  OR -- it's (a; note\n7\r\nFROM T	0	FALSE	true  OR -- it's (a; note\n7
+select 10 and c, ($one + ('\\' != 2)) as date from T	10 and c	date
+Select exists\t.\ndesc.origin -- it's (a; note\n, origin.list\t.order\tas\tcount\tFrom\nT	origin	count
+Select\r\n(  count (* from  one  )\r\n)\t, -- it's (a; note\nexists!=Order , (- -- it's (a; note\n( 10 / (desc .\nexists -- it's (a; note\n)\n)\r\n)\n,\nTrue\tfrom\tT	(  count (* from  one  )\r\n)	exists!=Order	(- -- it's (a; note\n( 10 / (desc .\nexists -- it's (a; note\n)\n)\r\n)	True
+ select((\r\nweight\tor -- it's (a; note\nset -- it's (a; note\n.\r\njson\r\nor\ntrue\tor'é ☃' ) ) /\t(FALSE\t/\n$limit ) -- it's (a; note\n,\t(\r\n(\r\nweight\tOr\nset . -- it's (a; note\njson  Or true Or\t'é ☃'\n)\r\n)\r\n/( false/$limit\t) -- it's (a; note\n, _y. cost\n.\tlist -- it's (a; note\nor one(\r\n_y -- it's (a; note\n)  OR\r\none( count -- it's (a; note\nas b where  first\r\n.  c ) or -- it's (a; note\none\t,\t$limit from\r\nT	((\r\nweight\tor -- it's (a; note\nset -- it's (a; note\n.\r\njson\r\nor\ntrue\tor'é ☃' ) ) /\t(FALSE\t/\n$limit )	(\r\n(\r\nweight\tOr\nset . -- it's (a; note\njson  Or true Or\t'é ☃'\n)\r\n)\r\n/( false/$limit\t)	_y. cost\n.\tlist -- it's (a; note\nor one(\r\n_y -- it's (a; note\n)  OR\r\none( count -- it's (a; note\nas b where  first\r\n.  c ) or -- it's (a; note\none	$limit
+select-\r\n(cost AND count)  as name ,\t($data -- it's (a; note\n)\n,  data.one*\r\n'''' , -\tweight\r\n<list. -- it's (a; note\none\r\n-0 From T	name	($data -- it's (a; note\n)	data.one*\r\n''''	-\tweight\r\n<list. -- it's (a; note\none\r\n-0
+select (list (false from first.name as json limit 3 offset 0) > count (* from sum.table as exists where order.sum)) from T	(list (false from first.name as json limit 3 offset 0) > count (* from sum.table as exists where order.sum))
+ -- it's (a; note\nSelect\r\n'it''s' , -- it's (a; note\nsum .\ttable\n>  '''' , -- it's (a; note\navg\n(\nDISTINCT\r\nfalse -- it's (a; note\n)  ,\navg ( -- it's (a; note\nDistinct false)FROM\nT	'it''s'	sum .\ttable\n>  ''''	avg\n(\nDISTINCT\r\nfalse -- it's (a; note\n)	avg ( -- it's (a; note\nDistinct false)
+ SELECT Order -- it's (a; note\n,  limit ,Order from T	!
+\r\nselect -- it's (a; note\n'A' and $exists\r\n=$json\t,\t'A' From -- it's (a; note\nT	'A' and $exists\r\n=$json	'A'
+ -- it's (a; note\nselect(  'A'+ 7)\tFROM T	(  'A'+ 7)
+select _y, 'a\nb' is not null from T	_y	'a\nb' is not null
+  Select AVG\n(  All\r\n'é ☃' FROM json -- it's (a; note\n. c where ( 10) -- it's (a; note\norder By\tcount\r\n.text, -- it's (a; note\noffset -- it's (a; note\n.order -- it's (a; note\n.\tx1\nDesc\n),avg  (ALL  'é ☃' FROM\njson .\tc where(10 -- it's (a; note\n)order by -- it's (a; note\ncount\r\n.text, -- it's (a; note\noffset\r\n.\r\norder . x1\nDESC\t)\r\n, $end,\n$end  From\tT	!
+select (a) / 500, count (distinct on.name where type.limit) and (list.origin or '\\' or null or data) and not 'é ☃' from T	(a) / 500	count (distinct on.name where type.limit) and (list.origin or '\\' or null or data) and not 'é ☃'
+select $Order >= 'é ☃', $Order >= 'é ☃' from T	!
+ select\r\n'' -- it's (a; note\nas list FROM T	list
+  SELECT -- it's (a; note\n( ''''  ) /  sum -- it's (a; note\n.set AS set -- it's (a; note\nFrom T	set
+select end.offset from T	offset
+\r\nSelect 9223372036854775807+  set  ,Count ( -- it's (a; note\nFALSE From\r\non\t.sum .  _y -- it's (a; note\nWHERE\r\n7 ORDER\nby 2\nasc  limit\n$n\tOFFSET\r\n3  )  ,'a\nb' -- it's (a; note\n,\n9223372036854775807 +  set\tfrom\nT	9223372036854775807+  set	Count ( -- it's (a; note\nFALSE From\r\non\t.sum .  _y -- it's (a; note\nWHERE\r\n7 ORDER\nby 2\nasc  limit\n$n\tOFFSET\r\n3  )	'a\nb'	9223372036854775807 +  set
+ -- it's (a; note\nSelect\t9223372036854775807 -- it's (a; note\n,\t$exists,one\t( -- it's (a; note\nname\t. -- it's (a; note\ndate  . -- it's (a; note\nlimit\n) -- it's (a; note\nFROM T	9223372036854775807	$exists	one\t( -- it's (a; note\nname\t. -- it's (a; note\ndate  . -- it's (a; note\nlimit\n)
+SELECT count,\tcount ,\r\ncount  ,\r\nexists.on.\r\nlimit >count As  json From T	!
+select (by.name), exists <= 'it''s', count (* from one limit 0) from T	(by.name)	exists <= 'it''s'	count (* from one limit 0)
+select list (exists.Order, not true from name.b as c), one (sum where group.order) or '' is not null or desc and data and order.table and on.first, '\\' as by, '\\' from T	list (exists.Order, not true from name.b as c)	one (sum where group.order) or '' is not null or desc and data and order.table and on.first	by	'\\'
+select table\t.\tgroup\tas\ncount,min -- it's (a; note\n(\r\nDistinct(  one.\nexists.b  ) from set .\tdata where\t$text  OFFSET\n$n -- it's (a; note\n) is\tnot Null\t,  ( (b)\t!=7\n)\tFROM\nT	count	min -- it's (a; note\n(\r\nDistinct(  one.\nexists.b  ) from set .\tdata where\t$text  OFFSET\n$n -- it's (a; note\n) is\tnot Null	( (b)\t!=7\n)
+select _y.name, a, 9223372036854775807, $cost is null from T	name	a	9223372036854775807	$cost is null
+ SELECT  ((  b .cost\t-$x1 )\t) / Null\r\nAs  date\n,\ttrue\r\nFROM T	date	true
+select (on.desc or Order.Shipment) and null, (on.desc or Order.Shipment) and null as table from T	(on.desc or Order.Shipment) and null	table
+\nselect -- it's (a; note\n'-- (no' -- it's (a; note\n, '-- (no' -- it's (a; note\n, first\nfrom T	!
+select (\r\nlimit)  as\nShipment ,\r\n'a\nb'\nIs not NULL -- it's (a; note\nas set FROM -- it's (a; note\nT	Shipment	set
+  select  $name\t, -- it's (a; note\ndesc-\r\ntext FROM T	$name	desc-\r\ntext
+SELECT  end FROM\tT	end
+SELECT ( 'é ☃') as -- it's (a; note\nasc\t, 2 , -- it's (a; note\n(  (\r\n$type ) -- it's (a; note\n)>\r\n'A'OR\tjson\n. group from  T	asc	2	(  (\r\n$type ) -- it's (a; note\n)>\r\n'A'OR\tjson\n. group
+\tselect -- it's (a; note\n0 >=\t'a\nb' AS end from T	end
+\tselect '''' ,  ''''\nas sum\r\n, Null , -- it's (a; note\nnull -- it's (a; note\nAS x1 FROM T	''''	sum	Null	x1
+\r\nselect\nNOT\t'it''s' -- it's (a; note\n,by\r\n.group .\tfirst\tas Shipment\r\n,data from T	NOT\t'it''s'	Shipment	data
+select 500, 500, count.by from T	!
+\r\nSelect -- it's (a; note\nnow.name OR\t'it''s' or $now AS\tweight -- it's (a; note\n,7,text .  json\r\nas  data , -- it's (a; note\n7 AS -- it's (a; note\norder FROM\r\nT	weight	7	data	order
+ SELECT TRUE\tas origin\r\n,\ttrue -- it's (a; note\n,\tTRUE\r\nas order\n,\n(\nend\t.data .\r\nb -- it's (a; note\n+ asc\n) * (\tNot'\\'\r\n)From T	origin	true	order	(\nend\t.data .\r\nb -- it's (a; note\n+ asc\n) * (\tNot'\\'\r\n)
+select asc as weight, false or $origin, asc from T	weight	false or $origin	asc
+ -- it's (a; note\nselect Max(  list -- it's (a; note\n)\r\n,\tmax( list\t)\n, -- it's (a; note\nmax  (  list  )From T	Max(  list -- it's (a; note\n)	max( list\t)	max  (  list  )
+select'-- (no'\r\n* limit .\ttable -- it's (a; note\nFrom T	'-- (no'\r\n* limit .\ttable
+\nSelect\t-( date  -exists\n)  ,\r\n-( date\r\n-exists)\n,( Null)\r\nfrom\tT	-( date  -exists\n)	-( date\r\n-exists)	( Null)
+SELECT 9223372036854775807\nAS\nOrder\t, 9223372036854775807 as  Shipment\r\n,\r\n(  name )AS\tend ,\n9223372036854775807  As\t_y  FROM T	Order	Shipment	end	_y
+select (count), (x1.sum), (type.date.b or 2 or desc) or (one (type.count where one.order)), (x1.sum) from T	!
+\nselect date From\tT	date
+ -- it's (a; note\nSELECT cost\r\nor\r\nend  . -- it's (a; note\n_y  .\r\nc\r\n,weight\t.  set ,  cost\nOR end  . _y . c\r\nfrom T	cost\r\nor\r\nend  . -- it's (a; note\n_y  .\r\nc	set	cost\nOR end  . _y . c
+select ($by), (null), $asc > (false) from T	($by)	(null)	$asc > (false)
+select list (distinct 500, _y.text from cost.weight where ('a\nb') limit $n) is null from T	list (distinct 500, _y.text from cost.weight where ('a\nb') limit $n) is null
+Select group  . asc -- it's (a; note\nAs -- it's (a; note\nShipment, -- it's (a; note\ngroup\r\n.\r\nasc ,  Not\n( first )  from T	Shipment	asc	Not\n( first )
+ Select ( 'A' or -- it's (a; note\ntext.\tdate  .  c\nor -- it's (a; note\n1  Or limit -- it's (a; note\n) +\t$exists\t/  $_y\n,\tlist.exists AS\nOrder ,(Min\t( ''\tFROM -- it's (a; note\nby\n.\none\r\n.\nby Order BY set desc,\r\n( 'it''s'\n)  desc\tLIMIT\n3 -- it's (a; note\nOffset 3 ) )  * (\r\none. data or\nexists )\r\nfrom T	( 'A' or -- it's (a; note\ntext.\tdate  .  c\nor -- it's (a; note\n1  Or limit -- it's (a; note\n) +\t$exists\t/  $_y	Order	(Min\t( ''\tFROM -- it's (a; note\nby\n.\none\r\n.\nby Order BY set desc,\r\n( 'it''s'\n)  desc\tLIMIT\n3 -- it's (a; note\nOffset 3 ) )  * (\r\none. data or\nexists )
+select not $sum, count (all 'it''s'), 'A', avg (all cost.json) as set from T	not $sum	count (all 'it''s')	'A'	set
+Select\r\nTrue\n+  $group\r\n, -- it's (a; note\n(  by>\n$name -- it's (a; note\n) IS -- it's (a; note\nnot NULL\r\nFrom -- it's (a; note\nT	True\n+  $group	(  by>\n$name -- it's (a; note\n) IS -- it's (a; note\nnot NULL
+\tSelect\n$text from -- it's (a; note\nT	$text
+select (1), end + exists <= (false < $group) from T	(1)	end + exists <= (false < $group)
+\r\nselect\r\nb. group\r\n,b.\r\ngroup\r\nfrom\nT	!
+ SELECT '-- (no' -- it's (a; note\nAS exists\n,\r\n'-- (no', -- it's (a; note\n'-- (no' -- it's (a; note\nFROM T	!
+\r\nselect  'it''s'from T	'it''s'
+ Select (desc  and\tlist . -- it's (a; note\nfirst\n)\t, (\tdesc -- it's (a; note\nand\tlist.first ) ,\t(\tdesc and list .first)\r\n,\r\n( -- it's (a; note\n$text\n)FROM  T	(desc  and\tlist . -- it's (a; note\nfirst\n)	(\tdesc -- it's (a; note\nand\tlist.first )	(\tdesc and list .first)	( -- it's (a; note\n$text\n)
+\r\nselect order  from T	order
+  SELECT $order ,'it''s'\tAs\ton FROM T	$order	on
+select 2, type from T	2	type
+select\nsum as table from\tT	table
+\nselect\t-$c as Shipment,\t( ( -- it's (a; note\nasc -- it's (a; note\n. -- it's (a; note\none)\n-exists )as\ndesc from T	Shipment	desc
+\nselect\n'a\nb'\n,\r\n2 -$count\n,  0 from -- it's (a; note\nT	'a\nb'	2 -$count	0
+\r\nselect  NOT  origin\t.\njson\r\nFROM T	NOT  origin\t.\njson
+ SELECT -- it's (a; note\nShipment\t.  _y -- it's (a; note\n,7  FROM\nT	_y	7
+\r\nselect -- it's (a; note\n_y . name\t.origin,order\r\n. origin .  date FROM T	origin	date
+  SELECT-\ncost .  text .x1\n!=\r\nend\t/ ( group ) from T	-\ncost .  text .x1\n!=\r\nend\t/ ( group )
+SELECT limit  .\nlimit  * _y -- it's (a; note\nAS by, '''' -- it's (a; note\n,\nlimit .\nlimit\t*_y  FROM\r\nT	by	''''	limit .\nlimit\t*_y
+ SELECT(\tc\n)\r\n, -- it's (a; note\n(  c )  ,(c\t)  ,group is\nNULL\nfrom T	(\tc\n)	(  c )	(c\t)	group is\nNULL
+SELECT -- it's (a; note\n($a ) - 'A', -- it's (a; note\nfalse,\n(\nweight .\nnow\n)\tfrom\tT	($a ) - 'A'	false	(\nweight .\nnow\n)
+select one (x1.end where 500 or 9223372036854775807), one (x1.end where 500 or 9223372036854775807), one (x1.end where 500 or 9223372036854775807) from T	!
+select 1 -- it's (a; note\n,offset -- it's (a; note\nas\nsum  FROM\tT	1	sum
+Select'it''s', -- it's (a; note\n( -- it's (a; note\nNot ''\t) -- it's (a; note\n>=asc .\r\norigin\t.\ntype  +\non ,  (\tNot''\n) >= asc.origin . -- it's (a; note\ntype+\r\non AS\ncount , -- it's (a; note\nShipment\tfrom T	'it''s'	( -- it's (a; note\nNot ''\t) -- it's (a; note\n>=asc .\r\norigin\t.\ntype  +\non	count	Shipment
+select  not\t(\n'-- (no'\t)\t, (\r\n''''\r\n) -- it's (a; note\nFROM T	not\t(\n'-- (no'\t)	(\r\n''''\r\n)
+select -- it's (a; note\n'\\'\r\nas\r\na  , ( offset.\nset\t>=asc.end . -- it's (a; note\nsum)\r\n* (FALSE is NULL\r\n)\r\nFrom\r\nT	a	( offset.\nset\t>=asc.end . -- it's (a; note\nsum)\r\n* (FALSE is NULL\r\n)
+ select -- it's (a; note\n'a\nb'\r\n,\r\n$list -- it's (a; note\n,\n$end,\n(\r\n'') -- it's (a; note\nfrom T	'a\nb'	$list	$end	(\r\n'')
+select 'é ☃' < (one.Shipment) from T	'é ☃' < (one.Shipment)
+ SELECT\nexists(b Where 10\t) -- it's (a; note\n-\r\nsum -- it's (a; note\n(\nFALSE) ,a .\tlist -- it's (a; note\n.cost\tAs -- it's (a; note\nby  , -- it's (a; note\n($sum\t)\n,a\t.\nlist -- it's (a; note\n.\ncost  from\r\nT	exists(b Where 10\t) -- it's (a; note\n-\r\nsum -- it's (a; note\n(\nFALSE)	by	($sum\t)	cost
+\nSELECT\r\ntrue  Is Null from\r\nT	true  Is Null
+ SELECT -  $weight as list ,\r\n(\t(2 )\r\nand\t2 )IS Null  As\r\nend\r\n,  _y.table.  desc< c .\r\nnow  From T	list	end	_y.table.  desc< c .\r\nnow
+select\t'A'\tFROM\r\nT	'A'
+ select- ( -- it's (a; note\nc\r\n)  , $desc -- it's (a; note\nAND $type -( -- it's (a; note\nfirst.  _y  .\ta  )\t, one( type .  order. -- it's (a; note\njson ) FROM\r\nT	- ( -- it's (a; note\nc\r\n)	$desc -- it's (a; note\nAND $type -( -- it's (a; note\nfirst.  _y  .\ta  )	one( type .  order. -- it's (a; note\njson )
+select (false = false) from T	(false = false)
+\nselect  ( exists)is not\nnull\t, False -- it's (a; note\nfrom T	( exists)is not\nnull	False
+Select count -- it's (a; note\nas sum From -- it's (a; note\nT	sum
+SELECT\n'it''s' -- it's (a; note\n/\r\n$name , 'é ☃'\r\n,\tlimit FROM  T	'it''s' -- it's (a; note\n/\r\n$name	'é ☃'	limit
+ select( -- it's (a; note\n$date -- it's (a; note\n)From\r\nT	( -- it's (a; note\n$date -- it's (a; note\n)
+  select on\r\n. first -- it's (a; note\n,\r\n( set\nand a\n.limit AND -- it's (a; note\n'it''s' AND (\t7)\t) IS null -- it's (a; note\n,COUNT  ( *\t)as data ,  desc .a or ( $sum )Or -- it's (a; note\ntable FROM  T	first	( set\nand a\n.limit AND -- it's (a; note\n'it''s' AND (\t7)\t) IS null	data	desc .a or ( $sum )Or -- it's (a; note\ntable
+select $json is null, 'A', (not true) < ((not ($limit))) from T	$json is null	'A'	(not true) < ((not ($limit)))
+ Select  date\n.json\t, $type\t, -- it's (a; note\nAvg  ( distinct\r\nfirst\r\n<\tc  FROM  limit ) ,(( 'é ☃' ) ) -- it's (a; note\nor $sum or NULL  or  true AS name from  T	json	$type	Avg  ( distinct\r\nfirst\r\n<\tc  FROM  limit )	name
+ Select 0\t,\r\n'-- (no'  , 9223372036854775807 from\tT	0	'-- (no'	9223372036854775807
+  select -- it's (a; note\n$sum\nor  $desc\tor  x1 -- it's (a; note\n. -- it's (a; note\nweight\tOR  a\n, count\t( one . -- it's (a; note\ncount where  set  offset 3 -- it's (a; note\n)\tFrom  T	$sum\nor  $desc\tor  x1 -- it's (a; note\n. -- it's (a; note\nweight\tOR  a	count\t( one . -- it's (a; note\ncount where  set  offset 3 -- it's (a; note\n)
+SELECT\tsum,\r\none .\ntype -- it's (a; note\n= '-- (no'\n,one . type  = '-- (no' from T	sum	one .\ntype -- it's (a; note\n= '-- (no'	one . type  = '-- (no'
+\nSelect -- it's (a; note\nset -- it's (a; note\n.  json .\tjson is NULL, (\r\nCount ( DISTINCT\torigin  WHERE\nc . end\tLIMIT\r\n0\n)\n/\n(false)\r\n)from T	set -- it's (a; note\n.  json .\tjson is NULL	(\r\nCount ( DISTINCT\torigin  WHERE\nc . end\tLIMIT\r\n0\n)\n/\n(false)\r\n)
+\nSELECT  'a\nb'\tas\ta -- it's (a; note\n, (\r\ncount ( _y -- it's (a; note\nwhere $group limit\n$n\nOffset -- it's (a; note\n0 )) ,\t'a\nb' From\tT	a	(\r\ncount ( _y -- it's (a; note\nwhere $group limit\n$n\nOffset -- it's (a; note\n0 ))	'a\nb'
+ -- it's (a; note\nselect 2\nfrom T	2
+select\r\n'a\nb', -- it's (a; note\n_y .  data  AND\n(\n'é ☃'  and\norder. type.  set  )from\tT	'a\nb'	_y .  data  AND\n(\n'é ☃'  and\norder. type.  set  )
+ -- it's (a; note\nSELECT  ''''\r\n,\nset.\r\norigin,\t(\nexists\r\n.\nnow) -- it's (a; note\n,  _y from T	''''	origin	(\nexists\r\n.\nnow)	_y
+ -- it's (a; note\nSelect\r\n$name\t>= -- it's (a; note\n(\r\n_y\n)\r\nand  (  'é ☃'), -- it's (a; note\nnot 2  ,\r\nnot -- it's (a; note\n2 as -- it's (a; note\nnow ,\r\nnot\r\n2\r\nFROM\r\nT	$name\t>= -- it's (a; note\n(\r\n_y\n)\r\nand  (  'é ☃')	not 2	now	not\r\n2
+  SELECT\r\n((  9223372036854775807>= 10\t)\n)\t>=\n(\t$x1\t= 1 -- it's (a; note\n), '\\',\t(\nexists +\tc\n. exists) -- it's (a; note\nFROM  T	((  9223372036854775807>= 10\t)\n)\t>=\n(\t$x1\t= 1 -- it's (a; note\n)	'\\'	(\nexists +\tc\n. exists)
+\nselect\n( data\t. set) -- it's (a; note\nfrom\tT	( data\t. set)
+\r\nselect TRUE\nAs -- it's (a; note\nnow, true FROM T	now	true
+select '''', $asc as text, ($json), text.a from T	''''	text	($json)	a
+ select origin\t,\r\norigin\t, sum -- it's (a; note\n(\n''''  and\tNull  AND $set -- it's (a; note\nAnd\tc -- it's (a; note\n. limit -- it's (a; note\nFROM  now\r\n.\ntable LIMIT  $n OFFSET 0\n) -- it's (a; note\nas asc\r\nFrom\nT	!
+Select 'it''s', NULL\r\n,\nfirst As exists FROM\nT	'it''s'	NULL	exists
+\tselect json  is\r\nnot -- it's (a; note\nNull\nFrom T	json  is\r\nnot -- it's (a; note\nNull
+select sum (all limit from end.json as Order where ('é ☃') order by on.group asc) > list (distinct end from count.on where $json limit $n), sum (all limit from end.json as Order where ('é ☃') order by on.group asc) > list (distinct end from count.on where $json limit $n) from T	!
+\nselect\r\n- -- it's (a; note\nasc\nFROM  T	- -- it's (a; note\nasc
+ Select\r\n(''''  ) as b -- it's (a; note\nFrom T	b
+ -- it's (a; note\nselect 10 ,10 -- it's (a; note\n, -- it's (a; note\n- - null  from T	!
+select (true) is null, one (x1.first.data as _y), $set, count (*) from T	(true) is null	one (x1.first.data as _y)	$set	count (*)
+select table, $sum is not null and true and not c.b, 500, $sum is not null and true and not c.b from T	!
+select order\r\n,  order\tfrom\r\nT	!
+Select ( False ) or\n( 10  ) ,\nlimit  .  one ,\r\n('A')  !=\r\n((\tnull  )\r\nIS Not -- it's (a; note\nNull)\t,\t10 from\nT	( False ) or\n( 10  )	one	('A')  !=\r\n((\tnull  )\r\nIS Not -- it's (a; note\nNull)	10
+ SELECT offset\r\n.\tweight .\r\ndata\r\n, offset\t. weight  .data\r\n,  offset  .\r\nweight  .  data\nFROM T	!
+select data.first from T	first
+select -- it's (a; note\n( -- it's (a; note\n-  ( -- it's (a; note\n'\\' >  order -- it's (a; note\n. -- it's (a; note\nc  )\r\n),(\t-( '\\'\n> order . -- it's (a; note\nc\r\n) ) , -- it's (a; note\n-\r\n$name\tfrom  T	( -- it's (a; note\n-  ( -- it's (a; note\n'\\' >  order -- it's (a; note\n. -- it's (a; note\nc  )\r\n)	(\t-( '\\'\n> order . -- it's (a; note\nc\r\n) )	-\r\n$name
+select data - $list or (asc) = true or (exists (Shipment.a.data where '')) or end >= $weight as count, ((not - '-- (no')) as list from T	count	list
+select name.group from T	group
+ Select\r\n500 ,\r\n500\r\n, -- it's (a; note\n'it''s'\nfrom T	!
+ select\r\nsum  (\r\nx1 From\r\n_y\r\n.\r\n_y\nas group  order\r\nBY FALSE -- it's (a; note\ndesc\r\nlimit 3)\t>=\t$desc\nFrom  T	sum  (\r\nx1 From\r\n_y\r\n.\r\n_y\nas group  order\r\nBY FALSE -- it's (a; note\ndesc\r\nlimit 3)\t>=\t$desc
+select cost.set, - (2 != $one), min ('\\' from count as end) * ('''' or $weight or end.b.json) from T	set	- (2 != $one)	min ('\\' from count as end) * ('''' or $weight or end.b.json)
+ select\r\nfirst\r\n.\r\non -- it's (a; note\n,\n(\ncost .\r\nset) -- it's (a; note\n,\tNull\nAs\nb from T	on	(\ncost .\r\nset)	b
+SELECT -- it's (a; note\nEXISTS (  text .\r\nsum\r\nas set where\r\ncount\t( -- it's (a; note\na\t. Order\tWHERE date)) FROM T	EXISTS (  text .\r\nsum\r\nas set where\r\ncount\t( -- it's (a; note\na\t. Order\tWHERE date))
+select '', null as b from T	''	b
+  SELECT  $Shipment\tFrom\tT	$Shipment
+select 9223372036854775807 + (not true), true, (('it''s') != (7)) as asc, true from T	!
+select\t$b\n, Exists(\nend  Where -- it's (a; note\none -- it's (a; note\n. weight\t)Is Not null -- it's (a; note\n,\r\ncost\n,\r\nShipment As\ndata FROM\tT	$b	Exists(\nend  Where -- it's (a; note\none -- it's (a; note\n. weight\t)Is Not null	cost	data
+select count is null as _y, $Order as count, $Order as sum from T	_y	count	sum
+\nSelect  not\n-1\t, -- it's (a; note\nNOT -- it's (a; note\n- -- it's (a; note\n1 ,list\t(true\r\n- a -- it's (a; note\nfrom\r\nlimit  .\norder ) -- it's (a; note\nAs\r\ncount From  T	not\n-1	NOT -- it's (a; note\n- -- it's (a; note\n1	count
+ Select\nb -- it's (a; note\n, b from\tT	!
+select 'it''s', first, ('é ☃' <= '-- (no') != 10 from T	'it''s'	first	('é ☃' <= '-- (no') != 10
+  select -- it's (a; note\n$a\t*end  >=(\n(\tset\nOr(\r\nOrder  ) -- it's (a; note\nOR $asc -- it's (a; note\n) -- it's (a; note\n)\n,\t10 ,10\r\nas type , -- it's (a; note\nnull -- it's (a; note\nfrom\tT	$a\t*end  >=(\n(\tset\nOr(\r\nOrder  ) -- it's (a; note\nOR $asc -- it's (a; note\n) -- it's (a; note\n)	10	type	null
+select 500, data.data, a.list from T	500	data	list
+ -- it's (a; note\nselect  not\r\n-(  false\r\n)\nAS c\t,\ttable\r\n.group -- it's (a; note\n.set,Not -\r\n( FALSE),table -- it's (a; note\n.\r\ngroup . set FROM\nT	!
+select exists.json, exists.json, asc.on as _y from T	!
+\r\nselect text\r\n, (asc Or group\nor'A' or -- it's (a; note\n$first)\tis NOT  NULL -- it's (a; note\nFrom  T	text	(asc Or group\nor'A' or -- it's (a; note\n$first)\tis NOT  NULL
+\nselect '''' as c , -- it's (a; note\n1 -- it's (a; note\n/ -- it's (a; note\ntype  From T	c	1 -- it's (a; note\n/ -- it's (a; note\ntype
+ SELECT  ( -- it's (a; note\n-text -- it's (a; note\n.json . group)  ,\t(\ta )as set  ,1 Or -- it's (a; note\ndate  . -- it's (a; note\norder <=$set\tFROM -- it's (a; note\nT	( -- it's (a; note\n-text -- it's (a; note\n.json . group)	set	1 Or -- it's (a; note\ndate  . -- it's (a; note\norder <=$set
+select desc, (set) as on from T	desc	on
+ -- it's (a; note\nSelect\nset\t, Null FROM\tT	set	Null
+select order, '', '', order as Shipment from T	!
+select desc.first as _y, 9223372036854775807, false != 'it''s' from T	_y	9223372036854775807	false != 'it''s'
+select sum ($set) as Order, sum ($set), list, list from T	!
+select 500,\t$set  -desc\t. -- it's (a; note\nlimit\n,\r\n2\n,-\tnow from\nT	500	$set  -desc\t. -- it's (a; note\nlimit	2	-\tnow
+ SELECT\t$weight,\r\n-$first FROM  T	$weight	-$first
+select null, 'it''s', null, null from T	!
+select -- it's (a; note\n( (exists .  _y)\r\nis\r\nnull )Is null -- it's (a; note\n,(\r\n(  exists\r\n.  _y\t) IS null  ) -- it's (a; note\nis  null as -- it's (a; note\nweight, count\n.\r\ntable\r\n.\r\nShipment is\nNULL from -- it's (a; note\nT	( (exists .  _y)\r\nis\r\nnull )Is null	weight	count\n.\r\ntable\r\n.\r\nShipment is\nNULL
+ Select\n(\n'it''s')\n,  false, -- it's (a; note\nfalse\r\nAs set\r\nFrom\r\nT	(\n'it''s')	false	set
+ select cost\t, false from -- it's (a; note\nT	cost	false
+select cost.Order from T	Order
+select 10 from T	10
+ -- it's (a; note\nSelect ( Null\n) -- it's (a; note\nfrom T	( Null\n)
+ -- it's (a; note\nSELECT  (  (  json  .\tcount\n.\ndata -- it's (a; note\n) ) From\r\nT	(  (  json  .\tcount\n.\ndata -- it's (a; note\n) )
+select $offset  as  table\t,-'A'\r\nfrom\tT	table	-'A'
+ -- it's (a; note\nselect\t1/\n(  $end and  weight\nand limit\r\n) -- it's (a; note\n,\t1 -- it's (a; note\n/ ( $end -- it's (a; note\nAnd weight And limit\n)  as -- it's (a; note\none  from\r\nT	1/\n(  $end and  weight\nand limit\r\n)	one
+select $now\r\n,\r\n(\r\nCOUNT(\nby.on -- it's (a; note\nWhere 1 )  /\n(\tb Or  True\t))  ,'' from T	$now	(\r\nCOUNT(\nby.on -- it's (a; note\nWhere 1 )  /\n(\tb Or  True\t))	''
+select false, count (*), '\\' from T	false	count (*)	'\\'
+select data, data from T	!
+select 0 from T	0
+\nselect\r\n( True\t) -- it's (a; note\n,( True )as\r\nname\r\n,\r\n( True ) FROM\tT	( True\t)	name	( True )
+select\non . -- it's (a; note\noffset\tAND\n9223372036854775807 -- it's (a; note\nas\r\ntext, on .offset\tand\n9223372036854775807 from T	text	on .offset\tand\n9223372036854775807
+select table, ((not '-- (no')) is not null, true, true from T	!
+select c, not text.sum, ((table) + offset.sum or 'A'), not text.sum from T	!
+select null, 'it''s', 'it''s' as order, desc.type from T	null	'it''s'	order	type
+\tSelect  true, $desc,  $data  from T	true	$desc	$data
+select Order._y as sum from T	sum
+select 0, 7 as cost from T	0	cost
+\r\nSelect\n$a\nis Null from -- it's (a; note\nT	$a\nis Null
+\tSelect not\r\nFALSE\nAS -- it's (a; note\nname FROM T	name
+  Select\n(2\n*true< 10)\r\n,( -- it's (a; note\n2*\ntrue\n<10\r\n)  ,( -- it's (a; note\n2 *True\r\n<\t10)\nFrom\nT	(2\n*true< 10)	( -- it's (a; note\n2*\ntrue\n<10\r\n)	( -- it's (a; note\n2 *True\r\n<\t10)
+ -- it's (a; note\nSELECT  (\ndate. data is\r\nnot Null )  =\r\n( $table\t!=( 'A')  ) AS data from -- it's (a; note\nT	data
+select null, (((- offset)) / ((data and true and (by.a)))) from T	null	(((- offset)) / ((data and true and (by.a))))
+select table .\texists\r\n.by  , table -- it's (a; note\n.\texists -- it's (a; note\n.by,\n9223372036854775807\nAS group From\nT	!
+select 'A', null from T	'A'	null
+ select\r\nONE( -- it's (a; note\nOrder\r\n.\ttext. -- it's (a; note\ntype As origin\t). -- it's (a; note\nname\n. b\r\n> (\n'A'> -- it's (a; note\n_y\n.\r\ndata -- it's (a; note\n) , -- it's (a; note\n(origin -- it's (a; note\n. sum ) FROM T	ONE( -- it's (a; note\nOrder\r\n.\ttext. -- it's (a; note\ntype As origin\t). -- it's (a; note\nname\n. b\r\n> (\n'A'> -- it's (a; note\n_y\n.\r\ndata -- it's (a; note\n)	(origin -- it's (a; note\n. sum )
+\r\nSelect\r\n- -- it's (a; note\ndata,  '' -- it's (a; note\nAS desc,true from  T	- -- it's (a; note\ndata	desc	true
+ -- it's (a; note\nSelect ((\r\nend\t.\tjson IS -- it's (a; note\nNull\tand(\torigin -- it's (a; note\n.\tx1= 10\n) -- it's (a; note\n)  )\r\nAs name  , limit . Shipment  .\n_y  ,  limit\n. Shipment ._y\tFrom\nT	!
+ SELECT  (\nnull\r\nor -- it's (a; note\nc or  $count\r\nor weight . -- it's (a; note\nend\r\n) , -- it's (a; note\n(Null\tor\r\nc or $count -- it's (a; note\nOR\nweight -- it's (a; note\n. -- it's (a; note\nend)\r\nAs type\n,\ttable\tFrom T	(\nnull\r\nor -- it's (a; note\nc or  $count\r\nor weight . -- it's (a; note\nend\r\n)	type	table
+ SELECT now  ,'é ☃'\r\n,$_y as a\n,\ncost  .\r\norigin From T	now	'é ☃'	a	origin
+select x1.Order * $b, 500 as desc, x1.Order * $b as type from T	x1.Order * $b	desc	type
+\r\nSELECT\t2 <=\t$set And\r\nONE\r\n(\na\t) as -- it's (a; note\nnow\t,weight\r\n, 2\r\n<= -- it's (a; note\n$set\tand\tOne\r\n(\r\na )  , (Count\n(\n*\tFROM -- it's (a; note\ntype) -- it's (a; note\n)from T	now	weight	2\r\n<= -- it's (a; note\n$set\tand\tOne\r\n(\r\na )	(Count\n(\n*\tFROM -- it's (a; note\ntype) -- it's (a; note\n)
+select true as sum, false, name.first.b, name.first.b from T	!
+select first / list.set.limit, sum (($order)), first / list.set.limit from T	!
+select true, true, true, count (distinct 10) from T	!
+SELECT  end\t. -- it's (a; note\ndesc from T	desc
+  select -- it's (a; note\n( -- it's (a; note\n$Shipment\t),\tweight\n.group\tand asc And (  10 -- it's (a; note\n)FROM T	( -- it's (a; note\n$Shipment\t)	weight\n.group\tand asc And (  10 -- it's (a; note\n)
+SELECT -- it's (a; note\n( offset\n.by\t)+\r\nb.\ndate\t+\n_y FROM T	( offset\n.by\t)+\r\nb.\ndate\t+\n_y
+ SELECT -- it's (a; note\n$on  , 'it''s' , 10 FROM T	$on	'it''s'	10
+\tselect sum from T	sum
+\tselect list\tOR true\t,\tlist or\tTrue\nas\ntable From  T	list\tOR true	table
+SELECT  ''''\t,\t''''\r\nFROM T	!
+select $offset, $offset, $offset, Order.table from T	!
+select $Order, max ($_y) as weight from T	$Order	weight

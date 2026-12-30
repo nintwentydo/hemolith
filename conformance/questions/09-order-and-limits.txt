@@ -162,6 +162,19 @@ select number from Shipment offset $n
 --- ask
 select number from Shipment limit number
 --- refuse syntax
+--- ask
+select number from Shipment order by number offset -1
+--- refuse bad_count
+--- ask
+select number from Shipment order by number limit 2 offset $n
+--- params
+{"n": -1}
+--- refuse bad_count
+--- ask
+select list(number from departures order by number offset $n) as l from Warehouse
+--- params
+{"n": -9223372036854775807}
+--- refuse bad_count
 
 === Sort by something that isn't selected
 why: Costs upwards from A are 500, 500, 700, then number breaks the tie.

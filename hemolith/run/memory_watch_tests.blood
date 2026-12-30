@@ -1,0 +1,204 @@
+// A layer for tests that goes over another one, counts every call, and fails the ones it's told to.
+//
+// ```blood
+// let watch = new_watch()
+// defer end_watch(move watch)
+// fail_change(watch, .Finish, 1, .TooManyRows)
+// provide { Tables.InMemory(store), WatchedTables(watch) } { run.change(ready, limits) }
+// assert calls_of(watch, .Undo) == 1 && calls_of(watch, .Settle) == 1
+// ```
+//
+// These are plain functions because Blood 0.0.27 doesn't find a method that's in another test file.
+namespace hemolith.run
+
+/// Every op of [[Rows]] and [[Changes]].
+@derive(Copy, Eq, Show)
+priv enum TablesOp {
+    Structure, Scan, Get, Find, NumberOf, Range, Links, Targets, Highest,
+    Begin, Earlier, Insert, Update, Delete, Restructure, Finish, KeepRefusal, Undo, Settle,
+}
+
+/// What's been counted, and what's going to fail. It has to end with [[end_watch]].
+priv struct TablesWatch { state: std.sync.Shared<std.sync.Mutex<WatchState>> }
+
+priv struct WatchState { counts: Vec<WatchCount>, faults: Vec<WatchFault>, order: Vec<TablesOp> }
+
+@derive(Copy)
+priv struct WatchCount { op: TablesOp, calls: u64, rows: u64 }
+
+/// `error` is a [[ChangeError]] for both services. A read can only fail with `Failed`.
+priv struct WatchFault { op: TablesOp, nth: u64, error: ChangeError }
+
+priv fn new_watch() -> TablesWatch { TablesWatch { state: std.sync.Shared.new_mutex(WatchState { counts: [], faults: [], order: [] }) } }
+
+priv fn end_watch(move watch: TablesWatch) {
+    let TablesWatch { state } = move watch
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Makes a reading op fail on its `nth` call, counting from 1. That call never reaches the layer below.
+priv fn fail_read(watch: TablesWatch, op: TablesOp, nth: u64, error: ReadError) { fail_change(watch, op, nth, .Failed(error.clone())) }
+
+/// The same for an op that changes something. `Undo` and `Highest` can't fail, so a fault on them does
+/// nothing.
+priv fn fail_change(watch: TablesWatch, op: TablesOp, nth: u64, error: ChangeError) {
+    std.sync.Shared.with_mutex(watch.state) { mut s => s.faults.push(WatchFault { op, nth, error: error.clone() }) }
+}
+
+/// How often an op was called, the calls that were made to fail included.
+priv fn calls_of(watch: TablesWatch, op: TablesOp) -> u64 { count_of(watch, op).calls }
+
+/// How many rows, numbers or links a reading op gave, over all its calls. Absent ones don't count.
+priv fn rows_of(watch: TablesWatch, op: TablesOp) -> u64 { count_of(watch, op).rows }
+
+/// Every call, in order.
+priv fn order_of(watch: TablesWatch) -> Vec<TablesOp> { std.sync.Shared.with_mutex(watch.state) { mut s => s.order.clone() } }
+
+/// Forgets the counts and the faults.
+priv fn reset_watch(watch: TablesWatch) {
+    std.sync.Shared.with_mutex(watch.state) { mut s =>
+        s.counts.clear()
+        s.faults.clear()
+        s.order.clear()
+    }
+}
+
+priv fn count_of(watch: TablesWatch, op: TablesOp) -> WatchCount {
+    std.sync.Shared.with_mutex(watch.state) { mut s =>
+        let found = WatchCount { op, calls: 0, rows: 0 }
+        for c in s.counts { if c.op == op { found = c } }
+        found
+    }
+}
+
+/// Counts a call, and says how it has to fail, if it does.
+priv fn note_call(watch: TablesWatch, op: TablesOp) -> Option<ChangeError> {
+    std.sync.Shared.with_mutex(watch.state) { mut s =>
+        s.order.push(op)
+        let at = s.counts.len()
+        for i in 0..s.counts.len() { if s.counts[i].op == op { at = i } }
+        if at == s.counts.len() { s.counts.push(WatchCount { op, calls: 0, rows: 0 }) }
+        s.counts[at].calls += 1
+        let nth = s.counts[at].calls
+        let error: Option<ChangeError> = .None
+        for f in s.faults { if f.op == op && f.nth == nth { error = .Some(f.error.clone()) } }
+        error
+    }
+}
+
+priv fn note_read(watch: TablesWatch, op: TablesOp) fails { ReadError } {
+    match note_call(watch, op) {
+        .None => {},
+        .Some(.Failed(e)) => fail e,
+        .Some(_) => fail ReadError { code: "not_a_read_error", at: 0, detail: "A read can only be told to fail with Failed." },
+    }
+}
+
+priv fn note_change(watch: TablesWatch, op: TablesOp) fails { ChangeError } { if note_call(watch, op) is .Some(e) { fail e } }
+
+priv fn note_rows(watch: TablesWatch, op: TablesOp, rows: u64) {
+    std.sync.Shared.with_mutex(watch.state) { mut s => { for i in 0..s.counts.len() { if s.counts[i].op == op { s.counts[i].rows += rows } } } }
+}
+
+priv fn rows_here(batch: RowBatch, from: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..batch.len() { if batch.is_here(i) { n += 1 } }
+    n
+}
+
+priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Changes } {
+    fn structure(mut known: Structure) fails { ReadError } {
+        note_read(watch, .Structure)?
+        Rows.structure(mut known)?
+    }
+    fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } {
+        note_read(watch, .Scan)?
+        let had = batch.len()
+        let more = Rows.scan(table, after, mut batch)?
+        note_rows(watch, .Scan, rows_here(batch, had))
+        more
+    }
+    fn get(table: u32, numbers: [u64], mut batch: RowBatch) fails { ReadError } {
+        note_read(watch, .Get)?
+        let had = batch.len()
+        Rows.get(table, numbers, mut batch)?
+        note_rows(watch, .Get, rows_here(batch, had))
+    }
+    fn find(table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } {
+        note_read(watch, .Find)?
+        let had = batch.len()
+        Rows.find(table, ids, mut batch)?
+        note_rows(watch, .Find, rows_here(batch, had))
+    }
+    fn number_of(table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } {
+        note_read(watch, .NumberOf)?
+        let number = Rows.number_of(table, id)?
+        if number.is_some() { note_rows(watch, .NumberOf, 1) }
+        number
+    }
+    fn range(index: u32, keys: KeyRange, backwards: bool, mut place: Place, mut batch: NumberBatch) -> bool fails { ReadError } {
+        note_read(watch, .Range)?
+        let had = batch.len()
+        let more = Rows.range(index, keys, backwards, mut place, mut batch)?
+        note_rows(watch, .Range, batch.len() - had)
+        more
+    }
+    fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
+        note_read(watch, .Links)?
+        let had = batch.len()
+        let more = Rows.links(index, target, after, mut batch)?
+        note_rows(watch, .Links, batch.len() - had)
+        more
+    }
+    fn targets(index: u32, table: u32, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
+        note_read(watch, .Targets)?
+        let had = batch.len()
+        let more = Rows.targets(index, table, after, mut batch)?
+        note_rows(watch, .Targets, batch.len() - had)
+        more
+    }
+    fn highest(table: u32) -> Option<u64> {
+        let _ = note_call(watch, .Highest)
+        Rows.highest(table)
+    }
+    fn begin(structure: StructureId) fails { ChangeError } {
+        note_change(watch, .Begin)?
+        Changes.begin(structure)?
+    }
+    fn earlier(write: WriteKey) -> Earlier fails { ChangeError } {
+        note_change(watch, .Earlier)?
+        Changes.earlier(write)?
+    }
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } {
+        note_change(watch, .Insert)?
+        Changes.insert(table, id, row)?
+    }
+    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError } {
+        note_change(watch, .Update)?
+        Changes.update(table, number, row)?
+    }
+    fn delete(table: u32, numbers: [u64], most: u64, mut cleared: Vec<RowAt>) fails { ChangeError } {
+        note_change(watch, .Delete)?
+        Changes.delete(table, numbers, most, mut cleared)?
+    }
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError } {
+        note_change(watch, .Restructure)?
+        Changes.restructure(next, steps)?
+    }
+    fn finish(reply: Option<SavedReply>) fails { ChangeError } {
+        note_change(watch, .Finish)?
+        Changes.finish(reply)?
+    }
+    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
+        note_change(watch, .KeepRefusal)?
+        Changes.keep_refusal(reply)?
+    }
+    fn undo() {
+        let _ = note_call(watch, .Undo)
+        Changes.undo()
+    }
+    fn settle() fails { ChangeError } {
+        note_change(watch, .Settle)?
+        Changes.settle()?
+    }
+}

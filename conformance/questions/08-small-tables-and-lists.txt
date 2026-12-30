@@ -237,3 +237,27 @@ select one(inspections where number > 0).number as i from Shipment where number 
 --- ask
 select one(inspections where number > 0).number as i from Shipment where number = 2
 --- refuse not_one
+
+=== A list of pairs keeps the ones that repeat
+why: Two scans say Perth at 5. They're two rows, so both stay unless the list says distinct. A list with nothing in it is empty and not missing, so asking whether one is null is a slip.
+--- schema
+create table Parcel (number int);
+create table Scan (parcel references Parcel inverse scans, place text, hour int)
+--- rows
+table Parcel number
+p [1]
+table Scan parcel place hour
+a ["@p", "Perth", 5]
+b ["@p", "Perth", 5]
+c ["@p", "Perth", 6]
+--- ask
+select list(place, hour from scans order by hour) as every, list(distinct place, hour from scans order by hour) as different from Parcel
+--- answer
+{"every": "list(text, int)", "different": "list(text, int)"}
+[[["Perth", 5], ["Perth", 5], ["Perth", 6]], [["Perth", 5], ["Perth", 6]]]
+--- ask
+select number from Parcel where list(place from scans) is null
+--- refuse type_mismatch
+--- ask
+select number from Parcel where list(place from scans) is not null
+--- refuse type_mismatch

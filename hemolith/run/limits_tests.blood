@@ -1,0 +1,102 @@
+/// Limits on work, memory, rows and time. Each refuses the whole request. None of them ever cuts an
+/// answer short without saying so.
+namespace hemolith.run
+
+priv const LIMITS_SETUP: str = "
+    create table Shop (name text, size int);
+    create table Person (name text, age int, shop references Shop inverse staff);
+    create table Near (a references Shop, b references Shop, far int check (far >= 0), from a to b);
+    create index on Person (age)"
+
+/// 12 shops in a ring, and 60 people.
+priv fn limits_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with(LIMITS_SETUP)?
+    let fill: Vec<str> = []
+    for i in 0..12u64 { fill.push("insert into Shop set name = 's$i', size = $i") }
+    for i in 0..60u64 { fill.push("insert into Person set name = 'someone with quite a long name, number $i', age = ${i * 7 % 60}, shop = one(Shop where size = ${i % 12})") }
+    for i in 0..12u64 { fill.push("insert into Near set a = one(Shop where size = $i), b = one(Shop where size = ${(i + 1) % 12}), far = $i") }
+    assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 84 "
+    store
+}
+
+/// One for every way of going through rows or holding on to them.
+priv const HUNGRY: [str; 16] = [
+    "select name from Person",
+    "select name from Person order by name",
+    "select name from Person order by age limit 5",
+    "select distinct shop.name from Person",
+    "select shop.name, count(*) as n, sum(age) as total from Person group by shop.name order by n",
+    "select name, list(name from staff order by age) as names from Shop",
+    "select name, count(staff where age > 5) as n from Shop",
+    "select name from Shop where exists(staff where age > 55)",
+    "select count(distinct age) as n, max(name) as last from Person",
+    "select start.name as one, end.name as other from reachable(Near)",
+    "select hops, list(name from nodes) as names from shortest(Near) where start.size = 3",
+    "select end.name from cheapest(Near, far) where start.size = 3",
+    "select end.name from paths(Near, 4)",
+    "update Person set age = age + 1 where shop.size < 4",
+    "delete from Person where age > 30",
+    "insert into Shop set name = 'x', size = max(size from Shop)",
+]
+
+priv fn limited(store: MemoryStore, text: str, limits: Limits) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    match (try send(store, request, text, Params.new(), limits, anything)) {
+        .Ok(done) => "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}",
+        .Err(e) => e.code(),
+    }
+}
+
+test "a limit gives the whole answer or an error, and nothing between" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for text in HUNGRY {
+            let whole: str = ""
+            {
+                let store = limits_store()?
+                defer MemoryStore.release(move store)
+                whole = limited(store, text, PLENTY)
+                assert whole.starts_with("changed")
+            }
+            for (code, limit) in [("work_limit", 0u64), ("memory_limit", 1), ("row_limit", 2)] {
+                let stopped: u64 = 0
+                let finished: u64 = 0
+                let store = limits_store()?
+                defer MemoryStore.release(move store)
+                let before = saved_rows(store, ["Shop", "Person"])?
+                let size: u64 = 0
+                while finished == 0 && size < 1_000_000 {
+                    let limits = PLENTY
+                    if limit == 0 { limits.work = size } else if limit == 1 { limits.memory = size * 8 } else { limits.rows = size }
+                    let said = limited(store, text, limits)
+                    if said == code {
+                        stopped += 1
+                        assert saved_rows(store, ["Shop", "Person"])? == before
+                    } else {
+                        if said != whole { dbg("$text with $code $size\n$said") }
+                        assert said == whole
+                        finished += 1
+                    }
+                    size += 1 + size / 16
+                }
+                assert finished == 1
+                // Everything needs some work and some memory. A change has no rows to give.
+                assert stopped > 0 || limit == 2 && !text.starts_with("select")
+            }
+        }
+    }
+}
+
+test "a request stops when its time is up" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let store = limits_store()?
+        defer MemoryStore.release(move store)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        for text in HUNGRY {
+            let limits = PLENTY
+            limits.until = .Some(1_000)
+            assert limited(store, text, limits) == "time_limit"
+            limits.until = .Some(1_001)
+            if text.starts_with("select") { assert limited(store, text, limits).starts_with("changed") }
+        }
+    }
+}

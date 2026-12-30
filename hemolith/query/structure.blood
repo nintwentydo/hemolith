@@ -519,6 +519,7 @@ priv fn drop_change(mut p: Parser) -> Change fails { Stop } {
         },
         .Constraint => {
             p.at += 1
+            if starts_if_exists(p) { fail no_if_exists(mut p) }
             .DropConstraint(name(mut p, "the name of the constraint")?)
         },
         .Unique => {

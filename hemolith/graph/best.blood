@@ -143,6 +143,7 @@ priv fn search_outward<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: P
         let node = b.near.followed[i]
         if node != 0 { add_ready(mut b, node, far, mut kit.meter)? }
     }
+    spend(mut kit.meter, b.ready.len())?
     let rows: [u64] = b.near.nodes.rows
     b.ready.sort_unstable_by { x, y => rows[x.to_u64()].cmp(rows[y.to_u64()]) }
 }
