@@ -453,7 +453,7 @@ test "errors: a log file that only looks longer is made longer before anything g
 }
 
 /// A flush of the data file fails, maybe while a save is in the log and not flushed. After that nobody may write anything: not whoever
-/// waits for that save, and not closing, which has a note for the log and something to tell the root.
+/// waits for that save, and not closing, which has something to tell the root.
 test "errors: a save that was waiting, and closing, write nothing after a failed flush" {
     for (hands_in, waits) in [(true, true), (true, false), (false, false)] {
         provide { std.sys.MemFs, DriveState, DiskFs } {

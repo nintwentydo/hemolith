@@ -208,6 +208,15 @@ def count_of(there):
     return struct.unpack('<Q', there[3, b'n'])[0] if there else 0
 
 
+def wait_until_open(said, p):
+    """The first thing it says is that it has opened. If it takes a minute, something's wrong, and this gives up."""
+    for _ in range(30_000):
+        if os.path.getsize(said) or p.poll() is not None:
+            return
+        time.sleep(0.002)
+    raise AssertionError('it was still opening after a minute')
+
+
 def kill_again_and_again(program, parent, seed, kills):
     folder = tempfile.mkdtemp(prefix=f'kill-{seed}-', dir=parent)
     db = folder + '/db'
@@ -218,8 +227,15 @@ def kill_again_and_again(program, parent, seed, kills):
     for run in range(1, kills + 1):
         with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
             p = subprocess.Popen([program, 'run', db, f'callers={CALLERS}'], stdout=out, stderr=errors)
-            # Some of them die while they're still opening.
-            time.sleep(rnd.uniform(0, 0.02) if run % 5 == 0 else rnd.uniform(0.02, 0.25))
+            # Some die while they're still opening. The rest get their time once it has opened, or a busy computer would never let them
+            # get as far as a load.
+            if run % 5 == 0:
+                time.sleep(rnd.uniform(0, 0.02))
+            elif run % 5 == 1:
+                time.sleep(rnd.uniform(0.02, 0.25))
+            else:
+                wait_until_open(folder + '/said', p)
+                time.sleep(rnd.uniform(0, 0.25))
             early = p.poll()
             p.send_signal(signal.SIGKILL)
             p.wait()
@@ -255,6 +271,7 @@ def kill_again_and_again(program, parent, seed, kills):
     shutil.rmtree(folder)
     # Otherwise it never looked at one.
     assert kills < 100 or len(loads) > 2, 'there were hardly any loads'
+    counts['loads'] = len(loads)
     return counts
 
 
@@ -275,7 +292,7 @@ def main():
                     bad = True
                     print(f'BAD on disk {i + 1}: {type(e).__name__}: {e}. Its files are still there.')
             print(f'disk {i + 1}: {total.get("kills", 0)} kills, {total.get("before_open", 0)} of them while opening, {total.get("writes", 0)} writes, '
-                  f'{total.get("roots", 0)} new roots, {total.get("replayed", 0)} records after the newest root, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
+                  f'{total.get("roots", 0)} new roots, {total.get("loads", 0)} different loads seen, {total.get("replayed", 0)} records after the newest root, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
     sys.exit(1 if bad else 0)
 
 
