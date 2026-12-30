@@ -13,7 +13,7 @@ pub struct Write<S> {
     priv s: S,
     priv number: u64,
     priv drafts: Vec<Draft>,
-    /// Drafts that aren't used any more, to use again.
+    /// Drafts of tree pages that aren't used any more, to use again.
     priv spare: Vec<u32>,
     priv replaced: Vec<Replaced>,
     /// The trees this write has touched. The first is the tree of names.
@@ -159,7 +159,8 @@ priv fn let_go<S>(mut w: Write<S>, at: PageRef, born: u64) {
     let i = at.sum.to_u64()
     if i < w.drafts.len() && w.drafts[i].used {
         w.drafts[i].used = false
-        w.spare.push(at.sum)
+        // A caller may still have a long value that points here. If another one took its place, that would be loaded instead.
+        if w.drafts[i].rank < 2 { w.drafts[i].bytes = [] } else { w.spare.push(at.sum) }
     }
 }
 

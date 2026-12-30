@@ -133,6 +133,31 @@ test "a range never gives a key from outside it, even if the first page has noth
     }
 }
 
+test "a long value that a write has replaced can't be loaded any more" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // One page, and three with a list.
+        for len in [5000u64, 20_000] {
+            let toy = Toy.new()
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            w.put(1, [1u8], Vec.filled<u8>(len, 1))?
+            let got = Entries.new()
+            w.under(1, [], mut got)?
+            let .Long { value } = got.value(0) else { std.test.fail_msg("not long"); return }
+            let out: Vec<u8> = []
+            // The new value is as long as the old one, so nothing about its pages looks different.
+            w.put(1, [1u8], Vec.filled<u8>(len, 2))?
+            w.put(2, [1u8], Vec.filled<u8>(len, 3))?
+            assert (try w.load(value, mut out)) is .Err(.Damaged { .. })
+            assert out.len() == 0 && w.get(1, [1u8], mut out)? && out == Vec.filled<u8>(len, 2)
+            let sealed = w.seal(mut toy.space)?
+            // The pages of the old value never got a number.
+            assert sealed.pages.len() == 3 + 2 * (if len == 5000 { 1 } else { 4 })
+        }
+    }
+}
+
 test "a write can load the long values that it finds, its own and older ones" {
     provide { std.sys.MemFs } {
         let file = no_file()?
