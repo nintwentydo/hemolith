@@ -1,0 +1,47 @@
+// One line for each request, on standard error. It never has a password, a value, query text, or an
+// error's message, because a message can quote any of those.
+namespace hemolith.server
+
+/// How a request went.
+priv struct Outcome {
+    /// 0 when the client left before there was an answer.
+    priv status: u16 = 0,
+    priv code: str = "ok",
+    priv rows: u64 = 0,
+    /// Of the answer, without headers.
+    priv bytes: u64 = 0,
+    /// Only after a good login.
+    priv user: Option<str> = .None,
+}
+
+priv fn write_log(number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(log_line(std.sys.Clock.wall(), number, took_ns, o))
+}
+
+priv fn log_line(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {
+    let time: Vec<u8> = []
+    let second = at.ns / 1_000_000_000
+    hemolith.value.push_timestamp(mut time, second * 1_000_000) ?? ()
+    // Without its Z, because the milliseconds go in between.
+    time.truncate(std.num.max(time.len(), 1u64) - 1)
+    let ms = (at.ns / 1_000_000) % 1000
+    let us = took_ns / 1000
+    let status = if o.status == 0 { "-" } else { "${o.status}" }
+    let user = match o.user { .Some(name) => " user=\"${escaped(name)}\"", .None => "" }
+    "${std.text.from_utf8_lossy(time.view_of())}.${three_digits(ms.to_u64())}Z request=$number status=$status code=${o.code} ms=${us / 1000}.${three_digits(us % 1000)} rows=${o.rows} bytes=${o.bytes}$user"
+}
+
+priv fn three_digits(n: u64) -> str { "${n / 100}${n / 10 % 10}${n % 10}" }
+
+/// `text` on one line, with nothing in it that could look like another part of the log.
+priv fn escaped(text: str) -> str {
+    let out = std.text.Builder.new()
+    for c in text.chars() {
+        let n: u32 = c
+        // Quotes, control characters, and the marks that break lines or change the reading direction.
+        let hide = n == 0x22 || n == 0x5c || n < 0x20 || (n >= 0x7f && n < 0xa0) || n == 0x61c || (n >= 0x200b && n <= 0x200f)
+            || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2060 && n <= 0x206f) || n == 0xfeff
+        if hide { out.push_str("\\u{"); out.push_str(std.text.fmt_hex_u64(n.to_u64(), 1)); out.push_str("}") } else { out.push_char(c) }
+    }
+    out.finish()
+}

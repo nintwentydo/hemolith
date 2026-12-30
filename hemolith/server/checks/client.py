@@ -1,0 +1,225 @@
+"""A small client, and a way to run the stand-in, for the checks in this folder.
+
+It only uses Python's standard library and what the format promises. It shares nothing with Hemolith's own
+code, so a mistake there can't hide here.
+"""
+
+import base64
+import http.client
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import string
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+WORKSPACE = Path(__file__).resolve().parents[3]
+
+
+class Refused(Exception):
+    """The server answered with an error."""
+
+    def __init__(self, status, error):
+        super().__init__(f"{status} {error.get('code')}: {error.get('message')}")
+        self.status, self.error, self.code = status, error, error.get("code")
+        self.settled, self.maybe_done = error.get("settled"), error.get("maybe_done")
+
+
+class Incomplete(Exception):
+    """An answer that stopped before its end."""
+
+
+def basic(name, password):
+    """HTTP Basic, with the name written the way Hemolith wants it."""
+    plain = name.replace("%", "%25").replace(":", "%3A")
+    return "Basic " + base64.b64encode(f"{plain}:{password}".encode()).decode()
+
+
+def check_marks(body, sent=b"write_id"):
+    """Every error has to say `settled` and `maybe_done`, never both true. Only a write with an ID can be settled."""
+    if not body.startswith(b'{"error"') and b',"error":' not in body:
+        return
+    # A cut-off answer has rows before its error.
+    error = json.loads(body if body.startswith(b'{"error"') else b"{" + body[body.rindex(b'"error":'):])["error"]
+    marks = [error.get("settled"), error.get("maybe_done")]
+    if any(type(mark) is not bool for mark in marks) or all(marks):
+        raise AssertionError(f"an error with bad marks: {error}")
+    if marks[0] and b"write_id" not in (sent.encode() if isinstance(sent, str) else sent):
+        raise AssertionError(f"settled, for something that wasn't a write with an ID: {error}")
+
+
+def check_status(status, retry_after, body):
+    """A 500 means that nobody knows what happened, and nothing else does."""
+    error = json.loads(body)["error"] if body.startswith(b'{"error"') else {}
+    unknown = error.get("maybe_done") is True and error["code"] != "write_id_too_old"
+    if (status == 500) != unknown:
+        raise AssertionError(f"a {status} for {error}")
+    if retry_after is not None and (status != 503 or unknown):
+        raise AssertionError(f"Retry-After on a {status} for {error}")
+
+
+class Client:
+    """One connection. It opens again by itself after the server closes it."""
+
+    def __init__(self, port, name, password, timeout=15):
+        self.http = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        self.login = basic(name, password)
+
+    def send(self, body, **headers):
+        """The status and the body, as they came."""
+        return self.post("/query", body, **headers)
+
+    def post(self, path, body, **headers):
+        mine = "".join(random.choices(string.ascii_letters + string.digits + "-", k=random.randint(1, 64)))
+        sent = {"Authorization": self.login, "Content-Type": "application/json", "Hemolith-Request": mine}
+        sent.update({k.replace("_", "-"): v for k, v in headers.items()})
+        self.http.request("POST", path, body, sent)
+        answer = self.http.getresponse()
+        got = answer.read()
+        check_marks(got, body)
+        check_status(answer.status, answer.getheader("Retry-After"), got)
+        named = answer.headers.get_all("Hemolith-Request")
+        # These can come before the headers have been read.
+        early = answer.status in (408, 431) or answer.status == 503 and (b'"stopping"' in got or b'"too_many_connections"' in got)
+        if named != [mine] and not (named is None and early):
+            raise AssertionError(f"asked as {mine}, and answered as {named}: {answer.status} {got[:200]}")
+        return answer.status, got
+
+    def ask(self, query, parameters=None, **more):
+        """A whole answer as JSON, with decimals and floats still as the digits that were sent."""
+        request = {"database": "shop", "query": query, **more}
+        if parameters is not None:
+            request["parameters"] = parameters
+        try:
+            status, body = self.send(json.dumps(request))
+        except http.client.IncompleteRead as e:
+            self.close()
+            raise Incomplete(e.partial) from None
+        answer = json.loads(body, parse_float=str)
+        if "error" in answer:
+            raise Refused(status, answer["error"])
+        if list(answer)[-1] != "complete" or answer["complete"] is not True:
+            raise Incomplete(body)
+        return answer
+
+    def value(self, query, *rest, **more):
+        """The only value of an answer with one row and one column."""
+        ((value,),) = self.ask(query, *rest, **more)["rows"]
+        return value
+
+    def close(self):
+        self.http.close()
+
+
+class Server:
+    """The stand-in, running with its own users in its own folder. Use it in a `with`."""
+
+    def __init__(self, program, users=("ann",), before=(), **settings):
+        self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
+        self.settings = settings
+        self.stopped = False
+
+    def __enter__(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="hemolith-check-", dir=os.environ.get("CHECK_FOLDER")))
+        self.passwords = {}
+        try:
+            for name in self.names:
+                made = subprocess.run([self.program, "setup", name, self.folder / "users"], capture_output=True, timeout=10, text=True)
+                if made.returncode:
+                    raise SystemExit(f"setup failed: {made.stderr}")
+                self.passwords[name] = made.stdout.strip()
+            self.log_path = self.folder / "log"
+            command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
+            command += [f"{k}={v}" for k, v in self.settings.items()]
+            with open(self.log_path, "wb") as log:
+                self.process = subprocess.Popen(command, stdout=log, stderr=log)
+            self.port = self.wait_for_port()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def wait_for_port(self):
+        until = time.monotonic() + 10
+        while time.monotonic() < until and self.process.poll() is None:
+            found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
+            if found:
+                return int(found[1])
+            time.sleep(0.01)
+        raise SystemExit(f"The stand-in didn't start:\n{self.log()}")
+
+    def log(self):
+        return self.log_path.read_text(errors="replace")
+
+    def client(self, name=None, timeout=15):
+        name = name or self.names[0]
+        return Client(self.port, name, self.passwords[name], timeout)
+
+    def held(self):
+        """How much of what requests share is in use now, from the line that SIGUSR1 asks for."""
+        before = self.log().count("\nHeld: ")
+        self.process.send_signal(signal.SIGUSR1)
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            lines = re.findall(r"^Held: (.*)$", self.log(), re.M)
+            if len(lines) > before:
+                return {k: int(v) for k, v in (part.split("=") for part in lines[-1].split())}
+            time.sleep(0.002)
+        raise SystemExit("The server didn't say what it holds")
+
+    def memory(self, line="VmHWM"):
+        """The most memory it has used so far, in bytes."""
+        status = Path(f"/proc/{self.process.pid}/status").read_text()
+        return int(re.search(line + r":\s+(\d+) kB", status)[1]) * 1024
+
+    def longest_file_table(self):
+        """How many open files Linux has made room for. It never gets smaller."""
+        status = Path(f"/proc/{self.process.pid}/status").read_text()
+        return int(re.search(r"FDSize:\s+(\d+)", status)[1])
+
+    def memory_now(self):
+        return self.memory("VmRSS")
+
+    def threads(self):
+        return len(os.listdir(f"/proc/{self.process.pid}/task"))
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def stop(self, how=signal.SIGTERM, timeout=20):
+        """Its exit code, and how long it took to stop."""
+        started = time.monotonic()
+        self.stopped = True
+        self.process.send_signal(how)
+        code = self.process.wait(timeout)
+        return code, time.monotonic() - started
+
+    def __exit__(self, *_):
+        process = getattr(self, "process", None)
+        if process and process.poll() is None:
+            process.kill()
+            process.wait()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def build(source=WORKSPACE, into=None, release=True):
+    """Builds the stand-in and gives back where it is."""
+    into = Path(into or tempfile.mkdtemp(prefix="hemolith-stand-in-", dir=os.environ.get("CHECK_FOLDER"))) / "stand_in"
+    how = ["--release"] if release else []
+    made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", *how, "hemolith/server/stand_in", "-o", str(into)],
+                          cwd=source, capture_output=True, text=True, timeout=300)
+    if made.returncode:
+        raise SystemExit(f"The stand-in didn't build:\n{made.stdout}{made.stderr}")
+    return into
+
+
+def side_by_side(jobs, at_once):
+    """Runs the jobs, a few at a time, and gives back what each gave, in order."""
+    with ThreadPoolExecutor(at_once) as pool:
+        return [f.result() for f in [pool.submit(job) for job in jobs]]

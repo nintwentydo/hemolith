@@ -1,0 +1,116 @@
+// What requests share, so that many at once can't use up the machine.
+namespace hemolith.server
+
+/// Which path a request came to. A structure can be far longer than a query, so it has limits of its own.
+@derive(Copy, Eq, Show)
+pub enum RequestKind { Query, Structure }
+
+/// Everything one request has taken of what all of them share. It's linear, so Blood refuses any way out
+/// that doesn't end in `leave`.
+priv linear struct Room {
+    priv bodies: u64 = 0,
+    priv structure: bool = false,
+    priv reading: u64 = 0,
+    priv turn: bool = false,
+}
+
+/// What's free of each thing that requests share.
+priv struct Free {
+    /// Bytes for request bodies.
+    priv bodies: std.sync.Semaphore,
+    priv structures: std.sync.Semaphore,
+    /// Bytes for reading query text.
+    priv reading: std.sync.Semaphore,
+    priv turns: std.sync.Semaphore,
+}
+
+priv fn all_free(s: Settings) -> Free {
+    Free {
+        bodies: std.sync.Semaphore.new(s.max_bodies_bytes), structures: std.sync.Semaphore.new(s.structures_running),
+        reading: std.sync.Semaphore.new(s.max_reading_bytes), turns: std.sync.Semaphore.new(s.running),
+    }
+}
+
+/// Gives back all that a request holds, and it can't be used again.
+priv fn leave(move room: Room, shared: Shared) {
+    give_back(mut room, shared)
+    let Room { bodies: _, structure: _, reading: _, turn: _ } = move room
+}
+
+/// Gives back all that a request holds now. It's fine to call it twice.
+priv fn give_back(mut room: Room, shared: Shared) {
+    shared.free.bodies.release(room.bodies)
+    shared.free.structures.release(if room.structure { 1 } else { 0 })
+    shared.free.reading.release(room.reading)
+    shared.free.turns.release(if room.turn { 1 } else { 0 })
+    room.bodies = 0
+    room.structure = false
+    room.reading = 0
+    room.turn = false
+}
+
+/// The most memory a body of `bytes` can take, once it's read.
+///
+/// That's the bytes, in a buffer that can be twice as long as it needs to be, and the text read out of
+/// them. Each parameter takes some more, however short it is, and the shortest is 6 bytes of JSON: `"a":1,`.
+priv fn body_cost(bytes: u64) -> u64 {
+    bytes.saturating_mul(3).saturating_add(std.num.min(bytes / 6, hemolith.wire.MAX_PARAMETERS) * PARAMETER_COST)
+}
+
+/// What a small parameter takes. 115 to 150 bytes, measured.
+priv const PARAMETER_COST: u64 = 160
+
+/// Makes room for a body of `bytes`. It doesn't wait, because bodies are given up slowly.
+priv fn hold_body(mut room: Room, bytes: u64, shared: Shared) fails { Stopped } {
+    let cost = body_cost(bytes)
+    if cost <= room.bodies { return }
+    if !shared.free.bodies.try_acquire(cost - room.bodies) {
+        fail refuse(503, .Busy, "too_many_bodies", "There's no room to read this request beside the others that are being read now. Try again soon.")
+    }
+    room.bodies = cost
+}
+
+/// The most memory that reading this text can take.
+priv fn reading_cost(kind: RequestKind, text: str, s: Settings) -> u64 {
+    std.num.min(text.len() * s.reading_bytes_per_byte, match kind { .Query => s.query_reading_bytes, .Structure => s.structure_reading_bytes })
+}
+
+/// Waits for a place to run, up to `turn_wait_ms` in all. If there isn't one it says what ran out.
+///
+/// **They're always taken in this order.** Something that waits for a lot of memory then doesn't hold a
+/// turn that a small request could use, and two requests can't each wait for what the other has.
+priv fn take_room(mut room: Room, kind: RequestKind, text: str, shared: Shared) -> Option<hemolith.wire.Error> needs { std.sys.Clock } {
+    let s = shared.settings
+    let until = std.sys.Clock.now() + s.turn_wait_ms * MS
+    if kind == .Structure {
+        if !take(shared.free.structures, 1, until) {
+            return .Some(busy("structure_busy", "This server reads ${s.structures_running} structure requests at once, and there's one already."))
+        }
+        room.structure = true
+    }
+    let cost = reading_cost(kind, text, s)
+    // Small ones are covered by how many can run at once, so nothing big can keep them waiting.
+    if cost > s.small_reading_bytes {
+        if !take(shared.free.reading, cost, until) {
+            return .Some(busy("memory_busy", "Reading this could take $cost bytes of memory, and other requests are using too much of it."))
+        }
+        room.reading = cost
+    }
+    if !take(shared.free.turns, 1, until) {
+        return .Some(busy("too_busy", "This server runs ${s.running} requests at once, and none finished in time for this one."))
+    }
+    room.turn = true
+    .None
+}
+
+priv fn take(free: std.sync.Semaphore, n: u64, until: u64) -> bool needs { std.sys.Clock } {
+    free.acquire_timeout(n, std.time.nanos(until.saturating_sub(std.sys.Clock.now())))
+}
+
+priv fn busy(code: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, code, "$why This request did nothing. Try again soon.") }
+
+/// One line with what's held now. All of it but the connections is 0 when no request is running.
+priv fn held_line(shared: Shared) -> str {
+    let s = shared.settings
+    "Held: connections=${shared.open.load(.Acquire)} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${s.running - shared.free.turns.available_permits()}"
+}

@@ -1,0 +1,107 @@
+// Reading from a connection and writing to it, never past a time limit.
+namespace hemolith.server
+
+/// What one connection needs from start to end. Its socket is kept apart, since it has to be closed.
+priv struct Conn {
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent> = [],
+    /// Which way the poller is watching.
+    priv writing: bool = false,
+    /// Bytes that have arrived and aren't used yet.
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
+    /// if there's no such header, or it hasn't been read yet.
+    priv id: str = "",
+}
+
+/// How waiting for bytes ended.
+@derive(Copy, Eq, Show)
+priv enum Got { More, Closed, Late, Stopping }
+
+/// How sending ended.
+@derive(Copy, Eq, Show)
+priv enum Sent { All, Gone, Late, Stopping }
+
+/// The most read from a socket in one go.
+priv const READ_BYTES: u64 = 65_536
+/// How often a wait looks at whether the server is stopping.
+priv const LOOK_NS: u64 = 500_000_000
+
+/// Waits for more bytes and adds them to `c.rx`. It gives up once the server reaches `phase_limit`.
+priv fn receive(fd: std.os.Fd, mut c: Conn, until: u64, phase_limit: u32, shared: Shared) -> Got
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let got = try std.sys.Net.recv_upto(fd, mut c.rx, READ_BYTES)
+        match got {
+            .Ok(n) => return if n == 0 { .Closed } else { .More },
+            .Err(e) => { if !is_early(e) { return .Closed } },
+        }
+        if phase(shared) >= phase_limit { return .Stopping }
+        let now = std.sys.Clock.now()
+        if now >= until { return .Late }
+        if !wait(fd, mut c, false, until - now) { return .Closed }
+    }
+}
+
+/// Whether trying again may work: nothing was ready, or a signal got in the way.
+priv fn is_early(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind.is_interrupted() }
+
+/// Waits until the socket is ready one way, but never longer than `LOOK_NS`. False if it can't be watched.
+priv fn wait(fd: std.os.Fd, mut c: Conn, writing: bool, most: u64) -> bool needs { std.sys.Poll } {
+    if c.writing != writing {
+        let way = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+        if (try std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), std.sys.Token { raw: 1 }, way)) is .Err(_) { return false }
+        c.writing = writing
+    }
+    (try std.sys.Poll.wait(mut c.poll, mut c.events, .Some(std.num.min(most, LOOK_NS)))) is .Ok(_)
+}
+
+/// Sends everything in `c.tx` and empties it.
+priv fn send_all(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let from: u64 = 0
+    let end = loop {
+        if from >= c.tx.len() { break Sent.All }
+        let sent = try std.sys.Net.send_from(fd, c.tx, from)
+        match sent {
+            .Ok(n) => { from += n; continue },
+            .Err(e) => { if !is_early(e) { break Sent.Gone } },
+        }
+        if phase(shared) >= STOPPING { break Sent.Stopping }
+        let now = std.sys.Clock.now()
+        if now >= until { break Sent.Late }
+        if !wait(fd, mut c, true, until - now) { break Sent.Gone }
+    }
+    c.tx.clear()
+    end
+}
+
+/// Whether the client has closed its side. Bytes that come early are kept for the next request.
+priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
+    // Enough is waiting already, so a client that keeps sending can't fill the memory.
+    if c.rx.len() >= READ_BYTES { return false }
+    let got = try std.sys.Net.recv_upto(fd, mut c.rx, 4096)
+    match got { .Ok(n) => n == 0, .Err(e) => !is_early(e) }
+}
+
+/// Says there's nothing more to come, then drops what the client is still sending for up to `ms`. Closing
+/// straight away while bytes are arriving can make the client lose the answer.
+priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => return }
+    let until = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < until {
+        c.rx.clear()
+        if receive(fd, mut c, until, STOPPING, shared) != .More { return }
+    }
+}
+
+/// Gives back memory that one big request or answer needed.
+priv fn shrink(mut c: Conn) {
+    if c.rx.cap() > 2 * READ_BYTES {
+        let kept = std.bytes.Bytes.with_capacity(std.num.max(c.rx.len(), 4096u64))
+        kept.push_bytes(c.rx.view_of())
+        c.rx = kept
+    }
+    if c.tx.cap() > 2 * READ_BYTES && c.tx.is_empty() { c.tx = std.bytes.Bytes.with_capacity(4096) }
+}
