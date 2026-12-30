@@ -55,12 +55,21 @@ class Program:
         if line is None:
             self.fail(f"The program stopped, with exit code {self.process.wait()}.")
         try:
-            reply = json.loads(line, parse_constant=self.not_json)
+            reply = json.loads(line, parse_constant=self.not_json, object_pairs_hook=self.once)
         except (ValueError, RecursionError):
             self.fail(f"The reply isn't JSON: {line[:200]!r}.")
         if not isinstance(reply, dict):
             self.fail(f"The reply isn't a JSON object: {line[:200]!r}.")
+        error = reply.get("error")
+        if error is not None and (len(reply) > 1 or not isinstance(error, dict) or not isinstance(error.get("code"), str)):
+            self.fail(f"A refusal is an error with a code, and nothing beside it. This isn't: {line[:200]!r}.")
         return reply
+
+    @staticmethod
+    def once(pairs):
+        if len(dict(pairs)) < len(pairs):
+            raise ValueError("The same name is there twice.")
+        return dict(pairs)
 
     @staticmethod
     def not_json(word):
@@ -94,7 +103,7 @@ class Program:
     def open(self, schema, rows):
         reply = self.send({"open": {"schema": schema, "rows": rows}})
         if reply != {"ok": True}:
-            return reply if "error" in reply else {"error": {"code": "bad_reply", "message": json.dumps(reply)[:300]}}
+            return reply if reply.get("error") else {"error": {"code": "bad_reply", "message": json.dumps(reply)[:300]}}
         return None
 
     def ask(self, text, params):

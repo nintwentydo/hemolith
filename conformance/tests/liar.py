@@ -109,6 +109,9 @@ LIES = {
     "say-it-twice": when_asked(say_twice),
     "not-json": when_asked(lambda reply: "sorry"),
     "not-built": when_asked(lambda reply: {"error": {"code": "not_built"}}),
+    "says-more": when_asked(lambda reply: {**reply, "partial": True}),
+    "refuses-and-answers": when_asked(lambda reply: {**reply, "error": {"code": "check_failed", "message": "cost"}}),
+    "error-in-words": when_asked(lambda reply: {"error": "check_failed"}),
     "error-for-everything": when_asked(lambda reply: {"error": {"code": "syntax", "message": "No."}}),
 }
 

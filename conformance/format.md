@@ -30,6 +30,8 @@ The runner starts your program once and keeps it open. It writes one JSON object
            "blockers": [{"table": "Inspection", "field": "shipment", "count": 2}]}}
 ```
 
+An error is the whole reply. A reply to `ask` has nothing but `columns`, `rows` and `changed`. The runner fails a question if there's anything else, or if the same name is in one JSON object twice.
+
 A program that's still being built can answer with the code `not_built`. The runner counts those apart, and they still fail the run unless you pass `--allow-not-built`.
 
 ### Values
