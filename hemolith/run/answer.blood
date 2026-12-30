@@ -136,7 +136,7 @@ pub fn Type.name(t: Type) -> str {
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// One unit for each row, link or index entry read, for each step of a walk, for each row that's sorted, and
-    /// for every 1,024 bytes that are copied, compared or hashed.
+    /// for every 1,024 bytes that are copied, compared or hashed. So does working out 64 parts of an expression.
     pub work: u64,
     /// Bytes that this request holds at once. What other requests hold doesn't count.
     pub memory: u64,

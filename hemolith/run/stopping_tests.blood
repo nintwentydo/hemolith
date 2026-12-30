@@ -480,19 +480,19 @@ test "the cost of a link that leads nowhere isn't read" {
         let roads: Vec<str> = []
         for i in 0..30u64 {
             let end = if i % 10 == 5 { "one(Spot where n = 1)" } else { "'$later'" }
-            roads.push("insert into Road set a = one(Spot where n = 0), b = $end, far = ${100 + (i * 7) % 30}, words = $$words")
+            // The last link that leads somewhere is the cheapest, and the first of the others would be.
+            roads.push("insert into Road set a = one(Spot where n = 0), b = $end, far = ${if i % 10 == 5 { 130 - i } else { 100 + i }}, words = $$words")
         }
-        let text = "${std.text.join(roads, "; ")}; select sum(far from edges) as cost, list(far from edges) as far from cheapest(Road, far) where start.n = 0; insert into Spot set id = '$later', n = 2"
-        let q = "${std.text.join(roads, "; ")}; insert into Spot set id = '$later', n = 2; select sum(far from edges) as cost, list(far from edges) as far from cheapest(Road, far) where start.n = 0 and end.n = 1"
-        let limits = until_late()
-        assert send_cut_within(store, watch, text, .None, params, limits) == "changed 31"
+        let (before, after) = (std.text.join(roads, "; "), "insert into Spot set id = '$later', n = 2")
+        let ask = "select 1 / (sum(far from edges) - 105) as x from cheapest(Road, far) where start.n = 0 and hops = 1"
+        assert send_cut_within(store, watch, "$before; select hops from cheapest(Road, far) where start.n = 0; $after", .None, params, until_late()) == "changed 31"
         // Three costs, and the row at each end.
         if calls_of(watch, .Get) > 8 { dbg("${calls_of(watch, .Get)} reads") }
         assert calls_of(watch, .Get) <= 8
         let other = store_with(ROADS)?
         defer MemoryStore.release(move other)
-        // 5, 15 and 25 cost 105, 115 and 125.
-        assert say(other, q, params, anything) == "changed 31 cost, far | 105, [105]"
+        // Links 5, 15 and 25 cost 125, 115 and 105. Nothing can be divided by 105 less 105.
+        assert say(other, "$before; $ask; $after", params, anything).starts_with("divide_by_zero")
     }
 }
 

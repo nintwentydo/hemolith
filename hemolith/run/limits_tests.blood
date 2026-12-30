@@ -532,3 +532,31 @@ test "a loop over a route holds its links and rows, and pays for them" {
         }
     }
 }
+
+test "working out thousands of parts for each row costs work and time" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, up references T optional)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into T set n = $i" for i in 0..200u64]
+        assert say(store, "${std.text.join(fill, "; ")}; update T set up = one(T where n = 0) where true", Params.new(), anything) == "changed 400 "
+        let sums = std.text.join(["n" for _ in 0..100u64], " + ")
+        for (text, least) in [
+            // Three parts for each comparison, two for each sum, and one for each of the others.
+            ("select count(*) as c from T where ${std.text.join(["n = -$i" for i in 1..=300u64], " or ")}", 200u64 * 900 / 64),
+            ("select count(*) as c from T where ${std.text.join(["$sums = -$i" for i in 1..=10u64], " or ")}", 200u64 * 2_000 / 64),
+            ("select ${std.text.join(["n as c$i" for i in 0..900u64], ", ")} from T", 200u64 * 900 / 64),
+            ("select ${std.text.join(["count(*) as c$i" for i in 0..900u64], ", ")} from T", 200u64 * 900 / 64),
+            ("select n from T order by ${std.text.join(["n + $i" for i in 0..300u64], ", ")}", 200u64 * 900 / 64),
+            // The rows it goes through are all in hand after the first time.
+            ("select n from T where up.${"up.".repeat(900)}n = 5 or ${std.text.join(["${"up.".repeat(100)}n = -$i" for i in 1..=9u64], " or ")}", 200u64 * 900 / 64),
+        ] {
+            let work = least_work(store, text)
+            let looks = looks_of(store, text)
+            if work < least || looks < least / ROWS_PER_LOOK { dbg("${text[..60]}: $work units and $looks looks, not $least") }
+            assert work >= least && looks >= least / ROWS_PER_LOOK
+        }
+        // An ordinary filter hardly shows.
+        let (plain, asked) = (least_work(store, "select n from T"), least_work(store, "select n from T where n >= 0 and n < 1000"))
+        assert asked - plain <= 200 * 8 / 64
+    }
+}

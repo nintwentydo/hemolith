@@ -195,6 +195,8 @@ priv fn add_group(p: Plan, mut r: Runner, s: ReadStep) fails { Stop } {
 
 priv fn add_to_group(p: Plan, mut r: Runner, mut adders: Vec<Adder>, first: u64, s: ReadStep) needs { Rows, std.sys.Clock } fails { Stop } {
     let at = first
+    // A `count(*)` has nothing to work out.
+    pay_for_bytes(mut r, (s.end_total - s.first_total).to_u64() * BYTES_PER_PART)?
     for t in s.first_total..s.end_total {
         add_value(mut adders[at], p, mut r, p.totals[t.to_u64()].value)?
         at += 1

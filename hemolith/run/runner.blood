@@ -204,6 +204,10 @@ priv fn out_of_work(mut r: Runner) -> Stop {
 /// How many bytes cost as much as a row, when they're copied, compared or hashed.
 priv const BYTES_PER_UNIT: u64 = 1_024
 
+/// Working out a part of an expression costs as much as this many bytes. A request can have tens of thousands of
+/// parts, and it works them out for every row.
+priv const BYTES_PER_PART: u64 = 16
+
 /// Counts bytes that are copied, compared or hashed. A value can be a megabyte long, and a list has no limit
 /// but memory, so they can't cost the same as a number.
 @inline

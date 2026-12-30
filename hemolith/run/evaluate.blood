@@ -4,6 +4,7 @@
 namespace hemolith.run
 
 priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    pay_for_bytes(mut r, BYTES_PER_PART)?
     let node = p.nodes[id.to_u64()]
     match node.op {
         .Constant(at) => p.constants.items[at.to_u64()],
@@ -70,6 +71,7 @@ priv fn long_path(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys
     }
     let found = eval(p, mut r, first)?
     let i = steps.len()
+    pay_for_bytes(mut r, i * BYTES_PER_PART)?
     while i > 0 {
         i -= 1
         let node = p.nodes[steps[i].to_u64()]
