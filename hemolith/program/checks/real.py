@@ -43,13 +43,18 @@ def build(source=WORKSPACE, into=None):
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
 
-    def __init__(self, program, databases=("shop",), plug=False, slow=None, **settings):
+    def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, **settings):
+        """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords)."""
         self.program, self.settings = Path(program).resolve(), settings
-        self.folder = Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER")))
+        self.folder = there[0] if there else Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
         self.data, self.process, self.starts = self.folder / "data", None, 0
         # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
         self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
+        self.env, self.is_mine = {}, not there
+        if there:
+            self.passwords = dict(there[1])
+            return
         made = self.command("setup", self.data, "ann")
         self.passwords = {"ann": made.stdout.strip()}
         for name in databases:
@@ -65,11 +70,11 @@ class Real:
         """Starts the process, and doesn't wait for it."""
         self.starts += 1
         self.log_path = self.folder / f"log{self.starts}"
-        env = dict(os.environ)
+        env = {**os.environ, **self.env}
         if self.slow:
-            env.update(LD_PRELOAD=str(self.plug), PLUG_SLOW=f"{self.slow[0]} {self.data}/{self.slow[1]}")
+            env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_SLOW=f"{self.slow[0]} {self.data}/{self.slow[1]}")
         elif self.plug:
-            env.update(LD_PRELOAD=str(self.plug), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
+            env.update(LD_PRELOAD=str(self.plug), PLUG_ROOT=str(self.folder), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
         with open(self.log_path, "wb") as log:
             self.process = subprocess.Popen([self.program, "serve", self.data, "port=0", *(f"{k}={v}" for k, v in self.settings.items())],
                                             stdout=log, stderr=log, env=env)
@@ -78,12 +83,15 @@ class Real:
         self.begin()
         until = time.monotonic() + timeout
         while time.monotonic() < until and self.process.poll() is None:
-            found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
-            if found:
-                self.port = int(found[1])
+            if self.find_port():
                 return self
             time.sleep(0.005)
         raise SystemExit(f"The server didn't start:\n{self.log()}")
+
+    def find_port(self):
+        found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
+        self.port = int(found[1]) if found else None
+        return self.port
 
     def stop(self, how=signal.SIGTERM, timeout=60):
         self.process.send_signal(how)
@@ -95,11 +103,14 @@ class Real:
         if self.plug:
             self.sectors_lost += plug_c.pull(self.folder / "journal", rng)
 
-    def fail_flush(self, path, lose=False):
-        """Makes the next flush of a file with this in its path fail, once."""
+    def fail_flush(self, path, lose=False, always=None):
+        """Makes the next flush of a file with this in its path fail, once. With `always`, that many in 100 fail, until `mend`."""
         ready = self.folder / "fail.new"
-        ready.write_text(f"{path}\n{'lose' if lose else 'keep'}\n")
+        ready.write_text(f"{path}\n{'lose' if lose else 'keep'}{f' always {always}' if always else ''}\n")
         ready.rename(self.folder / "fail")
+
+    def mend(self):
+        (self.folder / "fail").unlink(missing_ok=True)
 
     def flush_failed(self):
         return not (self.folder / "fail").exists()
@@ -124,4 +135,5 @@ class Real:
         if self.process and self.process.poll() is None:
             self.process.kill()
             self.process.wait()
-        shutil.rmtree(self.folder, ignore_errors=True)
+        if self.is_mine:
+            shutil.rmtree(self.folder, ignore_errors=True)

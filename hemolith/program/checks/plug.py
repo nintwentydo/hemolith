@@ -1,70 +1,139 @@
-"""Pulls the plug on a server that has been killed: takes away what it had written and not flushed. See plug.c.
+"""Pulls the plug on a program that has been killed: undoes any part of what it hadn't flushed. See plug.c.
 
-It works on the bytes in files. It doesn't undo a file that was made, renamed or made longer. The tests in hemolith/engine and
-hemolith/store cover those, on a disk that isn't real.
+What a power cut can leave, as far as this goes:
+
+  - Of what was written to a file since its last flush, any mix of 512-byte sectors.
+  - Any size the file had since then.
+  - For each folder, the names in it as they were at any moment since that folder's last flush. A file can be flushed and still
+    not have a name, and one folder can be further on than another.
 """
 
 import collections
 import os
+import shutil
 import struct
 import subprocess
 from pathlib import Path
 
-HEAD = struct.Struct("<IIQQ")
+HEAD = struct.Struct("<IIQQQ")
 SECTOR = 512
+WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED = range(1, 7)
+Change = collections.namedtuple("Change", "at kind path offset rest file")
 
 
 def build(into):
-    made = Path(into) / "plug.so"
+    made = Path(into) / "libplug.so"
     subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o", made, Path(__file__).with_name("plug.c"), "-ldl"], check=True)
     return made
 
 
-def unflushed(journal):
-    """For each file, its writes since the last flush that worked, as (offset, old bytes), oldest first."""
-    writes, kept = collections.defaultdict(list), collections.Counter()
+def records(journal):
+    """Every record that was finished, as (where it starts, kind, path, offset, where the rest is, its length, number)."""
+    size = os.fstat(journal.fileno()).st_size
+    at = 0
+    while at + HEAD.size <= size:
+        journal.seek(at)
+        kind, path_len, offset, length, number = HEAD.unpack(journal.read(HEAD.size))
+        rest = at + HEAD.size + path_len
+        if rest + length > size:
+            return  # The kill struck while this was being noted, so the change it's about never began.
+        yield at, kind, journal.read(path_len).decode(), offset, rest, length, number
+        at = rest + length
+
+
+def steps(journal):
+    """How many changes and flushes there were."""
     with open(journal, "rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        while (at := f.tell()) + HEAD.size <= size:
-            kind, path_len, offset, length = HEAD.unpack(f.read(HEAD.size))
-            if f.tell() + path_len + (length if kind == 1 else 0) > size:
-                break  # The kill struck while this was being noted, so the write it's about never began.
-            path = f.read(path_len).decode()
-            if kind == 1:
-                writes[path].append((at, offset, f.tell(), length))
-                f.seek(length, 1)
-            else:
-                kept[path] = max(kept[path], offset)
-        found = {}
-        for path, all_writes in writes.items():
-            left = []
-            for at, offset, data, length in all_writes:
-                if at >= kept[path]:
-                    f.seek(data)
-                    left.append((offset, f.read(length)))
-            if left:
-                found[path] = left
-        return found
+        return max((number for *_, number in records(f)), default=0)
 
 
-def pull(journal, rng):
-    """Takes away all of what wasn't flushed, or none, or any mix of it, a sector at a time. Gives back how many sectors went."""
-    how = rng.choice(("all", "none", "some", "some"))
-    gone = 0
-    for path, writes in unflushed(journal).items():
-        if how == "none" or not os.path.exists(path):
+def read_journal(journal):
+    """What wasn't flushed: the changes to each file's contents, and to the names in each folder. Oldest first."""
+    ids, next_id = {}, 0  # what file each path is, now
+    contents, names = collections.defaultdict(list), collections.defaultdict(list)
+    kept, kept_names = collections.Counter(), collections.Counter()
+    last_path = {}
+    with open(journal, "rb") as f:
+        for at, kind, path, offset, rest, length, _ in records(f):
+            if path not in ids:
+                ids[path] = next_id = next_id + 1
+                last_path[next_id] = path
+            file = ids[path]
+            folder = os.path.dirname(path)
+            if kind == FLUSH:
+                kept[file] = max(kept[file], offset)
+                kept_names[path] = max(kept_names[path], offset)
+                continue
+            if kind == WRITE:
+                contents[file].append(Change(at, kind, path, offset, (rest, length), file))
+                continue
+            if kind == SIZE:
+                contents[file].append(Change(at, kind, path, offset, None, file))
+                continue
+            f.seek(rest)
+            text = f.read(length).decode()
+            names[folder].append(Change(at, kind, path, 0, text, file))
+            if kind == RENAMED:
+                ids[text] = ids.pop(path)
+                last_path[file] = text
+            if kind == REMOVED:
+                ids.pop(path)
+                last_path[file] = text or None
+        left = {}
+        for file, changes in contents.items():
+            changes = [c for c in changes if c.at >= kept[file]]
+            if changes and last_path[file] and os.path.exists(last_path[file]):
+                for i, c in enumerate(changes):
+                    if c.kind == WRITE:
+                        f.seek(c.rest[0])
+                        changes[i] = c._replace(rest=f.read(c.rest[1]))
+                left[last_path[file]] = changes
+    return left, {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
+
+
+def undo_contents(path, changes, how, rng):
+    gone, before, sizes = 0, {}, [os.path.getsize(path)]
+    for c in reversed(changes):
+        if c.kind == SIZE:
+            sizes.append(c.offset)
             continue
-        before = {}
-        for offset, old in reversed(writes):
-            for start in range(offset - offset % SECTOR, offset + len(old), SECTOR):
-                a, b = max(start, offset), min(start + SECTOR, offset + len(old))
-                before.setdefault(start, []).append((a, old[a - offset:b - offset]))
-        with open(path, "r+b") as f:
-            for start, pieces in before.items():
-                if how == "some" and rng.random() < 0.5:
-                    continue
-                gone += 1
-                for a, old in pieces:
-                    f.seek(a)
-                    f.write(old)
+        for start in range(c.offset - c.offset % SECTOR, c.offset + len(c.rest), SECTOR):
+            a, b = max(start, c.offset), min(start + SECTOR, c.offset + len(c.rest))
+            before.setdefault(start, []).append((a, c.rest[a - c.offset:b - c.offset]))
+    with open(path, "r+b") as f:
+        for start, pieces in before.items():
+            if how == "some" and rng.random() < 0.5:
+                continue
+            gone += 1
+            for a, old in pieces:
+                f.seek(a)
+                f.write(old)
+        f.truncate(sizes[-1] if how == "all" else rng.choice(sizes))
     return gone
+
+
+def undo_name(c):
+    if c.kind == MADE:
+        if os.path.isdir(c.path):
+            shutil.rmtree(c.path)
+        elif os.path.exists(c.path):
+            os.unlink(c.path)
+    elif c.kind == RENAMED and os.path.exists(c.rest):
+        os.rename(c.rest, c.path)
+    elif c.kind == REMOVED and os.path.isdir(os.path.dirname(c.path)) and not os.path.exists(c.path):
+        os.link(c.rest, c.path) if c.rest else os.mkdir(c.path)
+
+
+def pull(journal, rng, how=None):
+    """Undoes all of what wasn't flushed, or none, or any mix of it. Gives back how many sectors and names that changed."""
+    how = how or rng.choice(("all", "none", "some", "some"))
+    if how == "none":
+        return 0
+    contents, names = read_journal(journal)
+    gone = sum(undo_contents(path, changes, how, rng) for path, changes in contents.items())
+    undone = []
+    for changes in names.values():
+        undone += changes if how == "all" else changes[rng.randrange(len(changes) + 1):]
+    for c in sorted(undone, key=lambda c: -c.at):
+        undo_name(c)
+    return gone + len(undone)

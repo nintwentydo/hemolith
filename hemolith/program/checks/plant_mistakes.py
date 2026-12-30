@@ -28,6 +28,11 @@ def databases(words):
     return ("databases.py", "--only", words)
 
 
+def cuts(words):
+    return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
+
+
+USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
 MISTAKES = [
@@ -56,6 +61,14 @@ MISTAKES = [
      "x.with_tables { tables => e.users.allowed(by, if x.number > 1 { x.number - x.number % 2 } else { x.number }, { table => tables.has(table) }) }", databases("names_used")),
     ("a removed database's files go while a request is using it", E + "keep.blood",
      "all[i].open.len_linear() > 0 && all[i].open[0].strong_count() > 1 {\n            all[i].next_look", "false {\n            all[i].next_look", databases("removed_while")),
+    ("the list can't be read while a database is being made", E + "list.blood",
+     "if (len == 0) != (stage == .BeingMade) || len > MAX_NAME_BYTES", "if len == 0 || len > MAX_NAME_BYTES", cuts("making")),
+    ("the small database is opened over and over while its disk fails", E + "engine.blood",
+     "    if now < next { fail Error.OwnWaiting }\n", "    let _ = next\n", USERS),
+    ("after a failed save, the list of databases sounds certain", E + "layer.blood",
+     "    if e.is_unsure.load(.Acquire) {\n        e.turn", "    if false {\n        e.turn", USERS),
+    ("someone who says the computer was restarted isn't heard", P + "settings.blood",
+     "o.database.store.machine_restarted = true", "o.database.store.machine_restarted = false", ("users.py", "--only", "given up")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
      ("    let ready = try hemolith.server.get_ready(settings)\n    let signals = match move ready {\n        .Ok(signals) => signals,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "    std.sys.Signals.close(move signals) ?? ()\n"), ("", ""), KILL),

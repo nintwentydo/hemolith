@@ -1,52 +1,89 @@
-// Sits between the server and Linux, so that a check can pull the plug on a real server, or make its disk fail once.
+// Sits between the server and Linux, so that a check can pull the plug on the real program, or make its disk fail once.
 //
-// cc -shared -fPIC -O2 -o plug.so plug.c -ldl, then start the server with LD_PRELOAD=plug.so and:
+// cc -shared -fPIC -O2 -o libplug.so plug.c -ldl, then start the program with LD_PRELOAD=libplug.so, PLUG_ROOT=FOLDER, and any of:
 //
-//   PLUG_JOURNAL=FILE   Before each write to a file whose path has "/data/" in it, notes what was there before. After each flush
-//                       that worked, notes that too. When the server has been killed, what was written since is what a power cut
-//                       could take away, and plug.py takes it.
+//   PLUG_JOURNAL=FILE   Notes each change to a file or folder in FOLDER before it's made, with what it takes to undo it, and each
+//                       flush that worked. When the program has been killed, plug.py undoes any part of what wasn't flushed, as a
+//                       power cut could.
+//   PLUG_STOP=N         The program is killed when it's about to make its Nth change or flush.
 //   PLUG_FAIL=FILE      When this file is there, the next flush of a file whose path contains its first line fails with EIO, once.
-//                       If its second line is "lose", what was written since the last flush that worked goes too, because Linux
-//                       can forget a page after it couldn't be written.
+//                       If its second line starts with "lose", what was written since the last flush that worked goes too, because
+//                       Linux can forget a page after it couldn't be written. If it has "always 90" in it, 90 in 100 of such
+//                       flushes that have something to write fail, until the file is gone. A flush with nothing new to write works even on a
+//                       disk that's broken, and that includes the one after a flush that failed.
 //   PLUG_SLOW=MS PATH   Each flush of a file whose path contains PATH takes this much longer, as on a disk that's busy.
 //
-// A record in the journal is: kind (u32: 1 write, 2 flush), length of the path (u32), offset (u64), length (u64), the path, and for
-// a write the old bytes. For a flush, the offset is how long the journal was when the flush began.
+// A record in the journal has five numbers and two texts: kind (u32), length of the path (u32), offset (u64), length of the rest
+// (u64), number of the change (u64), the path, and the rest.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-struct head { uint32_t kind, path_len; uint64_t offset, len; };
+enum {
+    WRITE = 1,     // offset, and the old bytes
+    FLUSH = 2,     // of a file or folder. The offset is how long the journal was when it began.
+    SIZE = 3,      // the offset is the old size
+    MADE = 4,      // a file or folder that wasn't there
+    RENAMED = 5,   // the rest is the new path
+    REMOVED = 6,   // the rest is where the file still is, or nothing for a folder
+};
+struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 
 static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;
-static int journal = -1;
-static uint64_t journal_len;
-static const char *fail_file, *slow_path;
+static int journal = -1, stopping_at_all;
+static uint64_t journal_len, number, stop_at;
+static const char *fail_file, *slow_path, *root, *journal_path;
 static long slow_ms;
-static ssize_t (*real_pwrite)(int, const void *, size_t, off_t);
-static int (*real_fdatasync)(int), (*real_fsync)(int);
+static size_t root_len;
 
-__attribute__((constructor)) static void begin(void) {
-    real_pwrite = dlsym(RTLD_NEXT, "pwrite");
-    real_fdatasync = dlsym(RTLD_NEXT, "fdatasync");
-    real_fsync = dlsym(RTLD_NEXT, "fsync");
-    fail_file = getenv("PLUG_FAIL");
-    const char *slow = getenv("PLUG_SLOW");
-    if (slow && (slow_path = strchr(slow, ' '))) { slow_ms = atol(slow); slow_path++; }
-    const char *path = getenv("PLUG_JOURNAL");
-    if (path) journal = open(path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
-    if (path && journal < 0) { perror("plug: the journal"); _exit(97); }
-}
+#define REAL(name) ((__typeof__(&name))real_##name)
+#define EACH(X) X(pwrite) X(fdatasync) X(fsync) X(open) X(openat) X(mkdir) X(mkdirat) X(rename) X(rmdir) X(unlink) X(unlinkat) X(ftruncate) X(syscall)
+#define DECLARE(name) static void *real_##name;
+EACH(DECLARE)
 
 static void broken(const char *what) { fprintf(stderr, "plug: %s: %s\n", what, strerror(errno)); _exit(97); }
+
+__attribute__((constructor)) static void begin(void) {
+#define FIND(name) real_##name = dlsym(RTLD_NEXT, #name);
+    EACH(FIND)
+    root = getenv("PLUG_ROOT");
+    if (!root) { errno = EINVAL; broken("PLUG_ROOT isn't set"); }
+    root_len = strlen(root);
+    srand(getenv("PLUG_SEED") ? atoi(getenv("PLUG_SEED")) : 1);
+    fail_file = getenv("PLUG_FAIL");
+    const char *slow = getenv("PLUG_SLOW"), *stop = getenv("PLUG_STOP");
+    if (slow && (slow_path = strchr(slow, ' '))) { slow_ms = atol(slow); slow_path++; }
+    if (stop) { stop_at = strtoull(stop, NULL, 10); stopping_at_all = 1; }
+    journal_path = getenv("PLUG_JOURNAL");
+    if (journal_path) journal = REAL(open)(journal_path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+    if (journal_path && journal < 0) broken("the journal");
+}
+
+// Which files were written to since their last flush, whether that worked or not. The caller has the turn.
+static struct { char *path; int dirty; } files[4096];
+static int *dirty(const char *path) {
+    for (int i = 0; i < 4096; i++) {
+        if (!files[i].path) files[i].path = strdup(path);
+        if (!strcmp(files[i].path, path)) return &files[i].dirty;
+    }
+    errno = ENOMEM;
+    broken("too many files");
+    return NULL;
+}
+
+static int is_ours(const char *path) { return !strncmp(path, root, root_len) && (path[root_len] == '/' || !path[root_len]); }
 
 static size_t path_of(int fd, char *path, size_t size) {
     char link[64];
@@ -57,19 +94,39 @@ static size_t path_of(int fd, char *path, size_t size) {
     return n;
 }
 
-static void note(uint32_t kind, const char *path, size_t path_len, uint64_t offset, uint64_t len, const void *old) {
-    struct head h = {kind, path_len, offset, len};
-    struct iovec parts[3] = {{&h, sizeof h}, {(void *)path, path_len}, {(void *)old, kind == 1 ? len : 0}};
-    ssize_t all = sizeof h + path_len + parts[2].iov_len;
+// The whole path of a name that a folder's number may come with.
+static const char *whole(int dir, const char *name, char *into, size_t size) {
+    if (name[0] == '/') return name;
+    size_t n = dir == AT_FDCWD ? (getcwd(into, size) ? strlen(into) : 0) : path_of(dir, into, size);
+    snprintf(into + n, size - n, "/%s", name);
+    return into;
+}
+
+// The caller has the turn. Every change and flush comes through here just before it happens.
+static void step(void) {
+    number++;
+    if (stopping_at_all && number == stop_at) { kill(getpid(), SIGKILL); for (;;) pause(); }
+}
+
+static void note(uint32_t kind, const char *path, uint64_t offset, uint64_t len, const void *rest) {
+    if (journal < 0) return;
+    struct head h = {kind, strlen(path), offset, len, number};
+    struct iovec parts[3] = {{&h, sizeof h}, {(void *)path, h.path_len}, {(void *)rest, len}};
+    ssize_t all = sizeof h + h.path_len + len;
     if (writev(journal, parts, 3) != all) broken("writing the journal");
     journal_len += all;
 }
 
+static void note_size(int fd, const char *path, uint64_t to, int always) {
+    struct stat s;
+    if (fstat(fd, &s)) broken("the size of a file");
+    if (always || to > (uint64_t)s.st_size) note(SIZE, path, s.st_size, 0, NULL);
+}
+
 ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
-    if (journal < 0) return real_pwrite(fd, bytes, len, offset);
     char path[4096];
-    size_t n = path_of(fd, path, sizeof path);
-    if (!strstr(path, "/data/")) return real_pwrite(fd, bytes, len, offset);
+    path_of(fd, path, sizeof path);
+    if ((journal < 0 && !stopping_at_all) || !is_ours(path)) return REAL(pwrite)(fd, bytes, len, offset);
     char *old = calloc(1, len ? len : 1);
     if (!old) broken("memory");
     pthread_mutex_lock(&turn);
@@ -79,11 +136,110 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
         if (r == 0) break;  // past the end, where there were no bytes: zeros
         got += r;
     }
-    note(1, path, n, offset, len, old);
-    ssize_t done = real_pwrite(fd, bytes, len, offset);
+    step();
+    note_size(fd, path, offset + len, 0);
+    note(WRITE, path, offset, len, old);
+    *dirty(path) = 1;
+    ssize_t done = REAL(pwrite)(fd, bytes, len, offset);
     pthread_mutex_unlock(&turn);
     free(old);
     return done;
+}
+
+int ftruncate(int fd, off_t to) {
+    char path[4096];
+    path_of(fd, path, sizeof path);
+    if (!is_ours(path)) return REAL(ftruncate)(fd, to);
+    pthread_mutex_lock(&turn);
+    step();
+    note_size(fd, path, to, 1);
+    int r = REAL(ftruncate)(fd, to);
+    pthread_mutex_unlock(&turn);
+    return r;
+}
+
+static int open_file(int dir, const char *name, int flags, mode_t mode) {
+    char room[4096];
+    const char *path = whole(dir, name, room, sizeof room);
+    if (!(flags & O_CREAT) || !is_ours(path)) {
+        if ((flags & O_TRUNC) && is_ours(path)) { errno = ENOSYS; broken("this can't undo O_TRUNC"); }
+        return REAL(openat)(dir, name, flags, mode);
+    }
+    pthread_mutex_lock(&turn);
+    struct stat s;
+    if (lstat(path, &s)) { step(); note(MADE, path, 0, 0, NULL); }
+    else if (flags & O_TRUNC) { errno = ENOSYS; broken("this can't undo O_TRUNC"); }
+    int fd = REAL(openat)(dir, name, flags, mode);
+    pthread_mutex_unlock(&turn);
+    return fd;
+}
+
+#define MODE(flags) mode_t mode = 0; if ((flags) & (O_CREAT | O_TMPFILE)) { va_list v; va_start(v, flags); mode = va_arg(v, mode_t); va_end(v); }
+int open(const char *path, int flags, ...) { MODE(flags) return open_file(AT_FDCWD, path, flags, mode); }
+int openat(int dir, const char *path, int flags, ...) { MODE(flags) return open_file(dir, path, flags, mode); }
+
+int mkdirat(int dir, const char *name, mode_t mode) {
+    char room[4096];
+    const char *path = whole(dir, name, room, sizeof room);
+    if (!is_ours(path)) return REAL(mkdirat)(dir, name, mode);
+    pthread_mutex_lock(&turn);
+    struct stat s;
+    if (lstat(path, &s)) { step(); note(MADE, path, 0, 0, NULL); }
+    int r = REAL(mkdirat)(dir, name, mode);
+    int why = errno;
+    pthread_mutex_unlock(&turn);
+    errno = why;
+    return r;
+}
+int mkdir(const char *path, mode_t mode) { return mkdirat(AT_FDCWD, path, mode); }
+
+int rename(const char *from, const char *to) {
+    if (!is_ours(from)) return REAL(rename)(from, to);
+    pthread_mutex_lock(&turn);
+    struct stat s;
+    if (!lstat(to, &s)) { errno = ENOSYS; broken("this can't undo a rename over another file"); }
+    step();
+    note(RENAMED, from, 0, strlen(to), to);
+    int r = REAL(rename)(from, to);
+    pthread_mutex_unlock(&turn);
+    return r;
+}
+
+int unlinkat(int dir, const char *name, int flags) {
+    char room[4096], kept[4200] = "";
+    const char *path = whole(dir, name, room, sizeof room);
+    struct stat s;
+    if (!is_ours(path) || lstat(path, &s)) return REAL(unlinkat)(dir, name, flags);
+    pthread_mutex_lock(&turn);
+    step();
+    if (journal >= 0 && !(flags & AT_REMOVEDIR)) {
+        snprintf(kept, sizeof kept, "%s.kept.%lu", journal_path, (unsigned long)number);
+        REAL(unlink)(kept);  // from an earlier run with this journal
+        if (link(path, kept)) broken("keeping a removed file");
+    }
+    note(REMOVED, path, 0, strlen(kept), kept);
+    int r = REAL(unlinkat)(dir, name, flags);
+    pthread_mutex_unlock(&turn);
+    return r;
+}
+int unlink(const char *path) { return unlinkat(AT_FDCWD, path, 0); }
+int rmdir(const char *path) { return unlinkat(AT_FDCWD, path, AT_REMOVEDIR); }
+
+// Nothing here should change a file without this noticing.
+long syscall(long what, ...) {
+    long a[6];
+    va_list v;
+    va_start(v, what);
+    for (int i = 0; i < 6; i++) a[i] = va_arg(v, long);
+    va_end(v);
+    if (what == SYS_renameat || what == SYS_renameat2 || what == SYS_fallocate || what == SYS_pwritev2 || what == SYS_copy_file_range || what == SYS_unlinkat ||
+        what == SYS_openat2 || what == SYS_io_uring_setup) {
+        char text[80];
+        snprintf(text, sizeof text, "system call %ld isn't watched", what);
+        errno = ENOSYS;
+        broken(text);
+    }
+    return REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
 // Puts back what was in this file before every write since its last good flush. The caller has the turn.
@@ -98,61 +254,66 @@ static void lose(int fd, const char *path) {
         if (h.path_len >= sizeof name || pread(journal, name, h.path_len, at + sizeof h) != h.path_len) broken("reading the journal");
         name[h.path_len] = 0;
         int is_it = !strcmp(name, path);
-        if (h.kind == 2 && is_it && h.offset > kept) kept = h.offset;
-        if (h.kind == 1 && is_it) {
+        if (h.kind == FLUSH && is_it && h.offset > kept) kept = h.offset;
+        if (h.kind == WRITE && is_it) {
             if (count == room) { room = room ? room * 2 : 256; all = realloc(all, room * sizeof *all); if (!all) broken("memory"); }
             all[count++] = (struct entry){at, h.offset, h.len, at + sizeof h + h.path_len};
         }
-        at += sizeof h + h.path_len + (h.kind == 1 ? h.len : 0);
+        at += sizeof h + h.path_len + h.len;
     }
     while (count-- > 0 && all[count].at >= kept) {
         char *old = malloc(all[count].len ? all[count].len : 1);
         if (!old || pread(journal, old, all[count].len, all[count].data) != (ssize_t)all[count].len) broken("reading the journal");
-        if (real_pwrite(fd, old, all[count].len, all[count].offset) != (ssize_t)all[count].len) broken("putting bytes back");
+        if (REAL(pwrite)(fd, old, all[count].len, all[count].offset) != (ssize_t)all[count].len) broken("putting bytes back");
         free(old);
     }
     free(all);
 }
 
+static int should_fail(int fd, const char *path, int was_dirty) {
+    char want[512];
+    int f = fail_file ? REAL(open)(fail_file, O_RDONLY | O_CLOEXEC) : -1;
+    if (f < 0) return 0;
+    ssize_t got = read(f, want, sizeof want - 1);
+    close(f);
+    want[got > 0 ? got : 0] = 0;
+    char *how = strchr(want, '\n');
+    if (how) *how++ = 0;
+    if (!want[0] || !strstr(path, want)) return 0;
+    // Whoever removes the file is the one that fails, unless they all do.
+    char *always = how ? strstr(how, "always") : NULL;
+    if (always) { if (!was_dirty || rand() % 100 >= atoi(always + 6)) return 0; } else if (REAL(unlink)(fail_file)) return 0;
+    if (how && !strncmp(how, "lose", 4) && journal >= 0) {
+        pthread_mutex_lock(&turn);
+        lose(fd, path);
+        pthread_mutex_unlock(&turn);
+    }
+    fprintf(stderr, "plug: failed a flush of %s\n", path);
+    return 1;
+}
+
 static int flush(int fd, int (*real)(int)) {
     char path[4096];
-    size_t n = path_of(fd, path, sizeof path);
-    int is_ours = strstr(path, "/data/") != NULL;
+    path_of(fd, path, sizeof path);
     if (slow_path && strstr(path, slow_path)) usleep(slow_ms * 1000);
-    if (is_ours && fail_file) {
-        int f = open(fail_file, O_RDONLY | O_CLOEXEC);
-        if (f >= 0) {
-            char want[512];
-            ssize_t got = read(f, want, sizeof want - 1);
-            close(f);
-            want[got > 0 ? got : 0] = 0;
-            char *how = strchr(want, '\n');
-            if (how) *how++ = 0;
-            // Whoever removes the file is the one that fails.
-            if (want[0] && strstr(path, want) && unlink(fail_file) == 0) {
-                if (how && !strncmp(how, "lose", 4) && journal >= 0) {
-                    pthread_mutex_lock(&turn);
-                    lose(fd, path);
-                    pthread_mutex_unlock(&turn);
-                }
-                fprintf(stderr, "plug: failed a flush of %s\n", path);
-                errno = EIO;
-                return -1;
-            }
-        }
-    }
-    if (!is_ours || journal < 0) return real(fd);
+    if (!is_ours(path) || (journal < 0 && !stopping_at_all && !fail_file)) return real(fd);
     pthread_mutex_lock(&turn);
+    int was_dirty = *dirty(path);
+    *dirty(path) = 0;
+    pthread_mutex_unlock(&turn);
+    if (should_fail(fd, path, was_dirty)) { errno = EIO; return -1; }
+    pthread_mutex_lock(&turn);
+    step();
     uint64_t before = journal_len;
     pthread_mutex_unlock(&turn);
     int r = real(fd);
     if (r == 0) {
         pthread_mutex_lock(&turn);
-        note(2, path, n, before, 0, NULL);
+        note(FLUSH, path, before, 0, NULL);
         pthread_mutex_unlock(&turn);
     }
     return r;
 }
 
-int fdatasync(int fd) { return flush(fd, real_fdatasync); }
-int fsync(int fd) { return flush(fd, real_fsync); }
+int fdatasync(int fd) { return flush(fd, REAL(fdatasync)); }
+int fsync(int fd) { return flush(fd, REAL(fsync)); }
