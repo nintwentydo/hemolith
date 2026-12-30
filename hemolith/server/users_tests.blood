@@ -45,14 +45,14 @@ priv fn take_save(mut d: PretendDisk, state: [u8]) -> u8 {
 }
 
 priv fn roles_of(s: hemolith.access.State) -> str {
-    let root = s.log_in("root", ROOT) catch { _ => return "nobody can log in" }
-    let roles = s.list_roles(root) catch { _ => return "refused" }
+    let root = s.log_in("root", ROOT) catch { e => return "can't log in: ${e.code()}" }
+    let roles = s.list_roles(root) catch { e => return "refused: ${e.code()}" }
     std.text.join([r.name.clone() for r in roles], " ")
 }
 
 /// What a server that starts now would find.
 priv fn roles_saved(disk: [u8]) -> str needs { std.sys.Random } {
-    let s = hemolith.access.State.from_bytes(disk) catch { _ => return "damaged" }
+    let s = hemolith.access.State.from_bytes(disk) catch { e => return "damaged: ${e.code()}" }
     roles_of(s)
 }
 
@@ -107,9 +107,9 @@ priv fn Expected.change(mut x: Expected, new: Option<str>, refusal: str) -> str 
     let live = x.live.clone()
     if x.unsure && x.save(live) != 'y' { return "503 not_saved" }
     x.unsure = false
-    let .Some(new) = new else { return refusal.clone() }
-    match x.save(new) {
-        'y' => { x.live = new.clone(); "ok" },
+    let .Some(after) = new else { return refusal.clone() }
+    match x.save(after) {
+        'y' => { x.live = after.clone(); "ok" },
         'n' => "503 not_saved",
         _ => {
             x.unsure = x.save(live) != 'y'

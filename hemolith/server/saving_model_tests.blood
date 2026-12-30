@@ -74,6 +74,7 @@ priv enum Blunder {
     ListsUnsure,
 }
 
+@derive(Copy)
 priv struct Saving { priv blunder: Blunder }
 
 priv fn at(d: Desk, who: u8) -> At { if who == 0 { d.first } else { d.second } }
