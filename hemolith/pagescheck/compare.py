@@ -48,8 +48,12 @@ class Maker:
     def __init__(self, seed, writes):
         self.r = random.Random(seed)
         self.writes = writes
-        self.shape = seed % 6
-        self.sizes = self.r.choice(["same", "small", "mixed", "edges"])
+        self.shape = seed % 7
+        # Entries of one size are laid out differently, so half of the runs with keys of one length have values of one too.
+        self.sizes = self.r.choice(["same", "small", "mixed", "edges"] + ["same"] * (3 if self.shape == 6 else 0))
+        self.same = self.r.choice([self.r.randrange(9), self.r.randrange(41)])
+        self.key_length = self.r.randrange(41)
+        self.order = self.r.choice(["big", "little"])
         self.lines, self.want, self.about = [], [], []
         self.db = sqlite3.connect(":memory:", isolation_level=None)
         for t in range(len(TREES)):
@@ -74,13 +78,15 @@ class Maker:
         if shape == 4:  # Every length there is, with few different bytes.
             return bytes([r.randrange(2)]) * r.choice([0, 1, 2, 17, 500, 1023, 1024]) if r.random() < 0.5 else bytes(
                 r.choice(b"\x00\x01\xff") for _ in range(r.randrange(1025)))
+        if shape == 6:  # All of one length, and enough of them to fill pages even when they're tiny.
+            return r.randrange(min(256**self.key_length, 6000)).to_bytes(self.key_length, self.order)
         # Two bytes, packed tightly, with the odd one of another length.
         return r.randrange(65536).to_bytes(2, "big") if r.random() < 0.98 else bytes(r.randrange(256) for _ in range(r.randrange(5)))
 
     def length(self):
         r = self.r
         if self.sizes == "same":
-            return 8
+            return self.same
         if self.sizes == "small":
             return r.randrange(80)
         if self.sizes == "edges":
@@ -135,7 +141,7 @@ class Maker:
         self.say("write")
         db.execute("begin")
         kept = r.random() < 0.9
-        for _ in range(r.choice([1, 3, 30, 300])):
+        for _ in range(r.choice([1, 30, 300, 1000] if self.shape == 6 else [1, 3, 30, 300])):
             t = r.choice([0, 0, 0, 1, 2, 3])
             tree, table = TREES[t], f"now{t}"
             x = r.random()
@@ -209,7 +215,8 @@ def run(program, folder, seed, writes):
         f.write("\n".join(m.lines) + "\n")
     done = subprocess.run([program, script, data], capture_output=True, text=True)
     got = done.stdout.splitlines()
-    name = f"seed {seed} (keys {m.shape}, values {m.sizes})"
+    sizes = f"{m.sizes} {m.same}" if m.sizes == "same" else m.sizes
+    name = f"seed {seed} (keys {m.shape}{f' of {m.key_length}' if m.shape == 6 else ''}, values {sizes})"
     if done.returncode != 0:
         return f"{name}: exit {done.returncode}: {done.stderr[-600:]}"
     for i, want in enumerate(m.want):
