@@ -167,16 +167,20 @@ class Translating(unittest.TestCase):
                 sql(text)
 
     def test_it_disagrees_with_an_id_that_should_have_been_refused(self):
-        schema = SCHEMA + "; create table Pin (what references Shop | Trip optional, shop references Shop optional)"
+        schema = SCHEMA + "; create table Note (n int); create table Pin (what references Shop | Trip optional, shop references Shop optional)"
         id = generate.row_id(1)
         good = {"table": "Shop", "id": id}
         for text, value in [("what = $x", good), ("$x = shop", good), ("what.id = $x", good), ("shop.id = $x", good), ("shop = $x", id),
-                            ("shop.id = $x", id.upper()), ("shop = $x", None)]:
+                            ("shop.id = $x", id.upper()), ("shop = $x", None), ("shop = one(Trip).src", None), ("shop.id = one(Trip).src.id", None),
+                            (f"shop.id = uuid '{id}'", None), (f"uuid '{id}' < shop.id", None), ("shop.id < one(Shop).id", None)]:
             sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
         for text, value in [("what = $x", id), ("$x = what", id), (f"what = '{id}'", None), (f"what = uuid '{id}'", None), ("what.id = $x", id),
                             ("what = $x", {**good, "n": 1}), ("shop = $x", {"id": id}), ("what.id = $x", {**good, "table": None}),
                             ("shop.id = $x", {**good, "id": 1}), ("what = $x", {**good, "table": "shop"}), ("what = $x", ["Shop", id]),
-                            ("shop = $x", {**good, "id": id.replace("-7", "-4")}), ("shop = $x", "5"), ("shop.id = $x", id + "0")]:
+                            ("shop = $x", {**good, "id": id.replace("-7", "-4")}), ("shop = $x", "5"), ("shop.id = $x", id + "0"), ("what = $x", {**good, "table": ["Shop"]}),
+                            ("shop.id = one(Trip).id", None), ("shop.id < one(Trip).id", None), ("shop = one(Trip).id", None),
+                            ("what.id = one(Note).id", None), (f"what.id = uuid '{id}'", None),
+                            ("shop.id = uuid '019b0000-0000-4000-8000-000000000001'", None), ("uuid '5' = uuid '5'", None)]:
             with self.subTest(text, value=value), self.assertRaises(Disagree):
                 sql(f"select shop.id from Pin where {text}", {"x": value}, schema=schema)
 
@@ -574,6 +578,24 @@ class Noticing(unittest.TestCase):
             checks, broken = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing", codes=codes), case("select 1 / 0 as x from Shop")
             self.addCleanup(checks.close)
             self.assertEqual(checks.compare_program(broken, checks.ask(broken)), said)
+
+    def test_one_code_can_mean_a_blocked_delete_or_something_else(self):
+        """A request can break both rules, and the program picks which one to report. What's in the way says which it was."""
+        checks, blocker = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing", codes={"rule": ["unique_clash", "delete_blocked"]}), {"table": "Trip", "field": "src", "count": 1}
+        self.addCleanup(checks.close)
+        made, another = case("select 1 as x from Shop"), "refused for another reason, with rule, which --codes gives several meanings"
+        for ours, theirs, said in [("unique_clash", None, "refused with rule, which --codes also lets mean unique_clash"), ("unique_clash", [blocker], another),
+                                   ("unique_clash", [{**blocker, "count": 0}], Different), ("delete_blocked", None, another),
+                                   ("delete_blocked", [blocker], "refused with rule, which --codes also lets mean delete_blocked"),
+                                   ("delete_blocked", [{**blocker, "count": 2}], Different)]:
+            error = {"code": "rule", "message": "", **({"blockers": theirs} if theirs else {})}
+            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"error": error}, dump=lambda: {}, close=lambda: None)
+            asked = generate.Asked(ours, dump={}, blockers=[blocker] if ours == "delete_blocked" else None)
+            with self.subTest(ours, theirs=theirs):
+                if said is Different:
+                    self.assertRaises(Different, checks.compare_program, made, asked)
+                else:
+                    self.assertEqual(checks.compare_program(made, asked), said)
 
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()

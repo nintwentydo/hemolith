@@ -389,6 +389,26 @@ insert into Comment set n = 3, post = $id; select n, post.id from Comment; inser
 {"id": "019b0000-0000-7000-8000-00000000000a"}
 --- refuse missing_row
 --- ask
+delete from Post where title = 'first'; update Comment set what = what.id where n = 1
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; update Comment set post = post.id where n = 1
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; insert into Comment set n = 3, what = one(Comment where n = 1).what.id
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select list(what.id from Comment) as l from Photo
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select list(n from Comment order by post.id) as l from Photo
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select title from Photo where exists(Comment where what.id = $ref)
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse missing_row
+--- ask
 delete from Post where title = 'first';
 update Comment set what = null, post = null where what = post
 --- changed 2
@@ -397,28 +417,28 @@ update Comment set what = null, post = null where what = post
 ~ c1 {"what": null, "post": null}
 
 === A way back needs its row, even if nothing points at it
-why: The post has no comments and the person knows nobody, so counting them from a row that's there gives 0. Each note's row is gone, or isn't there yet, so there's nothing to count from.
-reading: row-gone, two-way
+why: The post has no comments and the person knows nobody, so counting them from a row that's there gives 0, and so does adding them up. Each note's row is gone, or isn't there yet, so there's nothing to count from.
+reading: row-gone, two-way, blocked-at-end
 --- schema
 create table Post (title text);
-create table Comment (post references Post inverse comments);
-create table Person (name text);
+create table Comment (n int, post references Post inverse comments);
+create table Person (name text, age int);
 create table Knows (a references Person, b references Person, between a and b inverse friends);
 create table Note (post references Post optional, author references Person optional)
 --- rows
 table Post title
 p1 ["first"]
-table Comment post
-table Person name
-A ["Ann"]
+table Comment n post
+table Person name age
+A ["Ann", 40]
 table Knows a b
 table Note post author
 n1 ["@p1", "@A"]
 --- ask
-select count(post.comments) as c, count(author.friends) as f from Note
+select count(post.comments) as c, count(author.friends) as f, sum(n from post.comments) as s, max(age from author.friends) as m from Note
 --- answer
-{"c": "int", "f": "int"}
-[0, 0]
+{"c": "int", "f": "int", "s": "int", "m": "int"}
+[0, 0, 0, null]
 --- ask
 delete from Post where true; select count(post.comments) as c from Note
 --- refuse missing_row
@@ -440,9 +460,30 @@ insert into Note set post = $new; select count(post.comments) as c from Note; in
 {"new": "019b0000-0000-7000-8000-00000000000a"}
 --- refuse missing_row
 --- ask
-insert into Note set author = $new; select count(author.friends) as f from Note; insert into Person set id = $new, name = 'Di'
+insert into Note set author = $new; select count(author.friends) as f from Note; insert into Person set id = $new, name = 'Di', age = 9
 --- params
 {"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+delete from Post where true; select sum(n from post.comments) as x from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select min(n from post.comments) as x from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select avg(n from post.comments) as x from Note
+--- refuse missing_row
+--- ask
+delete from Post where true; select one(post.comments).n as x from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select sum(age from author.friends) as x from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select max(age from author.friends) as x from Note
+--- refuse missing_row
+--- ask
+delete from Person where true; select list(name from author.friends) as x from Note
 --- refuse missing_row
 
 === A walk leaves out a link that has lost an end
@@ -648,7 +689,7 @@ select end.name from paths(Road, 1) order by end.name
 + Stop {"id": "019b0000-0000-7000-8000-00000000000a", "name": "C"}
 
 === A walk between two tables needs both rows
-why: There's one trip, and it needs its driver and its van. Without either there's no route, and 1 divided by no routes is refused. The new van and the new driver aren't there until the end, so before that there's still one route. Then a van gets Ann's own ID. Once that van is gone its trip isn't a route, although Ann is still there with the same ID.
+why: There's one trip, and it needs its driver and its van. Without either there's no route, and 1 divided by no routes is refused. The new van and the new driver aren't there until the end, so before that there's still one route. Then a van gets Ann's own ID. Once that van is gone its trip isn't a route, although Ann is still there with the same ID. It's the same the other way round, when Ann goes and the van stays.
 reading: row-gone, blocked-at-end, own-id
 --- schema
 create table Driver (name text);
@@ -699,6 +740,11 @@ select start.name, end.name as to from paths(Trip, 1) order by end.name
 --- after
 + Van {"id": "@A", "name": "Blue"}
 + Trip {"driver": "@A", "van": "@A"}
+--- ask
+delete from Driver where true;
+select 1 / count(*) as x from paths(Trip, 1);
+delete from Trip where true
+--- refuse divide_by_zero
 --- ask
 delete one from Van where name = 'Blue';
 select 1 / (count(*) - 1) as x from paths(Trip, 1);
@@ -761,6 +807,24 @@ insert into Stop set id = $id, name = 'A'
 create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
 insert into Road set a = $id, b = $id, cost = 1;
 select 1 / count(*) as x from shortest(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from reachable(Road);
+create table Stop (name text);
+insert into Stop set id = $id, name = 'A'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), between a and b);
+insert into Road set a = $id, b = $id, cost = 1;
+select 1 / count(*) as x from cheapest(Road, cost);
 create table Stop (name text);
 insert into Stop set id = $id, name = 'A'
 --- params

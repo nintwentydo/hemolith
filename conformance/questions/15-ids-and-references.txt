@@ -142,6 +142,72 @@ delete from Post where true
 - p
 ~ i1 {"what": null}
 
+=== A row that's gone from one table isn't gone from another
+why: Post p1 was deleted, and there was never a photo with its ID. So a tag on that photo points at nothing, and a tag on the post points at what the request removed.
+reading: several-tables, blocked-at-end, set-by-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Tag (what references Post | Photo)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Tag what
+--- ask
+delete from Post where true;
+insert into Tag set what = $ref
+--- params
+{"ref": {"table": "Photo", "id": "@p1"}}
+--- refuse missing_row
+--- ask
+delete from Post where true;
+insert into Tag set what = $ref
+--- params
+{"ref": {"table": "Post", "id": "@p1"}}
+--- refuse delete_blocked
+blocked by Tag.what 1
+
+=== A shared ID doesn't tie a post to what's on a photo
+why: The post and the photo share an ID. Everything here is on the photo, so deleting the post takes nothing else with it, clears nothing and isn't blocked. Deleting the photo clears the pin, takes the note, and is blocked by the tag.
+reading: own-id, cascade-now
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Pin (photo references Photo optional on delete set null);
+create table Note (photo references Photo on delete cascade);
+create table Tag (photo references Photo)
+--- rows
+table Post title
+--- ask
+insert into Post set id = $id, title = 'post';
+insert into Photo set id = $id, title = 'photo';
+insert into Pin set photo = one(Photo);
+insert into Note set photo = one(Photo);
+insert into Tag set photo = one(Photo);
+delete from Post where true
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 6
+--- after
++ Photo h {"id": "019b0000-0000-7000-8000-00000000000a", "title": "photo"}
++ Pin i1 {"photo": "@h"}
++ Note o1 {"photo": "@h"}
++ Tag t1 {"photo": "@h"}
+--- ask
+delete from Photo where true
+--- refuse delete_blocked
+blocked by Tag.photo 1
+--- ask
+delete from Tag where true;
+delete from Photo where true
+--- changed 2
+--- after
+- t1
+- h
+- o1
+~ i1 {"photo": null}
+
 === An ID in capitals is the same ID
 why: Capitals mean nothing in hex. IDs always come back in lower case, so apps can compare them as text.
 reading: own-id
@@ -1067,6 +1133,21 @@ insert into Comment set n = 1, what = $ref
 --- params
 {"ref": {"table": "Nothing", "id": "@p1"}}
 --- refuse unknown_table
+--- ask
+select title from Post where $ref = id
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
+--- ask
+select n from Comment where $ref != what.id
+--- params
+{"ref": {"table": "Nothing", "id": "@p1"}}
+--- refuse unknown_table
 
 === A parameter that only looks like a table and an ID
 why: Something else in the object, or something missing from it, makes it plain JSON. So does JSON written in the request, and text that holds JSON is text. None of those can meet a reference. An ID has to be a UUIDv7. The one with a 4 isn't, and the fourth part of one starts with 8, 9, a or b.
@@ -1146,6 +1227,26 @@ insert into Comment set n = 2, post = $ref
 --- params
 {"ref": {"table": "Post", "id": ""}}
 --- refuse bad_value
+--- ask
+select title from Post where $ref = id
+--- params
+{"ref": {"table": "Post", "id": "first"}}
+--- refuse bad_value
+--- ask
+select n from Comment where $ref = what.id
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-4000-8000-000000000001"}}
+--- refuse bad_value
+--- ask
+select n from Comment where $ref = what
+--- params
+{"ref": {"table": "Post"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where $ref != post.id
+--- params
+{"ref": {"table": "Post", "id": "@p1", "title": "first"}}
+--- refuse type_mismatch
 
 === Where a parameter with a table and an ID can't go
 why: It's an ID with its table, so it can't be sorted, and it can't meet an ID with no table, a number, another parameter or a new row's own ID. A whole row can't be sorted by anything.

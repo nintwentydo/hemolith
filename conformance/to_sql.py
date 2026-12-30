@@ -167,7 +167,7 @@ class Translator:
         if a.soft == "uuid" and b.kind == "row":
             return self.typed_text(a.raw, b)
         if a.kind == "json" and a.soft == "param" and b.kind in ("row", "id", "table_and_id"):
-            if not isinstance(a.raw, dict) or set(a.raw) != {"table", "id"} or a.raw["table"] not in self.tables:
+            if not isinstance(a.raw, dict) or set(a.raw) != {"table", "id"} or a.raw["table"] not in list(self.tables):
                 raise Disagree(f"The reference took {json.dumps(a.raw)} for a row.")
             table, id = a.raw["table"], self.an_id(a.raw["id"])
             if b.kind == "row":
@@ -351,7 +351,7 @@ class Translator:
                     if tree.kind == "json":
                         return Sql(self.text(json.dumps(json.loads(tree.value))) + self.pick("", "::json"), "json")
                     if tree.kind == "uuid":
-                        return Sql(self.text(tree.value.lower()), "id", raw=tree.value, soft="uuid")
+                        return Sql(self.text(self.an_id(tree.value)), "id", raw=tree.value, soft="uuid")
                     return self.typed_text(tree.value, Sql("", tree.kind))
                 return self.number(tree.value) if tree.kind == "number" else self.literal(tree.value, soft="quoted")
             case t.Param():
@@ -461,14 +461,16 @@ class Translator:
             return Sql(self.pick("null", "null::boolean"), "boolean")
         if a.kind != b.kind and {a.kind, b.kind} not in ({"int", "decimal"}, {"id", "table_and_id"}):
             raise Disagree(f"The reference compared {a.kind} with {b.kind}.")
+        if a.tables and b.tables and not set(a.tables) & set(b.tables):
+            raise Disagree(f"The reference compared a row of {a.tables} with one of {b.tables}.")
         self.exact_only(a)
         self.exact_only(b)
         sign = "<>" if tree.sign == "!=" else tree.sign
         if a.kind == "row" or "table_and_id" in (a.kind, b.kind):
             if tree.sign not in ("=", "!="):
                 raise Disagree("The reference put rows in order.")
-            if not set(a.tables) & set(b.tables):
-                raise Disagree(f"The reference compared a row of {a.tables} with one of {b.tables}.")
+            if not a.tables or not b.tables:
+                raise Disagree("The reference compared a row with an ID, and there's no telling which table it's in.")
             return Sql(f"({self.row_code(a, b)} {sign} {self.row_code(b, a)})", "boolean")
         if tree.sign in ("=", "!="):
             return Sql(f"({a.code} {sign} {b.code})", "boolean")

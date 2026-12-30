@@ -369,7 +369,7 @@ update Alarm set at = '2026-01-01T12:00:00.1234567Z' where true
 --- refuse bad_value
 
 === A time zone that can't be
-why: A zone can be up to 15:59 from UTC, either way, and an hour has 60 minutes. 09:30 at +15:59 is 17:31 the day before, and at -15:59 it's 01:29 the day after.
+why: A zone can be up to 15:59 from UTC, either way, and an hour has 60 minutes. The hours and the minutes both have two digits, with a colon between them. -00:00 is no distance at all, so it's UTC. 09:30 at +15:59 is 17:31 the day before, and at -15:59 it's 01:29 the day after.
 reading: time-zone
 --- schema
 create table Event (n int, at timestamp)
@@ -403,9 +403,29 @@ insert into Event set n = 1, at = '2026-01-01T00:00:00+25:00'
 --- ask
 insert into Event set n = 1, at = '2026-01-01T00:00:00+10:60'
 --- refuse bad_value
+--- ask
+insert into Event set n = 3, at = '2026-12-31T09:30:00-10:60'
+--- refuse bad_value
+--- ask
+insert into Event set n = 3, at = '2026-12-31T09:30:00+1000'
+--- refuse bad_value
+--- ask
+insert into Event set n = 3, at = '2026-12-31T09:30:00+10'
+--- refuse bad_value
+--- ask
+insert into Event set n = 3, at = '2026-12-31T09:30:00+9:30'
+--- refuse bad_value
+--- ask
+insert into Event set n = 3, at = '2026-12-31T09:30:0010:00'
+--- refuse bad_value
+--- ask
+select timestamp '2026-12-31T09:30:00-00:00' as a, timestamp '2026-12-31T09:30:00+00:00' as b from Event where n = 1
+--- answer
+{"a": "timestamp", "b": "timestamp"}
+["2026-12-31T09:30:00Z", "2026-12-31T09:30:00Z"]
 
 === A timestamp has a T in the middle
-why: With one way to write it, nobody has to guess what else is read. A space, a small t or nothing at all in its place isn't it.
+why: With one way to write it, nobody has to guess what else is read. A space, a small t or nothing at all in its place isn't it, and neither is a small z.
 reading: time-zone
 --- schema
 create table Event (n int, at timestamp)
@@ -433,6 +453,9 @@ select n from Event where at = '2026-12-31t09:30:00Z'
 --- refuse bad_value
 --- ask
 select n from Event where at = '2026-12-3109:30:00Z'
+--- refuse bad_value
+--- ask
+select n from Event where at = '2026-12-31T09:30:00z'
 --- refuse bad_value
 
 === Two choices compare only when their lists match

@@ -984,6 +984,9 @@ class Checks:
         if set(meanings) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
                             "with --codes.")
+        needs_list = len(meanings) > 1
+        if needs_list and "delete_blocked" in meanings:     # What's in the way says if it means that one.
+            meanings = ("delete_blocked",) if error.get("blockers") else tuple(m for m in meanings if m != "delete_blocked")
         same = asked.code in meanings if code else asked.code is None
         other = set(meanings) - STATIC      # A request can break two rules once it runs, and these are the ones it could be.
         another = bool(code and asked.code and not same and asked.code not in STATIC and other)
@@ -997,8 +1000,8 @@ class Checks:
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
         if asked.code:
             if another:
-                return "refused for another reason" + (f", with {code}, which --codes gives several meanings" if len(meanings) > 1 else "")
-            return "refused" if len(meanings) == 1 or code == asked.code else f"refused with {code}, which --codes also lets mean {asked.code}"
+                return "refused for another reason" + (f", with {code}, which --codes gives several meanings" if needs_list else "")
+            return "refused" if not needs_list or code == asked.code else f"refused with {code}, which --codes also lets mean {asked.code}"
         if asked.answer is None and {"columns", "rows"} & set(got):
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
