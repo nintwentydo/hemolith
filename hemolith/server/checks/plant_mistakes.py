@@ -208,6 +208,19 @@ MISTAKES = [
      attack("upkeep once more")),
     ("upkeep ends when it fails", S + "upkeep.blood",
      "        if last { return }\n", "        if last || trouble.said.is_some() { return }\n", attack("upkeep beside requests")),
+    # The log
+    ("requests wait for the log", S + "log.blood",
+     "    if wake { log.wake.release(1) }\n", "    if wake { log.wake.release(1) }\n    while (log.waiting.with() { mut w => w.text.len() > LOG_SOON_BYTES }) { std.sys.Clock.sleep(std.time.millis(1)) }\n", attack("a log that nobody reads")),
+    ("the log can fill the memory", S + "log.blood",
+     "    if w.text.len() + line.len() + 1 > most { w.left_out += 1; return false }\n", "", attack("a log that nobody reads")),
+    ("lines that are left out aren't counted", S + "log.blood",
+     "w.left_out += 1; return false", "return false", attack("a log that nobody reads")),
+    ("stopping waits for a stuck log", S + "log.blood",
+     "            if now >= until { return false }\n", "", attack("a log that nobody reads")),
+    ("the last lines are lost", S + "log.blood",
+     "        let last = log.ended.load(.Acquire)\n", "        let last = log.ended.load(.Acquire)\n        if last { break }\n", attack("a log with every request")),
+    ("a closed log ends the server", S + "log.blood",
+     "std.sys.Stdio.write_err_bytes_no_sigpipe(lines[at..end])", "std.sys.Stdio.write_err_bytes(lines[at..end])", attack("a log that nobody reads")),
     # Stopping
     # Who may do what, looked at once
     ("a dropped table's permissions still count", A,

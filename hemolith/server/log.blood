@@ -1,6 +1,150 @@
-// One line for each request, on standard error. It never has a password, a value, query text, or an
-// error's message, because a message can quote any of those.
+// The log, on standard error: one line for each request, and a few about the server itself.
+//
+// A request's line never has a password, a value, query text, or an error's message, because a message can
+// quote any of those.
+//
+// Nothing ever waits for whatever reads the log. Lines go into memory, and one thread writes them out. If
+// that can't keep up, lines are left out and counted.
 namespace hemolith.server
+
+/// Lines on their way out.
+priv struct Log {
+    priv waiting: std.sync.Mutex<Waiting>,
+    /// Has one to give when something shouldn't wait for the next look.
+    priv wake: std.sync.Semaphore,
+    /// Set once there are no more to come.
+    priv ended: std.sync.Atomic<bool>,
+}
+
+priv struct Waiting {
+    priv text: std.bytes.Bytes,
+    priv left_out: u64 = 0,
+    /// Whether the writer has been woken for these lines.
+    priv woken: bool = false,
+}
+
+/// How often lines are written.
+priv const LOG_PAUSE_MS: i64 = 50
+/// With this much waiting, they're written straight away.
+priv const LOG_SOON_BYTES: u64 = 65_536
+/// The most that can wait. After that, lines are left out.
+priv const LOG_MOST_BYTES: u64 = 1_048_576
+/// Room on top of that for lines about the server itself.
+priv const LOG_SPARE_BYTES: u64 = 65_536
+/// How long the last lines get to go out when the server stops.
+priv const LOG_LAST_MS: u64 = 1_000
+/// A pipe that's ready for more takes at least this much without making anyone wait.
+priv const LOG_PIECE_BYTES: u64 = 4_096
+
+priv fn new_log() -> Log {
+    Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false) }
+}
+
+priv fn end_log(move log: Log) {
+    let Log { waiting, .. } = move log
+    let _ = std.sync.Mutex.into_inner(move waiting)
+}
+
+/// Adds a line about the server itself, and has it written straight away.
+priv fn say(log: Log, line: str) {
+    log.waiting.with() { mut w => let _ = add_line(mut w, line, LOG_MOST_BYTES + LOG_SPARE_BYTES) }
+    log.wake.release(1)
+}
+
+/// Adds a line, unless more than `most` would be waiting then. Says whether to wake the writer.
+priv fn add_line(mut w: Waiting, line: str, most: u64) -> bool {
+    if w.text.len() + line.len() + 1 > most { w.left_out += 1; return false }
+    w.text.push_str(line)
+    w.text.push_byte('\n')
+    if w.woken || w.text.len() < LOG_SOON_BYTES { return false }
+    w.woken = true
+    true
+}
+
+/// Writes lines out until the log has ended and there are none left.
+priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let _ = started.fetch_add(1, .AcqRel)
+    let out = open_out()
+    let lost: u64 = 0
+    loop {
+        let _ = log.wake.acquire_timeout(1, std.time.millis(LOG_PAUSE_MS))
+        // Looked at before the lines are taken, so none can come after the last look.
+        let last = log.ended.load(.Acquire)
+        let taken = log.waiting.with() { mut w => std.mem.replace(mut w, Waiting { text: std.bytes.Bytes.with_capacity(std.num.min(w.text.len(), LOG_SOON_BYTES)) }) }
+        if taken.text.len() > 0 { lost += write_out(mut out, taken.text.view_of(), log) }
+        lost += taken.left_out
+        if lost > 0 {
+            let line = "$lost lines were left out of the log, because it couldn't be written fast enough\n"
+            if write_out(mut out, line, log) == 0 { lost = 0 }
+        }
+        if last { break }
+    }
+    let .Some(poll) = std.mem.take(mut out.poll) else { return }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Standard error, and what watches it.
+priv struct Out {
+    /// `.None` for a file, which is always ready.
+    priv poll: Option<std.sys.Poller>,
+    priv events: Vec<std.sys.PollEvent> = [],
+    /// Whether the last write stopped somewhere in a line.
+    priv in_a_line: bool = false,
+    /// When to give up on whatever is left, once the log has ended.
+    priv until: Option<u64> = .None,
+}
+
+priv const STANDARD_ERROR: i32 = 2
+
+priv fn open_out() -> Out needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return Out { poll: .None } }
+    // A file can't be watched, and doesn't need to be.
+    if (try std.sys.Poll.register(mut poll, STANDARD_ERROR, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))) is .Err(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return Out { poll: .None }
+    }
+    Out { poll: .Some(poll) }
+}
+
+/// Writes whole lines, and gives back how many it couldn't.
+priv fn write_out(mut out: Out, lines: [u8], log: Log) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let at: u64 = 0
+    while at < lines.len() {
+        if !wait_for_room(mut out, log) { break }
+        // Never leaves a line stuck to the start of another.
+        if out.in_a_line {
+            if (try std.sys.Stdio.write_err_bytes_no_sigpipe("\n")) is .Err(_) { break }
+            out.in_a_line = false
+            continue
+        }
+        let end = std.num.min(at + LOG_PIECE_BYTES, lines.len())
+        if (try std.sys.Stdio.write_err_bytes_no_sigpipe(lines[at..end])) is .Err(_) {
+            // Some of the piece may have gone.
+            out.in_a_line = true
+            break
+        }
+        at = end
+    }
+    if at > 0 && at < lines.len() && lines[at - 1] != '\n' { out.in_a_line = true }
+    let left: u64 = 0
+    for b in lines[at..] { if b == '\n' { left += 1 } }
+    left
+}
+
+/// Waits until standard error can take more. False once it's time to give up.
+priv fn wait_for_room(mut out: Out, log: Log) -> bool needs { std.sys.Clock, std.sys.Poll } {
+    let .Some(poll) = out.poll else { return true }
+    loop {
+        // An error counts as ready, and the write finds out what it is.
+        if (std.sys.Poll.wait(mut poll, mut out.events, .Some(LOG_PAUSE_MS.to_u64() * MS)) ?? 1) > 0 { return true }
+        if log.ended.load(.Acquire) {
+            let now = std.sys.Clock.now()
+            let until = out.until ?? now + LOG_LAST_MS * MS
+            out.until = .Some(until)
+            if now >= until { return false }
+        }
+    }
+}
 
 /// How a request went.
 priv struct Outcome {
@@ -14,8 +158,10 @@ priv struct Outcome {
     priv user: Option<str> = .None,
 }
 
-priv fn write_log(number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock, std.sys.Stdio } {
-    std.sys.Stdio.eprintln(log_line(std.sys.Clock.wall(), number, took_ns, o))
+priv fn write_log(log: Log, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
+    let line = log_line(std.sys.Clock.wall(), number, took_ns, o)
+    let wake = log.waiting.with() { mut w => add_line(mut w, line, LOG_MOST_BYTES) }
+    if wake { log.wake.release(1) }
 }
 
 priv fn log_line(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {

@@ -56,8 +56,8 @@
 /// | `upkeep` | how many times upkeep has been called |
 /// | `upkeep MS MESSAGE` | the same, and from now on it takes MS, and fails with MESSAGE if there is one |
 ///
-/// When it has stopped, it says what it saw of upkeep: how many calls, how many of them were on another thread or
-/// at the same time as one before, and how many queries ended after the last one began.
+/// When it has stopped, it adds what it saw of upkeep to USERS_FILE.upkeep: how many calls, how many of them were
+/// on another thread or at the same time as one before, and how many queries ended after the last one began.
 namespace stand_in
 
 priv const MS: u64 = 1_000_000
@@ -96,7 +96,9 @@ priv fn start()
         book: std.sync.Mutex.new(Book { path: "$path.saves", replies: Map.new<std.Uuid, SavedReply>() }), names: std.sync.Mutex.new([]),
     })
     let served = provide { StandIn(kept) } { try hemolith.server.serve(settings) }
-    if served is .Ok(_) { std.sys.Stdio.eprintln(kept.with() { k => "Upkeep: calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)}" }) }
+    // In a file, because this can't wait for whatever reads the log.
+    let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)}\n" }
+    let noted = try add_line("$path.upkeep", saw)
     std.sync.Shared.release_with(move kept) { move k =>
         let Kept { users, names, book, upkeep, .. } = move k
         let Upkeep { how, .. } = move upkeep
@@ -106,6 +108,7 @@ priv fn start()
         let _ = std.sync.Mutex.into_inner(move names)
     }
     if served is .Err(e) { fail Failed { text: e.message.clone() } }
+    if noted is .Err(_) { fail Failed { text: "What upkeep did can't be written down." } }
 }
 
 priv fn load_users(path: str) -> hemolith.access.State needs { std.sys.Fs, std.sys.Random } fails { Failed } {
