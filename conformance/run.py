@@ -1,0 +1,353 @@
+"""Asks a program every question and compares its answers. See README.md.
+
+python3 conformance/run.py                      checks the reference
+python3 conformance/run.py --target "command"   checks another program
+"""
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path[0] = str(Path(__file__).resolve().parents[1])
+
+from conformance.compare import Loose, difference, key, show  # noqa: E402
+from conformance.reader import BadQuestion, Label, Reader, add_tables, known_readings  # noqa: E402
+from conformance.targets import Program, Trouble  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+REFERENCE = f"{sys.executable} {HERE / 'reference' / 'serve.py'}"
+
+
+class Wrong(Exception):
+    """The program's reply isn't what the question expects."""
+
+
+class NotBuilt(Exception):
+    """The program says it can't do this yet."""
+
+
+class Expected:
+    """What the whole database should hold. It starts from the data set and follows each --- after."""
+
+    def __init__(self, data):
+        self.data, self.schema = data, data.schema.copy()
+        self.labels = dict(data.labels)
+        self.tables = {name: {row["id"]: row for row in rows} for name, rows in data.rows.items()}
+        self.used = {name: set(rows) for name, rows in self.tables.items()}
+
+    def said(self, id):
+        """An ID as its label, if it has one."""
+        return next((f"@{label}" for label, (_, known) in self.labels.items() if known == id), id)
+
+    def values(self, table, given, pending=()):
+        fields = self.schema.tables[table].fields
+        for name in given:
+            if name != "id" and name not in fields:
+                raise BadQuestion(f"--- after gives {table} a field it doesn't have: {name}")
+        return {name: self.data.unlabel(value, self.labels) if name == "id" else
+                self.data.stored(value, fields[name].type, "--- after", self.labels, pending)
+                for name, value in given.items()}
+
+    def follow(self, step, actual):
+        """Applies --- after. New rows take their IDs from the dump, if one there matches them."""
+        for sign, table, label, given in step.after or ():
+            if sign == "table":
+                add_tables(self.schema, step.ask)
+                break
+        before = {name: set(rows) for name, rows in self.tables.items()}
+        for sign, table, label, given in step.after or ():
+            if sign == "table":
+                if table not in self.schema.tables or table in self.tables:
+                    raise BadQuestion(f"--- after says the request made {table}, and it didn't.")
+                self.tables[table], self.used[table], before[table] = {}, set(), set()
+            elif sign in "-~":
+                table, id = self.labels[label]
+                if id not in self.tables[table]:
+                    raise BadQuestion(f"--- after changes {label!r}, which was already gone.")
+                if sign == "-":
+                    del self.tables[table][id]
+                else:
+                    self.tables[table][id] = self.tables[table][id] | self.values(table, given)
+        self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
+
+    def add_rows(self, new, before, actual):
+        pending = [label for _, label, _ in new if label]
+        for label in pending:
+            self.labels.pop(label, None)
+        wanted = []
+        for table, label, given in new:
+            if table not in self.schema.tables:
+                raise BadQuestion(f"--- after adds a row to {table}, which isn't there.")
+            blank = {name: None for name in self.schema.tables[table].fields}
+            wanted.append((table, label, blank | self.values(table, given, pending)))
+        fresh = {table: [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)
+                         and row["id"] not in self.used.get(table, ())]
+                 for table, rows in actual.items() if isinstance(rows, list)}
+        found = self.match(wanted, fresh, {}, set())
+        if found is None:
+            table, label, row = next((w for w in wanted if self.match([w], fresh, {}, set()) is None), wanted[0])
+            near = [r for r in fresh.get(table, ())]
+            said = json.dumps(near[0], ensure_ascii=False) if near else "nothing new"
+            raise Wrong(f"{table} should have a new row {plain(row)}, and it has {said}.")
+        for (table, label, _), row in found:
+            self.tables[table][row["id"]] = row
+            self.used[table].add(row["id"])
+            if label:
+                self.labels[label] = table, row["id"]
+
+    def match(self, wanted, fresh, names, taken):
+        """Pairs each expected row with a new one. A label stands for the same ID everywhere."""
+        if not wanted:
+            return []
+        table, label, row = wanted[0]
+        for actual in fresh.get(table, ()):
+            if (table, actual["id"]) in taken or not set(row) <= set(actual):
+                continue
+            guess = dict(names)
+            if label and guess.setdefault(label, actual["id"]) != actual["id"]:
+                continue
+            if all(self.same(value, actual[name], guess) for name, value in row.items()):
+                rest = self.match(wanted[1:], fresh, guess, taken | {(table, actual["id"])})
+                if rest is not None:
+                    return [(wanted[0], {"id": actual["id"], **{n: actual[n] for n in row if n != "id"}}), *rest]
+        return None
+
+    def same(self, value, actual, names):
+        if isinstance(value, Label):
+            return isinstance(actual, str) and names.setdefault(value.name, actual) == actual
+        return key("", value) == key("", actual)
+
+    def check(self, actual):
+        """Compares every row of every table."""
+        for name in self.tables:
+            if not isinstance(actual.get(name), list):
+                raise Wrong(f"The table {name} is gone.")
+        for name in actual:
+            if name not in self.tables:
+                raise Wrong(f"There's a table called {name} that shouldn't be there.")
+        for name, rows in self.tables.items():
+            types = {f.name: str(f.type) for f in self.schema.tables[name].fields.values()}
+            seen = {}
+            for row in actual[name]:
+                id = row.get("id") if isinstance(row, dict) else None
+                if not isinstance(id, str) or id in seen:
+                    raise Wrong(f"{name} has a row with no ID, or two with the same one: {json.dumps(row)[:200]}")
+                seen[id] = row
+            for id, row in rows.items():
+                if id not in seen:
+                    raise Wrong(f"{name} has lost the row {self.said(id)}, {plain(row)}.")
+                if set(seen[id]) != set(row):
+                    odd = ", ".join(sorted(set(seen[id]) ^ set(row)))
+                    raise Wrong(f"The row {self.said(id)} of {name} has the wrong fields. Look at {odd}.")
+                for field, value in row.items():
+                    type = "float" if types.get(field) == "float" else ""
+                    if key(type, value) != key(type, seen[id][field]):
+                        raise Wrong(f"The row {self.said(id)} of {name} should have {field} = {self.show(value)}, and "
+                                    f"it has {self.show(seen[id][field])}.")
+            for id, row in seen.items():
+                if id not in rows:
+                    raise Wrong(f"{name} has a row that shouldn't be there: {json.dumps(row, ensure_ascii=False)}")
+
+    def show(self, value):
+        return json.dumps(self.said(value) if isinstance(value, str) else value, ensure_ascii=False)
+
+
+def plain(row):
+    return json.dumps({k: f"@{v.name}" if isinstance(v, Label) else v for k, v in row.items()}, ensure_ascii=False)
+
+
+def relabel(value, labels):
+    """Labels for rows added earlier in the question, now that their IDs are known."""
+    if isinstance(value, Label):
+        if isinstance(labels[value.name][1], Label):
+            raise BadQuestion(f"The label @{value.name} is used before its row is added.")
+        return labels[value.name][1]
+    if isinstance(value, list):
+        return [relabel(v, labels) for v in value]
+    if isinstance(value, dict):
+        return {k: relabel(v, labels) for k, v in value.items()}
+    if isinstance(value, Loose):
+        return Loose(tuple((tuple(relabel(m, labels) for m in members), take) for members, take in value.groups))
+    return value
+
+
+def check_reply(step, reply, expected, codes):
+    """Compares one reply. Whether the data changed is looked at separately."""
+    error = reply.get("error")
+    if error is not None:
+        code = error.get("code") if isinstance(error, dict) else None
+        if code == "not_built":
+            raise NotBuilt
+        ours = codes.get(code, code) if isinstance(code, str) else None
+        said = f"{code}: {error.get('message', '')}" if isinstance(error, dict) else json.dumps(error)
+        if step.code is None:
+            raise Wrong(f"It was refused with {said}")
+        if ours != step.code:
+            raise Wrong(f"It should be refused with {step.code}, and it was refused with {said}")
+        for word in step.mentions:
+            if word not in str(error.get("message", "")):
+                raise Wrong(f"The message should mention {word!r}. It says {error.get('message', '')!r}")
+        if step.blockers:
+            found = error.get("blockers")
+            if not isinstance(found, list) or sorted(map(str, map(key_of, found))) != sorted(
+                    map(str, map(key_of, step.blockers))):
+                wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
+                raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
+        return
+    if step.code is not None:
+        raise Wrong(f"It should be refused with {step.code}, and it replied {json.dumps(reply, ensure_ascii=False)[:500]}")
+    if step.columns is None:
+        if "columns" in reply or "rows" in reply:
+            raise Wrong("The request ends in a change, so the reply shouldn't have columns or rows.")
+    else:
+        problem = difference(step.columns, relabel(step.rows, expected.labels), reply)
+        if problem:
+            raise Wrong(problem)
+    changed = reply.get("changed")
+    wanted = step.changed if step.changed is not None else 0 if step.after is None else changed
+    if type(changed) is not int or changed != wanted:
+        raise Wrong(f"changed should be {wanted if wanted is not None else 'a number'}, and it is {json.dumps(changed)}.")
+
+
+def key_of(blocker):
+    return key("", blocker)
+
+
+def run_question(question, target, codes, shuffle=None):
+    rows = question.data.rows
+    if shuffle is not None:
+        rows = {name: shuffle.sample(found, len(found)) for name, found in rows.items()}
+    refused = target.open(question.data.schema_text, rows)
+    if refused:
+        if refused["error"].get("code") == "not_built":
+            raise NotBuilt
+        raise Wrong(f"The data set didn't load. {refused['error'].get('code')}: {refused['error'].get('message')}")
+    expected = Expected(question.data)
+    for number, step in enumerate(question.steps, 1):
+        try:
+            check_step(step, target, expected, codes)
+        except (Wrong, Trouble) as error:
+            raise Wrong(report(question, step, number, error)) from None
+
+
+def check_step(step, target, expected, codes):
+    reply = target.ask(step.ask, relabel(step.params, expected.labels))
+    problem = None
+    try:
+        check_reply(step, reply, expected, codes)
+    except Wrong as error:
+        problem = str(error)
+    # Even when the reply is wrong, say whether the data is too.
+    try:
+        actual = target.dump()
+        expected.follow(step, actual)
+        expected.check(actual)
+    except Wrong as error:
+        raise Wrong("\n".join(filter(None, (problem, str(error))))) from None
+    if problem:
+        raise Wrong(problem)
+
+
+def report(question, step, number, error):
+    several = f", ask {number} of {len(question.steps)}" if len(question.steps) > 1 else ""
+    lines = [f"✗ {question.title}", f"  {question.file}:{step.line}{several}", "", indent(step.ask)]
+    if step.params:
+        lines.append(indent(f"with {json.dumps(relabel(step.params, {n: (0, '@' + n) for n in names(step.params)}))}"))
+    if step.code:
+        lines += ["", f"  Expected a refusal with {step.code}."]
+    elif step.columns is not None:
+        lines += ["", f"  Expected {show([h for h, _ in step.columns])}"]
+        shown = [(m, take, len(members)) for members, take in step.rows.groups for m in members]
+        lines += [f"    {show(relabel(m, {n: (0, '@' + n) for n in names(m)}))}"
+                  + (f"  ({take} of {size})" if take < size else "") for m, take, size in shown[:12]]
+        if len(shown) > 12:
+            lines.append(f"    … and {len(shown) - 12} more")
+    lines += ["", indent(str(error)), "", f"  why: {question.why}"]
+    if question.readings:
+        lines.append(f"  reading: {', '.join(question.readings)}")
+    return "\n".join(lines) + "\n"
+
+
+def names(value):
+    if isinstance(value, Label):
+        return {value.name}
+    if isinstance(value, dict):
+        return set().union(*map(names, value.values()))
+    if isinstance(value, (list, tuple)):
+        return set().union(*map(names, value))
+    if isinstance(value, Loose):
+        return set().union(*(names(m) for m, _ in value.groups))
+    return set()
+
+
+def indent(text):
+    return "\n".join(f"    {line}" for line in text.splitlines())
+
+
+def arguments(args):
+    parser = argparse.ArgumentParser(description="Ask a program every question and compare its answers.")
+    parser.add_argument("--target", metavar="COMMAND", help="the program to check, instead of the reference")
+    parser.add_argument("--only", metavar="TEXT", help="only questions with this in the title")
+    parser.add_argument("--reading", metavar="NAME", help="only questions that depend on this reading")
+    parser.add_argument("--file", metavar="NAME", help="only questions in this file")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours")
+    parser.add_argument("--allow-not-built", action="store_true", help="pass even if the program answers not_built")
+    parser.add_argument("--timeout", type=float, default=20, metavar="SECONDS", help="how long to wait for a reply")
+    parser.add_argument("--shuffle", type=int, metavar="SEED", help="load each table's rows in a random order")
+    parser.add_argument("--folder", default=HERE, help="where questions/ and data/ are")
+    return parser.parse_args(args)
+
+
+def choose(questions, options):
+    def wanted(q):
+        return ((not options.only or options.only.lower() in q.title.lower())
+                and (not options.reading or options.reading in q.readings)
+                and (not options.file or q.file.removesuffix(".txt") == options.file.removesuffix(".txt")))
+    return [q for q in questions if wanted(q)]
+
+
+def main(args=None):
+    options = arguments(args)
+    if options.reading and options.reading not in known_readings():
+        print(f"There's no reading called {options.reading!r} in readings.md.")
+        return 1
+    questions, problems = Reader(options.folder).read_all()
+    for problem in problems:
+        print(f"Can't use {problem}\n")
+    if problems:
+        print(f"{len(problems)} questions are written wrongly. Nothing was run.")
+        return 1
+    questions = choose(questions, options)
+    if not questions:
+        print("No questions to run, so this proves nothing.")
+        return 1
+    codes = json.loads(Path(options.codes).read_text()) if options.codes else {}
+    target = Program(options.target or REFERENCE, options.timeout)
+    shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
+    failed, not_built = 0, 0
+    for q in questions:
+        try:
+            run_question(q, target, codes, shuffle)
+        except NotBuilt:
+            not_built += 1
+        except Trouble as error:
+            failed += 1
+            print(f"✗ {q.title}\n  {q.file}:{q.line}\n\n{indent(str(error))}\n")
+        except (Wrong, BadQuestion) as error:
+            failed += 1
+            print(error if isinstance(error, Wrong) and str(error).startswith("✗")
+                  else f"✗ {q.title}\n  {q.file}:{q.line}\n\n{indent(str(error))}\n")
+    try:
+        target.close()
+    except Trouble as error:
+        failed += 1
+        print(f"✗ After the last question\n\n{indent(str(error))}\n")
+    passed = max(0, len(questions) - failed - not_built)
+    print(f"{passed} passed, {failed} failed" + (f", {not_built} not built" if not_built else ""))
+    return 1 if failed or not_built and not options.allow_not_built else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

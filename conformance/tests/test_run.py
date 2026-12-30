@@ -1,0 +1,120 @@
+"""The runner has to fail when a program is wrong. Each lie in liar.py is one way to be wrong."""
+import contextlib
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from conformance import run
+from conformance.tests.liar import LIES
+
+HERE = Path(__file__).resolve().parent
+SAMPLE = HERE / "sample"
+
+
+def runner(*args, folder=SAMPLE):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = run.main(["--folder", str(folder), *args])
+    return code, out.getvalue()
+
+
+def liar(name, *args, folder=SAMPLE):
+    return runner("--target", f"{sys.executable} {HERE / 'liar.py'} {name}", "--timeout", "2", *args, folder=folder)
+
+
+class Honest(unittest.TestCase):
+    def test_reference_passes(self):
+        code, out = runner()
+        self.assertEqual(code, 0, out)
+        self.assertIn("14 passed", out)
+
+    def test_order_of_stored_rows_does_not_matter(self):
+        for seed in "123":
+            code, out = runner("--shuffle", seed)
+            self.assertEqual(code, 0, out)
+
+    def test_honest_wrapper_passes(self):
+        code, out = liar("nothing")
+        self.assertEqual(code, 0, out)
+
+
+class Lies(unittest.TestCase):
+    # Which question has to notice, and a word the report has to show.
+    NOTICED = {
+        "backwards": ("Parcels in number order", "row"),
+        "drop-a-repeat": ("Parcels in number order", "row"),
+        "drop-the-last-row": ("Scanned parcels count once", "row"),
+        "add-a-row": ("A limit through a tie", "row"),
+        "null-for-zero": ("True and one are different", "null"),
+        "zero-for-null": ("Weights keep their places", "null"),
+        "one-for-true": ("True and one are different", "true"),
+        "text-for-numbers": ("Scanned parcels count once", '"1200"'),
+        "fractions-for-ints": ("Scanned parcels count once", "1200.0"),
+        "lose-decimal-places": ("Weights keep their places", '"2"'),
+        "bare-value-for-a-list": ("Two steps from A", "[1, 3]"),
+        "rename-a-column": ("Two steps from A", "PARCELS"),
+        "wrong-type": ("Scanned parcels count once", "int"),
+        "wrong-code": ("A negative cost is refused", "check_failed"),
+        "vague-message": ("A negative cost is refused", "cost"),
+        "wrong-blockers": ("Scans block a delete", "Scan.parcel"),
+        "wrong-count": ("One change and a total", "changed"),
+        "another-row-changes": ("Scanned parcels count once", "@p3"),
+        "a-row-goes": ("A failure undoes the first step", "@n12"),
+        "a-table-goes": ("Scanned parcels count once", "Scan"),
+        "a-field-goes": ("Scanned parcels count once", "weight"),
+        "a-table-appears": ("Scanned parcels count once", "Extra"),
+        "nothing-is-saved": ("One change and a total", "800"),
+        "crash": ("Scanned parcels count once", "stopped"),
+        "hang": ("Scanned parcels count once", "2 seconds"),
+        "skip-a-line": ("Scanned parcels count once", ""),
+        "say-it-twice": ("Scanned parcels count once", ""),
+        "not-json": ("Scanned parcels count once", "JSON"),
+        "not-built": ("Scanned parcels count once", "not built"),
+        "error-for-everything": ("Scanned parcels count once", "syntax"),
+    }
+
+    def test_every_lie_is_covered(self):
+        self.assertEqual(set(self.NOTICED) | {"nothing"}, set(LIES))
+
+    def test_each_lie_is_noticed(self):
+        for name, (question, word) in self.NOTICED.items():
+            with self.subTest(lie=name):
+                code, out = liar(name, "--only", question)
+                self.assertEqual(code, 1, out)
+                if name == "not-built":
+                    self.assertIn("1 not built", out)
+                    continue
+                self.assertIn("1 failed", out)
+                self.assertIn(question, out)
+                self.assertIn(word, out)
+
+    def test_a_crash_shows_what_the_program_said_and_the_rest_still_run(self):
+        code, out = liar("crash", "--file", "changes")
+        self.assertEqual(code, 1)
+        self.assertIn("the crash says why", out)
+        self.assertIn("5 failed", out)
+
+    def test_not_built_can_be_allowed(self):
+        code, out = liar("not-built", "--allow-not-built")
+        self.assertEqual(code, 0, out)
+        self.assertIn("14 not built", out)
+
+
+class Filters(unittest.TestCase):
+    def test_no_questions_is_a_failure(self):
+        code, out = runner("--only", "no such question")
+        self.assertEqual(code, 1)
+        self.assertIn("No questions", out)
+
+    def test_codes_are_translated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            codes = Path(folder) / "codes.json"
+            codes.write_text('{"syntax": "check_failed"}')
+            code, out = liar("wrong-code", "--only", "A negative cost", "--codes", str(codes))
+        self.assertEqual(code, 0, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

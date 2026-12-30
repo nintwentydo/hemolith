@@ -53,6 +53,8 @@ Both directions use the same forms.
 | `list(int)`, `list(int, text)` | An array, or an array of arrays | `[1, 4]`, `[[1, "a"]]` |
 | A missing value | `null` | |
 
+Floats are compared exactly, including the sign, so `-0.0` isn't `0.0`. Hemolith never gives `-0.0`.
+
 A column's type is one of these names. `decimal` with no places is the result of a division. A bare `select null` has the type `null`.
 
 ### Error codes
@@ -138,6 +140,9 @@ The parts, in the order they happen:
 
 A row in `after` starts with `+` for a new row, `-` for one that's gone, or `~` for one that's changed. The runner compares the whole database, so anything you don't list has to be the same as before. After a refusal or a plain read, nothing may change at all, and you don't have to say so.
 
+- **A new row** can have a label, as in `+ Warehouse F {"name": "F"}`. Then `"@F"` works in the same part and in later asks of that question. The runner finds the row by its fields and ignores its ID, unless the line gives an `id`. A field you leave out has to be missing.
+- **A new table** is listed as `+ table Thing`, and its rows as usual. A new table that isn't listed is a failure, and so is one left behind after a refusal, even if it's empty.
+
 ```text
 --- after
 ~ s1 {"cost": 800}
@@ -155,6 +160,8 @@ table Shipment number origin destination cost weight
 s1 [1, "@A", "@B", 500, null]
 ```
 
-`"@A"` means the row labelled `A`. The runner turns each label into a fixed ID before it sends anything, and turns IDs back into labels in what it gets. Labels are unique across a data set. Text that really starts with `@` is written `@@`.
+`"@A"` means the row labelled `A`. The runner turns each label into a fixed ID before it sends anything, and turns IDs back into labels in what it gets. Labels are unique across a data set. They work in `rows`, `params` and `after`, and in an answer's `id` columns, but not inside the text of a request. Text that really starts with `@` is written `@@`.
+
+A `.rows` file can start with a line such as `schema shop`. It then uses the tables in `data/shop.sql`, so several data sets can share them. Without that line it uses the `.sql` file with its own name. Lines that start with `#` are comments, both in `.rows` files and between questions.
 
 **Order inside a list.** If a list has an `order by` or comes from `edges` or `nodes`, its order counts. If it doesn't, write `{"any order": [1, 2]}` for the value.
