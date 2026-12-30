@@ -202,9 +202,7 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
     if time == NO_TIME { s.drop_pages(move inner); s.store.turn.release(1); fail Error.NotATime }
     let done = try hand_in(s, move inner, base, time, record, room)
     if done is .Err(e) { s.count_refusal(e) }
-    let Handed { logged, grew } = done?
-    s.wait_for(logged)?
-    if grew is .Some(sizes) { s.save_sizes(sizes)? }
+    s.wait_for(done?)?
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
     s.tidy_if_due() ?? {}
 }
@@ -261,6 +259,7 @@ fn Session.wait_for(s: Session, logged: u64) needs { std.sys.Fs } fails { Error 
     if seen { return }
     let .Some(log) = s.log else { fail Error.Stopped }
     if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }
+    s.tell_root(logged)?
     s.store.publish(logged)
 }
 
@@ -274,11 +273,8 @@ fn Session.ready_for(s: Session, pages: u64, room: Room) needs { std.sys.Fs } fa
     s.room_for(pages + FEW, room)?
 }
 
-/// A write that's in the log: the number of its record, and how long the log's files are if the newest root doesn't know.
-struct Handed { logged: u64, grew: Option<(u64, u64)> }
-
-/// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it.
-fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> Handed needs { std.sys.Fs } fails { Error } {
+/// Puts a write in the log, and lets the next one start. It isn't safe yet, and readers can't see it. Gives the number of its record.
+fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
     let store = s.store
     defer store.turn.release(1)
     if (try s.ready_for(inner.pages(), room)) is .Err(e) { s.drop_pages(move inner); fail e }
@@ -290,9 +286,10 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
         append(s, log, time, record, room)?
     } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
     // Nobody can move the log on to its other file while this write has the turn, so this looks at the right one.
-    let grew = try store.new_sizes(log.used())
+    let looked = try store.look_at_sizes(log.used())
     store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
-    match grew { .Ok(grew) => Handed { logged, grew }, .Err(_) => { store.stop(); fail Error.Stopped } }
+    if looked.is_err() { store.stop(); fail Error.Stopped }
+    logged
 }
 
 /// If the log's file is full and can't grow, a tidy-up moves on to the other one.

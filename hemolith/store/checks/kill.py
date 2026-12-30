@@ -92,8 +92,8 @@ class DataFile:
             magic, place, generation, number, pages = struct.unpack_from('<IIQQQ', b)
             assert magic == 0x31526D48 and place == slot, 'a root is in the wrong slot'
             size = struct.unpack_from('<H', b, 66)[0]
-            version, unsure, log_generation, log_number, log0, log1 = struct.unpack('<IIQQQQ', b[68:68 + size])
-            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), unsure=unsure)
+            version, unsure, log_generation, log_number, log0, log1, reached = struct.unpack('<IIQQQQQ', b[68:68 + size])
+            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), reached=reached, unsure=unsure)
             assert version == 1
             if best is None or generation > best['generation']:
                 best = root
@@ -187,6 +187,8 @@ def read_database(folder):
             if when != NO_TIME:
                 records.append(raw[at + log_kill.RECORD.size:end])
             at = end
+    # The root only names a record once it's safe. A program that opens this after a real power cut would refuse it otherwise.
+    assert number >= root['reached'] >= root['log'][1], f'the root names record {root["reached"]}, and the log ends at {number}'
     return there, root, records
 
 

@@ -30,21 +30,24 @@ PAGES_FILE, PAGES_READER = 'hemolith/pages/file.blood', 'hemolith/pages/reader.b
 # The first flush in save_root is for the pages, and the second is for the root.
 FLUSH = '    store.flush()?\n'
 MAP = '    let map = write_map(store, store.with_desk({ mut d => d.saved.map }), changes)?\n'
-PAGES_FLUSH = MAP + '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n' + FLUSH
+PAGES_LENGTH = '    let pages = store.with_desk { mut d => d.length() }\n'
+PAGES_FLUSH = PAGES_LENGTH + '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n' + FLUSH
 DATA_FLUSH = 'std.sys.Fs.sync(s.data, .Stable) catch {'
 ROOT_WRITE = '    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }\n'
 ROOT_FLUSH = ROOT_WRITE + FLUSH
 RELEASE = '        let _ = d.space.release(saved.number)\n'
 LOG_WAIT = '    if (try log.wait(logged)).is_err() { s.store.stop(); fail Error.Stopped }\n'
+TELL = '    s.tell_root(logged)?\n'
+PUBLISH = '    s.store.publish(logged)\n'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
 # What it does wrong, the tests that have to notice and the seeds they get if it isn't the usual eight, then (file, code, code to put there instead) for each
 # place. Those with a number are the ones from the log trial.
 MISTAKES = [
-    ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(logged)?\n    if grew', '    if grew')]),
-    ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(logged)?\n    if grew', '    if grew')]),
+    ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
+    ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('2. shows a change before the flush', 'threads: a refusal', '', [
-        (WRITE, 'names: sealed.names }, move sealed)\n    match', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    match'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+        (WRITE, 'names: sealed.names }, move sealed)\n    if looked', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    if looked'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
     ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
     ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
     ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
@@ -100,9 +103,9 @@ MISTAKES = [
     ('one copy of the root after a structure change', 'damage: to the newest', '', [(TIDY, '; s.copy_root()? }', ' }')]),
     ('nothing in the log about a structure change', 'damage: to the newest', '', [(TIDY, 'let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
     ("doesn't leave a note when things go quiet", 'damage: to the last', '', [(TIDY, '    log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }\n', '    let _ = log\n')]),
-    ("doesn't look at how long the log's files are", 'damage: a log file', '', [(OPEN, '        check_sizes(folder, found.log_sizes)?\n', '')]),
-    ("doesn't save the size of a log file that grew", 'damage: a log file', '', [(WRITE, '    if grew is .Some(sizes) { s.save_sizes(sizes)? }\n', '')]),
-    ("believes how long a log file looks after a failed flush", 'errors: a failed', '', [(OPEN, 'mark, s.store.with_desk({ mut d => d.log_sizes }))?', 'mark, log_sizes(s.store.folder)?)?')]),
+    ("doesn't look at how long the log's files are", 'damage: a log file', '', [(OPEN, '        check_sizes(folder, found.known.sizes)?\n', '')]),
+    ("doesn't save the size of a log file that grew", 'damage: a log file', '', [(TIDY, 'Known { sizes: d.log_sizes, reached }', 'Known { sizes: d.known.sizes, reached }')]),
+    ("believes how long a log file looks after a failed flush", 'errors: a failed', '', [(OPEN, 'mark, s.store.with_desk({ mut d => d.known.sizes }))?', 'mark, log_sizes(s.store.folder)?)?')]),
     ("the full check doesn't look at pages", 'damage: in any', '', [('hemolith/store/check.blood', '    problems\n}', '    let _ = problems\n    []\n}')]),
 
     # Room.
@@ -148,9 +151,9 @@ MISTAKES = [
     ("starts a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }\n', '')]),
     ("reads after the database has stopped", 'errors: nothing', '', [(SESSION, 'if v.stopped { Option<State>.None } else {', 'if v.stopped && false { Option<State>.None } else {')]),
     ("saves a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {')]),
-    ("saves the size that a log file has now, even if it's still growing", 'damage: a log file that is still', '', [(TIDY, '    let known = store.with_desk { mut d => d.log_sizes }\n    if larger', '    let known = store.with_desk { mut d => d.log_sizes }\n    let sizes = log_sizes(store.folder)?\n    if larger')]),
+    ("saves the size that a log file has now, even if it's still growing", 'damage: a log file that is still', '', [(TIDY, 'save_again(store, next) catch', 'save_again(store, Known { sizes: log_sizes(store.folder)?, ..next }) catch')]),
     ("a flush doesn't notice that the one before it failed", 'damage: a flush', '', [(TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", '')]),
-    ("a tidy-up puts the old size of a log file back", 'damage: a log file that has', '', [(TIDY, 'larger(d.log_sizes, log_sizes), d.space', 'log_sizes, d.space')]),
+    ("a tidy-up puts the old size of a log file back", 'damage: a log file that has', '', [(TIDY, 'sizes: larger(d.known.sizes, log_sizes)', 'sizes: log_sizes')]),
     ("a tidy-up's root has the same number as one with new sizes", 'damage: a log file that grows', '', [
         (TIDY, '    if mark.number != state.logged { fail Error.BadRoot }\n', '    if mark.number != state.logged { fail Error.BadRoot }\n    let before = store.with_desk { mut d => d.saved.generation }\n'), (TIDY, '    let generation = saved.generation + 1\n', '    let generation = before + 1\n')]),
     ("a write waits for a whole tidy-up because the log's file grew", 'damage: a log file that grows', '', [
@@ -158,10 +161,59 @@ MISTAKES = [
     ("starts a write without its turn", 'ordinary: a write that', '', [(WRITE, 'acquire_timeout(1, wait)', 'acquire_timeout(1, wait) || true')]),
     ("waits for a turn that will never come", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got {', 'if got && s.store.is_stopped() { if got {')]),
     ("keeps a turn that it can't use", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }', 'if s.store.is_stopped() { fail Error.Stopped }')]),
-    ("looks at the wrong log file's size during a tidy-up", 'damage: a log file that has', '', [(TIDY, '    store.with_desk { mut d => d.log_file = 1 - d.log_file }\n', '')]),
-    ("a load takes pages before it knows there's room", 'full: a load', '', [(LOAD, '    l.look_ahead(s, value.len)?\n', '')]),
-    ("the same, and the root counts pages that aren't there", 'full: the file is never', '', [(LOAD, '    l.look_ahead(s, value.len)?\n', '')]),
-    ("can't open with a very small write limit", 'odd: the smallest', '', [(OPEN, 'if last.is_some() && w.inner.pages() >= most', 'if w.inner.pages() >= most')]),
+    ("looks at the wrong log file's size during a tidy-up", 'damage: a log file that has', '', [(TIDY, 'd.log_file = 1 - d.log_file; ', '')]),
+    ("a load takes pages before it knows there's room", 'full: a load', '', [(LOAD, '    if value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n', '')]),
+    ("the same, and the root counts pages that aren't there", 'full: the file is never', '', [
+        (LOAD, '    if value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }\n', ''), (STORE, 'std.num.min(d.space.pages(), d.room)', 'd.space.pages()')]),
+    # What the root says about the log.
+    ("the root names a record before its flush has worked", 'power: any', '', [(WRITE, LOG_WAIT + TELL, TELL + LOG_WAIT)]),
+    ("readers see a save before the root knows about its log file", 'wiped: nobody', '', [(WRITE, TELL + PUBLISH, PUBLISH + TELL)]),
+    ("the root never says that there's something in the log", 'wiped: a log', '', [(TIDY, 'if logged >= d.first && d.known.reached < d.first { logged } else { d.known.reached }', 'd.known.reached')]),
+    ("the root only says so about the first log file", 'wiped: a log', '', [(TIDY, 'd.log_file = 1 - d.log_file; d.first = switched.covers() + 1', 'd.log_file = 1 - d.log_file')]),
+    ("a tidy-up's root forgets it again", 'wiped: a log', '', [(TIDY, 'reached: std.num.max(d.known.reached, mark.number)', 'reached: mark.number')]),
+    ("closing doesn't say where the log ends", 'wiped: after', '', [(STORE, '    core.tell_end() ?? {}\n', '')]),
+    ("opening doesn't look at where the log has to end", 'wiped:', '', [(OPEN, 'if last < saved {', 'if last < saved && false {')]),
+    ("opening doesn't make sure how long the log's files are", 'errors: a log file', '', [(OPEN, '    settle_sizes(core, log.used())?\n', '')]),
+    ("opening looks at the wrong log file's size", 'damage: a log file', '', [(OPEN, 'd.log_file = mark.generation % 2; ', '')]),
+    ("saves an older root again when the newest is damaged", 'damage: to the newest root, while', '', [(TIDY, 'root } && root.generation == known)', 'root } && root.generation <= known)')]),
+    ("doesn't start counting failures again after a safe root", 'errors: failures', '', [(TIDY, '        d.unsure = 0\n', '')]),
+
+    # After it has stopped, and what the second review found.
+    ("a tidy-up with nothing to do says that a stopped database is fine", 'errors: a tidy-up says', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    if state.number', '    if state.number')]),
+    ("a load writes after the database has stopped", 'errors: whatever', '', [(LOAD, '    if store.is_stopped() { fail Error.Stopped }\n', '')]),
+    ("pages go to the file after the database has stopped", 'errors: whatever', '', [(TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    let waiting', '    let waiting')]),
+    ("a root is saved again after the database has stopped", 'errors: whatever', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    // Somebody', '    // Somebody')]),
+    ("the data file grows after the database has stopped", 'errors: whatever', '', [(TIDY, '    if want <= have { return }\n    if s.is_stopped() { fail Error.Stopped }\n', '    if want <= have { return }\n')]),
+    ("makes several changes again in one write", 'full: whatever', '', [
+        (OPEN, '    let Write { inner, .. } = apply_one<E>(s, record, base, apply)?\n', """    let w = apply_one<E>(s, record, base, apply)?
+    let last = record.number
+    for _ in 0u64..3 {
+        let next: Option<Option<hemolith.log.Record>> = try opening.next()
+        match next {
+            .Some(.Some(r)) => { if r.time != NO_TIME { let Write { inner, base, most, store } = move w; w = apply_more<E>(s, Write { inner: move inner, base, most, store }, r, apply)? }; last = r.number },
+            _ => break,
+        }
+    }
+    let Write { inner, .. } = move w
+"""), (OPEN, 'priv fn drop_write(', '''priv fn apply_more<E>(s: Session, move w: Write, record: hemolith.log.Record, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> Write needs { std.sys.Fs } fails { E } {
+    errdefer drop_write(move w)
+    apply(mut w, s, record)?
+    move w
+}
+
+priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, names'), (OPEN, 's.store.publish(record.number)', 's.store.publish(last)')]),
+    ("two loads count on the same room", 'full: two loads', '', [(TIDY, 'd.space.free() + d.promised + spare', 'd.space.free() + spare')]),
+    ("giving up a load doesn't give back its room", 'full: two loads', '', [(LOAD, 'loader.abandon(mut d.space); d.promised -= ready }', 'loader.abandon(mut d.space); let _ = ready }')]),
+    ("finishing a load doesn't give back its room", 'odd: a load', '', [(LOAD, '        d.promised -= ready\n        match', '        let _ = ready\n        match')]),
+    ("a value that's too long makes the file grow", 'odd: a load', '', [(LOAD, 'if value.len <= hemolith.pages.MAX_VALUE { l.look_ahead(s, value.len)? }', 'l.look_ahead(s, value.len)?')]),
+    ("the root counts the pages of a write that was refused", 'full: a root never', '', [(TIDY, PAGES_LENGTH, PAGES_LENGTH.replace('d.length()', 'd.space.pages()'))]),
+    ("the root counts pages that came after the flush", 'full: a root doesn', '', [(TIDY, PAGES_LENGTH, ''), (TIDY, '    let generation = saved.generation + 1\n', PAGES_LENGTH + '    let generation = saved.generation + 1\n')]),
+    ("expects to find a page that has been replaced", 'threads: a session', '', [(TIDY, 'let waits = match', 'let waits = true || match')]),
+    ("writes pages that nobody needs any more", 'ordinary: a tidy-up', '', [(TIDY, '        for page in freed { forget_page(s.store, mut d, page) }\n', '        let _ = freed\n')]),
+    ("doesn't count a refused structure change", 'full: refusals', '', [(WRITE, 's.drop_pages(move inner); s.count_refusal(e); fail e }', 's.drop_pages(move inner); fail e }')]),
+    ("doesn't count a refused load", 'full: refusals', '', [(LOAD, 'is .Err(e) { s.count_refusal(e); fail e }', 'is .Err(e) { fail e }')]),
+    ("a full disk is just an error when it makes a database", 'full: making', '', [(STORE, 'if is_full(e.kind) { .DiskFull } else { .Disk { kind: e.kind } }', '.Disk { kind: e.kind }')]),
+    ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'hemolith.pages.Error.Disk { kind, .. } if is_full(kind) => fail Error.DiskFull, e =>', 'e =>')]),
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.

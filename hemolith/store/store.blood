@@ -53,6 +53,8 @@ pub enum Error {
     NotEnoughMemory { most: u64 },
     /// A page couldn't be used, or a key or value was refused.
     Page { error: hemolith.pages.Error },
+    /// Records that were certainly on the disk aren't in the log any more, such as when a file has been wiped.
+    LogEndsEarly { last: u64, saved: u64 },
     Log { error: hemolith.log.Error },
     Cache { error: hemolith.cache.Error },
     /// The disk refused something else, such as opening a file.
@@ -75,6 +77,7 @@ pub fn Error.code(e: Error) -> str {
         .NotATime => "not_a_time",
         .NotEnoughMemory { .. } => "not_enough_memory",
         .Page { error } => error.code(),
+        .LogEndsEarly { .. } => "log_damaged",
         .Log { error } => error.code(),
         .Cache { error } => error.code(),
         .Disk { .. } => "disk_error",
@@ -97,6 +100,7 @@ impl Show for Error {
             .NotATime => s.push("a write can't have the lowest possible time"),
             .NotEnoughMemory { most } => s.push("the cache is set to more than the $most bytes of memory there are"),
             .Page { error } => s.push("$error"),
+            .LogEndsEarly { last, saved } => s.push("the log is damaged: it ends after record $last, and record $saved was saved"),
             .Log { error } => s.push("the log: $error"),
             .Cache { error } => s.push("$error"),
             .Disk { kind } => s.push("the disk said: ${std.sys.IoKind.message(kind)}"),
@@ -128,6 +132,17 @@ struct Unwritten { at: hemolith.pages.PageRef, ticket: hemolith.cache.Ticket }
 @derive(Copy)
 struct Saved { number: u64, generation: u64, names: hemolith.pages.Root, map: hemolith.pages.Root, pages: u64 }
 
+/// What a root says about the log, so that opening can tell if some of it has gone. Each part only ever gets bigger.
+@derive(Copy, Eq)
+struct Known {
+    /// How long each file is, in bytes.
+    sizes: (u64, u64),
+    /// This record was certainly on the disk when the root was written, and so was every one before it.
+    reached: u64,
+}
+
+fn larger(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (std.num.max(a.0, b.0), std.num.max(a.1, b.1)) }
+
 /// Everything that writers and tidy-ups share. Readers never wait for this.
 struct Desk {
     space: hemolith.pages.Space,
@@ -146,9 +161,15 @@ struct Desk {
     saved: Saved,
     /// How many roots before the next can't be shown to have reached the disk. See `open`.
     unsure: u64,
-    /// How long the newest root says the log's files are, and which of them is in use.
+    /// What the newest root says about the log.
+    known: Known,
+    /// How long the log's files are. The newest root may not say so yet.
     log_sizes: (u64, u64),
+    /// Which of them is in use, and the first record that can go in it.
     log_file: u64,
+    first: u64,
+    /// How many pages the loads that are running can still take without asking. Nobody else can count on those.
+    promised: u64,
     /// How many pages went to the data file since `keep_pace` last flushed it.
     unflushed: u64,
     /// For `Stats`.
@@ -298,19 +319,23 @@ pub struct Stats {
     pub written: u64,
 }
 
+/// How long the data file is, in pages. A write that was refused late can have had numbers past the end, but never a page there.
+fn Desk.length(d: Desk) -> u64 { std.num.min(d.space.pages(), d.room) }
+
 pub fn Store.stats(s: Store) -> Stats {
     let states_read = s.core.shown.with { mut v => v.readers.len() }
     let log_bytes = s.log.used()
     s.core.with_desk { mut d =>
-        Stats { pages: d.space.pages(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written }
+        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written }
     }
 }
 
 /// Closes the files. Every session has to be closed first, which Blood checks. Every write that finished is safe already.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { core, log } = move s
-    // So that damage to the last flush can't pass for a power cut. It's only a help, so it doesn't matter if it fails.
+    // So that nothing that happens to the log from here on can pass for a power cut. It's only a help, so it doesn't matter if it fails.
     log.note() ?? {}
+    core.tell_end() ?? {}
     log.close()
     core.close()
 }

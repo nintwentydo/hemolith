@@ -178,14 +178,15 @@ priv fn load_rows(mut w: Write, s: Session, tree: u64, rows: u64, value: str) ne
 @derive(Copy, Eq, Show)
 priv enum Miss { GaveUp, BadTime, NoRoom, NoRoomInLog, NoRoomForRoot, LoadGaveUp }
 
-/// A write that changes or deletes most of what's there, maybe loads a tree as well, and then doesn't get saved.
+/// A write that changes or deletes most of what's there, maybe loads a tree as well, and then doesn't get saved. A load makes sure of more
+/// room than it uses, so what's too big has to be bigger than that.
 priv fn goes_wrong(s: Session, how: Miss, loads: bool) -> Result<(), Error> needs { std.sys.Fs, Drive } {
     let w = (try s.begin())?
     let big = "big".repeat(25_000)
     let made = try {
         for i in 0u64..60 { make(mut w, s, change(1, "k$i", if i % 3 == 0 { "" } else { "wrong$i" }).view_of())? }
         if loads { load_rows(mut w, s, 5, 300, "loaded ".repeat(30))? }
-        if how == .NoRoom || how == .NoRoomForRoot { make(mut w, s, change(1, "big", "big".repeat(60_000)).view_of())? }
+        if how == .NoRoom || how == .NoRoomForRoot { make(mut w, s, change(1, "big", "big".repeat(300_000)).view_of())? }
         if how == .LoadGaveUp {
             let l = w.start_load(s, 100)
             let added = try { for i in 1000u64..1300 { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str(big).view_of()[0..900])? } }
@@ -211,8 +212,9 @@ test "ordinary: after a write that was dropped or refused, the next one can chan
     for loads in [false, true] {
         for how in [Miss.GaveUp, .BadTime, .NoRoom, .NoRoomInLog, .NoRoomForRoot, .LoadGaveUp] {
             provide { std.sys.MemFs, DriveState, DiskFs } {
-                create("/db", small())?
-                let db = open<Error>("/db", small(), again)?
+                let options = Options { write_bytes: 2_097_152, ..small() }
+                create("/db", options)?
+                let db = open<Error>("/db", options, again)?
                 defer db.close()
                 let s = db.open_session()?
                 defer s.close()
@@ -312,5 +314,28 @@ test "ordinary: a write that can't have its turn in time isn't started, and leav
             assert got == .Ok(true) && v == [1] && alone
         }
         save(s, 1, "k", "v")?
+    }
+}
+
+/// A snapshot can keep pages in memory that nobody needs once it's closed. A tidy-up needn't write those.
+test "ordinary: a tidy-up doesn't write pages that nobody needs any more" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", Options { log_limit: 1 << 40, ..small() }, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        save(s, 1, "k", "old".repeat(20_000))?
+        let n = s.read()?
+        let saved = try save(s, 1, "k", "new")
+        let waiting = db.stats().unwritten
+        n.close()
+        assert saved.is_ok() && waiting > 8
+        let before = db.stats().written
+        s.tidy()?
+        let now = db.stats()
+        // The list of pages in use has two of its own.
+        assert now.written - before == now.live + 2 && now.unwritten == 0
+        is_healthy(s)?
     }
 }
