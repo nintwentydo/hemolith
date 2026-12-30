@@ -597,6 +597,9 @@ priv fn only_child<P: Raw>(p: P, level: u8) -> Option<Only> {
 /// It checks that every page makes sense first. So a page that was already wrong, but still matched its checksum, isn't copied
 /// and given a new one. That's `Error.Damaged`, with the number of the old page.
 ///
+/// `space` has to be the one that knows the state this started from. A page that the write replaced has to be in use there, and
+/// can't be let go of twice, or that's `Error.Damaged` too.
+///
 /// If it fails, `space` is as it was, the write is gone, and so are any trees that were loaded for it. Afterwards, call
 /// `space.publish` when readers may see it, or `space.forget` if they never will.
 pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
@@ -605,7 +608,9 @@ pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) 
     let pages: Vec<NewPage> = []
     let names = try {
         finish_drafts(mut w, mut space, mut done, mut pages)?
-        name_trees(mut w, mut space, mut done, mut pages)?
+        let names = name_trees(mut w, mut space, mut done, mut pages)?
+        check_replaced(space, w.number, w.replaced, w.loaded)?
+        names
     } catch {
         e => {
             for p in pages { free_page(mut space, p.at.page) }

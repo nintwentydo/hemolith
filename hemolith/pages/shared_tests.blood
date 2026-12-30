@@ -1,0 +1,175 @@
+/// Damaged trees that lead to a page that isn't theirs, or not only theirs. Every page here matches its checksum and makes sense
+/// by itself.
+namespace hemolith.pages
+
+/// A tree with one branch over `leaves`, which start at the keys 1, 5, 9 and so on.
+priv fn over(mut toy: Toy, page: u32, leaves: [PageRef], entries: u64) -> Root {
+    let below: Vec<(u8, PageRef)> = []
+    for at in leaves { below.push(((1 + below.len() * 4).to_u8(), at)) }
+    Root { at: toy.place(page, branch(1, 5, below)), level: 1, entries }
+}
+
+/// Whether sealing `w` is refused because of `page`, and changes nothing.
+priv fn wont_seal(move w: Write<OnShelf>, mut space: Space, page: u32) needs { std.sys.Fs, std.test.Asserts } {
+    let was = (space.free(), space.live(), space.pages())
+    assert (try w.seal(mut space)) is .Err(e) && e == damaged(page)
+    assert space.live() == was.1 && space.free() - was.0 == space.pages() - was.2
+}
+
+test "a page that a tree leads to twice isn't let go of twice" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let a = toy.place(20, leaf(5, [1, 2]))
+        toy.name_it(31, over(mut toy, 30, [a, a], 4))
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        w.put(1, [1u8], [9u8])?
+        w.put(1, [6u8], [9u8])?
+        wont_seal(move w, mut toy.space, 20)
+    }
+}
+
+test "a page that two trees lead to isn't let go of twice" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let a = toy.place(20, leaf(5, [1, 2]))
+        let one = Root { at: a, level: 0, entries: 2 }
+        toy.names = Root { at: toy.place(31, names_page(5, [(1, one), (2, one)])), level: 0, entries: 2 }
+        toy.number = 5
+        toy.space.newest = 5
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        w.put(1, [1u8], [9u8])?
+        w.put(2, [1u8], [9u8])?
+        wont_seal(move w, mut toy.space, 20)
+    }
+}
+
+test "a tree that leads to a page that's no longer in use can't let go of it" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // The page is free, or only an older state still needs it.
+        for held in [false, true] {
+            let toy = Toy.new()
+            let a = toy.place(20, leaf(5, [1, 2]))
+            toy.name_it(31, over(mut toy, 30, [a], 2))
+            if held { assert toy.space.hold(5) }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            w.put(1, [1u8], [9u8])?
+            // What a state leaves behind once its pages are replaced. The old names still lead to page 20.
+            let old = toy.names
+            let sealed = w.seal(mut toy.space)?
+            toy.space.publish(sealed)
+            assert toy.space.is_free(20) != held
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, old, 7)
+            w.put(1, [2u8], [9u8])?
+            wont_seal(move w, mut toy.space, 20)
+            assert toy.space.is_free(20) != held
+            // With a number left out, there could be a write that isn't published yet. A free page still can't be its.
+            if held { continue }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, old, 8)
+            w.put(1, [2u8], [9u8])?
+            wont_seal(move w, mut toy.space, 20)
+        }
+    }
+}
+
+/// Puts copies of a sealed write's pages on the shelf, before it's published.
+priv fn Toy.show(mut toy: Toy, s: Sealed) {
+    for p in s.pages {
+        let bytes: Vec<u8> = []
+        assert p.words.as_view().copy_out(0, PAGE, mut bytes)
+        if PageWords.from_bytes(bytes) is .Some(words) { toy.shelve([NewPage { at: p.at, words }]) }
+    }
+}
+
+test "writes can be sealed one on top of another before any is published" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        toy.name_it(31, over(mut toy, 30, [toy.place(20, leaf(5, [1, 2]))], 2))
+        assert toy.space.hold(5)
+        let sealed: Vec<Sealed> = []
+        let names = toy.names
+        for n in 0u8..4 {
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, names, 6 + n.to_u64())
+            w.put(1, [n], [n])?
+            w.put(2, [n], Vec.filled<u8>(5000, n))?
+            if n > 0 { assert w.delete(2, [n - 1])? }
+            let s = w.seal(mut toy.space)?
+            toy.show(s)
+            names = s.names
+            sealed.push(s)
+        }
+        for s in sealed { toy.space.publish(s) }
+        toy.names = names
+        let s = OnShelf { shelf: toy.shelf, file }
+        // Page 31 held the names in state 5, and 30 and 20 were tree 1. Only that state needs them now.
+        no_problems(check_space(s, toy.space, names, []))
+        for page in [20u32, 30, 31] { assert !toy.space.is_free(page) }
+        assert toy.space.release(5)
+        for page in [20u32, 30, 31] { assert toy.space.is_free(page) }
+        assert toy.space.busy.ones == toy.space.live() + FIRST_FREE
+    }
+}
+
+test "a page that two writes let go of is never taken from a tree that got it since" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let one = Root { at: toy.place(9, leaf(5, [1, 2])), level: 0, entries: 2 }
+        toy.names = Root { at: toy.place(10, names_page(5, [(1, one), (2, one)])), level: 0, entries: 2 }
+        toy.number = 5
+        toy.space.newest = 5
+        assert toy.space.hold(5)
+        // The first write changes one of the trees, and the second the other, before the first is published.
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        w.put(1, [1u8], [9u8])?
+        let first = w.seal(mut toy.space)?
+        toy.show(first)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, first.names, 7)
+        w.put(2, [1u8], [9u8])?
+        let second = w.seal(mut toy.space)?
+        toy.space.publish(first)
+        assert toy.space.hold(6)
+        toy.accept(move second)
+        // Nobody needs page 9 any more, so a new tree gets it.
+        assert toy.space.release(5) && toy.space.is_free(9)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 8)
+        w.put(3, [1u8], [7u8])?
+        let third = w.seal(mut toy.space)?
+        assert third.pages[0].at.page == 9
+        toy.accept(move third)
+        assert toy.space.release(6) && !toy.space.is_free(9)
+        no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+    }
+}
+
+test "a map that leads to a tree's page can't let go of it" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for whose in 0u64..3 { change_map(whose, file)? }
+    }
+}
+
+/// Changes a map whose one page is its own (0), a tree's (1), or nobody's (2).
+priv fn change_map(whose: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let toy = Toy.new()
+    toy.name_it(31, Root { at: toy.place(20, leaf(5, [1, 2])), level: 0, entries: 2 })
+    let map = Root { at: toy.place(21, names_page(5, [(0, EMPTY)])), level: 0, entries: 1 }
+    if whose != 1 { assert toy.space.live.remove(21) }
+    if whose == 2 { assert toy.space.busy.remove(21) }
+    mark_changed(mut toy.space, 21)
+    let changes = toy.space.map_changes()
+    let w = write_map(OnShelf { shelf: toy.shelf, file }, map, changes)?
+    if whose > 0 { wont_seal(move w, mut toy.space, 21); return }
+    let sealed = w.seal(mut toy.space)?
+    toy.space.publish_map(sealed)
+    assert toy.space.is_free(21)
+}
