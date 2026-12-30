@@ -1,0 +1,253 @@
+{
+ "balance": {
+  "off_by": {},
+  "ok": true,
+  "read_back": {
+   "checked": 11949,
+   "examples": null,
+   "wrong": 0
+  },
+  "unknown_outcomes": 0
+ },
+ "client_cores": "24-27",
+ "database": "sqlite",
+ "embedded": true,
+ "is_database": true,
+ "isolation": "serialisable (the only one it has): one writer at a time",
+ "label": "SQLite 3.55",
+ "measurements": [
+  {
+   "client_cores_allowed": 4,
+   "clients": 1,
+   "database": "sqlite",
+   "errors": 0,
+   "notes": "",
+   "p50_us": 780.013,
+   "p95_us": 1074.523,
+   "p99_us": 1574.243,
+   "refused": 119,
+   "repeats": [
+    {
+     "client_cores": 0.18851174736999893,
+     "load_1min": 39.42,
+     "other_cores": 0,
+     "other_read_bytes": 190758912,
+     "other_write_bytes": 14657024,
+     "per_second": 1140.5330786884037,
+     "read_bytes": 2158592,
+     "read_ops": 131,
+     "requests": 3422,
+     "seconds": 3.000351383,
+     "server_cores": 0.18850674854347274,
+     "stolen_cores": 0.006665102051732302,
+     "write_bytes": 144779264,
+     "write_ops": 10435
+    },
+    {
+     "client_cores": 0.17762463659768102,
+     "load_1min": 39.42,
+     "other_cores": 0,
+     "other_read_bytes": 193806336,
+     "other_write_bytes": 30239744,
+     "per_second": 1184.768729589678,
+     "read_bytes": 16384,
+     "read_ops": 3,
+     "requests": 3555,
+     "seconds": 3.000585609,
+     "server_cores": 0.17763063488568345,
+     "stolen_cores": 0.006664764442921863,
+     "write_bytes": 123283456,
+     "write_ops": 9625
+    },
+    {
+     "client_cores": 0.1817643689956188,
+     "load_1min": 38.18,
+     "other_cores": 0,
+     "other_read_bytes": 79929344,
+     "other_write_bytes": 751104,
+     "per_second": 1248.5217765468462,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3746,
+     "seconds": 3.000348148,
+     "server_cores": 0.18178036588910487,
+     "stolen_cores": 0.0033326861434555687,
+     "write_bytes": 131356160,
+     "write_ops": 10494
+    }
+   ],
+   "requests": 10723,
+   "retries": 0,
+   "settling": [
+    3.3786162565970423
+   ],
+   "slowest_us": 43390.438,
+   "started": "2026-12-30T16:46:14Z",
+   "timeouts": 0,
+   "workload": "place_order",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "clients": 8,
+   "database": "sqlite",
+   "errors": 0,
+   "notes": "unsteady (110% spread)",
+   "p50_us": 7212.029,
+   "p95_us": 9371.396,
+   "p99_us": 21813.137,
+   "refused": 67,
+   "repeats": [
+    {
+     "client_cores": 0.28863214331175135,
+     "load_1min": 36.81,
+     "other_cores": 0,
+     "other_read_bytes": 37347328,
+     "other_write_bytes": 27504128,
+     "per_second": 1101.6593301266644,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3312,
+     "seconds": 3.00637403,
+     "server_cores": 0.28862815221016175,
+     "stolen_cores": 0.006651835983713278,
+     "write_bytes": 115624960,
+     "write_ops": 9090
+    },
+    {
+     "client_cores": 1.9968126486388664,
+     "load_1min": 37.14,
+     "other_cores": 0,
+     "other_read_bytes": 218124288,
+     "other_write_bytes": 6509568,
+     "per_second": 1.0607395341848787,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 12,
+     "seconds": 11.31286203,
+     "server_cores": 1.9968149468594287,
+     "stolen_cores": 0.005303585914527008,
+     "write_bytes": 335872,
+     "write_ops": 22
+    },
+    {
+     "client_cores": 0.31784547471159097,
+     "load_1min": 35.69,
+     "other_cores": 0,
+     "other_read_bytes": 483205120,
+     "other_write_bytes": 14706176,
+     "per_second": 1002.4936479201137,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3015,
+     "seconds": 3.007500353,
+     "server_cores": 0.3178491319561755,
+     "stolen_cores": 0.013299071215434116,
+     "write_bytes": 106511360,
+     "write_ops": 8459
+    }
+   ],
+   "requests": 6339,
+   "retries": 0,
+   "settling": [
+    3.3786162565970423
+   ],
+   "slowest_us": 11309092.123,
+   "started": "2026-12-30T16:46:24Z",
+   "timeouts": 0,
+   "workload": "place_order",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "clients": 32,
+   "database": "sqlite",
+   "errors": 0,
+   "notes": "unsteady (156% spread)",
+   "p50_us": 32783.433,
+   "p95_us": 155123.848,
+   "p99_us": 171348.12,
+   "refused": 74,
+   "repeats": [
+    {
+     "client_cores": 0.3614630921900501,
+     "load_1min": 34.67,
+     "other_cores": 0,
+     "other_read_bytes": 78823424,
+     "other_write_bytes": 4118016,
+     "per_second": 910.8049017321727,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 2758,
+     "seconds": 3.028090862,
+     "server_cores": 0.3614634223865179,
+     "stolen_cores": 0.01320785837063106,
+     "write_bytes": 96070656,
+     "write_ops": 7455
+    },
+    {
+     "client_cores": 0.7873201153423874,
+     "load_1min": 35.58,
+     "other_cores": 0,
+     "other_read_bytes": 122855424,
+     "other_write_bytes": 26313728,
+     "per_second": 306.4114999665102,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 1761,
+     "seconds": 5.747173328,
+     "server_cores": 0.7873202893357826,
+     "stolen_cores": 0.005219801869671005,
+     "write_bytes": 62231552,
+     "write_ops": 4970
+    },
+    {
+     "client_cores": 0.18930867556422556,
+     "load_1min": 35.58,
+     "other_cores": 0,
+     "other_read_bytes": 322949120,
+     "other_write_bytes": 953856,
+     "per_second": 388.06920485014916,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 1177,
+     "seconds": 3.032964186,
+     "server_cores": 0.18932219297323336,
+     "stolen_cores": 0.03296929025478056,
+     "write_bytes": 41226240,
+     "write_ops": 3346
+    }
+   ],
+   "requests": 5696,
+   "retries": 0,
+   "settling": [
+    3.3786162565970423
+   ],
+   "slowest_us": 4044083.954,
+   "started": "2026-12-30T16:46:42Z",
+   "timeouts": 0,
+   "workload": "place_order",
+   "wrong": 0
+  }
+ ],
+ "memory": {
+  "cap": 3221225472,
+  "swap_cap": "0",
+  "used": 438517760
+ },
+ "options": [],
+ "preset": "first",
+ "server_cores": "24-27",
+ "settings": {
+  "cache_size": "-8000",
+  "foreign_keys": "1",
+  "journal_mode": "wal",
+  "mmap_size": "34359738368",
+  "page_size": "4096",
+  "synchronous": "2 (FULL)",
+  "version": "3.55.0",
+  "wal_autocheckpoint": "4000"
+ },
+ "size": "small",
+ "workload": "place_order"
+}

@@ -1,0 +1,46 @@
+{
+  "size": "tiny",
+  "seed": 20261230,
+  "files": {
+    "customers": {
+      "rows": 500,
+      "bytes": 68467,
+      "sha256": "bf6dcbc806d3d6d4fd4d9c054d17df272bc3cfedc1ea5f0423b2f4b3205bd638"
+    },
+    "friendships": {
+      "rows": 2134,
+      "bytes": 45757,
+      "sha256": "ec5fa6fff354e1f6a618f52b85f5756ea0fab7bc03bec477b5e4242ad97e7606"
+    },
+    "likes": {
+      "rows": 6000,
+      "bytes": 131943,
+      "sha256": "66b0f08f2baa88af58a6d36fbbeac9d2c0b6fadb108bc6d1404655713c3efc5a"
+    },
+    "order_lines": {
+      "rows": 6004,
+      "bytes": 102510,
+      "sha256": "4fbe8fb8c20d75ac6ffc19fc2a79b7559bc25874e79446de0b7e85491a272a7b"
+    },
+    "orders": {
+      "rows": 2000,
+      "bytes": 193803,
+      "sha256": "ba22c2c24d57b6ef34476cc2c62705ca832f360fd500f50326626f990733ad10"
+    },
+    "people": {
+      "rows": 400,
+      "bytes": 14681,
+      "sha256": "0d2de828debc8f0e3815e48975ed3e2771e64deac013b5e5df083ec7323315a8"
+    },
+    "posts": {
+      "rows": 1500,
+      "bytes": 365798,
+      "sha256": "e28c6ea8b6fe48d3936b6395aa86ce21adda3117f6831d11706e8057d401c020"
+    },
+    "products": {
+      "rows": 60,
+      "bytes": 3399,
+      "sha256": "8f8e0c3124b551a990c48c8e7f666557564ca7ffb8606c35703d6e430a37f177"
+    }
+  }
+}

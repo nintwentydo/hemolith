@@ -1,0 +1,30 @@
+{
+ "by_kind": {
+  "delete_order": 150,
+  "insert_order": 150,
+  "place_order": 150,
+  "update_order": 150
+ },
+ "calls": {
+  "fdatasync": 603
+ },
+ "commits": 600,
+ "flushes": 603,
+ "ok": true,
+ "settings": {
+  "data_checksums": "on",
+  "default_transaction_isolation": "read committed",
+  "effective_cache_size": "2GB",
+  "fsync": "on",
+  "full_page_writes": "on",
+  "io_method": "worker",
+  "jit": "off",
+  "max_wal_size": "8GB",
+  "random_page_cost": "1.1",
+  "server_version": "18.7",
+  "shared_buffers": "1GB",
+  "synchronous_commit": "on",
+  "wal_sync_method": "fdatasync",
+  "work_mem": "32MB"
+ }
+}

@@ -1,0 +1,26 @@
+{
+ "by_kind": {
+  "delete_order": 150,
+  "insert_order": 150,
+  "place_order": 150,
+  "update_order": 150
+ },
+ "calls": {
+  "fdatasync": 600
+ },
+ "commits": 600,
+ "flushes": 600,
+ "ok": true,
+ "settings": {
+  "db.checkpoint": "PERIODIC",
+  "db.format": "block",
+  "db.logs.query.enabled": "OFF",
+  "db.transaction.concurrent.maximum": "1000",
+  "db.tx_log.preallocate": "true",
+  "dbms.usage_report.enabled": "false",
+  "flush at commit": "always; Neo4j has no setting to turn it off",
+  "server.memory.heap.max_size": "1000.00MiB",
+  "server.memory.pagecache.size": "1.27GiB",
+  "version": "2026.11.0 community"
+ }
+}

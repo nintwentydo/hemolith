@@ -1,0 +1,14 @@
+{
+ "answers_checked": [
+  "customer_by_email: 100000 answers checked",
+  "  customer_orders: 100000 answers checked",
+  "  filtered_route: 2000 answers checked",
+  "  friend_feed: 2000 answers checked",
+  "  friends_of_friends: 2000 answers checked",
+  "  order_by_id: 100000 answers checked",
+  "  products_by_category: 1 answers checked",
+  "  reachable_3: 2000 answers checked",
+  "  shortest_route: 2000 answers checked",
+  "every answer is right"
+ ]
+}

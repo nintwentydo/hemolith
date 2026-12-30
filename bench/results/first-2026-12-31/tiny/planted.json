@@ -1,0 +1,156 @@
+[
+ {
+  "caught": true,
+  "check": "the oracle's marking staying quiet",
+  "database": "sqlite",
+  "detail": "",
+  "mistake": "nothing (the same check, with no mistake)"
+ },
+ {
+  "caught": true,
+  "check": "the oracle's marking",
+  "database": "sqlite",
+  "detail": "WRONG order_by_id [1276]: got [1276, 149, 1698606420000, 'returned', 122921, 'table train world ready light rain market yellow clear story cold kitchen road found kitchen coffee yel'], expected [1276, 149, 1698606420000, 'returned', 122920, 'table train world ready light rain market yellow clear sto",
+  "mistake": "one wrong answer in 90"
+ },
+ {
+  "caught": true,
+  "check": "comparing every timed answer",
+  "database": "sqlite",
+  "detail": "void: 50333 wrong answers",
+  "mistake": "one wrong answer in 90"
+ },
+ {
+  "caught": true,
+  "check": "counts after the run",
+  "database": "sqlite",
+  "detail": "{'order_total': -2298892, 'orders': -42}",
+  "mistake": "a write reported but never sent"
+ },
+ {
+  "caught": true,
+  "check": "counts after the run",
+  "database": "sqlite",
+  "detail": "{'line_quantity': -383, 'line_value': -9586068, 'order_lines': -153}",
+  "mistake": "an order that lost its lines"
+ },
+ {
+  "caught": true,
+  "check": "comparing every timed answer",
+  "database": "sqlite",
+  "detail": "void: 64 wrong answers; void: writes don't balance; other programs took up to 3.4 of the timing cores",
+  "mistake": "an order accepted without enough stock"
+ },
+ {
+  "caught": true,
+  "check": "counting flushes",
+  "database": "sqlite",
+  "detail": "598 commits, 0 flushes",
+  "mistake": "saving turned off"
+ },
+ {
+  "caught": true,
+  "check": "the oracle's marking staying quiet",
+  "database": "postgres",
+  "detail": "",
+  "mistake": "nothing (the same check, with no mistake)"
+ },
+ {
+  "caught": true,
+  "check": "the oracle's marking",
+  "database": "postgres",
+  "detail": "WRONG order_by_id [1483]: got [1483, 43, 1718198400000, 'paid', 199551, 'photo quiet work rain never walk yesterday streets'], expected [1483, 43, 1718198400000, 'paid', 199550, 'photo quiet work rain never walk yesterday streets']; WRONG order_by_id [1611]: got [1611, 31, 1730313240000, 'packed', 1",
+  "mistake": "one wrong answer in 90"
+ },
+ {
+  "caught": true,
+  "check": "comparing every timed answer",
+  "database": "postgres",
+  "detail": "void: 2971 wrong answers; other programs took up to 0.9 of the timing cores; unsteady (175% spread)",
+  "mistake": "one wrong answer in 90"
+ },
+ {
+  "caught": true,
+  "check": "counts after the run",
+  "database": "postgres",
+  "detail": "{'order_total': -16330387, 'orders': -332}",
+  "mistake": "a write reported but never sent"
+ },
+ {
+  "caught": true,
+  "check": "counts after the run",
+  "database": "postgres",
+  "detail": "{'line_quantity': -1119, 'line_value': -28757192, 'order_lines': -458}",
+  "mistake": "an order that lost its lines"
+ },
+ {
+  "caught": true,
+  "check": "comparing every timed answer",
+  "database": "postgres",
+  "detail": "void: 94 wrong answers; void: writes don't balance; client was the limit, because other programs were using its cores; other programs took up to 6.8 of the timing cores; unsteady (26% spread)",
+  "mistake": "an order accepted without enough stock"
+ },
+ {
+  "caught": true,
+  "check": "counting flushes",
+  "database": "postgres",
+  "detail": "598 commits, 0 flushes",
+  "mistake": "saving turned off"
+ },
+ {
+  "caught": true,
+  "check": "client CPU",
+  "database": "postgres",
+  "detail": "client was the limit, because other programs were using its cores; other programs took up to 6.6 of the timing cores; 1 frozen repeats run again",
+  "mistake": "a client with no spare CPU"
+ },
+ {
+  "caught": true,
+  "check": "the oracle's marking staying quiet",
+  "database": "neo4j",
+  "detail": "",
+  "mistake": "nothing (the same check, with no mistake)"
+ },
+ {
+  "caught": true,
+  "check": "the oracle's marking",
+  "database": "neo4j",
+  "detail": "WRONG order_by_id [15]: got [15, 500, 1579256460000, 'returned', 300183, 'round river friend happy bright e'], expected [15, 500, 1579256460000, 'returned', 300182, 'round river friend happy bright e']; WRONG order_by_id [211]: got [211, 284, 1597807320000, 'returned', 2408, 'found friend window gla",
+  "mistake": "one wrong answer in 90"
+ },
+ {
+  "caught": true,
+  "check": "comparing every timed answer",
+  "database": "neo4j",
+  "detail": "void: 439 wrong answers; other programs took up to 4.4 of the timing cores; unsteady (89% spread)",
+  "mistake": "one wrong answer in 90"
+ },
+ {
+  "caught": true,
+  "check": "counts after the run",
+  "database": "neo4j",
+  "detail": "{'order_total': -7438156, 'orders': -154}",
+  "mistake": "a write reported but never sent"
+ },
+ {
+  "caught": true,
+  "check": "counts after the run",
+  "database": "neo4j",
+  "detail": "{'line_quantity': -142, 'line_value': -3434655, 'order_lines': -52}",
+  "mistake": "an order that lost its lines"
+ },
+ {
+  "caught": true,
+  "check": "comparing every timed answer",
+  "database": "neo4j",
+  "detail": "void: 13 wrong answers; void: writes don't balance; other programs took up to 6.1 of the timing cores",
+  "mistake": "an order accepted without enough stock"
+ },
+ {
+  "caught": true,
+  "check": "client CPU",
+  "database": "neo4j",
+  "detail": "client was the limit, because other programs were using its cores; other programs took up to 5.4 of the timing cores",
+  "mistake": "a client with no spare CPU"
+ }
+]
