@@ -170,8 +170,11 @@ def times(server):
         back = datetime.fromisoformat(got["s"][1])
         expect(got["s"][0] == "timestamp" and back == when, f"{local} came back as {got['s']}")
         expect(got["s"][1].endswith("Z"), f"a timestamp came back as {got['s'][1]}")
-    for bad in ({"date": "2025-02-29"}, {"date": "2026-13-01"}, {"time": "24:00"}, {"timestamp": "2026-12-31T09:30:00"}, {"timestamp": "yesterday"}):
+    for bad in ({"date": "2025-02-29"}, {"date": "2026-13-01"}, {"time": "24:00:00"}, {"timestamp": "2026-12-31T09:30:00"}, {"timestamp": "yesterday"}):
         refused(c, json.dumps({"a": bad}), "bad_text", "no_time_zone", "bad_parameter", "out_of_range")
+    # Python reads all of these, and Hemolith only takes the full form.
+    for bad in ({"time": "09:30"}, {"timestamp": "2026-12-31T09:30Z"}, {"timestamp": "2026-12-31 09:30:00Z"}, {"timestamp": "2026-12-31T19:30:00+10"}):
+        refused(c, json.dumps({"a": bad}), "bad_text")
 
 
 def other_types(server):

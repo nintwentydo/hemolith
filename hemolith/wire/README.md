@@ -111,6 +111,7 @@ A field that's unknown, or there twice, is refused.
 
 - **Text on its own takes the type of whatever it meets in the query.** `"2026-12-31"` works as a date, an exact number, an enum's choice or an ID. To say a type, use an object with one key.
 - A number with a point or an exponent is a `decimal`, read exactly as it's written. If your JSON library only writes floats, send `{"decimal": "12.50"}`.
+- **Dates and times have one form.** Write seconds even if they're 0, put a `T` between a date and a time, and give a time zone as `Z` or like `+11:00`. So `"09:30"` is refused, and `"09:30:00"` is right.
 - A list or any other object is refused. To send JSON, use `{"json": …}`.
 - **JSON comes back exactly as you sent it, or it's refused.** It's refused if most programs would lose part of it: a name that's there twice in one object, or a number with more digits than an `int` or a `float` can keep. Put such a number in quotes.
 

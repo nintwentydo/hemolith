@@ -193,7 +193,7 @@ def read_time(text):
 
 
 def read_timestamp(text):
-    """An exact moment, kept in UTC. Text with no time zone doesn't fit."""
+    """An exact moment, kept in UTC. Text with no time zone doesn't fit, and neither does a zone 16 hours or more from UTC."""
     found = re.fullmatch(r"(\d{4}-\d\d-\d\d)T([\d:.]+)(?:Z|([+-])(\d\d):(\d\d))", text, re.ASCII)
     if not found:
         return None
@@ -203,7 +203,7 @@ def read_timestamp(text):
     moment = datetime.datetime.combine(day, clock)
     if found[3]:
         hours, minutes = int(found[4]), int(found[5])
-        if hours > 23 or minutes > 59:
+        if hours > 15 or minutes > 59:
             return None
         ahead = datetime.timedelta(hours=hours, minutes=minutes)
         try:
@@ -327,8 +327,8 @@ def to_json(value, type):
         return clock_text(value)
     if kind == "timestamp":
         return f"{value.date().isoformat()}T{clock_text(value.time())}Z"
-    if kind == "row":
-        return value.id if len(type.tables) == 1 else {"table": value.table, "id": value.id}
+    if kind in ("row", "table_and_id"):
+        return value.id if kind == "row" and len(type.tables) == 1 else {"table": value.table, "id": value.id}
     return value
 
 
