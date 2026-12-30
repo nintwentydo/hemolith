@@ -163,6 +163,17 @@ class Proxy:
             self.port, self.listener = made.getsockname()[1], made
             threading.Thread(target=self.accept, args=(made,), daemon=True).start()
 
+    def close_all(self, reset=False):
+        """Ends every connection, once nothing is being asked. The client can have its reply before the proxy's own thread
+        has noticed that the connection is idle, so this waits for that."""
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            with self.lock:
+                if all(self.open_now.values()):
+                    break
+            time.sleep(0.001)
+        self.close_idle(reset)
+
     def close_idle(self, reset=False):
         """Ends every connection that's waiting for its next request."""
         with self.lock:

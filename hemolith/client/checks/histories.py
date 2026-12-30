@@ -509,10 +509,10 @@ def connections(b):
     for reset in (False, True):
         for do, query, adds in (("write", "add 1", 1), ("read", "select total", 0)):
             b.one(do, query, adds=adds)
-            b.proxy.close_idle(reset)
+            b.proxy.close_all(reset)
             b.expect(b.one(do, query, adds=adds), "worked", copies=1, rule="gave up")
     b.proxy.refuse()
-    b.proxy.close_idle()
+    b.proxy.close_all()
     b.expect(b.one("write", "add 1", adds=1), "no_answer", copies=0)
     b.expect(b.one("read", "select total"), "no_answer", copies=0)
     b.expect(b.one("write", "add 1", adds=1, write_id=str(v7())), "unknown", copies=0)
@@ -526,11 +526,11 @@ def connections(b):
     for at in (0, 1, 50, 100_000, 2_000_000):
         for reset in (False, True):
             for do, query, adds in (("write", "add 1", 1), ("read", "select total", 0)):
-                b.proxy.close_idle()
+                b.proxy.close_all()
                 b.expect(b.one(do, query, adds=adds, arrivals=[(at, reset, None)], big=big), "worked", copies=1, rule="gave up")
     # The server can say no before it has read everything.
     for do, query, adds in (("write", "add 1", 1), ("read", "select total", 0)):
-        b.proxy.close_idle()
+        b.proxy.close_all()
         b.expect(b.one(do, query, adds=adds, arrivals=[(5_000, False, refusal(413, "body_too_big", "Connection: close"))], big=big), "refused", "body_too_big", copies=0)
 
 
