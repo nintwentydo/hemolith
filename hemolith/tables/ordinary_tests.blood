@@ -16,7 +16,7 @@ test "ordinary: rows are there after opening again" {
             ])?
             let m = s.start()?
             defer m.close()
-            assert m.structure() == 2
+            assert m.structure().number == 2
             let schema = m.schema()
             let person = number_of_table(schema, "Person")
             provide { Tables.Stored(m) } {

@@ -279,7 +279,8 @@ priv fn has_id(saved: [u8], id: std.Uuid) -> bool { if open_saved(saved) is .Som
 
 priv fn Replay.structure(mut a: Replay, mut w: hemolith.store.Write, s: hemolith.store.Session, b: [u8], mut at: u64) needs { std.sys.Fs } fails { Error } {
     let number = next_number(b, mut at, std.u64.MAX)?
-    if number != a.plan.number + 1 { fail bad_record(at) }
+    // Changes that were undone leave gaps.
+    if number <= a.plan.number || number > MOST_STRUCTURES { fail bad_record(at) }
     let bytes = next_long(b, mut at)?
     let schema = read_schema(bytes) catch { e => fail read_error(e) }
     let steps = next_steps(b, mut at)?

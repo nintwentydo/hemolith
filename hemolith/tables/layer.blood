@@ -149,7 +149,8 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
         let plan = pick(own, here.s.plan)
-        if known.number != plan.number { known = hemolith.run.Structure { number: plan.number, schema: plan.schema.clone() } }
+        let id = hemolith.run.StructureId { opened: here.s.db.opened, number: plan.number }
+        if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }
         d[0].plan = own
         here.give_desk(move d)
     }
@@ -226,7 +227,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         match done { .Ok(last) => last, .Err(_) => .None }
     }
 
-    fn begin(structure: u64) fails { hemolith.run.ChangeError } {
+    fn begin(structure: hemolith.run.StructureId) fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let done = try begin_request(here, mut d[0], structure)
@@ -337,7 +338,7 @@ priv fn start_change(mut d: Desk) fails { hemolith.run.ChangeError } {
     d.phase = .Failed
 }
 
-priv fn begin_request(m: Here, mut d: Desk, structure: u64) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn begin_request(m: Here, mut d: Desk, structure: hemolith.run.StructureId) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     if d.phase is .Open | .Failed { fail refused("already_begun", 0) }
     let w = m.s.inner.begin() catch { e => fail store_refusal(e) }
     match move (try check_structure(m, mut w, structure)) {
@@ -358,9 +359,9 @@ priv fn begin_request(m: Here, mut d: Desk, structure: u64) needs { std.sys.Fs }
 }
 
 /// The request's own plan if it was checked against a structure that the moment doesn't have, and nothing if it has it.
-priv fn check_structure(m: Here, mut w: hemolith.store.Write, structure: u64) -> Vec<Plan> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+priv fn check_structure(m: Here, mut w: hemolith.store.Write, structure: hemolith.run.StructureId) -> Vec<Plan> needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     let number = structure_number({ key, mut out => try w.get(m.s.inner, META, key, mut out) }) catch { e => fail read_refusal(e) }
-    if number != structure { fail .StructureChanged }
+    if structure.opened != m.s.db.opened || structure.number != number { fail .StructureChanged }
     if number == m.s.plan.number { return [] }
     let plan = load_plan({ key, mut out => try w.get(m.s.inner, META, key, mut out) }) catch { e => fail read_refusal(e) }
     [plan]
