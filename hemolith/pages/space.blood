@@ -111,6 +111,8 @@ priv struct Held { number: u64, holders: u64, waiting: Vec<Replaced> }
 pub struct Space {
     /// The pages that the newest state's trees use. This is what gets saved.
     priv live: Bits,
+    /// The pages that the newest saved map is in. The map doesn't list these.
+    priv map: Bits,
     /// The pages that can't be handed out, which is all of those and more.
     priv busy: Bits,
     priv pages: u64,
@@ -125,7 +127,7 @@ pub struct Space {
 
 /// For a new file.
 pub fn Space.new() -> Space {
-    let sp = Space { live: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: Bits.new() }
+    let sp = Space { live: Bits.new(), map: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: Bits.new() }
     for n in 0u64..FIRST_FREE { let _ = sp.busy.add(n) }
     sp
 }
@@ -204,7 +206,8 @@ priv fn keep_or_free(mut sp: Space, r: Replaced, before: u64) {
 /// pointers lead to one page, or one leads to a page that has moved on. Letting go anyway would free a page that another tree
 /// uses, now or once it's handed out again.
 ///
-/// It can't tell if the page belongs to another tree that this write didn't change. Pages don't say which tree they're in.
+/// It can't tell if the page belongs to another tree that this write didn't change, or if another entry has the same long value.
+/// Pages don't say whose they are.
 priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bits) fails { Error } {
     let pages = [r.page.to_u64() for r in replaced]
     pages.sort_u64()
@@ -212,7 +215,7 @@ priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bit
         let n = pages[i]
         let ours = if number <= sp.newest {
             // A write to the map, which has pages of its own.
-            sp.busy.has(n) && !sp.live.has(n)
+            sp.map.has(n)
         } else if number - 1 == sp.newest {
             sp.live.has(n) || loaded.has(n)
         } else {

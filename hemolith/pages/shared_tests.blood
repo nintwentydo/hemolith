@@ -1,5 +1,5 @@
-/// Damaged trees that lead to a page that isn't theirs, or not only theirs. Every page here matches its checksum and makes sense
-/// by itself.
+/// Damaged trees and maps that lead to a page that isn't theirs, or not only theirs. Every page here matches its checksum and
+/// makes sense by itself.
 namespace hemolith.pages
 
 /// A tree with one branch over `leaves`, which start at the keys 1, 5, 9 and so on.
@@ -16,17 +16,59 @@ priv fn wont_seal(move w: Write<OnShelf>, mut space: Space, page: u32) needs { s
     assert space.live() == was.1 && space.free() - was.0 == space.pages() - was.2
 }
 
-test "a page that a tree leads to twice isn't let go of twice" {
+test "a page isn't let go of on the way to a place where its keys don't belong" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        let toy = Toy.new()
-        let a = toy.place(20, leaf(5, [1, 2]))
-        toy.name_it(31, over(mut toy, 30, [a, a], 4))
-        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
-        w.put(1, [1u8], [9u8])?
-        w.put(1, [6u8], [9u8])?
-        wont_seal(move w, mut toy.space, 20)
+        // The keys are 1 and 2 in every leaf that's out of place. They belong under the first entry, and nowhere else.
+        for level in 1u8..3 {
+            let toy = Toy.new()
+            let a = toy.place(20, leaf(5, [1, 2]))
+            let b = toy.place(21, leaf(5, [9, 10]))
+            let root = over(mut toy, 30, [a, a, b], 6)
+            if level == 2 {
+                // The same, but one branch further up. The last leaf under `low` ends where `high` starts.
+                let low = toy.place(32, branch(1, 5, [(1, a), (3, b)]))
+                let high = toy.place(33, branch(1, 5, [(6, a), (9, b)]))
+                root = Root { at: toy.place(34, branch(2, 5, [(1, low), (6, high)])), level: 2, entries: 8 }
+            }
+            toy.name_it(31, root)
+            let s = OnShelf { shelf: toy.shelf, file }
+            // Too low for its place, both to put and to delete. And too high, where only the branch above says so.
+            for go in 0u64..3 {
+                if level == 1 && go == 2 { continue }
+                let w = Write.begin(s, toy.names, 6)
+                let r = try { if go == 0 { w.put(1, [7u8], [9u8])? } else if go == 1 { w.put(1, [6u8], [9u8])? } else { w.put(1, [4u8], [9u8])? } }
+                assert r == .Err(damaged(if go == 2 { 21 } else { 20 }))
+            }
+            // Where they do belong, it's fine. The other way there led to nothing of this tree's anyway.
+            let w = Write.begin(s, toy.names, 6)
+            w.put(1, [1u8], [9u8])?
+            assert w.seal(mut toy.space)?.replaced.any({ r => r.page == 20 })
+        }
+    }
+}
+
+test "a neighbour whose keys don't belong next door is never joined" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Deleting from the middle leaf leaves it nearly empty, so it takes in the one on the right, or else on the left.
+        for right in [true, false] {
+            for wrong in [false, true] {
+                let toy = Toy.new()
+                let far = toy.place(20, leaf(5, if right { [13, 14] } else { [1, 2] }))
+                let mid = toy.place(21, leaf(5, [5, 6]))
+                let next = toy.place(22, leaf(5, if right { [9, 10] } else { [3, 4] }))
+                let near = if wrong { far } else { next }
+                // The page that's further away is also where its neighbour should be. Its keys are in order there, but too far on.
+                let below = if right { [(5u8, mid), (9u8, near), (13u8, far)] } else { [(1u8, far), (3u8, near), (5u8, mid)] }
+                toy.name_it(31, Root { at: toy.place(30, branch(1, 5, below)), level: 1, entries: 6 })
+                let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+                let r = try w.delete(1, [6u8])
+                if wrong { assert r == .Err(damaged(20)) } else { assert r == .Ok(true) }
+            }
+        }
     }
 }
 
@@ -73,6 +115,10 @@ test "a tree that leads to a page that's no longer in use can't let go of it" {
             let w = Write.begin(OnShelf { shelf: toy.shelf, file }, old, 8)
             w.put(1, [2u8], [9u8])?
             wont_seal(move w, mut toy.space, 20)
+            // The names have moved on as well. A new tree changes nothing but them.
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, old, 7)
+            w.put(3, [2u8], [9u8])?
+            wont_seal(move w, mut toy.space, 31)
         }
     }
 }
@@ -150,26 +196,31 @@ test "a page that two writes let go of is never taken from a tree that got it si
     }
 }
 
-test "a map that leads to a tree's page can't let go of it" {
+test "a map only ever lets go of its own pages" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        for whose in 0u64..3 { change_map(whose, file)? }
+        for whose in [Owner.Map, .Tree, .Nobody, .OldState] { change_map(whose, file)? }
     }
 }
 
-/// Changes a map whose one page is its own (0), a tree's (1), or nobody's (2).
-priv fn change_map(whose: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+@derive(Copy, Eq)
+priv enum Owner { Map, Tree, Nobody, OldState }
+
+/// Changes a map whose one page is really someone else's.
+priv fn change_map(whose: Owner, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let toy = Toy.new()
     toy.name_it(31, Root { at: toy.place(20, leaf(5, [1, 2])), level: 0, entries: 2 })
     let map = Root { at: toy.place(21, names_page(5, [(0, EMPTY)])), level: 0, entries: 1 }
-    if whose != 1 { assert toy.space.live.remove(21) }
-    if whose == 2 { assert toy.space.busy.remove(21) }
+    if whose != .Tree { assert toy.space.live.remove(21) }
+    if whose == .Nobody { assert toy.space.busy.remove(21) }
+    if whose == .Map { assert toy.space.map.add(21) }
+    if whose == .OldState { assert toy.space.hold(5); toy.space.held[0].waiting.push(Replaced { page: 21, born: 5 }) }
     mark_changed(mut toy.space, 21)
     let changes = toy.space.map_changes()
     let w = write_map(OnShelf { shelf: toy.shelf, file }, map, changes)?
-    if whose > 0 { wont_seal(move w, mut toy.space, 21); return }
+    if whose != .Map { wont_seal(move w, mut toy.space, 21); return }
     let sealed = w.seal(mut toy.space)?
     toy.space.publish_map(sealed)
-    assert toy.space.is_free(21)
+    assert toy.space.is_free(21) && !toy.space.map.has(21) && toy.space.map.has(sealed.names.at.page.to_u64())
 }

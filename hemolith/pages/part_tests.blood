@@ -192,7 +192,7 @@ priv fn starts_after_each<S: PageReader + std.Copy>(s: S, root: Root, w: Option<
     }
 }
 
-test "a write that has failed gives nothing to a part" {
+test "a write that has failed gives nothing to a reader" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
@@ -203,6 +203,10 @@ test "a write that has failed gives nothing to a part" {
         assert !w.part(1, [], .None, .Forwards, 2, mut got)? && got.len() == 1
         w.stopped = true
         assert (try w.part(1, [], .None, .Forwards, 2, mut got)) == .Err(Error.WriteStopped) && got.len() == 0
+        w.stopped = false
+        w.under(1, [], mut got)?
+        w.stopped = true
+        assert got.len() == 1 && (try w.under(1, [], mut got)) == .Err(Error.WriteStopped) && got.len() == 0
         let out = [9u8].to_vec()
         assert (try w.get_onto(1, [1u8], mut out)) == .Err(Error.WriteStopped) && out == [9u8].to_vec()
     }
