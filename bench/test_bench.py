@@ -287,7 +287,7 @@ class Runner(unittest.TestCase):
         spec = {"databases": [real | {"name": "a"}, real | {"name": "b"}, real | {"name": "c", "embedded": True}, real | {"name": "d", "is_database": False}],
                 "workloads": ["order_by_id", "customer_orders", "friend_feed", "insert_order", "mixed"], "writes": ["insert_order", "mixed"]}
         args = {"work": folder, "size": "small", "data": folder, "results": folder, "preset": "first", "name": "", "db": "", "workloads": "", "tag": "",
-                "clients": "1,8,32", "again": False, "no_lock": False, "turn": 240, "opt": [], "limit": 10, "server_cores": "24-27", "client_cores": "28-31",
+                "clients": "1,8,32", "again": False, "no_lock": False, "turn": 240, "opt": [], "limit": 10, "settle": None, "server_cores": "24-27", "client_cores": "28-31",
                 "quiet_sets": "0-3:4-7/8-11:4-7"} | args
         b = bench.Bench(argparse.Namespace(**args))
         b._spec = spec
@@ -314,7 +314,7 @@ class Runner(unittest.TestCase):
             db = b.spec["databases"][0]
             bench.write_json(b.result_path(db, "mixed"), {"measurements": [{"notes": ""}], "depends_on": b.depends_on("time", db)})
             self.assertTrue(b.timed(db, "mixed"))
-            for change in ({"preset": "final"}, {"clients": "1"}, {"server_cores": "0-3"}, {"client_cores": "0-3"}, {"opt": ["a=b"]}, {"limit": 5}):
+            for change in ({"preset": "final"}, {"clients": "1"}, {"server_cores": "0-3"}, {"client_cores": "0-3"}, {"opt": ["a=b"]}, {"limit": 5}, {"settle": 9}):
                 self.assertFalse(self.bench(d, **change).timed(db, "mixed"), change)
             with open(os.path.join(b.csv, "manifest.json"), "w") as f:
                 f.write("{ }")

@@ -154,7 +154,7 @@ class Bench:
             return out | {"answers": self.marker("answers").get("answers")}
         if step == "time":
             a = self.args
-            return out | {"preset": PRESETS[a.preset], "clients": a.clients, "limit": a.limit,
+            return out | {"preset": PRESETS[a.preset] | {"settle": a.settle or PRESETS[a.preset]["settle"]}, "clients": a.clients, "limit": a.limit,
                           "server_cores": a.server_cores, "client_cores": a.server_cores if db.get("embedded") else a.client_cores}
         return out
 
@@ -878,7 +878,7 @@ class Run:
         self.out = ensure(os.path.join(b.home, db["name"], f"out-{self.tag}"))
         self.settings = json.loads(b.drive(db, "settings", data=self.data, options=self.options))
         args = ["-workloads", ",".join(self.workloads), "-clients", b.args.clients, "-repeats", str(p["repeats"]),
-                "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(b.settle_most or p["settle"]),
+                "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(b.settle_most or b.args.settle or p["settle"]),
                 "-limit", str(b.args.limit), "-out", b.inside(db, self.out), "-disk", b.disk]
         timing = core_list(b.args.server_cores) + ([] if self.embedded else core_list(b.args.client_cores))
         args += ["-cores", ",".join(map(str, sorted(set(timing))))]
@@ -971,7 +971,8 @@ def at_once(jobs):
         except BaseException as e:  # a SystemExit in a thread would otherwise vanish
             failures.append(e)
 
-    threads = [threading.Thread(target=go, args=(j,)) for j in jobs]
+    # Daemons, because otherwise a run that's told to stop would carry on starting servers.
+    threads = [threading.Thread(target=go, args=(j,), daemon=True) for j in jobs]
     for t in threads:
         t.start()
     for t in threads:
@@ -1383,6 +1384,7 @@ def main():
     p.add_argument("--quiet-cores", default="20-23", help="where servers sit outside the lock")
     p.add_argument("--quiet-client-cores", default="16-19", help="where the client sits outside the lock")
     p.add_argument("--limit", type=float, default=10, help="seconds before a slow request counts as failed")
+    p.add_argument("--settle", type=float, help="most seconds to spend warming up each workload, instead of what the preset says")
     p.add_argument("--quiet-sets", default="0-3:4-7/8-11:12-15/16-19:20-23",
                    help="SERVER:CLIENT cores for each database settling at the same time. The number of sets is the most that settle at once")
     p.add_argument("--port-shift", type=int, default=0, help="move the servers' ports, to run a check beside a timed run")
