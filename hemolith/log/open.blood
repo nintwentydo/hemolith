@@ -136,10 +136,8 @@ priv fn makes_sense(h: Header, index: u64, file: u64, newest_root: u64) -> bool 
     used_fits && h.index == index && h.generation % 2 == file && h.generation <= newest_root + 1 && h.root <= newest_root && h.root <= h.generation
 }
 
-/// Notes only come between batches.
-priv fn join(mut joiner: Joiner, h: Header, block: [u8]) -> bool {
-    if h.kind == .Note { between_records(joiner) } else { join_block(mut joiner, block[HEADER..HEADER + h.used]) }
-}
+/// `join_block`, for a block that makes sense. A note has no records in it, so it only has to come between batches.
+priv fn join(mut joiner: Joiner, h: Header, block: [u8]) -> bool { join_block(mut joiner, block[HEADER..HEADER + h.used]) }
 
 /// The next record after the mark, or nothing once they've all been handed over.
 ///
@@ -209,7 +207,7 @@ pub fn Opening.start(move o: Opening, make_safe: Mark -> () from { make_safe } f
         state: std.sync.Mutex.new(State {
             stopped: false, why: .None, generation, base: last, previous_blocks: 0, next_block: 1, safe_blocks: 1, root: generation, said: last, said_root: generation,
             switching: false, size0, size1, no_room_for: std.u64.MAX, pending: std.bytes.Bytes.new(), last, taken: last, safe: last, busy: false, led: false,
-            now: new_gate(false), next: new_gate(true),
+            now: new_gate(), next: new_gate(),
         }),
     }
 }

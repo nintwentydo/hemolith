@@ -81,6 +81,8 @@ priv const NEWEST: Mark = Mark { generation: 3, number: 0 }
 test "damage: each thing a block can say is checked, wherever the block is" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         assert answer_to(by_hand(), NEWEST) == "1 2 3 4 proven"
+        // Each file is read once to check it, and once to hand over its records, in pieces of up to 256 blocks.
+        assert Drive.counts().reads == 4
         let rows: Vec<(str, Vec<Change>, str)> = [
             // Every whole block has to make sense, even one left over from long ago.
             ("another place", [say(1, 5, INDEX_AT, 4)], damaged(1, 5)),
@@ -165,6 +167,16 @@ test "damage: the pieces of a log have to follow on from each other" {
         after.append_move(blank.clone())
         assert answer_to([blank.clone(), torn[1].clone()], NEWEST) == "1 2 proven"
         assert answer_to([after, torn[1].clone()], NEWEST) == damaged(1, 4)
+    }
+}
+
+test "damage: checking a log doesn't keep its records in memory" {
+    let h = Header { kind: .Records, used: 0, generation: 3, index: 0, safe_blocks: 0, previous_blocks: 0, base: 0, root: 3 }
+    let blocks = batch(h, 1, [100, 2 * ROOM])
+    for keep in [false, true] {
+        let j = new_joiner(0, keep)
+        assert join_block(mut j, blocks.view_of()[HEADER..BLOCK])
+        assert j.last == 1 && j.ready.len() == (if keep { 1 } else { 0 }) && j.bytes.is_empty() == !keep
     }
 }
 

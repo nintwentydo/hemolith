@@ -25,6 +25,23 @@ test "ordinary: records come back in order after closing" {
     }
 }
 
+test "ordinary: a log that takes more than one read comes back whole" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        // Opening reads 256 blocks at once, and this isn't a round number of those.
+        let options = Options { first_size: 300 * BLOCK, step: BLOCK, kept_back: 0, pending_limit: 5 * BLOCK }
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, options)?
+            defer log.close()
+            for _ in 0u64..280 { app_adds(mut a, log, ROOM - PREFIX, false)? }
+            app_waits(mut a, log, 280)?
+            assert Drive.size(1) == 300 * BLOCK
+        }
+        come_back(mut a, options)?.close()
+        assert a.tried.len() == 280
+    }
+}
+
 test "ordinary: the time is kept and never used" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(1)
@@ -312,6 +329,26 @@ test "ordinary: opening knows whether the log shows that the newest root is safe
     }
 }
 
+test "ordinary: starting writes one note that says where everything begins" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, 1)?
+        }
+        let log = reopen(mut a, small())?
+        defer log.close()
+        let first = read_block(Drive.bytes(1, true).view_of()[0..BLOCK])
+        assert first is .Whole { header } && header == Header { kind: .Note, used: 0, generation: 5, index: 0, safe_blocks: 0, previous_blocks: 0, base: 1, root: 5 }
+        // So there's nothing more to say yet.
+        Drive.set_faults(Faults {})
+        log.note()?
+        assert Drive.counts().writes == 0
+    }
+}
+
 test "ordinary: a note says each new root once, even after a switch with nothing to write" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(1)
@@ -421,6 +458,8 @@ test "ordinary: a note does nothing when the file is exactly full" {
             if waited(log, 8) != "8" || (try log.note()).is_err() { fail broken("no note") }
             app_root(a, m)?
         }?
+        // The switch flushed the block with the record in it, after the first note.
+        assert read_block(Drive.bytes(0, false).view_of()[0..BLOCK]) is .Whole { header } && header.previous_blocks == 2 && header.base == 1
         // The new root is safe, so there's something to say, and nowhere to say it.
         assert log.used() == 8 * BLOCK
         Drive.set_faults(Faults {})

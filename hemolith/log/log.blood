@@ -74,7 +74,7 @@ priv struct State {
     priv next_block: u64,
     priv safe_blocks: u64,
     priv root: u64,
-    /// The newest record and root that some block already says are safe.
+    /// The newest record and root that a note has said are safe.
     priv said: u64,
     priv said_root: u64,
     priv switching: bool,
@@ -130,7 +130,7 @@ priv enum Step {
     Grow { generation: u64, size: u64, want: u64 },
 }
 
-priv fn new_gate(closed: bool) -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(if closed { 1 } else { 0 })) }
+priv fn new_gate() -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(1)) }
 
 priv fn open_gate(move g: std.sync.Shared<std.sync.Latch>) {
     g.with { l => l.count_down() }
@@ -189,7 +189,7 @@ priv fn size_of(s: State) -> u64 { if s.generation % 2 == 0 { s.size0 } else { s
 priv fn begin(mut s: State) {
     s.busy = true
     s.led = false
-    let next = std.mem.replace(mut s.next, new_gate(true))
+    let next = std.mem.replace(mut s.next, new_gate())
     std.sync.Shared.release(std.mem.replace(mut s.now, move next))
 }
 
@@ -205,25 +205,20 @@ priv fn line_up(mut s: State) -> Step {
 priv fn pass_on(log: Log) {
     let gate = log.state.with { mut s =>
         if s.busy { Option<std.sync.Shared<std.sync.Latch>>.None }
-        else { Option<std.sync.Shared<std.sync.Latch>>.Some(std.mem.replace(mut s.next, new_gate(true))) }
+        else { Option<std.sync.Shared<std.sync.Latch>>.Some(std.mem.replace(mut s.next, new_gate())) }
     }
     if move gate is .Some(g) { open_gate(move g) }
 }
 
 /// The header for the next block, which also says what's safe so far.
-priv fn next_header(mut s: State, kind: Kind) -> Header {
-    s.said = s.safe
-    s.said_root = s.root
+priv fn next_header(s: State, kind: Kind) -> Header {
     Header { kind, used: 0, generation: s.generation, index: s.next_block, safe_blocks: s.safe_blocks, previous_blocks: s.previous_blocks, base: s.base, root: s.root }
 }
 
 /// Takes the turn, with everything that's pending as its batch.
 priv fn begin_flush(mut s: State) -> Turn {
     begin(mut s)
-    let (said, said_root) = (s.said, s.said_root)
-    let header = next_header(mut s, .Records)
-    // A switch with nothing pending writes no block, so nothing has been said.
-    if s.pending.is_empty() { s.said = said; s.said_root = said_root }
+    let header = next_header(s, .Records)
     s.next_block += blocks_for(s.pending.len())
     s.taken = s.last
     Turn { header, records: std.mem.take(mut s.pending), last: s.last, switched: false }
@@ -365,11 +360,13 @@ pub fn Log.note(log: Log) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn say_it(mut s: State) -> Step {
-    // After this has written its note, there's nothing new to say.
+    // Once this has written a note, there's nothing new to say until another flush or another root.
     let nothing_new = s.said == s.safe && s.said_root == s.root
     if s.busy || !s.pending.is_empty() || nothing_new || s.next_block >= size_of(s) { return .Done { number: 0 } }
     begin(mut s)
-    let header = next_header(mut s, .Note)
+    let header = next_header(s, .Note)
+    s.said = s.safe
+    s.said_root = s.root
     // `safe_blocks` doesn't count it until a flush covers it.
     s.next_block += 1
     .Write { turn: Turn { header, records: std.bytes.Bytes.new(), last: s.safe, switched: false } }
@@ -414,7 +411,8 @@ pub fn Log.finish(log: Log, move switched: Switch, make_safe: Mark -> () from { 
     if is_stopped(log) { fail Error.Stopped }
     make_or_stop(log, mark, make_safe)?
     let stopped = log.state.with { mut s =>
-        if !s.stopped { s.root = mark.generation; s.switching = false }
+        s.root = mark.generation
+        s.switching = false
         s.stopped
     }
     if stopped { fail Error.Stopped }

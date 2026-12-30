@@ -282,3 +282,22 @@ test "errors: only a full disk or a quota counts as full" {
     for code in 0i32..200 { assert is_full(std.sys.io(.Other { code }, "write")) == (code == std.os.ENOSPC || code == EDQUOT) }
     assert !is_full(std.sys.io(.UnexpectedEof, "write"))
 }
+
+test "errors: a flush that fails during a switch is heard, whether or not the new root is safe" {
+    for safe in [true, false] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            let heard = try { log.finish(log.switch()?) { m =>
+                Drive.set_faults(Faults { flush: 1 })
+                if waited(log, log.append(0, "x") ?? 0) != "log_stopped" { fail broken("no flush") }
+                Drive.set_faults(Faults {})
+                if safe { app_root(a, m)? } else { fail broken("no root") }
+            }?; "finished" } catch { std.sys.IoError { .. } => "no root", e => e.code() }
+            assert heard == (if safe { "log_stopped" } else { "no root" })
+            // The flush is why it stopped, whatever went wrong after that.
+            assert log.why_stopped().is_some()
+        }
+    }
+}

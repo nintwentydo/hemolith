@@ -33,7 +33,7 @@ priv fn in_line(log: Log) -> std.sync.Shared<std.sync.Latch> { gate_of(log.state
 
 /// The gate a step says to wait at, or a closed one if it says anything else.
 priv fn gate_of(move step: Step) -> std.sync.Shared<std.sync.Latch> {
-    match move step { .Wait { gate, .. } => gate, .Done { .. } | .Refuse { .. } | .Write { .. } | .Grow { .. } => new_gate(true) }
+    match move step { .Wait { gate, .. } => gate, .Done { .. } | .Refuse { .. } | .Write { .. } | .Grow { .. } => new_gate() }
 }
 
 /// What the callers saw between them.
@@ -202,8 +202,10 @@ test "threads: whoever is first in line is woken by this turn, and the rest by t
             let _ = log.append(0, "during the first turn")?
             let leader = in_line(log)
             let behind = in_line(log)
+            // Callers who don't have to wait don't wake anybody.
+            let _ = log.append(0, "during the first turn too") ?? 0
             // This record is in the batch, so whoever waits for it mustn't wait for the turn after.
-            let covered = gate_of(log.state.with { mut s => wait_for(mut s, n * 3 + 1) })
+            let covered = gate_of(log.state.with { mut s => wait_for(mut s, n * 4 + 1) })
             let early = (is_open(leader), is_open(behind), is_open(covered))
             run_turn(log, move turn)
             let first_turn = (is_open(leader), is_open(behind), is_open(covered))
@@ -220,10 +222,30 @@ test "threads: whoever is first in line is woken by this turn, and the rest by t
             std.sync.Shared.release(move covered)
             assert early == (false, false, false)
             assert first_turn == (true, false, true)
-            assert safe == n * 3 + 1
+            assert safe == n * 4 + 1
             assert second_turn == (true, true)
         }
-        assert waited(log, 12) == "12"
+        assert waited(log, 16) == "16"
+    }
+}
+
+test "threads: a caller who needs no turn only wakes the others if nobody has one" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        let _ = log.append(0, "first")?
+        let turn = log.state.with { mut s => begin_flush(mut s) }
+        let leader = in_line(log)
+        let behind = in_line(log)
+        pass_on(log)
+        let during = is_open(behind)
+        run_turn(log, move turn)
+        pass_on(log)
+        let after = is_open(behind)
+        std.sync.Shared.release(move leader)
+        std.sync.Shared.release(move behind)
+        assert !during && after
     }
 }
 

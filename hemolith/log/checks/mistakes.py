@@ -81,12 +81,11 @@ MISTAKES = [
     # Blocks.
     ('a note goes into the last block of records', 'power', [
         (LOG, WRITE, 'if note && t.header.index > 0 { ' + rewrite_block_before('t.header.index') + ' } else ' + WRITE),
-        (LOG, "            // `safe_blocks` doesn't count it until a flush covers it.\n            s.next_block += 1\n", '')]),
+        (LOG, "    // `safe_blocks` doesn't count it until a flush covers it.\n    s.next_block += 1\n", '')]),
     ('a flush rewrites the block before it', 'power', [(LOG, WRITE, WRITE + '\n        if !note && !t.records.is_empty() && t.header.index > 0 { ' + rewrite_block_before('t.header.index - 1') + ' }')]),
     ("counts a note as flushed", 'power', [(LOG, '        if !note {\n', '        if true {\n')]),
     ('writes a note while records are pending', 'ordinary', [(LOG, ' || !s.pending.is_empty() || nothing_new', ' || nothing_new')]),
-    ("writes a note without taking its turn", 'threads', [(LOG, '    begin(mut s)\n    let header = next_header(mut s, .Note)\n', '    let header = next_header(mut s, .Note)\n')]),
-    ('forgets a new root after a switch with nothing to write', 'ordinary', [(LOG, 'if s.pending.is_empty() { s.said = said; s.said_root = said_root }', 'if s.pending.is_empty() { s.said = said }')]),
+    ("writes a note without taking its turn", 'threads', [(LOG, '    begin(mut s)\n    let header = next_header(s, .Note)\n', '    let header = next_header(s, .Note)\n')]),
     ('writes a note past the end of the file', 'ordinary', [(LOG, ' || s.next_block >= size_of(s)', '')]),
     ("says none of the file is used", 'ordinary', [(LOG, '(s.next_block + blocks_for(s.pending.len())) * BLOCK }', '0u64 }')]),
 
