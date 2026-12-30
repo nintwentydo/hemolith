@@ -4,7 +4,7 @@ import unittest
 
 from conformance.reader import known_readings
 from conformance.reference.serve import Server
-from conformance.tests.test_language import ANA, BO, CY, SHOP, Case, row_id
+from conformance.tests.test_language import ANA, BO, CY, Case, row_id
 
 LEFT = "create table A (n int);\n"
 
@@ -130,7 +130,10 @@ class Readings(Case):
         self.gives("select name, list(name from friends order by name) as f from Person order by name",
                    [["p", ["q", "r"]], ["q", ["p", "s"]], ["r", ["p"]], ["s", ["q"]], ["t", ["t"]]])
         # Once per link, so two links to one person give that person twice.
-        self.table(None, SHOP.replace("unique (a, b),\n", ""))
+        self.works("create table Met (a references Person, b references Person, between a and b inverse met)")
+        self.works("insert into Met set a = one(Person where name = 'p'), b = one(Person where name = 'q'); "
+                   "insert into Met set a = one(Person where name = 'q'), b = one(Person where name = 'p')", 2)
+        self.gives("select list(name from met) as f from Person where name = 'p'", [[["q", "q"]]])
 
     def test_two_way_ends(self):
         self.refuses("unsupported", "select a.name from Knows", "select since from Knows where b = one(Person where name = 'p')",

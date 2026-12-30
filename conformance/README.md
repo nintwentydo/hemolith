@@ -37,17 +37,24 @@ There's no HTTP target yet. A small program between the two could do it without 
 
 - **`open`**: make a new database, send the `create table` text, then insert the rows. Pass values as parameters and set each `id`. Send every row in one request, so rows that point at each other can go in together.
 - **`ask`**: pass the text and parameters straight through.
-- **`dump`**: select every field of every table, in the format's own forms. A two-way link needs `paths(Knows, 1)` to read its ends, and a reference to several tables has to be matched against each table, because neither can be read directly.
+- **`dump`**: select every field of every table, in the format's own forms. Two things can't be read directly. For a reference to several tables, look for the row in each table. For a two-way link, `paths(Knows, 1)` gives both ends in both orders, so nothing can say which end was saved as `a`. An HTTP target has to compare those as a pair.
 
 ## Adding a question
 
-Put it in a file in `questions/`. Its rows can go in the question, or in `data/` to share them.
+Put it in a file in `questions/`. To share tables and rows between questions, put them in `data/` and name them with `data:`.
 
 ```text
 === Parcels with nothing scanned
-why: Parcel 2 has no scans. Parcels 1 and 3 have one each.
-data: parcels
-reading: own-names-first
+why: Parcel 1 has a scan and parcel 2 has none.
+--- schema
+create table Parcel (number int unique);
+create table Scan (parcel references Parcel inverse scans, place text)
+--- rows
+table Parcel number
+p1 [1]
+p2 [2]
+table Scan parcel place
+s1 ["@p1", "Perth"]
 --- ask
 select number from Parcel where not exists(scans) order by number
 --- answer
@@ -56,7 +63,7 @@ select number from Parcel where not exists(scans) order by number
 ```
 
 - **Work the answer out yourself.** Write how in `why:`. Don't paste what a program printed, even this one.
-- Name anything from [readings.md](readings.md) that the answer depends on.
+- If the answer depends on something in [readings.md](readings.md), name it, as in `reading: own-names-first`.
 - Add `--- sql` if SQL can answer the same question. Then `check_sql.py` checks your answer too.
 - After a change, `--- after` lists every row that's different. The runner fails if anything else moved.
 

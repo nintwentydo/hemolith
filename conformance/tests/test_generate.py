@@ -98,14 +98,15 @@ class Translating(unittest.TestCase):
 
 
 class Making(unittest.TestCase):
-    def setUp(self):
-        self.cases = []
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = []
         for seed in (1, 2, 3, 4, 5):
             maker = Maker(seed)
             for n in range(120):
                 if n % 8 == 0:
                     tables, rows = maker.data()
-                self.cases.append(Case(tables, rows, maker.request(), maker.params))
+                cls.cases.append(Case(tables, rows, maker.request(), maker.params))
 
     def test_a_seed_gives_the_same_cases(self):
         again = Maker(1)

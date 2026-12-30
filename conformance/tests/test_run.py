@@ -1,6 +1,7 @@
 """The runner has to fail when a program is wrong. Each lie in liar.py is one way to be wrong."""
 import contextlib
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -121,6 +122,17 @@ class Filters(unittest.TestCase):
             codes.write_text('{"syntax": "check_failed"}')
             code, out = liar("wrong-code", "--only", "A negative cost", "--codes", str(codes))
         self.assertEqual(code, 0, out)
+
+
+class Readme(unittest.TestCase):
+    def test_its_example_passes(self):
+        example = re.search(r"```text\n(.*?)```", (HERE.parent / "README.md").read_text(), re.S)[1]
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "questions").mkdir()
+            Path(folder, "questions", "readme.txt").write_text(example)
+            code, said = runner(folder=folder)
+        self.assertEqual(code, 0, said)
+        self.assertIn("1 passed", said)
 
 
 if __name__ == "__main__":
