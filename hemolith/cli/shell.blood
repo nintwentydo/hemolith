@@ -7,7 +7,7 @@ priv const HELP: str = "End a request with ; at the end of a line. It can take s
 priv struct Unsettled { priv query: str, priv id: std.Uuid }
 
 priv fn run_shell(o: ShellOptions) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Usage } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Usage } {
     let limit = read_time_limit(o.connection)?
     let db = connect(o.connection)?
     defer hemolith.client.Client.close(move db)
@@ -30,7 +30,7 @@ priv fn run_shell(o: ShellOptions) -> u8
             if word == "again" {
                 let .Some(u) = unsettled else { say("Every write so far has a clear ending, so there's nothing to ask about."); continue }
                 let ask = hemolith.client.Ask { query: u.query.clone(), write_id: .Some(u.id), time_limit_ms: .Some(limit) }
-                let code = send_typed(db, ask, o.connection.format, mut unsettled)
+                let code = send_typed(db, ask, o.connection, mut unsettled)
                 worst = worse(worst, code)
                 continue
             }
@@ -45,7 +45,7 @@ priv fn run_shell(o: ShellOptions) -> u8
         request.push(line)
         // Only a line with a `;` in it can be the last one.
         if !line.contains(";") || !(hemolith.client.progress(request) is .Ended) { continue }
-        let code = send_typed(db, hemolith.client.Ask { query: request, time_limit_ms: .Some(limit) }, o.connection.format, mut unsettled)
+        let code = send_typed(db, hemolith.client.Ask { query: request, time_limit_ms: .Some(limit) }, o.connection, mut unsettled)
         worst = worse(worst, code)
         request = ""
     }
@@ -58,12 +58,12 @@ priv fn run_shell(o: ShellOptions) -> u8
 }
 
 /// Sends a request. If nobody knows how it ended, `again` can ask.
-priv fn send_typed(db: hemolith.client.Client, ask: hemolith.client.Ask, format: Format, mut unsettled: Option<Unsettled>) -> u8
-    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+priv fn send_typed(db: hemolith.client.Client, ask: hemolith.client.Ask, o: Connection, mut unsettled: Option<Unsettled>) -> u8
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } {
     let query = ask.query.clone()
     let was_again = ask.write_id.is_some()
     let lost: Option<std.Uuid> = .None
-    let code = send(db, ask, false, format, .Shell, mut lost)
+    let code = send(db, ask, false, o, .Shell, mut lost)
     if lost is .Some(id) { unsettled = .Some(Unsettled { query, id }) } else if was_again { unsettled = .None }
     code
 }

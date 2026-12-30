@@ -32,7 +32,8 @@ priv fn add_how_to_ask(mut lines: Vec<str>, e: hemolith.client.Error, source: So
         return
     }
     lines.push("Write ID: ${id.text()}")
-    if e.can_ask_again() { lines.push("To find out, type again on a line of its own.") }
+    if !e.can_ask_again() { return }
+    lines.push(if source is .Shell { "To find out, type again on a line of its own." } else { "To find out, run exactly the same command again." })
 }
 
 priv fn rows(n: u64) -> str { if n == 1 { "1 row" } else { "$n rows" } }

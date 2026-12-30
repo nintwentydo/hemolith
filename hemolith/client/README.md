@@ -163,15 +163,16 @@ if ended is .Err(e) {
 Nothing changed: refused
 ```
 
-**After `.Unknown`, send exactly the same write again with the same ID** to find out, within a day. If `e.can_ask_again()` is false, that won't help, so look at the data. To be able to ask even if your program stops halfway, make the ID yourself and save it first:
+**After `.Unknown`, send exactly the same write again with the same ID** to find out, within a day. If `e.can_ask_again()` is false, that won't help, so look at the data. To be able to ask even if your program stops halfway, make the ID yourself and save it first. `write_id_is_new` says that it has never been sent, so a server that can't be reached means `.NoAnswer`. **Leave it out when you send the write again**, or a write that happened can look as if it didn't:
 
 ```blood
 let id = std.Uuid.v7() catch { _ => return }
 // Save the ID beside the work it belongs to. Then:
-let ask = hemolith.client.Ask { query: "change 1", write_id: .Some(id) }
+let ask = hemolith.client.Ask { query: "change 1", write_id: .Some(id), write_id_is_new: true }
 let ended = try db.write(ask)
 if ended is .Err(e) && e.can_ask_again() {
     // Later on, and as often as you like:
+    ask.write_id_is_new = false
     let done = db.write(ask)?
     print("It happened, once. ${done.answer.changed} changed.")
 }

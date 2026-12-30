@@ -164,7 +164,7 @@ MISTAKES = [
     ("not knowing looks like a refusal", C + "messages.blood",
      ".Unknown => UNKNOWN }", ".Unknown => REFUSED }", tool("a lost write can be asked about")),
     ("an answer to a write that can't be written out is no trouble", C + "run.blood",
-     "return WORKED_UNSEEN", "return WORKED", tool("an answer that cannot be written")),
+     "    Ended { code: WORKED_UNSEEN, lost: .None }\n}", "    Ended { code: WORKED, lost: .None }\n}", tool("an answer that cannot be written")),
     ("an answer to a read that can't be written out is no trouble", C + "run.blood",
      "so don't use it.\")\n    NO_ANSWER", "so don't use it.\")\n    WORKED", tool("an answer that cannot be written")),
     ("a reader that's gone ends the program after a write", C + "print.blood",
@@ -234,6 +234,29 @@ MISTAKES = [
      "        worst = worse(worst, code)\n        request = \"\"", "        worst = code\n        request = \"\"", tool("the shell from a pipe")),
     ("a request with no end isn't mentioned", C + "shell.blood",
      "so it wasn't sent.\")\n        worst = worse(worst, WRONG_USAGE)", "so it wasn't sent.\")", tool("the shell from a pipe")),
+    # --- Ctrl-C while a write is on its way
+    ("a stopped write shows another ID", C + "stop.blood",
+     "    if ask.write_id is .Some(id) {\n", "    if ask.write_id is .Some(real) {\n        let id = std.Uuid { hi: real.hi, lo: real.lo ^ 1 }\n", tool("a stopped write is never lost")),
+    ("a stopped write says that nothing changed", C + "stop.blood",
+     "This write may or may not have happened.\", \"Code", "Nothing changed.\", \"Code", tool("a stopped write is never lost")),
+    ("the mark on a new ID is ignored", L + "client.blood",
+     "if ask.write_id_is_new { .None } else { ask.write_id }", "ask.write_id", tool("each ending has its code")),
+    ("an ID counts as new unless something says that it isn't", L + "client.blood",
+     "pub write_id_is_new: bool = false,", "pub write_id_is_new: bool = true,", reply("a bad login for an earlier write")),
+    ("an ID from --write-id counts as new", C + "run.blood",
+     "let named = ask.clone()\n", "let named = ask.clone()\n        named.write_id_is_new = true\n", tool("each ending has its code")),
+    ("reads are watched too", C + "run.blood",
+     "    let p = new_printer(o.format, false, source)\n",
+     "    let watching = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { _ => return NO_ANSWER }\n"
+     "    defer { std.sys.Signals.close(move watching) ?? () }\n    let p = new_printer(o.format, false, source)\n", tool("ctrl c anywhere else")),
+    ("a stopped write waits for the server", C + "stop.blood",
+     "std.sys.Process.exit(say_stopped(ask, o, source))", "let _ = say_stopped(ask, o, source)", tool("a stopped write ends at once")),
+    ("an answer that came isn't taken into account", C + "run.blood",
+     "if !moves(at, SENDING, HAPPENED) {", "if false {", tool("a write with an answer")),
+    ("a stopped shell's command loses its backslashes", C + "stop.blood",
+     "if c == 0x5c { out.push(\"\\\\\\\\\") }", "if c == 0x5c { out.push(\"\\\\\") }", tool("a stopped shell gives the whole command")),
+    ("a stopped shell's command leaves out the database", C + "stop.blood",
+     "    if o.database is .Some(name) { command.push(\" --database ${quoted(name)}\") }\n", "", tool("a stopped shell gives the whole command")),
 ]
 
 

@@ -14,13 +14,16 @@ import io
 import json
 import os
 import pty
+import random
 import re
 import select
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unicodedata
@@ -85,7 +88,7 @@ class Terminal:
 
     def __init__(self, bench, *args, port=None, env=None, cwd=None):
         self.master, slave = pty.openpty()
-        self.process = subprocess.Popen([bench.tool, *args], env={**bench.env(port), **(env or {})}, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, cwd=cwd)
+        self.process = subprocess.Popen(["setsid", "--ctty", bench.tool, *args], env={**bench.env(port), **(env or {})}, stdin=slave, stdout=slave, stderr=slave, cwd=cwd)
         os.close(slave)
         self.shown, self.closed = "", False
 
@@ -110,6 +113,9 @@ class Terminal:
         before, self.shown = self.shown.split(words, 1)
         return before
 
+    def hides_typing(self):
+        return not termios.tcgetattr(self.master)[3] & termios.ECHO
+
     def type(self, text):
         os.write(self.master, text.encode())
 
@@ -124,6 +130,11 @@ class Terminal:
         self.process.wait(20)
         os.close(self.master)
         return self.process.returncode, self.shown
+
+
+def new_id():
+    """A write ID, which is a version 7 UUID."""
+    return str(uuid.UUID(int=time.time_ns() // 1_000_000 << 80 | 7 << 76 | 2 << 62 | random.getrandbits(62)))
 
 
 def ends(got, code, *words):
@@ -312,6 +323,9 @@ def each_ending_has_its_code(b):
         port = s.getsockname()[1]
     for query in ("select rows 1", "add 1"):
         ends(b.run("run", query, port=port), 3, "No answer. Nothing changed.", "Code: no_connection", "Check that the server is running")
+    # An earlier copy may have gone with this ID, so here nobody knows.
+    got = ends(b.run("run", "add 1", "--write-id", new_id(), port=port), 4, "may or may not have happened", "run exactly the same command again")
+    assert "Nothing changed" not in got[2] and "add: " not in got[2], got[2]
     assert b.run("run", "change 1")[1] == "1 row changed.\n" and b.run("run", "change 0")[1] == "0 rows changed.\n"
     code, out, said = b.run("run", "change 3", "--format", "csv")
     assert (code, out) == (0, "") and "3 rows changed." in said
@@ -382,6 +396,240 @@ def an_answer_that_cannot_be_written(b):
     ends(b.run("shell", stdin=b"select 1;\n", stdout=closed, port=server.port), 3, "couldn't be written out")
     os.close(closed)
     assert int(b.server.client().value("total")) == before + 4 * 4096
+
+
+# --- Ctrl-C ---------------------------------------------------------------------------------------------
+
+
+class Relay:
+    """Passes one write on to a server, slowly, and says how far it has got."""
+
+    def __init__(self, port, drops):
+        self.port_after, self.drops, self.slow, self.stopped = port, drops, True, False
+        self.reached = {name: threading.Event() for name in ("connected", "asked", "answered")}
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
+
+    def serve(self, near):
+        with near, socket.create_connection(("127.0.0.1", self.port_after)) as far:
+            self.reached["connected"].set()
+            threading.Thread(target=self.carry, args=(far, near, "answered"), daemon=True).start()
+            self.carry(near, far, "asked")
+
+    def carry(self, one, other, name):
+        """Whatever has come goes on, even if the tool has gone. That's what a network does."""
+        try:
+            while got := one.recv(65536):
+                self.reached[name].set()
+                if self.slow:
+                    time.sleep(0.03)
+                    if self.drops and self.stopped and name == "asked":
+                        other.close()
+                        return
+                    for piece in (got[:len(got) // 2], got[len(got) // 2:]):
+                        other.sendall(piece)
+                        time.sleep(0.01)
+                else:
+                    other.sendall(got)
+            other.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def as_told(b, said, folder=None):
+    """Runs the command that a stopped shell gave, word for word, and with none of the settings that the shell had."""
+    command = re.search(r"\nTo find out, run this:\n(hemolith-cli run .*)\n", said)
+    assert command, f"it didn't give a command: {said!r}"
+    return in_bash(b, command[1])
+
+
+def in_bash(b, command):
+    links = b.folder / "bin"
+    links.mkdir(exist_ok=True)
+    if not (links / "hemolith-cli").exists():
+        try:
+            (links / "hemolith-cli").symlink_to(b.tool)
+        except FileExistsError:
+            pass
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HEMOLITH")}
+    done = subprocess.run(["bash", "-c", command], env={**env, "PATH": f"{links}:{env['PATH']}"}, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    return done.returncode, done.stdout.decode(), done.stderr.decode()
+
+
+@check
+def a_stopped_write_is_never_lost(b):
+    """Stops 252 writes at random moments, does what the tool says, and counts how often each one happened."""
+    chance, each, seen = random.Random(15), 14, []
+
+    def stop_one(job):
+        k, stage, after, signalled, in_shell = job
+        relay = Relay(server.port, drops=k % 2 == 0)
+        env = {**b.env(relay.port)}
+        login = ["--password-file", file]
+        ask = ["shell", *login] if in_shell else ["run", *login, f"add {4 ** k}"]
+        p = subprocess.Popen([b.tool, *ask], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if in_shell:
+            p.stdin.write(b"add %d ;\n" % 4 ** k)
+            p.stdin.flush()
+        if stage != "started":
+            assert relay.reached[stage].wait(20), f"it never got as far as {stage}"
+        time.sleep(after)
+        relay.stopped = True
+        p.send_signal(signalled)
+        got_to = [name for name, at in relay.reached.items() if at.is_set()]
+        out, said = (x.decode() for x in p.communicate(timeout=20))
+        relay.slow, code = False, p.returncode
+        try:
+            if code == -signalled:
+                # It ended before it was watching, or in the shell after the answer. The words tell which.
+                assert said == "", said
+                if in_shell and re.search("rows? changed", out):
+                    return "told", got_to
+                again = b.run("run", f"add {4 ** k}", port=server.port, password=False, env={"HEMOLITH_PASSWORD": server.passwords["ann"]})
+                kind = "never sent"
+            elif code == 4:
+                assert "may or may not have happened" in said and "Nothing changed" not in said, said
+                if in_shell:
+                    again = as_told(b, said)
+                else:
+                    more = re.search(r"\nTo find out, run the same command again and add: (--write-id \S+)\n", said)
+                    assert more, said
+                    done = subprocess.run([b.tool, *ask, *more[1].split()], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    again = done.returncode, done.stdout, done.stderr
+                kind = "stopped"
+            else:
+                assert code == 0 and re.search("rows? changed", out) or code == 5 and "The write happened, once." in said, (code, out, said)
+                return "told", got_to
+            ends(again, 0)
+            return kind, got_to
+        finally:
+            relay.listener.close()
+
+    with client.Server(b.server.program) as server, ThreadPoolExecutor(each) as pool:
+        file, before = b.write("its password", server.passwords["ann"] + "\n"), 0
+        for turn in range(18):
+            jobs = [(k, ("started", "connected", "asked", "answered")[(k + turn) % 4], chance.uniform(0, 0.03), chance.choice((signal.SIGINT, signal.SIGTERM)), (k * 5 + turn) % 3 == 0)
+                    for k in range(each)]
+            seen += pool.map(stop_one, jobs)
+            total = int(server.client().value("total"))
+            times = [(total - before) // 4 ** k % 4 for k in range(each)]
+            assert times == [1] * each and total - before < 4 ** each, f"these happened this many times: {dict(zip(range(each), times))}, after {list(zip(jobs, seen[-each:]))}"
+            before = total
+    # Enough of them have to have been stopped at each point, or this shows nothing.
+    stopped = [len(got_to) for kind, got_to in seen if kind == "stopped"]
+    assert len(seen) == 252 and all(stopped.count(n) >= 10 for n in (1, 2, 3)), f"stopped after this many steps: {sorted(stopped)}"
+
+
+@check
+def a_stopped_write_ends_at_once(b):
+    given = new_id()
+    for signalled, more, words in ((signal.SIGINT, [], "run the same command again and add: --write-id ID"), (signal.SIGTERM, ["--structure"], "run the same command again and add: --write-id ID"),
+                                   (signal.SIGINT, ["--write-id", given], "run exactly the same command again.")):
+        server = hostile.Server(hostile.silent)
+        p = subprocess.Popen([b.tool, "run", "add 1", "--password-file", b.other, *more], env=b.env(server.port), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_until(lambda: server.seen)
+        began = time.monotonic()
+        p.send_signal(signalled)
+        out, said = p.communicate(timeout=20)
+        # The server says nothing for 30 seconds.
+        assert time.monotonic() - began < 10, "it waited for the server"
+        sent = json.loads(server.seen[0][4])["write_id"]
+        assert not more[1:] or sent == given
+        assert (p.returncode, out, said.decode()) == (4, b"", "hemolith-cli: Stopped. This write may or may not have happened.\n"
+                                                     f"Code: stopped\nWrite ID: {sent}\nTo find out, {words.replace('ID', sent)}\n"), said
+
+
+def wait_until(ready, seconds=20):
+    until = time.monotonic() + seconds
+    while not ready():
+        assert time.monotonic() < until, "it never happened"
+        time.sleep(0.005)
+
+
+@check
+def a_write_with_an_answer_is_known_to_have_happened(b):
+    """Its answer doesn't fit in the pipe, and nobody reads that, so the tool is stopped while it writes."""
+    rows = b",".join(b'["%d","%s"]' % (i, b"x" * 1000) for i in range(1000))
+    server = hostile.Server(hostile.reply(hostile.COLUMNS + rows + b'],"changed":1,"complete":true}'))
+    for ask, stdin in ((["run", "add 1", "--format", "csv"], b""), (["shell", "--format", "csv"], b"add 1;\n")):
+        p = subprocess.Popen([b.tool, *ask, "--password-file", b.other], env=b.env(server.port), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdin.write(stdin)
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 20)[0]
+        p.send_signal(signal.SIGINT)
+        assert p.wait(20) == 5
+        said = p.stderr.read().decode()
+        assert "The write happened, once." in said and "Don't send it again" in said and "--write-id" not in said, said
+
+
+@check
+def ctrl_c_anywhere_else_is_as_it_was(b):
+    quiet = hostile.Server(hostile.silent)
+    for signalled in (signal.SIGINT, signal.SIGTERM):
+        quiet.seen.clear()
+        p = subprocess.Popen([b.tool, "run", "select 1", "--password-file", b.other], env=b.env(quiet.port), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_until(lambda: quiet.seen)
+        p.send_signal(signalled)
+        assert (*p.communicate(timeout=20), p.returncode) == (b"", b"", -signalled)
+    # At the password prompt. The terminal shows typing again after it.
+    t = Terminal(b, "run", "add 1")
+    t.wait_for("Password for ann: ")
+    wait_until(t.hides_typing)
+    t.type("\x03")
+    t.process.wait(20)
+    assert not t.hides_typing(), "the terminal still hides typing"
+    assert "No password was typed" in t.end()[1] and t.process.returncode == 2
+    # At the shell's prompt, before and after a write, and in the middle of a request. Then during a read.
+    for typed in ((), ("change 1 ;\n",), ("change 1 ;\n", "select\n"), ("change 1 ;\n", "select wait 20000 ;\n")):
+        t = Terminal(b, "shell", "--password-file", b.file)
+        t.wait_for("shop> ")
+        for line in typed:
+            t.type(line)
+            t.wait_for("20000 ;" if "wait" in line else "shop-> " if line == "select\n" else "shop> ")
+        if typed and "wait" in typed[-1]:
+            time.sleep(0.2)
+        t.type("\x03")
+        code, shown = t.end()
+        assert code == -signal.SIGINT and "Stopped" not in shown, (code, shown)
+
+
+@check
+def a_stopped_shell_gives_the_whole_command(b):
+    """The command has to send exactly the same request, whatever is in it."""
+    long = "add '" + "x" * 120_000 + "';"
+    texts = ["add 1;", "add 'it''s' $HOME `id` \\ \\n \"!!\" *;", "add 'two\n lines;\n\n' ;", "add -- a note\n1;", "add 'é日本👩‍👩‍👧 \u202e\x1b[2J\x9b\x7f\t\\'  ;", f"add '{EVERY_UNSAFE[1:]}' ;", "add '\0';", long]
+
+    def one(text):
+        server = hostile.Server(hostile.silent, hostile.reply(hostile.DONE))
+        p = subprocess.Popen([b.tool, "shell", "--password-file", b.other, "--time-limit", "77", "--format", "json", "--database", "it's a shop"],
+                             env=b.env(server.port), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdin.write(text.encode() + b"\n")
+        p.stdin.flush()
+        wait_until(lambda: server.seen or p.poll() is not None)
+        p.send_signal(signal.SIGINT)
+        said = p.communicate(timeout=20)[1].decode()
+        assert p.returncode == 4 and not UNSAFE.search(said), said[:2000]
+        if "--file PATH" in said:
+            assert text is long or "\0" in text, f"it could have shown {text!r}"
+            command = re.search(r"Then run this:\n(hemolith-cli run .*) PATH\n", said)[1]
+            path = b.write(f"request {len(text)}", json.loads(server.seen[0][4])["query"])
+            ends(in_bash(b, f"{command} {shlex.quote(path)}"), 0)
+        else:
+            ends(as_told(b, said), 0)
+        first, second = (json.loads(s[4]) for s in server.seen)
+        assert first == second and first["query"].startswith(text[:-1]), f"it sent {second} and not {first}"
+
+    for text in texts:
+        one(text)
 
 
 # --- The password ---------------------------------------------------------------------------------------

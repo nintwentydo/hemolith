@@ -40,6 +40,10 @@ pub struct Ask {
     /// Only for sending a write again that ended in [[Ending.Unknown]]. Leave it out for a new write, and it
     /// gets an ID of its own.
     pub write_id: Option<std.Uuid> = .None,
+    /// Whether `write_id` is one that you've just made, and **that has never been sent**. Set it to know the ID
+    /// before the write ends. Then a server that can't be reached means that nothing happened. If it's wrong, a
+    /// write that happened before can look as if it didn't, so leave it out when you send one again.
+    pub write_id_is_new: bool = false,
     /// How long the server may work on it, instead of the time in the settings.
     pub time_limit_ms: Option<u64> = .None,
     /// More rows than this is an error.
@@ -210,11 +214,14 @@ priv fn prepare(c: Client, ask: Ask, path: str, write_id: Option<std.Uuid>) -> W
         // that changes anything can go as one.
         read_only: write_id.is_none(),
     }
-    hemolith.wire.push_request(mut body, request) catch { e => fail not_sent(e, ask.write_id) }
+    hemolith.wire.push_request(mut body, request) catch { e => fail not_sent(e, sent_before(ask)) }
     let head = std.bytes.Bytes.with_capacity(512)
     head.push_str("POST $path HTTP/1.1\r\nHost: ${c.host}\r\nAuthorization: ${c.login}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nHemolith-Request: ")
-    Work { head, body, write_id, id_was_given: ask.write_id.is_some(), reply_ms: std.num.min(limit, LONGEST_MS) + c.settings.extra_wait_ms }
+    Work { head, body, write_id, id_was_given: sent_before(ask).is_some(), reply_ms: std.num.min(limit, LONGEST_MS) + c.settings.extra_wait_ms }
 }
+
+/// The ID in an ask, if an earlier copy of the write might have gone with it.
+priv fn sent_before(ask: Ask) -> Option<std.Uuid> { if ask.write_id_is_new { .None } else { ask.write_id } }
 
 /// The library couldn't write the request, so nothing was sent. If the app gave the ID of an earlier write,
 /// that one still may have happened.

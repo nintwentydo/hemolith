@@ -132,7 +132,9 @@ It tries again by itself for up to a minute, and a write still only happens once
 
 The request has to be exactly the same, down to the last space. If it says `write_id_too_old` or `write_id_reused`, asking again won't help, so look at the data.
 
-Pressing Ctrl-C while a write is on its way leaves you without its ID. If that would matter, make a version 7 UUID yourself, and give it with `--write-id` the first time.
+**Ctrl-C while a write is on its way ends it at once, with 4 and the write's ID.** It doesn't wait for the server, so the write can still happen after that. Send it again in the same way to find out. If the answer had already come, it says that the write happened, and ends with 5. A program that tells it to end (SIGTERM) gets the same.
+
+Nothing can tell you the ID if the machine stops, or if something kills the tool outright (SIGKILL). If that would matter, make a version 7 UUID yourself, save it, and give it with `--write-id` the first time.
 
 ## The shell
 
@@ -148,6 +150,7 @@ Pressing Ctrl-C while a write is on its way leaves you without its ID. If that w
 - The prompt is `shop>` for a new request, `shop->` for more of one, and `shop'>` inside a quote.
 - An error doesn't end it.
 - **It never saves what you type.**
+- Ctrl-C ends it. If a write is on its way, it shows a whole command that sends exactly the same write again, with the same ID. The command has your request in it, and it's for bash, zsh or ksh.
 - If its input isn't a terminal, it shows no prompts, and ends with the most serious exit code of all its requests. For a script, `run` is better, because it stops where something goes wrong.
 
 ## Loading a structure
