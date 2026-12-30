@@ -112,6 +112,8 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         dec("123456789012345678901234567.89", [("float", "1.2345678901234568e26")])?,
         dec("12345678901234567890123456789", [("float", "1.2345678901234568e28")])?,
         row("not a number", .Float(0.0f64 / 0.0f64), []),
+        row("infinity", .Float(1.0f64 / 0.0f64), []),
+        row("-infinity", .Float(-1.0f64 / 0.0f64), []),
     ]
 }
 
@@ -218,19 +220,27 @@ test "a choice that's gone can't be a default, not even for a moment" {
     for i in 0..2 { assert applied.steps[i].table == applied.schema.tables[i].number && applied.steps[i].change == 2 && applied.steps[i].work is .CheckRows }
 }
 
-test "a saved default that's only a JSON null is refused" {
-    let fine = apply(Schema.new(), [one(.Json, hemolith.value.read_json("[null]")?)], 0)?.schema
-    assert why_not_loaded(fine)? == "loaded"
+/// Whether a saved schema loads when `x` has this default, and when older rows show it instead.
+priv fn loads_with(kind: NewType, v: hemolith.value.Value) -> (str, str) fails { Error } {
+    let s = apply(shop()?, [.AddField { table: "Warehouse", field: optional("x", kind.clone()) }], 0)?.schema
+    let at = s.tables[0].fields.len() - 1
+    s.tables[0].fields[at].default = .Some(.Value(v.clone()))
+    let as_default = why_not_loaded(s)?
+    s.tables[0].fields[at].default = .None
+    s.tables[0].fields[at].before = v.clone()
+    (as_default, why_not_loaded(s)?)
+}
+
+test "a saved default is refused if no change could have made it" {
+    assert loads_with(.Json, hemolith.value.read_json("[null]")?)? == ("loaded", "loaded")
     for text in ["null", " null\n"] {
-        let null = hemolith.value.read_json(text)?
-        let s = apply(Schema.new(), [one(.Json, hemolith.value.read_json("[null]")?)], 0)?.schema
-        s.tables[0].fields[0].default = .Some(.Value(null.clone()))
-        assert why_not_loaded(s)? == "default_not_allowed a"
-        // What older rows show can't be one either.
-        s.tables[0].fields[0].default = .None
-        s.tables[0].fields[0].before = null
-        assert why_not_loaded(s)? == "default_not_allowed a"
+        assert loads_with(.Json, hemolith.value.read_json(text)?)? == ("default_not_allowed x", "default_not_allowed x")
     }
+    assert loads_with(.Decimal(2), .Decimal(hemolith.value.read_decimal("12345678901234567890123456.78")?))? == ("loaded", "loaded")
+    assert loads_with(.Decimal(2), .Decimal(hemolith.value.read_decimal("123456789012345678901234567.89")?))? == ("bad_default x", "bad_default x")
+    // `Status` has had two choices, 0 and 1.
+    assert loads_with(.Enum("Status"), .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 1 }))? == ("loaded", "loaded")
+    assert loads_with(.Enum("Status"), .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 2 }))? == ("impossible a choice that isn't there", "impossible a choice that isn't there")
 }
 
 /// What a default turns into when the type of its field changes.
@@ -247,6 +257,8 @@ test "a default changes type the way the saved rows do, and not as if it was wri
     assert after_new_type(.Decimal(2), half, .Int)? == "refused: bad_default"
     assert after_new_type(.Decimal(2), half, .Decimal(1))? == "5.5"
     assert after_new_type(.Decimal(2), half, .Decimal(0))? == "refused: bad_default"
+    assert after_new_type(.Int, .Int(7), .Decimal(28))? == "7"
+    assert after_new_type(.Int, .Int(8), .Decimal(28))? == "refused: bad_default"
     // A saved int is refused if a float can't hold it, so its default is too.
     assert after_new_type(.Int, .Int(9007199254740992), .Float)? == "9007199254740992"
     assert after_new_type(.Int, .Int(9007199254740993), .Float)? == "refused: bad_default"
