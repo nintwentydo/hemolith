@@ -3,7 +3,7 @@ namespace hemolith.query
 /// Writes a request as query text. Reading it back gives an equal request.
 ///
 /// Keywords are in lower case, brackets are only where the meaning needs them, and each statement
-/// starts on a new line.
+/// starts on a new line. A column that's called by its own text keeps that text as it was.
 pub fn print(request: Request) -> str {
     let out = std.text.with_capacity(request.exprs.len() * 12 + 64)
     for i in 0..request.statements.len() {
@@ -87,8 +87,9 @@ priv fn put_select(mut out: str, r: Request, select: Select) {
     out.push(if select.distinct { "select distinct " } else { "select " })
     for i in 0..select.columns.len() {
         if i > 0 { out.push(", ") }
-        put_expr(mut out, r, select.columns[i].value, OR)
-        put_alias(mut out, select.columns[i].alias)
+        let column = select.columns[i]
+        if column.text is .Some(text) { out.push(text) } else { put_expr(mut out, r, column.value, OR) }
+        put_alias(mut out, column.alias)
     }
     out.push(" from ")
     put_source(mut out, select.from)
@@ -278,7 +279,8 @@ priv fn put_expr(mut out: str, r: Request, id: ExprId, min: u8) {
         },
         .CountAll => out.push("count(*)"),
         .CountRows { distinct, from } => {
-            // The short form needs a `where`, and has no room for another name.
+            // `count(a)` counts values, so the short form needs a `where`. With another name, `* from`
+            // shows more plainly that these are rows.
             let short = distinct || (from.rows.filter.is_some() && from.rows.alias.is_none())
             out.push(if distinct { "count(distinct " } else if short { "count(" } else { "count(* from " })
             put_sorted_rows(mut out, r, from)
@@ -415,7 +417,7 @@ priv fn put_literal(mut out: str, literal: Literal) {
             out.push("'")
         },
         .Bytes(bytes) => {
-            out.push("bytes '\\x")
+            out.push("bytes '")
             for b in bytes { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
             out.push("'")
         },

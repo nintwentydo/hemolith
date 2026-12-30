@@ -1,0 +1,203 @@
+// What [[Rows]] asks of a [[MemoryStore]]. Nothing here changes anything.
+//
+// Each batch follows the same rule: the first item always goes in, and the rest only while there's room.
+namespace hemolith.run
+
+/// After this many missing rows, finding the highest one isn't quick any more.
+priv const MEM_QUICK: u64 = 64
+
+priv fn mem_need_table(s: MemState, number: u32) -> u64 fails { ReadError } {
+    if s.phase is .Lost { fail mem_fault("undo_failed", 0) }
+    mem_table_at(s, number) ?? fail mem_fault("no_such_table", number.to_u64())
+}
+
+priv fn mem_need_index(s: MemState, number: u32) -> u64 fails { ReadError } {
+    if s.phase is .Lost { fail mem_fault("undo_failed", 0) }
+    mem_index_at(s, number) ?? fail mem_fault("no_such_index", number.to_u64())
+}
+
+/// The first row number above `after`. `.None` if there can't be one.
+@inline
+priv fn mem_first(after: Option<u64>) -> Option<u64> {
+    match after {
+        .None => .Some(1),
+        .Some(n) => if n == u64.MAX { .None } else { .Some(n + 1) },
+    }
+}
+
+priv fn mem_scan(s: MemState, table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } {
+    let t = mem_need_table(s, table)?
+    let .Some(number) = mem_first(after) else { return false }
+    let is_first = true
+    for i in number - 1..s.tables[t].rows.len() {
+        let row = s.tables[t].rows[i]
+        if row.bytes.is_empty() { continue }
+        if !is_first && !batch.has_room() { return true }
+        batch.add(i + 1, row.id, row.bytes)
+        is_first = false
+    }
+    false
+}
+
+priv fn mem_get(s: MemState, table: u32, numbers: [u64], mut batch: RowBatch) fails { ReadError } {
+    let t = mem_need_table(s, table)?
+    for i in 0..numbers.len() {
+        if i > 0 && !batch.has_room() { return }
+        match mem_row(s.tables[t], numbers[i]) {
+            .Some(row) => batch.add(numbers[i], row.id, row.bytes),
+            .None => batch.add_absent(),
+        }
+    }
+}
+
+priv fn mem_find(s: MemState, table: u32, ids: [std.Uuid], mut batch: RowBatch) fails { ReadError } {
+    let t = mem_need_table(s, table)?
+    for i in 0..ids.len() {
+        if i > 0 && !batch.has_room() { return }
+        let number = mem_number(s.tables[t], ids[i]) ?? 0
+        match mem_row(s.tables[t], number) {
+            .Some(row) => batch.add(number, row.id, row.bytes),
+            .None => batch.add_absent(),
+        }
+    }
+}
+
+priv fn mem_number_of(s: MemState, table: u32, id: std.Uuid) -> Option<u64> fails { ReadError } {
+    let t = mem_need_table(s, table)?
+    mem_number(s.tables[t], id)
+}
+
+priv fn mem_highest(s: MemState, table: u32) -> Option<u64> {
+    let t = mem_table_at(s, table)?
+    let n = s.tables[t].rows.len()
+    for i in 0..std.num.min(n, MEM_QUICK) { if !s.tables[t].rows[n - 1 - i].bytes.is_empty() { return .Some(n - i) } }
+    .None
+}
+
+/// The note it leaves is the last entry it gave: the key, then 8 bytes of row number. Entries can come
+/// and go between two calls, and this still says where to carry on.
+priv fn mem_range(s: MemState, index: u32, keys: KeyRange, backwards: bool, mut place: Place, mut batch: NumberBatch) -> bool fails { ReadError } {
+    let i = mem_need_index(s, index)?
+    let e = s.indexes[i].entries
+    let low = mem_seek(e, keys.from, 0)
+    let high = if keys.to is .Some(to) { mem_seek(e, to, 0) } else { mem_end(e) }
+    if !place.bytes.is_empty() {
+        if place.bytes.len() < 8 { fail mem_fault("bad_place", 0) }
+        let cut = place.bytes.len() - 8
+        let number = std.bytes.load_u64_be(place.bytes, cut)
+        let last = mem_seek(e, place.bytes[..cut], number)
+        if backwards {
+            if mem_is_before(last, high) { high = last }
+        } else {
+            // The last entry could be gone by now, and then this is already the one after it.
+            if last.list < e.lists.len() {
+                let found = e.lists[last.list][last.at]
+                if found.number == number && found.key == place.bytes[..cut] { last = mem_after(e, last) }
+            }
+            if mem_is_before(low, last) { low = last }
+        }
+    }
+    let given: Option<MemSpot> = .None
+    let more = false
+    while mem_is_before(low, high) {
+        if given.is_some() && !batch.has_room() {
+            more = true
+            break
+        }
+        let spot = if backwards { mem_before(e, high) } else { low }
+        batch.add(e.lists[spot.list][spot.at].number)
+        given = .Some(spot)
+        if backwards { high = spot } else { low = mem_after(e, spot) }
+    }
+    if given is .Some(spot) {
+        let last = e.lists[spot.list][spot.at]
+        place.bytes.clear()
+        place.bytes.push_bytes(last.key)
+        place.bytes.push_u64_be(last.number)
+    }
+    more
+}
+
+priv fn mem_links(s: MemState, index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
+    let i = mem_need_index(s, index)?
+    let t = mem_need_table(s, target.table)?
+    let .Reference { far, .. } = s.indexes[i].job else { fail mem_fault("not_a_reference", index.to_u64()) }
+    let .Some(row) = mem_row(s.tables[t], target.number) else { return false }
+    let .Some(key) = mem_target_key(s.indexes[i], hemolith.value.RowRef { table: target.table, id: row.id }) else { return false }
+    let .Some(first) = mem_first(after) else { return false }
+    let near = s.indexes[i].entries
+    let spot = mem_seek(near, key, first)
+    let is_first = true
+    let .Some(across) = far else {
+        while mem_match(near, spot, key) is .Some(number) {
+            if !is_first && !batch.has_room() { return true }
+            batch.add(number)
+            is_first = false
+            spot = mem_after(near, spot)
+        }
+        return false
+    }
+    let .Some(other_index) = across.both_ways else {
+        while mem_match(near, spot, key) is .Some(number) {
+            if !is_first && !batch.has_room() { return true }
+            batch.add_link(number, mem_other_end(s, s.indexes[i].table, number, across.part)?)
+            is_first = false
+            spot = mem_after(near, spot)
+        }
+        return false
+    }
+    // Two lists, each in order: the rows with the target at this end, and at the other end. A row with
+    // it at both comes up in both, and is one link.
+    let j = mem_need_index(s, other_index)?
+    let beyond = s.indexes[j].entries
+    let there = mem_seek(beyond, key, first)
+    while true {
+        let a = mem_match(near, spot, key)
+        let b = mem_match(beyond, there, key)
+        let number = std.num.min(a ?? u64.MAX, b ?? u64.MAX)
+        if a.is_none() && b.is_none() { break }
+        if !is_first && !batch.has_room() { return true }
+        let here = a == .Some(number)
+        let across_there = b == .Some(number)
+        let other = if here && across_there {
+            target.number
+        } else {
+            mem_other_end(s, s.indexes[i].table, number, if here { across.part } else { s.indexes[i].parts[0] })?
+        }
+        batch.add_link(number, other)
+        is_first = false
+        if here { spot = mem_after(near, spot) }
+        if across_there { there = mem_after(beyond, there) }
+    }
+    false
+}
+
+/// The number of the row that a link's end points at, or 0 if there's no row there.
+priv fn mem_other_end(s: MemState, table: u32, number: u64, part: MemPart) -> u64 fails { ReadError } {
+    let t = mem_need_table(s, table)?
+    let .Some(link) = mem_row(s.tables[t], number) else { fail mem_damaged(number) }
+    let .Some(row) = hemolith.value.Row.open(link.bytes) else { fail mem_damaged(number) }
+    let .Some(end) = mem_reference(row, part)? else { return 0 }
+    let to = mem_need_table(s, end.table)?
+    mem_number(s.tables[to], end.id) ?? 0
+}
+
+priv fn mem_targets(s: MemState, index: u32, table: u32, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
+    let i = mem_need_index(s, index)?
+    let t = mem_need_table(s, table)?
+    let .Reference { far, .. } = s.indexes[i].job else { fail mem_fault("not_a_reference", index.to_u64()) }
+    let j = i
+    if far is .Some(across) { if across.both_ways is .Some(other) { j = mem_need_index(s, other)? } }
+    let .Some(number) = mem_first(after) else { return false }
+    let is_first = true
+    for at in number - 1..s.tables[t].rows.len() {
+        let row = s.tables[t].rows[at]
+        if row.bytes.is_empty() { continue }
+        let .Some(key) = mem_target_key(s.indexes[i], hemolith.value.RowRef { table, id: row.id }) else { return false }
+        if !mem_has_key(s.indexes[i].entries, key) && (j == i || !mem_has_key(s.indexes[j].entries, key)) { continue }
+        if !is_first && !batch.has_room() { return true }
+        batch.add(at + 1)
+        is_first = false
+    }
+    false
+}

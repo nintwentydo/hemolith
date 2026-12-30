@@ -26,7 +26,7 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
             },
             .From | .Between => {
                 if ends.is_some() { fail second_ends(mut p) }
-                ends = .Some(table_ends(mut p)?)
+                ends = .Some(named_ends(mut p)?)
             },
             // A field can still be called `named`, because no type can be called `by`.
             .Named if look(p, 1).word == .By => {
@@ -77,7 +77,7 @@ priv fn check_declared(mut p: Parser, table: CreateTable) -> () fails { Stop } {
 priv fn end_names(ends: Ends) -> (Name, Name) {
     match ends {
         .From { start, end } => (start.clone(), end.clone()),
-        .Between { a, b } => (a.clone(), b.clone()),
+        .Between { a, b, .. } => (a.clone(), b.clone()),
     }
 }
 
@@ -295,14 +295,29 @@ priv fn repeated_name(names: Vec<Name>) -> Option<u64> {
     first_repeat(labels)
 }
 
-/// `from a to b` or `between a and b`.
+/// `from a to b` or `between a and b`. What the pair is called comes after, in [[pair_inverse]].
 priv fn table_ends(mut p: Parser) -> Ends fails { Stop } {
     let one_way = advance(mut p).word == .From
     let first = name(mut p, "the name of the field at one end")?
     if one_way { need_word(mut p, .To)? } else { need_word(mut p, .And)? }
     let second = name(mut p, "the name of the field at the other end")?
     if first == second { fail same_ends(mut p, second) }
-    if one_way { .From { start: first, end: second } } else { .Between { a: first, b: second } }
+    if one_way { .From { start: first, end: second } } else { .Between { a: first, b: second, inverse: .None } }
+}
+
+/// `from a to b`, or `between a and b` and perhaps `inverse friends`.
+priv fn named_ends(mut p: Parser) -> Ends fails { Stop } {
+    let ends = table_ends(mut p)?
+    if ends is .Between { a, b, .. } {
+        if at_word(p, .Inverse) { return .Between { a: a.clone(), b: b.clone(), inverse: .Some(pair_inverse(mut p)?) } }
+    }
+    ends
+}
+
+/// `inverse friends`, from the `inverse`.
+priv fn pair_inverse(mut p: Parser) -> Name fails { Stop } {
+    p.at += 1
+    name(mut p, "a name for the other end")?
 }
 
 /// `named by f`, from the `named`.
@@ -462,6 +477,11 @@ priv fn change(mut p: Parser) -> Change fails { Stop } {
             let column = name(mut p, "the name of a field")?
             column_change(mut p, move column)?
         },
+        .Set => {
+            p.at += 1
+            if !at_word(p, .Inverse) { fail unexpected(mut p, "inverse", [.Inverse]) }
+            .SetPairInverse(pair_inverse(mut p)?)
+        },
         _ => fail bad_change(mut p),
     }
 }
@@ -479,7 +499,7 @@ priv fn add_change(mut p: Parser) -> Change fails { Stop } {
             .AddColumn(fields.remove(0) catch { std.NotFound => fail Stop.Refused })
         },
         .Unique | .Check | .Constraint => .AddRule(table_rule(mut p)?),
-        .From | .Between => .AddEnds(table_ends(mut p)?),
+        .From | .Between => .AddEnds(named_ends(mut p)?),
         .Named => .AddNamedBy(named_by_field(mut p)?),
         _ => {
             if starts_key(p) { fail no_key(mut p) }
@@ -509,7 +529,11 @@ priv fn drop_change(mut p: Parser) -> Change fails { Stop } {
         .Check => .DropCheck(check_after(mut p, .None)?.condition),
         .From | .Between => .DropEnds(table_ends(mut p)?),
         .Named => .DropNamedBy(named_by_field(mut p)?),
-        _ => fail unexpected(mut p, "column, constraint, unique, check, from, between or named by", [.Column, .Constraint, .Unique, .Check, .From, .Between, .Named]),
+        .Inverse => {
+            p.at += 1
+            .DropPairInverse
+        },
+        _ => fail unexpected(mut p, "column, constraint, unique, check, from, between, inverse or named by", [.Column, .Constraint, .Unique, .Check, .From, .Between, .Inverse, .Named]),
     }
 }
 

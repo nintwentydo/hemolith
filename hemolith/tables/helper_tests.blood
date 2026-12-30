@@ -1,0 +1,236 @@
+/// What the other tests share: small databases, short ways to write a schema and a row, and rows as text.
+namespace hemolith.tables
+
+/// Small files, so that tests fill, switch and grow them often.
+priv fn small() -> Options {
+    Options { store: hemolith.store.Options {
+        cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144,
+        log: hemolith.log.Options { first_size: 65_536, step: 32_768, kept_back: 8192, pending_limit: 65_536 },
+    } }
+}
+
+priv fn int_field(name: str) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: .Int, optional: true } }
+
+priv fn text_field(name: str) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: .Text, optional: true } }
+
+priv fn ref_field(name: str, targets: [str], rule: hemolith.schema.OnDelete) -> hemolith.schema.NewField {
+    hemolith.schema.NewField { name: name.clone(), kind: .Reference([t.clone() for t in targets]), optional: true, on_delete: rule }
+}
+
+/// One end of a link, which always points at something.
+priv fn end_field(name: str, target: str, rule: hemolith.schema.OnDelete) -> hemolith.schema.NewField {
+    hemolith.schema.NewField { name: name.clone(), kind: .Reference([target.clone()]), on_delete: rule }
+}
+
+priv fn new_table(name: str, move fields: Vec<hemolith.schema.NewField>, uniques: Vec<Vec<str>>, move ends: Option<hemolith.schema.NewEnds>) -> hemolith.schema.Change {
+    .CreateTable(hemolith.schema.NewTable { name: name.clone(), fields, uniques: [hemolith.schema.NewUnique { fields: u.clone() } for u in uniques], ends })
+}
+
+/// An index. A name that starts with `-` goes backwards.
+priv fn new_index(table: str, names: [str]) -> hemolith.schema.Change {
+    let fields = [if n.starts_with("-") { hemolith.schema.NewIndexField { name: n[1..n.len()].clone(), descending: true } } else { hemolith.schema.NewIndexField { name: n.clone() } } for n in names]
+    .CreateIndex { table: table.clone(), index: hemolith.schema.NewIndex { fields } }
+}
+
+/// A row's bytes from its fields, by name. A field that isn't named is missing.
+priv fn row_of(schema: hemolith.schema.Schema, table: str, given: [(str, hemolith.value.Value)]) -> Vec<u8> fails { hemolith.value.Error } {
+    let out: Vec<u8> = []
+    if schema.table_named(table) is .Some(t) {
+        let values: Vec<hemolith.value.Value> = [.Missing for _ in 0..t.next_slot.to_u64()]
+        for f in t.fields { for i in 0..given.len() { if given[i].0 == f.name { values[f.slot.to_u64()] = given[i].1.clone() } } }
+        hemolith.value.push_row(mut out, t.version, t.slots(), values)?
+    }
+    out
+}
+
+priv fn number_of_table(schema: hemolith.schema.Schema, name: str) -> u32 { match schema.table_named(name) { .Some(t) => t.number, .None => 0 } }
+
+/// The index of a reference field.
+priv fn index_of(schema: hemolith.schema.Schema, table: str, field: str) -> u32 {
+    if schema.table_named(table) is .Some(t) { if t.field_named(field) is .Some(f) { return f.index ?? 0 } }
+    0
+}
+
+/// An ID that an app made.
+priv fn uid(n: u64) -> std.Uuid { std.Uuid { hi: 0x0001_0000_0000_7000, lo: 0x8000_0000_0000_0000 | n } }
+
+priv fn ref_to(table: u32, n: u64) -> hemolith.value.Value { .Reference(hemolith.value.RowRef { table, id: uid(n) }) }
+
+priv fn point_at(table: u32, id: std.Uuid) -> hemolith.value.Value { .Reference(hemolith.value.RowRef { table, id }) }
+
+/// Starts a request against the structure there is now.
+priv fn begin_now() needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let known = hemolith.run.Structure.unknown()
+    hemolith.run.Rows.structure(mut known) catch { e => fail .Failed(e) }
+    hemolith.run.Changes.begin(known.id)?
+}
+
+/// Changes the structure in a request of its own.
+priv fn restructure_now(mut s: Session, changes: [hemolith.schema.Change]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let m = s.start()?
+    defer m.close()
+    let applied = hemolith.schema.apply(m.schema(), changes, 777)?
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+        hemolith.run.Changes.finish(.None)?
+    }
+}
+
+/// Every row of a table as text, in order: its number, then its fields. A reference shows the end of its target's ID.
+priv fn rows_text(schema: hemolith.schema.Schema, table: str) -> Vec<str> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let .Some(t) = schema.table_named(table) else { return ["no such table"] }
+    let batch = hemolith.run.RowBatch.new()
+    let after: Option<u64> = .None
+    let all: Vec<str> = []
+    while true {
+        batch.reset(3, 10_000)
+        let more = hemolith.run.Rows.scan(t.number, after, mut batch)?
+        for i in 0..batch.len() {
+            all.push(row_text(t, batch.number(i), batch.row(i)))
+            after = .Some(batch.number(i))
+        }
+        if !more { break }
+    }
+    all
+}
+
+priv fn row_text(t: hemolith.schema.Table, number: u64, bytes: [u8]) -> str {
+    let .Some(row) = hemolith.value.Row.open(bytes) else { return "$number damaged" }
+    let text = "$number"
+    for f in t.fields {
+        let v: hemolith.value.Value = match row.value(f.slot.to_u64(), f.kind) { .Here(v) => v, .Missing => .Missing, .NotYet => f.before.clone(), .Damaged => .Text("DAMAGED") }
+        match v {
+            .Missing => text.push(" ${f.name}=-"),
+            .Reference(to) => text.push(" ${f.name}=${to.id.lo & 0xffff}"),
+            .Text(x) => text.push(" ${f.name}=$x"),
+            .Int(x) => text.push(" ${f.name}=$x"),
+            _ => text.push(" ${f.name}=$v"),
+        }
+    }
+    text
+}
+
+/// All of a range, in batches of 2.
+priv fn whole_range(index: u32, keys: hemolith.run.KeyRange, backwards: bool) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let batch = hemolith.run.NumberBatch.new()
+    let place = hemolith.run.Place {}
+    let all: Vec<u64> = []
+    while true {
+        batch.reset(2)
+        let more = hemolith.run.Rows.range(index, keys, backwards, mut place, mut batch)?
+        for n in batch.numbers() { all.push(n) }
+        if !more { break }
+    }
+    all
+}
+
+priv fn everything() -> hemolith.run.KeyRange { hemolith.run.KeyRange { from: [], to: .None } }
+
+/// Every link of a row through one reference: the row it's in, and the row at its other end.
+priv fn whole_links(index: u32, table: u32, number: u64) -> Vec<(u64, u64)> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let batch = hemolith.run.NumberBatch.new()
+    let after: Option<u64> = .None
+    let all: Vec<(u64, u64)> = []
+    while true {
+        batch.reset(2)
+        let more = hemolith.run.Rows.links(index, hemolith.run.RowAt { table, number }, after, mut batch)?
+        for i in 0..batch.len() {
+            all.push((batch.numbers()[i], if batch.others().len > i { batch.others()[i] } else { 0 }))
+            after = .Some(batch.numbers()[i])
+        }
+        if !more { break }
+    }
+    all
+}
+
+/// Fails if the full check finds anything in the newest moment.
+priv fn check_all_is_well(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    let problems = check(m, 5)?
+    if !problems.is_empty() { let _ = dbg(problems.clone()) }
+    assert problems.is_empty()
+}
+
+/// The same, in a session of its own, for when the test still has a moment open.
+priv fn check_database(db: Database) needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    check_all_is_well(mut s)?
+}
+
+/// A hash of everything in every tree, so that two states can be compared.
+priv fn fingerprint(mut s: Session) -> Vec<(u64, u64, u64)> needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let m = s.start()?
+    defer m.close()
+    let key = sip_key(b"sixteen bytes...")
+    let out: Vec<(u64, u64, u64)> = []
+    for name in m.snapshot.trees()? {
+        let t = m.snapshot.tree(name)?
+        let sum = key.hash24(b"")
+        let c = t.cursor([], .None, .Forwards)
+        let b: Vec<u8> = []
+        let value: Vec<u8> = []
+        while c.next()? {
+            take_value(t, c.value(), mut value)?
+            b.clear()
+            b.push_u64_be(sum)
+            b.push_u64_be(c.key().len())
+            b.push_bytes(c.key())
+            b.push_bytes(value)
+            sum = key.hash24(b)
+        }
+        out.push((name, t.entries(), sum))
+    }
+    out
+}
+
+/// Random numbers that are the same each time for one seed.
+@derive(Copy)
+struct Dice { state: u64 }
+
+/// A number below `n`.
+@overflow(wrap)
+fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let x = d.state
+    x = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ x >> 27) * 0x94d0_49bb_1331_11eb
+    (x ^ x >> 31) % n
+}
+
+fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.pick(100) < percent }
+
+/// A new database with these tables in it. It has to be closed.
+priv fn database_of(changes: [hemolith.schema.Change]) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    create("/db", small())?
+    let db = open("/db", small())?
+    errdefer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        restructure_now(mut s, changes)?
+    }
+    db
+}
+
+/// Adds a row in a request that's open, with an ID that an app made.
+priv fn put_row(schema: hemolith.schema.Schema, table: str, id: u64, given: [(str, hemolith.value.Value)]) -> u64 needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let row = row_of(schema, table, given) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+    hemolith.run.Changes.insert(number_of_table(schema, table), .Some(uid(id)), row)?.number
+}
+
+priv fn change_it(schema: hemolith.schema.Schema, table: str, number: u64, given: [(str, hemolith.value.Value)]) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let row = row_of(schema, table, given) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+    hemolith.run.Changes.update(number_of_table(schema, table), number, row)?
+}
+
+/// Deletes rows, and gives the numbers of those that had a reference cleared.
+priv fn remove(schema: hemolith.schema.Schema, table: str, numbers: [u64], most: u64) -> Vec<u64> needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    let cleared: Vec<hemolith.run.RowAt> = []
+    hemolith.run.Changes.delete(number_of_table(schema, table), numbers, most, mut cleared)?
+    [x.number for x in cleared]
+}
+
+priv fn save_it() needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.finish(.None)? }

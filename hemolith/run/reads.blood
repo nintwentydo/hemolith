@@ -1,0 +1,287 @@
+// Checking a `select`.
+namespace hemolith.run
+
+priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep fails { Stop } {
+    let first_total = c.plan.totals.len().to_u32()
+    let first_node = c.plan.nodes.len()
+    let source = statement_source(mut c, q, s.from)?
+    if s.alias is .Some(alias) { add_alias(mut c, q, alias)? }
+
+    c.totals = .InWhere
+    let filters: Vec<u32> = []
+    if s.filter is .Some(where) {
+        let node = condition(mut c, q, where)?
+        split(c.plan, node, mut filters)
+    }
+    c.totals = .InGroup
+    let group: Vec<u32> = []
+    let keys = q.request.list(s.group)
+    for i in 0..keys.len() { group.push(group_key(mut c, q, keys[i])?) }
+    c.totals = .Fine
+
+    let columns: Vec<u32> = []
+    let headings: Vec<Column> = []
+    let names: Vec<Heading> = []
+    for i in 0..s.columns.len() {
+        let f = expression(mut c, q, s.columns[i].value)?
+        plain(mut c, q, f, "a column")?
+        if s.distinct { sortable(mut c, q, f, "distinct")? }
+        let heading = q.request.heading(s.columns[i])
+        columns.push(f.node)
+        names.push(Heading { name: heading.clone(), kind: f.kind.clone() })
+        headings.push(Column { heading, kind: f.kind.clone() })
+    }
+    let having: Option<u32> = if s.having is .Some(wish) { .Some(condition(mut c, q, wish)?) } else { .None }
+    c.headings = move names
+    c.sees_headings = true
+    let order = sort_keys(mut c, q, s.order)?
+    c.sees_headings = false
+    c.headings.clear()
+    let (limit, offset) = page(mut c, q, s.limit, s.offset)?
+
+    let end_total = c.plan.totals.len().to_u32()
+    let gathers = !group.is_empty() || end_total > first_total
+    if having is .Some(wish) {
+        if !gathers {
+            let at = c.plan.nodes[wish.to_u64()].at
+            fail refuse(mut c, .HavingNeedsGroup, at, "having chooses between groups, and there aren't any. Use where to choose rows.")
+        }
+    }
+    // An index is only worth reading in order if the rows come out one by one.
+    let wanted = if gathers { any_order() } else { wanted_order(c.plan, order, columns, 0, limit.is_some()) }
+    if gathers {
+        for i in 0..columns.len() { fixed(mut c, q, columns[i], group)? }
+        if having is .Some(wish) { fixed(mut c, q, wish, group)? }
+        for i in 0..order.len() { fixed(mut c, q, order[i].value, group)? }
+    }
+    if s.distinct { selected_only(mut c, q, order, columns)? }
+
+    let ones = early_ones(c.plan, first_node)
+    let columns_safe = true
+    for i in 0..columns.len() { if !is_safe(c.plan, columns[i], c.changed) { columns_safe = false } }
+    let has_order = !order.is_empty()
+    if c.shortcuts { source = pin_ends(mut c, q, move source, filters) }
+    let body = add_loop(mut c, q, 0, move source, move filters, wanted, true)
+    let done: view Loop = c.plan.loops[body.to_u64()]
+    let in_order = !has_order || done.way is .ByIndex(IndexWay { sorted: true, .. })
+    let stops_early = c.shortcuts && !gathers && limit.is_some() && in_order && done.all_safe && columns_safe
+    ReadStep {
+        body,
+        ones,
+        gathers,
+        group,
+        first_total,
+        end_total,
+        having,
+        columns,
+        headings,
+        distinct: s.distinct,
+        order: if in_order && c.shortcuts { [] } else { order },
+        limit,
+        offset,
+        stops_early,
+    }
+}
+
+/// Every `one` made since `from` that reads no row but its own. Inner ones were made first.
+priv fn early_ones(p: Plan, from: u64) -> Vec<u32> {
+    let ones: Vec<u32> = []
+    for i in from..p.nodes.len() {
+        if p.nodes[i].reads == NOTHING && p.nodes[i].op is .Small(s) {
+            if p.smalls[s.to_u64()].work is .One { ones.push(i.to_u32()) }
+        }
+    }
+    ones
+}
+
+priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 fails { Stop } {
+    let f = expression(mut c, q, id)?
+    if f.is_route { fail refuse(mut c, .WholeRow, f.at, "Every route is different, so a group would hold one. Pick a field.") }
+    if !(f.kind is .Row(_)) { sortable(mut c, q, f, "group by")? }
+    if is_constant(c.plan, f.node) {
+        fail refuse(mut c, .BadSort, f.at, "'${said(q, f.at)}' is the same for every row, so it can't make groups. Use a field.")
+    }
+    f.node
+}
+
+/// Checks that something is the same for every row of a group, and makes the parts of it that are in
+/// the group's key read them from there.
+priv fn fixed(mut c: Checker, q: Asked, id: u32, group: Vec<u32>) fails { Stop } {
+    for i in 0..group.len() {
+        if same(c.plan, id, group[i]) {
+            c.plan.nodes[id.to_u64()].op = .Key(i.to_u32())
+            return
+        }
+    }
+    let node = c.plan.nodes[id.to_u64()]
+    let inside: Vec<u32> = []
+    match node.op {
+        .Total(_) | .Heading(_) | .Constant(_) => return,
+        .Row(level) if level == 0 => fail varies(mut c, q, node.at),
+        .Part { level, .. } if level == 0 => fail varies(mut c, q, node.at),
+        .Own { level, field } if level == 0 => {
+            // `group by s` fixes the whole row, so any field of it is fixed too.
+            if row_key(c.plan, group) is .Some(key) {
+                let base = add_node(mut c, .Key(key), node.at, 0, false)
+                c.plan.nodes[id.to_u64()].op = .Through { base, field }
+                return
+            }
+            fail varies(mut c, q, node.at)
+        },
+        .OwnId(level) if level == 0 => {
+            if row_key(c.plan, group) is .Some(key) {
+                c.plan.nodes[id.to_u64()].op = .Key(key)
+                return
+            }
+            fail varies(mut c, q, node.at)
+        },
+        .Small(s) => {
+            match c.plan.loops[c.plan.smalls[s.to_u64()].body.to_u64()].source {
+                .Edges { level, .. } | .Nodes { level, .. } => if level == 0 { fail varies(mut c, q, node.at) },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    parts(c.plan, id, mut inside)
+    for i in 0..inside.len() { fixed(mut c, q, inside[i], group)? }
+}
+
+/// Which part of the key is the statement's whole row, if one is.
+priv fn row_key(p: Plan, group: Vec<u32>) -> Option<u32> {
+    for i in 0..group.len() { if p.nodes[group[i].to_u64()].op == .Row(0) { return .Some(i.to_u32()) } }
+    .None
+}
+
+@cold
+priv fn varies(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
+    refuse(mut c, .NotFixed, at, "'${said(q, at)}' can be different for each row that's added up. Put it in group by, or use a total such as max.")
+}
+
+/// A table by name, or a refusal that suggests one.
+priv fn table_at(mut c: Checker, q: Asked, name: hemolith.query.Name) -> view hemolith.schema.Table from { q } fails { Stop } {
+    if seen_table_named(q, name.text) is .Some(t) { return t }
+    fail refuse(mut c, .UnknownTable, name.span, "There's no table called '${name.text}'. ${suggest(name.text, seen_tables(q))}")
+}
+
+priv fn statement_source(mut c: Checker, q: Asked, from: hemolith.query.Source) -> Source fails { Stop } {
+    match from {
+        .Table(name) => {
+            let t = table_at(mut c, q, name)?
+            need(mut c, .Read, t.number)
+            c.levels.push(Level { row: .Row([t.number]), alias: .None })
+            .Table(t.number)
+        },
+        .Paths { table, steps } => {
+            let n = whole(mut c, q, steps, "The number of steps", 1)?
+            routes(mut c, q, table, .Paths { steps: n }, .None)?
+        },
+        .Reachable(table) => routes(mut c, q, table, .Reachable, .None)?,
+        .Shortest(table) => routes(mut c, q, table, .Shortest, .None)?,
+        .Cheapest { table, cost } => routes(mut c, q, table, .Cheapest, .Some(cost))?,
+    }
+}
+
+priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolith.graph.Ask, cost: Option<view hemolith.query.Name>) -> Source fails { Stop } {
+    let t = table_at(mut c, q, name)?
+    let (first, second, both_ways): (u16, u16, bool) = match t.ends {
+        .Some(.From { start, end }) => (start, end, false),
+        .Some(.Between { a, b, .. }) => (a, b, true),
+        .None => fail refuse(mut c, .BadEnds, name.span, "${t.name} doesn't say which two fields are its ends, so there's nothing to follow. Declare them with from a to b."),
+    }
+    let (.Some(start), .Some(end)) = (link_end(mut c, q, t.number, first), link_end(mut c, q, t.number, second)) else {
+        fail refuse(mut c, .BadEnds, name.span, "${t.name} has an end that isn't a reference to one table.")
+    }
+    if hides(q, start.table) || hides(q, end.table) { fail out_of_sight(mut c, q, name.span) }
+    if start.table != end.table && !(ask is .Paths { steps: 1 }) {
+        fail refuse(mut c, .BadEnds, name.span, "A ${t.name} goes from a ${seen_name(q, start.table)} to a ${seen_name(q, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
+    }
+    need(mut c, .Read, t.number)
+    need(mut c, .Read, start.table)
+    need(mut c, .Read, end.table)
+    let cost_field = NOTHING
+    if cost is .Some(wanted) { cost_field = cost_at(mut c, q, t, wanted)? }
+    c.levels.push(Level { row: .Route(RouteRow { start: start.table, end: end.table, link: t.number, whole: !(ask is .Reachable) }), alias: .None })
+    .Routes(Routes { ask, table: t.number, start, end, both_ways, cost: cost_field, starts: NOTHING, ends: NOTHING, at: name.span })
+}
+
+priv fn link_end(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<LinkEnd> {
+    let .Some((field, index)) = link_field(mut c, q, table, slot) else { return .None }
+    .Some(LinkEnd { field, table: end_table(c.plan, field), index })
+}
+
+/// The field that `cheapest` adds up. It has to be there in every link, and a check has to keep it from
+/// going below zero, so that a longer route is never cheaper.
+priv fn cost_at(mut c: Checker, q: Asked, t: hemolith.schema.Table, name: hemolith.query.Name) -> u32 fails { Stop } {
+    let .Some(f) = t.field_named(name.text) else {
+        let names: Vec<str> = [field.name.clone() for field in t.fields]
+        fail refuse(mut c, .UnknownField, name.span, "${t.name} has no '${name.text}'. ${suggest(name.text, names)}")
+    }
+    let held = false
+    if f.kind is .Int && !f.optional {
+        for i in 0..t.checks.len() { if keeps_positive(t.checks[i].text, f.name) { held = true } }
+    }
+    if !held {
+        fail refuse(mut c, .BadCost, name.span, "cheapest needs a cost that's always there and never negative. Make '${f.name}' a required int with check (${f.name} >= 0).")
+    }
+    plan_field(mut c, t.number, f)
+}
+
+/// Whether a check plainly says a field is zero or more, such as `cost >= 0` or `0 < cost and ...`.
+priv fn keeps_positive(text: str, name: str) -> bool {
+    let .Some(request) = parse_condition(text) else { return false }
+    let .Some(id) = only_filter(request) else { return false }
+    says_positive(request, id, name)
+}
+
+priv fn says_positive(r: hemolith.query.Request, id: hemolith.query.ExprId, name: str) -> bool {
+    match r.expr(id) {
+        .And(list) => {
+            let all = r.list(list)
+            for i in 0..all.len() { if says_positive(r, all[i], name) { return true } }
+            false
+        },
+        .Compare { op, left, right } => {
+            if is_field(r, left, name) { return at_least_zero(r, op, right) }
+            if is_field(r, right, name) { return at_least_zero(r, flipped(op), left) }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn is_field(r: hemolith.query.Request, id: hemolith.query.ExprId, name: str) -> bool {
+    let .Field(p) = r.expr(id) else { return false }
+    let names = r.path(p)
+    names.len() == 1 && names[0].text == name
+}
+
+/// Whether `field op value` keeps a whole number at zero or more.
+priv fn at_least_zero(r: hemolith.query.Request, op: hemolith.query.CompareOp, value: hemolith.query.ExprId) -> bool {
+    let least: hemolith.value.Value = match r.expr(value) {
+        .Literal(.Int(n)) => .Int(n),
+        .Literal(.Decimal(d)) => match (try hemolith.value.read_decimal(d.text())) {
+            .Ok(x) => .Decimal(x),
+            .Err(_) => return false,
+        },
+        _ => return false,
+    }
+    match op {
+        .GreaterEqual | .Equal => (try hemolith.value.greater_or_equal(least, .Int(0))) == Result<hemolith.value.Truth, hemolith.value.Error>.Ok(.True),
+        .Greater => (try hemolith.value.greater_or_equal(least, .Int(-1))) == Result<hemolith.value.Truth, hemolith.value.Error>.Ok(.True),
+        _ => false,
+    }
+}
+
+/// Reads a check's text, by making it the `where` of a request.
+priv fn parse_condition(text: str) -> Option<hemolith.query.Request> {
+    (try hemolith.query.parse("select id from t where ($text)")).ok()
+}
+
+/// The `where` of a request made by [[parse_condition]].
+priv fn only_filter(r: hemolith.query.Request) -> Option<hemolith.query.ExprId> {
+    match r.statements[0] {
+        .Select(s) => s.filter,
+        _ => .None,
+    }
+}

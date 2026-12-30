@@ -330,7 +330,7 @@ priv fn unknown_function(mut p: Parser) -> Stop {
     let span = span_of(token)
     if text == "paths" || text == "reachable" || text == "shortest" || text == "cheapest" { return inner_graph(mut p) }
     if text == "cast" || text == "convert" || text == "try_cast" {
-        return stop(mut p, .NotSupported, span, "Hemolith has no $text. For a date, write date '2026-12-31'.", .None)
+        return stop(mut p, .UnknownFunction, span, "Hemolith has no $text. For a date, write date '2026-12-31'.", .None)
     }
     if text == "in" || text == "any" || text == "some" || text == "array" {
         return stop(mut p, .NotSupported, span, "Hemolith has no $text. Compare each value and join them with or.", .None)
@@ -339,7 +339,7 @@ priv fn unknown_function(mut p: Parser) -> Stop {
         return stop(mut p, .NotSupported, joined(span_of(previous(p)), span), "Hemolith has no distinct on yet. select distinct leaves out rows that are the same in every column.", .None)
     }
     if text == "string_agg" || text == "group_concat" || text == "array_agg" || text == "json_agg" {
-        return stop(mut p, .NotSupported, span, "Hemolith has no $text. Use list, as in list(name from friends).", .None)
+        return stop(mut p, .UnknownFunction, span, "Hemolith has no $text. Use list, as in list(name from friends).", .None)
     }
     // Some of these are one letter away from a function Hemolith has, but they mean something else.
     let elsewhere: [str; 47] = [
@@ -349,7 +349,8 @@ priv fn unknown_function(mut p: Parser) -> Stop {
         "substring", "upper",
     ]
     for word in elsewhere {
-        if text == word { return stop(mut p, .NotSupported, span, "Hemolith has no $text yet.", .None) }
+        // `case` isn't a function, so it's something Hemolith leaves out.
+        if text == word { return stop(mut p, if word == "case" { .NotSupported } else { .UnknownFunction }, span, "Hemolith has no $text yet.", .None) }
     }
     if text == "none" { return stop(mut p, .UnknownFunction, span, "There's no function called none. To ask that no row fits, write not exists(...).", .Some("not exists")) }
     let known: [Word; 9] = [.Count, .Sum, .Min, .Max, .Avg, .List, .Exists, .One, .Now]
@@ -391,8 +392,13 @@ priv fn uses_letters_of(a: str, b: str) -> bool {
 }
 
 @cold
-priv fn sum_distinct(mut p: Parser, mark: Token) -> Stop {
-    stop(mut p, .BadFunctionUse, span_of(mark), "sum(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or write sum(all ...) if you want repeats.", .None)
+priv fn sum_distinct(mut p: Parser, mark: Token, of: TotalKind) -> Stop {
+    let message: str = if of == .Sum {
+        "sum(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or write sum(all ...) if you want repeats."
+    } else {
+        "avg(distinct ...) would count two equal values once. Start from the table whose rows this is about, or write avg(all ...) if you want repeats."
+    }
+    stop(mut p, .BadFunctionUse, span_of(mark), message, .None)
 }
 
 @cold
@@ -419,7 +425,10 @@ priv fn total_needs_from(mut p: Parser, call: Token, mark: Token, value: Parsed)
     let text = lower(p, call)
     let token = peek(p)
     if call.word == .Count && mark.word == .All && p.request.exprs[value.id.at.to_u64()] is .Field(_) {
-        return stop(mut p, .BadFunctionUse, span_of(mark), "count(... where ...) already counts every row. Take out all.", .Some(""))
+        return stop(mut p, .BadFunctionUse, span_of(mark), "This already counts every row. Take out all.", .Some(""))
+    }
+    if token.word == .As {
+        return stop(mut p, .BadFunctionUse, span_of(token), "Another name goes after the rows, as in $text(d.cost from departures as d).", .None)
     }
     stop(mut p, .BadFunctionUse, span_of(token), "Say which rows this is about before where, as in $text(cost from departures where cost > 10).", .Some("from ... where"))
 }
@@ -500,9 +509,9 @@ priv fn bad_typed_literal(mut p: Parser) -> Stop {
         let inside = unquote(p, quoted)
         if text == "x" {
             let is_hex = inside.len() % 2 == 0 && is_hex(inside)
-            return stop(mut p, .NotSupported, span, "Write bytes in hex after \\x, like bytes '\\x00ff'.", if is_hex { .Some("bytes '\\x$inside'") } else { .None })
+            return stop(mut p, .NotSupported, span, "Write bytes in hex, like bytes '00ff'.", if is_hex { .Some("bytes '$inside'") } else { .None })
         }
-        if text == "b" { return stop(mut p, .NotSupported, span, "Hemolith has no texts made of bits. Write bytes in hex, like bytes '\\x00ff'.", .None) }
+        if text == "b" { return stop(mut p, .NotSupported, span, "Hemolith has no texts made of bits. Write bytes in hex, like bytes '00ff'.", .None) }
         if text == "e" || text == "n" || text == "r" {
             // `E'...'` gives a backslash a meaning, so without one it's the same text.
             let plain: Option<str> = if text != "e" || !inside.contains("\\") { written(p, span_of(quoted)) } else { .None }
@@ -511,7 +520,7 @@ priv fn bad_typed_literal(mut p: Parser) -> Stop {
     }
     if text == "timestamptz" || text == "datetime" { return stop(mut p, .UnknownType, span_of(token), "Write a timestamp as timestamp '2026-12-31T09:30:00+11:00'.", .Some("timestamp")) }
     if text == "jsonb" { return stop(mut p, .UnknownType, span_of(token), "Write JSON as json '...'.", .Some("json")) }
-    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '\\x00ff'.", .Some("bytes")) }
+    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '00ff'.", .Some("bytes")) }
     // `name like '...'` has the operator where a type would be.
     if foreign(mut p) is .Some(found) { return found }
     let word = shown(p, token)

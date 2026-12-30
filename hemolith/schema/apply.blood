@@ -122,6 +122,11 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
             if drop_rule(mut d.schema.tables[at], rule)? is .Some(check) { forget_check(mut d, d.schema.tables[at].number, check) }
         },
         .SetEnds { table, ends } => set_ends(mut d, table, ends)?,
+        .SetPairInverse { table, inverse } => {
+            let at = find_table(d.schema, table)?
+            let .Some(.Between { a, b, .. }) = d.schema.tables[at].ends else { fail about(.NotBothWays, table, "") }
+            d.schema.tables[at].ends = .Some(.Between { a, b, inverse: inverse.clone() })
+        },
         .SetNamedBy { table, field } => {
             let at = find_table(d.schema, table)?
             d.schema.tables[at].named_by = named_slot(d.schema.tables[at], field)?
@@ -280,7 +285,7 @@ priv fn check_free_type(s: Schema, name: str) fails { Error } {
 
 priv fn check_free_field(t: Table, name: str) fails { Error } {
     check_name(name)?
-    if t.field_named(name).is_some() { fail about(.FieldTaken, t.name, name) }
+    if name == ROW_ID || t.field_named(name).is_some() { fail about(.FieldTaken, t.name, name) }
 }
 
 priv fn check_free_choice(s: Schema, at: u64, text: str) fails { Error } {
@@ -626,7 +631,7 @@ priv fn move_slot(mut d: Draft, at: u64, f: u64, from: u16, to: u16) fails { Err
     if d.schema.tables[at].named_by == .Some(from) { d.schema.tables[at].named_by = .Some(to) }
     d.schema.tables[at].ends = match d.schema.tables[at].ends {
         .Some(.From { start, end }) => .Some(.From { start: moved(start, from, to), end: moved(end, from, to) }),
-        .Some(.Between { a, b }) => .Some(.Between { a: moved(a, from, to), b: moved(b, from, to) }),
+        .Some(.Between { a, b, inverse }) => .Some(.Between { a: moved(a, from, to), b: moved(b, from, to), inverse: inverse.clone() }),
         .None => .None,
     }
 }
@@ -736,9 +741,9 @@ priv fn ends_slots(t: Table, ends: NewEnds) -> Ends fails { Error } {
             let first = find_slot(t, start)?
             .From { start: first, end: find_slot(t, end)? }
         },
-        .Between { a, b } => {
+        .Between { a, b, inverse } => {
             let first = find_slot(t, a)?
-            .Between { a: first, b: find_slot(t, b)? }
+            .Between { a: first, b: find_slot(t, b)?, inverse: inverse.clone() }
         },
     }
 }

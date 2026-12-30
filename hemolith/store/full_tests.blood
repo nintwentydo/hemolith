@@ -1,0 +1,99 @@
+/// A disk that fills up. Writes are refused, reads and deletes carry on, and what the deletes free can be used again.
+namespace hemolith.store
+
+priv fn long_value(i: u64) -> str { "$i ".repeat(1 + stir(i) % 900) }
+
+/// Fills the disk until it says no, then deletes everything a key at a time. Says how many saves worked, or what went wrong.
+priv fn fill_up(room: u64) -> Result<u64, str> needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small()) catch { e => return .Err("create: $e") }
+        Drive.set_faults(Faults { room, quota: room % 2 == 0 })
+        let count = fill_and_empty(room) catch { e => return .Err("$e") }
+        // The same again after the power goes, with the disk still full of the log.
+        Drive.cut(room)
+        Drive.set_faults(Faults { room, quota: room % 2 == 0 })
+        let _ = fill_and_empty(room) catch { e => return .Err("after a cut: $e") }
+        if Drive.size(1) + Drive.size(2) + Drive.size(3) > room { return .Err("used more than there is") }
+        .Ok(count)
+    }
+}
+
+@derive(Eq)
+priv enum Off { Store { error: Error, what: str }, Page { error: hemolith.pages.Error }, Missing { key: u64 }, StillThere { key: u64 }, NeverFull, Sick }
+
+impl Show for Off {
+    fn show(o: Self, mut s: str) {
+        match o {
+            .Store { error, what } => s.push("$what: $error"),
+            .Page { error } => s.push("reading: $error"),
+            .Missing { key } => s.push("$key is missing"),
+            .StillThere { key } => s.push("$key is still there"),
+            .NeverFull => s.push("it never filled up"),
+            .Sick => s.push("the check found something"),
+        }
+    }
+}
+
+priv fn right<T: ?Discard>(move r: Result<T, Error>, what: str) -> T fails { Off } { match move r { .Ok(x) => x, .Err(e) => fail Off.Store { error: e, what: what.clone() } } }
+
+priv fn fill_and_empty(room: u64) -> u64 needs { std.sys.Fs } fails { Off } {
+    let db = right(try open<Error>("/db", small(), again), "open")?
+    defer db.close()
+    let s = right(try db.open_session(), "session")?
+    defer s.close()
+    let count: u64 = 0
+    while true {
+        let r = try save(s, 1, "k$count", long_value(count))
+        if r is .Err(e) { if e == Error.DiskFull { break }; fail Off.Store { error: e, what: "save $count" } }
+        count += 1
+        if count > 5000 { fail Off.NeverFull }
+    }
+    // It says no again, and not something else. Then everything is still there, and a small change still can't go in.
+    let r = try save(s, 1, "another", long_value(899))
+    if r is .Err(e) && e != Error.DiskFull { fail Off.Store { error: e, what: "save after full" } }
+    // Something small may still fit, so this takes every last bit of room that a write can have.
+    let bits: u64 = 0
+    while true {
+        let r = try save(s, 1, "bit$bits", "y")
+        if r is .Err(e) { if e == Error.DiskFull { break }; fail Off.Store { error: e, what: "bit $bits" } }
+        bits += 1
+        if bits > 5000 { fail Off.NeverFull }
+    }
+    for i in 0u64..count { if !(has(s, i)?) { fail Off.Missing { key: i } } }
+    // One write that deletes from all over the tree needs more room than any of those bits did.
+    let some = ["k${i * count / 7}" for i in 0u64..7]
+    right(try save(s, MANY + 1, std.text.join(some, ","), ""), "delete several of $count")?
+    for i in 0u64..count { right(try save(s, 1, "k$i", ""), "delete $i of $count")?; if i % 16 == 0 && has(s, i)? { fail Off.StillThere { key: i } } }
+    right(try save(s, 1, "another", ""), "the last delete")?
+    for i in 0u64..bits { right(try save(s, 1, "bit$i", ""), "delete bit $i of $bits")? }
+    // The data file has plenty of room now, but the log can't grow, so a big record finds that out late.
+    let r = try save(s, 1, "big", "big".repeat(30_000))
+    if r is .Err(e) && e != Error.DiskFull { fail Off.Store { error: e, what: "save something big" } }
+    if r.is_ok() { right(try save(s, 1, "big", ""), "delete something big")? }
+    if (try is_healthy(s)).is_err() { fail Off.Sick }
+    // All of that can be used again.
+    for i in 0u64..count / 2 { right(try save(s, 1, "again$i", long_value(i)), "save again $i of $count")? }
+    if (try is_healthy(s)).is_err() { fail Off.Sick }
+    for i in 0u64..count / 2 { right(try save(s, 1, "again$i", ""), "delete again $i")? }
+    count
+}
+
+priv fn has(s: Session, i: u64) -> bool needs { std.sys.Fs } fails { Off } {
+    let n = right(try s.read(), "read")?
+    defer n.close()
+    let out: Vec<u8> = []
+    let there = try { let t = n.tree(1)?; t.get(std.bytes.of_str("k$i").view_of(), mut out)? } catch { e => fail Off.Page { error: e } }
+    there && out == std.bytes.of_str(long_value(i))
+}
+
+test "full: writes are refused, and reads and deletes still work" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for i in 0u64..12 {
+            // Any smaller, and what's kept back is most of it.
+            let room = 700_000 + (seed * 12 + i) * 13_331
+            let r = fill_up(room)
+            let _ = dbg("room $room: $r")
+            assert r.is_ok()
+        }
+    }
+}

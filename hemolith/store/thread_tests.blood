@@ -1,0 +1,344 @@
+/// Many writers and readers at once, on real threads. A test that never ends means somebody waited for ever.
+///
+/// Everything in the database follows from how many writes there have been, so it's easy to work out what a snapshot should hold.
+/// Tree 1 has a row for each of the last `keeps` writes, tree 2 has 16 rows that writes take turns to replace, and tree 3 has the
+/// count.
+namespace hemolith.store
+
+priv const COUNT: [u8; 1] = [110]
+priv const TURNS: u64 = 16
+
+priv fn number_key(n: u64) -> Vec<u8> { let k: Vec<u8> = []; k.push_u64_be(n); k }
+
+priv fn row_of(n: u64) -> Vec<u8> {
+    let size = [12u64, 100, 300, 900, 3000, 9000][stir(n) % 6]
+    let unit = [((n * 31 + i * (n % 7 + 1)) % 256).to_u8() for i in 0u64..251]
+    let v = Vec.with_capacity<u8>(size + 251)
+    v.push_u64_le(n)
+    while v.len() < size { v.push_bytes(unit.view_of()) }
+    v.truncate(size)
+    v
+}
+
+priv fn count_from(v: Vec<u8>) -> u64 { if v.len() == 8 { std.bytes.load_u64_le(v, 0) } else { 0 } }
+
+/// Makes the change that comes next, and says which it is.
+priv fn add_next(mut w: Write, s: Session, keeps: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let v: Vec<u8> = []
+    let _ = w.get(s, 3, COUNT, mut v) catch { e => fail page_error(e) }
+    let n = count_from(v) + 1
+    let value = row_of(n)
+    w.put(s, 1, number_key(n).view_of(), value.view_of())?
+    if n > keeps { let _ = w.delete(s, 1, number_key(n - keeps).view_of())? }
+    w.put(s, 2, number_key(n % TURNS).view_of(), value.view_of())?
+    v.clear()
+    v.push_u64_le(n)
+    w.put(s, 3, COUNT, v.view_of())?
+    n
+}
+
+/// The record of a change: its number, how many rows to keep, and a copy of the value so that the log has something to carry.
+priv fn next_record(n: u64, keeps: u64) -> Vec<u8> { let b: Vec<u8> = []; b.push_u64_le(n); b.push_u64_le(keeps); b.push_bytes(row_of(n).view_of()); b }
+
+priv fn next_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std.sys.Fs } fails { Error } {
+    let n = add_next(mut w, s, std.bytes.load_u64_le(r.bytes, 8))?
+    // A record that's missing or comes twice.
+    if n != std.bytes.load_u64_le(r.bytes, 0) { fail Error.BadRoot }
+}
+
+/// Saves the next change, and gives its number.
+priv fn save_next(s: Session, keeps: u64) -> u64 needs { std.sys.Fs } fails { Error } { save_either(s, keeps, true)? }
+
+/// The same, and maybe without the log, as a slow structure change does.
+priv fn save_either(s: Session, keeps: u64, logged: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    match (try add_next(mut w, s, keeps)) {
+        .Ok(n) => { if logged { w.finish(s, 0, next_record(n, keeps).view_of(), .Ordinary)? } else { w.finish_without_log(s)? }; n },
+        .Err(e) => { w.give_up(s, ()).wait(s)?; fail e },
+    }
+}
+
+/// Starts a write, looks at the count, and is turned down. The count is the answer.
+priv fn ask(s: Session) -> u64 needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let v: Vec<u8> = []
+    let got = try w.get(s, 3, COUNT, mut v)
+    let answer = w.give_up(s, count_from(v)).wait(s)?
+    if got is .Err(e) { fail page_error(e) }
+    answer
+}
+
+/// Whether the snapshot holds exactly what it should after that many writes. Looks at every row, or at one in `every`.
+priv fn is_right(n: Snapshot, keeps: u64, every: u64) -> Option<u64> needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let v: Vec<u8> = []
+    let _ = n.tree(3)?.get(COUNT, mut v)?
+    let count = count_from(v)
+    let rows = n.tree(1)?
+    if rows.entries() != std.num.min(count, keeps) || n.tree(2)?.entries() != std.num.min(count, TURNS) { return .None }
+    let i = count
+    while i > 0 && i + keeps > count {
+        if !rows.get(number_key(i).view_of(), mut v)? || v != row_of(i) { return .None }
+        if count - i < TURNS && (!n.tree(2)?.get(number_key(i % TURNS).view_of(), mut v)? || v != row_of(i)) { return .None }
+        i = i.saturating_sub(every)
+    }
+    .Some(count)
+}
+
+/// What the callers were told between them.
+priv struct Heard {
+    /// The highest count that anyone saved, saw, or was turned down with.
+    priv newest: std.sync.Atomic<u64>,
+    priv saves: std.sync.Atomic<u64>,
+    priv refusals: std.sync.Atomic<u64>,
+    priv wrong: std.sync.Atomic<u64>,
+    priv done: std.sync.Atomic<u64>,
+    priv log_most: std.sync.Atomic<u64>,
+}
+
+priv fn heard_nothing() -> Heard {
+    Heard {
+        newest: std.sync.Atomic.new<u64>(0), saves: std.sync.Atomic.new<u64>(0), refusals: std.sync.Atomic.new<u64>(0),
+        wrong: std.sync.Atomic.new<u64>(0), done: std.sync.Atomic.new<u64>(0), log_most: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+priv fn raise(a: std.sync.Atomic<u64>, to: u64) {
+    let now = a.load(.Relaxed)
+    while now < to { let (was, ok) = a.compare_exchange(now, to, .Relaxed, .Relaxed); if ok { return }; now = was }
+}
+
+priv fn writes(db: Store, who: u64, count: u64, keeps: u64, h: Heard) needs { std.sys.Fs } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    for i in 0u64..count {
+        if stir(who * 91 + i) % 4 == 0 {
+            match (try ask(s)) { .Ok(n) => raise(h.newest, n), .Err(e) => { heard_error(h, e); return } }
+        }
+        match (try save_either(s, keeps, stir(who * 57 + i) % 12 != 0)) {
+            .Ok(n) => { raise(h.newest, n); let _ = h.saves.fetch_add(1, .Relaxed) },
+            .Err(e) => { heard_error(h, e); return },
+        }
+        raise(h.log_most, db.log.used())
+    }
+}
+
+/// Once the store has stopped, `Stopped` is the only answer to a write. A page may fail to load, but only after that.
+priv fn heard_error(h: Heard, e: Error) { if e is .Stopped | .Page { .. } { let _ = h.refusals.fetch_add(1, .Relaxed) } else { let _ = dbg("odd error: $e"); let _ = h.wrong.fetch_add(1, .Relaxed) } }
+
+/// Looks at one snapshot after another until the writers are done. Each has to be right, and stay right.
+priv fn reads(db: Store, writers: u64, keeps: u64, every: u64, h: Heard) needs { std.sys.Fs } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    let before: u64 = 0
+    while h.done.load(.Relaxed) < writers {
+        let n = s.read() ?? { return }
+        let (first, second) = (try is_right(n, keeps, every), try is_right(n, keeps, every))
+        n.close()
+        if first is .Ok(.Some(count)) && second is .Ok(.Some(same)) {
+            // The same thing twice, and never older than the one before.
+            if count != same || count < before { let _ = h.wrong.fetch_add(1, .Relaxed) }
+            before = count
+            raise(h.newest, count)
+        } else if first is .Ok(.None) || second is .Ok(.None) || !db.core.is_stopped() { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+        else { return }
+    }
+}
+
+/// Runs one full check after another.
+priv fn checks(db: Store, writers: u64, h: Heard) needs { std.sys.Fs } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    while h.done.load(.Relaxed) < writers {
+        match (try s.check()) {
+            // A page that a failed flush lost can look damaged, but only once the store has stopped.
+            .Ok(problems) => if problems.len() > 0 && !db.core.is_stopped() { let _ = dbg("the check found ${problems.len()} problems"); let _ = h.wrong.fetch_add(1, .Relaxed) },
+            .Err(e) => { heard_error(h, e); return },
+        }
+    }
+}
+
+priv fn looks_after(db: Store, writers: u64, h: Heard) needs { std.sys.Fs, std.tasks.Tasks } {
+    let s = db.open_session() ?? { let _ = h.wrong.fetch_add(1, .Relaxed); return }
+    defer s.close()
+    while h.done.load(.Relaxed) < writers {
+        if (try s.upkeep()) is .Err(e) { heard_error(h, e); return }
+        std.tasks.sleep(std.time.millis(1)) ?? {}
+    }
+}
+
+@derive(Copy)
+priv struct Crowd { priv writers: u64, priv each: u64, priv readers: u64, priv keeps: u64, priv every: u64, priv upkeep: bool, priv checks: bool }
+
+/// Everyone at once, until every writer has finished or been refused.
+priv fn crowd(db: Store, c: Crowd, h: Heard) needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_for([w for w in 0u64..c.writers + c.readers + 2]) { who =>
+        if who < c.writers { writes(db, who, c.each, c.keeps, h); let _ = h.done.fetch_add(1, .Relaxed) }
+        else if who < c.writers + c.readers { reads(db, c.writers, c.keeps, c.every, h) }
+        else if who == c.writers + c.readers { if c.upkeep { looks_after(db, c.writers, h) } }
+        else if c.checks { checks(db, c.writers, h) }
+    }
+}
+
+/// Opens it with nobody else about, and gives how many writes there are if everything's right.
+priv fn count_after(options: Options, keeps: u64) -> Option<u64> needs { std.sys.Fs } {
+    let db = open<Error>("/db", options, next_again) catch { e => { let _ = dbg("won't open: $e"); return .None } }
+    defer db.close()
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let n = s.read() ?? { return .None }
+    let count = try is_right(n, keeps, 1)
+    n.close()
+    if (try is_healthy(s)).is_err() { return .None }
+    // It has to take another write too.
+    let next = try save_next(s, keeps)
+    match (count, next) { (.Ok(.Some(a)), .Ok(b)) => if b == a + 1 { .Some(a) } else { .None }, _ => .None }
+}
+
+test "threads: everyone at once, with nothing going wrong" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let h = heard_nothing()
+        {
+            let db = open<Error>("/db", Options { sessions: 16, ..small() }, next_again)?
+            defer db.close()
+            Drive.set_faults(Faults { slow: true })
+            crowd(db, Crowd { writers: 8, each: 25, readers: 3, keeps: 40, every: 1, upkeep: seed % 2 == 0, checks: seed % 4 < 2 }, h)
+            let c = Drive.counts()
+            let _ = dbg("${h.saves.load(.Relaxed)} saves in ${c.flushes} flushes, ${db.stats()}")
+            assert db.stats().tidied > 1
+        }
+        assert h.saves.load(.Relaxed) == 200 && h.wrong.load(.Relaxed) == 0 && h.refusals.load(.Relaxed) == 0
+        Drive.set_faults(Faults {})
+        assert count_after(small(), 40) == .Some(200)
+    }
+}
+
+/// Something goes wrong while everyone's busy. Whatever anyone was told has to be there when it opens again.
+priv fn trouble(f: Faults, cut: Option<u64>, upkeep: bool) -> (u64, u64, u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let h = heard_nothing()
+        create("/db", small()) ?? { return (0, 0, 1, .None) }
+        {
+            let db = open<Error>("/db", Options { sessions: 16, ..small() }, next_again) ?? { return (0, 0, 1, .None) }
+            defer db.close()
+            Drive.set_faults(f)
+            crowd(db, Crowd { writers: 8, each: 1000, readers: 2, keeps: 40, every: 1, upkeep, checks: !upkeep }, h)
+        }
+        if cut is .Some(mix) { Drive.cut(mix) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
+        (h.newest.load(.Relaxed), h.refusals.load(.Relaxed), h.wrong.load(.Relaxed), count_after(small(), 40))
+    }
+}
+
+test "threads: the power goes while everyone's busy" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0u64..12 {
+            let pick = stir(seed * 100 + i)
+            let (newest, refusals, wrong, count) = trouble(Faults { slow: true, power: 1 + pick % 150 }, .Some(pick), i % 2 == 0)
+            if wrong != 0 || (count ?? 0) < newest { let _ = dbg("power ${1 + pick % 150}, mix $pick: heard of $newest, $wrong wrong, $count there") }
+            assert wrong == 0 && refusals >= 8
+            assert count is .Some(c) && c >= newest
+        }
+    }
+}
+
+test "threads: a write or flush fails while everyone's busy" (seed: u64) {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0u64..12 {
+            let pick = stir(seed * 100 + i)
+            let at = 1 + pick % 40
+            let f = if i % 4 == 0 { Faults { slow: true, write: at, ..Faults {} } } else { Faults { slow: true, flush: at, shows_lost: i % 2 == 0, ..Faults {} } }
+            let (newest, refusals, wrong, count) = trouble(f, if i % 3 == 0 { .None } else { .Some(pick) }, i % 2 == 0)
+            if wrong != 0 || (count ?? 0) < newest { let _ = dbg("fault $at, kind ${i % 4}, mix $pick: heard of $newest, $wrong wrong, $count there") }
+            assert wrong == 0 && refusals >= 8
+            assert count is .Some(c) && c >= newest
+        }
+    }
+}
+
+/// One save or one refusal, with a session of its own.
+priv fn by_itself(db: Store, saves: bool) -> Option<u64> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    .Some(if saves { save_next(s, 40) ?? { return .None } } else { ask(s) ?? { return .None } })
+}
+
+/// Long enough for another thread to get somewhere.
+priv fn a_moment() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(20)) ?? {} }
+
+/// The newest log record that a reader can see, or a lot if it can't read.
+priv fn safe_now(s: Session) -> u64 { let n = s.read() ?? { return 1000 }; let at = n.logged(); n.close(); at }
+
+test "threads: a refusal waits for the flush under it" {
+    for fails in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let db = open<Error>("/db", small(), next_again)?
+            defer db.close()
+            let reader = db.open_session()?
+            defer reader.close()
+            Drive.set_faults(Faults { hold: 1, flush: if fails { 1 } else { 0 } })
+            let answered = std.sync.Atomic.new<u64>(0)
+            let (saved, asked, early) = (false, false, 0u64)
+            scope {
+                let saver = fork { by_itself(db, true) == .Some(1) }
+                Drive.wait_for_hold()
+                // The write is in the log and its flush is under way. This one sees it, so the answer can't come out yet.
+                let asker = fork { let r = by_itself(db, false); answered.store(1, .Release); r == .Some(1) }
+                a_moment()
+                early = answered.load(.Acquire)
+                // Readers never wait, and don't see it.
+                early += safe_now(reader)
+                Drive.let_go()
+                saved = std.tasks.Task.join_ok(move saver)
+                asked = std.tasks.Task.join_ok(move asker)
+            }
+            assert early == 0 && saved == !fails && asked == !fails
+        }
+    }
+}
+
+test "threads: many readers and one writer, with far less memory than data" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let options = Options { write_bytes: 131_072, log_limit: 400_000, ..tight() }
+        let h = heard_nothing()
+        {
+            let db = open<Error>("/db", options, next_again)?
+            defer db.close()
+            {
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..1200 { let _ = save_next(s, 1000) catch { e => { let _ = dbg("save $i: $e, ${db.stats()}"); fail e } } }
+            }
+            let live = db.stats().live * hemolith.pages.PAGE
+            assert live > 3 * options.cache_bytes
+            crowd(db, Crowd { writers: 1, each: 400, readers: 8, keeps: 1000, every: 1 + 7 * (seed % 5), upkeep: seed % 2 == 0, checks: true }, h)
+            let _ = dbg("$live bytes of data, ${db.stats()}")
+        }
+        assert h.wrong.load(.Relaxed) == 0 && h.refusals.load(.Relaxed) == 0 && h.saves.load(.Relaxed) == 400
+        assert count_after(options, 1000) == .Some(1600)
+    }
+}
+
+test "threads: writes that come faster than tidy-ups can save them" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        // Memory is so small that a few writes fill it, and every flush is slow.
+        let options = Options { write_bytes: 131_072, ..tight() }
+        let h = heard_nothing()
+        {
+            let db = open<Error>("/db", options, next_again)?
+            defer db.close()
+            Drive.set_faults(Faults { slow: true })
+            // Half the time somebody promises to look after it, and then never does.
+            { let s = db.open_session()?; defer s.close(); s.upkeep()? }
+            crowd(db, Crowd { writers: 9, each: 60, readers: 1, keeps: 300, every: 11, upkeep: seed % 2 == 0, checks: false }, h)
+            let _ = dbg("most in the log ${h.log_most.load(.Relaxed)}, ${db.stats()}")
+        }
+        // Nobody was refused, and the log never got far past twice its limit: that, and what nine writers can add before they look.
+        assert h.wrong.load(.Relaxed) == 0 && h.refusals.load(.Relaxed) == 0 && h.saves.load(.Relaxed) == 540
+        assert h.log_most.load(.Relaxed) < 2 * options.log_limit + 9 * 16_384
+        Drive.set_faults(Faults {})
+        assert count_after(options, 300) == .Some(540)
+    }
+}

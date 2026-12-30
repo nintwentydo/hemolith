@@ -1,0 +1,332 @@
+// Finding every name in a request and settling every type, before any row is read.
+//
+// The checker reads the parsed request and writes a [[Plan]]. Everything it only reads is in `Asked`,
+// and everything it writes is in `Checker`, so it can look at one while it changes the other.
+namespace hemolith.run
+
+/// What a request is checked against.
+priv struct Asked {
+    priv request: view hemolith.query.Request,
+    /// What was parsed, for repeating someone's own words back to them.
+    priv text: [u8],
+    /// The whole structure. Only `sight.blood` looks for tables in it, because of what's hidden.
+    priv everything: view hemolith.schema.Schema,
+    /// The tables that the login behind the request can't use at all. Usually there are none.
+    priv hidden: [u32],
+    priv may_restructure: bool,
+    priv params: view Params,
+    /// The moment of the request, in microseconds.
+    priv now: i64,
+}
+
+priv struct Checker {
+    priv plan: Plan,
+    /// The row at each level, from the statement's own to the innermost small table's.
+    priv levels: Vec<Level>,
+    /// Why a total can't stand here, or `Fine`.
+    priv totals: TotalsHere,
+    /// The columns, while `order by` is being checked.
+    priv headings: Vec<Heading>,
+    priv sees_headings: bool,
+    /// Whether this is a table's `check`.
+    priv in_rule: bool,
+    /// Whether an earlier statement of this request changed any rows. If so, a reference can point at a
+    /// row that's gone, or that isn't there yet.
+    priv changed: bool,
+    priv needs: Vec<Need>,
+    /// Tables that a refusal could be about once it runs.
+    priv named: Vec<u32>,
+    /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
+    priv problem: Option<Error>,
+    /// Off for tests, which compare every answer with and without shortcuts.
+    priv shortcuts: bool,
+}
+
+priv struct Level { priv row: LevelRow, priv alias: Option<str> }
+
+priv enum LevelRow {
+    /// An insert, which has no row to read from.
+    Nothing,
+    /// A row of one of these tables.
+    Row(Vec<u32>),
+    Route(RouteRow),
+}
+
+/// What a route has. `start` and `end` are the tables at its ends, and `link` is the table it follows.
+@derive(Copy)
+priv struct RouteRow { priv start: u32, priv end: u32, priv link: u32, priv whole: bool }
+
+priv struct Heading { priv name: str, priv kind: Type }
+
+@derive(Copy, Eq)
+priv enum TotalsHere { Fine, InWhere, InGroup, InTotal, InSmall, InChange }
+
+/// An expression that's been checked.
+priv struct Found {
+    priv node: u32,
+    priv kind: Type,
+    /// Whether it's a whole route, which `kind` can't say.
+    priv is_route: bool,
+    priv soft: Soft,
+    priv at: hemolith.query.Span,
+}
+
+/// Whether a constant can still take the type of what it meets.
+@derive(Copy, Eq)
+priv enum Soft {
+    No,
+    /// Text in quotes.
+    Quoted,
+    Param,
+    /// A number, written out or sent as a parameter.
+    Number,
+    /// A sum of nothing but those.
+    Numbers,
+}
+
+/// A small table: some rows that go with one row, or all of a table.
+priv struct SmallTable { priv source: Source, priv tables: Vec<u32>, priv at: hemolith.query.Span }
+
+/// What a name can turn out to be.
+priv enum Named { Value(Found), Rows(SmallTable) }
+
+priv fn new_checker(shortcuts: bool) -> Checker {
+    Checker {
+        plan: new_plan(),
+        levels: [],
+        totals: .Fine,
+        headings: [],
+        sees_headings: false,
+        in_rule: false,
+        changed: false,
+        needs: [],
+        named: [],
+        problem: .None,
+        shortcuts,
+    }
+}
+
+/// Keeps the reason, and gives back the short version to fail with.
+@cold
+priv fn refuse(mut c: Checker, kind: Error.Kind, at: hemolith.query.Span, move message: str) -> Stop {
+    if c.problem is .None { c.problem = .Some(refusal(kind, .Some(at), message)) }
+    .Refused
+}
+
+/// The words of the request between two places.
+priv fn said(q: Asked, at: hemolith.query.Span) -> str {
+    let start = std.num.min(at.start.to_u64(), q.text.len())
+    let end = std.num.clamp(at.end.to_u64(), start, q.text.len())
+    shorten(std.text.from_utf8_lossy(q.text[start..end]))
+}
+
+/// The most of anyone's words a message repeats.
+priv const MOST_SAID: u64 = 60
+
+priv fn shorten(text: str) -> str {
+    if text.len() <= MOST_SAID { return text.clone() }
+    let end = text.floor_char_boundary(MOST_SAID)
+    "${text[..end]}…"
+}
+
+priv fn need(mut c: Checker, action: Action, table: u32) {
+    for i in 0..c.needs.len() { if c.needs[i].action == action && c.needs[i].table == table { return } }
+    c.needs.push(Need { action, table })
+}
+
+/// Notes that a refusal could name this table, or a row of it, once the request runs.
+priv fn might_name(mut c: Checker, table: u32) { if !c.named.contains(table) { c.named.push(table) } }
+
+// --- Building the plan ---
+
+/// Adds an expression with nothing inside it.
+priv fn add_node(mut c: Checker, op: Op, at: hemolith.query.Span, reads: u32, can_fail: bool) -> u32 {
+    add_deep(mut c, Node { op, at, reads, can_fail, depth: 1 })
+}
+
+priv fn add_deep(mut c: Checker, node: Node) -> u32 {
+    let id = c.plan.nodes.len().to_u32()
+    c.plan.nodes.push(node)
+    id
+}
+
+/// Adds an expression made from one other.
+priv fn add_over(mut c: Checker, op: Op, at: hemolith.query.Span, value: u32, can_fail: bool) -> u32 {
+    let inside = c.plan.nodes[value.to_u64()]
+    add_deep(mut c, Node { op, at, reads: inside.reads, can_fail: can_fail || inside.can_fail, depth: inside.depth + 1 })
+}
+
+priv fn add_pair(mut c: Checker, op: Op, at: hemolith.query.Span, left: u32, right: u32, can_fail: bool) -> u32 {
+    let a = c.plan.nodes[left.to_u64()]
+    let b = c.plan.nodes[right.to_u64()]
+    add_deep(mut c, Node { op, at, reads: std.num.min(a.reads, b.reads), can_fail: can_fail || a.can_fail || b.can_fail, depth: std.num.max(a.depth, b.depth) + 1 })
+}
+
+/// Keeps a value with the plan, and gives its number.
+priv fn add_constant(mut c: Checker, v: hemolith.value.Value) -> u32 {
+    let id = c.plan.constants.items.len().to_u32()
+    let cell = hold_value(mut c.plan.constants, v)
+    c.plan.constants.items.push(cell)
+    id
+}
+
+priv fn constant(mut c: Checker, v: hemolith.value.Value, move kind: Type, soft: Soft, at: hemolith.query.Span) -> Found {
+    let held = add_constant(mut c, v)
+    let node = add_node(mut c, .Constant(held), at, NOTHING, false)
+    Found { node, kind, is_route: false, soft, at }
+}
+
+/// Copies a value into a list of kept ones, without adding it to the list's items.
+priv fn hold_value(mut h: Held, v: hemolith.value.Value) -> Cell {
+    match v {
+        .Missing => .Missing,
+        .Text(x) => .Text(hold_bytes(mut h, x)),
+        .Bytes(x) => .Bytes(hold_bytes(mut h, x)),
+        .Json(x) => .Json(hold_bytes(mut h, x.text())),
+        .Bool(x) => .Bool(x),
+        .Enum(x) => .Enum(x),
+        .Int(x) => .Int(x),
+        .Decimal(x) => .Decimal(x),
+        .Float(x) => .Float(x),
+        .Date(x) => .Date(x),
+        .Time(x) => .Time(x),
+        .Timestamp(x) => .Timestamp(x),
+        .Reference(x) => .Ref(x),
+    }
+}
+
+@inline
+priv fn hold_bytes(mut h: Held, bytes: [u8]) -> Stretch {
+    let start = h.bytes.len().to_u32()
+    h.bytes.push_bytes(bytes)
+    Stretch { buffer: h.number, start, end: h.bytes.len().to_u32() }
+}
+
+/// The field of a table as the plan knows it.
+priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 {
+    for i in 0..c.plan.fields.len() {
+        let known: view PlanField = c.plan.fields[i]
+        // An earlier step of the request could have changed its type.
+        if known.slot == f.slot && known.table == table && known.kind == f.kind { return i.to_u32() }
+    }
+    let before = add_constant(mut c, f.before)
+    c.plan.fields.push(PlanField { table, slot: f.slot, kind: f.kind.clone(), before })
+    c.plan.fields.len().to_u32() - 1
+}
+
+// --- Types ---
+
+priv fn type_of(kind: hemolith.value.FieldType) -> Type {
+    match kind {
+        .Text => .Text,
+        .Bool => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Enum(number) => .Enum(number),
+        .Int => .Int,
+        .Decimal(places) => .Decimal(.Some(places)),
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        .Reference(tables) => .Row(tables.clone()),
+    }
+}
+
+/// The type in words, as in "an int". Rows and IDs say whose they are.
+priv fn a_type(q: Asked, f: Found) -> str {
+    if f.is_route { return "a route" }
+    a_kind(q, f.kind)
+}
+
+priv fn a_kind(q: Asked, t: Type) -> str {
+    match t {
+        .Null => "always missing",
+        .Int => "an int",
+        .Enum(_) => "an enum",
+        .Row(tables) => "a ${table_list(q, tables)} row",
+        .Id(tables) => if tables.is_empty() { "an ID" } else { "the ID of a ${table_list(q, tables)}" },
+        .Json => "json",
+        .Bytes => "bytes",
+        .Text => "text",
+        _ => "a ${t.name()}",
+    }
+}
+
+priv fn table_list(q: Asked, tables: [u32]) -> str {
+    let names: Vec<str> = [seen_name(q, t) for t in tables]
+    std.text.join(names, " or ")
+}
+
+priv fn table_name(s: hemolith.schema.Schema, number: u32) -> str {
+    if s.table(number) is .Some(t) { t.name.clone() } else { "table $number" }
+}
+
+/// Whether it's a number of any kind.
+priv fn is_number(t: Type) -> bool { t is .Int | .Decimal(_) | .Float }
+
+/// Whether `order by`, `distinct`, `min` and `max` can use it.
+priv fn is_sortable(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
+
+priv fn kind_of(t: Type) -> hemolith.value.Kind {
+    match t {
+        .Bool => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Enum(_) => .Enum,
+        .Int => .Int,
+        .Decimal(_) => .Decimal,
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        .Id(_) | .Row(_) => .Reference,
+        // A total of nothing but missing values never looks at one, so any kind will do.
+        .Text | .Null | .List(_) => .Text,
+    }
+}
+
+priv fn places_of(t: Type) -> Places {
+    match t {
+        .Decimal(.Some(n)) => .Fixed(n),
+        .Decimal(.None) => .AsNeeded,
+        _ => .NotDecimal,
+    }
+}
+
+// --- "Did you mean" ---
+
+/// A sentence that names the closest of the choices, or lists them if none is close.
+priv fn suggest(wrong: str, choices: Vec<str>) -> str {
+    if choices.is_empty() { return "There aren't any yet." }
+    if nearest(wrong, choices) is .Some(meant) { return "Did you mean '$meant'?" }
+    let sorted = choices.clone()
+    sorted.sort()
+    sorted.dedup()
+    let more = sorted.len() > MOST_CHOICES_SHOWN
+    if more { sorted.truncate(MOST_CHOICES_SHOWN) }
+    let listed = std.text.join(sorted, ", ")
+    if more { "Some of the choices are $listed." } else { "Choose from $listed." }
+}
+
+priv const MOST_CHOICES_SHOWN: u64 = 12
+
+priv fn nearest(wrong: str, choices: Vec<str>) -> Option<str> {
+    if wrong.len() > hemolith.query.MAX_NAME_BYTES { return .None }
+    let lower = std.text.ascii_lower_str(wrong)
+    let best: Option<str> = .None
+    // One letter wrong in three is a slip. More than that is another word.
+    let limit = std.num.min(lower.len() / 3, 3) + 1
+    for i in 0..choices.len() {
+        let other = std.text.ascii_lower_str(choices[i])
+        if other == lower { return .Some(choices[i].clone()) }
+        if limit <= 1 { continue }
+        if std.text.damerau_levenshtein(lower, other, limit - 1) is .Some(distance) {
+            if distance < limit {
+                limit = distance
+                best = .Some(choices[i].clone())
+            }
+        }
+    }
+    best
+}

@@ -1,0 +1,176 @@
+/// Row IDs: none is ever made twice, and none that has been used can be given again.
+namespace hemolith.tables
+
+/// A clock that says whatever a test wants, even one that goes backwards.
+layer At(ms: u64): std.sys.Clock {
+    fn now() -> u64 { ms * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (ms * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv const NOON: u64 = 1_800_000_000_000
+priv const YEAR: u64 = 365 * 24 * 3_600_000
+
+/// Adds rows to both tables by turns, checks each ID, and gives the last one.
+priv fn make_some(mut s: Session, count: u64, last: std.Uuid, is_kept: bool) -> std.Uuid needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    let newest = last
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for i in 0..count {
+            let t = schema.tables()[i % 2]
+            let row = row_of(schema, t.name, []) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+            let id = hemolith.run.Changes.insert(t.number, .None, row)?.id
+            // The tag takes the low 48 bits, so all the rest have to go up by themselves.
+            assert id.hi > newest.hi || id.hi == newest.hi && id.lo >> 48 > newest.lo >> 48
+            assert hemolith.value.is_v7(id)
+            assert is_ours(m.s.db.keys, t.number, id) && !is_ours(m.s.db.keys, schema.tables()[1 - i % 2].number, id)
+            newest = id
+        }
+        if is_kept { hemolith.run.Changes.finish(.None)? } else { hemolith.run.Changes.undo() }
+    }
+    newest
+}
+
+test "ids: every ID is new, whatever the clock does and however requests end" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(NOON) } { create("/db", small())? }
+        let last = std.Uuid.nil()
+        for round in 0u64..3 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if round == 0 { provide { At(NOON) } { restructure_now(mut s, [new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])? } }
+            // The first request after opening moves the limit, and is undone. The next one has to move it again.
+            last = provide { At(NOON + round) } { make_some(mut s, 3, last, false)? }
+            last = provide { At(NOON + round) } { make_some(mut s, 1500, last, true)? }
+            check_all_is_well(mut s)?
+            // All in one millisecond, then with a clock that went back a year, then with one that jumped ahead.
+            last = provide { At(NOON + round) } { make_some(mut s, 20, last, true)? }
+            last = provide { At(NOON - YEAR) } { make_some(mut s, 20, last, true)? }
+            last = provide { At(NOON - YEAR) } { make_some(mut s, 3, last, false)? }
+            last = provide { At(NOON + 60_000 * (round + 1)) } { make_some(mut s, 5, last, true)? }
+            check_all_is_well(mut s)?
+        }
+    }
+}
+
+test "ids: one that was used in a table can't be given to it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let ours = std.Uuid.nil()
+        for round in 0u64..3 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if round == 0 { restructure_now(mut s, [new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])? }
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+            let row = row_of(schema, "A", [])?
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                if round == 0 {
+                    ours = hemolith.run.Changes.insert(a, .None, row)?.id
+                    let _ = hemolith.run.Changes.insert(a, .Some(uid(1)), row)?
+                    let _ = hemolith.run.Changes.insert(a, .Some(uid(2)), row)?
+                    // Undone, so nobody ever had it.
+                    save_it()?
+                    begin_now()?
+                    let _ = hemolith.run.Changes.insert(a, .Some(uid(3)), row)?
+                    hemolith.run.Changes.undo()
+                } else if round == 1 {
+                    // Row 3 is still there. The others go, and each leaves its ID behind in its own way.
+                    for id in [ours, uid(1), uid(2)] {
+                        assert (try hemolith.run.Changes.insert(a, .Some(id), row)) == Result<hemolith.run.NewRow, hemolith.run.ChangeError>.Err(.IdTaken { table: a, id })
+                        hemolith.run.Changes.undo()
+                        begin_now()?
+                    }
+                    assert remove(schema, "A", [1, 2], 5)? == Vec.new<u64>()
+                    // A deleted row's ID is taken for the rest of the request that deleted it too.
+                    save_it()?
+                    begin_now()?
+                    let _ = remove(schema, "A", [3], 5)?
+                    assert (try hemolith.run.Changes.insert(a, .Some(uid(2)), row)) is .Err(.IdTaken { .. })
+                    hemolith.run.Changes.undo()
+                } else {
+                    for id in [ours, uid(1), uid(2)] {
+                        assert (try hemolith.run.Changes.insert(a, .Some(id), row)) == Result<hemolith.run.NewRow, hemolith.run.ChangeError>.Err(.IdTaken { table: a, id })
+                        hemolith.run.Changes.undo()
+                        begin_now()?
+                    }
+                    // Another table never had any of them, and nobody kept the third.
+                    for id in [ours, uid(1), uid(2)] { let _ = hemolith.run.Changes.insert(b, .Some(id), row)? }
+                    let _ = hemolith.run.Changes.insert(a, .Some(uid(3)), row)?
+                    save_it()?
+                }
+            }
+        }
+        let db = open("/db", small())?
+        defer db.close()
+        check_database(db)?
+    }
+}
+
+/// An ID that the key marked for table 7.
+priv fn marked(ms: u64, key: std.crypto.SipKey) -> std.Uuid {
+    let id = std.Uuid { hi: ms << 16 | 0x7000, lo: 0x8000_0000_0000_0000 }
+    std.Uuid { hi: id.hi, lo: id.lo | tag_of(key, 7, id) }
+}
+
+test "ids: an old key only counts for IDs from while it was used" {
+    let (new, old) = (sip_key(b"sixteen bytes..."), sip_key(b"another sixteen."))
+    let keys = [IdKey { key: new, stopped: 0 }, IdKey { key: old, stopped: 1000 }]
+    assert is_ours(keys, 7, marked(999, old)) && is_ours(keys, 7, marked(1000, old)) && !is_ours(keys, 7, marked(1001, old))
+    assert is_ours(keys, 7, marked(999, new)) && is_ours(keys, 7, marked(1001, new)) && !is_ours(keys, 8, marked(1001, new))
+    assert !is_ours(keys, 7, std.Uuid { hi: 1000 << 16 | 0x7000, lo: 0x8000_0000_0000_0000 })
+}
+
+test "ids: one that's only in a kept refusal is never made again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(NOON) } { create("/db", small())? }
+        let last = std.Uuid.nil()
+        let before: Vec<(u64, u64, u64)> = []
+        for round in 0u64..3 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if round == 0 { provide { At(NOON) } { restructure_now(mut s, [new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])? } }
+            // The limit comes back from the log.
+            if round > 0 { assert fingerprint(mut s)? == before }
+            // The clock is an hour behind each time the database is opened, so only the limit can keep the new IDs apart from the old.
+            let now = NOON - round * HOUR_MS
+            last = provide { At(now) } { make_some(mut s, 3, last, false)? }
+            assert last.hi >> 16 >= limit_of(mut s)?
+            provide { At(now) } { refuse_with(mut s, std.Uuid { hi: now << 16 | 0x7000, lo: 1 << 63 | round })? }
+            assert last.hi >> 16 < limit_of(mut s)?
+            // One that has nothing new to cover leaves it alone.
+            let limit = limit_of(mut s)?
+            provide { At(now) } { refuse_with(mut s, std.Uuid { hi: now << 16 | 0x7000, lo: 1 << 63 | 100 + round })? }
+            assert limit_of(mut s)? == limit
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+    }
+}
+
+/// The limit on IDs that's saved.
+priv fn limit_of(mut s: Session) -> u64 needs { std.sys.Fs } fails { Error, hemolith.pages.Error } {
+    let m = s.start()?
+    defer m.close()
+    let value: Vec<u8> = []
+    if m.snapshot.tree(META)?.get(b"ids", mut value)? { std.bytes.load_u64_be(value, 0) } else { 0 }
+}
+
+priv fn refuse_with(mut s: Session, id: std.Uuid) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } { assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: hemolith.run.WriteKey { id, fingerprint: [1; 32] }, reply: [1] })? == .New }
+}

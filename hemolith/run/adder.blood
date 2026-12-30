@@ -1,0 +1,116 @@
+// Totals, one value at a time.
+namespace hemolith.run
+
+/// A running total. It copies the best value of a `min` or `max`, because the row it came from goes.
+priv struct Adder {
+    priv what: hemolith.value.Aggregate,
+    priv distinct: bool,
+    priv rows: u64,
+    /// How many weren't missing. With `distinct`, how many different ones.
+    priv known: u64,
+    /// Only used by `sum` and `avg`.
+    priv sum: hemolith.value.Total,
+    priv best: Cell,
+    priv best_bytes: Vec<u8>,
+    /// Only used with `distinct`.
+    priv seen: Seen,
+    /// Why it couldn't work out one of its values. It only counts if something reads the total.
+    priv failed: Option<Error>,
+}
+
+priv fn new_adder(mut r: Runner, what: hemolith.value.Aggregate, distinct: bool, kind: hemolith.value.Kind, places: Places) -> Adder fails { Stop } {
+    let least: u8 = if places is .Fixed(n) { n } else { 0u8 }
+    let adds: hemolith.value.Aggregate = if what is .Sum | .Average { what } else { .CountRows }
+    let sum = hemolith.value.Total.of_kind(adds, kind, least) catch { _ => fail stop(mut r, .Unsupported, NOWHERE, "That can't be added up.") }
+    Adder { what, distinct, rows: 0, known: 0, sum, best: .Missing, best_bytes: [], seen: new_seen(), failed: .None }
+}
+
+priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) fails { Stop } {
+    a.rows += 1
+    if cell is .Missing {
+        a.sum.add(.Missing) catch { e => fail sum_refused(mut r, e, true, NOWHERE) }
+        return
+    }
+    if a.distinct {
+        let (_, is_new) = place_cells(p, mut r, mut a.seen, [cell])?
+        if !is_new { return }
+    }
+    a.known += 1
+    match a.what {
+        .Count | .CountRows => {},
+        .Sum | .Average => a.sum.add(number_value(cell)) catch { e => fail sum_refused(mut r, e, true, NOWHERE) },
+        .Min | .Max => {
+            if a.known > 1 {
+                let o = order_cells(cell, bytes_of(p, r, cell), a.best, a.best_bytes)
+                let better = if a.what is .Min { o is .Less } else { o is .Greater }
+                if !better { return }
+            }
+            a.best = cell
+            a.best_bytes.clear()
+            a.best_bytes.push_bytes(bytes_of(p, r, cell))
+        },
+    }
+}
+
+/// Why there's no total.
+@derive(Copy)
+priv enum NoTotal {
+    /// [[Adder.failed]] says why.
+    Failed,
+    Sum(hemolith.value.Error),
+}
+
+/// The total so far. The best of some text is still in `best_bytes`.
+priv fn finish_adder(a: Adder) -> hemolith.value.Value fails { NoTotal } {
+    if a.failed.is_some() { fail .Failed }
+    match a.what {
+        .CountRows => .Int(a.rows.to_i64()),
+        .Count => .Int(a.known.to_i64()),
+        .Min | .Max => .Missing,
+        .Sum | .Average => a.sum.finish() catch { e => fail .Sum(e) },
+    }
+}
+
+/// A total of the group being read.
+priv fn total_answer(p: Plan, mut r: Runner, t: u32, at: hemolith.query.Span) -> Cell fails { Stop } {
+    let number = r.group * r.total_width + (t - r.first_total).to_u64()
+    let found = try finish_adder(r.adders[number])
+    let places = p.totals[t.to_u64()].places
+    match move found {
+        .Err(.Failed) => {
+            r.problem = r.adders[number].failed.clone()
+            fail .Refused
+        },
+        .Err(.Sum(e)) => fail sum_refused(mut r, e, places is .Fixed(_), at),
+        .Ok(v) => match r.adders[number].what {
+            .Min | .Max => match r.adders[number].best {
+                .Text(_) => .Text(Stretch { buffer: BEST, start: number.to_u32(), end: 0 }),
+                .Bytes(_) => .Bytes(Stretch { buffer: BEST, start: number.to_u32(), end: 0 }),
+                other => other,
+            },
+            _ => settle_number(mut r, v, places, at)?,
+        },
+    }
+}
+
+/// A total of a small table. Text is copied in with the other short-lived values.
+priv fn small_total(mut r: Runner, a: Adder, places: Places, at: hemolith.query.Span) -> Cell fails { Stop } {
+    match (try finish_adder(a)) {
+        .Err(.Failed) => {
+            r.problem = a.failed.clone()
+            fail .Refused
+        },
+        .Err(.Sum(e)) => fail sum_refused(mut r, e, places is .Fixed(_), at),
+        .Ok(v) => match a.what {
+            .Min | .Max => match a.best {
+                .Text(_) => .Text(hold_bytes(mut r.short, a.best_bytes)),
+                .Bytes(_) => .Bytes(hold_bytes(mut r.short, a.best_bytes)),
+                other => other,
+            },
+            _ => settle_number(mut r, v, places, at)?,
+        },
+    }
+}
+
+/// What a total's set takes, to be given back once the total is done with.
+priv fn adder_weight(a: Adder) -> u64 { seen_weight(a.seen) }

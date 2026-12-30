@@ -1,0 +1,162 @@
+/// Writes that are sent more than once.
+namespace hemolith.tables
+
+priv const HOUR: u64 = 3_600_000
+
+/// A write ID from `hour`, counted from 1970.
+priv fn write_key(hour: u64, n: u64, print: u8) -> hemolith.run.WriteKey {
+    hemolith.run.WriteKey { id: std.Uuid { hi: (hour * HOUR) << 16 | 0x7000, lo: 0x8000_0000_0000_0000 | n }, fingerprint: [print; 32] }
+}
+
+/// What the database says about a write at this moment.
+priv fn standing(mut s: Session, ms: u64, write: hemolith.run.WriteKey) -> hemolith.run.Earlier needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ChangeError } { provide { At(ms) } { standing_now(mut s, write)? } }
+
+priv fn standing_now(mut s: Session, write: hemolith.run.WriteKey) -> hemolith.run.Earlier needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let e = hemolith.run.Changes.earlier(write)?
+        hemolith.run.Changes.undo()
+        hemolith.run.Changes.settle()?
+        e
+    }
+}
+
+/// A request that changes nothing but keeps a reply.
+priv fn keep(mut s: Session, ms: u64, write: hemolith.run.WriteKey, reply: u8) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ChangeError } { provide { At(ms) } { keep_now(mut s, write, reply)? } }
+
+priv fn keep_now(mut s: Session, write: hemolith.run.WriteKey, reply: u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [reply] }))?
+    }
+}
+
+test "replies: a write gets its first reply back, refusals included" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Room for the longest reply.
+        let options = small()
+        options.store.write_bytes = 4_194_304
+        options.store.log_limit = 4_194_304
+        options.store.log.pending_limit = 2_097_152
+        create("/db", options)?
+        let (write, other, no) = (write_key(0, 1, 1), write_key(0, 1, 2), write_key(0, 2, 1))
+        for round in 0u64..2 {
+            let db = open("/db", options)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                if round == 0 {
+                    begin_now()?
+                    assert hemolith.run.Changes.earlier(write)? == .New
+                    hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [7] }))?
+                    begin_now()?
+                    // A reply goes with its request, so undoing takes it away.
+                    hemolith.run.Changes.undo()
+                    assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: no, reply: [8] })? == .New
+                }
+                assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: no, reply: [9] })? == .Same([8])
+                assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: [9] })? == .Same([7])
+                assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: other, reply: [9] })? == .Different
+                begin_now()?
+                assert hemolith.run.Changes.earlier(no)? == .Same([8])
+                assert hemolith.run.Changes.earlier(write)? == .Same([7])
+                assert hemolith.run.Changes.earlier(other)? == .Different
+                // Nobody asked first, so this would have hidden that the write happened twice.
+                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [1] }))) == Result<(), hemolith.run.ChangeError>.Err(refused("write_id_used", 0))
+                hemolith.run.Changes.undo()
+                hemolith.run.Changes.settle()?
+                begin_now()?
+                let long = hemolith.run.SavedReply { write: write_key(0, 3, 0), reply: Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES + 1, 0) }
+                assert (try hemolith.run.Changes.finish(.Some(long))) == Result<(), hemolith.run.ChangeError>.Err(refused("reply_too_long", hemolith.run.MAX_REPLY_BYTES + 1))
+                hemolith.run.Changes.undo()
+                // The longest there can be, saved and given back whole.
+                begin_now()?
+                if round == 0 {
+                    hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 4, 0), reply: Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES, 3) }))?
+                } else { assert hemolith.run.Changes.earlier(write_key(0, 4, 0))? == .Same(Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES, 3)) }
+            }
+        }
+        let db = open("/db", options)?
+        defer db.close()
+        check_database(db)?
+    }
+}
+
+test "replies: a write ID has to be a UUIDv7 from no more than a day ahead" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let day = write_key(124, 1, 0).id
+        for id in [write_key(100, 0, 0).id, day, write_key(76, 0, 0).id] { assert standing(mut s, 100 * HOUR, hemolith.run.WriteKey { id, fingerprint: [0u8; 32] })? == .New }
+        // A day and a millisecond, a day and an hour, the last time there is, version 4, and the wrong variant.
+        let bad = [
+            std.Uuid { hi: day.hi + 0x1_0000, lo: day.lo }, write_key(125, 1, 0).id, std.Uuid { hi: 0xffff_ffff_ffff_7000, lo: day.lo },
+            std.Uuid { hi: day.hi ^ 0x3000, lo: day.lo }, std.Uuid { hi: day.hi, lo: 1 }, std.Uuid.nil(),
+        ]
+        let m = s.start()?
+        defer m.close()
+        provide { At(100 * HOUR), Tables.Stored(m) } {
+            for id in bad {
+                let write = hemolith.run.WriteKey { id, fingerprint: [0u8; 32] }
+                assert (try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: [] })) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(.BadWriteId)
+                begin_now()?
+                assert (try hemolith.run.Changes.earlier(write)) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(.BadWriteId)
+                assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write, reply: [] }))) == Result<(), hemolith.run.ChangeError>.Err(.BadWriteId)
+                hemolith.run.Changes.undo()
+            }
+        }
+    }
+}
+
+test "replies: one that's too old is refused, and never run again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(100 * HOUR) } { create("/db", small())? }
+        for round in 0u64..2 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if round == 0 {
+                keep(mut s, 100 * HOUR, write_key(100, 5, 1), 1)?
+                // More old ones than one write clears away.
+                for n in 0..40u64 { keep(mut s, 100 * HOUR, write_key(101, n, 1), 2)? }
+                keep(mut s, 124 * HOUR, write_key(124, 1, 1), 3)?
+                // A day to the millisecond is still a day.
+                assert standing(mut s, 124 * HOUR, write_key(100, 5, 1))? == .Same([1])
+                assert standing(mut s, 124 * HOUR, write_key(100, 6, 1))? == .New
+                // After that, one with no record could have run before. One that still has a record gets its reply.
+                assert standing(mut s, 124 * HOUR + 1, write_key(100, 6, 1))? == .Expired
+                assert standing(mut s, 124 * HOUR + 1, write_key(100, 5, 1))? == .Same([1])
+                // The next write clears that one away. The clock goes back, and it's still refused, because of the floor.
+                keep(mut s, 124 * HOUR + 1, write_key(124, 2, 1), 4)?
+            }
+            assert standing(mut s, 100 * HOUR, write_key(100, 5, 1))? == .Expired
+            assert standing(mut s, 100 * HOUR, write_key(100, 4, 1))? == .Expired
+            assert standing(mut s, 100 * HOUR, write_key(100, 6, 1))? == .New
+            assert standing(mut s, 100 * HOUR, write_key(101, 0, 1))? == .Same([2])
+            check_all_is_well(mut s)?
+        }
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        // 32 at a time, so the last of the 40 is there until the write after this one.
+        keep(mut s, 126 * HOUR, write_key(126, 1, 1), 5)?
+        assert standing(mut s, 126 * HOUR, write_key(101, 31, 1))? == .Expired
+        assert standing(mut s, 126 * HOUR, write_key(101, 32, 1))? == .Same([2])
+        keep(mut s, 126 * HOUR, write_key(126, 2, 1), 5)?
+        assert standing(mut s, 126 * HOUR, write_key(101, 39, 1))? == .Expired
+        assert standing(mut s, 126 * HOUR, write_key(124, 1, 1))? == .Same([3])
+        check_all_is_well(mut s)?
+    }
+}

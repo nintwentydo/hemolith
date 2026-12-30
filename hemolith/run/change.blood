@@ -1,0 +1,368 @@
+// Running `insert`, `update`, `delete` and structure commands.
+namespace hemolith.run
+
+/// Runs every step. The answer is the last one's, if that was a `select`.
+priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    let changed: u64 = 0
+    let answer: Option<Answer> = .None
+    for i in 0..ready.steps.len() {
+        // The first look is before anything runs, because the wait for its turn could have been long.
+        check_time(mut r, 1)?
+        answer = .None
+        let schema: view hemolith.schema.Schema = schema_before(ready, i)
+        match ready.steps[i] {
+            .Read(s) => {
+                let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
+                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, move k, rows)?) }
+            },
+            .Insert(s) => {
+                run_insert(ready.plan, mut r, s, schema)?
+                changed += 1
+            },
+            .Update(s) => changed += run_update(ready.plan, mut r, s, schema)?,
+            .Delete(s) => changed += run_delete(ready.plan, mut r, s, schema)?,
+            .Structure(s) => run_structure(ready.plan, mut r, s, schema)?,
+        }
+    }
+    Done { answer: move answer, changed }
+}
+
+/// The structure that step `i` sees.
+priv fn schema_before(ready: Ready, i: u64) -> view hemolith.schema.Schema from { ready } {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if ready.steps[at] is .Structure(s) { return s.next }
+    }
+    ready.known.schema
+}
+
+@cold
+priv fn change_refused(mut r: Runner, e: ChangeError, schema: hemolith.schema.Schema, at: hemolith.query.Span) -> Stop {
+    let why = change_error(e, schema, r.unseen, at)
+    r.problem = .Some(why)
+    .Refused
+}
+
+/// Notes that the rows have changed, so nothing read before counts any more.
+priv fn mark_changed(mut r: Runner) {
+    r.changed = true
+    forget(mut r)
+}
+
+priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    look_up_ones(p, mut r, s.ones)?
+    let values: Vec<hemolith.value.Value> = Vec.with_capacity(s.values.len())
+    for _ in 0..s.values.len() { values.push(.Missing) }
+    let id: Option<std.Uuid> = .None
+    for i in 0..s.order.len() {
+        if s.order[i] == NOTHING {
+            let .Some(node) = s.id else { continue }
+            match eval(p, mut r, node)? {
+                .Ref(to) => id = .Some(to.id),
+                // It's refused below, once the other values have been worked out.
+                _ => id = .Some(std.Uuid.nil()),
+            }
+            continue
+        }
+        let slot = s.order[i].to_u64()
+        let .Some(kind) = s.table.slots[slot] else { continue }
+        let cell = eval(p, mut r, s.values[slot])?
+        values[slot] = cell_value(p, r, cell, kind)
+    }
+    if id == Option.Some(std.Uuid.nil()) {
+        fail stop(mut r, .NeedsValue, s.at, "The ID is missing. Leave it out, and Hemolith makes one.")
+    }
+    write_row(mut r, s.table, values, s.at)?
+    spend(mut r, 1)?
+    let made = Changes.insert(s.table.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    mark_changed(mut r)
+    check_new_row(p, mut r, s.table, made.number, made.id)?
+}
+
+/// Puts values into row form, in `new_row`.
+priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>, at: hemolith.query.Span) fails { Stop } {
+    r.new_row.clear()
+    hemolith.value.push_row(mut r.new_row, t.version, t.slots, values) catch {
+        e => fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. ${e.message()}"),
+    }
+    check_memory(mut r)?
+}
+
+/// Checks the row in `new_row`: every required field has something, and no rule says it's wrong.
+priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std.Uuid) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..t.required.len() {
+        let slot = t.required[i].slot.to_u64()
+        let there: Option<bool> = {
+            let opened = hemolith.value.Row.open(r.new_row)
+            if opened is .Some(row) { .Some(if slot < row.slots { row.has(slot) } else { !(t.before[slot] is .Missing) }) } else { .None }
+        }
+        match there {
+            .Some(true) => {},
+            .Some(false) => fail stop(mut r, .NeedsValue, NOWHERE, "${t.name}.${t.required[i].name} needs a value."),
+            .None => fail damaged(mut r),
+        }
+    }
+    if t.checks.is_empty() { return }
+    r.spots[0] = Spot { table: t.number, number, id, buffer: NEW_ROW, item: 0 }
+    for i in 0..t.checks.len() {
+        let answer = try eval(p, mut r, t.checks[i].condition)
+        if answer is .Err(_) { blame_rule(mut r, t.name, t.checks[i].text) }
+        // Only a definite "no" breaks a rule.
+        if answer? is .Bool(false) {
+            fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${t.checks[i].text}).")
+        }
+    }
+}
+
+/// Says which rule couldn't be worked out. The place is in the rule, which isn't in the request, so it goes.
+@cold
+priv fn blame_rule(mut r: Runner, table: str, rule: str) {
+    let .Some(why) = std.mem.replace(mut r.problem, .None) else { return }
+    let message: str = match why.kind {
+        .DivideByZero | .NumberOverflow | .Underflow | .Inexact => "There's no telling whether a row suits a rule of $table, which is check ($rule). ${why.message}",
+        _ => why.message.clone(),
+    }
+    r.problem = .Some(refusal(why.kind, .None, message))
+}
+
+/// What a statement matched, before anything is changed.
+priv struct Matched { priv numbers: Vec<u64>, priv ids: Vec<std.Uuid> }
+
+/// Refuses unless `one` found just the one row.
+priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, at: hemolith.query.Span) fails { Stop } {
+    if one && count != 1 { fail stop(mut r, .NotOne, at, "$what one has to match exactly one $table, and it matched $count. Nothing was changed.") }
+}
+
+priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    look_up_ones(p, mut r, s.ones)?
+    let found = Matched { numbers: [], ids: [] }
+    // Every new row is worked out from the old ones before any of them changes.
+    let bytes: Vec<u8> = []
+    let ends: Vec<u64> = []
+    let why: Option<Error> = .None
+    start(p, mut r, s.body)?
+    while next(p, mut r, s.body)? {
+        let spot = r.spots[0]
+        found.numbers.push(spot.number)
+        found.ids.push(spot.id)
+        if why.is_some() { continue }
+        let before = mark(r)
+        let made = try changed_row(p, mut r, s, spot)
+        release(mut r, before)
+        if made is .Err(_) {
+            why = .Some(hold_back(mut r)?)
+            continue
+        }
+        bytes.push_bytes(r.new_row)
+        ends.push(bytes.len())
+        hold_other(mut r, r.new_row.len() + 32)?
+    }
+    check_one(mut r, s.one, found.numbers.len(), "update", s.table.name, s.at)?
+    raise(mut r, move why)?
+    let from: u64 = 0
+    for i in 0..found.numbers.len() {
+        r.new_row.clear()
+        r.new_row.push_bytes(bytes[from..ends[i]])
+        from = ends[i]
+        check_new_row(p, mut r, s.table, found.numbers[i], found.ids[i])?
+        spend(mut r, 1)?
+        Changes.update(s.table.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    }
+    let_go(mut r, bytes.len() + ends.len() * 32)
+    if !found.numbers.is_empty() { mark_changed(mut r) }
+    found.numbers.len()
+}
+
+/// Puts what a row will be into `new_row`.
+priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, spot: Spot) needs { Rows, std.sys.Clock } fails { Stop } {
+    let values: Vec<hemolith.value.Value> = Vec.with_capacity(s.values.len())
+    for slot in 0..s.values.len() {
+        let old: hemolith.value.Read<hemolith.value.Value> = if s.values[slot] != NOTHING { .Missing } else { old_value(r, s.table, spot, slot) }
+        match move old {
+            .Here(v) => values.push(move v),
+            .Missing => values.push(.Missing),
+            .NotYet => values.push(s.table.before[slot].clone()),
+            .Damaged => fail damaged(mut r),
+        }
+    }
+    for i in 0..s.order.len() {
+        let slot = s.order[i].to_u64()
+        let .Some(kind) = s.table.slots[slot] else { continue }
+        let cell = eval(p, mut r, s.values[slot])?
+        values[slot] = cell_value(p, r, cell, kind)
+    }
+    write_row(mut r, s.table, values, s.at)?
+}
+
+priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.value.Read<hemolith.value.Value> {
+    let .Some(kind) = t.slots[slot] else { return .Missing }
+    let .Some(row) = hemolith.value.Row.open(row_at(r, spot.buffer, spot.item)) else { return .Damaged }
+    row.value(slot, kind)
+}
+
+priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    look_up_ones(p, mut r, s.ones)?
+    let numbers: Vec<u64> = []
+    start(p, mut r, s.body)?
+    while next(p, mut r, s.body)? {
+        numbers.push(r.spots[0].number)
+        hold_other(mut r, 8)?
+    }
+    check_one(mut r, s.one, numbers.len(), "delete", table_name(schema, s.table), s.at)?
+    if numbers.is_empty() { return 0 }
+    let cleared: Vec<RowAt> = []
+    Changes.delete(s.table, numbers, r.work_left, mut cleared) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    let_go(mut r, numbers.len() * 8)
+    spend(mut r, numbers.len() + cleared.len())?
+    mark_changed(mut r)
+    check_cleared(p, mut r, s, cleared)?
+    numbers.len()
+}
+
+/// Checks the rows that had a reference cleared, because that can break a rule.
+priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>) needs { Rows, std.sys.Clock } fails { Stop } {
+    let batch = RowBatch.new()
+    for i in 0..cleared.len() {
+        for j in 0..s.cleared.len() {
+            let t: view TablePlan = s.cleared[j]
+            if t.number != cleared[i].table { continue }
+            batch.reset(1, BATCH_BYTES)
+            Rows.get(t.number, [cleared[i].number], mut batch) catch { e => fail read_failed(mut r, e) }
+            if batch.len() != 1 || !batch.is_here(0) { fail broken_storage(mut r) }
+            r.new_row.clear()
+            r.new_row.push_bytes(batch.row(0))
+            check_new_row(p, mut r, t, batch.number(0), batch.id(0))?
+        }
+    }
+}
+
+// --- Structure ---
+
+priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    let batch = RowBatch.new()
+    for i in 0..s.unsaid.len() {
+        batch.reset(1, BATCH_BYTES)
+        let _ = Rows.scan(s.unsaid[i].table, .None, mut batch) catch { e => fail read_failed(mut r, e) }
+        if batch.len() > 0 {
+            fail stop(mut r, .LosesData, s.unsaid[i].at, "This would lose ${s.unsaid[i].what}, and there's data in it. If that's what you want, add with data.")
+        }
+    }
+    Changes.restructure(s.next, s.steps) catch {
+        e => {
+            let at = step_place(s, e)
+            if e is .DoesNotFit { step, slot, .. } {
+                if step < s.steps.len() && has_number(r.unseen, s.steps[step].table) {
+                    let what = if slot is .Some(_) { "a value in a row" } else { "a row" }
+                    fail stop(mut r, .DoesNotFit, at, "This doesn't suit what's already saved: $what that this login can't read doesn't fit.")
+                }
+            }
+            fail change_refused(mut r, e, if e is .NotEmpty { .. } { schema } else { s.next }, at)
+        },
+    }
+    mark_changed(mut r)
+    for i in 0..s.again.len() { check_saved_rows(p, mut r, s.again[i])? }
+}
+
+/// Where in the request the change was that a step belongs to.
+priv fn step_place(s: StructureStep, e: ChangeError) -> hemolith.query.Span {
+    let step: u64 = match e {
+        .NotEmpty { step } => step,
+        .DoesNotFit { step, .. } => step,
+        _ => return NOWHERE,
+    }
+    if step >= s.steps.len() || s.steps[step].change >= s.places.len() { return NOWHERE }
+    s.places[s.steps[step].change]
+}
+
+/// Asks a table's rules about every row that's saved, once they've changed.
+priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std.sys.Clock } fails { Stop } {
+    let batch = RowBatch.new()
+    let after: Option<u64> = .None
+    while true {
+        batch.reset(MOST_ROWS, BATCH_BYTES)
+        let more = Rows.scan(t.number, after, mut batch) catch { e => fail read_failed(mut r, e) }
+        for i in 0..batch.len() {
+            r.new_row.clear()
+            r.new_row.push_bytes(batch.row(i))
+            check_new_row(p, mut r, t, batch.number(i), batch.id(i))?
+        }
+        spend(mut r, batch.len())?
+        check_time(mut r, batch.len())?
+        if !more { return }
+        if batch.len() == 0 { fail broken_storage(mut r) }
+        after = .Some(batch.number(batch.len() - 1))
+    }
+}
+
+// --- What a refusal from the storage means ---
+
+@cold
+/// `unseen` is the tables whose rows this login can't read.
+priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u32], at: hemolith.query.Span) -> Error {
+    let place: Option<hemolith.query.Span> = if at == NOWHERE { .None } else { .Some(at) }
+    match e {
+        .StructureChanged => refusal(.SchemaChanged, .None, "The structure of the database keeps changing. Nothing was changed. Try again."),
+        .BadWriteId => refusal(.BadWriteId, .None, "A write's ID has to be a UUIDv7 made when it's first sent, by a clock that's right."),
+        .IdTaken { table, id } => refusal(.IdTaken, place, "${table_name(schema, table)} has already used the ID $id."),
+        .UniqueClash { table, index, ids: (first, second) } => {
+            let which: str = if has_number(unseen, table) { "" } else { ": $first and $second" }
+            refusal(.UniqueClash, .None, "Two rows of ${table_name(schema, table)} have the same ${unique_fields(schema, table, index)}, which has to be unique$which.")
+        },
+        .MissingRow { table, slot, target, .. } => {
+            let what = if has_number(unseen, target.table) { "row" } else { table_name(schema, target.table) }
+            refusal(.MissingRow, .None, "${field_words(schema, table, slot)} points at a $what that isn't there.")
+        },
+        .DeleteBlocked(found) => {
+            let out: Vec<InTheWay> = []
+            let words: Vec<str> = []
+            let hidden = false
+            for i in 0..found.len() {
+                if has_number(unseen, found[i].table) {
+                    hidden = true
+                    continue
+                }
+                let table = table_name(schema, found[i].table)
+                let field = if schema.table(found[i].table) is .Some(t) { field_name(t, found[i].slot) } else { "" }
+                words.push("${found[i].count} in $table, through $field")
+                out.push(InTheWay { table, field, count: found[i].count, first: found[i].first.clone() })
+            }
+            if hidden { words.push("some that this login can't see") }
+            Error { kind: .DeleteBlocked, at: .None, message: "Rows still point at what this deletes: ${std.text.join(words, " and ")}.", blockers: out, hidden_blockers: hidden, maybe_done: false }
+        },
+        .TooManyRows => refusal(.WorkLimit, place, "This delete reaches too many rows for one request. Nothing was changed. Delete them in smaller lots."),
+        .KeyTooLong { table, index, .. } => refusal(.KeyTooLong, place, "What's in ${unique_fields(schema, table, index)} of a ${table_name(schema, table)} is too long to index."),
+        .NotEmpty { .. } => refusal(.NotEmpty, place, "This only works on a table with no rows, because they'd have nothing in the new field. Give it a default, or make it optional."),
+        .DoesNotFit { slot, id, .. } => {
+            let what = if slot is .Some(_) { "a value in the row" } else { "the row" }
+            refusal(.DoesNotFit, place, "This doesn't suit what's already saved: $what with the ID $id doesn't fit.")
+        },
+        .Failed(why) => storage_error(why),
+        // Whoever ends the request puts it in words. See [[nobody_knows]].
+        .MaybeSaved(why) => Error { maybe_done: true, ..storage_error(why) },
+    }
+}
+
+priv fn field_words(schema: hemolith.schema.Schema, table: u32, slot: u16) -> str {
+    let .Some(t) = schema.table(table) else { return "A field" }
+    "${t.name}.${field_name(t, slot)}"
+}
+
+/// The fields of a unique rule or an index, in words.
+priv fn unique_fields(schema: hemolith.schema.Schema, table: u32, index: u32) -> str {
+    let .Some(t) = schema.table(table) else { return "values" }
+    for i in 0..t.uniques.len() {
+        if t.uniques[i].number == index {
+            let names: Vec<str> = [field_name(t, slot) for slot in t.uniques[i].fields]
+            return std.text.join(names, " and ")
+        }
+    }
+    for i in 0..t.indexes.len() {
+        if t.indexes[i].number == index {
+            let names: Vec<str> = [field_name(t, f.slot) for f in t.indexes[i].fields]
+            return std.text.join(names, " and ")
+        }
+    }
+    for i in 0..t.fields.len() { if t.fields[i].index == Option.Some(index) { return t.fields[i].name.clone() } }
+    "values"
+}

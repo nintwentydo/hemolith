@@ -1,0 +1,427 @@
+/// One test for each rule about links, unique values, deletes and row numbers that's easy to miss.
+namespace hemolith.tables
+
+test "rules: a link that goes both ways is found from both ends, and one from a row to itself comes once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("Knows", [end_field("a", "P", .Restrict), end_field("b", "P", .Cascade)], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            let (a, b) = (index_of(schema, "Knows", "a"), index_of(schema, "Knows", "b"))
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1..=4u64 { let _ = put_row(schema, "P", i, [])? }
+                for (id, x, y) in [(11u64, 1u64, 2u64), (12, 3, 1), (13, 1, 1)] { let _ = put_row(schema, "Knows", id, [("a", ref_to(p, x)), ("b", ref_to(p, y))])? }
+                for index in [a, b] {
+                    assert whole_links(index, p, 1)? == [(1u64, 2u64), (2, 3), (3, 1)]
+                    assert whole_links(index, p, 2)? == [(1u64, 1u64)]
+                    assert whole_links(index, p, 3)? == [(2u64, 1u64)]
+                    assert whole_links(index, p, 4)? == Vec.new<(u64, u64)>()
+                    assert whole_targets(index, p)? == [1u64, 2, 3]
+                }
+                save_it()?
+            }
+        }
+        check_database(db)?
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let p = number_of_table(schema, "P")
+        let a = index_of(schema, "Knows", "a")
+        provide { Tables.Stored(m) } {
+            // The rule at `a` is `restrict` and the one at `b` is `cascade`. Row 2 is only ever at `b`.
+            begin_now()?
+            assert remove(schema, "P", [2], 2)? == Vec.new<u64>()
+            // Its entries and its link are gone, and the row at the other end has one link fewer.
+            assert whole_links(a, p, 2)? == Vec.new<(u64, u64)>()
+            assert whole_links(a, p, 1)? == [(2u64, 3u64), (3, 1)]
+            assert whole_targets(a, p)? == [1u64, 3]
+            save_it()?
+        }
+        check_database(db)?
+    }
+}
+
+/// Every target of a reference, in batches of 2.
+priv fn whole_targets(index: u32, table: u32) -> Vec<u64> needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let batch = hemolith.run.NumberBatch.new()
+    let after: Option<u64> = .None
+    let all: Vec<u64> = []
+    while true {
+        batch.reset(2)
+        let more = hemolith.run.Rows.targets(index, table, after, mut batch)?
+        for n in batch.numbers() { all.push(n); after = .Some(n) }
+        if !more { break }
+    }
+    all
+}
+
+test "rules: deleting the row at the restrict end of a two-way link is blocked, and a self-link counts as both ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("Knows", [end_field("a", "P", .Restrict), end_field("b", "P", .Cascade)], [], .Some(.Between { a: "a", b: "b" })),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for round in 0u64..2 {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                if round == 0 {
+                    for i in 1..=2u64 { let _ = put_row(schema, "P", i, [])? }
+                    let _ = put_row(schema, "Knows", 11, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
+                    let _ = put_row(schema, "Knows", 12, [("a", ref_to(p, 2)), ("b", ref_to(p, 2))])?
+                    save_it()?
+                } else {
+                    // Row 1 is at `a` of the first link, so that link is in the way.
+                    let _ = remove(schema, "P", [1], 10)?
+                    let knows = number_of_table(schema, "Knows")
+                    assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.DeleteBlocked([hemolith.run.Blocker { table: knows, slot: 0, count: 1, first: [uid(11)] }]))
+                    hemolith.run.Changes.undo()
+                    // Row 2 is at `b` of both, so both go with it, even though one also has it at `a`.
+                    begin_now()?
+                    let _ = remove(schema, "P", [2], 3)?
+                    save_it()?
+                }
+            }
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: rows can clash in the middle of a request and not at the end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [["n"]], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let index = schema.tables()[0].uniques[0].number
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(schema, "T", 1, [("n", .Int(5))])?
+                let _ = put_row(schema, "T", 2, [("n", .Int(5))])?
+                // Rows with nothing in the field are in the index too, and never clash.
+                for id in 3..=4u64 { let _ = put_row(schema, "T", id, [])? }
+                assert whole_range(index, everything(), false)? == [1u64, 2, 3, 4]
+                change_it(schema, "T", 1, [("n", .Int(6))])?
+                assert whole_range(index, everything(), false)? == [2u64, 1, 3, 4]
+                save_it()?
+            }
+        }
+        check_database(db)?
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let t = number_of_table(schema, "T")
+        let index = schema.tables()[0].uniques[0].number
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            change_it(schema, "T", 1, [("n", .Int(5))])?
+            assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.UniqueClash { table: t, index, ids: (uid(1), uid(2)) })
+            assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
+            hemolith.run.Changes.undo()
+            // Swapping two values clashes halfway.
+            begin_now()?
+            change_it(schema, "T", 1, [("n", .Int(5))])?
+            change_it(schema, "T", 2, [("n", .Int(6))])?
+            save_it()?
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: a pair clashes whichever way round it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("Knows", [end_field("a", "P", .Restrict), int_field("w"), end_field("b", "P", .Restrict)], [["a", "w", "b"]], .Some(.Between { a: "a", b: "b" })),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for round in 0u64..3 {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                if round == 0 { for i in 1..=2u64 { let _ = put_row(schema, "P", i, [])? } }
+                if round == 0 { let _ = put_row(schema, "Knows", 11, [("a", ref_to(p, 1)), ("w", .Int(7)), ("b", ref_to(p, 2))])? }
+                if round == 1 { let _ = put_row(schema, "Knows", 12, [("a", ref_to(p, 2)), ("w", .Int(8)), ("b", ref_to(p, 1))])? }
+                if round < 2 { save_it()?; continue }
+                let _ = put_row(schema, "Knows", 13, [("a", ref_to(p, 2)), ("w", .Int(7)), ("b", ref_to(p, 1))])?
+                assert (try save_it()) is .Err(.UniqueClash { ids, .. }) && ids == (uid(11), uid(13))
+            }
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: finish refuses for a clash, then a delete, then a missing row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("A", [int_field("n")], [["n"]], .None),
+            new_table("B", [ref_field("a", ["A"], .Restrict)], [], .None),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let a = number_of_table(schema, "A")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(schema, "A", 1, [])?
+                for i in 10..17u64 { let _ = put_row(schema, "B", i, [("a", ref_to(a, 1))])? }
+                save_it()?
+            }
+        }
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+        provide { Tables.Stored(m) } {
+            for problems in 1..=3u64 {
+                begin_now()?
+                let _ = put_row(schema, "B", 50, [("a", ref_to(a, 99))])?
+                if problems > 1 {
+                    let _ = remove(schema, "A", [1], 10)?
+                    // A row that points at it after it went is still in the way.
+                    change_it(schema, "B", 1, [("a", ref_to(a, 1))])?
+                }
+                if problems > 2 { for id in 60..62u64 { let _ = put_row(schema, "A", id, [("n", .Int(1))])? } }
+                let done = try save_it()
+                match problems {
+                    1 => assert done == Result<(), hemolith.run.ChangeError>.Err(.MissingRow { table: b, slot: 0, id: uid(50), target: hemolith.value.RowRef { table: a, id: uid(99) } }),
+                    2 => assert done == Result<(), hemolith.run.ChangeError>.Err(.DeleteBlocked([hemolith.run.Blocker { table: b, slot: 0, count: 7, first: [uid(i) for i in 10..15u64] }])),
+                    _ => assert done is .Err(.UniqueClash { .. }),
+                }
+                hemolith.run.Changes.undo()
+            }
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: a cascade can go round, and each cleared row comes once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("N", [ref_field("up", ["N"], .Cascade), ref_field("x", ["N"], .SetNull), ref_field("y", ["N"], .SetNull)], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let n = number_of_table(schema, "N")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                // 1, 2 and 3 are a loop. 4 points at two of them, and 5 at one, but 5 goes with 3.
+                for (id, up) in [(1u64, 2u64), (2, 3), (3, 1)] { let _ = put_row(schema, "N", id, [("up", ref_to(n, up))])? }
+                let _ = put_row(schema, "N", 4, [("x", ref_to(n, 1)), ("y", ref_to(n, 2))])?
+                let _ = put_row(schema, "N", 5, [("x", ref_to(n, 1)), ("up", ref_to(n, 3))])?
+                save_it()?
+            }
+        }
+        check_database(db)?
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                // Four go and one is cleared, so 5 is enough and 4 isn't.
+                begin_now()?
+                assert (try remove(schema, "N", [1], 4)) is .Err(.TooManyRows)
+                hemolith.run.Changes.undo()
+                begin_now()?
+                assert (try remove(schema, "N", [1], 3)) is .Err(.TooManyRows)
+                hemolith.run.Changes.undo()
+                begin_now()?
+                assert remove(schema, "N", [1, 1], 5)? == [4u64]
+                assert rows_text(schema, "N")? == ["4 up=- x=- y=-"]
+                save_it()?
+            }
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: a reference can come before the row it points at, or point at its own row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("Link", [end_field("start", "P", .Restrict), end_field("end", "P", .Restrict)], [], .Some(.From { start: "start", end: "end" })),
+            new_table("Self", [ref_field("own", ["Self", "P"], .Restrict)], [], .None),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let (p, own) = (number_of_table(schema, "P"), number_of_table(schema, "Self"))
+            let start = index_of(schema, "Link", "start")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(schema, "Link", 11, [("start", ref_to(p, 1)), ("end", ref_to(p, 2))])?
+                let _ = put_row(schema, "P", 1, [])?
+                // The other end isn't there yet, and 0 is never a row.
+                assert whole_links(start, p, 1)? == [(1u64, 0u64)]
+                let _ = put_row(schema, "P", 2, [])?
+                assert whole_links(start, p, 1)? == [(1u64, 2u64)]
+                // Two rows that point at each other, and one that points at itself.
+                let _ = put_row(schema, "Self", 21, [("own", ref_to(own, 22))])?
+                let _ = put_row(schema, "Self", 22, [("own", ref_to(own, 21))])?
+                let _ = put_row(schema, "Self", 23, [("own", ref_to(own, 23))])?
+                save_it()?
+            }
+        }
+        check_database(db)?
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let (p, own) = (number_of_table(schema, "P"), number_of_table(schema, "Self"))
+        provide { Tables.Stored(m) } {
+            assert whole_links(index_of(schema, "Self", "own"), own, 3)? == [(3u64, 0u64)]
+            assert whole_targets(index_of(schema, "Self", "own"), own)? == [1u64, 2, 3]
+            assert whole_targets(index_of(schema, "Self", "own"), p)? == Vec.new<u64>()
+            // A row that points at itself doesn't stop its own delete.
+            begin_now()?
+            let _ = remove(schema, "Self", [3], 1)?
+            // A row that was waiting for a target that comes and goes again is blocked, not missing.
+            let _ = put_row(schema, "Link", 12, [("start", ref_to(p, 3)), ("end", ref_to(p, 2))])?
+            let gone = put_row(schema, "P", 3, [])?
+            let _ = remove(schema, "P", [gone], 5)?
+            assert whole_links(index_of(schema, "Link", "start"), p, gone)? == Vec.new<(u64, u64)>()
+            let done = try save_it()
+            assert done is .Err(.DeleteBlocked(b)) && b.len() == 1 && b[0].count == 1 && b[0].first == [uid(12)]
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: a row number is never used twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let highest: u64 = 0
+        for round in 0u64..4 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if round == 0 { restructure_now(mut s, [new_table("T", [int_field("n")], [], .None)])? }
+            for way in 0u64..4 {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    let number = put_row(schema, "T", round * 10 + way + 1, [])?
+                    assert number > highest
+                    highest = number
+                    match way {
+                        // Kept, then the highest row is deleted, in the same request or in the next one.
+                        0 => save_it()?,
+                        1 => { let _ = remove(schema, "T", [number - 1], 1)?; save_it()? },
+                        2 => { let _ = remove(schema, "T", [number, number - 1], 2)?; save_it()? },
+                        _ => hemolith.run.Changes.undo(),
+                    }
+                }
+            }
+            check_database(db)?
+        }
+    }
+}
+
+test "rules: a key can be exactly as long as a tree takes, and no longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [text_field("t")], [["t"]], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        // The longest text whose key fits, going by what `push_key` makes of it.
+        let room = hemolith.pages.MAX_KEY - 8
+        let n = room
+        while true {
+            let key: Vec<u8> = []
+            hemolith.value.push_key(mut key, .Text("x".repeat(n)), .Text, false)?
+            if key.len() <= room { break }
+            n -= 1
+        }
+        assert n > 1000
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let (t, index) = (number_of_table(schema, "T"), schema.tables()[0].uniques[0].number)
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            assert (try put_row(schema, "T", 1, [("t", .Text("x".repeat(n + 1)))])) == Result<u64, hemolith.run.ChangeError>.Err(.KeyTooLong { table: t, index, id: uid(1) })
+            hemolith.run.Changes.undo()
+            begin_now()?
+            let _ = put_row(schema, "T", 2, [("t", .Text("x".repeat(n)))])?
+            // A range can be longer than any key.
+            let from: Vec<u8> = []
+            hemolith.value.push_key(mut from, .Text("x".repeat(n + 500)), .Text, false)?
+            assert whole_range(index, hemolith.run.KeyRange { from: from.clone(), to: .None }, false)? == Vec.new<u64>()
+            assert whole_range(index, hemolith.run.KeyRange { from: [], to: .Some(from) }, true)? == [2u64]
+            save_it()?
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: a row that points at something deleted is in the way, even if its delete rule has changed since" {
+    for rule in [hemolith.schema.OnDelete.Cascade, .SetNull] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [ref_field("a", ["A"], .Restrict)], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    for i in 1..=2u64 { let _ = put_row(schema, "A", i, [])? }
+                    let _ = put_row(schema, "B", 11, [("a", ref_to(a, 1))])?
+                    save_it()?
+                    begin_now()?
+                    let _ = remove(schema, "A", [1], 5)?
+                    let _ = restructure_here([.SetOnDelete { table: "B", field: "a", rule }])?
+                    assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.DeleteBlocked([hemolith.run.Blocker { table: b, slot: 0, count: 1, first: [uid(11)] }]))
+                    hemolith.run.Changes.undo()
+                    // It's fine if the row points somewhere else by the end.
+                    begin_now()?
+                    let _ = remove(schema, "A", [1], 5)?
+                    let known = restructure_here([.SetOnDelete { table: "B", field: "a", rule }])?
+                    change_it(known.schema, "B", 1, [("a", ref_to(a, 2))])?
+                    save_it()?
+                }
+            }
+            check_all_is_well(mut s)?
+        }
+    }
+}

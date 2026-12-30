@@ -1,0 +1,132 @@
+// Timings for whole requests over the in-memory layer. Run them with `blood bench hemolith/run`.
+//
+// Each bench gives back how many rows it saw, so that nothing can be skipped as unused.
+namespace hemolith.run
+
+priv const SPEED_SETUP: str = "
+    create table Customer (name text, email text unique);
+    create table Purchase (customer references Customer inverse purchases, placed int, cents int);
+    create table Knows (a references Customer, b references Customer, between a and b inverse friends);
+    create index on Purchase (customer, placed desc)"
+
+/// `customers` customers with `each` purchases, and four friends each.
+priv fn speed_store(customers: u64, each: u64) -> Option<MemoryStore> needs { std.sys.Clock, std.sys.Random } {
+    let made: Option<MemoryStore> = try store_with(SPEED_SETUP)
+    let .Some(store) = move made else { return .None }
+    let filled: Option<()> = try speed_fill(store, customers, each)
+    if filled.is_none() {
+        MemoryStore.release(move store)
+        return .None
+    }
+    .Some(store)
+}
+
+priv fn speed_fill(store: MemoryStore, customers: u64, each: u64) fails { ChangeError, hemolith.value.Error } {
+    let s = store.schema()
+    let (customer, purchase, knows) = (number_of_table(s, "Customer"), number_of_table(s, "Purchase"), number_of_table(s, "Knows"))
+    provide { Tables.InMemory(store) } {
+        begin_now()?
+        for i in 0..customers { let _ = Changes.insert(customer, .Some(uid(i + 1)), row_of(s, "Customer", [("name", .Text("Customer number $i")), ("email", .Text("c$i@example.com"))])?)? }
+        let t = s.table_named("Purchase")
+        let row: Vec<u8> = []
+        if t is .Some(table) {
+            for i in 0..customers * each {
+                row.clear()
+                hemolith.value.push_row(mut row, table.version, table.slots(), [ref_to(customer, i % customers + 1), .Int((i * 7_919 % 1_000_003).to_i64()), .Int((i % 1_000).to_i64())])?
+                let _ = Changes.insert(purchase, .Some(uid(1_000_000_000 + i)), row)?
+            }
+        }
+        for i in 0..customers {
+            for step in [1u64, 7] {
+                if customers > 20 { let _ = Changes.insert(knows, .None, row_of(s, "Knows", [("a", ref_to(customer, i + 1)), ("b", ref_to(customer, (i + step) % customers + 1))])?)? }
+            }
+        }
+        Changes.finish(.None)?
+    }
+}
+
+/// Times one request over and over: reading the text, checking it and running it.
+priv fn time_request(mut b: std.perf.Bencher, customers: u64, each: u64, text: str) -> u64 {
+    let seen: u64 = 0
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(store) = speed_store(customers, each) else { return 0 }
+        let params = Params.new()
+        params.set("id", .Text(uid(5).text()))
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            while b.step() {
+                let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => break }
+                let q = Question { request, text, params, now: 0, limits: PLENTY }
+                let answer: Option<Answer> = try read_request(q, mut known, anything)
+                if answer is .Some(a) { seen += a.row_count() }
+            }
+        }
+        MemoryStore.release(move store)
+    }
+    if seen == 0 { dbg("Nothing came back from $text") }
+    seen
+}
+
+priv const BY_ID: str = "select name, email from Customer where id = $$id"
+priv const LATEST: str = "select placed, cents from Purchase where customer = $$id order by placed desc limit 10"
+priv const FRIENDS: str = "select distinct end.name from paths(Knows, 2) where start = $$id"
+
+pub fn bench_request_by_id(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 1, BY_ID) }
+
+pub fn bench_request_latest_ten(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 1_000, 100, LATEST) }
+
+pub fn bench_request_friends_of_friends(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 1, FRIENDS) }
+
+pub fn bench_request_sum_of_a_million(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 100, "select sum(cents) from Purchase") }
+
+pub fn bench_request_group_a_million(mut b: std.perf.Bencher) -> u64 { time_request(mut b, 10_000, 100, "select cents, count(*) as n from Purchase group by cents") }
+
+/// Only reading the text, to see how much of the time that is.
+pub fn bench_only_parse_by_id(mut b: std.perf.Bencher) -> u64 {
+    let seen: u64 = 0
+    while b.step() { if (try hemolith.query.parse(BY_ID)) is .Ok(r) { seen += r.statements.len() } }
+    seen
+}
+
+/// Only checking it.
+pub fn bench_only_check_by_id(mut b: std.perf.Bencher) -> u64 { time_part(mut b, false) }
+
+/// Only running it.
+pub fn bench_only_run_by_id(mut b: std.perf.Bencher) -> u64 { time_part(mut b, true) }
+
+priv fn time_part(mut b: std.perf.Bencher, runs: bool) -> u64 {
+    let seen: u64 = 0
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Some(store) = speed_store(10_000, 1) else { return 0 }
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            let _ = try Rows.structure(mut known)
+            let steps: Option<u64> = if runs { try repeat_run(mut b, known) } else { try repeat_check(mut b, known) }
+            seen = steps ?? 0
+        }
+        MemoryStore.release(move store)
+    }
+    seen
+}
+
+priv fn repeat_check(mut b: std.perf.Bencher, known: view Structure) -> u64 fails { Error, hemolith.query.Error } {
+    let request = hemolith.query.parse(BY_ID)?
+    let params = Params.new()
+    params.set("id", .Text(uid(5).text()))
+    let seen: u64 = 0
+    while b.step() {
+        let ready = check(request, BY_ID, known, params, 0, anything)?
+        seen += ready.needs().len()
+    }
+    seen
+}
+
+priv fn repeat_run(mut b: std.perf.Bencher, known: view Structure) -> u64 needs { Rows, std.sys.Clock, std.sys.Random } fails { Error, hemolith.query.Error } {
+    let request = hemolith.query.parse(BY_ID)?
+    let params = Params.new()
+    params.set("id", .Text(uid(5).text()))
+    let ready = check(request, BY_ID, known, params, 0, anything)?
+    let seen: u64 = 0
+    while b.step() { seen += read(ready, PLENTY)?.row_count() }
+    seen
+}

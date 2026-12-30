@@ -1,0 +1,176 @@
+/// Which steps a request takes: how it finds its rows, what it reads, and what a login has to be allowed.
+namespace hemolith.run
+
+priv const STEPS_SETUP: str = "
+    create table Customer (name text, email text unique);
+    create table Item (label text, price int);
+    create table Purchase (customer references Customer inverse purchases on delete cascade, placed int, state enum('open', 'paid') default 'open', note text optional);
+    create table Line (purchase references Purchase inverse lines on delete cascade, item references Item inverse sold, count int);
+    create table Follows (a references Customer inverse following, b references Customer inverse followers, weight int check (weight >= 0), from a to b);
+    create table Review (item references Item on delete set null optional, author references Customer on delete restrict);
+    create index on Purchase (customer, placed desc);
+    create index on Purchase (state, placed);
+    create index on Purchase (note)"
+
+/// How one request will run, against an empty database.
+priv fn steps_of(text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.query.Error } {
+    let store = store_with(STEPS_SETUP)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let request = hemolith.query.parse(text)?
+    let params = Params.new()
+    params.set("id", .Text(uid(1).text()))
+    params.set("n", .Int(1))
+    let ready = check(request, text, known, params, 0, anything) catch { e => return error_text(e) }
+    ready.explain(text)
+}
+
+test "a request says how it will find its rows" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, steps) in [
+            ("select name from Customer where id = $$id", "Read Customer: the row with ID $$id.\n  Keep the ones where id = $$id.\n"),
+            ("select name from Customer where email = 'a'", "Read Customer: the rows with email = 'a', from the unique rule on (email).\n  Keep the ones where email = 'a'.\n"),
+            ("select name from Customer where name = 'a'", "Read Customer: every row.\n  Keep the ones where name = 'a'.\n"),
+            ("select placed from Purchase where customer = $$id order by placed desc limit 10", "Read Purchase: the rows with customer = $$id, in order, from the index on (customer, placed).\n  Keep the ones where customer = $$id.\n  Stop after 10 rows.\n"),
+            ("select placed from Purchase where state = 'open' and placed >= 5 and placed < 9 order by placed desc", "Read Purchase: the rows with state = 'open' and placed >= 5 and placed < 9, in order, read backwards, from the index on (state, placed).\n  Keep the ones where state = 'open'.\n  Keep the ones where placed >= 5.\n  Keep the ones where placed < 9.\n"),
+            // Missing notes come last either way, and the index only has them last going forwards.
+            ("select note from Purchase order by note desc limit 3", "Read Purchase: every row.\n  Sort, and keep the first 3 rows.\n"),
+            ("select note from Purchase order by note limit 3 offset 2", "Read Purchase: every row, in order, from the index on (note).\n  Stop after 5 rows.\n  Skip the first 2 rows.\n"),
+            ("select count from Line where item = $$id", "Read Line: the rows with item = $$id, from that reference's links.\n  Keep the ones where item = $$id.\n"),
+            ("select name, count(purchases where placed > 5) as n from Customer", "Read Customer: every row.\n  For each, read Purchase: the rows with customer = purchases and placed > 5, from the index on (customer, placed).\n    Keep the ones where placed > 5.\n"),
+            // Dividing can fail, so a row can't be skipped before it.
+            ("select name from Customer where 1 / $$n > 0 and id = $$id", "Read Customer: every row.\n  Keep the ones where 1 / $$n > 0.\n  Keep the ones where id = $$id.\n"),
+            ("select end.name from reachable(Follows) where start = $$id", "Read Follows: each pair of rows that a route joins.\n  Start from Customer: the row with ID $$id.\n    Keep the ones where start = $$id.\n  Keep the ones where start = $$id.\n"),
+            ("delete from Customer where email = 'a'", "Find rows to delete in Customer: the rows with email = 'a', from the unique rule on (email).\n  Keep the ones where email = 'a'.\n"),
+            ("select state, count(*) from Purchase group by state", "Read Purchase: every row.\n  Gather the rows into groups.\n"),
+        ] {
+            let found = steps_of(text)?
+            if found != steps { dbg("$text\n$found") }
+            assert found == steps
+        }
+    }
+}
+
+priv fn need_words(n: Need, s: hemolith.schema.Schema) -> str {
+    match n.action {
+        .Read => "Read ${table_name(s, n.table)}",
+        .Add => "Add ${table_name(s, n.table)}",
+        .Change => "Change ${table_name(s, n.table)}",
+        .Delete => "Delete ${table_name(s, n.table)}",
+        .Structure => "Structure",
+    }
+}
+
+/// What a login needs for a request, in words.
+priv fn needs_of(text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.query.Error } {
+    let store = store_with(STEPS_SETUP)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let request = hemolith.query.parse(text)?
+    let params = Params.new()
+    params.set("id", .Text(uid(1).text()))
+    let ready = check(request, text, known, params, 0, anything) catch { e => return error_text(e) }
+    let words: Vec<str> = [need_words(n, known.schema) for n in ready.needs()]
+    words.sort()
+    std.text.join(words, ", ")
+}
+
+test "a request lists every table it touches and what it does there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, wanted) in [
+            ("select name from Customer", "Read Customer"),
+            // Through a path, whether or not it has any rows.
+            ("select purchase.customer.name from Line", "Read Customer, Read Line, Read Purchase"),
+            // The ID is saved in the row itself.
+            ("select purchase.id, purchase is null as gone from Line", "Read Line"),
+            ("select label from Item order by count(sold where purchase.placed > 1)", "Read Item, Read Line, Read Purchase"),
+            ("select end.name from reachable(Follows)", "Read Customer, Read Follows"),
+            ("insert into Line set purchase = $$id, item = one(Item where label = 'a'), count = 1", "Add Line, Read Item"),
+            ("update Line set count = 1 where purchase.placed = 1", "Change Line, Read Line, Read Purchase"),
+            // Everything a delete can reach, however far. Reviews by a customer only stand in the way.
+            ("delete from Customer where name = 'a'", "Delete Customer, Delete Line, Delete Purchase, Read Customer"),
+            ("delete from Item where label = 'a'", "Change Review, Delete Item, Read Item"),
+            ("create table Extra (n int); select name from Customer", "Read Customer, Structure"),
+        ] {
+            let found = needs_of(text)?
+            if found != wanted { dbg("$text\n$found") }
+            assert found == wanted
+        }
+    }
+}
+
+test "a request reads no more rows than it has to" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(STEPS_SETUP)?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 0..20u64 { fill.push("insert into Customer set name = 'c$i', email = 'e$i'") }
+        for i in 0..200u64 { fill.push("insert into Purchase set customer = one(Customer where email = 'e${i % 20}'), placed = $i") }
+        for i in 0..19u64 { fill.push("insert into Follows set a = one(Customer where email = 'e$i'), b = one(Customer where email = 'e${i + 1}'), weight = 1") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 239 "
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for (text, answer, most) in [
+            ("select name from Customer where email = 'e7'", "name | 'c7'", 1u64),
+            ("select placed from Purchase where customer = one(Customer where email = 'e3') order by placed desc limit 2", "placed | 183 | 163", 3),
+            ("select name, count(purchases) as n from Customer where email = 'e3'", "name, n | 'c3', 10", 1),
+            // A route from one row only looks at the links it follows.
+            ("select end.name from paths(Follows, 2) where start.email = 'e3'", "name | 'c5'", 6),
+            ("select exists(Purchase where placed > 100) as any from Customer where email = 'e3'", "any | true", 257),
+        ] {
+            reset_watch(watch)
+            let done = send_watched(store, watch, text, PLENTY, anything)?
+            assert if done.answer is .Some(a) { answer_text(a) } else { "" } == answer
+            let rows = rows_of(watch, .Scan) + rows_of(watch, .Get) + rows_of(watch, .Find)
+            if rows > most { dbg("$text read $rows rows") }
+            assert rows <= most
+        }
+    }
+}
+
+test "shortcuts never change what comes back" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "${seen_part("")}$PAYROLL create index on Person (age); create index on Person (shop, age desc); create index on Shop (kind, size);$SEEN_ROWS$PAYROLL_ROWS"
+        let with = store_with(setup)?
+        defer MemoryStore.release(move with)
+        let without = store_with(setup)?
+        defer MemoryStore.release(move without)
+        let params = Params.new()
+        params.set("n", .Int(1))
+        params.set("gone", .Text(uid(999).text()))
+        let d = PlainDice { state: seed * 31 }
+        let tables: Vec<str> = ["Shop", "Person", "Trip", "Payroll", "Knows"]
+        for _ in 0..300 {
+            let text = any_statement(mut d)
+            if text.starts_with("create") || text.starts_with("drop") || text.starts_with("insert") { continue }
+            let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => continue }
+            let one = say(with, text, params, anything)
+            let two = say_plainly(without, request, text, params)
+            if one != two { dbg("$text\n$one\n$two") }
+            assert one == two
+            assert saved_rows(with, tables)? == saved_rows(without, tables)?
+        }
+    }
+}
+
+/// [[say]] with every shortcut turned off.
+priv fn say_plainly(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } {
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
+        let ready = check_plainly(request, text, known, params, 1_798_675_200_000_000, anything) catch { e => return error_text(e) }
+        if ready.changes() {
+            match (try change(ready, PLENTY)) {
+                .Ok(done) => "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}",
+                .Err(e) => error_text(e),
+            }
+        } else {
+            match (try read(ready, PLENTY)) {
+                .Ok(a) => "changed 0 ${answer_text(a)}",
+                .Err(e) => error_text(e),
+            }
+        }
+    }
+}

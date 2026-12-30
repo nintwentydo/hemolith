@@ -201,7 +201,7 @@ priv fn put_constant(mut out: str, s: Schema, v: hemolith.value.Value) fails { E
             put_quoted(mut out, x.text())
         },
         .Bytes(x) => {
-            out.push("bytes '\\x")
+            out.push("bytes '")
             out.push(std.enc.hex_str(x))
             out.push("'")
         },
@@ -308,5 +308,9 @@ priv fn ends_text(t: Table, ends: Ends) -> str {
     put_field_name(mut out, t, first)
     out.push(if ends is .Between { .. } { " and " } else { " to " })
     put_field_name(mut out, t, second)
+    if ends is .Between { inverse: .Some(own), .. } {
+        out.push(" inverse ")
+        out.push(own)
+    }
     out
 }

@@ -158,8 +158,11 @@ priv fn Maker.condition(mut m: Maker, a: str, b: str) -> str {
 }
 
 priv fn Maker.ends(mut m: Maker, a: str, b: str) -> hemolith.schema.NewEnds {
-    if m.chance(2) { .Between { a: a.clone(), b: b.clone() } } else { .From { start: a.clone(), end: b.clone() } }
+    if m.chance(2) { return .From { start: a.clone(), end: b.clone() } }
+    .Between { a: a.clone(), b: b.clone(), inverse: m.pair_name() }
 }
+
+priv fn Maker.pair_name(mut m: Maker) -> Option<str> { if m.chance(2) { .Some("back_${m.pick(30)}") } else { .None } }
 
 priv fn Maker.new_table(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema.NewTable {
     let made = hemolith.schema.NewTable { name: TABLE_NAMES[m.pick(TABLE_NAMES.len())].clone(), fields: [] }
@@ -185,8 +188,8 @@ priv fn Maker.change(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema
     let table = m.table(s)
     let field = m.field(s, table)
     let other = m.field(s, table)
-    let kind = m.pick(36)
-    let choice = kind >= 28 && m.chance(2)
+    let kind = m.pick(37)
+    let choice = kind >= 28 && kind < 36 && m.chance(2)
     if choice { if m.field_like(s, { f => f.kind is .Enum(_) }) is .Some((t, f)) { table = t.clone(); field = f.clone() } }
     if kind is 12 | 13 { if m.field_like(s, { f => f.kind is .Reference(_) }) is .Some((t, f)) { table = t.clone(); field = f.clone() } }
     let of: hemolith.schema.EnumName = if choice { .On { table: table.clone(), field: field.clone() } } else { .Named(m.type_name(s)) }
@@ -227,7 +230,11 @@ priv fn Maker.change(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema
         27 => .DropType(m.type_name(s)),
         28 | 29 => .AddChoice { of, choice: m.value() },
         30 | 31 | 32 => .RenameChoice { of: of.clone(), choice: m.value_in(s, of), to: m.value() },
-        _ => .DropChoice { of: of.clone(), choice: m.value_in(s, of) },
+        33 | 34 | 35 => .DropChoice { of: of.clone(), choice: m.value_in(s, of) },
+        _ => {
+            for t in s.tables() { if t.ends is .Some(.Between { .. }) && m.chance(2) { table = t.name.clone() } }
+            .SetPairInverse { table, inverse: m.pair_name() }
+        },
     }
 }
 
@@ -290,7 +297,7 @@ priv fn default_text(default: hemolith.schema.NewDefault) -> str {
     match v {
         .Text(_) => quoted(plain),
         .Json(_) => "json ${quoted(plain)}",
-        .Bytes(bytes) => "bytes '\\x${std.enc.hex_str(bytes)}'",
+        .Bytes(bytes) => "bytes '${std.enc.hex_str(bytes)}'",
         .Date(_) => "date '$plain'",
         .Time(_) => "time '$plain'",
         .Timestamp(_) => "timestamp '$plain'",
@@ -321,7 +328,7 @@ priv fn named_rule(name: Option<str>, rule: str) -> str { if name is .Some(own) 
 priv fn ends_text(ends: hemolith.schema.NewEnds) -> str {
     match ends {
         .From { start, end } => "from $start to $end",
-        .Between { a, b } => "between $a and $b",
+        .Between { a, b, inverse } => if inverse is .Some(name) { "between $a and $b inverse $name" } else { "between $a and $b" },
     }
 }
 
@@ -375,6 +382,7 @@ priv fn text_of(change: hemolith.schema.Change) -> str {
         },
         // Which ends or which field goes is for the reader. The change itself doesn't say.
         .SetEnds { table, ends } => if ends is .Some(both) { "alter table $table add ${ends_text(both)}" } else { "alter table $table drop from one to two" },
+        .SetPairInverse { table, inverse } => if inverse is .Some(name) { "alter table $table set inverse $name" } else { "alter table $table drop inverse" },
         .SetNamedBy { table, field } => if field is .Some(name) { "alter table $table add named by $name" } else { "alter table $table drop named by a" },
         .CreateIndex { table, index } => {
             let name = if index.name is .Some(own) { "$own " } else { "" }
@@ -492,7 +500,7 @@ priv fn own_rules(r: Request, f: Field) -> (Vec<hemolith.schema.NewUnique>, Vec<
 priv fn ends_of(ends: Ends) -> hemolith.schema.NewEnds {
     match ends {
         .From { start, end } => .From { start: start.text.clone(), end: end.text.clone() },
-        .Between { a, b } => .Between { a: a.text.clone(), b: b.text.clone() },
+        .Between { a, b, inverse } => .Between { a: a.text.clone(), b: b.text.clone(), inverse: text_if(inverse) },
     }
 }
 
@@ -564,6 +572,8 @@ priv fn add_table_changes(mut out: Vec<hemolith.schema.Change>, r: Request, its_
             .DropCheck(condition) => out.push(.DropRule { table, rule: .Check(print_expr(r, condition)) }),
             .AddEnds(ends) => out.push(.SetEnds { table, ends: .Some(ends_of(ends)) }),
             .DropEnds(_) => out.push(.SetEnds { table, ends: .None }),
+            .SetPairInverse(name) => out.push(.SetPairInverse { table, inverse: .Some(name.text.clone()) }),
+            .DropPairInverse => out.push(.SetPairInverse { table, inverse: .None }),
             .AddNamedBy(field) => out.push(.SetNamedBy { table, field: .Some(field.text.clone()) }),
             .DropNamedBy(_) => out.push(.SetNamedBy { table, field: .None }),
         }
@@ -619,6 +629,7 @@ priv fn change_kind(change: hemolith.schema.Change) -> str {
             .Check(_) => "drop check",
         },
         .SetEnds { ends, .. } => if ends is .Some(_) { "set ends" } else { "drop ends" },
+        .SetPairInverse { inverse, .. } => if inverse is .Some(_) { "set the pair's inverse" } else { "drop the pair's inverse" },
         .SetNamedBy { field, .. } => if field is .Some(_) { "set named by" } else { "drop named by" },
         .CreateIndex { .. } => "create index",
         .DropIndex(.Named(_)) => "drop index",
@@ -633,10 +644,10 @@ priv fn change_kind(change: hemolith.schema.Change) -> str {
 }
 
 /// Every kind [[change_kind]] gives. A new kind of change doesn't compile until it has one.
-priv const CHANGE_KINDS: [str; 38] = [
+priv const CHANGE_KINDS: [str; 40] = [
     "create table", "rename table", "drop table", "add field", "rename field", "drop field", "set type", "set optional", "drop optional",
     "set default", "drop default", "set on delete restrict", "set on delete cascade", "set on delete set null", "set inverse", "drop inverse",
-    "add unique", "add check", "drop constraint", "drop unique", "drop check", "set ends", "drop ends", "set named by", "drop named by",
+    "add unique", "add check", "drop constraint", "drop unique", "drop check", "set ends", "drop ends", "set the pair's inverse", "drop the pair's inverse", "set named by", "drop named by",
     "create index", "drop index", "drop index on", "create type", "rename type", "drop type", "add value", "add value on a field",
     "rename value", "rename value on a field", "drop value", "drop value on a field", "a list of changes",
 ]
@@ -664,7 +675,7 @@ priv fn Maker.count_parts(mut m: Maker, s: hemolith.schema.Schema) {
             m.count(if t.uniques[i].name.is_some() { "$what, named" } else { what })
         }
         for i in 0..t.checks.len() { m.count(if t.checks[i].name.is_some() { "check, named" } else { "check" }) }
-        if t.ends is .Some(ends) { m.count(if ends is .Between { .. } { "between" } else { "from" }) }
+        if t.ends is .Some(ends) { m.count(match ends { .From { .. } => "from", .Between { inverse: .None, .. } => "between", .Between { .. } => "between, named" }) }
         if t.named_by.is_some() { m.count("named by") }
         for i in 0..t.indexes.len() {
             m.count(if t.indexes[i].name.is_some() { "index, named" } else { "index" })
@@ -674,12 +685,12 @@ priv fn Maker.count_parts(mut m: Maker, s: hemolith.schema.Schema) {
     }
 }
 
-priv const PARTS: [str; 46] = [
+priv const PARTS: [str; 47] = [
     "a named type", "text", "boolean", "bytes", "json", "int", "decimal", "float", "date", "time", "timestamp", "an enum by name", "enum",
     "a reference", "a reference to several", "text default", "boolean default", "bytes default", "json default", "int default",
     "decimal default", "float default", "date default", "time default", "timestamp default", "an enum by name default", "enum default",
     "default now()", "optional", "inverse", "on delete cascade", "on delete set null", "unique on a field", "unique on a field, named",
-    "unique on a line", "unique on a line, named", "check", "check, named", "from", "between", "named by", "index", "index, named", "index on several", "asc", "desc",
+    "unique on a line", "unique on a line, named", "check", "check, named", "from", "between", "between, named", "named by", "index", "index, named", "index on several", "asc", "desc",
 ]
 
 /// Whether the list has a change that's wrong whatever the schema is, because it gives a field twice.
@@ -690,7 +701,7 @@ priv fn is_undone_later(changes: Vec<hemolith.schema.Change>) -> bool {
             .AddUnique { unique, .. } => unique.fields.len() == 2 && unique.fields[0] == unique.fields[1],
             .CreateIndex { index, .. } => index.fields.len() == 2 && index.fields[0].name == index.fields[1].name,
             .SetEnds { ends: .Some(.From { start, end }), .. } => start == end,
-            .SetEnds { ends: .Some(.Between { a, b }), .. } => a == b,
+            .SetEnds { ends: .Some(.Between { a, b, .. }), .. } => a == b,
             _ => false,
         }
         // The last one can't be undone.
@@ -780,6 +791,16 @@ test "schema: everything it prints is read back" (seed: u64) {
             } }
             let loaded = hemolith.schema.apply(hemolith.schema.Schema.new(), changes, 7)?
             assert hemolith.schema.print(loaded.schema)? == text
+            // If printing left something out, both texts would leave it out. So count what's in each.
+            let before = maker(0)
+            before.count_parts(s)
+            let after = maker(0)
+            after.count_parts(loaded.schema)
+            for part in PARTS {
+                let same = before.counts.lookup(part) == after.counts.lookup(part)
+                if !same { let _ = dbg("Lost on the way: $part\n$text") }
+                assert same
+            }
         }
     }
     m.saw_all(PARTS.to_vec())

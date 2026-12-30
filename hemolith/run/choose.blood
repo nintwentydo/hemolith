@@ -1,0 +1,367 @@
+// Choosing how to find rows: by ID, through a link, along an index, or by looking at them all.
+//
+// **A choice never changes an answer, errors included.** It only skips rows that a filter would drop
+// anyway, and every filter still looks at the rows that are left. A filter can be used for that only if
+// skipping the others can't hide an error. So `a / b > 1 and id = $x` looks at every row, because it
+// has to say so if any `b` is zero, and `id = $x and a / b > 1` finds one.
+//
+// The rules, best first:
+//
+// 1. The row with a given ID.
+// 2. The index or unique rule with the most fields that have to equal something.
+// 3. If that's a tie, one with a range on its next field, then one that gives the order asked for.
+// 4. A reference's own index.
+// 5. With a `limit`, an index that gives the order asked for, so it can stop early.
+// 6. Every row.
+namespace hemolith.run
+
+/// The order a loop's rows are wanted in.
+priv struct Order {
+    /// Fields of its row. Empty if any order will do, or if an index can't give it.
+    priv keys: Vec<OrderField>,
+    /// Whether only the first few are wanted.
+    priv limited: bool,
+}
+
+@derive(Copy)
+priv struct OrderField { priv field: u32, priv descending: bool }
+
+priv fn any_order() -> Order { Order { keys: [], limited: false } }
+
+/// Works out whether an index could give this order. Every key has to be a field of the row itself.
+priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, limited: bool) -> Order {
+    let keys: Vec<OrderField> = []
+    for i in 0..order.len() {
+        let node = order[i].value
+        if p.nodes[node.to_u64()].op is .Heading(at) { node = columns[at.to_u64()] }
+        match p.nodes[node.to_u64()].op {
+            .Own { level: l, field } if l == level => keys.push(OrderField { field, descending: order[i].descending }),
+            _ => return any_order(),
+        }
+    }
+    Order { keys, limited }
+}
+
+/// Adds a loop to the plan, with its filters in the order they'll be tried and a way to find its rows.
+priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, wanted: Order, reads_rows: bool) -> u32 {
+    let safe: Vec<bool> = [is_safe(c.plan, f, c.changed) for f in filters]
+    let all_safe = true
+    for ok in safe { if !ok { all_safe = false } }
+    let way: Way = .All
+    if c.shortcuts {
+        way = choose(c, q, level, source, filters, safe, all_safe, wanted)
+        filters = cheap_first(c.plan, move filters, safe)
+        // Moving them only happens among the safe ones, so this list still matches.
+    }
+    let number = c.plan.loops.len().to_u32()
+    c.plan.loops.push(Loop { level, source, filters, safe, all_safe, way, reads_rows })
+    number
+}
+
+/// Whether working something out for one row more, or one row fewer, could change whether the request
+/// is refused. A `one` that's the same for every row has been looked up by then, so it's safe.
+priv fn is_safe(p: Plan, id: u32, changed: bool) -> bool {
+    let node = p.nodes[id.to_u64()]
+    if !node.can_fail { return true }
+    match node.op {
+        .Small(s) => return node.reads == NOTHING && p.smalls[s.to_u64()].work is .One,
+        .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } => {},
+        .Through { .. } | .ThroughId(_) => if changed { return false },
+        _ => return false,
+    }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { if !is_safe(p, inside[i], changed) { return false } }
+    true
+}
+
+/// Moves filters that only look at the row itself ahead of ones that follow a reference, and those
+/// ahead of small tables. A filter never moves past one that could be refused.
+priv fn cheap_first(p: Plan, move filters: Vec<u32>, safe: Vec<bool>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(filters.len())
+    let from: u64 = 0
+    while from < filters.len() {
+        let to = from
+        while to < filters.len() && safe[to] { to += 1 }
+        for effort in 0..3u64 {
+            for i in from..to { if effort_of(p, filters[i]) == effort { out.push(filters[i]) } }
+        }
+        if to < filters.len() { out.push(filters[to]) }
+        from = to + 1
+    }
+    out
+}
+
+/// 0 for the row's own fields, 1 for following a reference, 2 for a small table.
+priv fn effort_of(p: Plan, id: u32) -> u64 {
+    let node = p.nodes[id.to_u64()]
+    if node.reads == NOTHING { return 0 }
+    let most: u64 = match node.op {
+        .Small(_) => return 2,
+        .Through { .. } | .ThroughId(_) => 1,
+        _ => 0,
+    }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { most = std.num.max(most, effort_of(p, inside[i])) }
+    most
+}
+
+/// Something a filter says about one field of the row: that it equals a value, or a limit on it.
+@derive(Copy)
+priv struct Clue {
+    /// [[NOTHING]] for the row's own ID.
+    priv field: u32,
+    priv op: hemolith.query.CompareOp,
+    priv value: u32,
+}
+
+/// What the filters say about single fields, leaving out anything that isn't safe to use.
+priv fn clues(p: Plan, q: Asked, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool) -> Vec<Clue> {
+    let found: Vec<Clue> = []
+    for i in 0..filters.len() {
+        // Rows that this one drops would have gone through the filters before it, and been refused there.
+        if !safe[i] { break }
+        let .Compare { op, left, right } = p.nodes[filters[i].to_u64()].op else { continue }
+        if op is .NotEqual { continue }
+        if clue(p, level, op, left, right) is .Some(c) {
+            // A row with nothing in the field is neither kept nor dropped here, so the next filters still
+            // see it. Finding rows by the field would miss it.
+            if all_safe || c.field == NOTHING || !can_be_missing(p, q, c.field) { found.push(c) }
+        } else if clue(p, level, flipped(op), right, left) is .Some(c) {
+            if all_safe || c.field == NOTHING || !can_be_missing(p, q, c.field) { found.push(c) }
+        }
+    }
+    found
+}
+
+priv fn clue(p: Plan, level: u32, op: hemolith.query.CompareOp, field: u32, value: u32) -> Option<Clue> {
+    if reads_level(p, value, level) { return .None }
+    match p.nodes[field.to_u64()].op {
+        .Own { level: l, field: f } if l == level => .Some(Clue { field: f, op, value }),
+        .OwnId(l) if l == level => .Some(Clue { field: NOTHING, op, value }),
+        .Row(l) if l == level => .Some(Clue { field: NOTHING, op, value }),
+        _ => .None,
+    }
+}
+
+priv fn flipped(op: hemolith.query.CompareOp) -> hemolith.query.CompareOp {
+    match op {
+        .Equal => .Equal,
+        .NotEqual => .NotEqual,
+        .Less => .Greater,
+        .LessEqual => .GreaterEqual,
+        .Greater => .Less,
+        .GreaterEqual => .LessEqual,
+    }
+}
+
+priv fn can_be_missing(p: Plan, q: Asked, field: u32) -> bool {
+    let f: view PlanField = p.fields[field.to_u64()]
+    let .Some(t) = seen_table(q, f.table) else { return true }
+    let .Some(found) = t.field(f.slot) else { return true }
+    found.optional
+}
+
+priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, wanted: Order) -> Way {
+    let known = clues(c.plan, q, level, filters, safe, all_safe)
+    let (table, link): (u32, Option<Clue>) = match source {
+        .Table(t) => (t, .None),
+        // The rows that point at one row are the rows whose field equals it.
+        .Back { target, table: t, field, .. } => (t, .Some(Clue { field, op: .Equal, value: target })),
+        .Pair { .. } | .Edges { .. } | .Nodes { .. } | .Routes(_) => return .All,
+    }
+    if link is .None {
+        for i in 0..known.len() {
+            if known[i].field == NOTHING && known[i].op is .Equal { return .ById(known[i].value) }
+        }
+    }
+    let .Some(t) = seen_table(q, table) else { return .All }
+    let best: Option<IndexWay> = .None
+    let best_score: u64 = 0
+    for i in 0..t.uniques.len() {
+        // Both ends of a two-way link are sorted before they go in a key, so its order means nothing here.
+        if t.either_way(t.uniques[i]).is_some() { continue }
+        let fields = [hemolith.schema.IndexField { slot, descending: false } for slot in t.uniques[i].fields]
+        let (score, way) = try_index(c.plan, t, t.uniques[i].number, fields, known, link, wanted)
+        if score > best_score {
+            best_score = score
+            best = .Some(move way)
+        }
+    }
+    for i in 0..t.indexes.len() {
+        let (score, way) = try_index(c.plan, t, t.indexes[i].number, t.indexes[i].fields, known, link, wanted)
+        if score > best_score {
+            best_score = score
+            best = .Some(move way)
+        }
+    }
+    // A reference's own index already finds the rows that point at one row. Another index has to offer
+    // more than that.
+    if best_score <= ONE_FIELD {
+        if link is .Some(_) { return .All }
+        for i in 0..known.len() {
+            if known[i].op is .Equal && known[i].field != NOTHING {
+                if reference_index(c.plan, t, known[i].field) is .Some(index) { return .ByLink { index, target: known[i].value } }
+            }
+        }
+    }
+    if move best is .Some(way) { return .ByIndex(move way) }
+    .All
+}
+
+priv fn reference_index(p: Plan, t: hemolith.schema.Table, field: u32) -> Option<u32> {
+    let .Some(f) = t.field(p.fields[field.to_u64()].slot) else { return .None }
+    // Either end of a two-way link gives links from both sides, which isn't what the field says.
+    if t.ends is .Some(.Between { a, b, .. }) { if f.slot == a || f.slot == b { return .None } }
+    f.index
+}
+
+/// The score of an index with one field that has to equal something, and nothing else to offer.
+priv const ONE_FIELD: u64 = 4
+
+/// How much an index helps, and how to use it. 0 is not at all.
+priv fn try_index(p: Plan, t: hemolith.schema.Table, number: u32, fields: [hemolith.schema.IndexField], known: Vec<Clue>, link: Option<Clue>, wanted: Order) -> (u64, IndexWay) {
+    let way = IndexWay { index: number, equal: [], above: .None, below: .None, next: NOTHING, next_descending: false, backwards: false, sorted: false }
+    let has_link = false
+    let at: u64 = 0
+    while at < fields.len() {
+        let found: Option<Clue> = .None
+        if link is .Some(l) { if p.fields[l.field.to_u64()].slot == fields[at].slot { found = .Some(l) } }
+        if found is .Some(_) { has_link = true }
+        if found is .None { found = clue_on(p, known, fields[at].slot, true) }
+        let .Some(clue) = found else { break }
+        way.equal.push(KeyPart { field: clue.field, value: clue.value, descending: fields[at].descending })
+        at += 1
+    }
+    if link is .Some(_) && !has_link { return (0, way) }
+    let score = at * ONE_FIELD
+    if at < fields.len() {
+        for i in 0..known.len() {
+            if known[i].field == NOTHING || p.fields[known[i].field.to_u64()].slot != fields[at].slot { continue }
+            let edge = Edge { value: known[i].value, included: known[i].op is .LessEqual | .GreaterEqual }
+            match known[i].op {
+                .Greater | .GreaterEqual => if way.above is .None { way.above = .Some(edge) },
+                .Less | .LessEqual => if way.below is .None { way.below = .Some(edge) },
+                .Equal | .NotEqual => {},
+            }
+            way.next = known[i].field
+        }
+        way.next_descending = fields[at].descending
+        if way.above.is_some() || way.below.is_some() { score += 2 }
+    }
+    if !wanted.keys.is_empty() {
+        if gives_order(p, t, fields, at, way.equal, wanted) is .Some(backwards) {
+            way.sorted = true
+            way.backwards = backwards
+            // With nothing to narrow it down, reading along an index only pays if it can stop early.
+            if score > 0 || wanted.limited { score += 1 }
+        }
+    }
+    (score, way)
+}
+
+priv fn clue_on(p: Plan, known: Vec<Clue>, slot: u16, equal: bool) -> Option<Clue> {
+    for i in 0..known.len() {
+        if known[i].field == NOTHING || (known[i].op is .Equal) != equal { continue }
+        if p.fields[known[i].field.to_u64()].slot == slot { return .Some(known[i]) }
+    }
+    .None
+}
+
+/// Whether the fields after the first `from` give the order asked for, and if so whether that's by
+/// reading backwards.
+///
+/// Missing values come last whichever way a request sorts. In an index they come last going forwards, so
+/// going backwards only works for a field that's never missing.
+priv fn gives_order(p: Plan, t: hemolith.schema.Table, fields: [hemolith.schema.IndexField], from: u64, equal: Vec<KeyPart>, wanted: Order) -> Option<bool> {
+    let at = from
+    let backwards: Option<bool> = .None
+    for i in 0..wanted.keys.len() {
+        let slot = p.fields[wanted.keys[i].field.to_u64()].slot
+        // It's the same in every row that's read, so it can't change the order.
+        let fixed = false
+        for j in 0..equal.len() { if p.fields[equal[j].field.to_u64()].slot == slot { fixed = true } }
+        if fixed { continue }
+        if at >= fields.len() || fields[at].slot != slot { return .None }
+        let flip = fields[at].descending != wanted.keys[i].descending
+        if flip {
+            let .Some(f) = t.field(slot) else { return .None }
+            if f.optional { return .None }
+        }
+        if backwards is .Some(b) { if b != flip { return .None } }
+        backwards = .Some(flip)
+        at += 1
+    }
+    .Some(backwards ?? false)
+}
+
+// --- Where routes start and end ---
+
+/// Turns filters that only look at one end of a route into a search for the rows it can start or end at,
+/// so a walk only goes from there. The filters still look at every route it finds.
+priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32>) -> Source {
+    match move source {
+        .Routes(found) => {
+            let r = move found
+            r.starts = pin_one(mut c, q, .Start, r.start.table, filters)
+            r.ends = pin_one(mut c, q, .End, r.end.table, filters)
+            .Routes(move r)
+        },
+        other => move other,
+    }
+}
+
+priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>) -> u32 {
+    let moved: Vec<u32> = []
+    for i in 0..filters.len() {
+        if !is_safe(c.plan, filters[i], c.changed) { break }
+        if c.plan.nodes[filters[i].to_u64()].reads == NOTHING { continue }
+        if move_to_row(mut c, filters[i], part) is .Some(node) { moved.push(node) }
+    }
+    if moved.is_empty() { return NOTHING }
+    // The walk hasn't begun when this runs, so level 0 is free for the row at this end.
+    add_loop(mut c, q, 0, .Table(table), move moved, any_order(), true)
+}
+
+/// Copies a condition on one end of a route as a condition on a row of its table. `.None` if it's about
+/// anything else as well.
+priv fn move_to_row(mut c: Checker, id: u32, part: RoutePart) -> Option<u32> {
+    let node = c.plan.nodes[id.to_u64()]
+    if node.reads == NOTHING { return .Some(id) }
+    let op: Op = match node.op {
+        .Part { level: 0, part: p } => if p == part { .Row(0) } else { return .None },
+        .Through { base, field } => {
+            let moved = move_to_row(mut c, base, part)?
+            if c.plan.nodes[moved.to_u64()].op is .Row(level) { .Own { level, field } } else { .Through { base: moved, field } }
+        },
+        .ThroughId(base) => {
+            let moved = move_to_row(mut c, base, part)?
+            if c.plan.nodes[moved.to_u64()].op is .Row(level) { .OwnId(level) } else { .ThroughId(moved) }
+        },
+        .Compare { op, left, right } => .Compare { op, left: move_to_row(mut c, left, part)?, right: move_to_row(mut c, right, part)? },
+        .IsNull { value, negated } => .IsNull { value: move_to_row(mut c, value, part)?, negated },
+        .Not(value) => .Not(move_to_row(mut c, value, part)?),
+        .Every { first, count } => {
+            let start = move_list(mut c, first, count, part)?
+            .Every { first: start, count }
+        },
+        .Either { first, count } => {
+            let start = move_list(mut c, first, count, part)?
+            .Either { first: start, count }
+        },
+        _ => return .None,
+    }
+    .Some(add_deep(mut c, Node { op, ..node }))
+}
+
+priv fn move_list(mut c: Checker, first: u32, count: u32, part: RoutePart) -> Option<u32> {
+    let moved: Vec<u32> = []
+    for i in first..first + count {
+        let node = c.plan.lists[i.to_u64()]
+        moved.push(move_to_row(mut c, node, part)?)
+    }
+    let start = c.plan.lists.len().to_u32()
+    for node in moved { c.plan.lists.push(node) }
+    .Some(start)
+}

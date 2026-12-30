@@ -1,0 +1,135 @@
+/// The full check has to notice every kind of damage. Each test here breaks one thing in the trees and asks what it says.
+namespace hemolith.tables
+
+/// Puts `value` at a key of one tree, or takes the key out if there's none, behind the back of everything above the store.
+priv fn meddle(s: Session, tree: u64, key: [u8], value: Option<Vec<u8>>) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let w = s.inner.begin()?
+    let done = try { if value is .Some(v) { w.put(s.inner, tree, key, v)? } else { let _ = w.delete(s.inner, tree, key)? } }
+    if done is .Err(e) { w.give_up(s.inner, ()).wait(s.inner)?; fail e }
+    w.finish_without_log(s.inner)?
+}
+
+/// What the check says, as the code, the table, the index and the row of each problem.
+priv fn said(mut s: Session) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    ["${p.code} ${p.table} ${p.index} ${p.number}" for p in check(m, 20)?]
+}
+
+priv fn both(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+/// The bytes at a key.
+priv fn saved_at(s: Session, tree: u64, key: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { hemolith.store.Error, hemolith.pages.Error } {
+    let n = s.inner.read()?
+    defer n.close()
+    let out: Vec<u8> = []
+    let found = n.tree(tree)?.get(key, mut out)?
+    assert found
+    out
+}
+
+test "check: it names every kind of damage" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [["n"]], .None),
+            new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" })),
+            new_table("M", [ref_field("to", ["P", "M"], .Restrict)], [], .None),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let ours = std.Uuid.nil()
+        let (p, l, t) = {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1..=2u64 { let _ = put_row(schema, "P", i, [("n", .Int(i.to_i64()))])? }
+                let _ = put_row(schema, "P", 3, [])?
+                ours = hemolith.run.Changes.insert(p, .None, row_of(schema, "P", [])?)?.id
+                let _ = put_row(schema, "L", 11, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
+                let _ = put_row(schema, "M", 21, [("to", ref_to(p, 1))])?
+                let _ = put_row(schema, "P", 5, [])?
+                let _ = remove(schema, "P", [5], 1)?
+                hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 0), reply: [] }))?
+            }
+            (p, number_of_table(schema, "L"), number_of_table(schema, "M"))
+        }
+        assert said(mut s)? == Vec.new<str>()
+        let (unique, link, any) = {
+            let m = s.start()?
+            defer m.close()
+            (m.schema().tables()[0].uniques[0].number, std.num.min(index_of(m.schema(), "L", "a"), index_of(m.schema(), "L", "b")), index_of(m.schema(), "M", "to"))
+        }
+        let one = number_key(1)
+        let key_of_two: Vec<u8> = []
+        hemolith.value.push_key(mut key_of_two, .Int(2), .Int, false)?
+        let row = saved_at(s, rows_tree(l), one)?
+        // The same link, but its tail says that both ends are row 1.
+        let astray = row[..row.len() - 22].to_vec()
+        push_tail(mut astray, [Pointer { slot: 0, number: 1 }, Pointer { slot: 1, number: 1 }], uid(11))
+        let two = both(key_of_two, number_key(2))
+        let clash = saved_at(s, rows_tree(p), number_key(2))?
+        let damage: Vec<(u64, Vec<u8>, Option<Vec<u8>>, Vec<str>)> = [
+            // An index: an entry gone, one too many, and one for a row that isn't there.
+            (index_tree(unique), two.clone(), .None, ["missing_entry $p $unique 2"]),
+            (index_tree(unique), both(key_of_two, one), .Some([]), ["extra_entry $p $unique 1", "clash $p $unique 2"]),
+            (index_tree(unique), both(key_of_two, number_key(9)), .Some([]), ["extra_entry $p $unique 9", "clash $p $unique 9"]),
+            (index_tree(unique), two, .Some([1]), ["wrong_entry $p $unique 2"]),
+            // The links: one side gone, the wrong row at the other end, and the wrong side.
+            (links_tree(link), both(number_key(2), one), .None, ["missing_entry $l $link 1"]),
+            (links_tree(link), both(one, one), .Some([13, 0, 0, 0, 0, 0, 0, 0]), ["wrong_entry $l $link 1"]),
+            (links_tree(link), both(one, one), .Some([10, 0, 0, 0, 0, 0, 0, 0]), ["wrong_entry $l $link 1"]),
+            // For a reference to several tables, the right row of the wrong one.
+            (links_tree(any), both(both([0, 0, 0, t.to_u8()], one), one), .Some([]), ["extra_entry $t $any 1"]),
+            // The IDs.
+            (ids_tree(p), id_key(uid(3)).to_vec(), .None, ["missing_entry $p 0 3"]),
+            (ids_tree(p), id_key(uid(3)).to_vec(), .Some(number_key(2).to_vec()), ["wrong_entry $p 0 3"]),
+            (ids_tree(p), id_key(uid(4)).to_vec(), .Some(one.to_vec()), ["extra_entry $p 0 1"]),
+            (used_tree(p), id_key(uid(3)).to_vec(), .Some([]), ["used_id_has_a_row $p 0 0"]),
+            (used_tree(p), id_key(ours).to_vec(), .Some([]), ["used_id_is_ours $p 0 0", "used_id_has_a_row $p 0 0"]),
+            (used_tree(p), [1, 2, 3], .Some([]), ["bad_used_id $p 0 0"]),
+            // The rows.
+            (rows_tree(l), one.to_vec(), .Some(astray), ["wrong_pointer $l 0 1"]),
+            (rows_tree(l), one.to_vec(), .Some([1, 2, 3]), ["damaged_row $l 0 1", "extra_entry $l $link 1", "extra_entry $l 0 1"]),
+            (rows_tree(p), number_key(3).to_vec(), .Some(clash), ["wrong_entry $p 0 3"]),
+            (rows_tree(p), [1], .Some([]), ["bad_row_number $p 0 0"]),
+            // The settings.
+            (META, next_key(p).to_vec(), .Some(number_key(3).to_vec()), ["number_not_set_aside $p 0 3", "number_not_set_aside $p 0 4"]),
+            (META, next_key(99).to_vec(), .Some(one.to_vec()), ["extra_setting 0 0 0"]),
+            (META, text_key("ids"), .Some(number_key(0).to_vec()), ["id_past_the_limit $p 0 4"]),
+            (META, text_key("floor"), .Some(id_key(write_key(0, 1, 0).id).to_vec()), ["reply_below_floor 0 0 0"]),
+            (REPLIES, id_key(uid(2)).to_vec(), .Some([1]), ["bad_reply 0 0 0"]),
+            (99, [1], .Some([1]), ["extra_tree 0 0 0"]),
+        ]
+        for i in 0..damage.len() {
+            let (tree, key, value, want) = damage[i].clone()
+            let was: Vec<u8> = []
+            let was_there = {
+                let n = s.inner.read()?
+                defer n.close()
+                n.tree(tree)?.get(key, mut was)?
+            }
+            meddle(s, tree, key, value)?
+            let got = said(mut s)?
+            // Everything it should say is there. It can say more, because one mistake can show in several places.
+            for each in want { if !got.any({ x => x == each }) { let _ = dbg("$i: $got has no $each"); assert false } }
+            meddle(s, tree, key, if was_there { .Some(was) } else { .None })?
+            assert said(mut s)? == Vec.new<str>()
+        }
+        assert db.open_session_and_check()? == 0
+    }
+}
+
+/// How many problems the store finds in the files.
+fn Database.open_session_and_check(db: Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    s.check_files()?.len()
+}

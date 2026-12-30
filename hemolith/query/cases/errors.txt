@@ -144,7 +144,7 @@ not_supported	‹grant› select on T to bob
 not_supported	create ‹user› bob	
 not_supported	create ‹role› bob	
 not_supported	select a‹::›int from T	
-not_supported	select ‹cast›(a as int) from T	
+unknown_function	select ‹cast›(a as int) from T	
 not_supported	select a from T where a = ‹interval '1 day'›	
 not_supported	select ‹E'a\n'› from T	
 not_supported	select ‹E'a'› from T	'a'
@@ -153,7 +153,7 @@ not_supported	select ‹B'0101'› from T
 not_supported	select ‹X'zzzz'› from T	
 not_supported	select ‹X'a''b'› from T	
 expected	select a‹'b'› from T	
-not_supported	select ‹X'00ff'› from T	bytes '\x00ff'
+not_supported	select ‹X'00ff'› from T	bytes '00ff'
 not_supported	select ‹$$›a$$ from T	
 not_supported	select ‹$a$› from T	
 
@@ -208,9 +208,11 @@ unclosed_bracket	select a from reachable‹(›T order by a
 unknown_source	select a from ‹longest›(T)	
 unknown_source	select a from ‹reachible›(T)	reachable
 duplicate_heading	select a, ‹b.a› from T	b.a as ...
-duplicate_heading	select a + 1, ‹a+1› from T	a+1 as ...
-duplicate_heading	select a + 1, ‹(a + 1)› from T	(a + 1) as ...
-duplicate_heading	select a + 1, ‹( (a + 1) )› from T	( (a + 1) ) as ...
+duplicate_heading	select a + 1, ‹a + 1› from T	a + 1 as ...
+duplicate_heading	select a+1, a + 1, ‹a+1› from T	a+1 as ...
+duplicate_heading	select ( (a + 1) ), ‹( (a + 1) )› from T	( (a + 1) ) as ...
+duplicate_heading	select (a), ‹(a)› from T	(a) as ...
+duplicate_heading	select one(P).a, ‹a› from T	a as ...
 duplicate_heading	select (a + 1) * 2, ‹(a + 1) * 2› from T	(a + 1) * 2 as ...
 duplicate_heading	select a, b as ‹a› from T	
 duplicate_name	update T set a = 1, ‹a› = 2 where true	
@@ -253,7 +255,7 @@ extra_bracket	select a from T ‹)›	(take it out)
 -- Functions
 unknown_function	select ‹cuont›(a) from T	count
 unknown_function	select ‹average›(a) from T	avg
-not_supported	select ‹lower›(a) from T	
+unknown_function	select ‹lower›(a) from T	
 unknown_function	select ‹frobnicate›(a) from T	
 unknown_function	select ‹a.b›(c) from T	
 bad_function_use	select sum(‹distinct› a) from T	
@@ -271,8 +273,8 @@ bad_function_use	select one(U ‹limit› 1).b from T
 bad_function_use	select count(‹all› X where a) from T	(take it out)
 bad_function_use	select sum(a ‹where› b) from T	from ... where
 bad_function_use	select count(‹*› where b) from T	* from ...
-not_supported	select ‹last›(a) from T	
-not_supported	select ‹pow›(a, 2) from T	
+unknown_function	select ‹last›(a) from T	
+unknown_function	select ‹pow›(a, 2) from T	
 expected	select count(‹)› from T	
 bad_function_use	select ‹list(a)› from T	
 not_supported	select count(* from ‹paths›(T, 2)) from T	
@@ -416,8 +418,13 @@ bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T
 bad_timestamp	select timestamp ‹'2026-12-31T99:99Z'› from T	
 bad_timestamp	select timestamp ‹'0001-01-01T00:00:00+11'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31'› from T	
-bad_bytes	select bytes ‹'00ff'› from T	'\x00ff'
-bad_bytes	select bytes ‹'\x0'› from T		odd number
+bad_bytes	select bytes ‹'\x00ff'› from T	'00ff'	no \x
+bad_bytes	select bytes ‹'\x'› from T	''
+bad_bytes	select bytes ‹'\X00'› from T	'00'
+bad_bytes	select bytes ‹'0x00ff'› from T	'00ff'
+bad_bytes	select bytes ‹'0x'› from T	''
+bad_bytes	select bytes ‹'\x0'› from T	
+bad_bytes	select bytes ‹'00 ff'› from T	
 bad_bytes	select bytes ‹'0'› from T		odd number
 bad_bytes	select bytes ‹'\xzz'› from T	
 bad_bytes	select bytes ‹'hello'› from T	
@@ -434,6 +441,18 @@ undeclared_field	create table T (a int, unique (‹b›))
 undeclared_field	create table T (a int, from a to ‹b›)	
 undeclared_field	create table T (a int, from ‹b› to a)	
 undeclared_field	create table T (a int, between ‹b› and a)	
+expected	create table T (a references T, b references T, between a and b inverse‹)›	
+expected	create table T (a references T, b references T, from a to b ‹inverse› c)	
+reserved_word	create table T (a references T, b references T, between a and b inverse ‹is›)	
+expected	alter table T drop between a and b ‹inverse› friends	
+expected	alter table T set ‹optional›	
+misspelt_keyword	alter table T ‹ste› inverse friends	set
+misspelt_keyword	alter table T ‹ste› a = 1	
+misspelt_keyword	alter table T set ‹invere› friends	inverse
+misspelt_keyword	alter table T drop ‹invere›	inverse
+misspelt_keyword	alter table T drop ‹invere›, drop column a	inverse
+misspelt_keyword	alter table T alter column a drop ‹invere›	inverse
+expected	alter table T set ‹inverse›	
 duplicate_name	create table T (a int, b int, from a to ‹a›)	
 duplicate_name	create table T (a int, b int, from a to b, ‹between› a and b)	
 duplicate_name	create table T (a int, unique (a, ‹a›))	
@@ -447,7 +466,8 @@ bad_field_option	create table T (a references A ‹on delete set null›)	option
 bad_field_option	create table T (a int optional ‹optional›)	
 bad_field_option	create table T (a int unique ‹unique›)	
 bad_field_option	create table T (a int default 1 ‹default› 2)	
-bad_field_option	create table T (a int check (a) ‹check› (a))	
+bad_field_option	create table T (a int check (a) ‹check› (a))		This field already has a check. Join the two conditions with and.
+bad_field_option	create table T (a int unique ‹unique›)		This field already has unique. Keep one of them.
 bad_field_option	create table T (a references T inverse b ‹inverse› c)	
 bad_field_option	create table T (a references T on delete cascade ‹on› delete restrict)	
 unknown_type	create table T (a ‹varchar(50)›)	text
@@ -481,13 +501,13 @@ unknown_type	create table T (a ‹timestamptz›)	timestamp
 unknown_type	create table T (a ‹uuid›)	references ...
 unknown_type	create table T (a ‹string›)	text
 unknown_type	create table T (‹a›, b int)	a ...
-unknown_type	create table T (a ‹decimal›)	decimal(...)
-unknown_type	create table T (a decimal(‹29›))	
-unknown_type	create table T (a decimal(‹b›))	
-unknown_type	create table T (a decimal(‹1.5›))	
-unknown_type	create table T (a decimal(‹10,2›))	2
-unknown_type	create table T (a decimal(‹10,99›))	
-unknown_type	create table T (a decimal(‹10, a›))	
+bad_decimal_places	create table T (a ‹decimal›)	decimal(...)
+bad_decimal_places	create table T (a decimal(‹29›))	
+bad_decimal_places	create table T (a decimal(‹b›))	
+bad_decimal_places	create table T (a decimal(‹1.5›))	
+bad_decimal_places	create table T (a decimal(‹10,2›))	2
+bad_decimal_places	create table T (a decimal(‹10,99›))	
+bad_decimal_places	create table T (a decimal(‹10, a›))	
 unknown_type	create table T (a text‹(50)›)	(take it out)
 unknown_type	create table T (a int‹(3, 4)›)	(take it out)
 unknown_type	create table T (a int‹(3)(4)›)	(take it out)
@@ -529,8 +549,16 @@ not_supported	create index on T (a) ‹where› b
 not_supported	create index on T (‹lower›(a))	
 not_supported	create index on on ‹using btree› (a)	(take it out)
 not_supported	create index on T ‹using gin› (a)	
-not_supported	create table T (a int, ‹index› (a))	
-not_supported	create table T (a int, ‹key› by_a (a))	
+not_supported	create table T (a int, ‹index› (a))		After this command, write create index on T (a).
+not_supported	drop index x; create table Order (a int, ‹index› by_a (a, b desc))		create index by_a on Order (a, b desc).
+not_supported	create table T (create table optional, ‹index› (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (a asc, b desc))		create index on T (a asc, b desc).
+not_supported	create table T (a int, ‹index› (a, b, a))		create index on T (...).
+not_supported	create table T (a int, ‹index› concurrently (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (lower(a)))		create index on T (...).
+not_supported	create table T (a int, ‹index› (a), b int, index (b))		create index on T (a).
+not_supported	alter table T add column ‹index› (a)		create index on T (a).
+not_supported	create table T (a int, ‹key› by_a (a))		create index by_a on T (a).
 not_supported	create index x on T ‹using btree› (a)	(take it out)
 not_supported	create table T ‹as› select a from U	
 not_supported	drop table T ‹cascade›	
@@ -782,3 +810,28 @@ not_supported	create table T (a int ‹on update› cascade)		can't change a fie
 not_supported	create table T (a references U ‹on update› set)	
 not_supported	create table T (a references U ‹on update› set, b int)	
 not_supported	alter table T drop constraint ‹if exists› c	
+
+-- One code for each kind of mistake
+bad_decimal_places	alter table T alter column a type decimal(‹400›)	
+bad_decimal_places	create table T (a decimal(‹-›1))	
+unknown_function	select a from T where ‹upper›(a) = 'B'	
+unknown_function	select ‹string_agg›(a) from T	
+unknown_function	select ‹try_cast›(a) from T	
+unknown_function	select ‹if›(a, b, c) from T	
+not_supported	select a from T where a = ‹any›(b)	
+not_supported	select ‹case›(a) from T	
+not_supported	select a from T where a ‹like› 'b'	
+not_supported	select a from T ‹join› U	
+bad_function_use	select avg(‹distinct› a) from T		avg(distinct ...) would count two equal values once
+bad_function_use	select avg(‹distinct› a from b) from T	
+bad_function_use	select sum(‹distinct› a) from T		sum(distinct ...) would count two equal amounts once
+
+-- Another name for the rows in a short count
+implicit_alias	select count(a ‹b› where b.c) from T	as b
+implicit_alias	select count(distinct a.b ‹c› where d) from T	as c
+expected	select count(a ‹b›) from T	
+bad_function_use	select sum(a ‹as› b where c) from T	
+bad_function_use	select min(a ‹as› b) from T	
+bad_function_use	select count(a + 1 ‹as› b) from T	
+bad_function_use	select count(‹all› a as b where c) from T	(take it out)
+expected	select count(a as ‹)› from T	

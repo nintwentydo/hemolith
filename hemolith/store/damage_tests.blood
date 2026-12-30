@@ -1,0 +1,239 @@
+/// Damages the files after they were safely written. Each time, the store has to have everything, or say what's wrong.
+namespace hemolith.store
+
+@derive(Copy, Eq, Show)
+priv enum Outcome { Right, WontOpen, CantRead, Lost, WrongAnswer, CheckMissedIt }
+
+@derive(Copy, Show)
+priv struct Outcomes { right: u64 = 0, wont_open: u64 = 0, cant_read: u64 = 0, bad: u64 = 0 }
+
+priv fn tally(mut t: Outcomes, o: Outcome) {
+    match o { .Right => t.right += 1, .WontOpen => t.wont_open += 1, .CantRead => t.cant_read += 1, .Lost | .WrongAnswer | .CheckMissedIt => t.bad += 1 }
+}
+
+/// Opens it, reads everything and runs the check. What was said to be safe has to be there.
+priv fn outcome(a: App) -> Outcome needs { std.sys.Fs } {
+    let db = open<Error>("/db", small(), step_back) ?? { return .WontOpen }
+    defer db.close()
+    let s = db.open_session() ?? { return .WrongAnswer }
+    defer s.close()
+    let read = try look_with(a, s)
+    // A session that has met damage may read every page from the disk, so this one is new.
+    let problems = check_again(db)
+    match read {
+        .Ok(n) => { if n < a.said { .Lost } else if problems != .Some(0) { .WrongAnswer } else { .Right } },
+        .Err(Wrong.Damaged) => if problems == .Some(0) { .CheckMissedIt } else { .CantRead },
+        .Err(_) => .WrongAnswer,
+    }
+}
+
+priv fn check_again(db: Store) -> Option<u64> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let problems = s.check() ?? { return .None }
+    .Some(problems.len())
+}
+
+/// The ways one page can go bad: a flipped bit in several places, a wiped piece, or all of it wiped. Place 85 is inside the first
+/// record of a block of the log.
+priv const HARMS: u64 = 10
+
+priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
+    if how < 7 {
+        let at = start + [0u64, 9, 40, 70, 85, len / 2, len - 1][how]
+        b[at] = b[at] ^ 0x10
+    } else if how < 9 {
+        for i in start + (how - 7) * 4 * PIECE..start + ((how - 7) * 4 + 1) * PIECE { b[i] = 0 }
+    } else { for i in start..start + len { b[i] = 0 } }
+}
+
+/// Some steps with tidy-ups between, then `last`. Everything is flushed, and the log has a note.
+priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs } fails { Wrong } {
+    new_folder()?
+    let opened = come_back(mut a, small())?
+    let .Some(db) = move opened else { fail Wrong.Unreadable }
+    defer db.close()
+    let s = ok(try db.open_session())?
+    defer s.close()
+    for i in 0u64..12 { app_saves(mut a, s, 10 * stir(seed + i) + 3, false)?; if i == 5 { app_tidies(mut a, s, 0)? } }
+    for loads in last { app_saves(mut a, s, 10 * stir(seed + 40), loads)? }
+}
+
+/// Damages each page of the data file and each block of the log, in every way. Takes every eighth place, from `share` on.
+priv fn damage_all(seed: u64, last: [bool], share: u64) -> (Outcomes, Outcomes, Outcomes, Option<(u64, u64, u64, Outcome)>) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app()
+        let went: Option<()> = try history(mut a, seed, last)
+        let start = if went.is_some() { outcome_then_back(a) } else { Outcome.WrongAnswer }
+        let (slots, pages, log) = (Outcomes {}, Outcomes {}, Outcomes {})
+        let first: Option<(u64, u64, u64, Outcome)> = if start == .Right { .None } else { .Some((0, 0, 0, start)) }
+        let names = ["data", "log0", "log1"]
+        let files = [Drive.find(n) for n in names]
+        let good = [Drive.bytes(f, false) for f in files]
+        for f in 0u64..3 {
+            let size: u64 = if f == 0 { hemolith.pages.PAGE } else { 4096 }
+            for place in 0u64..good[f].len() / size {
+                if (place + f) % 8 != share { continue }
+                for how in 0u64..HARMS {
+                    let b = good[f].clone()
+                    harm(mut b, place * size, size, how)
+                    if b == good[f] { continue }
+                    for i in 0u64..3 { Drive.replace(files[i], if i == f { b.view_of() } else { good[i].view_of() }) }
+                    let o = outcome(a)
+                    if f > 0 { tally(mut log, o) } else if place < FIRST { tally(mut slots, o) } else { tally(mut pages, o) }
+                    if first.is_none() && (o == .Lost || o == .WrongAnswer || o == .CheckMissedIt) { first = .Some((f, place, how, o)) }
+                }
+            }
+        }
+        (slots, pages, log, first)
+    }
+}
+
+/// `outcome` tidies up, so this puts the files back as they were.
+priv fn outcome_then_back(a: App) -> Outcome needs { std.sys.Fs, Drive } {
+    let files = [Drive.find("data"), Drive.find("log0"), Drive.find("log1")]
+    let good = [Drive.bytes(f, false) for f in files]
+    let o = outcome(a)
+    for i in 0u64..3 { Drive.replace(files[i], good[i].view_of()) }
+    o
+}
+
+test "damage: in any page or block, everything's there or it says so" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for last in [Vec.new<bool>(), [true], [true, false], [false, true, false, false]] {
+            let (slots, pages, log, first) = damage_all(1 + seed / 8, last.view_of(), seed % 8)
+            let _ = dbg("ends with $last. Header and roots: $slots. Pages: $pages. Log: $log. First bad: ${first.is_some()}")
+            if first is .Some(f) { let _ = dbg("file ${f.0} place ${f.1} harm ${f.2}: ${f.3}") }
+            assert first.is_none()
+            assert pages.cant_read + pages.wont_open > 0
+        }
+    }
+}
+
+/// Some saves, then a quiet moment, and then the program dies. The log only grows here, so it's full of saves the root doesn't have.
+priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { std.sys.Fs, Drive } fails { Wrong } {
+    new_folder()?
+    let opened = come_back(mut a, Options { log_limit: 10_000_000, ..small() })?
+    let .Some(db) = move opened else { fail Wrong.Unreadable }
+    defer db.close()
+    let s = ok(try db.open_session())?
+    defer s.close()
+    for i in 0u64..saves { app_saves(mut a, s, 10 * stir(seed + i) + 3, false)? }
+    if rests { ok(try s.upkeep())? }
+    // Closing leaves a note too, so that has to fail.
+    Drive.set_faults(Faults { write: 1 })
+}
+
+/// Harms the log in one way at a time, and gives how many opened with everything there, refused, and lost something.
+priv fn harm_log(seed: u64, saves: u64, rests: bool, cuts_short: bool) -> (u64, u64, u64) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app()
+        let went: Option<()> = try quiet_then_dies(mut a, seed, saves, rests)
+        Drive.set_faults(Faults {})
+        Drive.all_let_go()
+        if went.is_none() || outcome_then_back(a) != .Right { return (0, 0, 1000) }
+        let files = [Drive.find("data"), Drive.find("log0"), Drive.find("log1")]
+        let good = [Drive.bytes(f, false) for f in files]
+        let (right, refused, lost) = (0u64, 0u64, 0u64)
+        for f in 1u64..3 {
+            for block in 0u64..good[f].len() / 4096 {
+                for how in 0u64..HARMS {
+                    let b = good[f].clone()
+                    if cuts_short { b.truncate(block * 4096 + [0u64, 512, 1, 4095, 2048, 40, 8, 3000, 100, 64][how]) } else { harm(mut b, block * 4096, 4096, how) }
+                    if b == good[f] { continue }
+                    for i in 0u64..3 { Drive.replace(files[i], if i == f { b.view_of() } else { good[i].view_of() }) }
+                    match outcome(a) { .Right => right += 1, .WontOpen => refused += 1, _ => lost += 1 }
+                }
+            }
+        }
+        (right, refused, lost)
+    }
+}
+
+test "damage: to the last save is noticed once things have gone quiet" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for saves in 1u64..5 {
+            let (right, refused, lost) = harm_log(seed * 10, saves, true, false)
+            let _ = dbg("$saves saves: $right right, $refused refused, $lost lost")
+            assert lost == 0 && refused > 0
+        }
+    }
+}
+
+test "damage: a log file that's been cut short is noticed" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for saves in [1u64, 6, 20] {
+            for rests in [true, false] {
+                let (right, refused, lost) = harm_log(seed * 10, saves, rests, true)
+                let _ = dbg("$saves saves, went quiet $rests: $right right, $refused refused, $lost lost")
+                // It can only be right if the part that's gone never had anything in it.
+                assert lost == 0 && refused > right
+            }
+        }
+    }
+}
+
+/// Where every whole copy of the newest root is.
+priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
+    let best: u64 = 0
+    let places: Vec<u64> = []
+    for slot in 1u64..FIRST {
+        let start = slot * hemolith.pages.PAGE
+        let end = start + hemolith.pages.PAGE - 4
+        if std.hash.crc32(b.view_of()[start..end]) != std.bytes.load_u32_le(b, end) { continue }
+        let generation = std.bytes.load_u64_le(b, start + 8)
+        if generation > best { best = generation; places.clear() }
+        if generation == best { places.push(start) }
+    }
+    places
+}
+
+/// The power goes at every step from a structure change to the end of the write after it, if there is one. Then the newest root is
+/// damaged as well: one copy, or all of them. Going back to the root before would leave the change out, so that must never happen
+/// without anyone noticing.
+priv fn cut_then_damage(seed: u64, at: u64, mix: u64, how: u64, all: bool, more: bool) -> (Outcome, bool) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app()
+        let went: Option<()> = try history(mut a, seed, [])
+        if went.is_none() { return (.WrongAnswer, false) }
+        Drive.set_faults(Faults { power: at })
+        let done: Option<()> = try load_and_save(mut a, seed, more)
+        Drive.cut(mix)
+        let data = Drive.find("data")
+        let b = Drive.bytes(data, false)
+        for start in newest_roots(b) {
+            // The first eight ways always change something in a root.
+            harm(mut b, start, hemolith.pages.PAGE, how)
+            if !all { break }
+        }
+        Drive.replace(data, b.view_of())
+        (outcome(a), done.is_some())
+    }
+}
+
+priv fn load_and_save(mut a: App, seed: u64, more: bool) needs { std.sys.Fs } fails { Wrong } {
+    let opened = come_back(mut a, small())?
+    let .Some(db) = move opened else { fail Wrong.Unreadable }
+    defer db.close()
+    let s = ok(try db.open_session())?
+    defer s.close()
+    app_saves(mut a, s, 10 * seed + 3, true)?
+    if more { app_saves(mut a, s, 10 * seed + 3, false)? }
+}
+
+test "damage: to the newest root, after a power cut around a structure change" (seed: u64) {
+    let (all, more) = (seed % 2 == 0, seed / 2 % 2 == 0)
+    provide { std.sys.MemFs } {
+        let finished: u64 = 0
+        for at in 1u64..60 {
+            for mix in 0u64..8 {
+                let (o, done) = cut_then_damage(1 + seed / 4, at, mix * 9 + at * 72, (mix + at) % 8, all, more)
+                if o == .Lost || o == .WrongAnswer || o == .CheckMissedIt { let _ = dbg("cut at $at, mix $mix, all copies $all, more after $more: $o") }
+                assert !(o == .Lost || o == .WrongAnswer || o == .CheckMissedIt)
+                // With one copy left, all of it is still there. With none, it has to refuse.
+                if done { finished += 1; assert o == (if all { Outcome.WontOpen } else { Outcome.Right }) }
+            }
+        }
+        assert finished > 0
+    }
+}

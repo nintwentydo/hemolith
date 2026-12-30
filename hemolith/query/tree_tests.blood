@@ -26,30 +26,34 @@ priv fn placed(text: str) -> str {
 }
 
 test "tree: a minus and a number make one literal, but not with brackets" {
-    let five = read("select -5 from T")
+    let five = read("select -5 as n from T")
     assert five.expr(first_column(five)) is .Literal(.Int(-5))
-    let spaced = read("select - 5 from T")
+    let spaced = read("select - 5 as n from T")
     assert spaced == five
-    let negated = read("select -(5) from T")
+    let negated = read("select -(5) as n from T")
     assert negated.expr(first_column(negated)) is .Negate(_)
     assert negated != five
-    let zero = read("select -0 from T")
+    let zero = read("select -0 as n from T")
     assert zero.expr(first_column(zero)) is .Literal(.Int(0))
-    assert print(negated) == "select -(5) from T"
-    assert print(read("select a - -5 from T")) == "select a - -5 from T"
+    assert print(negated) == "select -(5) as n from T"
+    assert print(read("select a - -5 as n from T")) == "select a - -5 as n from T"
     // Two minus signs never touch, because `--` starts a comment.
-    assert print(read("select -(-5) from T")) == "select - -5 from T"
-    assert print(read("select -(-a) from T")) == "select - -a from T"
+    assert print(read("select -(-5) as n from T")) == "select - -5 as n from T"
+    assert print(read("select -(-a) as n from T")) == "select - -a as n from T"
 }
 
 test "tree: equality ignores places, brackets and case, and nothing else" {
-    assert read("select (a and b) and c from T") == read("SELECT a  AND b\nand c FROM T -- note")
-    assert read("select a and (b and c) from T") != read("select a and b and c from T")
+    assert read("select (a and b) and c as x from T") == read("SELECT a  AND b\nand c AS x FROM T -- note")
+    assert read("select a and (b and c) as x from T") != read("select a and b and c as x from T")
+    // Without `as`, the text is the heading, so it's part of what a request asks for.
+    assert read("select a + 1 from T") == read("select a + 1\nFROM  T")
+    assert read("select a + 1 from T") != read("select a+1 from T")
+    assert read("select a from T") != read("select (a) from T")
     assert read("select a from T") != read("select A from T")
     assert read("select a from T") != read("select a as a from T")
     assert read("select 1.50 from T") != read("select 1.5 from T")
     assert read("select (a).b from T") == read("select a.b from T")
-    assert read("select count(a where b) from T") == read("select count(* from a where b) from T")
+    assert read("select count(a where b) as x from T") == read("select count(* from a where b) as x from T")
     assert read("select a from T order by b") == read("select a from T order by b asc")
     assert read("select a from T order by b") != read("select a from T order by b desc")
     assert read("create table T (a int check (a > 0) default 1)") == read("create table T (a int default 1 check (a > 0))")
@@ -78,18 +82,38 @@ test "tree: every expression knows where it is" {
 }
 
 test "tree: headings" {
-    let r = read("select a, b.c, one(P).d, d as e, a+1, COUNT( * ), sum(cost from x where y), 'it''s', one(P) from T")
-    let .Select(select) = r.statements[0] else { return }
+    // Without `as`, a field and anything ending in a dot and a name use the last name.
+    let named = "select a, b.c, one(P).d, (one(P where x)). e, a+1 as f, (a) as g from T"
+    assert headings(named) == ["a", "c", "d", "e", "f", "g"]
+    // Anything else is its own text, from its first token to its last.
+    let written: Vec<str> = ["a+1", "a  +\n 1", "(a + 1)", "( (a+1) )", "(a)", "( b.c )", "(one(P).d)", "COUNT( * )", "sum(cost from x where y)", "'it''s'",
+        "one(P)", "- 5", "a.b is  NOT null", "a -- why\n + 2", "'é' = $$p", "a and one(P).d"]
+    assert headings("select ${std.text.join(written, " , ")} from T") == written
+    // Printing keeps every heading, and leaves the rest tidy.
+    assert print(read("SELECT a+1, (b), ( c ).d, (e+1) AS f FROM T WHERE (g+1)>2")) == "select a+1, (b), c.d, e + 1 as f from T where g + 1 > 2"
+}
+
+test "tree: only headings that are exactly the same clash" {
+    assert headings("select a + 1, a+1, (a + 1), A + 1, a, (a), A from T").len() == 7
+    let clash = problem("select a+1, b, a+1 from T")
+    assert clash.code == .DuplicateHeading && clash.start == 15 && clash.end == 18
+    let named = problem("select a+1, b as c, d.c from T")
+    assert named.code == .DuplicateHeading && named.start == 20 && named.end == 23
+}
+
+priv fn headings(text: str) -> Vec<str> {
+    let r = read(text)
     let got: Vec<str> = []
+    let .Select(select) = r.statements[0] else { return got }
     for column in select.columns { got.push(r.heading(column)) }
-    assert got == ["a", "c", "d", "e", "a + 1", "count(*)", "sum(cost from x where y)", "'it''s'", "one(P)"]
+    got
 }
 
 test "tree: printing" {
-    let long = "SELECT distinct (A.b), ((c or d) and e) as f, not (a and b), (a = b) = c, a * (b + c) - (d - (e)) from paths(T, 2) as t where (a or b) and (not c) group by (a), b having (a) > 1 order by a asc, b DESC limit 10 offset $$n; delete one from T where ((true))"
-    assert print(read(long)) == "select distinct A.b, (c or d) and e as f, not (a and b), (a = b) = c, a * (b + c) - (d - e) from paths(T, 2) as t where (a or b) and not c group by a, b having a > 1 order by a, b desc limit 10 offset $$n;\ndelete one from T where true"
-    assert print(read("select count(* from a where b), count(* from a as x where b), count(* from a), COUNT(distinct a where b) from T"))
-        == "select count(a where b), count(* from a as x where b), count(* from a), count(distinct a where b) from T"
+    let long = "SELECT distinct (A.b) as g, ((c or d) and e) as f, not (a and b) as h, (a = b) = c as i, a * (b + c) - (d - (e)) as j from paths(T, 2) as t where (a or b) and (not c) group by (a), b having (a) > 1 order by a asc, b DESC limit 10 offset $$n; delete one from T where ((true))"
+    assert print(read(long)) == "select distinct A.b as g, (c or d) and e as f, not (a and b) as h, (a = b) = c as i, a * (b + c) - (d - e) as j from paths(T, 2) as t where (a or b) and not c group by a, b having a > 1 order by a, b desc limit 10 offset $$n;\ndelete one from T where true"
+    assert print(read("select count(* from a where b) as c, count(* from a as x where b) as d, count(* from a) as e, COUNT(distinct a where b) as f from T"))
+        == "select count(a where b) as c, count(* from a as x where b) as d, count(* from a) as e, count(distinct a where b) as f from T"
     // A reference has this rule unless it says otherwise.
     assert print(read("create table T (a references U on delete restrict)")) == "create table T (\n  a references U\n)"
     let table = "create table T (check (a > 0), a int check (a < 9) optional default 1 constraint u unique, from a to b, b references X | Y on delete cascade inverse ts)"
@@ -97,8 +121,8 @@ test "tree: printing" {
 }
 
 test "tree: printing one statement or one expression" {
-    let r = read("SELECT a+1, (b or c) and d FROM T; DELETE FROM U where not (x); drop table V with data")
-    assert print_statement(r, r.statements[0]) == "select a + 1, (b or c) and d from T"
+    let r = read("SELECT a+1 as x, (b or c) and d as y FROM T; DELETE FROM U where not (x); drop table V with data")
+    assert print_statement(r, r.statements[0]) == "select a + 1 as x, (b or c) and d as y from T"
     assert print_statement(r, r.statements[1]) == "delete from U where not x"
     assert print_statement(r, r.statements[2]) == "drop table V with data"
     let .Select(select) = r.statements[0] else { return }

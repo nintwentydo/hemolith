@@ -1,0 +1,241 @@
+// Checking `insert`, `update` and `delete`.
+namespace hemolith.run
+
+priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>) -> InsertStep fails { Stop } {
+    let first_node = c.plan.nodes.len()
+    let t = table_at(mut c, q, name)?
+    need(mut c, .Add, t.number)
+    c.levels.push(Level { row: .Nothing, alias: .None })
+    c.totals = .InChange
+    let (id, given, order) = assignments(mut c, q, t, sets, true)?
+    let ones = early_ones(c.plan, first_node)
+    let values: Vec<u32> = Vec.filled(given.len(), NOTHING)
+    for i in 0..t.fields.len() {
+        let f: view hemolith.schema.Field = t.fields[i]
+        let slot = f.slot.to_u64()
+        if given[slot] != NOTHING {
+            values[slot] = given[slot]
+            continue
+        }
+        let start: hemolith.value.Value = match f.default {
+            .Some(.Now) => .Timestamp(q.now),
+            .Some(.Value(v)) => v.clone(),
+            .None => .Missing,
+        }
+        let held = add_constant(mut c, start)
+        values[slot] = add_node(mut c, .Constant(held), name.span, NOTHING, false)
+        order.push(slot.to_u32())
+    }
+    InsertStep { ones, table: table_plan(mut c, q, t)?, id, values, order, at: name.span }
+}
+
+priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>, filter: hemolith.query.ExprId) -> UpdateStep fails { Stop } {
+    let first_node = c.plan.nodes.len()
+    let t = table_at(mut c, q, name)?
+    need(mut c, .Change, t.number)
+    c.levels.push(Level { row: .Row([t.number]), alias: .None })
+    c.totals = .InChange
+    let filters: Vec<u32> = []
+    let node = condition(mut c, q, filter)?
+    split(c.plan, node, mut filters)
+    let (_, values, order) = assignments(mut c, q, t, sets, false)?
+    let ones = early_ones(c.plan, first_node)
+    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+    UpdateStep { ones, table: table_plan(mut c, q, t)?, one, body, values, order, at: name.span }
+}
+
+priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, filter: hemolith.query.ExprId) -> DeleteStep fails { Stop } {
+    let first_node = c.plan.nodes.len()
+    let t = table_at(mut c, q, name)?
+    c.levels.push(Level { row: .Row([t.number]), alias: .None })
+    c.totals = .InChange
+    let filters: Vec<u32> = []
+    let node = condition(mut c, q, filter)?
+    split(c.plan, node, mut filters)
+    let ones = early_ones(c.plan, first_node)
+    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+
+    // Everything a delete rule could reach, however far.
+    let reached: Vec<u32> = [t.number]
+    let cleared: Vec<u32> = []
+    let at: u64 = 0
+    while at < reached.len() {
+        need(mut c, .Delete, reached[at])
+        // The rules hold for hidden tables too, so this looks at everything.
+        for link in q.everything.links_to(reached[at]) {
+            let .Some(from) = q.everything.table(link.table) else { continue }
+            let .Some(f) = from.field(link.slot) else { continue }
+            might_name(mut c, link.table)
+            if hides(q, link.table) && !(f.on_delete is .Restrict) {
+                fail refuse(mut c, .MissingPermission, name.span, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
+            }
+            match f.on_delete {
+                .Cascade => if !reached.contains(link.table) { reached.push(link.table) },
+                .SetNull => {
+                    need(mut c, .Change, link.table)
+                    if !cleared.contains(link.table) { cleared.push(link.table) }
+                },
+                .Restrict => {},
+            }
+        }
+        at += 1
+    }
+    let plans: Vec<TablePlan> = []
+    for i in 0..cleared.len() {
+        if seen_table(q, cleared[i]) is .Some(from) { plans.push(table_plan(mut c, q, from)?) }
+    }
+    DeleteStep { ones, table: t.number, one, body, cleared: move plans, at: name.span }
+}
+
+/// Checks what each field is set to. Gives the row's ID, if it's set, one node for each slot, and the
+/// slots in the order they were written.
+priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>, Vec<u32>) fails { Stop } {
+    let values: Vec<u32> = Vec.filled(t.slots().len(), NOTHING)
+    let id: Option<u32> = .None
+    let order: Vec<u32> = []
+    for i in 0..sets.len() {
+        let name: view hemolith.query.Name = sets[i].field
+        for j in 0..i {
+            if sets[j].field.text == name.text { fail refuse(mut c, .DuplicateName, name.span, "'${name.text}' is set twice.") }
+        }
+        if name.text == "id" {
+            if !inserting {
+                fail refuse(mut c, .IdFixed, name.span, "A row keeps its ID for good. Insert a new row if you need another one.")
+            }
+            let found = expression(mut c, q, sets[i].value)?
+            id = .Some(fit(mut c, q, move found, .Id([t.number]), "${t.name}.id")?)
+            order.push(NOTHING)
+            continue
+        }
+        let .Some(f) = t.field_named(name.text) else {
+            if seen_way(q, t.number, name.text).is_some() {
+                fail refuse(mut c, .UnknownField, name.span, "'${name.text}' is a way back into ${t.name}, not a field. Change the rows that point here instead.")
+            }
+            let names: Vec<str> = ["id"]
+            for k in 0..t.fields.len() { names.push(t.fields[k].name.clone()) }
+            fail refuse(mut c, .UnknownField, name.span, "${t.name} has no '${name.text}'. ${suggest(name.text, names)}")
+        }
+        let found = expression(mut c, q, sets[i].value)?
+        values[f.slot.to_u64()] = fit(mut c, q, move found, type_of(f.kind), "${t.name}.${f.name}")?
+        order.push(f.slot.to_u32())
+    }
+    (id, values, order)
+}
+
+/// Whether something was sent as a parameter.
+priv fn is_param(q: Asked, at: hemolith.query.Span) -> bool {
+    at.start.to_u64() < q.text.len() && q.text[at.start.to_u64()] == '$'
+}
+
+/// Makes a value fit the field it's going into, or refuses it.
+priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -> u32 fails { Stop } {
+    if f.kind is .Null && !f.is_route { return f.node }
+    if wanted is .Json && !(f.soft is .No) { return fit_json(mut c, q, move f, place)? }
+    let found = meet(mut c, q, move f, wanted)?
+    if found.is_route { plain(mut c, q, found, place)? }
+    match wanted {
+        .Decimal(.Some(places)) if found.kind is .Int | .Decimal(_) => {
+            if constant_cell(c, found.node) is .Some(cell) {
+                let exact = try hemolith.value.fit(if cell is .Int(x) { .Int(x) } else if cell is .Decimal(x) { .Decimal(x) } else { .Missing }, .Decimal(places))
+                match move exact {
+                    .Ok(v) => return constant(mut c, v, wanted.clone(), .No, found.at).node,
+                    .Err(_) => fail refuse(mut c, .BadValue, found.at, "${said(q, found.at)} doesn't fit $place, which is ${a_kind(q, wanted)}. Hemolith doesn't round."),
+                }
+            }
+            if found.kind == wanted { return found.node }
+            return add_over(mut c, .ToDecimal { value: found.node, places }, found.at, found.node, true)
+        },
+        .Int if found.kind is .Decimal(_) && is_param(q, found.at) => {
+            fail refuse(mut c, .BadValue, found.at, "${said(q, found.at)} doesn't fit $place, which is an int.")
+        },
+        .Row(targets) => {
+            // An ID already says which table it's from.
+            let own: Vec<u32> = match found.kind {
+                .Row(ts) => ts.clone(),
+                .Id(ts) => ts.clone(),
+                _ => [],
+            }
+            if !own.is_empty() && is_subset(own, targets) { return found.node }
+        },
+        _ => {
+            if found.kind is .Row(_) { plain(mut c, q, found, place)? }
+            let fits = match (found.kind, wanted) {
+                (.Enum(a), .Enum(b)) => same_choices(q.everything, a, b),
+                (.Id(a), .Id(b)) => share_one(a, b),
+                _ => found.kind == wanted,
+            }
+            if fits { return found.node }
+        },
+    }
+    fail refuse(mut c, .TypeMismatch, found.at, "$place is ${a_kind(q, wanted)}, and '${said(q, found.at)}' is ${a_type(q, found)}.")
+}
+
+priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
+    for table in a { if !b.contains(table) { return false } }
+    true
+}
+
+/// Text sent to a JSON field is JSON text. Any other parameter stands for itself.
+priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fails { Stop } {
+    if constant_text(c, f.node) is .Some(text) {
+        no_bare_null(mut c, text, f.at)?
+        return read_as(mut c, q, text, .Json, f.at)?.node
+    }
+    if is_param(q, f.at) {
+        if f.kind is .Json { return f.node }
+        // JSON keeps the minus of -0.0, and nothing else in Hemolith does.
+        let name = std.text.from_utf8_lossy(q.text[f.at.start.to_u64() + 1..f.at.end.to_u64()])
+        if find_param(q.params, name) is .Some(.Float(x)) { if std.f64.to_bits(x) == std.f64.SIGN { return read_as(mut c, q, "-0.0", .Json, f.at)?.node } }
+        if constant_cell(c, f.node) is .Some(cell) {
+            let out: Vec<u8> = []
+            match cell {
+                .Bool(x) => out.push_str(if x { "true" } else { "false" }),
+                .Int(x) => out.push_str("$x"),
+                .Float(x) => hemolith.value.push_float(mut out, x) catch { e => fail refuse(mut c, .BadValue, f.at, e.message()) },
+                _ => {},
+            }
+            if !out.is_empty() { return read_as(mut c, q, std.text.from_utf8_lossy(out), .Json, f.at)?.node }
+        }
+    }
+    fail refuse(mut c, .TypeMismatch, f.at, "$place is json, and '${said(q, f.at)}' is ${a_type(q, f)}. Put JSON in quotes.")
+}
+
+// --- What it takes to write a row ---
+
+priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TablePlan fails { Stop } {
+    might_name(mut c, t.number)
+    for i in 0..t.fields.len() { if t.fields[i].kind is .Reference(targets) { for to in targets { might_name(mut c, to) } } }
+    let slots = t.slots()
+    let before: Vec<hemolith.value.Value> = Vec.with_capacity(slots.len())
+    for _ in 0..slots.len() { before.push(.Missing) }
+    let required: Vec<RequiredField> = []
+    for i in 0..t.fields.len() {
+        let f: view hemolith.schema.Field = t.fields[i]
+        before[f.slot.to_u64()] = f.before.clone()
+        if !f.optional { required.push(RequiredField { slot: f.slot, name: f.name.clone() }) }
+    }
+    let checks: Vec<PlanCheck> = []
+    for i in 0..t.checks.len() {
+        let text: view str = t.checks[i].text
+        let .Some(request) = parse_condition(text) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
+        let .Some(id) = only_filter(request) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
+        let condition = rule(mut c, Asked { request, text, everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id)?
+        checks.push(PlanCheck { condition, text: text.to_owned() })
+    }
+    TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, required, checks }
+}
+
+/// Checks a `check`, which is a condition on one row of its table and nothing else.
+priv fn rule(mut c: Checker, q: Asked, t: hemolith.schema.Table, id: hemolith.query.ExprId) -> u32 fails { Stop } {
+    let levels = std.mem.replace(mut c.levels, [Level { row: .Row([t.number]), alias: .None }])
+    let needs = std.mem.replace(mut c.needs, [])
+    let totals = c.totals
+    c.in_rule = true
+    let node = condition(mut c, q, id)?
+    c.in_rule = false
+    c.totals = totals
+    // Reading its own row to check a rule isn't something a user needs permission for.
+    c.needs = move needs
+    c.levels = move levels
+    node
+}
