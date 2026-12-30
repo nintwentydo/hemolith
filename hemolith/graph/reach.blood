@@ -129,13 +129,18 @@ priv fn find_hops(mut r: Reach, mut kit: Kit, plan: Plan) -> Option<u64> needs {
     start_side(mut r.near, plan.anchor, mut kit.meter)?
     start_side(mut r.far, plan.other, mut kit.meter)?
     let ends = new_ends(plan)
+    ends.near.seeks = .Some(plan.other)
+    ends.far.seeks = .Some(plan.anchor)
     let hops: u64 = 0
     while true {
         let near_size = r.near.rows.len() - r.near.next
         let far_size = r.far.rows.len() - r.far.next
         if near_size == 0 || far_size == 0 { return .None }
         hops = hops + 1
-        let met = if is_near_next(mut ends, mut kit, near_size, far_size)? {
+        let is_near = is_near_next(mut ends, mut kit, near_size, far_size)?
+        // One link joins the two rows, and nothing is shorter than that.
+        if ends.near.is_joined || ends.far.is_joined { return .Some(1) }
+        let met = if is_near {
             spread_side(mut r.near, r.far, mut kit, plan.way)?
         } else {
             spread_side(mut r.far, r.near, mut kit, reversed(plan.way))?

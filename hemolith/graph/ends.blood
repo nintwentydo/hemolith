@@ -8,7 +8,12 @@ priv struct FirstRow {
     priv way: Way,
     /// Whether it's still to be followed.
     priv is_waiting: bool,
-    /// How many of its links have been counted, the last of them, and whether there are more.
+    /// The row at the other end, if a link straight to it settles the question.
+    priv seeks: Option<u64>,
+    /// Whether counting came across that link.
+    priv is_joined: bool,
+    /// How many of its links have been counted, the last of them, and whether there are more
+    /// worth counting.
     priv counted: u64,
     priv last: Option<u64>,
     priv more: bool,
@@ -30,7 +35,7 @@ priv struct Ends {
 priv const BUSY_LINKS: u64 = 16
 
 priv fn new_first_row(row: u64, way: Way, is_waiting: bool) -> FirstRow {
-    FirstRow { row, way, is_waiting, counted: 0, last: .None, more: true, room: FIRST_ROOM }
+    FirstRow { row, way, is_waiting, seeks: .None, is_joined: false, counted: 0, last: .None, more: true, room: FIRST_ROOM }
 }
 
 /// Both ends of the pair in `plan`.
@@ -54,15 +59,13 @@ priv fn is_near_next(mut e: Ends, mut kit: Kit, near: u64, far: u64) -> bool nee
 }
 
 /// Counts links at each end in turn, four times as many each round, until one end runs out. That
-/// costs about as much as reading the quieter row.
+/// can read a few times as many links as the quieter row has. Asking again costs nothing.
 priv fn is_near_quieter(mut e: Ends, mut kit: Kit) -> bool needs { Links } fails { Stop } {
-    while true {
+    while e.near.more && e.far.more {
         count_links(mut e.near, mut kit, std.u64.MAX)?
-        if !e.near.more { return true }
-        count_links(mut e.far, mut kit, std.u64.MAX)?
-        if !e.far.more { return false }
+        if e.near.more { count_links(mut e.far, mut kit, std.u64.MAX)? }
     }
-    true
+    !e.near.more
 }
 
 /// Whether a first row has too many links to follow while `others` rows wait on the other side.
@@ -85,6 +88,10 @@ priv fn count_links(mut f: FirstRow, mut kit: Kit, most: u64) needs { Links } fa
     f.more = read_links(mut kit, f.row, f.way, f.last, std.num.min(f.room, most))?
     let count = kit.batch.links.len()
     if count > 0 { f.last = .Some(kit.batch.links[count - 1]) }
+    if f.seeks is .Some(other) && kit.batch.rows.contains(other) {
+        f.is_joined = true
+        f.more = false
+    }
     f.counted = f.counted + count
     f.room = std.num.min(f.room * 4, MOST_ROOM)
     kit.batch.weighted = weighted

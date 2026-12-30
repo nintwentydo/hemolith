@@ -40,6 +40,11 @@ provide { Links.Sorted(table) } {
 An answer borrows from the walk, so read it before you ask for the next one.
 Costs are exact whole numbers up to 128 bits, in the cost field's smallest unit.
 
+Before you ask for `Cheapest`, make sure the cost field is required and can't be
+below zero. A walk only notices a bad cost on a link whose cost it reads. A negative
+cost anywhere else could make a cheaper route that the walk never sees, and nothing
+will say so.
+
 ## Keep one layer open
 
 Set up the `Links` layer once and keep it open until the question is finished, as
@@ -60,7 +65,7 @@ gives the same error. `next` only returns `false` when the answer is complete.
 | Code | Meaning |
 | --- | --- |
 | `work_limit`, `memory_limit` | the walk needed more than its limits allow |
-| `negative_cost`, `missing_cost` | a link the walk read has a bad cost, and the error names it |
+| `negative_cost`, `missing_cost` | the walk read a bad cost, and the error names its link |
 | `cost_overflow` | the lowest total for a wanted pair is 2^128 - 1 or more |
 | `no_steps` | someone asked for a route with no steps |
 | `broken_source` | the source broke one of the promises below |
@@ -131,9 +136,13 @@ buffer grows, and counts the old and new copies together. Once the buffers are
 big enough, a walk allocates nothing.
 
 With one row pinned on each side, a walk starts from the end with fewer links. It
-finds that end by counting some links at each, which costs about as much as
-reading the quieter row. So a pair with one very busy row is cheap if the other row
-is quiet.
+finds that end by counting some links at each, which can read a few times as many
+links as the quieter row has. So a pair with one very busy row is cheap if the
+other row is quiet. If both are busy, the counting can double the cost. `Reachable`
+stops counting if it finds a link straight from one row to the other.
+
+`Paths` of more than 16 steps also checks that both ends can reach enough links. A
+route can't use a link twice, so if one end can't, there's no route.
 
 Five cases can use a lot of work for few answers:
 
@@ -145,9 +154,10 @@ Five cases can use a lot of work for few answers:
 - `Cheapest` checks for a way out each time it follows a link that costs
   nothing. In a large group of rows joined by free links, each check can read
   the whole group.
-- `Cheapest` for a pair reads every link of both rows once if there's a route,
-  even if one row is very busy. It has to look for free links that lead back to
-  the row, because those make more routes that tie.
+- `Cheapest` for a pair can read every link that leads into the start or out of
+  the end, even if there are a lot. It has to look for free links that lead back
+  to the row, because those make more routes that tie. In a two-way table, that's
+  every link the row has.
 - `Paths` with several rows pinned on one side doesn't check each of them for a
   very busy row.
 

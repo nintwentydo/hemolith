@@ -15,6 +15,10 @@ pub enum Ask {
     /// Every route tied for the fewest steps between its start and end.
     Shortest,
     /// Every route tied for the lowest total cost between its start and end.
+    ///
+    /// Before asking, make sure the cost field is required and can't be below zero. A walk only
+    /// notices a bad cost on a link whose cost it reads. If one is anywhere else, the answer can be
+    /// wrong and nothing will say so.
     Cheapest,
 }
 

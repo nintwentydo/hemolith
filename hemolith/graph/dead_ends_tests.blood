@@ -197,6 +197,100 @@ test "a busy row at one end of a pair isn't read when the other end is quiet" {
     }
 }
 
+test "a link straight between two busy rows is found without reading either row" {
+    // How many of each row's links come before the one that joins them. Batches end after 16, 80
+    // and 336.
+    for (in_first, in_second) in [(0u64, 0u64), (0, 9_000), (9_000, 0), (15, 15), (16, 16), (17, 9_000), (9_000, 17), (80, 80), (300, 300), (9_000, 300), (300, 9_000)] {
+        for (first, second) in [(1u64, 2u64), (2, 1)] {
+            let links: Vec<Link> = [Link { link: 1_000_000, start: first, end: second, cost: 1 }]
+            for i in 0..10_000u64 {
+                links.push(Link { link: if i < in_first { i } else { 2_000_000 + i }, start: first, end: 100_000 + i, cost: 1 })
+                links.push(Link { link: if i < in_second { 500_000 + i } else { 3_000_000 + i }, start: 200_000 + i, end: second, cost: 1 })
+            }
+            for two_way in [false, true] {
+                let source = SortedLinks.new(links, two_way)
+                for (start, end) in [(first, second), (second, first)] {
+                    let run = run_within(source, .Reachable, [start], [end], PLENTY)
+                    assert run.error is .None
+                    assert run.briefs == matching(briefs_of(source, .Reachable, only(start), .Any)?, [start], [end])
+                    // Each round reads four times as many as the last, at both ends.
+                    if two_way || start == first { assert run.briefs.len() == 1 }
+                    assert PLENTY.work - run.left.work <= 8 * std.num.min(in_first, in_second) + 50
+                }
+            }
+        }
+    }
+}
+
+/// Row 1 has `width` links each way. Row 50 is on its own, row 60 has a short tail each way, and
+/// row 70 is on a ring of 10. Row 1 is on a ring of 20 with rows 80 to 98. Rows 120 to 140 are a
+/// chain, with nothing before it or after it.
+priv fn rings(width: u64) -> Vec<Link> {
+    let links: Vec<Link> = []
+    let add = [(60u64, 61u64), (61, 62), (63, 60)]
+    for (start, end) in add { links.push(Link { link: 1_000_000 + links.len(), start, end, cost: 1 }) }
+    for i in 0..10u64 { links.push(Link { link: 1_000_100 + i, start: 70 + i, end: 70 + (i + 1) % 10, cost: 1 }) }
+    for i in 0..20u64 {
+        links.push(Link { link: 1_000_200 + i, start: if i == 0 { 1 } else { 79 + i }, end: if i == 19 { 1 } else { 80 + i }, cost: 1 })
+    }
+    for i in 0..20u64 { links.push(Link { link: 1_000_300 + i, start: 120 + i, end: 121 + i, cost: 1 }) }
+    for i in 0..width {
+        links.push(Link { link: i, start: 1, end: 200_000 + i, cost: 1 })
+        links.push(Link { link: 500_000 + i, start: 400_000 + i, end: 1, cost: 1 })
+    }
+    links
+}
+
+test "a long route is ruled out from whichever end reaches only a few links" {
+    let (busy, smaller) = (rings(50_000), rings(40))
+    for two_way in [false, true] {
+        let source = SortedLinks.new(busy, two_way)
+        for quiet in [50u64, 60, 70] {
+            for (start, end) in [(1u64, quiet), (quiet, 1)] {
+                for steps in [17u64, 100, 50_000] {
+                    let run = run_within(source, .Paths { steps }, [start], [end], PLENTY)
+                    assert run.error is .None && run.briefs.is_empty()
+                    assert PLENTY.work - run.left.work <= 100
+                }
+            }
+        }
+        // Routes that do exist are still found.
+        source = SortedLinks.new(smaller, two_way)
+        for (start, end) in [(1u64, 96u64), (96, 1), (1, 82), (82, 1), (1, 1), (85, 82), (120, 140), (140, 120), (121, 138)] {
+            for steps in [17u64, 20] {
+                let whole = briefs_of(source, .Paths { steps }, only(start), .Any)?
+                assert briefs_of(source, .Paths { steps }, only(start), only(end))? == matching(whole, [start], [end])
+            }
+        }
+        assert briefs_of(source, .Paths { steps: 17 }, only(1), only(96))?.len() == 1
+        assert briefs_of(source, .Paths { steps: 20 }, only(120), only(140))?.len() == 1
+        assert briefs_of(source, .Paths { steps: 20 }, only(140), only(120))?.len() == if two_way { 1 } else { 0 }
+        assert briefs_of(source, .Paths { steps: 20 }, only(1), only(1))?.len() == if two_way { 2 } else { 1 }
+    }
+}
+
+test "a long route is ruled out even if the quieter row has a big graph behind it" {
+    // Row 1 has 60 links and is on a ring of 30. Row 9,000 has two links, and 60,000 beyond them.
+    let links: Vec<Link> = []
+    for i in 0..30u64 {
+        links.push(Link { link: links.len(), start: 1 + i, end: 1 + (i + 1) % 30, cost: 1 })
+        links.push(Link { link: links.len(), start: 1, end: 500 + i, cost: 1 })
+        links.push(Link { link: links.len(), start: 600 + i, end: 1, cost: 1 })
+    }
+    for i in 0..60_000u64 { links.push(Link { link: links.len(), start: 10_000 + i, end: 10_000 + (i + 1) % 60_000, cost: 1 }) }
+    links.push(Link { link: links.len(), start: 10_000, end: 9_000, cost: 1 })
+    links.push(Link { link: links.len(), start: 9_000, end: 10_000, cost: 1 })
+    for two_way in [false, true] {
+        let source = SortedLinks.new(links, two_way)
+        for (start, end) in [(1u64, 9_000u64), (9_000, 1)] {
+            let run = run_within(source, .Paths { steps: 50_000 }, [start], [end], PLENTY)
+            assert run.error is .None && run.briefs.is_empty()
+            // Row 1 can reach 120 links. A two-way table reads each one twice.
+            assert PLENTY.work - run.left.work <= 120 * if two_way { 16 } else { 8 }
+        }
+    }
+}
+
 test "the quieter end can't change an answer" (seed: u64) {
     // One end of each pair has far more links than the other.
     for two_way in [false, true] {

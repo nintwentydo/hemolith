@@ -224,13 +224,15 @@ test "a list grows only if the old and new copies both fit" {
     }
 }
 
-/// Notes the most it was asked for in one read, and how many reads there were.
-priv layer Links.Watched(source: SortedLinks, most: std.sync.Atomic<u64>, reads: std.sync.Atomic<u64>): Links {
+/// Notes the most it was asked for in one read, how many reads there were, and how many of them
+/// wanted costs.
+priv layer Links.Watched(source: SortedLinks, most: std.sync.Atomic<u64>, reads: std.sync.Atomic<u64>, priced: std.sync.Atomic<u64>): Links {
     fn both_ways() -> bool { source.two_way }
 
     fn links(row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { SourceError } {
         most.store(std.num.max(most.load(.Relaxed), batch.room()), .Relaxed)
         let _ = reads.fetch_add(1, .Relaxed)
+        if batch.wants_cost() { let _ = priced.fetch_add(1, .Relaxed) }
         read_sorted_links(source, row, way, after, mut batch)
     }
 
@@ -241,10 +243,10 @@ priv layer Links.Watched(source: SortedLinks, most: std.sync.Atomic<u64>, reads:
     }
 }
 
-/// The most asked for in one read, and the number of reads. A layer can't borrow a counter from
-/// the function that made it, so the counters come in from outside.
-priv fn watch(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, work: u64, most: std.sync.Atomic<u64>, reads: std.sync.Atomic<u64>) -> Outcome {
-    provide { Links.Watched(source, most, reads) } { walk_within(ask, starts, ends, Limits { work, memory: PLENTY.memory }, MOST_ROOM) }
+/// Asks a question and keeps those notes. A layer can't borrow a counter from the function that
+/// made it, so the counters come in from outside.
+priv fn watch(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, work: u64, most: std.sync.Atomic<u64>, reads: std.sync.Atomic<u64>, priced: std.sync.Atomic<u64>) -> Outcome {
+    provide { Links.Watched(source, most, reads, priced) } { walk_within(ask, starts, ends, Limits { work, memory: PLENTY.memory }, MOST_ROOM) }
 }
 
 test "a walk never asks for more than it can pay for" {
@@ -253,8 +255,8 @@ test "a walk never asks for more than it can pay for" {
         for work in [1u64, 2, 5, 11, 100, 1_000] {
             for is_pinned in [false, true] {
                 let starts: Vec<u64> = if is_pinned { [1] } else { [] }
-                let (most, reads) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
-                let run = watch(source, ask, starts, [], work, most, reads)
+                let (most, reads, priced) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+                let run = watch(source, ask, starts, [], work, most, reads, priced)
                 assert run.error == Option.Some(Error.WorkLimit)
                 assert most.load(.Relaxed) <= work
             }
@@ -265,10 +267,40 @@ test "a walk never asks for more than it can pay for" {
 test "counting links for a long route reads a busy row in big pieces" {
     // 5,000 links at 16 a time would take over 300 reads.
     let source = SortedLinks.new([Link { link: i, start: 1, end: 2, cost: 0 } for i in 0..5_000u64], false)
-    let (most, reads) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
-    let run = watch(source, .Paths { steps: 6_000 }, [1], [], PLENTY.work, most, reads)
+    let (most, reads, priced) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    let run = watch(source, .Paths { steps: 6_000 }, [1], [], PLENTY.work, most, reads, priced)
     assert run.error is .None && run.briefs.is_empty()
     assert reads.load(.Relaxed) <= 12
+}
+
+test "choosing an end reads busy rows in big pieces" {
+    // Both rows have 5,000 links, which take 8 reads each to count and 8 to follow. At 16 a time,
+    // counting them would take over 300 each.
+    let source = SortedLinks.new([Link { link: i, start: 1, end: 2, cost: 0 } for i in 0..5_000u64], false)
+    let (most, reads, priced) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    let run = watch(source, .Paths { steps: 2 }, [1], [2], PLENTY.work, most, reads, priced)
+    assert run.error is .None && run.briefs.is_empty()
+    assert reads.load(.Relaxed) <= 24
+}
+
+test "choosing an end pays to open each row" {
+    // Neither row has a link. The start costs a unit to pin, one to open and count, and one to
+    // open and follow. The end costs two to pin, because it's on the far side.
+    let source = SortedLinks.new([Link { link: 1, start: 5_000, end: 5_001, cost: 1 }], false)
+    let run = run_within(source, .Reachable, [1], [2], PLENTY)
+    assert run.error is .None && run.briefs.is_empty()
+    assert PLENTY.work - run.left.work == 5
+}
+
+test "choosing an end doesn't ask for costs" {
+    // Row 1 has 5,000 links, and row 9 has none. Counting takes one read at each end. The third
+    // read follows row 9, and that's the only one that needs costs.
+    let source = SortedLinks.new([Link { link: i, start: 1, end: 2, cost: 1 } for i in 0..5_000u64], false)
+    let (most, reads, priced) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    let run = watch(source, .Cheapest, [1], [9], PLENTY.work, most, reads, priced)
+    assert run.error is .None && run.briefs.is_empty()
+    assert reads.load(.Relaxed) == 3
+    assert priced.load(.Relaxed) == 1
 }
 
 test "every memory limit gives the whole answer or the memory limit error" (seed: u64) {
