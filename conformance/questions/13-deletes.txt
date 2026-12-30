@@ -310,7 +310,7 @@ reading: row-gone, blocked-at-end, several-tables
 --- schema
 create table Post (title text);
 create table Photo (title text);
-create table Comment (n int, what references Post | Photo optional, post references Post optional)
+create table Comment (n int, what references Post | Photo optional, post references Post optional inverse comments)
 --- rows
 table Post title
 p1 ["first"]
@@ -329,6 +329,9 @@ delete from Post where title = 'first'; select n, post.id from Comment
 delete from Post where title = 'first'; select n, what.id from Comment
 --- refuse missing_row
 --- ask
+delete from Post where title = 'first'; select n, count(post.comments) as replies from Comment
+--- refuse missing_row
+--- ask
 insert into Comment set n = 3, post = $id; select n, post.id from Comment; insert into Post set id = $id, title = 'late'
 --- params
 {"id": "019b0000-0000-7000-8000-00000000000a"}
@@ -340,3 +343,157 @@ update Comment set what = null, post = null where what = post
 --- after
 - p1
 ~ c1 {"what": null, "post": null}
+
+=== A walk leaves out a link that has lost an end
+why: The roads are A to B, B to C, A to C and C to D. Without B, only A to C and C to D have both ends, so every name on a route can be read. The answer in the middle isn't shown, so each request after the first divides by the number of routes less the right number, and only that number is refused. There are two routes of one step and one of two steps, A to C to D. A reaches C and D, and C reaches D, so that's three pairs, each with one shortest route. The cheapest way from A to C was through B, in two steps. Now it's the direct road, in one. All four roads are still rows of Road.
+reading: row-gone, blocked-at-end, count-changed
+--- schema
+create table Stop (name text);
+create table Road (a references Stop, b references Stop, cost int check (cost >= 0), from a to b)
+--- rows
+table Stop name
+A ["A"]
+B ["B"]
+C ["C"]
+D ["D"]
+table Road a b cost
+r1 ["@A", "@B", 1]
+r2 ["@B", "@C", 1]
+r3 ["@A", "@C", 9]
+r4 ["@C", "@D", 1]
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 2) as x from paths(Road, 1);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 1) as x from paths(Road, 2);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 3) as x from reachable(Road);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 3) as x from shortest(Road);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (hops - 1) as x from cheapest(Road, cost) where start.name = 'A' and end.name = 'C';
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select 1 / (count(*) - 4) as x from Road;
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- refuse divide_by_zero
+--- ask
+delete one from Stop where name = 'B';
+select start.name, end.name as to from paths(Road, 1) order by start.name;
+select list(name from nodes) as names from paths(Road, 2);
+select end.id from reachable(Road) where start.name = 'A';
+select first.cost, last.b.name from shortest(Road);
+select list(b.name, cost from edges) as roads from cheapest(Road, cost);
+delete from Road where a = $gone or b = $gone
+--- params
+{"gone": "@B"}
+--- changed 3
+--- after
+- B
+- r1
+- r2
+--- ask
+select start.name, end.name as to from reachable(Road) order by start.name, end.name
+--- answer
+{"name": "text", "to": "text"}
+["A", "C"]
+["A", "D"]
+["C", "D"]
+
+=== A walk leaves out a link whose end isn't there yet
+why: There's one road, from A to B. The new one leads to a stop that's only added at the end, so the walk before that finds one route. Dividing by that number less one is refused. Once the stop is there, both are routes.
+reading: row-gone, own-id
+--- schema
+create table Stop (name text);
+create table Road (a references Stop, b references Stop, from a to b)
+--- rows
+table Stop name
+A ["A"]
+B ["B"]
+table Road a b
+r1 ["@A", "@B"]
+--- ask
+insert into Road set a = one(Stop where name = 'A'), b = $new;
+select 1 / (count(*) - 1) as x from paths(Road, 1);
+insert into Stop set id = $new, name = 'C'
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse divide_by_zero
+--- ask
+insert into Road set a = one(Stop where name = 'A'), b = $new;
+select end.name from paths(Road, 1);
+insert into Stop set id = $new, name = 'C';
+select end.name from paths(Road, 1) order by end.name
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- answer
+{"name": "text"}
+["B"]
+["C"]
+--- changed 2
+--- after
++ Road {"a": "@A", "b": "019b0000-0000-7000-8000-00000000000a"}
++ Stop {"id": "019b0000-0000-7000-8000-00000000000a", "name": "C"}
+
+=== A way back that goes both ways leaves out a row that's gone
+why: Ann knows Bo and Cy, and Bo knows Cy. Without Bo, Ann and Cy have one friend each, and it isn't Bo. The one link left can be walked from either end, so that's two routes of one step.
+reading: row-gone, two-way
+--- schema
+create table Person (name text, n int);
+create table Knows (a references Person, b references Person, between a and b inverse friends)
+--- rows
+table Person name n
+A ["Ann", 0]
+B ["Bo", 0]
+C ["Cy", 0]
+table Knows a b
+k1 ["@A", "@B"]
+k2 ["@C", "@A"]
+k3 ["@B", "@C"]
+--- ask
+delete one from Person where name = 'Bo';
+select 1 / (count(*) - 2) as x from paths(Knows, 1);
+delete from Knows where id = $k1 or id = $k3
+--- params
+{"k1": "@k1", "k3": "@k3"}
+--- refuse divide_by_zero
+--- ask
+delete one from Person where name = 'Bo';
+update Person set n = count(friends) where exists(friends) and not exists(friends where name = 'Bo');
+select start.name, end.name as to from paths(Knows, 1);
+delete from Knows where id = $k1 or id = $k3
+--- params
+{"k1": "@k1", "k3": "@k3"}
+--- changed 5
+--- after
+- B
+- k1
+- k3
+~ A {"n": 1}
+~ C {"n": 1}

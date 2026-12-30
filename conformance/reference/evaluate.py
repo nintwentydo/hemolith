@@ -248,14 +248,18 @@ class Evaluator:
             return []
         if isinstance(node, Get):
             return list(base.values[node.name])     # `edges` or `nodes`, in travel order
+        self.stored(base, node.at)
         if node.field:
             return [r for r in self.table(node.table) if self.stored(r)[node.field] == base]
-        ends, found = self.state.schema.tables[node.table].ends, []
-        for link in self.table(node.table):
+        return [b if a == base else a for _, a, b in self.links(node.table) if base in (a, b)]
+
+    def links(self, name):
+        """Every link with both its ends. Until the request ends, one of them can be a row that isn't there."""
+        ends = self.state.schema.tables[name].ends
+        for link in self.table(name):
             a, b = self.stored(link)[ends.a], self.stored(link)[ends.b]
-            if base in (a, b):
-                found.append(b if a == base else a)
-        return found
+            if all(end.id in self.state.rows[end.table] for end in (a, b)):
+                yield link, a, b
 
     def local(self, node, frame):
         frames = [frame.inside(node.level, row) for row in self.rows(node.source, frame)]
@@ -336,8 +340,7 @@ class Evaluator:
         """Tries every route that doesn't use a link twice, then keeps the ones asked for."""
         ends = self.state.schema.tables[source.table].ends
         links = {}
-        for link in self.table(source.table):
-            a, b = self.stored(link)[ends.a], self.stored(link)[ends.b]
+        for link, a, b in self.links(source.table):
             links.setdefault(a, []).append((link, b))
             if ends.both_ways and a != b:
                 links.setdefault(b, []).append((link, a))

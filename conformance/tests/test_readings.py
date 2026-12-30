@@ -573,6 +573,11 @@ class Readings(Case):
         gone = "delete from Post where true; "
         self.refuses("missing_row", *(gone + f"select {x} as x from Pin" for x in ("about.id", "post.id", "post.title", "about.id is null")))
         self.refuses("delete_blocked", gone + "select n from Pin where about is not null and about = post")
+        self.gives("select count(*) as n from paths(Road, 1)", [[5]])
+        for_road = "insert into Road set number = 9, start = $i, stop = $i, cost = 1, toll = 1; "
+        self.refuses("divide_by_zero", for_road + "select 1 / (count(*) - 5) as x from paths(Road, 1); insert into Person set id = $i, name = 'z'",
+                     i=row_id(931))     # The five it had, because the new one has no ends yet.
+        self.gives(for_road + "insert into Person set id = $i, name = 'z'; select count(*) as n from paths(Road, 1)", [[6]], i=row_id(931))
         self.works(gone + "update Pin set about = null, post = null where about = post", 2)       # The post and the pin.
 
     def test_blocked_at_end(self):
