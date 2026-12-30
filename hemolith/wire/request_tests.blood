@@ -375,6 +375,8 @@ test "nothing sent to a reader can trap" (seed: u64) {
 
 test "an end that could go on is cut short, and one that nothing could follow isn't UTF-8" {
     let some = [0x00u8, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xf8, 0xff]
+    let cut_short: u64 = 0
+    let broken: u64 = 0
     for a in some {
         for b in some {
             for c in some {
@@ -394,8 +396,11 @@ test "an end that could go on is cut short, and one that nothing could follow is
                     }
                     let short = match try open_json(end) { .Ok(_) => { std.test.fail_msg("$a $b $c passed"); false }, .Err(e) => e.kind == .CutShort }
                     if short != hope { std.test.fail_msg("$a $b $c, ${end.len()} bytes: cut short is $short, and hope is $hope") }
+                    if short { cut_short += 1 } else { broken += 1 }
                 }
             }
         }
     }
+    // Python's decoder counts the same.
+    assert (cut_short, broken) == (10_800, 39_075)
 }
