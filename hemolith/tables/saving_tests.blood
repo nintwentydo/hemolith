@@ -196,7 +196,8 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
 @derive(Copy)
 priv enum Caller { Saves { id: u64 }, Settles, Begins, Refuses }
 
-/// One caller with a session of its own. It opens `begun` once its request has begun, then waits for `go`.
+/// One caller with a session of its own. It opens `begun` once its request has begun, then waits for `go`. One that has to wait for the
+/// turn opens `begun` just before it does.
 priv fn call(db: Database, who: Caller, begun: std.sync.Latch, go: std.sync.Latch) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let done = try { call_once(db, who, begun, go)? }
     match done { .Ok(answer) => answer, .Err(_) => .NotSaved }
@@ -211,11 +212,13 @@ priv fn call_once(db: Database, who: Caller, begun: std.sync.Latch, go: std.sync
 }
 
 priv fn call_in(schema: hemolith.schema.Schema, who: Caller, begun: std.sync.Latch, go: std.sync.Latch) needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
+    if who is .Begins | .Refuses { begun.count_down() }
     if who is .Refuses {
         let _ = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: write_key(0, 1, 1), reply: [1] })?
         return
     }
     begin_now()?
+    if who is .Begins { return }
     begun.count_down()
     go.wait()
     if who is .Saves { id } {
@@ -234,7 +237,7 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
             let db = database_of([new_table("T", [int_field("n")], [], .None)])?
             defer db.close()
             let (b_begun, c_begun, d_begun, any) = (std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1), std.sync.Latch.new(1))
-            let (at_once, go) = (std.sync.Latch.new(0), std.sync.Latch.new(1))
+            let (at_once, go, waiting) = (std.sync.Latch.new(0), std.sync.Latch.new(1), std.sync.Latch.new(2))
             Shaker.plan(1, false)
             Shaker.hold()
             let answers: Vec<Told> = []
@@ -251,9 +254,9 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
                 let d = fork { call(db, .Saves { id: 3 }, d_begun, go) }
                 d_begun.wait()
                 // And two that wait for the turn.
-                let e = fork { call(db, .Begins, any, at_once) }
-                let f = fork { call(db, .Refuses, any, at_once) }
-                let _ = try std.tasks.sleep(std.time.millis(20))
+                let e = fork { call(db, .Begins, waiting, at_once) }
+                let f = fork { call(db, .Refuses, waiting, at_once) }
+                waiting.wait()
                 Shaker.let_go()
                 for t in [a.join_ok(), b.join_ok(), c.join_ok()] { answers.push(t) }
                 go.count_down()
