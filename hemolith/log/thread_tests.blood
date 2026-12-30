@@ -1,0 +1,168 @@
+/// Many callers at once, on real threads. A test that never ends means somebody waited for ever.
+namespace hemolith.log
+
+/// Whether what's flushed right now, and nothing else, has this record: in the log, or covered by a root.
+priv fn is_on_disk(r: Record) -> bool needs { Drive } {
+    let files = Drive.flushed()
+    let .Some(root) = newer(roots_in(files[2].view_of())) else { return false }
+    if r.number <= root.mark.number { return true }
+    let joiner = new_joiner(root.mark.number, true)
+    for g in [root.mark.generation, root.mark.generation + 1] {
+        let file = files[g % 2].view_of()
+        for i in 0u64..file.len / BLOCK {
+            let block = file[i * BLOCK..(i + 1) * BLOCK]
+            let ours = match read_block(block) { .Whole { header: h } => h.generation == g && join(mut joiner, h, block), _ => false }
+            if !ours { break }
+        }
+    }
+    while joiner.ready.pop_front() is .Some(got) { if got.number == r.number { return got.time == r.time && got.bytes == r.bytes } }
+    false
+}
+
+/// Waits until some caller is lined up to do the next flush.
+priv fn wait_for_a_leader(log: Log) needs { std.tasks.Tasks } {
+    while true {
+        let led = log.state.with { mut s => s.led }
+        if led { return }
+        std.tasks.sleep(std.time.millis(1)) ?? {}
+    }
+}
+
+/// What the callers saw between them.
+priv struct Seen { priv saved: std.sync.Atomic<u64>, priv lies: std.sync.Atomic<u64>, priv refused: std.sync.Atomic<u64> }
+
+priv fn nothing_seen() -> Seen { Seen { saved: std.sync.Atomic.new<u64>(0), lies: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<u64>(0) } }
+
+/// Saves records one after another, and checks each one's on the disk the moment the log says so.
+priv fn caller(log: Log, who: u64, count: u64, seen: Seen) needs { std.sys.Fs, Drive } {
+    for n in 0u64..count {
+        let r = made_up(who * 1000 + n, 3, SIZES[stir(who * 77 + n) % 12])
+        let saved = try {
+            let number = log.append(r.time, r.bytes.view_of())?
+            // Now and then one caller has several on the go.
+            if stir(who + n) % 4 == 0 { let _ = log.append(0, "one more")? }
+            log.wait(number)?
+            Option<u64>.Some(number)
+        } catch { _ => .None }
+        if saved is .Some(number) {
+            let _ = seen.saved.fetch_add(1, .Relaxed)
+            if !is_on_disk(Record { number, ..r }) { let _ = seen.lies.fetch_add(1, .Relaxed) }
+        } else {
+            let _ = seen.refused.fetch_add(1, .Relaxed)
+            return
+        }
+    }
+}
+
+test "threads: saved means it's on the disk, with switches and notes going on" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(seed)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { slow: true })
+        let seen = nothing_seen()
+        let bad_switches = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for([w for w in 0u64..13]) { who =>
+            if who < 12 { caller(log, seed * 100 + who, 25, seen) } else {
+                for _ in 0u64..20 {
+                    let ok = try { log.finish(log.switch()?) { m => save_root(m, 0)? }?; log.note()?; true } catch { _ => false }
+                    if !ok { let _ = bad_switches.fetch_add(1, .Relaxed) }
+                }
+            }
+        }
+        let c = Drive.counts()
+        let _ = dbg("${seen.saved.load(.Relaxed)} saves by 12 callers in ${c.flushes} flushes")
+        assert seen.saved.load(.Relaxed) == 300 && seen.lies.load(.Relaxed) == 0 && seen.refused.load(.Relaxed) == 0
+        assert bad_switches.load(.Relaxed) == 0
+    }
+}
+
+test "threads: callers share flushes" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        scope {
+            let leader = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            // These all arrive while the first flush is running, so one more flush is enough for all of them.
+            let numbers = [log.append(0, "later") ?? 0 for _ in 0u64..8]
+            let others = fork { std.tasks.par_for(numbers) { n => log.wait(n) ?? {} } }
+            // Somebody has to be waiting before the first flush ends, or this shows nothing.
+            wait_for_a_leader(log)
+            Drive.let_go()
+            std.tasks.Task.join_ok(move leader)
+            std.tasks.Task.join_ok(move others)
+        }
+        let flushes = Drive.counts().flushes
+        assert flushes == 2
+        assert log.state.with { mut s => s.safe } == 9
+    }
+}
+
+test "threads: a flush that fails is heard by everyone" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(seed)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { slow: true, flush: 6 + seed, shows_lost: true })
+        let seen = nothing_seen()
+        std.tasks.par_for([w for w in 0u64..12]) { who => caller(log, seed * 100 + who, 1000, seen) }
+        assert seen.lies.load(.Relaxed) == 0
+        assert seen.refused.load(.Relaxed) == 12
+        assert log.why_stopped().is_some()
+    }
+}
+
+test "threads: a flush that was running when the log stopped doesn't say saved" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        // The switch has nothing to flush, so the held one is the caller's.
+        Drive.set_faults(Faults { hold: 1 })
+        let number = std.sync.Atomic.new<u64>(0)
+        let ready = std.sync.Latch.new(1)
+        let heard = ""
+        scope {
+            let leader = fork { ready.wait(); waited(log, number.load(.Acquire)) }
+            let _ = try { log.finish(log.switch()?) { _ =>
+                number.store(log.append(0, "x") ?? 0, .Release)
+                ready.count_down()
+                Drive.wait_for_hold()
+                fail broken("no root")
+            }? } catch { _ => {} }
+            Drive.let_go()
+            heard = std.tasks.Task.join_ok(move leader)
+        }
+        assert heard == "log_stopped"
+    }
+}
+
+test "threads: cancelling the next leader doesn't strand the callers behind it" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        let heard = ""
+        scope {
+            let leader = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            let second = log.append(0, "second") ?? 0
+            let third = log.append(0, "third") ?? 0
+            let next = fork { log.wait(second) ?? {} }
+            wait_for_a_leader(log)
+            let behind = fork { waited(log, third) }
+            std.tasks.sleep(std.time.millis(20)) ?? {}
+            std.tasks.Task.cancel(move next)
+            Drive.let_go()
+            heard = std.tasks.Task.join_ok(move behind)
+            std.tasks.Task.join_ok(move leader)
+        }
+        assert heard == "3"
+    }
+}
