@@ -67,7 +67,7 @@ priv fn total_call(mut p: Parser, call: Token, of: TotalKind) -> (Expr, u64) fai
         _ => .Any,
     }
     if repeats != .Any { p.at += 1 }
-    if repeats == .Distinct && of == .Sum { fail sum_distinct(mut p, mark) }
+    if repeats == .Distinct && of is .Sum | .Avg { fail sum_distinct(mut p, mark, of) }
     if at_kind(p, .Star) {
         if of != .Count || repeats != .Any { fail bad_star(mut p, call, mark) }
         p.at += 1
@@ -76,11 +76,12 @@ priv fn total_call(mut p: Parser, call: Token, of: TotalKind) -> (Expr, u64) fai
             return (.CountAll, 0)
         }
         let (from, depth) = sorted_rows(mut p)?
-        return (.CountRows { distinct: false, from }, depth)
+        return (.CountRows { distinct: false, from: Box.new(from) }, depth)
     }
     let value = expression(mut p, OR)?
-    if at_word(p, .Where) {
-        // `count(inspections where ...)` counts rows, so the field we just read is where they are.
+    if peek(p).word is .Where | .As {
+        // `count(inspections where ...)` and `count(inspections as i)` count rows, so the field we just
+        // read is where they are.
         let found: Option<Path> = match p.request.exprs[value.id.at.to_u64()] {
             .Field(path) if of == .Count && repeats != .All => .Some(path),
             _ => .None,
@@ -89,12 +90,13 @@ priv fn total_call(mut p: Parser, call: Token, of: TotalKind) -> (Expr, u64) fai
         let _ = p.request.exprs.try_pop()
         let _ = p.request.spans.try_pop()
         let (from, depth) = rows_after(mut p, path)?
-        return (.CountRows { distinct: repeats == .Distinct, from }, depth)
+        return (.CountRows { distinct: repeats == .Distinct, from: Box.new(from) }, depth)
     }
     if at_kind(p, .Comma) { fail two_values(mut p, call) }
+    if of == .Count && look(p, 1).word == .Where && p.request.exprs[value.id.at.to_u64()] is .Field(_) && is_plain_name(peek(p)) { fail implicit_alias(mut p) }
     if !eat_word(mut p, .From) { return (.Total { of, repeats, value: value.id, from: .None }, value.depth) }
     let (from, depth) = sorted_rows(mut p)?
-    (.Total { of, repeats, value: value.id, from: .Some(from) }, std.num.max(value.depth, depth))
+    (.Total { of, repeats, value: value.id, from: .Some(Box.new(from)) }, std.num.max(value.depth, depth))
 }
 
 /// The inside of `list(...)`.
@@ -113,7 +115,7 @@ priv fn list_call(mut p: Parser, call: Token) -> (Expr, u64) fails { Stop } {
     let values = finish_list(mut p, base)
     if !eat_word(mut p, .From) { fail list_needs_from(mut p, call) }
     let (from, from_depth) = sorted_rows(mut p)?
-    (.List { distinct, values, from }, std.num.max(depth, from_depth))
+    (.List { distinct, values, from: Box.new(from) }, std.num.max(depth, from_depth))
 }
 
 /// `path [as name] [where condition]`.
@@ -121,11 +123,12 @@ priv fn rows_from(mut p: Parser) -> (Rows, u64) fails { Stop } {
     if at_word(p, .Select) { fail nested_select(mut p) }
     let path = dotted_path(mut p, "the name of a table, or of a field with many rows,")?
     if at_kind(p, .Open) { fail inner_graph(mut p) }
-    let alias: Option<Name> = if eat_word(mut p, .As) { .Some(name(mut p, "a name for the rows")?) } else { .None }
-    rows_filter(mut p, path, move alias)?
+    rows_at(mut p, path)?
 }
 
-priv fn rows_filter(mut p: Parser, path: Path, move alias: Option<Name>) -> (Rows, u64) fails { Stop } {
+/// `[as name] [where condition]`, once the path is read.
+priv fn rows_at(mut p: Parser, path: Path) -> (Rows, u64) fails { Stop } {
+    let alias: Option<Name> = if eat_word(mut p, .As) { .Some(name(mut p, "a name for the rows")?) } else { .None }
     let filter: Option<ExprId> = .None
     let depth: u64 = 0
     if eat_word(mut p, .Where) {
@@ -145,7 +148,7 @@ priv fn sorted_rows(mut p: Parser) -> (SortedRows, u64) fails { Stop } {
 
 /// [[sorted_rows]] when the path has already been read, from the `where`.
 priv fn rows_after(mut p: Parser, path: Path) -> (SortedRows, u64) fails { Stop } {
-    let (rows, depth) = rows_filter(mut p, path, .None)?
+    let (rows, depth) = rows_at(mut p, path)?
     rows_tail(mut p, move rows, depth)?
 }
 

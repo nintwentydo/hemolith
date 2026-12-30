@@ -22,6 +22,8 @@ test "limits: their sizes" {
     // Changing one of these is a decision, because people will have written requests that rely on it.
     assert MAX_TEXT_BYTES == 262_144
     assert MAX_STRUCTURE_BYTES == 8_388_608
+    assert MAX_TOKENS == 100_000
+    assert MAX_STRUCTURE_TOKENS == 2_000_000
     assert MAX_DEPTH == 128
     assert MAX_NAME_BYTES == 63
     assert MAX_DECIMAL_DIGITS == 28
@@ -40,6 +42,68 @@ test "limits: text" {
     let request = read("insert into T set a='${times("b", MAX_TEXT_BYTES - 22)}'")
     assert print(request).len() == MAX_TEXT_BYTES + 2
     assert verdict(print(request)) == "too_long"
+}
+
+test "limits: tokens" {
+    // `select`, `list`, `(`, `from`, `T`, `)`, `as`, `x`, `from` and `T` are ten. Each `a,` is two, less one comma.
+    let one_less = "select list(${times("a,", 49_994)}a from T) as x from T"
+    assert verdict("$one_less ;") == "ok"
+    let e = problem("$one_less ; ;")
+    assert e.code == .TooLong && e.text == ";" && e.start == one_less.len() + 3
+    assert e.message.contains("100000 words") && e.message.contains("several requests")
+    // Comments and spaces aren't tokens, however many there are.
+    assert verdict("select a from T ${times("--\n", 80_000)}") == "ok"
+    // The end of the text isn't one either, and the first mistake still comes first.
+    assert problem("${times("a ", 100_000)}").code != .TooLong
+    assert problem("${times("a ", 100_001)}").code == .TooLong
+    assert problem("] ${times("a ", 100_001)}").code == .UnexpectedCharacter
+    // A structure can have more.
+    let most = times("drop type a;", 500_000)
+    assert (try parse_structure(most)) is .Ok(request) && request.statements.len() == 500_000
+    let .Err(over) = try parse_structure("$most;") else { return assert false }
+    assert over.code == .TooLong && over.message.contains("2000000 words") && over.message.contains("several parts")
+}
+
+test "limits: memory" {
+    // With the limits on tokens, these decide how much memory a request can take. The worst texts we
+    // found take 21 MB for `parse` and 275 MB for `parse_structure`. Measure them again if one grows.
+    assert std.mem.size_of<Token>() == 12
+    assert std.mem.size_of<Expr>() == 72
+    assert std.mem.size_of<Name>() == 32
+    assert std.mem.size_of<Statement>() == 288
+    assert std.mem.size_of<Field>() == 232
+    assert std.mem.size_of<Change>() == 240
+}
+
+/// Whether the list has room for a third more than it holds, at most, or no more than a new list made
+/// for that many. Memory comes in a few sizes, so a new one can have more room than it asked for.
+priv fn fits<T>(list: Vec<T>) -> bool {
+    let made: Vec<T> = Vec.with_capacity(list.len())
+    list.cap() * 3 <= list.len() * 4 || list.cap() <= made.cap()
+}
+
+test "limits: lists have no room to spare" {
+    // A list that has doubled can be nearly half empty, and a structure can have thousands of them.
+    for n in [1u64, 2, 3, 5, 6, 9, 11, 17, 33] {
+        let numbered: Vec<str> = []
+        for item in ["#", "# int", "#", "'#'", "add column # int", "# = 1"] {
+            let list = ""
+            for i in 0..n { list.push("${if i == 0 { "" } else { ", " }}${item.replace("#", "a$i")}") }
+            numbered.push(list)
+        }
+        let request = hemolith.query.parse("select ${numbered[0]} from T; create table T (${numbered[1]}, unique (${numbered[2]}), check (a0 > 1)); create type S as enum (${numbered[3]}); alter table T ${numbered[4]}; insert into T set ${numbered[5]}; create index on T (${numbered[0]})")?
+        assert request.statements[0] is .Select(select) && fits(select.columns)
+        assert request.statements[1] is .CreateTable(table) && fits(table.fields) && fits(table.rules) && table.rules[0] is .Unique { fields, .. } && fits(fields)
+        assert request.statements[2] is .CreateType { values, .. } && fits(values)
+        assert request.statements[3] is .AlterTable { changes, .. } && fits(changes)
+        assert request.statements[4] is .Insert { sets, .. } && fits(sets)
+        assert request.statements[5] is .CreateIndex { fields, .. } && fits(fields)
+        let link = hemolith.query.parse("create table T (a references ${numbered[0].replace(", ", " | ")})")?
+        assert link.statements[0] is .CreateTable(table) && table.fields[0].kind is .Reference { tables: named, .. } && fits(named)
+    }
+    // A long list stays where it is, because moving it would take room for both.
+    let long = hemolith.query.parse("alter table T drop inverse${times(", drop inverse", SNUG_ITEMS + 100)}")?
+    assert long.statements[0] is .AlterTable { changes, .. } && changes.len() > SNUG_ITEMS && !fits(changes)
 }
 
 /// The code of what `parse_structure` says is wrong, and the text it points at. It's `ok` if it reads
@@ -104,6 +168,11 @@ test "limits: a structure only has create, alter and drop" {
 priv fn table_of_each() -> str { "create type S as enum ('a'); create table T (a S); create index on T (a desc); drop index on T (a desc)" }
 
 test "limits: a correction has to fit them too" {
+    let bad = "create table T (a int not null);"
+    let .Err(short) = try parse_structure(bad) else { return assert false }
+    assert short.correction == .Some("")
+    let .Err(long) = try parse_structure("${times(" ", MAX_TEXT_BYTES)}$bad") else { return assert false }
+    assert long.code == short.code && long.correction.is_none()
     let query = "select a from T limt 5"
     assert problem("${times(" ", MAX_TEXT_BYTES - query.len() - 1)}$query").correction == .Some("limit")
     // `limit` is one letter longer, so the request would be too long with it.
@@ -127,8 +196,19 @@ test "limits: depth" {
         assert column("${times(start, most - 1)}a") == "ok"
         assert column("${times(start, most)}a") == "too_deep"
     }
-    assert column("${times("a and (", most - 1)}a${times(")", most - 1)}") == "ok"
-    assert column("${times("a and (", most)}a${times(")", most)}") == "too_deep"
+    // Brackets inside a run of `and` join it, so it's one level, but only so many can be open at once.
+    assert column("${times("a and (", most)}a${times(")", most)}") == "ok"
+    assert column("${times("a and (", most + 1)}a${times(")", most + 1)}") == "too_deep"
+    assert column("a and (b and (a${times("+a", most - 2)}))") == "ok"
+    assert column("a and (b and (a${times("+a", most - 1)}))") == "too_deep"
+    assert column("a and (a and ${times("not ", most - 2)}a)") == "ok"
+    assert column("a and (a and ${times("not ", most - 1)}a)") == "too_deep"
+    assert column("a or (a and ${times("not ", most - 2)}a)") == "too_deep"
+    // `and` inside `or` inside `and` is a level each. `a and a` is two levels, and each pair around it adds two.
+    let mixed = "${times("a and (a or (", most / 2 - 1)}a and a${times("))", most / 2 - 1)}"
+    assert column(mixed) == "ok"
+    assert column("a and ($mixed)") == "ok"
+    assert column("a or ($mixed)") == "too_deep"
     assert column("${times("(", most)}a${times(")", most)}") == "ok"
     assert column("${times("(", most + 1)}a${times(")", most + 1)}") == "too_deep"
     assert column("${times("min(", most - 1)}a${times(")", most - 1)}") == "ok"
@@ -184,7 +264,7 @@ test "limits: numbers" {
     assert column("${times("1", MAX_FLOAT_BYTES - 2)}e1") == "ok"
     assert column("${times("1", MAX_FLOAT_BYTES - 1)}e1") == "bad_number"
     assert verdict("create table T (a decimal($MAX_DECIMAL_PLACES))") == "ok"
-    assert verdict("create table T (a decimal(${MAX_DECIMAL_PLACES + 1}))") == "unknown_type"
+    assert verdict("create table T (a decimal(${MAX_DECIMAL_PLACES + 1}))") == "bad_decimal_places"
 }
 
 test "limits: moments" {
@@ -271,13 +351,12 @@ test "errors: every kind of space" {
     }
 }
 
-test "errors: a comment can hide a bracket" {
+test "errors: ! is only explained" {
     // `!(a) < b` compares the opposite of a, and `not (a) < b` is the opposite of the comparison.
-    for text in ["select a from T where !(a -- )\n) < b", "select a from T where !(a -- '\n) < b", "select a from T where !(a) < b"] {
+    for text in ["select a from T where !(a -- )\n) < b", "select a from T where !(a) < b", "select a from T where !(a - ')')", "select a from T where !a"] {
         let e = problem(text)
         assert e.code == .BadOperator && e.text == "!" && e.correction.is_none()
     }
-    assert problem("select a from T where !(a - ')')").correction == .Some("not")
 }
 
 test "errors: bad UTF-8" {

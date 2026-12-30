@@ -7,11 +7,15 @@
 -- There can be one more tab and some of the message, where only that tells two mistakes apart.
 
 -- Precedence and comparisons
-comparison_chain	select a from T where a < b ‹<› c	and b <
-comparison_chain	select a from T where a < (b = c) ‹<› d	and (b = c) <
-comparison_chain	select a from T where a < one(P where b < (c)).d ‹>=› d	and one(P where b < (c)).d >=
+comparison_chain	select a from T where a < b ‹<› c	
+comparison_chain	select a from T where a < (b = c) ‹<› d	
+comparison_chain	select a from T where a < one(P where b < (c)).d ‹>=› d	
 comparison_chain	select a from T where not a < b ‹<› c	
-comparison_chain	select a from T where ‹a < b› = c	(a < b)
+comparison_chain	select a from T where ‹a < b› = c	
+comparison_chain	select a from T where ‹a < b› != c	
+comparison_chain	select a from T where ‹a < b› = true	(a < b)
+comparison_chain	select a from T where ‹a < b› = true + 1	
+comparison_chain	select a from T where ‹a >= b› != FALSE	(a >= b)
 comparison_chain	select a from T where ‹a = b› < c	
 comparison_chain	select a from T where ‹a = b› = c	
 comparison_chain	select a from T where ‹a = b› is null	(a = b)
@@ -24,6 +28,8 @@ not_needs_brackets	select a from T where -‹not› b	(not ...)
 null_comparison	select a from T where a ‹= null›	is null
 null_comparison	select a from T where a ‹!= NULL›	is not null
 null_comparison	select a from T where ‹null = a›	a is null
+null_comparison	delete from T where null ‹= null›	
+null_comparison	select a from T where null ‹!= null›	
 null_comparison	select a from T where ‹null != (a + b)›	(a + b) is not null
 null_comparison	select a from T where a ‹< null›	
 null_comparison	select a from T where a ‹>= null›	
@@ -33,6 +39,8 @@ bad_operator	select a from T where a ‹=>› b	>=
 bad_operator	select a from T where a ‹=<› b	<=
 bad_operator	select a from T where a ‹<>› b	!=
 not_supported	select a from T where ‹a is true›	a = true
+not_supported	select a from T where ‹a is true› + 1	
+not_supported	select a from T where ‹a is not true› * b	
 not_supported	select a from T where ‹a is not false›	(a = true or a is null)
 not_supported	select a from T where b and ‹a.b is false› or c	a.b = false
 not_supported	select a from T where not ‹a is true›	(a = true and a is not null)
@@ -43,11 +51,11 @@ not_supported	select a from T where a ‹is not unknown›	is not null
 not_supported	select a from T where a ‹is distinct from› b	
 not_supported	select a from T where a ‹is not distinct from› b	
 not_supported	select a from T where a ‹is not in› (1, 2)	!= ... and ... != ...
-expected	select a from T where a ‹is 'x'›	= 'x'
+expected	select a from T where a ‹is 'x'›	
 expected	select a from T where not a ‹is 5›	
 expected	select a from T where a ‹is not 'x'›	
 expected	select a from T where a ‹is b›	
-bad_operator	select a from T where ‹!›a	not 
+bad_operator	select a from T where ‹!›a	
 bad_operator	select a from T where a ‹!› = b	
 bad_operator	select a from T where a‹&&›b	 and 
 bad_operator	select a from T where a ‹–› 1 = 2	-
@@ -70,11 +78,16 @@ not_supported	select a from T t ‹join› U on a = b
 not_supported	select a from T‹,› U	
 not_supported	select a from T t‹,› U u	
 not_supported	select a from T as t ‹left join› U as u on t.a = u.a	
-implicit_alias	select a ‹b› from T	as b
-implicit_alias	select a from T ‹t›	as t
-implicit_alias	select a from T ‹t› where t.a = 1	as t
-implicit_alias	select a from T where exists(U ‹u› where a)	as u
-implicit_alias	select sum(a from U ‹u›) from T	as u
+implicit_alias	select a ‹b› from T	
+implicit_alias	select a from T ‹t›	
+implicit_alias	select a from T ‹t› where t.a = 1	
+implicit_alias	select a from only ‹T› where a = 1	
+implicit_alias	select a from table ‹T› where T.a = 1	
+implicit_alias	select a from customers ‹orders› where customers.id = orders.customer	
+implicit_alias	select a from T where exists(U ‹u› where a)	
+implicit_alias	select sum(a from U ‹u›) from T	
+implicit_alias	select sum(a from U ‹u› where b) from T	
+implicit_alias	select count(distnct ‹a› where b) from T	
 not_supported	select a from T where exists(U‹,› V where a)	
 not_supported	select sum(a from ‹select› b from U) from T	
 expected	select a from ‹(›T)	
@@ -105,7 +118,7 @@ not_supported	select a, ‹CASE› 'x' WHEN a THEN b END from T
 not_supported	select a from T where b = ‹case› when a then b end	
 not_supported	select count(* from T where ‹case› when a then b end) from T	
 implicit_alias	select case ‹b› from T, when	
-implicit_alias	select case ‹b› from T	as b
+implicit_alias	select case ‹b› from T	
 not_supported	select a ‹||› b from T	
 not_supported	select a ‹%› b from T	
 not_supported	select a ‹->› 'b' from T	
@@ -137,14 +150,14 @@ not_supported	‹begin›
 not_supported	‹BEGIN›; select a from T; commit	
 not_supported	select a from T; ‹commit›	
 not_supported	‹rollback›	
-not_supported	‹truncate T›	delete from T where true
-not_supported	‹truncate table T›; select a from T	delete from T where true
+not_supported	‹truncate› T	
+not_supported	‹truncate› table T; select a from T	
 not_supported	‹truncate› T, U	
 not_supported	‹grant› select on T to bob	
 not_supported	create ‹user› bob	
 not_supported	create ‹role› bob	
 not_supported	select a‹::›int from T	
-not_supported	select ‹cast›(a as int) from T	
+unknown_function	select ‹cast›(a as int) from T	
 not_supported	select a from T where a = ‹interval '1 day'›	
 not_supported	select ‹E'a\n'› from T	
 not_supported	select ‹E'a'› from T	'a'
@@ -153,7 +166,7 @@ not_supported	select ‹B'0101'› from T
 not_supported	select ‹X'zzzz'› from T	
 not_supported	select ‹X'a''b'› from T	
 expected	select a‹'b'› from T	
-not_supported	select ‹X'00ff'› from T	bytes '\x00ff'
+not_supported	select ‹X'00ff'› from T	bytes '00ff'
 not_supported	select ‹$$›a$$ from T	
 not_supported	select ‹$a$› from T	
 
@@ -163,14 +176,14 @@ clause_order	select a from T limit 1 ‹order by› a
 clause_order	select a from T offset 1 ‹limit› 1	
 clause_order	select a from T having b ‹group by› a	
 clause_order	select a from T group by a ‹where› b	
-clause_order	select a from T where a ‹where› b	and
+clause_order	select a from T where a ‹where› b	
 clause_order	select a from T where a or c ‹where› b	
 clause_order	select a from T where a ‹where› b or c	
-clause_order	select a from T where (a or c) ‹where› (b or c)	and
+clause_order	select a from T where (a or c) ‹where› (b or c)	
 clause_order	select a from T limit 1 ‹limit› 2	
-expected	select a from T where a‹,› b	 and
+expected	select a from T where a‹,› b	
 expected	select a from T where a or c‹,› b	
-clause_order	update T set a = 1 where b ‹where› c	and
+clause_order	update T set a = 1 where b ‹where› c	
 clause_order	update T set a = 1 where b ‹set› c = 1	
 not_supported	update T set a = 1 where b ‹order by› c	
 not_supported	update T set a = 1 where b ‹limit› 1	
@@ -206,11 +219,15 @@ not_supported	select a from cheapest(T, c ‹where› b)
 not_supported	select a from cheapest(T ‹where› b)	
 unclosed_bracket	select a from reachable‹(›T order by a	
 unknown_source	select a from ‹longest›(T)	
-unknown_source	select a from ‹reachible›(T)	reachable
+unknown_source	select a from ‹raechable›(T)	reachable
+unknown_source	select a from ‹reachible›(T)		Did you mean reachable?
+unknown_source	select a from ‹path›(T, 2)		Did you mean paths?
 duplicate_heading	select a, ‹b.a› from T	b.a as ...
-duplicate_heading	select a + 1, ‹a+1› from T	a+1 as ...
-duplicate_heading	select a + 1, ‹(a + 1)› from T	(a + 1) as ...
-duplicate_heading	select a + 1, ‹( (a + 1) )› from T	( (a + 1) ) as ...
+duplicate_heading	select a + 1, ‹a + 1› from T	a + 1 as ...
+duplicate_heading	select a+1, a + 1, ‹a+1› from T	a+1 as ...
+duplicate_heading	select ( (a + 1) ), ‹( (a + 1) )› from T	( (a + 1) ) as ...
+duplicate_heading	select (a), ‹(a)› from T	(a) as ...
+duplicate_heading	select one(P).a, ‹a› from T	a as ...
 duplicate_heading	select (a + 1) * 2, ‹(a + 1) * 2› from T	(a + 1) * 2 as ...
 duplicate_heading	select a, b as ‹a› from T	
 duplicate_name	update T set a = 1, ‹a› = 2 where true	
@@ -230,11 +247,16 @@ expected	insert ‹T› set a = 1	into T
 expected	delete ‹T› where true	from T
 expected	update T ‹a› = 1 where true	set a
 expected	insert into T ‹a› = 1	set a
-expected	update T ‹t› set a = 1 where true	(take it out)
+expected	update T ‹t› set a = 1 where true	
+expected	update oen ‹T› set a = 1 where true	
 expected	update T ‹as t› set a = 1 where true	(take it out)
+expected	update T set a = 1 ‹b› = 2		or a comma
+expected	update T set a = 1, b = 2 ‹c› = 3		or a comma
+expected	update T set a = 1 ‹b› > 2	where b
+expected	delete from T ‹a› = 1	where a
 expected	update T ‹t› set a = 1 where t.a = 2	
 expected	insert into T ‹as t› set a = 1	(take it out)
-expected	delete from T ‹t› where a	(take it out)
+expected	delete from T ‹t› where a	
 expected	delete from T ‹as t› where a	(take it out)
 expected	delete from T ‹t› where t.a	
 expected	delete from T ‹a› = 1	where a
@@ -253,17 +275,17 @@ extra_bracket	select a from T ‹)›	(take it out)
 -- Functions
 unknown_function	select ‹cuont›(a) from T	count
 unknown_function	select ‹average›(a) from T	avg
-not_supported	select ‹lower›(a) from T	
+unknown_function	select ‹lower›(a) from T	
 unknown_function	select ‹frobnicate›(a) from T	
 unknown_function	select ‹a.b›(c) from T	
-bad_function_use	select sum(‹distinct› a) from T	
+distinct_total	select sum(‹distinct› a) from T	
 bad_function_use	select sum(‹*›) from T	
 bad_function_use	select list(‹*› from b) from T	
-bad_function_use	select count(‹distinct› *) from T	(take it out)
+bad_function_use	select count(‹distinct› *) from T	
 bad_function_use	select list(‹all› a from T) from T	(take it out)
 bad_function_use	select a from T where exists(U ‹limit› 1)	
 bad_function_use	select one(U ‹order by› a) from T	
-bad_function_use	select a from T where a > now(‹1›)	(take it out)
+bad_function_use	select a from T where a > now(‹1›)	
 bad_function_use	select a from T where a > now(‹a› + 1)	
 bad_function_use	select a from T where exists(U ‹offset› 1)	
 bad_function_use	select one(U where a ‹offset› 1).b from T	
@@ -271,8 +293,8 @@ bad_function_use	select one(U ‹limit› 1).b from T
 bad_function_use	select count(‹all› X where a) from T	(take it out)
 bad_function_use	select sum(a ‹where› b) from T	from ... where
 bad_function_use	select count(‹*› where b) from T	* from ...
-not_supported	select ‹last›(a) from T	
-not_supported	select ‹pow›(a, 2) from T	
+unknown_function	select ‹last›(a) from T	
+unknown_function	select ‹pow›(a, 2) from T	
 expected	select count(‹)› from T	
 bad_function_use	select ‹list(a)› from T	
 not_supported	select count(* from ‹paths›(T, 2)) from T	
@@ -310,18 +332,18 @@ unexpected_character	select na‹​›me from T	(take it out)
 unexpected_character	select a‹ ›from T	 
 wrong_quotes	select a from T where ‹"b"› = 1	
 wrong_quotes	select ‹"b"› from T	
-wrong_quotes	select a from T where a = 1 or a >= ‹"it's ""b"""›	'it''s "b"'
-wrong_quotes	insert into T set a = ‹"b c"›	'b c'
+wrong_quotes	select a from T where a = 1 or a >= ‹"it's ""b"""›	
+wrong_quotes	insert into T set a = ‹"b c"›	
 wrong_quotes	insert into T set ‹"b"› = 1	b
 wrong_quotes	select a from ‹"T"›	T
 wrong_quotes	select a as ‹"b"› from T	b
 wrong_quotes	select a as ‹"b c"› from T	
 wrong_quotes	select a.‹"b"› from T	b
-wrong_quotes	select a ‹"b"› from T	as b
-wrong_quotes	select a from T ‹"b"›	as b
+wrong_quotes	select a ‹"b"› from T	
+wrong_quotes	select a from T ‹"b"›	
 wrong_quotes	create table ‹"T"› (a int)	T
 wrong_quotes	create table T (‹"a"› int)	a
-wrong_quotes	create table T (a int default ‹"b"›)	'b'
+wrong_quotes	create table T (a int default ‹"b"›)	
 wrong_quotes	create table T (a enum (‹"b"›))	'b'
 wrong_quotes	create table T (a int, unique (‹"a"›))	a
 wrong_quotes	alter table T drop column ‹"a"›	a
@@ -351,27 +373,31 @@ misspelt_keyword	select a from T ‹ordr› by a	order
 misspelt_keyword	select a from T ‹gruop› by a	group
 misspelt_keyword	select a from T where a = 1 ‹adn› b = 2	and
 misspelt_keyword	‹updte› T set a = 1 where true	update
+misspelt_keyword	select a from T ‹living› b		Did you mean having?
+misspelt_keyword	select a from T ‹havign› b > 1	having
 
 -- Values
-bad_number	select ‹007› from T	7
-bad_number	select ‹007.50› from T	7.50
+bad_number	select ‹007› from T	
+bad_number	select ‹007.50› from T	
 bad_name	select ‹007a› from T	
-bad_number	select ‹0_1› from T	1
+bad_number	select ‹0_1› from T	
 bad_number	select ‹1_000.5› from T	1000.5
 bad_number	select ‹1.2.3› from T	
 bad_number	select ‹1e› from T	
 bad_number	select ‹1e›+ from T	
 bad_number	select ‹5.›.6 from T	
-bad_number	select ‹1,000,000› from T	1000000
-bad_number	select ‹12,000.50› from T	12000.50
-bad_number	select ‹0,000› from T	0
+bad_number	select ‹1,000,000› from T	
+bad_number	select ‹12,000.50› from T	
+bad_number	select ‹0,000› from T	
 bad_number	select a from T where a = 1,‹00›	
 bad_number	select a from T where a = 1000,‹000›	
 bad_number	select ‹0x10é› from T	
-bad_number	select ‹1,000› from T where a = 1	1000
-bad_number	select a from T where a = ‹1,000›	1000
+bad_number	select ‹1,000› from T where a = 1	
+bad_number	select a from T where a = ‹1,000›	
 bad_number	select ‹.5› from T	0.5
 bad_number	select ‹5.› from T	5.0
+bad_number	select ‹0.› from T	0.0
+bad_number	select ‹007.› from T	
 bad_number	select ‹1_000› from T	1000
 bad_number	select ‹0x1F› from T	31
 number_out_of_range	select ‹9223372036854775808› from T	
@@ -411,13 +437,27 @@ bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+16:00'› from T		this fa
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+10:60'› from T		up to 59
 bad_timestamp	select timestamp ‹'9999-12-31T23:59:00-00:01'› from T		In UTC
 bad_timestamp	select timestamp ‹'2026-2-9 9:30 +1100'› from T	'2026-02-09T09:30:00+11:00'
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00Z'› from T	'2026-12-31T09:30:00Z'	Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00.5-05:00'› from T	'2026-12-31T09:30:00.5-05:00'	Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30 +11'› from T	'2026-12-31T09:30:00+11:00'	Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31  09:30:00Z'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 24:00:00Z'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 09:30:00+16:00'› from T		Write T between
+bad_timestamp	select timestamp ‹'9999-12-31 23:59:00-00:01'› from T		Write T between
+bad_timestamp	select timestamp ‹'2026-12-31 '› from T		Write T between
 bad_timestamp	select timestamp ‹'2026-12-31t09:30:00z'› from T	'2026-12-31T09:30:00Z'
 bad_timestamp	select timestamp ‹'2026-12-31T09:30:00+99'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31T99:99Z'› from T	
 bad_timestamp	select timestamp ‹'0001-01-01T00:00:00+11'› from T	
 bad_timestamp	select timestamp ‹'2026-12-31'› from T	
-bad_bytes	select bytes ‹'00ff'› from T	'\x00ff'
-bad_bytes	select bytes ‹'\x0'› from T		odd number
+bad_bytes	select bytes ‹'\x00ff'› from T	'00ff'	no \x
+bad_bytes	select bytes ‹'\x'› from T	''
+bad_bytes	select bytes ‹'\X00'› from T	'00'
+bad_bytes	select bytes ‹'0x00ff'› from T	'00ff'
+bad_bytes	select bytes ‹'0x'› from T	''
+bad_bytes	select bytes ‹'\x0'› from T	
+bad_bytes	select bytes ‹'00 ff'› from T	
 bad_bytes	select bytes ‹'0'› from T		odd number
 bad_bytes	select bytes ‹'\xzz'› from T	
 bad_bytes	select bytes ‹'hello'› from T	
@@ -430,29 +470,55 @@ bad_uuid	select uuid ‹'123'› from T
 no_fields	create table ‹T› ()	
 no_fields	create table ‹T› (unique (a))	
 duplicate_name	create table T (a int, ‹a› text)	
-undeclared_field	create table T (a int, unique (‹b›))	
+undeclared_field	create table T (a int, unique (‹b›))		Add it to this command
+undeclared_field	create table T (a int, unique (‹ID›))		Add it to this command
+bad_rule	create table T (a int, unique (‹id›))		id is already unique on every row
+bad_rule	create table T (a int, unique (a, ‹id›))		id is already unique on every row
+undeclared_field	create table T (a int, from a to ‹id›)		No field can be called id
+undeclared_field	create table T (a int, between ‹id› and a)		No field can be called id
+undeclared_field	create table T (a int, named by ‹id›)		No field can be called id
 undeclared_field	create table T (a int, from a to ‹b›)	
 undeclared_field	create table T (a int, from ‹b› to a)	
 undeclared_field	create table T (a int, between ‹b› and a)	
-duplicate_name	create table T (a int, b int, from a to ‹a›)	
-duplicate_name	create table T (a int, b int, from a to b, ‹between› a and b)	
-duplicate_name	create table T (a int, unique (a, ‹a›))	
+expected	create table T (a references T, b references T, between a and b inverse‹)›	
+expected	create table T (a references T, b references T, from a to b ‹inverse› c)	
+reserved_word	create table T (a references T, b references T, between a and b inverse ‹is›)	
+expected	alter table T drop between a and b ‹inverse› friends	
+expected	alter table T set ‹optional›	
+misspelt_keyword	alter table T ‹ste› inverse friends	set
+misspelt_keyword	alter table T ‹ste› a = 1	
+misspelt_keyword	alter table T set ‹invere› friends	inverse
+misspelt_keyword	alter table T drop ‹invere›	inverse
+misspelt_keyword	alter table T drop ‹invere›, drop column a	inverse
+misspelt_keyword	alter table T alter column a drop ‹invere›	inverse
+expected	alter table T set ‹inverse›	
+same_ends	create table T (a int, b int, from a to ‹a›)	
+same_ends	create table T (a int, b int, between a and ‹a›)	
+same_ends	alter table T add from a to ‹a›	
+same_ends	alter table T drop between a and ‹a›	
+bad_ends	create table T (a int, b int, from a to b, ‹between› a and b)	
+bad_ends	create table T (a int, b int, c int, between a and b, ‹from› b to c)	
+field_twice	create table T (a int, unique (a, ‹a›))	
+field_twice	create table T (a int, b int, unique (a, b, ‹a›))	
+field_twice	create table T (a int, unique (id, ‹id›))	
+field_twice	alter table T add unique (a, ‹a›)	
 duplicate_name	create table T (a enum ('x', ‹'x'›))	
 duplicate_name	create table T (a references A | ‹A›)	
 expected	create table T (a enum ‹()›)	(...)
 bad_field_option	create table T (a int unique ‹unique›)	
 bad_field_option	create table T (a int ‹inverse› b)	
 bad_field_option	create table T (a int ‹on delete› cascade)	
-bad_field_option	create table T (a references A ‹on delete set null›)	optional on delete set null
+bad_field_option	create table T (a references A ‹on delete set null›)	
 bad_field_option	create table T (a int optional ‹optional›)	
 bad_field_option	create table T (a int unique ‹unique›)	
 bad_field_option	create table T (a int default 1 ‹default› 2)	
-bad_field_option	create table T (a int check (a) ‹check› (a))	
+bad_field_option	create table T (a int check (a) ‹check› (a))		This field already has a check. Join the two conditions with and.
+bad_field_option	create table T (a int unique ‹unique›)		This field already has unique. Keep one of them.
 bad_field_option	create table T (a references T inverse b ‹inverse› c)	
 bad_field_option	create table T (a references T on delete cascade ‹on› delete restrict)	
-unknown_type	create table T (a ‹varchar(50)›)	text
-unknown_type	create table T (a ‹character varying(50)› unique)	text
-unknown_type	create table T (a ‹nvarchar(max)›)	text
+unknown_type	create table T (a ‹varchar(50)›)	
+unknown_type	create table T (a ‹character varying(50)› unique)	
+unknown_type	create table T (a ‹nvarchar(max)›)	
 unknown_type	create table T (a ‹double precision›)	float
 unknown_type	create table T (a ‹tinyint(1)›)	
 unknown_type	create table T (a ‹bit(8)›)	
@@ -468,33 +534,37 @@ not_supported	create table T (a int ‹unsigned›)
 unknown_type	create table T (a ‹integer›)	int
 unknown_type	create table T (a ‹bigint›)	int
 unknown_type	create table T (a ‹serial›)	
-unknown_type	create table T (a ‹numeric(12, 4)›)	decimal(4)
+unknown_type	create table T (a ‹numeric(12, 4)›)	
 unknown_type	create table T (a ‹numeric›)	decimal(...)
-unknown_type	create table T (a ‹numeric(10)›)	decimal(0)
+unknown_type	create table T (a ‹numeric(10)›)	
 unknown_type	create table T (a ‹numeric(10, 99)›)	
 unknown_type	create table T (a ‹numeric(10, foo)›)	
 unknown_type	create table T (a ‹money›)	decimal(...)
 unknown_type	create table T (a ‹bool›)	boolean
 unknown_type	create table T (a ‹bytea›)	bytes
+unknown_type	create table T (a ‹decimla›(2))	decimal
+unknown_type	create table T (a ‹decml›(2))		Did you mean decimal?
+unknown_type	select ‹bytea› 'cafe' from T		in hex
+unknown_type	select ‹bytea› '\x00ff' from T		in hex
 unknown_type	create table T (a ‹jsonb›)	json
 unknown_type	create table T (a ‹timestamptz›)	timestamp
 unknown_type	create table T (a ‹uuid›)	references ...
 unknown_type	create table T (a ‹string›)	text
 unknown_type	create table T (‹a›, b int)	a ...
-unknown_type	create table T (a ‹decimal›)	decimal(...)
-unknown_type	create table T (a decimal(‹29›))	
-unknown_type	create table T (a decimal(‹b›))	
-unknown_type	create table T (a decimal(‹1.5›))	
-unknown_type	create table T (a decimal(‹10,2›))	2
-unknown_type	create table T (a decimal(‹10,99›))	
-unknown_type	create table T (a decimal(‹10, a›))	
-unknown_type	create table T (a text‹(50)›)	(take it out)
-unknown_type	create table T (a int‹(3, 4)›)	(take it out)
-unknown_type	create table T (a int‹(3)(4)›)	(take it out)
-not_supported	create table T (a int ‹primary key›)	unique
-not_supported	create table T (a int, ‹primary key› (a))	unique
-not_supported	create table T (a int, constraint pk ‹primary key› (a))	unique
-not_supported	alter table T add ‹primary key› (a)	unique
+bad_decimal_places	create table T (a ‹decimal›)	decimal(...)
+bad_decimal_places	create table T (a decimal(‹29›))	
+bad_decimal_places	create table T (a decimal(‹b›))	
+bad_decimal_places	create table T (a decimal(‹1.5›))	
+bad_decimal_places	create table T (a decimal(‹10,2›))	
+bad_decimal_places	create table T (a decimal(‹10,99›))	
+bad_decimal_places	create table T (a decimal(‹10, a›))	
+unknown_type	create table T (a text‹(50)›)	
+unknown_type	create table T (a int‹(3, 4)›)	
+unknown_type	create table T (a int‹(3)(4)›)	
+not_supported	create table T (a int ‹primary key›)	
+not_supported	create table T (a int, ‹primary key› (a))	
+not_supported	create table T (a int, constraint pk ‹primary key› (a))	
+not_supported	alter table T add ‹primary key› (a)	
 not_supported	alter table T add constraint k ‹foreign key› (a) references U (b)	
 not_supported	create table T (a int, ‹foreign key› (a) references U (b))	
 not_supported	create table T (a int ‹not null›)	(take it out)
@@ -529,14 +599,22 @@ not_supported	create index on T (a) ‹where› b
 not_supported	create index on T (‹lower›(a))	
 not_supported	create index on on ‹using btree› (a)	(take it out)
 not_supported	create index on T ‹using gin› (a)	
-not_supported	create table T (a int, ‹index› (a))	
-not_supported	create table T (a int, ‹key› by_a (a))	
+not_supported	create table T (a int, ‹index› (a))		After this command, write create index on T (a).
+not_supported	drop index x; create table Order (a int, ‹index› by_a (a, b desc))		create index by_a on Order (a, b desc).
+not_supported	create table T (create table optional, ‹index› (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (a asc, b desc))		create index on T (a asc, b desc).
+not_supported	create table T (a int, ‹index› (a, b, a))		create index on T (...).
+not_supported	create table T (a int, ‹index› concurrently (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (lower(a)))		create index on T (...).
+not_supported	create table T (a int, ‹index› (a), b int, index (b))		create index on T (a).
+not_supported	alter table T add column ‹index› (a)		create index on T (a).
+not_supported	create table T (a int, ‹key› by_a (a))		create index by_a on T (a).
 not_supported	create index x on T ‹using btree› (a)	(take it out)
 not_supported	create table T ‹as› select a from U	
 not_supported	drop table T ‹cascade›	
-not_supported	drop table T ‹restrict›	(take it out)
+not_supported	drop table T ‹restrict›	
 not_supported	alter table T drop column a ‹cascade›	
-not_supported	alter table T drop column a ‹restrict›, drop column b	(take it out)
+not_supported	alter table T drop column a ‹restrict›, drop column b	
 trailing_comma	create table T (a int‹,›)	(take it out)
 unclosed_bracket	create table T ‹(›a int	
 expected	alter table T add ‹a› int	column a
@@ -624,16 +702,17 @@ expected	create table T (a int, named by a ‹b›)
 expected	alter table T add named ‹a›	
 expected	alter table T drop named ‹a›	
 expected	alter table T drop unique ‹a›	
-duplicate_name	alter table T drop unique (a, ‹a›)	
+field_twice	alter table T drop unique (a, ‹a›)	
 expected	alter table T drop check ‹a› > 0	
 expected	alter table T drop ‹a›	
 expected	drop index on ‹T›; drop table T	
-duplicate_name	drop index on T (a, ‹a› desc)	
-duplicate_name	create index on T (a, ‹a› desc)	
+field_twice	drop index on T (a, ‹a› desc)	
+field_twice	create index on T (a, ‹a› desc)	
+field_twice	create index on P (a, ‹a›)	
 expected	create index on T (a desc ‹asc›)	
 expected	create index on T (desc ‹a›)	
 not_supported	create index on T (a desc ‹nulls› last)	
-not_supported	drop index x ‹on T›	(take it out)
+not_supported	drop index x ‹on T›	
 not_supported	drop index on ‹public.T› (a)	T
 not_supported	drop index on T (a) ‹cascade›	
 
@@ -658,8 +737,8 @@ wrong_quotes	select a from T where a = ‹`b`›	b
 wrong_quotes	select a from T where a = ‹`x y`›	
 wrong_quotes	select a from T where a = ‹`select`›	
 wrong_quotes	select a from T where a = ‹"b"›	
-wrong_quotes	select a from T where a = ‹"x y"›	'x y'
-wrong_quotes	select a from T where a = ‹"9"›	'9'
+wrong_quotes	select a from T where a = ‹"x y"›	
+wrong_quotes	select a from T where a = ‹"9"›	
 wrong_quotes	select a from T where a >= ‹“b”›	
 wrong_quotes	select a from T where a = ‹‘b’›	'b'
 wrong_quotes	create type S as enum (‹`a`›)	
@@ -668,21 +747,21 @@ not_supported	select a from T where x = 1 ‹#› 2
 not_supported	select a from T where x = 1 ‹#›	
 not_supported	‹truncate› table	
 not_supported	‹truncate› table; select a from T	
-not_supported	‹truncate table T›; select a from T	delete from T where true
+not_supported	‹truncate› table T; select a from T	
 bad_operator	select a from T where ‹!›a is null	
 bad_operator	select a from T where ‹!›a + 1 = 2	
 bad_operator	select a from T where ‹!›(a) = b	
-bad_operator	select a from T where ‹!›a.b.c or b	not 
-bad_operator	select a from T where ‹!› (a = ')' or b)	not
-bad_operator	select a from T where (‹!›a) and b	not 
-bad_operator	select a from T where ‹!›exists(U where a) order by a	not 
-bad_operator	select a from T where ‹!›a limit 5	not 
+bad_operator	select a from T where ‹!›a.b.c or b	
+bad_operator	select a from T where ‹!› (a = ')' or b)	
+bad_operator	select a from T where (‹!›a) and b	
+bad_operator	select a from T where ‹!›exists(U where a) order by a	
+bad_operator	select a from T where ‹!›a limit 5	
 bad_operator	select a from T where ‹!›a limits	
 bad_operator	select a from T where ‹!›(a	
 bad_operator	select a from T where ‹!›5	
 bad_operator	select a from T where ‹!›	
 expected	select a from T where a ‹is $val›	
-expected	select a from T where a ‹is 5›	= 5
+expected	select a from T where a ‹is 5›	
 expected	update T ‹as t› set a = 1 where t = 2	
 expected	update T ‹as t› set t = 1 where true	
 expected	update T ‹as t› set a = 1 where T.a = 2 and b = t.b	
@@ -692,12 +771,12 @@ unknown_type	create table T (a ‹datetime2›)
 unknown_type	create table T (a ‹smalldatetime›)	
 unknown_type	create table T (a ‹datetimeoffset›)	timestamp
 unknown_type	create table T (a ‹numeric(10 + 2)›)	
-unknown_type	create table T (a ‹numeric(10, 2)›)	decimal(2)
+unknown_type	create table T (a ‹numeric(10, 2)›)	
 unknown_type	create table T (a ‹money(10, 2)›)	
 unknown_type	create table T (a int‹(50, check (a > 0))›)	
 unknown_type	create table T (a ‹varchar(50, check (a > 0))›)	
 unknown_type	create table T (a ‹bigint(20, b)›)	
-unknown_type	create table T (a ‹bigint(20)›)	int
+unknown_type	create table T (a ‹bigint(20)›)	
 extra_bracket	select a + b‹)› * c from T	
 extra_bracket	select a from T where a or b‹)› and c	
 extra_bracket	select a from T where a or b‹)› order by a	(take it out)
@@ -711,15 +790,16 @@ trailing_comma	select a from T where a = 1‹,› order by b	(take it out)
 trailing_comma	select a from T where a = 1‹,› limit 5	(take it out)
 trailing_comma	select a from T‹,› where a	(take it out)
 trailing_comma	select a from T group by a‹,› offset $n	(take it out)
-expected	select a from T where a = 1‹,› b	 and
-expected	select a from T where a = 1‹,› limit	 and
-implicit_alias	select case ‹x› from T where when = 1	as x
-implicit_alias	select case ‹x› from T order by when	as x
+expected	select a from T where a = 1‹,› b	
+expected	select a from T where a = 1‹,› limit	
+implicit_alias	select case ‹x› from T where when = 1	
+implicit_alias	select case ‹x› from T order by when	
 not_supported	select ‹case› x when 1 then 2 end from T	
 not_supported	delete from T ‹from› U	
 not_supported	delete from T ‹from› U where a		A delete can't
 not_supported	update T set a = 1 ‹from› U where a		An update can't
-implicit_alias	select a from Orders ‹orders› order by date	as orders
+implicit_alias	select a from Orders ‹orders› order by date	
+implicit_alias	select a from Orders ‹orders› where b order by date	
 misspelt_keyword	select a from Orders ‹orders› by date	order
 
 -- Corrections that would read, and could mean something else
@@ -740,20 +820,28 @@ extra_bracket	select a from T order by a - b - c‹)›
 extra_bracket	select a from T where a = 1 or b is null‹)›	
 extra_bracket	select a from T where (a or b) and c or d‹)›	
 extra_bracket	update T set a = b * c + d‹)› where true	
-extra_bracket	select a from T where (a or b and c)‹)›	(take it out)
-extra_bracket	select a from T where a and (b or c)‹)›	(take it out)
+extra_bracket	select a from T where (a or b and c)‹)›	
+extra_bracket	select a from T where (a or b)‹)›	(take it out)
+extra_bracket	select a from T where (a or b) = c‹)›	
+extra_bracket	select a from T where a and (b or c)‹)›	
 extra_bracket	select a from T where a is not null‹)›	(take it out)
 extra_bracket	select a - b, c - d‹)› from T	(take it out)
 extra_bracket	select a - b - c from T where a = b‹)›	(take it out)
-unknown_function	select a from T where ‹none›(U where b = 1)	not exists
+unknown_function	select a from T where ‹none›(U where b = 1)	
 unknown_function	select ‹map›(a) from T	
 unknown_function	select ‹sub›(a) from T	
 unknown_function	select ‹num›(a) from T	
 unknown_function	select ‹mix›(a) from T	
 unknown_function	select ‹mint›(a) from T	
 unknown_function	select ‹smu›(a) from T	sum
-unknown_function	select ‹maxx›(a) from T	max
-unknown_function	select ‹exist›(a) from T	exists
+unknown_function	select ‹lsit›(a from U) from T	list
+unknown_function	select ‹exsits›(U) from T	exists
+unknown_function	select ‹xeitss›(U) from T		Did you mean exists?
+unknown_function	select ‹maxx›(a) from T		Did you mean max?
+unknown_function	select ‹mini›(a) from T		Did you mean min?
+unknown_function	select ‹exist›(a) from T		Did you mean exists?
+unknown_function	select ‹exit›(a) from T		Did you mean exists?
+unknown_function	select ‹dist›(a from U) from T		Did you mean list?
 not_supported	select public.T.a from ‹public.T›	
 not_supported	select a from ‹public.T› where PUBLIC.T.a = 1	
 not_supported	select a from ‹public.T› where b = 1	T
@@ -766,19 +854,102 @@ expected	alter table T add ‹state› text	column state
 expected	alter table T add ‹a› references U	column a
 
 -- Corrections worth having
-bad_operator	select ‹!›a, b from T	not 
-bad_operator	select ‹!›a as x from T	not 
-bad_operator	select a from T where ‹!›true	not 
-bad_operator	select a from T where ‹!›one(U).b	not 
+bad_operator	select ‹!›a, b from T	
+bad_operator	select ‹!›a as x from T	
+bad_operator	select a from T where ‹!›true	
+bad_operator	select a from T where ‹!›one(U).b	
 bad_operator	select a from T where ‹!›one(U).b = a	
 bad_operator	select a from T where ‹!›null	
-clause_order	select a from T where a = 1 ‹where› b = 2 order by c or d	and
-expected	select a from T where a = 1‹,› b = 2 order by c or d limit 3	 and
+clause_order	select a from T where a = 1 ‹where› b = 2 order by c or d	
+expected	select a from T where a = 1‹,› b = 2 order by c or d limit 3	
 expected	select a from T where a = 1‹,› b = 2 or c	
 bad_number	select a from T where a = ‹1.5_0›	1.50
 bad_number	select a from T where a = ‹1e1_0›	1e10
 not_supported	create table T (a timestamp ‹on update› current_timestamp)		can't change a field by itself
 not_supported	create table T (a int ‹on update› cascade)		can't change a field by itself
 not_supported	create table T (a references U ‹on update› set)	
+not_supported	create table T (a references U ‹on update› set optional)	
+not_supported	create table T (a references U ‹on update› set unique)	
+not_supported	create table T (a references U ‹on update› no optional)	
+not_supported	create table T (a references U ‹on update› no unique)	
+not_supported	create table T (a references U ‹on update set default› optional)	(take it out)
+not_supported	create table T (a references U ‹on update no action› unique)	(take it out)
+not_supported	create table T (a references U ‹on update cascade› optional)	(take it out)
 not_supported	create table T (a references U ‹on update› set, b int)	
 not_supported	alter table T drop constraint ‹if exists› c	
+
+-- One code for each kind of mistake
+bad_decimal_places	alter table T alter column a type decimal(‹400›)	
+bad_decimal_places	create table T (a decimal(‹-›1))	
+unknown_function	select a from T where ‹upper›(a) = 'B'	
+unknown_function	select ‹string_agg›(a) from T	
+unknown_function	select ‹try_cast›(a) from T	
+unknown_function	select ‹if›(a, b, c) from T	
+not_supported	select a from T where a = ‹any›(b)	
+not_supported	select ‹case›(a) from T	
+not_supported	select a from T where a ‹like› 'b'	
+not_supported	select a from T ‹join› U	
+distinct_total	select avg(‹distinct› a) from T		avg(distinct ...) would count two equal values once
+distinct_total	select avg(‹distinct› a from b) from T	
+distinct_total	select sum(‹distinct› a) from T		sum(distinct ...) would count two equal amounts once
+
+-- Another name for the rows in a short count
+implicit_alias	select count(a ‹b› where b.c) from T	
+implicit_alias	select count(distinct a.b ‹c› where d) from T	
+expected	select count(a ‹b›) from T	
+bad_function_use	select sum(a ‹as› b where c) from T	
+bad_function_use	select min(a ‹as› b) from T	
+bad_function_use	select count(a + 1 ‹as› b) from T	
+bad_function_use	select count(‹all› a as b where c) from T	(take it out)
+expected	select count(a as ‹)› from T	
+
+-- A field that says two different things
+not_supported	create table T (a int optional ‹not null›)	
+not_supported	create table T (b int, a int ‹not null› check (a > 1) optional)	
+not_supported	create table T (b int optional, a int ‹not null›, c int optional)	(take it out)
+not_supported	alter table T add column a int check (a > (1)) ‹not null›	(take it out)
+misspelt_keyword	select a from T order by a ‹dsc›	desc
+expected	select a from T where a > 1 ‹end› = 2	
+extra_bracket	select a from T where a < now‹)›	
+extra_bracket	select a from T where a = - 1‹)›	
+expected	select sum(a ‹departures› where b > 1) from T	
+extra_bracket	select a from T where exists(U where a) = b‹)›	
+extra_bracket	select count(a) as b, count(c)‹)› from T	
+extra_bracket	select count(a where b = c)‹)› from T	(take it out)
+extra_bracket	select count(*)‹)› from T	(take it out)
+extra_bracket	select a from T where (- 1)‹)›	
+extra_bracket	select a from T order by a desc‹)›	(take it out)
+extra_bracket	select a from T order by count desc‹)›	
+extra_bracket	select a from T where count - 1‹)›	
+not_supported	create table T (a timestamp default now() ‹not null›)	
+not_supported	create table T (a int default b ‹null›)	
+not_supported	create table T (a int default b ‹nullable›)	
+not_supported	create table T (a int default b ‹required›)	
+unknown_type	create table T (a int default b ‹precision›)	
+unknown_type	create table T (a int ‹signed›)	(take it out)
+not_supported	create table T (a int ‹nullable›)	optional
+not_supported	create table T (a int ‹required›)	(take it out)
+expected	create table T (a int, b int, c boolean default a ‹between› b and a)	
+expected	create table T (a int, b int, c int default a ‹from› a to b)	
+expected	create table T (a references T, b references T ‹from› a to b)	, from
+expected	create table T (a references T, b references T optional ‹between› a and b)	, between
+expected	create table T (a references T, b text ‹named› by b)	, named
+extra_bracket	alter table T alter column a set default - 10‹)›	
+extra_bracket	select a from T order by - 1‹)›	
+extra_bracket	select a from T where a and b or list(c, d from U)‹)›	
+expected	select a from T order by a ‹dasc›	
+
+-- A word that starts a clause, where a field's name goes
+reserved_word	create table T (a int, ‹where› int)		where can't be a name because it's a keyword
+reserved_word	create table T (a int, ‹having› int)		having can't be a name
+reserved_word	select a from T; create table T (a int, ‹where› int)		where can't be a name
+reserved_word	create table T (a int check (count(b) > 1), ‹where› int)		where can't be a name
+reserved_word	create table T (a int, unique (a, ‹where›))		where can't be a name
+reserved_word	alter table T add unique (a, ‹from›)		from can't be a name
+reserved_word	create index on T (a, ‹where›)		where can't be a name
+trailing_comma	create table T (a int check (list(a‹,› from U) = 1))	(take it out)
+trailing_comma	alter table T add check (exists(U where list(a‹,› from b) = 1))	(take it out)
+trailing_comma	create table T (a int‹,›)	(take it out)
+trailing_comma	select a from T; create table T (a int‹,›); select a from T	(take it out)
+trailing_comma	create table T (a int); select a‹,› from T	(take it out)
+trailing_comma	update T set a = 1‹,› where b	(take it out)
