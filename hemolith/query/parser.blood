@@ -180,11 +180,15 @@ priv fn structure_statement(mut p: Parser) -> Statement fails { Stop } {
     }
 }
 
-/// The same list without much room to spare. A list doubles when it's full, and Blood can't give the
-/// rest back, so one with nine items keeps room for sixteen. In a tree with many short lists, that's
-/// nearly half the memory it takes.
+/// The most items in a list that [[snug]] moves.
+priv const SNUG_ITEMS: u64 = 1_000
+
+/// The same list without much room to spare, if it's short. A list doubles when it's full, and Blood
+/// can't give the rest back, so one with nine items keeps room for sixteen. In a tree with many short
+/// lists, that's nearly half the memory it takes. Moving a long list would take more than it saves,
+/// because there has to be room for both.
 priv fn snug<T>(move list: Vec<T>) -> Vec<T> {
-    if list.len() * 4 >= list.cap() * 3 { return list }
+    if list.len() > SNUG_ITEMS || list.len() * 4 >= list.cap() * 3 { return list }
     let out: Vec<T> = Vec.with_capacity(list.len())
     for item in move list { out.push(move item) }
     out

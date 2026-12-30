@@ -193,7 +193,7 @@ priv fn chained(mut p: Parser, first: Parsed) -> Stop {
     }
     // `a = b is null` and `a < b = true` ask about the first answer. `a < b = c` could mean that too,
     // or that `b` and `c` are equal, so only the writer knows.
-    let before_truth = first_is_order && look(p, 1).word is .True | .False
+    let before_truth = first_is_order && look(p, 1).word is .True | .False && !is_math(look(p, 2))
     let asks_first = token.word == .Is || (!is_order && (before_truth || p.request.exprs[first.id.at.to_u64()] is .IsNull { .. }))
     let whole = written(p, first.span)
     let fix: Option<str> = if whole is .Some(text) { if asks_first { .Some("($text)") } else { .None } } else { .None }
@@ -248,7 +248,8 @@ priv fn bad_is(mut p: Parser, value: Parsed, is: Token, negated: bool) -> Stop {
 /// is missing.
 @cold
 priv fn is_truth(mut p: Parser, value: Parsed, whole: Span, word: str, negated: bool) -> Stop {
-    let left = written(p, value.span)
+    // `a is true + 1` would become `a = (true + 1)`.
+    let left: Option<str> = if is_math(look(p, 1)) { .None } else { written(p, value.span) }
     if negated {
         let other = if word == "true" { "false" } else { "true" }
         let fix: Option<str> = if left is .Some(text) { .Some("($text = $other or $text is null)") } else { .None }
@@ -258,6 +259,9 @@ priv fn is_truth(mut p: Parser, value: Parsed, whole: Span, word: str, negated: 
     let fix: Option<str> = if left is .Some(text) { .Some(if only_finds_true(p) { "$text = $word" } else { "($text = $word and $text is not null)" }) } else { .None }
     stop(mut p, .NotSupported, whole, "is only works with null. Compare with = $word.", move fix)
 }
+
+@cold
+priv fn is_math(token: Token) -> bool { token.kind is .Plus | .Minus | .Star | .Slash }
 
 /// Whether the next token is in a filter with no `not` before it. There, an answer that's missing
 /// does the same as one that's false.
@@ -467,12 +471,10 @@ priv fn implicit_alias(mut p: Parser) -> Stop {
         p.at += 1
         return after_select(mut p)
     }
+    // Nothing shows what's missing. In `select a b from T` and `from A b where c` it could be a comma, in
+    // `sum(a b where c)` a from, and in `from T b` a where. In `from only T`, the table is the second word.
     let token = peek(p)
-    let text = shown(p, token)
-    // In `select a b from T` the comma could be what's missing, in `sum(a b where c)` the from, and in
-    // `from T b` the where. In `from T b where c`, it can only be a name.
-    let is_sure = next.word == .Where && p.brackets.is_empty() && current_clause(p) == .From
-    stop(mut p, .ImplicitAlias, span_of(token), "To give this another name, put as before $text.", if is_sure { .Some("as $text") } else { .None })
+    stop(mut p, .ImplicitAlias, span_of(token), "To give this another name, put as before ${shown(p, token)}.", .None)
 }
 
 /// A word and then text, as in `interval '1 day'` or `e'...'`. The word can't be a field, because

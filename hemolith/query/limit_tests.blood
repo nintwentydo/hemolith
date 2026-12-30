@@ -101,6 +101,9 @@ test "limits: lists have no room to spare" {
         let link = hemolith.query.parse("create table T (a references ${numbered[0].replace(", ", " | ")})")?
         assert link.statements[0] is .CreateTable(table) && table.fields[0].kind is .Reference { tables: named, .. } && fits(named)
     }
+    // A long list stays where it is, because moving it would take room for both.
+    let long = hemolith.query.parse("alter table T drop inverse${times(", drop inverse", SNUG_ITEMS + 100)}")?
+    assert long.statements[0] is .AlterTable { changes, .. } && changes.len() > SNUG_ITEMS && !fits(changes)
 }
 
 /// The code of what `parse_structure` says is wrong, and the text it points at. It's `ok` if it reads

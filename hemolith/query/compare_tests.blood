@@ -41,7 +41,7 @@ priv fn unescape(text: str) -> str {
 /// printing it and reading that back. Printing can take a very long one over the other limits, so this
 /// doesn't check those.
 priv fn holds_up(request: Request) -> bool {
-    if real_depth(request) > MAX_DEPTH { return false }
+    if real_depth(request) > MAX_DEPTH || request.spans.len() != request.exprs.len() { return false }
     let .Some(back) = reread(request) else { return false }
     if back != request { return false }
     // A column that's called by its own text prints as that text, so name those to print them tidily.
@@ -413,7 +413,7 @@ priv fn mended_text(text: str, e: Error) -> Option<str> {
     if fix.contains("...") { .None } else { .Some("${text[..e.start]}$fix${text[e.end..]}") }
 }
 
-// The next three show that a correction means what the writer meant. A kind of correction that can't
+// The next four show that a correction means what the writer meant. A kind of correction that can't
 // be shown this way isn't given, and the message explains the mistake by itself.
 
 test "compare: a correction gives SQLite's answer" {
@@ -522,6 +522,47 @@ test "compare: a mistyped request is only corrected to what it was" {
         let _ = dbg(wrong.clone())
         assert wrong.is_empty()
         assert mended > 2000
+    }
+}
+
+test "compare: a word that doesn't belong is the only thing a correction changes" {
+    // People bring words from other databases, as in `from only Shipment where`. The rest of the request is
+    // what they meant, so a correction gives that back or puts something in place of the extra word.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let words = all_words()?
+        let mended: u64 = 0
+        let left: u64 = 0
+        let wrong: str = ""
+        let turn: u64 = 0
+        for text in good_requests()? {
+            if text.len() > 260 { continue }
+            let original = no_headings(hemolith.query.parse(text)?)
+            let tokens = tokens_of(text)
+            for i in 0..tokens.len() - 1 {
+                for _ in 0..3u64 {
+                    turn += 1
+                    let word = words[turn * 31 % words.len()].clone()
+                    let (before, after) = (text[..tokens[i].start.to_u64()].clone(), text[tokens[i].start.to_u64()..].clone())
+                    let broken = "$before $word $after"
+                    let .Err(e) = try hemolith.query.parse(broken) else { continue }
+                    let .Some(fixed) = mended_text(broken, e) else {
+                        left += 1
+                        continue
+                    }
+                    mended += 1
+                    if e.start == before.len() + 1 && e.end == before.len() + 1 + word.len() { continue }
+                    let .Ok(request) = try hemolith.query.parse(fixed) else {
+                        wrong.push("\nStill can't be read: $fixed")
+                        continue
+                    }
+                    if no_headings(request) != original { wrong.push("\n${broken.replace("\n", " ").replace("\r", " ")}\n  has $word for \n  ${e.code.name()} at ${e.start} to ${e.end} mended with ${e.correction ?? ""}") }
+                }
+            }
+        }
+        let _ = dbg("mended: $mended, only explained: $left")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        assert mended > 50 && left > 10_000
     }
 }
 

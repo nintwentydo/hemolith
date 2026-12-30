@@ -226,13 +226,13 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
         return stop(mut p, .NotSupported, span, "Hemolith doesn't number rows for you yet. Every row already has an ID of its own.", .None)
     }
     if text == "precision" || text == "varying" || text == "signed" {
-        return stop(mut p, .UnknownType, span, "Hemolith's types are one word. Take out $text.", .Some(""))
+        return stop(mut p, .UnknownType, span, "Hemolith's types are one word. Take out $text.", if follows_default(p) { .None } else { .Some("") })
     }
     if text == "unsigned" {
         return stop(mut p, .NotSupported, span, "Hemolith has no unsigned numbers. To refuse any below zero, add a check, as in check (cost >= 0).", .None)
     }
-    if text == "nullable" { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", .Some("optional")) }
-    if text == "required" { return stop(mut p, .NotSupported, span, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) { .None } else { .Some("") }) }
+    if text == "nullable" { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", if follows_default(p) { .None } else { .Some("optional") }) }
+    if text == "required" { return stop(mut p, .NotSupported, span, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) || follows_default(p) { .None } else { .Some("") }) }
     let choices = if is_reference { "optional, unique, default, check, inverse, on delete, a comma or )" } else { "optional, unique, default, check, a comma or )" }
     unexpected(mut p, choices, [.Optional, .Unique, .Default, .Check, .Constraint, .Inverse, .On, .References])
 }
@@ -259,7 +259,8 @@ priv fn bad_on(mut p: Parser) -> Stop {
         // Take in what it asks for as well, so that all of it can go.
         let next = look(p, 1)
         let text = lower(p, next)
-        let two_words = (text == "set" || text == "no") && look(p, 2).kind == .Word
+        let after = look(p, 2)
+        let two_words = (text == "set" && after.word is .Null | .Default) || (text == "no" && lower(p, after) == "action")
         let last = if two_words { look(p, 2) } else if text == "cascade" || text == "restrict" { next } else { token }
         let span = joined(span_of(previous(p)), span_of(last))
         return stop(mut p, .NotSupported, span, "A row's ID never changes, so there's no on update. Leave it out.", .Some(""))
