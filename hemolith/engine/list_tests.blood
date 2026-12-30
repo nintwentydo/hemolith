@@ -1,0 +1,64 @@
+/// Every list that the server can save has to be one that it can read again. If not, it doesn't start.
+namespace hemolith.engine
+
+priv fn a_list() -> DatabaseList {
+    let l = DatabaseList { next: 9 }
+    l.all.push(Listed { number: 2, stage: .Ready, name: "shop" })
+    l.all.push(Listed { number: 3, stage: .BeingRemoved, name: "shop" })
+    l.all.push(Listed { number: 5, stage: .BeingMade, name: "" })
+    l.all.push(Listed { number: 6, stage: .BeingMade, name: "" })
+    l.all.push(Listed { number: 8, stage: .Ready, name: "größe" })
+    l
+}
+
+test "a list is read back as it was, with databases at every stage" {
+    assert read_list(DatabaseList {}.to_bytes())? == DatabaseList {}
+    assert read_list(a_list().to_bytes())? == a_list()
+}
+
+test "every list on the way from making a database to removing it can be read" {
+    let l = a_list()
+    l.make_ready(5, "new")
+    assert l.has("new")
+    assert read_list(l.to_bytes())? == l
+    l.set_stage(5, .BeingRemoved)
+    assert !l.has("new")
+    assert read_list(l.to_bytes())? == l
+    l.drop(5)
+    assert read_list(l.to_bytes())? == l
+    assert l.next == 9
+}
+
+priv fn is_refused(bytes: [u8]) -> bool { (try read_list(bytes)) is .Err(.BadList) }
+
+/// The same after a change to [[a_list]].
+priv fn is_refused_after(change: |mut DatabaseList| -> ()) -> bool {
+    let l = a_list()
+    change(mut l)
+    is_refused(l.to_bytes())
+}
+
+test "a list that the server couldn't have written is refused" {
+    assert is_refused_after({ mut l => l.all[0].name = "" })
+    assert is_refused_after({ mut l => l.all[1].name = "" })
+    assert is_refused_after({ mut l => l.all[2].name = "early" })
+    assert is_refused_after({ mut l => l.all[4].name = "shop" })
+    assert is_refused_after({ mut l => l.all[4].name = "x".repeat(129) })
+    assert is_refused_after({ mut l => l.all[3].number = 5 })
+    assert is_refused_after({ mut l => l.next = 8 })
+}
+
+test "a missing end or one byte too many is refused, and no change to a byte is a trap" {
+    let bytes = a_list().to_bytes()
+    for n in 0..bytes.len() { assert is_refused(bytes[0..n]) }
+    let longer = bytes.clone()
+    longer.push(0)
+    assert is_refused(longer)
+    for i in 0..bytes.len() {
+        for b in 0u32..256 {
+            let other = bytes.clone()
+            other[i] = b.to_u8()
+            if (try read_list(other)) is .Ok(l) { assert l.to_bytes() == other }
+        }
+    }
+}

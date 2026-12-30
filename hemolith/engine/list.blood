@@ -4,7 +4,7 @@
 // version u8 = 1
 // the next database number u32
 // count u32, then for each database, in order of number:
-//     number u32, state u8 (0 ready, 1 being made, 2 being removed), length of the name u8, name
+//     number u32, state u8 (0 ready, 1 being made, 2 being removed), length of the name u8, name (none while it's being made)
 // ```
 namespace hemolith.engine
 
@@ -85,7 +85,8 @@ priv fn read_all_of_list(bytes: [u8]) -> Option<DatabaseList> {
         last = number
         let stage: Stage = match r.u8()? { 0 => .Ready, 1 => .BeingMade, 2 => .BeingRemoved, _ => return .None }
         let len = r.u8()?.to_u64()
-        if len == 0 || len > MAX_NAME_BYTES { return .None }
+        // Only a database that's being made has no name.
+        if (len == 0) != (stage == .BeingMade) || len > MAX_NAME_BYTES { return .None }
         let raw = r.take(len)?
         let name = match (try std.text.from_utf8_slice(raw)) { .Ok(text) => text, .Err(_) => return .None }
         if stage == .Ready && l.has(name) { return .None }
