@@ -142,7 +142,7 @@ test "errors: a failed flush, then trouble while opening, loses nothing" (seed: 
 /// A tidy-up whose root never reaches the disk, though reads still show it. Writes that came in meanwhile are safe in the log, so
 /// opening has something to make again, and needs pages for that.
 priv fn loses_a_root(mut a: App, seed: u64) needs { std.sys.Fs, Drive } fails { Wrong } {
-    let .Some(db) = come_back(mut a, small())? else { fail Wrong.Unhealthy }
+    let .Some(db) = come_back(mut a, Options { burst: 8_388_608, ..small() })? else { fail Wrong.Unhealthy }
     defer db.close()
     let s = db.open_session() catch { _ => fail Wrong.Unhealthy }
     defer s.close()
@@ -153,7 +153,7 @@ priv fn loses_a_root(mut a: App, seed: u64) needs { std.sys.Fs, Drive } fails { 
     s.store.turn.release(1)
     let .Some(t) = ok(move started)? else { fail Wrong.Unhealthy }
     let company = try { for i in 3u64..9 { app_hands_in(mut a, s, seed + i)? }; app_waits(mut a, s, a.steps.len())? }
-    // The first flush is for the pages, and the second is for the root.
+    // With bursts this big, the first flush is for the pages and the second is for the root.
     Drive.set_faults(Faults { flush: 2, shows_lost: true })
     let done = try finish_tidy(s, log, move t)
     company?

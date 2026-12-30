@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-SIDE_BY_SIDE = 6
+SIDE_BY_SIDE = 4
 JOBS = 3
 TIMEOUT = 150
 
@@ -128,6 +128,8 @@ MISTAKES = [
     ("tries a full disk again at every upkeep", 'full: a disk', '', [(TIDY, 'if looks % LOOK_EVERY == 0 {', 'if looks > 0 {')]),
     ("a tidy-up with nothing to save forgets that the disk may have room", 'full: a disk', '', [(TIDY, 'else { s.look_for_room(); return }', 'else { return }')]),
     ("a tidy-up can't finish while a write waits for it", 'threads: a write that runs', '', [(TIDY, '    // Only helps to notice damage later, so', '    store.turn.acquire(1)\n    store.turn.release(1)\n    // Only helps to notice damage later, so')]),
+    ("never flushes until the end of a tidy-up", 'ordinary: a big', '', [(TIDY, 'if due && (try flush(s.data)).is_err()', 'if due && false')]),
+    ("carries on after a flush in the middle of a tidy-up fails", 'errors: each', '', [(TIDY, '    if due && (try flush(s.data)).is_err() { s.stop(); fail Error.Stopped }', '    if due { let _ = try flush(s.data) }')]),
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.

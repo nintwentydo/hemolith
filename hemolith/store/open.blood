@@ -71,7 +71,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
-            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, log_sizes, log_file: mark.generation % 2, tidied: 0, written: 0,
+            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, log_sizes, log_file: mark.generation % 2, unflushed: 0, tidied: 0, written: 0,
         }),
         shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),
     }

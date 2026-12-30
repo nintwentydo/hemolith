@@ -4,7 +4,7 @@ namespace hemolith.store
 /// Small files, so that tests switch, grow and fill them often.
 priv fn small() -> Options {
     Options {
-        cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 65_536, log_limit: 65_536,
+        cache_bytes: 8_388_608, sessions: 8, write_bytes: 524_288, step: 32_768, kept_back: 65_536, log_limit: 65_536, burst: 49_152,
         log: hemolith.log.Options { first_size: 32_768, step: 12_288, kept_back: 8192, pending_limit: 20_480 },
     }
 }
@@ -212,6 +212,31 @@ test "ordinary: after a write that was dropped or refused, the next one can chan
                 if round == 1 { s.tidy()? }
                 is_healthy(s)?
             }
+        }
+    }
+}
+
+test "ordinary: a big tidy-up or load flushes as it goes" {
+    for loads in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if !loads { for i in 0u64..60 { save(s, 1, "k$i", "v".repeat(8000))? } }
+            let before = db.stats().written
+            Drive.set_faults(Faults {})
+            if loads {
+                let w = s.begin()?
+                let l = w.start_load(s, 100)
+                let made = try { for i in 1000u64..1400 { l.add(s, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("v".repeat(2000)).view_of())? } }
+                if made is .Err(e) { l.give_up(s); w.give_up(s, ()).wait(s)?; fail e }
+                if (try w.take_load(s, move l, 1)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+                w.finish_without_log(s)?
+            } else { s.tidy()? }
+            let bursts = (db.stats().written - before) * hemolith.pages.PAGE / small().burst
+            assert bursts > 5 && Drive.counts().flushes >= bursts
         }
     }
 }

@@ -285,13 +285,13 @@ priv fn tidies(db: Store) -> bool needs { std.sys.Fs } {
 }
 
 test "threads: a write that runs out of room waits for the tidy-up that's running" {
-    // The first flush is for the pages and the second is for the root.
+    // With bursts this big, the first flush is for the pages and the second is for the root.
     for hold in 1u64..3 {
         provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
             create("/db", small())?
             let saved = std.sync.Atomic.new<u64>(0)
             {
-                let db = open<Error>("/db", small(), next_again)?
+                let db = open<Error>("/db", Options { burst: 8_388_608, ..small() }, next_again)?
                 defer db.close()
                 assert by_itself(db, true) == .Some(1)
                 Drive.set_faults(Faults { hold })

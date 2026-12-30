@@ -16,6 +16,9 @@ pub struct Options {
     pub kept_back: u64 = 4_194_304,
     /// A tidy-up is due once this much is in the log. See `Session.upkeep` for who does it.
     pub log_limit: u64 = 67_108_864,
+    /// How much goes to the data file between flushes. Without those, a big tidy-up leaves the disk so much to do that every save has
+    /// to wait behind it.
+    pub burst: u64 = 8_388_608,
     pub log: hemolith.log.Options = hemolith.log.Options {},
     /// Only for someone who has looked into `Error.DiskKeepsFailing`, and has restarted the machine since. It says that what we
     /// read now is what's really on the disk.
@@ -146,6 +149,8 @@ struct Desk {
     /// How long the newest root says the log's files are, and which of them is in use.
     log_sizes: (u64, u64),
     log_file: u64,
+    /// How many pages went to the data file since `keep_pace` last flushed it.
+    unflushed: u64,
     /// For `Stats`.
     tidied: u64,
     written: u64,
