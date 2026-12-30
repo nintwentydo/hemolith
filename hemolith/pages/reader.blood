@@ -38,8 +38,10 @@ pub fn read<S: PageReader>(s: S, at: PageRef, f: PageView -> ()) needs { std.sys
     s.keep(at, words.as_view())
 }
 
-/// Reads a page from the file and checks it. That includes whether what it holds makes sense by itself, so pages in memory
-/// don't have to be checked again each time someone looks.
+/// Reads a page from the file and checks its checksum. That proves it's the page we wrote, unless someone made it to match.
+///
+/// Whether it makes sense isn't checked here. That's done once, before a page is written, because it can take longer than
+/// everything else in this function. So every callback copes with any bytes at all.
 @cold
 priv fn fetch(file: std.os.Fd, at: PageRef) -> PageWords needs { std.sys.Fs } fails { Error } {
     let bytes = try { std.sys.Fs.read_exact_at(file, at.page.to_u64() * PAGE, PAGE)? } catch {
@@ -47,7 +49,6 @@ priv fn fetch(file: std.os.Fd, at: PageRef) -> PageWords needs { std.sys.Fs } fa
         std.sys.IoError { kind, .. } => fail Error.Disk { page: at.page, kind },
     }
     if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }
-    if !is_whole(Plain { bytes }) { fail Error.Damaged { page: at.page, what: .Contents } }
     let .Some(words) = PageWords.from_bytes(bytes) else { fail Error.Damaged { page: at.page, what: .Missing } }
     words
 }

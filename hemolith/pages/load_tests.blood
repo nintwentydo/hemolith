@@ -193,6 +193,23 @@ test "a load given to the wrong write doesn't lose its pages" {
     }
 }
 
+test "a page that's put together wrong never leaves a load" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let l = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1).loader(100)
+        let pages: Vec<NewPage> = []
+        for i in 0u64..20 { l.add(mut toy.space, name_key(i), [1u8], mut pages)? }
+        // As if the loader had mixed up two entries.
+        let one = l.levels[0].run.items[3]
+        l.levels[0].run.items[3] = l.levels[0].run.items[4]
+        l.levels[0].run.items[4] = one
+        assert (try l.finish(mut toy.space, mut pages)) is .Err(.Damaged { what: .Contents, .. })
+        assert pages.len() == 0 && toy.space.free() == toy.space.pages() - FIRST_FREE
+    }
+}
+
 test "a load isn't lost if the tree it replaces can't be read" {
     provide { std.sys.MemFs } {
         let file = no_file()?

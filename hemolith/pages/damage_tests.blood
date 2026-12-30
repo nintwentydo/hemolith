@@ -332,7 +332,7 @@ test "deleting most of a tree at random leaves it small" {
     }
 }
 
-test "a page that passes the check when it's read really is in order" (seed: u64) {
+test "a page that passes the check before it's written really is in order" (seed: u64) {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
@@ -363,7 +363,7 @@ test "a page that passes the check when it's read really is in order" (seed: u64
     }
 }
 
-test "damage with the right checksum is refused, and the error names the page" {
+test "a wrong page with the right checksum is never copied into a new one" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .ReadWrite)?
@@ -375,16 +375,30 @@ test "damage with the right checksum is refused, and the error names the page" {
         let s = Uncached { file }
         let .Some(top) = find_tree(s, toy.names, 2)?.top() else { return }
         let good = std.sys.Fs.read_exact_at(file, top.page.to_u64() * PAGE, PAGE)?
+        let free = toy.space.free()
         // The count, the level, the layout, the prefix's length, where the entries start, and the first slot's place and head.
         for at in [6u64, 4, 5, 16, 18, 24, 29] {
             let b = good.clone()
             b[at] = b[at] ^ 0x55
             let _ = std.sys.Fs.write_at(file, top.page.to_u64() * PAGE, b)?
             let root = Root { at: PageRef { page: top.page, sum: checksum(b) }, level: 1, entries: 300 }
+            let bad = Error.Damaged { page: top.page, what: .Contents }
+            // Every read checks the level and the layout. The rest only has to be safe to read.
             let val: Vec<u8> = []
-            assert (try get(s, root, odd_key(1), mut val)) == .Err(Error.Damaged { page: top.page, what: .Contents })
+            if at == 4 || at == 5 { assert (try get(s, root, odd_key(1), mut val)) == .Err(bad) }
+            let k = Checker { seen: Bits.new(), problems: [] }
+            let none: Vec<Named> = []
+            k.tree(s, .Some(2), root, toy.number, false, mut none)
+            assert k.problems.len() > 0 && k.problems[0].page == top.page && k.problems[0].what == .Unreadable { error: bad }
+            // A write that changes it finds out while it's changing it, or when it's sealed.
+            let w = Write.begin(s, toy.names, toy.number + 1)
+            let t = open_tree(mut w, 2)?
+            w.trees[t].now = root
+            let put = try w.put(2, odd_key(1), [1u8])
+            let sealed = try w.seal(mut toy.space)
+            if put.is_err() { assert put == .Err(bad) && sealed is .Err(.WriteStopped) } else { assert sealed is .Err(e) && e == bad }
+            assert toy.space.free() == free
         }
-        assert good.len() == PAGE
     }
 }
 
