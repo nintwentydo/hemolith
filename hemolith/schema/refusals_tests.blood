@@ -76,8 +76,9 @@ priv fn code_of(r: Result<Applied, Error>) -> str {
 }
 
 /// What a list of changes to the shop is refused with: the code, which change, and the message.
-priv fn refusal(changes: [Change]) -> str fails { Error } {
-    let s = shop()?
+priv fn refusal(changes: [Change]) -> str fails { Error } { refusal_in(shop()?, changes) }
+
+priv fn refusal_in(s: Schema, changes: [Change]) -> str {
     match (try apply(s, changes, 0)) {
         .Ok(_) => "allowed",
         .Err(e) => {
@@ -116,8 +117,24 @@ test "an enum type can't have a built-in type's name" {
         // Nothing else reads as a type, so tables and fields can still have these names.
         assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
-    for word in ["texts", "integer", "Status2", "optional"] {
+    for word in ["texts", "Status2", "concurrently"] {
         assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "allowed"
+    }
+}
+
+test "a type or an index can't have a name the query language reads as something else" {
+    // Its printed structure couldn't be loaded.
+    for word in ["integer", "uuid", "optional", "by", "key", "String"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "reserved_name 0: The query language reads $word as something else there, so an enum type can't be called that."
+        assert refusal([.RenameType { name: "Status", to: word.clone() }])?.starts_with("reserved_name 0")
+        // Tables, fields and indexes still can.
+        let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: word.clone() }] }
+        assert refusal([table(word, [field(word, .Int)]), .CreateIndex { table: word.clone(), index }])? == "allowed"
+    }
+    for word in ["concurrently", "Concurrently"] {
+        let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: "number" }] }
+        assert refusal([.CreateIndex { table: "Shipment", index }])? == "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
 }
 
@@ -310,7 +327,11 @@ test "a default has to fit its field exactly" {
     assert refusal([one(.Decimal(3), .Int(5))])? == "allowed"
     // People write a float as 0.5.
     assert refusal([one(.Float, half.clone())])? == "allowed"
-    assert refusal([one(.Date, .Text("2026-12-30"))])?.starts_with("bad_default")
+    // Text in quotes takes the type of the field, except for numbers and booleans.
+    assert refusal([one(.Date, .Text("2026-12-30"))])? == "allowed"
+    assert refusal([one(.Date, .Text("2026-02-30"))])?.starts_with("bad_default")
+    assert refusal([one(.Json, .Text("null"))])?
+        == "default_not_allowed 0: T.a can't have that default. Leave the default out, and mark the field optional if it can be missing."
     assert refusal([one(.Choices(["x", "y"]), .Text("z"))])? == "unknown_choice 0: 'z' isn't one of the choices for T.a."
     assert refusal([one(.Reference(["Warehouse"]), .Missing)])?.starts_with("default_not_allowed")
     // JSON that isn't JSON never gets this far, because `read_json` is the only way to make one.

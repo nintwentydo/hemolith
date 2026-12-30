@@ -115,7 +115,6 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
             if v.is_missing() || f.kind is .Reference(_) { fail about(.DefaultNotAllowed, t.name, f.name) }
             check_constant(s, t, f, v)?
             if v is .Enum(choice) { if s.choice_text(choice).is_none() { fail impossible("a choice that isn't there") } }
-            if v is .Decimal(d) { if written_digits(d)? > MAX_WRITTEN_DIGITS { fail about(.BadDefault(.Overflow), t.name, f.name) } }
         },
     }
     if !f.before.is_missing() {
@@ -133,6 +132,22 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
 priv fn check_constant(s: Schema, t: Table, f: Field, v: hemolith.value.Value) fails { Error } {
     let fitted = hemolith.value.fit(v, f.kind) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) }
     if !fitted.is_same(v) { fail impossible("a constant that isn't in its field's type") }
+    check_default(t.name, f.name, v)?
+}
+
+/// Refuses what fits the field's type and still can't be its default. That's so for the default itself,
+/// and for what older rows show, which was the default when the field was added.
+priv fn check_default(table: str, field: str, v: hemolith.value.Value) fails { Error } {
+    if is_json_null(v) { fail about(.DefaultNotAllowed, table, field) }
+    // The query language couldn't write it, so a printed structure couldn't be loaded again.
+    if v is .Decimal(d) { if written_digits(d)? > MAX_WRITTEN_DIGITS { fail about(.BadDefault(.Overflow), table, field) } }
+}
+
+/// Whether it's JSON that's only a `null`. A field can't have that, because it would look like a
+/// missing value. A `null` inside a list or an object is fine.
+priv fn is_json_null(v: hemolith.value.Value) -> bool {
+    let .Json(x) = v else { return false }
+    std.text.trim_view(x.text()) == "null"
 }
 
 priv fn check_ends(t: Table, ends: Ends) fails { Error } {
@@ -301,6 +316,7 @@ priv fn check_numbers(s: Schema) fails { Error } {
         for j in 0..t.uniques.len() { use_number(mut seen, s, t.uniques[j].number)? }
         for j in 0..t.indexes.len() {
             use_number(mut seen, s, t.indexes[j].number)?
+            if t.indexes[j].name is .Some(own) { check_index_name(own)? }
             claim(mut names, t.indexes[j].name, .IndexTaken, "")?
         }
     }

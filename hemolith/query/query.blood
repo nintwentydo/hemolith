@@ -25,16 +25,19 @@ pub const MAX_TEXT_BYTES: u64 = 262_144
 
 /// The most tokens in a request. A token is a word, a value or a symbol such as `(`. Every part of the
 /// tree comes from a token of its own, so this limits how much memory a request can take, whatever it
-/// says. The most we found is 18 MB. Ordinary requests have about four bytes for each token, so they
-/// reach [[MAX_TEXT_BYTES]] first.
+/// says. The most we found is 21 MB, for `select''from a;` over and over with a mistake at the end that
+/// has a correction. Without the mistake it's 15 MB. Ordinary requests have about four bytes for each
+/// token, so they reach [[MAX_TEXT_BYTES]] first.
 pub const MAX_TOKENS: u64 = 100_000
 
 /// The longest text that [[parse_structure]] reads, in bytes: 8 MiB. That's about 44,000 ordinary
-/// statements, which take about 150 MB of memory to read.
+/// statements, which take about 130 MB of memory to read.
 pub const MAX_STRUCTURE_BYTES: u64 = 8_388_608
 
-/// The most tokens that [[parse_structure]] reads. The most memory we found that takes is 230 MB.
-/// Ordinary structures have about five bytes for each token, so they reach [[MAX_STRUCTURE_BYTES]] first.
+/// The most tokens that [[parse_structure]] reads. The most memory we found that takes is 275 MB, for
+/// `alter table a drop inverse, drop inverse, ...` over and over with lists of different lengths. Half
+/// as many tokens take half as much. Ordinary structures have about five bytes for each token, so they
+/// reach [[MAX_STRUCTURE_BYTES]] first.
 pub const MAX_STRUCTURE_TOKENS: u64 = 2_000_000
 
 /// The most levels an expression can have. One field or value is one level. Each operator, call or

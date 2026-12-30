@@ -61,7 +61,7 @@ priv fn no_fields(mut p: Parser, table: Name) -> Stop {
 @cold
 priv fn second_ends(mut p: Parser) -> Stop {
     let token = peek(p)
-    stop(mut p, .DuplicateName, span_of(token), "This table already has its two ends. A table can only be one kind of link.", .None)
+    stop(mut p, .BadEnds, span_of(token), "This table already has its two ends. A table can only be one kind of link.", .None)
 }
 
 @cold
@@ -104,12 +104,25 @@ priv fn field_twice(mut p: Parser, field: Name) -> Stop {
 
 @cold
 priv fn undeclared(mut p: Parser, table: Name, field: Name) -> Stop {
+    // Every row has an `id`, but it isn't a field, so adding it here wouldn't work.
+    if field.text == "id" { return stop(mut p, .UndeclaredField, field.span, "No field can be called id, because every row already has one. Use one of the fields in this command.", .None) }
     stop(mut p, .UndeclaredField, field.span, "${table.text} has no field called ${field.text}. Add it to this command, or check the spelling.", .None)
 }
 
+/// `unique (id)`, or `id` with other fields.
 @cold
-priv fn name_twice(mut p: Parser, again: Name, reason: str) -> Stop {
-    stop(mut p, .DuplicateName, again.span, "$reason ${again.text}. Take one of them out.", .None)
+priv fn unique_id(mut p: Parser, field: Name) -> Stop {
+    stop(mut p, .BadRule, field.span, "id is already unique on every row, so a rule with id in it never refuses anything. Take the rule out.", .None)
+}
+
+@cold
+priv fn field_twice_in(mut p: Parser, again: Name, what: str) -> Stop {
+    stop(mut p, .FieldTwice, again.span, "$what already has ${again.text}. Take one of them out.", .None)
+}
+
+@cold
+priv fn table_twice(mut p: Parser, again: Name) -> Stop {
+    stop(mut p, .DuplicateName, again.span, "The reference already names ${again.text}. Take one of them out.", .None)
 }
 
 @cold
@@ -119,7 +132,7 @@ priv fn value_twice(mut p: Parser, span: Span) -> Stop {
 
 @cold
 priv fn same_ends(mut p: Parser, second: Name) -> Stop {
-    stop(mut p, .DuplicateName, second.span, "The two ends have to be different fields, even if both refer to the same table.", .None)
+    stop(mut p, .SameEnds, second.span, "The two ends have to be different fields, even if both refer to the same table.", .None)
 }
 
 @cold
@@ -185,8 +198,8 @@ priv fn says_optional(p: Parser) -> bool {
     false
 }
 
-/// Whether a default comes before the next token in the same field. In `default a null` or
-/// `default a not null`, an `is` could be missing.
+/// Whether a default comes before the next token in the same field. The token could be meant as part
+/// of it: in `default a null` or `default a not null`, an `is` could be missing.
 @cold
 priv fn follows_default(p: Parser) -> bool {
     for i in field_start(p)..p.at {
@@ -218,20 +231,21 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
     if starts_if_exists(p) { return no_if_exists(mut p) }
     p.at = back
     if token.word is .From | .Between || (token.word == .Named && look(p, 1).word == .By) {
-        return stop(mut p, .Expected, span, "Put a comma before this line.", .Some(", ${lower(p, token)}"))
+        // In `default x between a and b`, it's more likely to be part of the default.
+        return stop(mut p, .Expected, span, "Put a comma before this line.", if follows_default(p) { .None } else { .Some(", ${lower(p, token)}") })
     }
     let text = lower(p, token)
     if text == "autoincrement" || text == "auto_increment" || text == "generated" || text == "identity" {
         return stop(mut p, .NotSupported, span, "Hemolith doesn't number rows for you yet. Every row already has an ID of its own.", .None)
     }
     if text == "precision" || text == "varying" || text == "signed" {
-        return stop(mut p, .UnknownType, span, "Hemolith's types are one word. Take out $text.", .Some(""))
+        return stop(mut p, .UnknownType, span, "Hemolith's types are one word. Take out $text.", if follows_default(p) { .None } else { .Some("") })
     }
     if text == "unsigned" {
         return stop(mut p, .NotSupported, span, "Hemolith has no unsigned numbers. To refuse any below zero, add a check, as in check (cost >= 0).", .None)
     }
-    if text == "nullable" { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", .Some("optional")) }
-    if text == "required" { return stop(mut p, .NotSupported, span, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) { .None } else { .Some("") }) }
+    if text == "nullable" { return stop(mut p, .NotSupported, span, "Mark a field that can be missing as optional.", if follows_default(p) { .None } else { .Some("optional") }) }
+    if text == "required" { return stop(mut p, .NotSupported, span, "A field always has to have a value unless it's marked optional. Leave this out.", if says_optional(p) || follows_default(p) { .None } else { .Some("") }) }
     let choices = if is_reference { "optional, unique, default, check, inverse, on delete, a comma or )" } else { "optional, unique, default, check, a comma or )" }
     unexpected(mut p, choices, [.Optional, .Unique, .Default, .Check, .Constraint, .Inverse, .On, .References])
 }
@@ -258,7 +272,8 @@ priv fn bad_on(mut p: Parser) -> Stop {
         // Take in what it asks for as well, so that all of it can go.
         let next = look(p, 1)
         let text = lower(p, next)
-        let two_words = (text == "set" || text == "no") && look(p, 2).kind == .Word
+        let after = look(p, 2)
+        let two_words = (text == "set" && after.word is .Null | .Default) || (text == "no" && lower(p, after) == "action")
         let last = if two_words { look(p, 2) } else if text == "cascade" || text == "restrict" { next } else { token }
         let span = joined(span_of(previous(p)), span_of(last))
         return stop(mut p, .NotSupported, span, "A row's ID never changes, so there's no on update. Leave it out.", .Some(""))
@@ -434,8 +449,8 @@ priv fn named_type_takes_nothing(mut p: Parser) -> Stop {
     if before == "index" || before == "key" { return index_apart(mut p, field) }
     let sized: [Word; 2] = [.Decimal, .Enum]
     for word in sized {
-        if typing_slips(text, word_text(word)) is .Some(_) {
-            return stop(mut p, .UnknownType, span_of(named), "There's no type called $text. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+        if typing_slips(text, word_text(word)) is .Some(slips) {
+            return stop(mut p, .UnknownType, span_of(named), "There's no type called $text. Did you mean ${word_text(word)}?", if slips == 1 { .Some(word_text(word)) } else { .None })
         }
     }
     let open = peek(p)

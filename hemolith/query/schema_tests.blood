@@ -834,9 +834,11 @@ test "schema: the same names are reserved, and names can be as long" {
         let reserved: u64 = 0
         for word in all_words()? {
             for name in [word.clone(), word.ascii_upper_str()] {
-                let field = hemolith.schema.NewField { name: name.clone(), kind: .Int }
+                // Every row has an `id`, so the schema package says that field's taken. A table can have the name.
+                let field_name: str = if name == "id" { "a" } else { name.clone() }
+                let field = hemolith.schema.NewField { name: field_name.clone(), kind: .Int }
                 let theirs = refusal(.CreateTable(hemolith.schema.NewTable { name: name.clone(), fields: [field] }))
-                let ours = verdict("create table $name ($name int)")
+                let ours = verdict("create table $name ($field_name int)")
                 if theirs == "" { assert ours == "ok" } else { assert theirs == "reserved_name" && ours == "reserved_word" }
                 if theirs != "" { reserved += 1 }
             }
@@ -866,10 +868,77 @@ test "schema: the same types are built in" {
                 assert made == renamed
                 assert (made == "built_in_type") == is_own_type(name)
                 if is_own_type(name) { own += 1 }
-                // Anything that can be a type's name for us can be one for them.
-                if (try hemolith.query.parse("create type $name as enum ('a')")) is .Ok(_) { assert made == "" }
             }
         }
         assert own == 11 * 2
+    }
+}
+
+/// Whether the schema package refuses this because of what the new name is.
+priv fn refuses_name(change: hemolith.schema.Change) -> bool {
+    let ends: hemolith.schema.NewEnds = .Between { a: "from_old", b: "to_old", inverse: .None }
+    let old: Vec<hemolith.schema.Change> = [
+        .CreateType { name: "old_type", choices: ["a"] },
+        .CreateTable(hemolith.schema.NewTable { name: "Old", fields: [
+            hemolith.schema.NewField { name: "old_field", kind: .Int },
+            hemolith.schema.NewField { name: "old_link", kind: .Reference(["Old"]) },
+        ] }),
+        .CreateTable(hemolith.schema.NewTable { name: "Pair", fields: [
+            hemolith.schema.NewField { name: "from_old", kind: .Reference(["Old"]) },
+            hemolith.schema.NewField { name: "to_old", kind: .Reference(["Old"]) },
+        ], ends: .Some(ends) }),
+    ]
+    old.push(change.clone())
+    match try hemolith.schema.apply(hemolith.schema.Schema.new(), old, 0) {
+        .Ok(_) => false,
+        .Err(e) => {
+            // Any other reason would mean this test asked for something that can't work whatever the name is.
+            assert e.code() == "reserved_name" || e.code() == "built_in_type"
+            true
+        },
+    }
+}
+
+test "schema: both packages allow the same names for everything" {
+    // If the schema package let something have a name we refuse, its printed structure couldn't be loaded.
+    provide { std.sys.SystemFs } {
+        let words = all_words()?
+        for word in ["concurrently", "string", "uuid", "key", "by", "optional"] { assert words.contains(word) }
+        let refused: Vec<u64> = Vec.filled(10, 0)
+        let wrong: str = ""
+        for word in words {
+            // Every row has an `id`, so the schema package says that's taken, not that it's refused.
+            if word == "id" { continue }
+            for name in [word.clone(), word.ascii_upper_str()] {
+                let index = hemolith.schema.NewIndex { name: .Some(name.clone()), fields: [hemolith.schema.NewIndexField { name: "old_field" }] }
+                let unique = hemolith.schema.NewUnique { name: .Some(name.clone()), fields: ["old_field"] }
+                let check = hemolith.schema.Check { name: .Some(name.clone()), text: "old_field > 1" }
+                let cases: [(str, hemolith.schema.Change); 10] = [
+                    ("create type $name as enum ('a')", .CreateType { name: name.clone(), choices: ["a"] }),
+                    ("alter type old_type rename to $name", .RenameType { name: "old_type", to: name.clone() }),
+                    ("create index $name on Old (old_field)", .CreateIndex { table: "Old", index }),
+                    ("alter table Old add constraint $name unique (old_field)", .AddUnique { table: "Old", unique }),
+                    ("alter table Old add constraint $name check (old_field > 1)", .AddCheck { table: "Old", check }),
+                    ("alter table Old rename to $name", .RenameTable { table: "Old", to: name.clone() }),
+                    ("alter table Old rename column old_field to $name", .RenameField { table: "Old", field: "old_field", to: name.clone() }),
+                    ("alter table Old add column $name int optional", .AddField { table: "Old", field: hemolith.schema.NewField { name: name.clone(), kind: .Int, optional: true } }),
+                    ("alter table Old alter column old_link set inverse $name", .SetInverse { table: "Old", field: "old_link", inverse: .Some(name.clone()) }),
+                    ("alter table Pair set inverse $name", .SetPairInverse { table: "Pair", inverse: .Some(name.clone()) }),
+                ]
+                for i in 0..cases.len() {
+                    let (text, change) = cases[i]
+                    let ours = (try hemolith.query.parse(text)) is .Err(_)
+                    let theirs = refuses_name(change)
+                    if ours != theirs { wrong.push("\n$text: ${if ours { "we" } else { "they" }} refuse it") }
+                    if ours { refused[i] += 1 }
+                }
+            }
+        }
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        // Nineteen words are never names. Types can't have 80 more, and an index can't have one more.
+        // Each was tried in small letters and in capitals.
+        let _ = dbg("$refused")
+        assert refused == [99 * 2, 99 * 2, 20 * 2, 19 * 2, 19 * 2, 19 * 2, 19 * 2, 19 * 2, 19 * 2, 19 * 2]
     }
 }

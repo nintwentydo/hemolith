@@ -186,9 +186,10 @@ pub enum Expr {
     Compare { op: CompareOp, left: ExprId, right: ExprId },
     IsNull { value: ExprId, negated: bool },
     Not(ExprId),
-    /// Two or more conditions joined by `and`. The first is never another `And`.
+    /// Two or more conditions joined by `and`. None of them is another `And`, because brackets there
+    /// change nothing.
     And(ExprList),
-    /// Two or more conditions joined by `or`. The first is never another `Or`.
+    /// Two or more conditions joined by `or`. None of them is another `Or`.
     Or(ExprList),
     /// `now()`.
     Now,
@@ -198,8 +199,8 @@ pub enum Expr {
     /// `count(*)`, which counts the rows of the group or the whole answer.
     CountAll,
     /// `count(* from ...)`. `count(inspections where ...)` is the same thing. `distinct` counts
-    /// each row once, and always comes with a filter, because `count(distinct inspections)` could
-    /// also be a [[Expr.Total]].
+    /// each row once. It always comes with a filter or a name, as in `count(distinct inspections as i)`,
+    /// because `count(distinct inspections)` could also be a [[Expr.Total]].
     CountRows { distinct: bool, from: Box<SortedRows> },
     /// A total of one value per row, over `from` or else over the group or the whole answer.
     ///
@@ -220,7 +221,7 @@ pub enum CompareOp { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
 pub enum TotalKind { Count, Sum, Min, Max, Avg }
 
 /// `Any` is when the query didn't say. `All` is `sum(all ...)`, which counts repeats on purpose.
-/// `Distinct` never comes with `Sum`.
+/// `Distinct` never comes with `Sum` or `Avg`.
 @derive(Copy, Eq)
 pub enum Repeats { Any, All, Distinct }
 

@@ -7,12 +7,16 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from conformance import run
 from conformance.compare import key
+from conformance.reader import Codes, Reader, Step
+from conformance.run import Wrong, check_reply
 from conformance.targets import Program, Trouble
 from conformance.tests.liar import LIES, TRUE
 
@@ -41,6 +45,21 @@ class Honest(unittest.TestCase):
         code, out = runner()
         self.assertEqual(code, 0, out)
         self.assertIn("14 passed", out)
+
+    def test_windows_line_ends_change_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for path in filter(Path.is_file, SAMPLE.rglob("*")):
+                copy = Path(folder) / path.relative_to(SAMPLE)
+                copy.parent.mkdir(exist_ok=True)
+                copy.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+            self.assertEqual(runner(folder=folder), runner())
+            theirs, ours = ([step.sql for q in Reader(f).read_all()[0] for step in q.steps] for f in (folder, SAMPLE))
+            self.assertTrue(any(ours))
+            self.assertEqual(theirs, ours)
+            for lie, question in [("backwards", "Parcels in number order"), ("wrong-blockers", "Scans block a delete")]:
+                code, out = liar(lie, "--only", question, folder=folder)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("\r", out)
 
     def test_order_of_stored_rows_does_not_matter(self):
         for seed in "123":
@@ -189,9 +208,9 @@ class Replies(unittest.TestCase):
 
     def test_a_number_is_never_rounded(self):
         for said in ("0.1", "-0.0", "0.10", "1e-3", "1E+3", "5e-324", "1.7976931348623157e308", "9007199254740993",
-                     "0.30000000000000004", "100000000000000000000", "0", "-5"):
+                     "0.30000000000000004", "100000000000000000000", "0", "-5", "0e99999999999999999999", "-0E-99999999999999999999"):
             self.assertEqual(json.dumps(self.reply(f'{{"rows": [[{said}]]}}')), json.dumps({"rows": [[json.loads(said)]]}))
-        for said in ("0.10000000000000001", "1.0000000000000001e+0", "5.9604644775390625e-8", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "-0",
+        for said in ("0.10000000000000001", "1.0000000000000001e+0", "5.9604644775390625e-8", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "1e-99999999999999999999", "-0",
                      "9007199254740993.0", "0.30000000000000004000000000000001"):
             with self.assertRaisesRegex(Trouble, f"{re.escape(said)} isn't"):
                 self.reply(f'{{"rows": [[{said}]]}}')
@@ -210,6 +229,97 @@ class Replies(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(Trouble, "levels deep"):
                     self.reply(line)
+
+    def test_the_deepest_reply_holds_500_lists_and_objects(self):
+        """What's inside the deepest one doesn't count, so 0 there is as fine as nothing."""
+        for inside in ("", "0", '"x"'):
+            self.assertEqual(list(self.reply('{"rows": ' + "[" * 499 + inside + "]" * 499 + "}")), ["rows"])
+            with self.assertRaisesRegex(Trouble, "levels deep"):
+                self.reply('{"rows": ' + "[" * 500 + inside + "]" * 500 + "}")
+
+    def quick(self, code, wait=2):
+        return Program(shlex.join([sys.executable, "-c", f"import os, subprocess, sys, time\n{code}"]), wait)
+
+    def test_a_program_that_never_reads_does_not_hang_the_runner(self):
+        """A megabyte doesn't fit in the pipe, so writing it waits for the program."""
+        start, target = time.monotonic(), self.quick("os.close(1); time.sleep(100)")
+        with self.assertRaises(Trouble):
+            target.ask("select '" + "a" * 2**20 + "' as x from T", {})
+        self.assertLess(time.monotonic() - start, 60)       # Well before the program would end by itself.
+
+    def test_a_program_that_leaves_something_running_does_not_hang_the_runner(self):
+        """The one left behind still holds the output open."""
+        for more in ("", ", start_new_session=True"):
+            start, target = time.monotonic(), self.quick(f"input(); subprocess.Popen(['sleep', '100']{more}); sys.exit(4)")
+            with self.assertRaisesRegex(Trouble, "didn't reply|exit code 4"):
+                target.send({"dump": True})
+            self.assertLess(time.monotonic() - start, 60)       # Well before the program would end by itself.
+
+    def test_how_a_program_ends_counts(self):
+        honest = "for line in sys.stdin: print('{}', flush=True)\n"
+        for after, wrong in [("", None), ("time.sleep(0.2)", None), ("print('{}', flush=True)", "nobody asked for"),
+                             ("print('{}', flush=True); time.sleep(30)", "nobody asked for"), ("sys.exit(5)", "exit code 5"),
+                             ("os.kill(os.getpid(), 9)", "exit code -9"), ("time.sleep(30)", "kept running"),
+                             ("sys.stdout.write('half a line'); sys.stdout.flush()", "nobody asked for")]:
+            with self.subTest(after):
+                target = self.quick(honest + after, 60)
+                self.assertEqual(target.send({"dump": True}), {})
+                target.timeout = 2 if "sleep(30)" in after else 60
+                if wrong is None:
+                    target.close()
+                    continue
+                with self.assertRaisesRegex(Trouble, wrong):
+                    target.close()
+
+    ECHO = "for line in sys.stdin: print('{}', flush=True)\n"
+
+    def test_what_a_program_writes_after_its_last_reply_counts_even_with_no_line_end(self):
+        """What's left behind still holds the output open, so the runner never sees the end of it."""
+        for left in ("", "subprocess.Popen(['sleep', '100'])", "subprocess.Popen(['sleep', '100'], start_new_session=True)"):
+            for said, wrong in [("", False), ("junk", True), ("{}", True), (" ", True), ("{}\n", True), ("junk\n{", True)]:
+                with self.subTest(left=left, said=said):
+                    target = self.quick(f"{self.ECHO}os.write(1, {said.encode()!r}); {left}", 60)
+                    self.assertEqual(target.send({"dump": True}), {})
+                    if wrong:
+                        with self.assertRaisesRegex(Trouble, "nobody asked for"):
+                            target.close()
+                    else:
+                        target.close()
+
+    def test_what_a_program_writes_between_two_requests_counts_even_with_no_line_end(self):
+        for said in ("junk", "junk\n", '{"a": '):
+            with self.subTest(said):
+                target = self.quick(f"for line in sys.stdin: os.write(1, b'{{}}\\n' + {said.encode()!r})", 60)
+                self.assertEqual(target.send({"dump": True}), {})
+                with self.assertRaisesRegex(Trouble, "nobody asked for"):
+                    target.send({"dump": True})
+
+    def test_a_reply_needs_its_line_end(self):
+        target = self.quick("input(); os.write(1, b'{}')", 60)
+        with self.assertRaisesRegex(Trouble, "stopped, with exit code 0"):
+            target.send({"dump": True})
+
+    def test_a_long_reply_arrives_whole(self):
+        target = self.quick("for line in sys.stdin: print(line.strip(), flush=True)", 60)
+        for size in (0, 2**16 - 9, 2**16, 2**20):
+            self.assertEqual(target.send({"a": "x" * size}), {"a": "x" * size})
+        target.close()
+
+    def test_a_program_can_say_a_lot_on_standard_error(self):
+        """Only the end of it is ever read, so it can't fill the runner's memory."""
+        for after, wrong in [("", None), ("sys.exit(3)", "exit code 3 .*(?s:.*)the last words$")]:
+            with self.subTest(after):
+                target = self.quick(f"{self.ECHO}for _ in range(32): os.write(2, b'x' * 2**20)\nos.write(2, b'the last words'); {after}", 60)
+                self.assertEqual(target.send({"dump": True}), {})
+                tracemalloc.start()
+                self.addCleanup(tracemalloc.stop)
+                if wrong:
+                    with self.assertRaisesRegex(Trouble, wrong):
+                        target.close()
+                else:
+                    target.close()
+                self.assertLess(tracemalloc.get_traced_memory()[1], 2**20)
+                tracemalloc.stop()
 
     def test_a_program_that_closes_its_output_does_not_hang_the_runner(self):
         target = Program(shlex.join([sys.executable, "-c", "import os, time; input(); os.close(1); time.sleep(60)"]), 3)
@@ -244,6 +354,68 @@ class Filters(unittest.TestCase):
             codes.write_text('{"syntax": "check_failed"}')
             code, out = liar("wrong-code", "--only", "A negative cost", "--codes", str(codes))
         self.assertEqual(code, 0, out)
+
+
+    def refused(self, codes, question="A negative cost"):
+        """Every refusal says syntax here, and this one should be check_failed."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "codes.json"
+            path.write_text(codes if isinstance(codes, str) else json.dumps(codes))
+            return liar("wrong-code", "--only", question, "--codes", str(path))
+
+    def test_a_code_can_mean_one_of_several(self):
+        code, out = self.refused({"syntax": ["bad_count", "check_failed"]})
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 refusal passed only because --codes gives its code several meanings:\n  syntax as check_failed: 1", out)
+
+    def test_a_list_that_does_not_fit_still_fails(self):
+        for wrong in (["bad_count", "unknown_field"], ["syntax", "bad_count"], ["bad_count"]):
+            code, out = self.refused({"syntax": wrong})
+            self.assertEqual(code, 1, out)
+            self.assertIn("1 failed", out)
+            self.assertIn("should be refused with check_failed, and it was refused with syntax", out)
+            self.assertEqual("0 refusals passed only because" in out, len(wrong) > 1, out)
+
+    def test_a_list_only_counts_where_it_was_needed(self):
+        """The same code for both sides passes by itself, and a list of one is only a translation."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "codes.json"
+            for codes, said in [({"check_failed": ["check_failed", "bad_value"]}, "0 refusals passed only because"), ({"check_failed": ["check_failed"]}, ""),
+                                ({"check_failed": ["check_failed", "check_failed"]}, "")]:
+                path.write_text(json.dumps(codes))
+                code, out = liar("nothing", "--only", "A negative cost", "--codes", str(path))
+                self.assertEqual(code, 0, out)
+                self.assertEqual("only because" in out, bool(said), out)
+                self.assertIn(said, out)
+
+    def test_a_plain_translation_never_counts(self):
+        """Even when another code in the file has a list."""
+        for ours in ("check_failed", ["check_failed", "check_failed"]):
+            code, out = self.refused({"syntax": ours, "bad_limit": ["bad_count", "syntax"]})
+            self.assertEqual(code, 0, out)
+            self.assertIn("0 refusals passed only because --codes gives their code several meanings.", out)
+
+    def test_blockers_are_checked_under_any_name(self):
+        step = Step(1, "delete Address where true", code="delete_blocked", blockers=[{"table": "Shipment", "field": "to", "count": 2}])
+        for name, codes in [("delete_blocked", {}), ("in_use", {"in_use": "delete_blocked"}), ("in_use", {"in_use": ["delete_blocked", "syntax"]})]:
+            for blockers, fits in [(step.blockers, True), ([{**step.blockers[0], "count": 1}], False), ([], False), (None, False)]:
+                reply = {"error": {"code": name, "message": "", **({} if blockers is None else {"blockers": blockers})}}
+                with self.subTest(name=name, codes=codes, blockers=blockers):
+                    if fits:
+                        check_reply(step, reply, None, Codes(codes))
+                    else:
+                        self.assertRaisesRegex(Wrong, "The blockers should be Shipment.to 2", check_reply, step, reply, None, Codes(codes))
+
+    def test_a_file_of_codes_has_to_make_sense(self):
+        for codes, why in [({"syntax": "chek_failed"}, "chek_failed"), ({"syntax": ["check_failed", "nope"]}, "nope"), ({"syntax": []}, "syntax"),
+                           ({"syntax": 5}, "syntax"), ({"syntax": [["check_failed"]]}, "syntax"), (["syntax"], "object"), ("{", "JSON"),
+                           ('{"syntax": "check_failed", "syntax": "bad_count"}', "twice")]:
+            code, out = self.refused(codes)
+            self.assertEqual(code, 1, out)
+            self.assertIn("Can't use the codes", out)
+            self.assertIn(why, out)
+            self.assertNotIn("Traceback", out)
+            self.assertNotIn("passed", out)
 
 
 class Readme(unittest.TestCase):

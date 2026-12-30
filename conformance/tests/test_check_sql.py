@@ -62,10 +62,9 @@ class CheckSql(unittest.TestCase):
 
     def test_leading_zeros(self):
         zeros = "0" * 5000
-        translate(f"select name from W limit -{zeros}", {}, tables_from("create table W (name text)"), "sqlite")
-        tables = tables_from(f"create table T (n int, d decimal({zeros}2))")
-        self.assertEqual(tables["T"].fields["d"], ("decimal", 2))
-        query = translate(f"select {zeros}1 as a from T where n = $n limit {zeros}3 offset $n", {"n": zeros + "2"}, tables, "sqlite")
+        tables = tables_from("create table T (n int, d decimal(2))")
+        translate("select n from T limit $n", {"n": f"-{zeros}"}, tables, "sqlite")
+        query = translate("select 1 as a from T where n = $n limit 3 offset $n", {"n": zeros + "2"}, tables, "sqlite")
         self.assertIn("limit 3 offset 2", query.sql)
         self.assertLess(len(query.sql), 300)
 

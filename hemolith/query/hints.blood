@@ -94,6 +94,20 @@ priv fn typing_slips(text: str, word: str) -> Option<u64> {
     std.text.damerau_levenshtein(text, word, most)
 }
 
+/// Whether `text` is `word` with two letters next to each other swapped. A function in another database
+/// can have any name, such as `mini` or `exit`, so nothing less than this shows which one was meant.
+@cold
+priv fn is_swapped(text: str, word: str) -> bool {
+    let got: [u8] = text
+    let want: [u8] = word
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] == want[i] { continue }
+        return i + 1 < got.len() && got[i] == want[i + 1] && got[i + 1] == want[i] && text[i + 2..] == word[i + 2..]
+    }
+    false
+}
+
 /// Whether `next` can come straight after the keyword `word`.
 @cold
 priv fn fits_after(p: Parser, word: Word, next: Token) -> bool {
@@ -122,7 +136,9 @@ priv fn fits_after(p: Parser, word: Word, next: Token) -> bool {
 priv fn misspelling(mut p: Parser, meant: Word) -> Stop {
     let token = peek(p)
     let word = word_text(meant)
-    stop(mut p, .MisspeltKeyword, span_of(token), "Did you mean $word?", .Some(word))
+    // Two slips can make another word, as `living` does from `having`.
+    let fix: Option<str> = if typing_slips(lower(p, token), word) == .Some(1) { .Some(word.clone()) } else { .None }
+    stop(mut p, .MisspeltKeyword, span_of(token), "Did you mean $word?", move fix)
 }
 
 /// What the writer probably meant by the next token, once nothing that can go here fits it. Every
