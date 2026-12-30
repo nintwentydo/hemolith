@@ -1,0 +1,66 @@
+// Managing users, roles and databases: what it needs from the machine.
+namespace hemolith.server
+
+/// Where users, roles and databases are kept while the server runs. It sits beside [[Database]], and has to be
+/// over the same users and the same databases. Every operation can be called from many threads at once, but the
+/// three that save are only ever called one at a time.
+///
+/// **The server does the thinking.** It checks the login, the rules and the names, and words the refusals. A
+/// layer only keeps things.
+///
+/// **While the server runs, nothing else may save users.** The setup command loads them, changes them and saves
+/// them all, so running it beside a server would undo changes. A layer has to stop that.
+pub shareable service Management {
+    /// Lends the users and roles to `look`, once. Make them with [[Users.new]] when the server starts, and answer
+    /// [[Database.has_admin]], [[Database.log_in]] and [[Database.allowed]] from the same ones. Then a change works
+    /// everywhere at the same moment.
+    fn with_users(look: |Users| -> ())
+
+    /// Saves every user and role, in the same place as [[SavedUsers.save]].
+    ///
+    /// **Returning means they're safe,** even if the power goes at that moment.
+    ///
+    /// **Failing means that what was there before still is, unless the error has `maybe_done`.** Give that whenever
+    /// it's not certain, such as when a flush failed. The server then saves the old ones again, and takes no other
+    /// change until that has worked. `hemolith.wire.disk_full` is for a full disk. Anything else is of the kind
+    /// `Broken`, with the code `not_saved`.
+    ///
+    /// Don't change what [[Management.with_users]] lends. The server does that once this has returned.
+    fn save_users(state: [u8]) fails { hemolith.wire.Error }
+
+    /// Every database there is now.
+    fn databases() -> Vec<Numbered>
+
+    /// Every table of this database now, or nothing if it isn't there any more. Permissions hold numbers, and
+    /// people use names.
+    fn tables(database: u32) -> Vec<Numbered>
+
+    /// Makes an empty database. The server has checked that no other has this name. It can be any text of up to 128
+    /// bytes, slashes and control characters included, so **never make a file name out of it.** Use the number.
+    ///
+    /// **Its number can't be one that any database had before,** even one that was removed before a restart.
+    /// Permissions for removed databases stay in the roles, and would come alive again.
+    ///
+    /// Returning means that it's saved, and that [[Database.allowed]] and [[Database.run]] find it. Failing works
+    /// as in [[Management.save_users]]. After `maybe_done`, say `Broken` to every later call until it's certain
+    /// what's on the disk.
+    fn create_database(name: str) fails { hemolith.wire.Error }
+
+    /// Removes a database and everything in it.
+    ///
+    /// **Returning means that it's saved, and that no request can start using it.** From then on
+    /// [[Database.allowed]] and [[Database.run]] don't find it, and its name can be used for a new one.
+    ///
+    /// **Don't wait for the requests that are using it now.** One can take minutes, and every other change waits for
+    /// this. Let each of them go on as if it came first, and remove the files after the last. None of them may see
+    /// half a database, or the new one with the same name: a request can be checked by [[Database.allowed]] against
+    /// one, and get to [[Database.run]] when there's another. `work.allowed` says no to everything there, because
+    /// its number is another one.
+    ///
+    /// Failing works as in [[Management.create_database]].
+    fn remove_database(number: u32) fails { hemolith.wire.Error }
+}
+
+/// The name of a database or a table, and the number that permissions know it by.
+@derive(Eq, Show)
+pub struct Numbered { pub number: u32, pub name: str }

@@ -1,0 +1,68 @@
+namespace hemolith.server
+
+/// How the pretend disk takes the next saves, one letter for each. After the last one everything works.
+///
+/// `n` fails and keeps what was there. `o` and `w` fail without knowing: the old state is there, or the new one.
+priv struct PretendDisk { priv users: Vec<u8>, priv next: str = "", priv saves: u64 = 0 }
+
+priv struct Held { priv users: Users, priv disk: std.sync.Mutex<PretendDisk> }
+
+priv layer Kept(held: std.sync.Shared<Held>): Management {
+    fn with_users(look: |Users| -> ()) { held.with() { h => look(h.users) } }
+    fn save_users(state: [u8]) fails { hemolith.wire.Error } {
+        let how = held.with() { h => h.disk.with() { mut d => take_save(mut d, state) } }
+        let e = hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed.")
+        if how == 'n' { fail e }
+        if how == 'o' || how == 'w' { fail e.with_maybe_done() }
+    }
+    fn databases() -> Vec<Numbered> { [Numbered { number: 1, name: "shop" }] }
+    fn tables(database: u32) -> Vec<Numbered> { if database == 1 { [Numbered { number: 7, name: "Order" }] } else { [] } }
+    fn create_database(name: str) fails { hemolith.wire.Error } { fail hemolith.wire.disk_full(name) }
+    fn remove_database(number: u32) fails { hemolith.wire.Error } { fail hemolith.wire.disk_full("$number") }
+}
+
+priv fn take_save(mut d: PretendDisk, state: [u8]) -> u8 {
+    d.saves += 1
+    let how: u8 = if d.next.is_empty() { 'y' } else { d.next.byte(0) }
+    if !d.next.is_empty() { d.next = d.next[1..d.next.len()].clone() }
+    if how == 'y' || how == 'w' { d.users = state.to_vec() }
+    how
+}
+
+priv const ROOT: str = "root password, long enough"
+
+/// A server's users with one admin, on a disk that works.
+priv fn held() -> std.sync.Shared<Held> needs { std.sys.Random } fails { hemolith.access.Error } {
+    let state = hemolith.access.State.new()?
+    let made = state.add_admin_without_login("root", .Some(ROOT))?
+    if move made is .Some(password) { let _ = hemolith.access.Password.into_text(move password) }
+    let saved = state.to_bytes()
+    std.sync.Shared.new(Held { users: Users.new(move state), disk: std.sync.Mutex.new(PretendDisk { users: saved }) })
+}
+
+priv fn let_go(move held: std.sync.Shared<Held>) {
+    std.sync.Shared.release_with(move held) { move h =>
+        let Held { users, disk } = move h
+        users.release()
+        let _ = std.sync.Mutex.into_inner(move disk)
+    }
+}
+
+test "a change goes through the service, and is saved once" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let held = held()?
+        provide { Kept(held) } {
+            let done: Option<bool> = .None
+            Management.with_users() { users =>
+                let made = change_users(users, 0) { mut s =>
+                    let root = s.log_in("root", ROOT) catch { _ => return .Err(other_changes()) }
+                    (try s.create_role(root, "reads")).map_err({ move _ => other_changes() })
+                }
+                done = .Some(made.is_ok())
+            }
+            assert done == .Some(true)
+        }
+        assert held.with() { h => h.disk.with() { mut d => d.saves } } == 1
+        let_go(move held)
+    }
+}
