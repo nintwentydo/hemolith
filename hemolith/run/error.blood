@@ -43,7 +43,7 @@ pub enum Error.Kind {
     Structure(str),
     // Only once it runs.
     NeedsValue, IdTaken, IdFixed, NotOne, CheckFailed, UniqueClash, MissingRow, DeleteBlocked, KeyTooLong,
-    NumberOverflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
+    NumberOverflow, Underflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
     // Limits.
     WorkLimit, MemoryLimit, RowLimit, TimeLimit, ReplyTooLong, SchemaChanged,
     /// Another write used this write's ID.
@@ -96,6 +96,7 @@ pub fn Error.code(e: Error) -> str {
         .DeleteBlocked => "delete_blocked",
         .KeyTooLong => "key_too_long",
         .NumberOverflow => "number_overflow",
+        .Underflow => "underflow",
         .Inexact => "inexact",
         .DivideByZero => "divide_by_zero",
         .NotEmpty => "not_empty",
