@@ -10,5 +10,5 @@ Package {
         Dep { name: "hemolith.log", caps: [.Fs] },
         Dep { name: "hemolith.store", caps: [.Fs, .Scheduler] },
     ]
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "hemolith.query", caps: [] }]
 }

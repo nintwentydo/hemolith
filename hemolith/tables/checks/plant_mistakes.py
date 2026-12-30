@@ -28,8 +28,8 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:")
-THE_REST = ("random:", "compare:", "saving:")
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:", "whole:")
+THE_REST = ("random:", "compare:", "saving:", "power:")
 
 # What goes wrong, the file, the code as it is, and the broken version.
 MISTAKES = [
@@ -141,6 +141,10 @@ MISTAKES = [
     # How requests end
     ("an undo forgets that something was saved", "layer.blood",
      "    d.phase = .Idle\n}\n", "    d.phase = .Idle\n    d.is_over = false\n}\n"),
+    ("an undone structure change goes in the next record", "writes.blood",
+     "    w.record.clear()\n", ""),
+    ("an undone request's rows go in the next record", "writes.blood",
+     "    if !w.changed.is_empty() { w.changed.clear() }\n", ""),
     ("reads go on after a save", "layer.blood",
      "    if d.is_over { fail fault(\"request_over\", 0) }\n", ""),
     ("a failed change can be carried on with", "layer.blood",
