@@ -166,7 +166,9 @@ priv fn replay_some<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mu
 
 /// Gives back the write, and the number of the last record in it if there was one.
 priv fn apply_some<E>(s: Session, mut opening: hemolith.log.Opening, base: State, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> (Write, Option<u64>) needs { std.sys.Fs } fails { Error, E } {
-    let w = s.start(base)
+    // There's no limit here. Each of these fitted when it was saved, so refusing one now would mean never opening again. What's held
+    // stays under half of what one write can have, and then whatever the last record needs.
+    let w = s.start(base, std.u64.MAX)
     errdefer drop_write(move w)
     let last: Option<u64> = .None
     let most = s.store.options.write_bytes / hemolith.pages.PAGE / 2

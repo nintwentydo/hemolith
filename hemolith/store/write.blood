@@ -8,7 +8,13 @@ namespace hemolith.store
 ///
 /// Reading fails with `hemolith.pages.Error`, the same as in a snapshot. Changing fails with `Error`. After a damaged page or a
 /// disk error, all that's left is to give up. A key or value that's too long changes nothing, and the write can carry on.
-pub linear struct Write { priv store: u64, priv inner: hemolith.pages.Parked, priv base: State }
+pub linear struct Write {
+    priv store: u64,
+    priv inner: hemolith.pages.Parked,
+    priv base: State,
+    /// How many new pages it can hold in memory.
+    priv most: u64,
+}
 
 /// Something that was learned from a state that might not be safe yet. It can't be read until `wait` has made sure.
 pub linear struct Unsure<T> { priv store: u64, priv answer: T, priv logged: u64 }
@@ -26,25 +32,25 @@ pub fn Session.begin(s: Session) -> Write fails { Error } {
     s.store.turn.acquire(1)
     if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }
     let base = s.store.with_desk { mut d => d.newest }
-    s.start(base)
+    s.start(base, s.store.options.write_bytes / hemolith.pages.PAGE)
 }
 
-fn Session.start(s: Session, base: State) -> Write {
+fn Session.start(s: Session, base: State, most: u64) -> Write {
     let reader = s.reader()
     let begun = hemolith.pages.Write.begin(reader, base.names, base.number + 1)
     let inner = begun.put_down()
-    Write { store: s.store.id, inner, base }
+    Write { store: s.store.id, inner, base, most }
 }
 
 /// Sets `key` to `value`, whether or not it's there already. The first entry makes the tree.
 pub fn Write.put(mut w: Write, s: Session, tree: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
     check_size(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.put(tree, key, value)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     if done is .Err(e) { fail page_error(e) }
 }
 
@@ -52,11 +58,11 @@ pub fn Write.put(mut w: Write, s: Session, tree: u64, key: [u8], value: [u8]) ne
 pub fn Write.delete(mut w: Write, s: Session, tree: u64, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     check_size(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.delete(tree, key)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     match done { .Ok(was) => was, .Err(e) => fail page_error(e) }
 }
 
@@ -64,11 +70,11 @@ pub fn Write.delete(mut w: Write, s: Session, tree: u64, key: [u8]) -> bool need
 pub fn Write.drop_tree(mut w: Write, s: Session, tree: u64) needs { std.sys.Fs } fails { Error } {
     if w.store != s.store.id { fail Error.OtherDatabase }
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.clear(tree)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     if done is .Err(e) { fail page_error(e) }
 }
 
@@ -76,11 +82,11 @@ pub fn Write.drop_tree(mut w: Write, s: Session, tree: u64) needs { std.sys.Fs }
 pub fn Write.get(mut w: Write, s: Session, tree: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.get(tree, key, mut out)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     done?
 }
 
@@ -88,11 +94,11 @@ pub fn Write.get(mut w: Write, s: Session, tree: u64, key: [u8], mut out: Vec<u8
 pub fn Write.entries(mut w: Write, s: Session, tree: u64) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.entries(tree)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     done?
 }
 
@@ -100,11 +106,11 @@ pub fn Write.entries(mut w: Write, s: Session, tree: u64) -> u64 needs { std.sys
 pub fn Write.under(mut w: Write, s: Session, tree: u64, prefix: [u8], mut out: hemolith.pages.Entries) needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.under(tree, prefix, mut out)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     done?
 }
 
@@ -112,11 +118,11 @@ pub fn Write.under(mut w: Write, s: Session, tree: u64, prefix: [u8], mut out: h
 pub fn Write.load(mut w: Write, s: Session, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try i.load(value, mut out)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     done?
 }
 
@@ -125,14 +131,14 @@ pub fn Write.load(mut w: Write, s: Session, value: hemolith.pages.LongValue, mut
 pub fn Write.scan(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, f: ([u8], hemolith.pages.Value) -> bool) needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let done = try {
         let c = i.cursor(tree, from, to, way)?
         while c.next()? { if !f(c.key(), c.value()) { break } }
     }
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     done?
 }
 
@@ -141,8 +147,7 @@ priv fn check_reader(w: Write, s: Session) fails { hemolith.pages.Error } { if w
 
 priv fn check_size(w: Write, s: Session) fails { Error } {
     if w.store != s.store.id { fail Error.OtherDatabase }
-    let most = s.store.options.write_bytes
-    if w.inner.pages() > most / hemolith.pages.PAGE { fail Error.WriteTooLarge { most } }
+    if w.inner.pages() > w.most { fail Error.WriteTooLarge { most: s.store.options.write_bytes } }
 }
 
 /// Saves everything the write changed, all together. When this returns, it's safe on the disk and readers can see it.
@@ -153,7 +158,7 @@ priv fn check_size(w: Write, s: Session) fails { Error } {
 /// If it fails with `Error.Stopped`, the write may or may not be there when the database is next opened. After any other error it
 /// isn't, and nothing has changed. After `Error.OtherDatabase`, the database that the write came from can't take another.
 pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Room) needs { std.sys.Fs } fails { Error } {
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, .. } = move w
     if store != s.store.id { fail Error.OtherDatabase }
     let done = try hand_in(s, move inner, base, time, record, room)
     let logged = match done {
@@ -175,7 +180,7 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
 /// Readers carry on with the old version until this returns. Other writes have been waiting since `begin`. If the power goes, all of
 /// it is there or none of it is. It fails in the same way as `finish`.
 pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } fails { Error } {
-    let Write { store: id, inner, base } = move w
+    let Write { store: id, inner, base, .. } = move w
     if id != s.store.id { fail Error.OtherDatabase }
     defer s.store.turn.release(1)
     let sealed = seal(s.store, s.reader(), move inner)?
@@ -189,7 +194,7 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
 /// A write can start from a state that isn't safe yet, so whatever it found out could still be undone by a power cut. That goes
 /// for a refusal, or for having nothing to change. So the answer goes in here, and only comes out of `Unsure.wait`.
 pub fn Write.give_up<T>(move w: Write, s: Session, move answer: T) -> Unsure<T> {
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, .. } = move w
     if store == s.store.id {
         // A write that has loaded a tree holds page numbers.
         let going: Option<hemolith.pages.Parked> = .Some(move inner)

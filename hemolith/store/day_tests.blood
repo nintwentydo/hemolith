@@ -295,7 +295,10 @@ priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs } 
     }
 }
 
-priv fn full_is_fine(r: Result<(), Wrong>) fails { Wrong } { if r is .Err(e) && e != (Wrong.Ended { error: .DiskFull }) { fail e } }
+/// A write can be refused because the disk is full or because it's too big. Nothing has changed then, and the day goes on.
+priv fn full_is_fine(r: Result<(), Wrong>) fails { Wrong } {
+    if r is .Err(e) && !(e is .Ended { error: .DiskFull | .WriteTooLarge { .. } }) { fail e }
+}
 
 /// Whether what ended a day can happen to a store that does everything right. After a failed flush, some pages may be gone.
 priv fn is_disks_fault(w: Wrong, stopped: bool) -> bool { match w { .Unreadable => true, .Damaged => stopped, .Ended { error } => is_disk(error) || (stopped && error is .Page { .. }), _ => false } }

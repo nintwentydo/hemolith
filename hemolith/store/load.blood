@@ -11,11 +11,11 @@ pub linear struct Load { priv store: u64, priv loader: hemolith.pages.Loader, pr
 /// Starts loading a tree for this write. `fill` is how full to make each page, from 50 to 100 percent.
 pub fn Write.start_load(mut w: Write, s: Session, fill: u64) -> Load {
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     let loader = i.loader(fill)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     Load { store, loader, out: [] }
 }
 
@@ -38,12 +38,12 @@ pub fn Write.take_load(mut w: Write, s: Session, move l: Load, tree: u64) needs 
     let loaded = finish_load(s.store, move loader, mut out)?
     let written = try write_loaded(s.store, mut out)
     let reader = s.reader()
-    let Write { store, inner, base } = move w
+    let Write { store, inner, base, most } = move w
     let i = inner.pick_up(reader)
     // Even if the pages couldn't be written, the write has to know about them, so that it can give them back.
     let done = try i.adopt(tree, move loaded)
     let parked = i.put_down()
-    w = Write { store, inner: move parked, base }
+    w = Write { store, inner: move parked, base, most }
     written?
     if done is .Err(e) { fail page_error(e) }
 }

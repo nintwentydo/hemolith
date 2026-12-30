@@ -12,6 +12,7 @@ priv struct Faults {
     /// The power goes during this write or flush, and nothing works after it.
     priv power: u64 = 0,
     priv write: u64 = 0,
+    /// This write only lands halfway before it fails.
     priv short: u64 = 0,
     priv flush: u64 = 0,
     priv read: u64 = 0,
@@ -264,7 +265,7 @@ priv layer DriveState(): Drive {
                 note_size(mut d.files[file])
             }
             if dead || d.counts.edges == f.power { .Err(broken("write")) }
-            else if bad { .Err(chosen(f, "write")) }
+            else if bad || d.counts.writes == f.short { .Err(chosen(f, "write")) }
             else if !fits { .Err(out_of_room(f.quota, "write")) }
             else { .Ok(take) }
         }
