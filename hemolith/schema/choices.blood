@@ -1,0 +1,63 @@
+// Reading and printing the values that need names: an enum's choice, and a reference that could be to
+// more than one table. `value.read_text` and `value.push_text` refuse both with `needs_names`.
+namespace hemolith.schema
+
+/// The choice of an enum type that's written like this.
+pub fn Schema.choice(s: Schema, enum_type: u32, text: str) -> hemolith.value.EnumChoice fails { Error } {
+    let .Some(e) = s.enum_type(enum_type) else { fail about(.UnknownType, "", "$enum_type") }
+    for i in 0..e.choices.len() {
+        if e.choices[i].text == text { return hemolith.value.EnumChoice { enum_type, choice: e.choices[i].number } }
+    }
+    fail unknown(.UnknownChoice, enum_label(s, e), text, choice_texts(e))
+}
+
+/// How a choice is written, or `.None` if there's no such choice.
+pub fn Schema.choice_text(s: Schema, choice: hemolith.value.EnumChoice) -> Option<view str> from { s } {
+    let .Some(e) = s.enum_type(choice.enum_type) else { return .None }
+    for i in 0..e.choices.len() { if e.choices[i].number == choice.choice { return .Some(e.choices[i].text) } }
+    .None
+}
+
+/// Reads any value the way its field writes it. A reference that could be to several tables says
+/// which, as in `Post:01930000-0000-7000-8000-000000000000`.
+pub fn Schema.read_text(s: Schema, text: str, kind: hemolith.value.FieldType) -> hemolith.value.Value fails { Error } {
+    match kind {
+        .Enum(number) => .Enum(s.choice(number, text)?),
+        .Reference(targets) if targets.len() > 1 => {
+            let colon = text.find(":") catch { NotFound => fail about(.BadValue(.BadText), "", text) }
+            let name = text[..colon].clone()
+            let names: Vec<str> = []
+            for i in 0..targets.len() {
+                let .Some(t) = s.table(targets[i]) else { continue }
+                if t.name == name {
+                    let id = hemolith.value.read_uuid(text[colon + 1..].clone()) catch { e => fail about(.BadValue(e.kind), "", text) }
+                    return .Reference(hemolith.value.RowRef { table: t.number, id })
+                }
+                names.push(t.name.clone())
+            }
+            fail unknown(.UnknownTable, "", name, names)
+        },
+        _ => hemolith.value.read_text(text, kind) catch { e => fail about(.BadValue(e.kind), "", text) },
+    }
+}
+
+/// Prints any value so that [[Schema.read_text]] reads the same one back.
+pub fn Schema.push_text(s: Schema, mut out: Vec<u8>, v: hemolith.value.Value, kind: hemolith.value.FieldType) fails { Error } {
+    match v {
+        .Enum(choice) => {
+            let .Some(text) = s.choice_text(choice) else { fail about(.BadValue(.Damaged), "", "") }
+            out.push_str(text)
+        },
+        .Reference(row) => {
+            if kind is .Reference(targets) {
+                if targets.len() > 1 {
+                    let .Some(t) = s.table(row.table) else { fail about(.BadValue(.WrongTable), "", "") }
+                    out.push_str(t.name)
+                    out.push(':')
+                }
+            }
+            out.push_str(row.id.text())
+        },
+        _ => hemolith.value.push_text(mut out, v) catch { e => fail about(.BadValue(e.kind), "", "") },
+    }
+}

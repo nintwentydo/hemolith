@@ -1,0 +1,297 @@
+namespace hemolith.schema
+
+// Small helpers, so a test reads like the commands it stands for.
+
+priv fn field(name: str, move kind: NewType) -> NewField { NewField { name: name.clone(), kind } }
+
+priv fn optional(name: str, move kind: NewType) -> NewField { NewField { name: name.clone(), kind, optional: true } }
+
+priv fn with_default(name: str, move kind: NewType, move v: hemolith.value.Value) -> NewField {
+    NewField { name: name.clone(), kind, default: .Some(.Value(v)) }
+}
+
+priv fn table(name: str, move fields: Vec<NewField>) -> Change { .CreateTable(NewTable { name: name.clone(), fields }) }
+
+priv fn unique(move fields: Vec<str>) -> NewUnique { NewUnique { fields } }
+
+priv fn check(text: str) -> Check { Check { name: .None, text: text.clone() } }
+
+priv fn index(move names: Vec<str>) -> NewIndex {
+    let fields: Vec<NewIndexField> = []
+    for i in 0..names.len() { fields.push(NewIndexField { name: names[i].clone() }) }
+    NewIndex { fields }
+}
+
+priv fn one_way(a: str, b: str) -> Option<NewEnds> { .Some(.From { start: a.clone(), end: b.clone() }) }
+
+priv fn knows(move fields: Vec<str>) -> Change {
+    .CreateTable(NewTable {
+        name: "Knows",
+        fields: [field("a", .Reference(["Warehouse"])), field("b", .Reference(["Warehouse"])), field("year", .Int)],
+        uniques: [unique(move fields)],
+        ends: .Some(.Between { a: "a", b: "b" }),
+    })
+}
+
+/// A table with one field that has a default.
+priv fn one(move kind: NewType, move v: hemolith.value.Value) -> Change { table("T", [with_default("a", move kind, move v)]) }
+
+priv fn drop(name: str) -> Change { .DropField { table: "Shipment", field: name.clone() } }
+
+priv fn to(name: str, move kind: NewType) -> Change { .SetType { table: "Shipment", field: name.clone(), kind } }
+
+/// Warehouses, and shipments that go from one to another.
+priv fn shop() -> Schema fails { Error } {
+    apply(Schema.new(), [
+        .CreateType { name: "Status", choices: ["open", "sent"] },
+        .CreateTable(NewTable {
+            name: "Warehouse",
+            fields: [field("name", .Text), optional("notes", .Json)],
+            uniques: [unique(["name"])],
+            named_by: .Some("name"),
+        }),
+        .CreateTable(NewTable {
+            name: "Shipment",
+            fields: [
+                field("number", .Int),
+                NewField { name: "origin", kind: .Reference(["Warehouse"]), inverse: .Some("departures") },
+                NewField { name: "destination", kind: .Reference(["Warehouse"]), inverse: .Some("arrivals") },
+                field("cost", .Decimal(2)),
+                with_default("status", .Enum("Status"), .Text("open")),
+                with_default("size", .Choices(["small", "large"]), .Text("small")),
+            ],
+            uniques: [unique(["number"])],
+            checks: [check("cost >= 0")],
+            ends: .Some(.From { start: "origin", end: "destination" }),
+        }),
+        .CreateIndex { table: "Shipment", index: index(["cost"]) },
+    ], 0)?.schema
+}
+
+priv fn code_of(r: Result<Applied, Error>) -> str {
+    match r {
+        .Ok(_) => "allowed",
+        .Err(e) => e.code(),
+    }
+}
+
+/// What a list of changes to the shop is refused with: the code, which change, and the message.
+priv fn refusal(changes: [Change]) -> str fails { Error } {
+    let s = shop()?
+    match (try apply(s, changes, 0)) {
+        .Ok(_) => "allowed",
+        .Err(e) => {
+            let at = if e.change is .Some(n) { "$n" } else { "all" }
+            "${e.code()} $at: ${e.message()}"
+        },
+    }
+}
+
+test "names that can't be used are refused" {
+    assert refusal([table("2fast", [field("a", .Int)])])? == "bad_name 0: A name is letters, digits and _, and doesn't start with a digit. \"2fast\" isn't."
+    assert refusal([table("", [field("a", .Int)])])?.starts_with("bad_name")
+    assert refusal([table("a b", [field("a", .Int)])])?.starts_with("bad_name")
+    assert refusal([table("café", [field("a", .Int)])])?.starts_with("bad_name")
+    assert refusal([table("a;b", [field("a", .Int)])])?.starts_with("bad_name")
+    assert refusal([table("Select", [field("a", .Int)])])? == "reserved_name 0: The query language uses the word Select, so nothing can be called that."
+    assert refusal([table("T", [field("unique", .Int)])])?.starts_with("reserved_name")
+    let longest = "a23456789_123456789_123456789_123456789_123456789_123456789_123"
+    assert refusal([table(longest, [field("a", .Int)])])? == "allowed"
+    assert refusal([table("${longest}4", [field("a", .Int)])])?.starts_with("long_name")
+    // Ordinary words of the language are fine, and so are names that differ only by case.
+    assert refusal([table("order", [field("date", .Date), field("Date", .Date)])])? == "allowed"
+    // Every kind of name is checked, not only the ones on tables.
+    assert refusal([.RenameField { table: "Shipment", field: "number", to: "from" }])?.starts_with("reserved_name")
+    assert refusal([.RenameType { name: "Status", to: "x-y" }])?.starts_with("bad_name")
+    assert refusal([.SetInverse { table: "Shipment", field: "origin", inverse: .Some("all") }])?.starts_with("reserved_name")
+    assert refusal([.CreateIndex { table: "Shipment", index: NewIndex { name: .Some("on;"), fields: [NewIndexField { name: "number" }] } }])?.starts_with("bad_name")
+    assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("is"), text: "cost > 1" } }])?.starts_with("reserved_name")
+}
+
+test "names that clash are refused" {
+    assert refusal([table("Warehouse", [field("a", .Int)])])? == "table_taken 0: There's already a table or enum type called Warehouse."
+    assert refusal([table("Status", [field("a", .Int)])])?.starts_with("table_taken")
+    assert refusal([.CreateType { name: "Shipment", choices: ["a"] }])?.starts_with("table_taken")
+    assert refusal([.RenameTable { table: "Shipment", to: "Status" }])?.starts_with("table_taken")
+    assert refusal([.RenameTable { table: "Shipment", to: "Shipment" }])? == "allowed"
+    assert refusal([table("T", [field("a", .Int), field("a", .Text)])])? == "field_taken 0: T already has a field called a."
+    assert refusal([.RenameField { table: "Shipment", field: "number", to: "cost" }])?.starts_with("field_taken")
+    // A name is free again once what had it is gone.
+    assert refusal([.DropTable("Shipment"), table("Shipment", [field("a", .Int)])])? == "allowed"
+    // The way back from a reference is a name on the table it points to.
+    let taken = "inverse_taken all: Bin.home can't be called name from Warehouse, because Warehouse already has that name."
+    assert refusal([table("Bin", [NewField { name: "home", kind: .Reference(["Warehouse"]), inverse: .Some("name") }])])? == taken
+    assert refusal([.SetInverse { table: "Shipment", field: "origin", inverse: .Some("arrivals") }])?.starts_with("inverse_taken")
+    assert refusal([.AddField { table: "Warehouse", field: optional("arrivals", .Int) }])?.starts_with("inverse_taken")
+    // A reference to its own table.
+    let own = NewField { name: "parent", kind: .Reference(["Warehouse"]), optional: true, inverse: .Some("parent") }
+    assert refusal([.AddField { table: "Warehouse", field: own }])?.starts_with("inverse_taken")
+    // One of several tables is enough to clash.
+    let several = NewField { name: "about", kind: .Reference(["Shipment", "Warehouse"]), inverse: .Some("notes") }
+    assert refusal([table("Note", [several])])?.starts_with("inverse_taken")
+    assert refusal([.CreateIndex { table: "Shipment", index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: "number" }] } },
+        .CreateIndex { table: "Warehouse", index: NewIndex { name: .Some("i"), fields: [NewIndexField { name: "name" }] } }])?
+        == "index_taken all: There's already an index called i."
+    assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("c"), text: "cost > 1" } },
+        .AddUnique { table: "Shipment", unique: NewUnique { name: .Some("c"), fields: ["cost"] } }])? == "rule_taken all: Shipment already has a rule called c."
+}
+
+test "names that aren't there are refused, with a guess at what was meant" {
+    assert refusal([.DropTable("Warehous")])? == "unknown_table 0: There's no table called Warehous. Did you mean Warehouse?"
+    assert refusal([.DropTable("warehouse")])? == "unknown_table 0: There's no table called warehouse. Did you mean Warehouse?"
+    assert refusal([.DropTable("Customer")])? == "unknown_table 0: There's no table called Customer."
+    assert refusal([.RenameField { table: "Shipment", field: "destnation", to: "x" }])?
+        == "unknown_field 0: Shipment has no field called destnation. Did you mean destination?"
+    assert refusal([table("T", [field("a", .Int)]), table("Bin", [field("home", .Reference(["Warehose"]))])])?
+        == "unknown_table 1: There's no table called Warehose. Did you mean Warehouse?"
+    assert refusal([table("T", [field("a", .Enum("status"))])])?.ends_with("Did you mean Status?")
+    assert refusal([.DropChoice { of: .Named("Status"), choice: "opne" }])? == "unknown_choice 0: 'opne' isn't one of the choices for Status. Did you mean open?"
+    assert refusal([.DropRule { table: "Shipment", rule: .Named("x") }])?.starts_with("unknown_rule")
+    assert refusal([.DropRule { table: "Shipment", rule: .Unique(["cost"]) }])? == "unknown_rule 0: Shipment has no rule like that: unique (cost)."
+    assert refusal([.DropRule { table: "Shipment", rule: .Check("cost > 0") }])?.starts_with("unknown_rule")
+    assert refusal([.DropIndex(.Named("x"))])?.starts_with("unknown_index")
+    assert refusal([.DropIndex(.On { table: "Shipment", fields: [NewIndexField { name: "cost", descending: true }] })])?
+        == "unknown_index 0: There's no index like that: index on Shipment (cost desc)."
+    assert refusal([.SetNamedBy { table: "Warehouse", field: .Some("title") }])?.starts_with("unknown_field")
+}
+
+test "ends have to be two different references that are required" {
+    assert refusal([.SetEnds { table: "Shipment", ends: one_way("origin", "origin") }])? == "same_ends all: The two ends of Shipment have to be different fields, and both are origin."
+    assert refusal([.SetEnds { table: "Shipment", ends: one_way("origin", "cost") }])?.starts_with("end_not_reference")
+    assert refusal([.SetOptional { table: "Shipment", field: "origin", optional: true }])?.starts_with("end_optional")
+    assert refusal([.SetEnds { table: "Shipment", ends: .None }, .SetOptional { table: "Shipment", field: "origin", optional: true }])? == "allowed"
+    let mixed: Change = .CreateTable(NewTable {
+        name: "T",
+        fields: [field("a", .Reference(["Warehouse"])), field("b", .Reference(["Shipment"]))],
+        ends: .Some(.Between { a: "a", b: "b" }),
+    })
+    assert refusal([mixed])?.starts_with("ends_differ")
+    // The same tables in another order are still the same tables.
+    let same: Change = .CreateTable(NewTable {
+        name: "T",
+        fields: [field("a", .Reference(["Warehouse", "Shipment"])), field("b", .Reference(["Shipment", "Warehouse"]))],
+        ends: .Some(.Between { a: "a", b: "b" }),
+    })
+    assert refusal([same])? == "allowed"
+}
+
+test "a rule on one end of a link that goes both ways is refused" {
+    assert refusal([knows(["a"])])? == "one_end_unique all: Knows goes both ways, so a could be at either end. A unique rule on Knows needs both ends or neither."
+    assert refusal([knows(["year", "b"])])?.starts_with("one_end_unique")
+    assert refusal([knows(["year"])])? == "allowed"
+    assert refusal([knows(["b", "year", "a"])])? == "allowed"
+}
+
+test "delete rules and inverses are only for references" {
+    assert refusal([.SetOnDelete { table: "Shipment", field: "cost", rule: .Cascade }])?.starts_with("not_reference")
+    assert refusal([.SetInverse { table: "Shipment", field: "cost", inverse: .Some("x") }])?.starts_with("not_reference")
+    assert refusal([table("T", [NewField { name: "a", kind: .Int, inverse: .Some("x") }])])?.starts_with("not_reference")
+    assert refusal([.SetOnDelete { table: "Shipment", field: "origin", rule: .SetNull }])?
+        == "null_needs_optional all: Deleting a row can only clear Shipment.origin if the field is optional."
+    let clears = NewField { name: "last", kind: .Reference(["Warehouse"]), optional: true, on_delete: .SetNull }
+    assert refusal([.AddField { table: "Shipment", field: clears.clone() }])? == "allowed"
+    assert refusal([.AddField { table: "Shipment", field: clears }, .SetOptional { table: "Shipment", field: "last", optional: false }])?.starts_with("null_needs_optional")
+}
+
+test "a default has to fit its field exactly" {
+    let half = hemolith.value.Value.Decimal(hemolith.value.read_decimal("0.5")?)
+    assert refusal([one(.Int, .Text("5"))])?.starts_with("bad_default")
+    assert refusal([one(.Int, half.clone())])?.starts_with("bad_default")
+    assert refusal([one(.Decimal(0), half.clone())])?.starts_with("bad_default")
+    assert refusal([one(.Decimal(1), half.clone())])? == "allowed"
+    assert refusal([one(.Decimal(3), .Int(5))])? == "allowed"
+    // People write a float as 0.5.
+    assert refusal([one(.Float, half.clone())])? == "allowed"
+    assert refusal([one(.Date, .Text("2026-12-30"))])?.starts_with("bad_default")
+    assert refusal([one(.Choices(["x", "y"]), .Text("z"))])? == "unknown_choice 0: 'z' isn't one of the choices for T.a."
+    assert refusal([one(.Reference(["Warehouse"]), .Missing)])?.starts_with("default_not_allowed")
+    // A caller can make a JSON value without checking it, and it can't get into a schema.
+    assert refusal([one(.Json, .Json("{oops"))])?.starts_with("bad_default")
+    assert refusal([one(.Int, .Missing)])?.starts_with("default_not_allowed")
+    assert refusal([table("T", [NewField { name: "a", kind: .Date, default: .Some(.Now) }])])?
+        == "now_needs_timestamp 0: Only a timestamp can start as now(), and T.a isn't one."
+    assert refusal([table("T", [NewField { name: "a", kind: .Timestamp, default: .Some(.Now) }])])? == "allowed"
+    // The query language can't write 29 digits, so the structure couldn't be loaded again.
+    let long = hemolith.value.Value.Decimal(hemolith.value.read_decimal("12345678901234567890123456789")?)
+    assert refusal([one(.Decimal(0), long)])?.starts_with("bad_default")
+}
+
+test "types, rules and indexes that make no sense are refused" {
+    assert refusal([table("T", [])])? == "no_fields all: T needs at least one field."
+    assert refusal([table("T", [field("a", .Decimal(29))])])?.starts_with("bad_places")
+    assert refusal([table("T", [field("a", .Reference([]))])])?.starts_with("no_targets")
+    assert refusal([table("T", [field("a", .Reference(["Warehouse", "Warehouse"]))])])?
+        == "target_twice all: T.a points to Warehouse twice."
+    assert refusal([table("T", [field("a", .Choices([]))])])?.starts_with("no_choices")
+    assert refusal([table("T", [field("a", .Choices(["x", "x"]))])])?.starts_with("choice_taken")
+    assert refusal([.CreateType { name: "E", choices: ["a\nb"] }])?.starts_with("bad_choice")
+    assert refusal([.AddUnique { table: "Shipment", unique: unique(["cost", "cost"]) }])? == "field_twice all: cost is listed twice."
+    assert refusal([.AddUnique { table: "Shipment", unique: unique([]) }])?.starts_with("no_fields")
+    assert refusal([.AddUnique { table: "Warehouse", unique: unique(["notes"]) }])?.starts_with("not_comparable")
+    assert refusal([.CreateIndex { table: "Warehouse", index: index(["name", "notes"]) }])?.starts_with("not_comparable")
+    assert refusal([.AddUnique { table: "Shipment", unique: unique(["number"]) }])? == "rule_twice all: Shipment already has the same rule: unique (number)."
+    // The order doesn't change what a unique rule means, but it does change an index.
+    assert refusal([.AddUnique { table: "Shipment", unique: unique(["number", "cost"]) }, .AddUnique { table: "Shipment", unique: unique(["cost", "number"]) }])?.starts_with("rule_twice")
+    assert refusal([.CreateIndex { table: "Shipment", index: index(["number", "cost"]) }, .CreateIndex { table: "Shipment", index: index(["cost", "number"]) }])? == "allowed"
+    assert refusal([.CreateIndex { table: "Shipment", index: index(["cost"]) }])?.starts_with("index_twice")
+    assert refusal([.AddCheck { table: "Shipment", check: check("cost >= 0") }])? == "rule_twice all: Shipment already has the same rule: check (cost >= 0)."
+}
+
+test "a check can't spill out of its brackets" {
+    for text in ["", "  ", "a) , b int, check (c", "(a", "a)", "name = 'x", "a -- b", "a; drop table T", "a = $$x", "a\nb", "a = é"] {
+        let answer = refusal([.AddCheck { table: "Shipment", check: check(text) }])?
+        assert answer.starts_with("bad_check")
+    }
+    for text in ["name = ')'", "name = 'it''s; -- fine $$x é'", "(a) or (b)", "a - -1 > 0"] {
+        assert refusal([.AddCheck { table: "Shipment", check: check(text) }])? == "allowed"
+    }
+}
+
+test "something still in use can't be dropped" {
+    assert refusal([.DropTable("Warehouse")])? == "table_in_use 0: Warehouse can't be dropped, because Shipment.origin points to it."
+    // Both together is fine, in either order, and so is a table that only points at itself.
+    assert refusal([.DropTable("Warehouse"), .DropTable("Shipment")])? == "allowed"
+    assert refusal([.DropTable("Shipment"), .DropTable("Warehouse")])? == "allowed"
+    assert refusal([.DropType("Status")])? == "type_in_use 0: Status can't be dropped, because Shipment.status uses it."
+    assert refusal([.DropTable("Shipment"), .DropType("Status")])? == "allowed"
+    assert refusal([drop("origin")])? == "field_in_use 0: Shipment.origin is still used by from origin to destination. Drop that first. One request can do both."
+    assert refusal([drop("number")])?.contains("unique (number)")
+    assert refusal([drop("cost")])?.contains("index on Shipment (cost)")
+    assert refusal([.DropIndex(.On { table: "Shipment", fields: [NewIndexField { name: "cost" }] }), drop("cost")])?.contains("check (cost >= 0)")
+    assert refusal([.RenameField { table: "Shipment", field: "cost", to: "price" }])?.contains("check (cost >= 0)")
+    assert refusal([.DropRule { table: "Shipment", rule: .Check("cost >= 0") }, .RenameField { table: "Shipment", field: "cost", to: "price" },
+        .AddCheck { table: "Shipment", check: check("price >= 0") }])? == "allowed"
+    assert refusal([.DropField { table: "Warehouse", field: "name" }])?.starts_with("field_in_use")
+    assert refusal([.DropChoice { of: .Named("Status"), choice: "open" }])?
+        == "choice_in_use 0: 'open' can't be dropped from Status, because it's the default for Shipment.status. Change that first."
+    assert refusal([.DropChoice { of: .Named("Status"), choice: "sent" }])? == "allowed"
+    assert refusal([.AddChoice { of: .On { table: "Shipment", field: "status" }, choice: "lost" }])?.starts_with("choices_are_shared")
+}
+
+test "a type can only change to one that its values could fit" {
+    assert refusal([to("number", .Decimal(2))])? == "allowed"
+    assert refusal([to("number", .Text)])?.starts_with("cannot_convert")
+    assert refusal([to("cost", .Float)])?.starts_with("cannot_convert")
+    assert refusal([to("number", .Decimal(2)), to("number", .Float)])?.starts_with("converted_twice")
+    assert refusal([to("origin", .Reference(["Shipment"]))])? == "allowed"
+    // The default has to fit the new type too.
+    assert refusal([to("size", .Choices(["large", "tiny"]))])?.starts_with("choice_in_use")
+    assert refusal([to("size", .Choices(["tiny", "large"]))])? == "unknown_choice 0: 'small' isn't one of the choices for Shipment.size."
+    assert refusal([to("size", .Choices(["large", "small"]))])? == "allowed"
+}
+
+test "numbers run out instead of starting again" {
+    let s = shop()?
+    s.next_number = std.u32.MAX - 1
+    let full = apply(s, [.AddUnique { table: "Shipment", unique: unique(["cost"]) }], 0)?.schema
+    let more = try apply(full, [.AddUnique { table: "Shipment", unique: unique(["status"]) }], 0)
+    assert code_of(more) == "numbers_ran_out"
+    let t = shop()?
+    t.tables[0].next_slot = MAX_SLOTS.to_u16()
+    let field_more = try apply(t, [.AddField { table: "Warehouse", field: optional("x", .Int) }], 0)
+    assert code_of(field_more) == "slots_ran_out"
+    let u = shop()?
+    u.enums[0].next_choice = std.u16.MAX
+    let choice_more = try apply(u, [.AddChoice { of: .Named("Status"), choice: "x" }], 0)
+    assert code_of(choice_more) == "numbers_ran_out"
+}

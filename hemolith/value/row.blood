@@ -443,7 +443,16 @@ priv fn own_text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
 
 /// The slow check: refuses any row [[push_row]] wouldn't have written, byte for byte. `types` is the
 /// table's slots. A row can have fewer, but not more.
-pub fn Row.check(r: Row, types: [Option<FieldType>]) fails { Error } {
+///
+/// This is for a row whose version is the table's own. Use [[Row.check_old]] for an earlier one.
+pub fn Row.check(r: Row, types: [Option<FieldType>]) fails { Error } { check_row(r, types, false)? }
+
+/// [[Row.check]] for a row that was written for an earlier version of the table. It can still have a
+/// value in a slot whose field has been removed since. Nothing says what type that was, so this
+/// can't tell whether those bytes are damaged.
+pub fn Row.check_old(r: Row, types: [Option<FieldType>]) fails { Error } { check_row(r, types, true)? }
+
+priv fn check_row(r: Row, types: [Option<FieldType>], old: bool) fails { Error } {
     if r.slots > types.len() { fail bad(.Damaged) }
     let missing: u64 = 0
     let before: u64 = 0
@@ -455,8 +464,12 @@ pub fn Row.check(r: Row, types: [Option<FieldType>]) fails { Error } {
             missing += 1
             if end != before { fail bad_at(.Damaged, slot) }
         } else {
-            let .Some(known) = types[slot] else { fail bad_at(.Damaged, slot) }
             if end - before > MAX_VALUE_BYTES { fail bad_at(.Damaged, slot) }
+            let .Some(known) = types[slot] else {
+                if !old { fail bad_at(.Damaged, slot) }
+                before = end
+                continue
+            }
             if !(r.value(slot, known) is .Here(_)) { fail bad_at(.Damaged, slot) }
             if known is .Json && r.text(slot) is .Here(b) { check_json(b)? }
         }

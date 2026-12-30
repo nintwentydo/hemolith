@@ -322,3 +322,16 @@ test "reading a field doesn't allocate" {
     if Row.open(wide) is .Some(row) { let _ = row.value(0, .Text) }
     assert std.perf.heap_allocs() > before
 }
+
+test "a row from before a field was removed isn't damaged" {
+    let bytes: Vec<u8> = []
+    push_row(mut bytes, 1, [.Some(.Int), .Some(.Text)], [.Int(5), .Text("hi")])?
+    let .Some(row) = Row.open(bytes) else { assert false; return }
+    let now: [Option<FieldType>; 2] = [.None, .Some(.Text)]
+    row.check_old(now)?
+    // A row for the table's own version can't have anything there.
+    assert (try row.check(now)).is_err()
+    // The field that's left still has to make sense.
+    let wrong: [Option<FieldType>; 2] = [.None, .Some(.Bool)]
+    assert (try row.check_old(wrong)).is_err()
+}

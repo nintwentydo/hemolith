@@ -1,0 +1,166 @@
+namespace hemolith.schema
+
+/// Why this package refused something.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    /// Which change in the list it was, counting from 0. `.None` if the list only goes wrong as a
+    /// whole, such as when a table is dropped and something else still points to it.
+    pub change: Option<u64>,
+    /// The table or enum type it's about, or empty.
+    pub owner: str,
+    /// The name that's wrong, or empty.
+    pub name: str,
+    /// What it clashes with or what's in the way, or empty.
+    pub other: str,
+    /// What the writer probably meant.
+    pub suggestion: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    // Names.
+    BadName, LongName, ReservedName,
+    UnknownTable, UnknownField, UnknownType, UnknownChoice, UnknownRule, UnknownIndex,
+    TableTaken, FieldTaken, InverseTaken, RuleTaken, IndexTaken, ChoiceTaken,
+    // Fields.
+    NoFields, NotReference, NullNeedsOptional, BadPlaces, NoTargets, TargetTwice, CannotConvert, ConvertedTwice,
+    BadDefault(hemolith.value.Error.Kind), DefaultNotAllowed, NowNeedsTimestamp,
+    // Enum types.
+    NoChoices, BadChoice, ChoicesAreShared,
+    // Rules, indexes and ends.
+    FieldTwice, NotComparable, RuleTwice, IndexTwice, BadCheck,
+    SameEnds, EndNotReference, EndOptional, EndsDiffer, OneEndUnique,
+    // Things in the way.
+    TableInUse, TypeInUse, FieldInUse, ChoiceInUse,
+    NumbersRanOut, SlotsRanOut,
+    /// Only from reading or printing a value.
+    BadValue(hemolith.value.Error.Kind),
+    /// Only from [[load]]: something a schema can't be, which no list of changes could make.
+    Impossible,
+}
+
+/// A short code that never changes, for programs to act on.
+pub fn Error.code(e: Error) -> str {
+    match e.kind {
+        .BadName => "bad_name",
+        .LongName => "long_name",
+        .ReservedName => "reserved_name",
+        .UnknownTable => "unknown_table",
+        .UnknownField => "unknown_field",
+        .UnknownType => "unknown_type",
+        .UnknownChoice => "unknown_choice",
+        .UnknownRule => "unknown_rule",
+        .UnknownIndex => "unknown_index",
+        .TableTaken => "table_taken",
+        .FieldTaken => "field_taken",
+        .InverseTaken => "inverse_taken",
+        .RuleTaken => "rule_taken",
+        .IndexTaken => "index_taken",
+        .ChoiceTaken => "choice_taken",
+        .NoFields => "no_fields",
+        .NotReference => "not_reference",
+        .NullNeedsOptional => "null_needs_optional",
+        .BadPlaces => "bad_places",
+        .NoTargets => "no_targets",
+        .TargetTwice => "target_twice",
+        .CannotConvert => "cannot_convert",
+        .ConvertedTwice => "converted_twice",
+        .BadDefault(_) => "bad_default",
+        .DefaultNotAllowed => "default_not_allowed",
+        .NowNeedsTimestamp => "now_needs_timestamp",
+        .NoChoices => "no_choices",
+        .BadChoice => "bad_choice",
+        .ChoicesAreShared => "choices_are_shared",
+        .FieldTwice => "field_twice",
+        .NotComparable => "not_comparable",
+        .RuleTwice => "rule_twice",
+        .IndexTwice => "index_twice",
+        .BadCheck => "bad_check",
+        .SameEnds => "same_ends",
+        .EndNotReference => "end_not_reference",
+        .EndOptional => "end_optional",
+        .EndsDiffer => "ends_differ",
+        .OneEndUnique => "one_end_unique",
+        .TableInUse => "table_in_use",
+        .TypeInUse => "type_in_use",
+        .FieldInUse => "field_in_use",
+        .ChoiceInUse => "choice_in_use",
+        .NumbersRanOut => "numbers_ran_out",
+        .SlotsRanOut => "slots_ran_out",
+        .BadValue(_) => "bad_value",
+        .Impossible => "impossible",
+    }
+}
+
+/// What went wrong, in words a person can use. The wording can change. The code can't.
+pub fn Error.message(e: Error) -> str {
+    let Error { owner, name, other, .. } = e
+    let main: str = match e.kind {
+        .BadName => "A name is letters, digits and _, and doesn't start with a digit. \"$name\" isn't.",
+        .LongName => "A name can have at most $MAX_NAME_BYTES characters, and \"$name\" is longer.",
+        .ReservedName => "The query language uses the word $name, so nothing can be called that.",
+        .UnknownTable => "There's no table called $name.",
+        .UnknownField => "$owner has no field called $name.",
+        .UnknownType => "There's no enum type called $name. If the same request creates it, create it first.",
+        .UnknownChoice => "'$name' isn't one of the choices for $owner.",
+        .UnknownRule => "$owner has no rule like that: $name.",
+        .UnknownIndex => "There's no index like that: $name.",
+        .TableTaken => "There's already a table or enum type called $name.",
+        .FieldTaken => "$owner already has a field called $name.",
+        .InverseTaken => "$other can't be called $name from $owner, because $owner already has that name.",
+        .RuleTaken => "$owner already has a rule called $name.",
+        .IndexTaken => "There's already an index called $name.",
+        .ChoiceTaken => "'$name' is already one of the choices for $owner.",
+        .NoFields => "$owner needs at least one field.",
+        .NotReference => "$owner.$name isn't a reference, so it can't have an inverse or a delete rule.",
+        .NullNeedsOptional => "Deleting a row can only clear $owner.$name if the field is optional.",
+        .BadPlaces => "$owner.$name can have 0 to 28 decimal places.",
+        .NoTargets => "$owner.$name has to name the table it points to.",
+        .TargetTwice => "$owner.$name points to $other twice.",
+        .CannotConvert => "The values in $owner.$name can't all become the new type. Add a new field, copy them across, then drop the old one.",
+        .ConvertedTwice => "$owner.$name can't change type more than once in one request, or in the request that adds it.",
+        .BadDefault(why) => "The default for $owner.$name doesn't fit. ${why_not(why)}",
+        .DefaultNotAllowed => "$owner.$name can't have a default. Leave the default out.",
+        .NowNeedsTimestamp => "Only a timestamp can start as now(), and $owner.$name isn't one.",
+        .NoChoices => "$owner needs at least one choice.",
+        .BadChoice => "A choice can have at most $MAX_CHOICE_BYTES bytes and no control characters, such as a new line.",
+        .ChoicesAreShared => "$owner.$name uses the enum type $other, which other fields can use too. Change the type.",
+        .FieldTwice => "$name is listed twice.",
+        .NotComparable => "$owner.$name is JSON, which can't be in a unique rule or an index.",
+        .RuleTwice => "$owner already has the same rule: $name.",
+        .IndexTwice => "$owner already has the same index: $name.",
+        .BadCheck => "A check needs a condition with its quotes and brackets closed, and no comment, semicolon or parameter in it.",
+        .SameEnds => "The two ends of $owner have to be different fields, and both are $name.",
+        .EndNotReference => "$owner.$name can't be an end, because it isn't a reference.",
+        .EndOptional => "$owner.$name can't be an end, because it's optional.",
+        .EndsDiffer => "A link between $name and $other goes both ways, so both have to point to the same tables.",
+        .OneEndUnique => "$owner goes both ways, so $name could be at either end. A unique rule on $owner needs both ends or neither.",
+        .TableInUse => "$name can't be dropped, because $other points to it.",
+        .TypeInUse => "$name can't be dropped, because $other uses it.",
+        .FieldInUse => "$owner.$name is still used by $other. Drop that first. One request can do both.",
+        .ChoiceInUse => "'$name' can't be dropped from $owner, because it's $other. Change that first.",
+        .NumbersRanOut => "This database has used every number it can give to a table, an index or an enum type.",
+        .SlotsRanOut => "$owner can't have any more fields. It has had $MAX_SLOTS, counting ones that were dropped.",
+        .BadValue(why) => why_not(why),
+        .Impossible => "This isn't something a schema can hold: $name.",
+    }
+    match e.suggestion {
+        .Some(meant) => "$main Did you mean $meant?",
+        .None => main,
+    }
+}
+
+priv fn why_not(kind: hemolith.value.Error.Kind) -> str { hemolith.value.Error { kind, at: 0 }.message() }
+
+priv fn about(kind: Error.Kind, owner: str, name: str) -> Error {
+    Error { kind, change: .None, owner: owner.clone(), name: name.clone(), other: "", suggestion: .None }
+}
+
+priv fn clash(kind: Error.Kind, owner: str, name: str, other: str) -> Error {
+    Error { kind, change: .None, owner: owner.clone(), name: name.clone(), other: other.clone(), suggestion: .None }
+}
+
+priv fn unknown(kind: Error.Kind, owner: str, name: str, names: Vec<str>) -> Error {
+    Error { kind, change: .None, owner: owner.clone(), name: name.clone(), other: "", suggestion: nearest(name, names) }
+}

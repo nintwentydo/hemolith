@@ -1,2 +1,280 @@
 /// What a database declares: tables, fields, references, unique rules, indexes and checks.
+///
+/// A [[Schema]] is always valid. [[Schema.new]], [[apply]] and [[load]] are the only ways to get
+/// one, and the last two refuse anything that breaks a rule. Nothing here reads or changes a row.
+/// [[apply]] says what each change needs doing to the rows, and leaves that to its caller.
+///
+/// | File | What it has |
+/// | --- | --- |
+/// | `schema.blood` | the types, and finding things in a schema |
+/// | `change.blood` | the changes, and what each one means for rows already saved |
+/// | `apply.blood` | making a list of changes, all or nothing |
+/// | `rules.blood` | every rule a finished schema has to keep |
+/// | `names.blood` | what a name can be, and "did you mean" |
+/// | `conditions.blood` | what we can tell about a check from its text |
+/// | `saved.blood` | the schema as bytes |
+/// | `print.blood` | the schema as commands |
+/// | `choices.blood` | reading and printing values that need names from the schema |
+/// | `error.blood` | every way this package refuses, each with a short code |
+///
+/// **Numbers.** Things are known by number, so renaming one never touches a row. A number is never
+/// used again, even after what it stood for has gone. That's what stops the bytes of a removed
+/// field from coming back as a new field, or an old tree from being read as a new one.
 namespace hemolith.schema
+
+/// The most slots a table can use up over its life, counting fields that have been removed.
+pub const MAX_SLOTS: u64 = hemolith.value.MAX_SLOTS
+
+/// Everything one database declares.
+pub struct Schema {
+    /// In order of their numbers.
+    priv tables: Vec<Table>,
+    /// In order of their numbers.
+    priv enums: Vec<EnumType>,
+    /// The next number for a table or an index.
+    priv next_number: u32,
+    priv next_enum: u32,
+}
+
+/// One table. Its number also names the tree that holds its rows.
+pub struct Table {
+    /// Never 0. Tables and indexes share one run of numbers, so no two trees have the same one.
+    pub number: u32,
+    pub name: str,
+    /// Goes up whenever the layout of a row changes. A row says which version it was written for.
+    pub version: u32,
+    /// In the order they were declared. That isn't always the order of their slots.
+    pub fields: Vec<Field>,
+    /// The slot the next field gets, which is also how many slots a new row has.
+    pub next_slot: u16,
+    pub ends: Option<Ends>,
+    pub uniques: Vec<Unique>,
+    pub checks: Vec<Check>,
+    pub indexes: Vec<Index>,
+    /// The slot of the field that messages call a row by, as in "Warehouse Sydney".
+    pub named_by: Option<u16>,
+}
+
+pub struct Field {
+    /// Where the field is in a row. Never used by another field of this table, even once this one
+    /// has gone.
+    pub slot: u16,
+    pub name: str,
+    pub kind: hemolith.value.FieldType,
+    pub optional: bool,
+    /// What a new row gets if the write doesn't say.
+    pub default: Option<Default>,
+    /// What a row has if it was saved before the field was added. It stays the same when the default
+    /// changes later, because those rows were already saved. Missing if there's nothing to show.
+    pub before: hemolith.value.Value,
+    /// Only for a reference: the number of the index that finds the rows pointing at a row.
+    pub index: Option<u32>,
+    /// `Restrict` for anything that isn't a reference.
+    pub on_delete: OnDelete,
+    /// Only for a reference: what the tables it points to call the way back.
+    pub inverse: Option<str>,
+}
+
+/// What a new row gets in a field that the write left out.
+pub enum Default {
+    /// The moment of the write. Only for a timestamp.
+    Now,
+    /// Already in the field's type, and never missing.
+    Value(hemolith.value.Value),
+}
+
+/// What happens to a row when the row it refers to is deleted.
+@derive(Copy, Eq, Show)
+pub enum OnDelete {
+    /// Refuse the delete. This is the rule if the field doesn't name one.
+    Restrict,
+    /// `cascade`: delete this row too.
+    Cascade,
+    /// `set null`: clear the field, which has to be optional.
+    SetNull,
+}
+
+/// The slots of the two references that make a table a link.
+@derive(Copy, Eq, Show)
+pub enum Ends {
+    /// `from start to end`: one way.
+    From { start: u16, end: u16 },
+    /// `between a and b`: both ways, saved once.
+    Between { a: u16, b: u16 },
+}
+
+/// No two rows can have the same values in all of these fields. A row with one of them missing
+/// never clashes. See [[Table.either_way]] for links that go both ways.
+@derive(Eq, Show)
+pub struct Unique {
+    pub number: u32,
+    pub name: Option<str>,
+    pub fields: Vec<u16>,
+}
+
+/// A condition on one row, which only a definite "false" fails.
+@derive(Eq, Show)
+pub struct Check {
+    pub name: Option<str>,
+    /// The condition as it was written, without the brackets around it.
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct Index {
+    pub number: u32,
+    pub name: Option<str>,
+    pub fields: Vec<IndexField>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct IndexField { pub slot: u16, pub descending: bool }
+
+/// A fixed set of choices.
+@derive(Eq, Show)
+pub struct EnumType {
+    pub number: u32,
+    /// Set by `create type`. Without one, it was written on a field and belongs to that field alone.
+    pub name: Option<str>,
+    /// In order of their numbers, which is the order they sort in.
+    pub choices: Vec<Choice>,
+    pub next_choice: u16,
+}
+
+@derive(Eq, Show)
+pub struct Choice { pub number: u16, pub text: str }
+
+/// A reference field, and the table it's on.
+@derive(Copy, Eq, Show)
+pub struct Link { pub table: u32, pub slot: u16 }
+
+/// The schema of an empty database.
+pub fn Schema.new() -> Schema { Schema { tables: [], enums: [], next_number: 1, next_enum: 1 } }
+
+/// Every table, in the order they were created.
+pub fn Schema.tables(s: Schema) -> [Table] from { s } { s.tables }
+
+/// Every enum type, in the order they were created. That includes the ones without a name.
+pub fn Schema.enums(s: Schema) -> [EnumType] from { s } { s.enums }
+
+pub fn Schema.table(s: Schema, number: u32) -> Option<view Table> from { s } { s.tables.get_view(table_at(s, number)) }
+
+pub fn Schema.table_named(s: Schema, name: str) -> Option<view Table> from { s } {
+    s.tables.get_view(table_named_at(s, name))
+}
+
+pub fn Schema.enum_type(s: Schema, number: u32) -> Option<view EnumType> from { s } { s.enums.get_view(enum_at(s, number)) }
+
+pub fn Schema.enum_named(s: Schema, name: str) -> Option<view EnumType> from { s } {
+    s.enums.get_view(enum_named_at(s, name))
+}
+
+/// Every reference that could point at a row of this table, whichever table it's on.
+pub fn Schema.links_to(s: Schema, table: u32) -> Vec<Link> {
+    let links: Vec<Link> = []
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() {
+            if points_at(s.tables[i].fields[j].kind, table) {
+                links.push(Link { table: s.tables[i].number, slot: s.tables[i].fields[j].slot })
+            }
+        }
+    }
+    links
+}
+
+/// The reference that a table calls `name` from the other side.
+pub fn Schema.inverse(s: Schema, table: u32, name: str) -> Option<Link> {
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() {
+            if s.tables[i].fields[j].inverse is .Some(own) {
+                if own == name && points_at(s.tables[i].fields[j].kind, table) {
+                    return .Some(Link { table: s.tables[i].number, slot: s.tables[i].fields[j].slot })
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Table.field(t: Table, slot: u16) -> Option<view Field> from { t } { t.fields.get_view(slot_at(t, slot)) }
+
+pub fn Table.field_named(t: Table, name: str) -> Option<view Field> from { t } { t.fields.get_view(field_named_at(t, name)) }
+
+/// The type in each slot of a row, the way `value.push_row` wants them. A slot whose field has been
+/// removed has no type, and is written as missing.
+pub fn Table.slots(t: Table) -> Vec<Option<hemolith.value.FieldType>> {
+    let types: Vec<Option<hemolith.value.FieldType>> = Vec.with_capacity(t.next_slot.to_u64())
+    for _ in 0..t.next_slot.to_u64() { types.push(.None) }
+    for i in 0..t.fields.len() { types[t.fields[i].slot.to_u64()] = .Some(t.fields[i].kind.clone()) }
+    types
+}
+
+/// Whether a unique rule has to treat two rows as the same pair whichever way round they are.
+///
+/// If so, **sort these two before making the key**. They're positions in the rule's own list of
+/// fields, and hold the two ends of a link that goes both ways. Sort them by their key bytes, so
+/// Ana and Ben make the same key as Ben and Ana.
+pub fn Table.either_way(t: Table, unique: Unique) -> Option<(u64, u64)> {
+    let .Some(.Between { a, b }) = t.ends else { return .None }
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for i in 0..unique.fields.len() {
+        if unique.fields[i] == a { first = .Some(i) }
+        if unique.fields[i] == b { second = .Some(i) }
+    }
+    if first is .Some(x) {
+        if second is .Some(y) { return .Some((x, y)) }
+    }
+    .None
+}
+
+// The `_at` functions give a position, or one past the end if there's no such thing.
+
+priv fn table_at(s: Schema, number: u32) -> u64 {
+    let low: u64 = 0
+    let high = s.tables.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if s.tables[middle].number < number { low = middle + 1 } else { high = middle }
+    }
+    if low < s.tables.len() && s.tables[low].number == number { low } else { s.tables.len() }
+}
+
+priv fn table_named_at(s: Schema, name: str) -> u64 {
+    for i in 0..s.tables.len() { if s.tables[i].name == name { return i } }
+    s.tables.len()
+}
+
+priv fn enum_at(s: Schema, number: u32) -> u64 {
+    let low: u64 = 0
+    let high = s.enums.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if s.enums[middle].number < number { low = middle + 1 } else { high = middle }
+    }
+    if low < s.enums.len() && s.enums[low].number == number { low } else { s.enums.len() }
+}
+
+priv fn enum_named_at(s: Schema, name: str) -> u64 {
+    for i in 0..s.enums.len() {
+        if s.enums[i].name is .Some(own) { if own == name { return i } }
+    }
+    s.enums.len()
+}
+
+priv fn slot_at(t: Table, slot: u16) -> u64 {
+    for i in 0..t.fields.len() { if t.fields[i].slot == slot { return i } }
+    t.fields.len()
+}
+
+priv fn field_named_at(t: Table, name: str) -> u64 {
+    for i in 0..t.fields.len() { if t.fields[i].name == name { return i } }
+    t.fields.len()
+}
+
+priv fn points_at(kind: hemolith.value.FieldType, table: u32) -> bool {
+    match kind {
+        .Reference(targets) => targets.contains(table),
+        _ => false,
+    }
+}
