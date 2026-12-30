@@ -130,8 +130,16 @@ priv fn Picker.new_field(mut p: Picker, s: Schema) -> NewField {
     }
 }
 
-priv fn new_ends(a: str, b: str, both_ways: bool) -> NewEnds {
-    if both_ways { .Between { a: a.clone(), b: b.clone() } } else { .From { start: a.clone(), end: b.clone() } }
+priv fn Picker.new_ends(mut p: Picker, a: str, b: str) -> NewEnds {
+    if p.pick(2) == 0 { return .From { start: a.clone(), end: b.clone() } }
+    .Between { a: a.clone(), b: b.clone(), inverse: if p.pick(2) == 0 { .Some("back_${p.pick(4)}") } else { .None } }
+}
+
+/// A table that's a link both ways, if there is one.
+priv fn Picker.two_way(mut p: Picker, s: Schema) -> Option<str> {
+    let names: Vec<str> = []
+    for i in 0..s.tables.len() { if s.tables[i].ends is .Some(.Between { .. }) { names.push(s.tables[i].name.clone()) } }
+    if names.is_empty() { .None } else { .Some(names[p.pick(names.len())].clone()) }
 }
 
 /// Gives a new table two references to the same table, and usually makes them its ends.
@@ -140,7 +148,7 @@ priv fn Picker.make_link(mut p: Picker, s: Schema, mut made: NewTable) {
     let target = if p.pick(4) == 0 { made.name.clone() } else { p.table(s) }
     made.fields.push(NewField { name: "one", kind: .Reference([target.clone()]) })
     made.fields.push(NewField { name: "two", kind: .Reference([target]) })
-    if p.pick(4) > 0 { made.ends = .Some(new_ends("one", "two", p.pick(2) == 0)) }
+    if p.pick(4) > 0 { made.ends = .Some(p.new_ends("one", "two")) }
     if p.pick(2) == 0 { made.uniques.push(NewUnique { fields: ["two", "one"] }) }
 }
 
@@ -157,7 +165,7 @@ priv fn Picker.two_links(mut p: Picker, s: Schema, table: str) -> Option<(str, s
     .Some((names[first].clone(), names[second].clone()))
 }
 
-priv const CHANGE_KINDS: u64 = 25
+priv const CHANGE_KINDS: u64 = 26
 
 /// A change of one kind. It often makes sense, and sometimes doesn't.
 priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
@@ -201,7 +209,7 @@ priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
         16 => .DropRule { table, rule: .Check("$name > 1 or $other = ')'") },
         17 => {
             let (a, b) = p.two_links(s, table) ?? (name, other)
-            .SetEnds { table, ends: if p.pick(4) == 0 { .None } else { .Some(new_ends(a, b, p.pick(2) == 0)) } }
+            .SetEnds { table, ends: if p.pick(4) == 0 { .None } else { .Some(p.new_ends(a, b)) } }
         },
         18 => .SetNamedBy { table, field: if p.pick(2) == 0 { .None } else { .Some(name) } },
         19 => .CreateIndex { table, index: NewIndex { fields: [NewIndexField { name, descending: p.pick(2) == 0 }] } },
@@ -209,6 +217,7 @@ priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
         21 => .CreateType { name: p.name(), choices: p.texts() },
         22 => if p.pick(2) == 0 { .DropType(p.enum_named(s)) } else { .RenameType { name: p.enum_named(s), to: p.name() } },
         23 => .AddChoice { of: if p.pick(2) == 0 { .Named(p.enum_named(s)) } else { .On { table, field: name } }, choice: TEXTS[p.pick(6)].clone() },
+        25 => .SetPairInverse { table: p.two_way(s) ?? table, inverse: if p.pick(3) == 0 { .None } else { .Some("back_${p.pick(4)}") } },
         _ => {
             let of: EnumName = if p.pick(2) == 0 { .Named(p.enum_named(s)) } else { .On { table, field: name } }
             let choice = TEXTS[p.pick(6)].clone()
@@ -453,6 +462,7 @@ test "rows show the same values through any changes" (seed: u64) {
     let compared: u64 = 0
     let one_way: u64 = 0
     let both_ways: u64 = 0
+    let named_pairs: u64 = 0
     let pairs: u64 = 0
     for _ in 0..60 {
         let s = Schema.new()
@@ -496,6 +506,15 @@ test "rows show the same values through any changes" (seed: u64) {
             for i in 0..s.tables.len() {
                 if s.tables[i].ends is .Some(.From { .. }) { one_way += 1 }
                 if s.tables[i].ends is .Some(.Between { .. }) { both_ways += 1 }
+                if s.tables[i].ends is .Some(.Between { a, b, inverse: .Some(own) }) {
+                    named_pairs += 1
+                    // The pair owns the name on every table it points to, and no field shares it.
+                    for j in 0..s.tables[i].fields.len() {
+                        if s.tables[i].fields[j].slot != a { continue }
+                        let .Reference(targets) = s.tables[i].fields[j].kind else { assert false; continue }
+                        for target in targets { assert s.inverse(target, own) == .Some(.Pair { table: s.tables[i].number, a, b }) }
+                    }
+                }
                 for j in 0..s.tables[i].uniques.len() { if s.tables[i].either_way(s.tables[i].uniques[j]).is_some() { pairs += 1 } }
             }
             for i in 0..rows.len() {
@@ -516,7 +535,7 @@ test "rows show the same values through any changes" (seed: u64) {
     // Every kind of change has to have worked, or this proves less than it seems to.
     for i in 0..CHANGE_KINDS { assert allowed[i] > 0 }
     assert refused > 100 && rewritten > 10 && compared > 5000
-    assert one_way > 100 && both_ways > 100 && pairs > 50
+    assert one_way > 100 && both_ways > 100 && pairs > 50 && named_pairs > 50
 }
 
 priv fn is_optional(s: Schema, table: u32, field: str) -> bool {
@@ -849,7 +868,7 @@ priv fn Model.make(mut m: Model, change: Change, at: u64) {
         },
         // None of these change what a row shows.
         .SetDefault { .. } | .SetOnDelete { .. } | .SetInverse { .. } | .AddUnique { .. } | .AddCheck { .. } | .DropRule { .. } => {},
-        .SetEnds { .. } | .SetNamedBy { .. } | .CreateIndex { .. } | .DropIndex(_) => {},
+        .SetEnds { .. } | .SetPairInverse { .. } | .SetNamedBy { .. } | .CreateIndex { .. } | .DropIndex(_) => {},
     }
 }
 

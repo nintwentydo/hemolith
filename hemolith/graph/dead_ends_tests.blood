@@ -269,6 +269,28 @@ test "a long route is ruled out from whichever end reaches only a few links" {
     }
 }
 
+test "a long route is found however its ends are pinned" {
+    // Row 50 has no links. The chain is the only way to row 140.
+    for two_way in [false, true] {
+        let source = SortedLinks.new(rings(40), two_way)
+        for steps in [17u64, 20] {
+            let first = 140 - steps
+            let wanted = briefs_of(source, .Paths { steps }, only(first), .Any)?
+            assert wanted.len() == 1 && wanted[0].end == 140
+            // An empty list here means any row.
+            let start_pins: Vec<Vec<u64>> = [[], [first], [50, first]]
+            let end_pins: Vec<Vec<u64>> = [[], [140], [50, 140]]
+            for starts in start_pins {
+                for ends in end_pins {
+                    if starts.is_empty() && ends.is_empty() { continue }
+                    let run = run_within(source, .Paths { steps }, starts, ends, PLENTY)
+                    assert run.error is .None && run.briefs == wanted
+                }
+            }
+        }
+    }
+}
+
 test "a long route is ruled out even if the quieter row has a big graph behind it" {
     // Row 1 has 60 links and is on a ring of 30. Row 9,000 has two links, and 60,000 beyond them.
     let links: Vec<Link> = []

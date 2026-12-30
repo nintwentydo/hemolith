@@ -7,7 +7,8 @@ namespace hemolith.query
 /// for lists of things. An id only means something in the request it came from.
 ///
 /// `==` compares what two requests mean and ignores where things were in the text. `(a and b) and c`
-/// equals `a and b and c`, and `COUNT(x)` equals `count(x)`.
+/// equals `a and b and c`, and `COUNT(x)` equals `count(x)`. In a `select` without `as`, those are
+/// also headings, so there they have to be written the same.
 pub struct Request {
     pub statements: Vec<Statement>,
     priv exprs: Vec<Expr>,
@@ -129,7 +130,12 @@ pub struct Select {
 
 /// [[Request.heading]] says what the column is called.
 @derive(Eq)
-pub struct Column { pub value: ExprId, pub alias: Option<Name> }
+pub struct Column {
+    pub value: ExprId,
+    pub alias: Option<Name>,
+    /// The column as it was written, if that's its heading.
+    priv text: Option<str>,
+}
 
 @derive(Eq)
 pub struct Assignment { pub field: Name, pub value: ExprId }
@@ -158,7 +164,8 @@ pub struct Rows {
     pub filter: Option<ExprId>,
 }
 
-/// [[Rows]] in an order, and perhaps only some of them.
+/// [[Rows]] in an order, and perhaps only some of them. It's boxed in an [[Expr]], because it's three
+/// times the size of anything else there and few expressions have one.
 @derive(Eq)
 pub struct SortedRows {
     pub rows: Rows,
@@ -193,14 +200,14 @@ pub enum Expr {
     /// `count(* from ...)`. `count(inspections where ...)` is the same thing. `distinct` counts
     /// each row once, and always comes with a filter, because `count(distinct inspections)` could
     /// also be a [[Expr.Total]].
-    CountRows { distinct: bool, from: SortedRows },
+    CountRows { distinct: bool, from: Box<SortedRows> },
     /// A total of one value per row, over `from` or else over the group or the whole answer.
     ///
     /// `count(inspections)` is one of these, with a field as its value. It means "how many aren't
     /// missing" for an ordinary field and "how many rows" for a small table, and only the database
     /// knows which one `inspections` is.
-    Total { of: TotalKind, repeats: Repeats, value: ExprId, from: Option<SortedRows> },
-    List { distinct: bool, values: ExprList, from: SortedRows },
+    Total { of: TotalKind, repeats: Repeats, value: ExprId, from: Option<Box<SortedRows>> },
+    List { distinct: bool, values: ExprList, from: Box<SortedRows> },
 }
 
 @derive(Copy, Eq)
@@ -339,8 +346,9 @@ pub enum Rule {
 pub enum Ends {
     /// `from a to b`: one way.
     From { start: Name, end: Name },
-    /// `between a and b`: both ways.
-    Between { a: Name, b: Name },
+    /// `between a and b inverse friends`: both ways. The inverse is what the table at both ends calls
+    /// the rows at the other end, so it belongs to the pair and not to `a` or `b`.
+    Between { a: Name, b: Name, inverse: Option<Name> },
 }
 
 /// One field of an index, and which way it runs. Leaving `asc` out means the same as writing it.
@@ -394,7 +402,12 @@ pub enum Change {
     /// `drop check (condition)`, for a rule with no name.
     DropCheck(ExprId),
     AddEnds(Ends),
+    /// This never has an inverse in it. Dropping the ends drops their name too.
     DropEnds(Ends),
+    /// `set inverse friends`: a new name for the pair in `between a and b`.
+    SetPairInverse(Name),
+    /// `drop inverse`.
+    DropPairInverse,
     AddNamedBy(Name),
     DropNamedBy(Name),
 }

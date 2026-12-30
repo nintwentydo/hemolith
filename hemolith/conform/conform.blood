@@ -107,6 +107,8 @@ priv fn carry_out(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.S
     let c = std.json.Cursor.new(line)
     if member(c, "open")? is .Some(database) {
         open(mut store, database, mut request)?
+        // What's known is about the old one.
+        known = hemolith.run.Structure.unknown()
         return std.bytes.Bytes.from_vec(b"{\"ok\":true}".to_vec())
     }
     if member(c, "ask")? is .Some(text) {

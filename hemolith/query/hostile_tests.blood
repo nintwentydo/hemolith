@@ -4,7 +4,6 @@ namespace hemolith.query
 // the text should take about sixteen times as long. Work that grows with the square takes 256 times.
 // The limit is far from both, because a busy machine or a full cache can easily double a time.
 
-priv const SHORTER: u64 = MAX_TEXT_BYTES / 16
 priv const MOST_TIMES: u64 = 64
 priv const MOST_NANOS: u64 = 1_000_000_000
 
@@ -29,6 +28,16 @@ priv fn numbered(start: str, unit: str, between: str, end: str, bytes: u64) -> s
     }
     out.push_str(end)
     out.to_str() ?? ""
+}
+
+/// How long a request like this one can be before it goes over a limit, in bytes.
+priv fn longest(sample: str) -> u64 {
+    let report = Report { problem: .None }
+    match try read_tokens(sample, ANY_REQUEST, mut report) {
+        // A few are left over for the start and the end, which don't repeat.
+        .Ok(tokens) => std.num.min(MAX_TEXT_BYTES, sample.len() * (MAX_TOKENS - 500) / tokens.len()),
+        .Err(_) => MAX_TEXT_BYTES,
+    }
 }
 
 /// The least time of a few that parsing takes, and printing too if it's accepted.
@@ -119,7 +128,7 @@ test "hostile: one thing over and over" {
         ("select ", "a", " from T", "bad_name"),
         ("select a from T where a ", "b ", "", "expected"),
         ("select json '[", "[],", "[]]' from T", "ok"),
-        ("select bytes '\\x", "00", "' from T", "ok"),
+        ("select bytes '", "00", "' from T", "ok"),
         ("select a from ", "[", "", "unexpected_character"),
         ("", "drop index on T (a);", "", "ok"),
         ("alter table T ", "drop check (a), ", "drop check (a)", "ok"),
@@ -134,7 +143,8 @@ test "hostile: one thing over and over" {
     ]
     for i in 0..cases.len() {
         let (start, unit, end, want) = cases[i]
-        grows_evenly("$start$unit", filled(start, unit, end, SHORTER), filled(start, unit, end, MAX_TEXT_BYTES), want)
+        let most = longest(filled(start, unit, end, MAX_TEXT_BYTES / 16))
+        grows_evenly("$start$unit", filled(start, unit, end, most / 16), filled(start, unit, end, most), want)
     }
 }
 
@@ -164,6 +174,7 @@ test "hostile: thousands of different things" {
     ]
     for i in 0..cases.len() {
         let (start, unit, between, end, want) = cases[i]
-        grows_evenly("$start$unit", numbered(start, unit, between, end, SHORTER), numbered(start, unit, between, end, MAX_TEXT_BYTES), want)
+        let most = longest(numbered(start, unit, between, end, MAX_TEXT_BYTES / 16))
+        grows_evenly("$start$unit", numbered(start, unit, between, end, most / 16), numbered(start, unit, between, end, most), want)
     }
 }

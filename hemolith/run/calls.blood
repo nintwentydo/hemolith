@@ -38,12 +38,12 @@ priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Foun
             add_total(mut c, at, .CountRows, false, NOTHING, .Int, .Int)
         },
         .CountRows { distinct, from } => {
-            let table = small_source(mut c, q, from.rows.path)?
-            small(mut c, q, at, SmallAsk { work: .CountRows, distinct, values: [] }, move table, from.rows.alias, from.rows.filter, .Some(from))?
+            let table = small_source(mut c, q, from.view().rows.path)?
+            small(mut c, q, at, SmallAsk { work: .CountRows, distinct, values: [] }, move table, from.view().rows.alias, from.view().rows.filter, .Some(from.view()))?
         },
         .List { distinct, values, from } => {
-            let table = small_source(mut c, q, from.rows.path)?
-            small(mut c, q, at, SmallAsk { work: .List, distinct, values: q.request.list(values) }, move table, from.rows.alias, from.rows.filter, .Some(from))?
+            let table = small_source(mut c, q, from.view().rows.path)?
+            small(mut c, q, at, SmallAsk { work: .List, distinct, values: q.request.list(values) }, move table, from.view().rows.alias, from.view().rows.filter, .Some(from.view()))?
         },
         .Total { of, repeats, value, from } => {
             if repeats is .All && of is .Count | .Min | .Max { fail refuse(mut c, .Unsupported, at, "${total_word(of)} doesn't take all. Leave it out.") }
@@ -52,8 +52,8 @@ priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Foun
                 fail refuse(mut c, .DistinctTotal, at, "${total_word(of)}(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or use ${total_word(of)}(all ...) if you want repeats.")
             }
             if from is .Some(sorted) {
-                let table = small_source(mut c, q, sorted.rows.path)?
-                return small(mut c, q, at, SmallAsk { work: .Total { of, repeats }, distinct: repeats is .Distinct, values: [value] }, move table, sorted.rows.alias, sorted.rows.filter, .Some(sorted))?
+                let table = small_source(mut c, q, sorted.view().rows.path)?
+                return small(mut c, q, at, SmallAsk { work: .Total { of, repeats }, distinct: repeats is .Distinct, values: [value] }, move table, sorted.view().rows.alias, sorted.view().rows.filter, .Some(sorted.view()))?
             }
             total(mut c, q, at, of, repeats, value)?
         },
