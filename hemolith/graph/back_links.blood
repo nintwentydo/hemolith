@@ -1,0 +1,179 @@
+/// The links that lead back from each row a search met, towards where it started.
+namespace hemolith.graph
+
+/// One link back. `free` links cost nothing, so they join rows at the same distance.
+@derive(Copy)
+priv struct Back {
+    priv link: u64,
+    /// The row the link leads back to, with `FLAG` added if the link needs a check for being
+    /// used already.
+    priv toward: u32,
+    /// The next link back from the same row, or `NONE`.
+    priv next: u32,
+}
+
+/// Rows and their links back. A row can appear more than once, in different roles, so these are
+/// called nodes. A node's number is its index in `rows`.
+priv struct Nodes {
+    priv rows: Vec<u64>,
+    /// The first link back from each node, or `NONE`, with `FLAG` added once they're in order.
+    priv heads: Vec<u32>,
+    priv backs: Vec<Back>,
+    /// Only used to find the way from a row back to itself in a two-way table.
+    priv firsts: Vec<Firsts>,
+}
+
+priv const NONE: u32 = 0x7FFF_FFFF
+priv const FLAG: u32 = 0x8000_0000
+
+/// Up to two different first links of cheapest routes from the anchor to a row. Two are enough
+/// to tell whether a route can start with something other than a given link.
+@derive(Copy)
+priv struct Firsts {
+    priv a: u64,
+    priv b: u64,
+    priv count: u32,
+    /// Whether the search has followed this row's links.
+    priv followed: bool,
+}
+
+priv const NO_FIRSTS: Firsts = Firsts { a: 0, b: 0, count: 0, followed: false }
+
+priv fn new_nodes() -> Nodes {
+    Nodes { rows: [], heads: [], backs: [], firsts: [] }
+}
+
+priv fn clear_nodes(mut n: Nodes) {
+    n.rows.clear()
+    n.heads.clear()
+    n.backs.clear()
+    n.firsts.clear()
+}
+
+/// Adds a node with no links back.
+@inline
+priv fn add_node(mut n: Nodes, row: u64, mut meter: Meter) -> u32 fails { Stop } {
+    let node = n.rows.len().to_u32()
+    make_room(mut meter, mut n.rows, 1)?
+    make_room(mut meter, mut n.heads, 1)?
+    n.rows.push(row)
+    n.heads.push(NONE)
+    node
+}
+
+/// Adds a link back from `node`.
+@inline
+priv fn add_back(mut n: Nodes, node: u32, link: u64, toward: u32, mut meter: Meter) fails { Stop } {
+    make_room(mut meter, mut n.backs, 1)?
+    let at = n.backs.len().to_u32()
+    n.backs.push(Back { link, toward, next: n.heads[node.to_u64()] & NONE })
+    n.heads[node.to_u64()] = at
+}
+
+/// Drops the links back from `node` and starts again with one.
+@inline
+priv fn restart_backs(mut n: Nodes, node: u32, link: u64, toward: u32, mut meter: Meter) fails { Stop } {
+    let head = n.heads[node.to_u64()]
+    if head == NONE {
+        add_back(mut n, node, link, toward, mut meter)?
+        return
+    }
+    n.backs[head.to_u64()] = Back { link, toward, next: NONE }
+}
+
+/// The first link back from `node`, once they're in ascending order. Sorts them the first time.
+@inline
+priv fn first_back(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut meter: Meter) -> u32 fails { Stop } {
+    let head = n.heads[node.to_u64()]
+    if (head & FLAG) == 0 { sort_backs(mut n, node, mut scratch, mut meter)? }
+    head & NONE
+}
+
+/// Puts a node's links back in ascending order, keeping them in the same places in `backs`.
+priv fn sort_backs(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut meter: Meter) fails { Stop } {
+    let head = n.heads[node.to_u64()]
+    n.heads[node.to_u64()] = head | FLAG
+    if head == NONE || n.backs[head.to_u64()].next == NONE { return }
+    scratch.clear()
+    let at = head
+    while at != NONE {
+        let back = n.backs[at.to_u64()]
+        make_room(mut meter, mut scratch, 1)?
+        scratch.push(back)
+        at = back.next
+    }
+    spend(mut meter, scratch.len())?
+    scratch.sort_unstable_by { a, b => a.link.cmp(b.link) }
+    at = head
+    for i in 0..scratch.len() {
+        n.backs[at.to_u64()].link = scratch[i].link
+        n.backs[at.to_u64()].toward = scratch[i].toward
+        at = n.backs[at.to_u64()].next
+    }
+}
+
+/// Adds a first link. Returns whether that changed anything.
+priv fn add_first(mut f: Firsts, link: u64) -> bool {
+    if f.count == 0 {
+        f.a = link
+        f.count = 1
+        return true
+    }
+    if f.count == 1 && f.a != link {
+        f.b = link
+        f.count = 2
+        return true
+    }
+    false
+}
+
+/// Adds the first links of `more`. Returns whether that changed anything.
+priv fn add_firsts(mut f: Firsts, more: Firsts) -> bool {
+    let changed = false
+    if more.count > 0 { changed = add_first(mut f, more.a) }
+    if more.count > 1 && add_first(mut f, more.b) { changed = true }
+    changed
+}
+
+/// Whether there's a first link other than `link`.
+@inline
+priv fn has_other(f: Firsts, link: u64) -> bool {
+    f.count == 2 || (f.count == 1 && f.a != link)
+}
+
+/// Joins two searches that met. `other` searched towards `main`, so its links back lead the wrong
+/// way. This follows them from the rows where the two met and adds each one to `main`, turned
+/// round.
+///
+/// Before the call, `places[i]` is the node in `main` for each met node `i` of `other`, and `NONE`
+/// for the rest, and `queue` holds the met nodes. After it, `places` has a node for every row on
+/// a route.
+priv fn turn_round(mut main: Nodes, other: Nodes, mut places: Vec<u32>, mut queue: Vec<u32>, mut meter: Meter) fails { Stop } {
+    let next: u64 = 0
+    while next < queue.len() {
+        let from = queue[next]
+        next = next + 1
+        let at = other.heads[from.to_u64()] & NONE
+        while at != NONE {
+            let back = other.backs[at.to_u64()]
+            spend(mut meter, 1)?
+            let toward = back.toward & NONE
+            if places[toward.to_u64()] == NONE {
+                let node = add_node(mut main, other.rows[toward.to_u64()], mut meter)?
+                places[toward.to_u64()] = node
+                make_room(mut meter, mut queue, 1)?
+                queue.push(toward)
+            }
+            let turned = places[from.to_u64()] | (back.toward & FLAG)
+            add_back(mut main, places[toward.to_u64()], back.link, turned, mut meter)?
+            at = back.next
+        }
+    }
+}
+
+/// Sets `places` to `NONE` for each of `count` nodes.
+priv fn clear_places(mut places: Vec<u32>, count: u64, mut meter: Meter) fails { Stop } {
+    places.clear()
+    make_room(mut meter, mut places, count)?
+    for _ in 0..count { places.push(NONE) }
+}
