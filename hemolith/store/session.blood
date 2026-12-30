@@ -80,6 +80,18 @@ pub fn Snapshot.tree(n: Snapshot, name: u64) -> Tree from { n } needs { std.sys.
     Tree { reader: n.reader, root }
 }
 
+/// The name of every tree that has anything in it, lowest first.
+pub fn Snapshot.trees(n: Snapshot) -> Vec<u64> needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let names: Vec<u64> = []
+    let c = hemolith.pages.Cursor.open(n.reader, n.state.names, [], .None, .Forwards)
+    while c.next()? {
+        let key = c.key()
+        // The full check reports a name that isn't one.
+        if key.len == 8 { names.push(std.bytes.load_u64_be(key, 0)) }
+    }
+    names
+}
+
 /// One tree of a snapshot. Small enough to copy, and it never changes.
 ///
 /// `reader` and `root` are there for anything in `hemolith.pages` that takes them.
@@ -93,6 +105,20 @@ pub fn Tree.entries(t: Tree) -> u64 { t.root.entries }
 @inline
 pub fn Tree.get(t: Tree, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } { hemolith.pages.get(t.reader, t.root, key, mut out)? }
 
+/// Looks up `key`. If it's there, its value is added to the end of `out`. If not, or if this fails, `out` stays as it was.
+@inline
+pub fn Tree.get_onto(t: Tree, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } { hemolith.pages.get_onto(t.reader, t.root, key, mut out)? }
+
+/// Copies up to `most` entries of a range into `out`, in the order asked for. False means that there are no more after them.
+///
+/// The range goes from `from` on, and stops before `to` if there is one. Going backwards starts at its end. To carry on, ask again
+/// from the last key: forwards, make `from` that key with a zero byte added, and backwards, make it `to`. After true, that can still
+/// turn out to be nothing.
+@inline
+pub fn Tree.part(t: Tree, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, most: u64, mut out: hemolith.pages.Entries) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    hemolith.pages.part(t.reader, t.root, from, to, way, most, mut out)?
+}
+
 /// Walks the keys from `from` on, and before `to` if there is one, forwards or backwards.
 pub fn Tree.cursor(t: Tree, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction) -> hemolith.pages.Cursor<Reader> { hemolith.pages.Cursor.open(t.reader, t.root, from, to, way) }
 
@@ -100,5 +126,5 @@ pub fn Tree.cursor(t: Tree, from: [u8], to: Option<[u8]>, way: hemolith.pages.Di
 @inline
 pub fn Tree.under(t: Tree, prefix: [u8], mut out: hemolith.pages.Entries) needs { std.sys.Fs } fails { hemolith.pages.Error } { hemolith.pages.under(t.reader, t.root, prefix, mut out)? }
 
-/// Loads a long value that `cursor` or `under` found.
+/// Loads a long value that `cursor`, `part` or `under` found.
 pub fn Tree.load(t: Tree, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } { hemolith.pages.load(t.reader, value, mut out)? }

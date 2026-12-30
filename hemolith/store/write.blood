@@ -90,6 +90,31 @@ pub fn Write.get(mut w: Write, s: Session, tree: u64, key: [u8], mut out: Vec<u8
     done?
 }
 
+/// Looks up `key`, seeing what this write has changed. If it's there, its value is added to the end of `out`. If not, or if this
+/// fails, `out` stays as it was.
+pub fn Write.get_onto(mut w: Write, s: Session, tree: u64, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.get_onto(tree, key, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
+/// `Tree.part`, seeing what this write has changed.
+pub fn Write.part(mut w: Write, s: Session, tree: u64, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction, limit: u64, mut out: hemolith.pages.Entries) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    check_reader(w, s)?
+    let reader = s.reader()
+    let Write { store, inner, base, most } = move w
+    let i = inner.pick_up(reader)
+    let done = try i.part(tree, from, to, way, limit, mut out)
+    let parked = i.put_down()
+    w = Write { store, inner: move parked, base, most }
+    done?
+}
+
 /// How many entries the tree has, with this write's changes.
 pub fn Write.entries(mut w: Write, s: Session, tree: u64) -> u64 needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
@@ -114,7 +139,7 @@ pub fn Write.under(mut w: Write, s: Session, tree: u64, prefix: [u8], mut out: h
     done?
 }
 
-/// Loads a long value that `under` or `scan` found. Do it before the write changes anything else.
+/// Loads a long value that `part`, `under` or `scan` found. Do it before the write changes anything else.
 pub fn Write.load(mut w: Write, s: Session, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } {
     check_reader(w, s)?
     let reader = s.reader()
