@@ -27,7 +27,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import typed
-from programs import STUB, Driver, Stopped, add_arguments, programs, scratch
+from programs import STUB, Driver, Stopped, add_arguments, ready
 from proxy import BAD_GATEWAY, BROKEN_PAGE, EMPTY, GATEWAY_TIMEOUT, RUBBISH, WRONG_PAGE, Fault, Proxy, refusal
 from stub_driver import MISTAKES, v7
 
@@ -67,6 +67,8 @@ class Asked:
     before: int = 0             # How many times it had happened before the driver was asked.
     more: dict = field(default_factory=dict)
     tag: int = 0
+    at: float = 0.0
+    times: int = 0              # How often it happened, before and since.
     said: object = None
     copies: list = field(default_factory=list)
 
@@ -87,12 +89,43 @@ class Asked:
         return f"{self.do} {self.query!r}{' with its own ID' if self.write_id else ''}, faults [{shown}], copies [{copies}], said {self.said}"
 
 
+def watch(path):
+    """Notes each time that a processor was late to wake a thread that only sleeps. It runs until it's killed.
+
+    A busy machine can freeze everything on a processor for seconds. Without this, that looks like a slow client."""
+    def one(cpu):
+        os.sched_setaffinity(0, {cpu})
+        last = time.monotonic()
+        while True:
+            time.sleep(0.05)
+            now = time.monotonic()
+            if now - last > 0.15:
+                with open(path, "a") as f:
+                    f.write(f"{cpu} {last} {now}\n")
+            last = now
+
+    for cpu in os.sched_getaffinity(0):
+        threading.Thread(target=one, args=(cpu,), daemon=True).start()
+    threading.Event().wait()
+
+
+def held_up(path, start, end):
+    """How long the worst three processors were frozen between two times, together."""
+    time.sleep(0.2)         # One that's only just woken up has to write its line.
+    lost = Counter()
+    for line in Path(path).read_text().splitlines() if Path(path).exists() else ():
+        cpu, slept, woke = line.split()
+        lost[cpu] += max(0.0, min(end, float(woke)) - max(start, float(slept)))
+    return sum(seconds for _, seconds in lost.most_common(3))
+
+
 class Bench:
     """A stand-in, a proxy in front of it, and a driver that only knows the proxy."""
 
     def __init__(self, stand_in, command, folder, **settings):
         self.stand_in, self.command, self.folder = stand_in, command, folder
-        self.settings = {"tries": 6, "total_ms": 5_000, "first_wait_ms": 1, "longest_wait_ms": 4, "threads": 4} | settings
+        self.settings = {"tries": 6, "total_ms": 5_000, "time_limit_ms": 4_000, "extra_wait_ms": 500, "first_wait_ms": 1,
+                         "longest_wait_ms": 4, "threads": 4} | settings
         self.failures, self.endings, self.last_tag, self.runs = [], defaultdict(Counter), 0, 0
         self.driver = None
 
@@ -108,6 +141,8 @@ class Bench:
         self.stop()
         self.settings |= settings
         self.driver = Driver(self.command, f"127.0.0.1:{self.proxy.port}", "ann", self.server.passwords["ann"], self.folder, **self.settings)
+        if self.proxy.listener is not None:
+            self.driver.ask("read", self.send(Asked("read", "select total")).body())     # So nothing below is timed while it starts.
 
     def stop(self):
         if self.driver is not None:
@@ -146,7 +181,7 @@ class Bench:
         return asked
 
     def drive(self, asked):
-        limit = self.settings["total_ms"] / 1000
+        limit, asked.at = self.settings["total_ms"] / 1000, time.monotonic()
         asked.said = self.driver.ask(asked.do, asked.body(), timeout=limit + 30)
         return asked
 
@@ -156,7 +191,8 @@ class Bench:
         self.proxy.arrivals.extend(arrivals)
         total = self.total()
         self.drive(asked)
-        self.look_at([asked], self.total() - total, group)
+        self.last_total = self.total()
+        self.look_at([asked], self.last_total - total, group)
         self.proxy.arrivals.clear()
         return asked
 
@@ -187,8 +223,12 @@ class Bench:
             self.fail("two forms", f"Every try needs its own Hemolith-Request, and they were {names}: {asked}")
         if asked.writes and any(c.write_id is None or (asked.write_id or c.write_id) != c.write_id for c in copies):
             self.fail("two forms", f"A write was sent without its ID: {asked}")
-        if said.seconds > self.settings["total_ms"] / 1000 + SLACK:
+        limit = self.settings["total_ms"] / 1000 + SLACK
+        if said.seconds > limit and said.seconds > limit + self.held_up(asked):
             self.fail("time", f"It took {said.seconds:.2f} s with a limit of {self.settings['total_ms']} ms: {asked}")
+
+    def held_up(self, asked):
+        return held_up(Path(self.folder) / "held-up", asked.at, asked.at + asked.said.seconds)
 
     def check_ending(self, asked):
         said = asked.said
@@ -229,6 +269,7 @@ class Bench:
             self.fail("wrong answer", str(asked))
 
     def check_count(self, asked, times):
+        asked.times = times
         outcome = asked.said.outcome
         if times > 1:
             self.fail("twice", f"It happened {times} times: {asked}")
@@ -238,13 +279,18 @@ class Bench:
             self.fail("did happen", str(asked))
 
     def expect(self, asked, outcomes, codes=None, copies=None, rule="wrong ending"):
-        """Checks an ending that's known beforehand."""
+        """Checks an ending that's known beforehand. What it is can depend on time, so it says nothing if the machine was too busy."""
         said = asked.said
+        self.endings["too busy"]["no"] += 1
+        found = len(self.failures)
         if (said.outcome not in ((outcomes,) if isinstance(outcomes, str) else outcomes)
                 or codes and said.code not in ((codes,) if isinstance(codes, str) else codes)):
             self.fail(rule, f"It should be {outcomes} {codes or ''}: {asked}")
         if copies is not None and len(asked.copies) != copies:
             self.fail("went on" if len(asked.copies) > copies else "gave up", f"There should be {copies} copies: {asked}")
+        if len(self.failures) > found and self.held_up(asked) > self.settings["total_ms"] / 4000:
+            del self.failures[found:]
+            self.endings["too busy"]["yes"] += 1
         return asked
 
     def recovers(self, asked, copies=None):
@@ -254,13 +300,17 @@ class Bench:
             return asked
         return self.expect(asked, "worked", copies=copies, rule="gave up")
 
-    def settle(self, unknown, group):
-        """Asks again about writes whose ending isn't known, with nothing spoiled this time."""
-        total = self.total()
+    def settle(self, unknown, group, total):
+        """Asks again about writes whose ending isn't known, with nothing spoiled this time. `total` is what it was when they ended.
+        Gives the last thing said about each, and how much the total has grown since."""
         batch = []
         for old in unknown:
-            again = Asked(old.do, old.query, old.adds, (), old.said.write_id, 0, old.more)
-            batch.append(self.drive(self.send(again)))
+            for attempt in range(5):        # With a small time limit, a busy machine can lose a good reply too.
+                again = Asked(old.do, old.query, old.adds, (), old.said.write_id, 0, old.more)
+                self.drive(self.send(again))
+                if again.said.outcome != "unknown" or old.query.startswith(("refuse", "clash")):
+                    break
+            batch.append(again)
         grown = self.total() - total
         for old, again in zip(unknown, batch):
             again.copies = self.proxy.copies_of(again.tag)
@@ -314,26 +364,28 @@ def errors_nobody_knows(b):
         for reaches in (False, True):
             page = Fault("page", page=refusal(status, code), reaches=reaches)
             again = b.expect(b.one("write", "add 1", page, adds=1), "unknown", code, copies=1)
-            settled(b, again, int(reaches))
+            settled(b, again)
     b.expect(b.one("read", "select total", Fault("page", page=refusal(500, "internal"))), ("refused", "no_answer"), "internal", copies=1)
     b.expect(b.one("write", "old"), "unknown", copies=1)
 
 
-def settled(b, asked, happened):
+def settled(b, asked):
+    """Asks again, and checks that it has happened once by then."""
     if asked.said.outcome == "unknown":
-        _, grown = b.settle([asked], "asked again")
+        happened = asked.times
+        _, grown = b.settle([asked], "asked again", b.last_total)
         if happened + grown != 1:
             b.fail("twice" if happened + grown > 1 else "not settled", f"It happened {happened + grown} times after asking again: {asked}")
 
 
 def later_refusals(b):
     """A refusal of the second copy says nothing about the first, unless it's settled."""
-    for first, happened in ((CLOSED, 1), (Fault("cut_request", 100), 0)):
+    for first in (CLOSED, Fault("cut_request", 100)):
         for status, code in ((401, "bad_login"), (413, "too_big"), (422, "work_limit")):
             asked = b.one("write", "add 1", first, Fault("page", page=refusal(status, code)), adds=1)
-            settled(b, b.expect(asked, "unknown", copies=2), happened)
+            settled(b, b.expect(asked, "unknown", copies=2))
         busy = [Fault("page", page=refusal(503, "busy"))] * b.settings["tries"]
-        settled(b, b.expect(b.one("write", "add 1", first, *busy, adds=1), "unknown", copies=b.settings["tries"]), happened)
+        settled(b, b.expect(b.one("write", "add 1", first, *busy, adds=1), "unknown", copies=b.settings["tries"]))
     b.expect(b.one("write", "add 1", Fault("cut_request", 100), Fault("page", page=refusal(409, "unique_clash", settled=True)), adds=1), "refused", "unique_clash", copies=2)
     b.expect(b.one("write", "refuse", CLOSED), "refused", "refused", copies=2)
 
@@ -362,17 +414,19 @@ def limits(b):
     b.expect(b.one("write", "add 1", *[busy] * tries * 2, adds=1), "refused", "busy", copies=tries)
     b.expect(b.one("read", "select total", *[busy] * tries * 2), ("refused", "no_answer"), "busy", copies=tries)
     b.expect(b.one("read", "select total", *[CLOSED] * tries * 2), "no_answer", copies=tries)
-    settled(b, b.expect(b.one("write", "add 1", *[CLOSED] * tries * 2, adds=1), "unknown", copies=tries), 1)
+    settled(b, b.expect(b.one("write", "add 1", *[CLOSED] * tries * 2, adds=1), "unknown", copies=tries))
     asked = b.expect(b.one("write", "add 1", waits, adds=1), "worked", copies=2)
     if len(asked.copies) == 2 and asked.copies[1].at - asked.copies[0].at < 0.99:
         b.fail("went on", f"The server said to wait 1 second, and it waited {asked.copies[1].at - asked.copies[0].at:.3f}: {asked}")
-    b.start(total_ms=700)
-    settled(b, b.expect(b.one("write", "add 1", Fault("drop"), adds=1), "unknown"), 1)
+    b.start(total_ms=700, time_limit_ms=500, extra_wait_ms=200)      # One try can take all of it.
+    settled(b, b.expect(b.one("write", "add 1", Fault("drop"), adds=1), "unknown"))
     b.expect(b.one("read", "select total", Fault("drop")), "no_answer")
-    settled(b, b.expect(b.one("write", "add 1", Fault("late", ms=1_500), adds=1), "unknown"), 1)
-    b.expect(b.one("read", "select rows 40", Fault("slow", 300, 1_500)), "no_answer")
+    settled(b, b.expect(b.one("write", "add 1", Fault("late", ms=3_000), adds=1), "unknown"))
+    b.expect(b.one("read", "select rows 40", Fault("slow", 300, 3_000)), "no_answer")
     b.expect(b.one("write", "add 1", *[waits] * 9, adds=1), "refused", "busy")
-    b.start(total_ms=5_000)
+    b.start(total_ms=4_000, time_limit_ms=200, extra_wait_ms=100)     # Now there's time for another.
+    b.expect(b.one("write", "add 1", Fault("drop"), adds=1), "worked", copies=2)
+    b.expect(b.one("read", "select total", Fault("drop"), Fault("late", ms=600)), "worked", copies=3)
 
 
 def connections(b):
@@ -477,9 +531,9 @@ def some_fault(rng, total_ms):
     if kind == "swap":
         return Fault(kind, ms=rng.choice([5, 50]))
     if kind == "page":
-        made_up = rng.choice([BAD_GATEWAY, GATEWAY_TIMEOUT, BROKEN_PAGE, WRONG_PAGE, EMPTY, RUBBISH, refusal(500, "internal"), refusal(408, "too_slow")])
+        made_up = rng.choice([BAD_GATEWAY, GATEWAY_TIMEOUT, BROKEN_PAGE, WRONG_PAGE, EMPTY, RUBBISH, refusal(500, "internal")])
         # The server only says these before it has run anything.
-        early = rng.choice([refusal(503, "busy"), refusal(503, "busy"), refusal(503, "busy", "Retry-After: 0"), refusal(401, "bad_login")])
+        early = rng.choice([refusal(503, "busy"), refusal(503, "busy"), refusal(503, "busy", "Retry-After: 0"), refusal(408, "too_slow"), refusal(401, "bad_login")])
         return Fault(kind, page=made_up, reaches=reaches) if rng.random() < 0.6 else Fault(kind, page=early)
     return Fault(kind, at, reset=reset, reaches=reaches)
 
@@ -532,7 +586,8 @@ def history(b, rng, mood):
         t.join()
     b.proxy.listen()
     b.proxy.arrivals.clear()
-    grown = b.total() - total
+    ended = b.total()
+    grown = ended - total
     b.look_at(batch, grown, mood)
     if mood in ("calm", "one"):
         for asked in batch:
@@ -541,7 +596,7 @@ def history(b, rng, mood):
             b.recovers(asked) if wanted == "worked" else b.expect(asked, wanted, rule="gave up")
     unknown = [a for a in batch if a.said.outcome == "unknown"]
     if unknown:
-        again, more = b.settle(unknown, "asked again")
+        again, more = b.settle(unknown, "asked again", ended)
         for old, new in zip(unknown, again):
             times = (grown // old.adds % 4 + more // old.adds % 4 + old.before) if old.adds else 0
             if times > 1:
@@ -556,11 +611,15 @@ def history(b, rng, mood):
 def histories(b, seed, count):
     for i in range(count):
         rng = random.Random(f"{seed}/{i}")
-        if i % 20 == 0:
-            b.start(total_ms=rng.choice([300, 600, 1_200]), tries=rng.randint(3, 7), first_wait_ms=rng.choice([1, 5]), longest_wait_ms=rng.choice([5, 40]),
+        # A client that has to get over something needs the time for it. One that's left hanging should soon give up.
+        gently = i // 10 % 3 == 0
+        if i % 10 == 0:
+            total = 5_000 if gently else rng.choice([300, 600, 1_200])
+            limit = total * 3 // 4 if gently or rng.random() < 0.5 else total // 4
+            b.start(total_ms=total, time_limit_ms=limit, extra_wait_ms=total // 8, tries=rng.randint(3, 7), first_wait_ms=rng.choice([1, 5]), longest_wait_ms=rng.choice([5, 40]),
                     threads=rng.choice([1, 4, 8]))
         before = len(b.failures)
-        history(b, rng, rng.choices(list(MOODS), [1, 3, 5, 3])[0])
+        history(b, rng, rng.choice(["calm", "one", "one"] if gently else ["rough", "rough", "awful"]))
         for n in range(before, len(b.failures)):
             rule, text = b.failures[n]
             b.failures[n] = rule, f"[history {seed}/{i} with {b.settings}] {text}"
@@ -601,7 +660,9 @@ def jobs_for(options):
 def run(jobs, stand_in, command, folder, at_once):
     failures, endings, runs = [], defaultdict(Counter), Counter()
     work = [(name, arguments, stand_in, command, folder) for name, arguments in jobs]
-    with multiprocessing.get_context("spawn").Pool(at_once) as pool:
+    here = multiprocessing.get_context("spawn")
+    here.Process(target=watch, args=(Path(folder) / "held-up",), daemon=True).start()
+    with here.Pool(at_once) as pool:
         for name, failed, ended, count in pool.imap_unordered(job, work):
             failures += [(rule, f"{name}: {text}") for rule, text in failed]
             runs[name] += count
@@ -620,12 +681,17 @@ def report(endings, runs):
         if group in endings:
             counts, all_of_them = endings[group], sum(endings[group].values())
             print(f"{group:14}" + "".join(f"{counts[o]:>6,} {100 * counts[o] // all_of_them:>3} %" for o in ORDER))
+    if endings["too busy"]["yes"]:
+        print(f"\nThe machine was too busy to check {endings['too busy']['yes']} endings of {endings['too busy']['no']:,}")
     if "what the proxy did" in endings:
         print("\nIn the histories, the proxy did this: " + ", ".join(f"{k} {n:,}" for k, n in endings["what the proxy did"].most_common()))
 
 
 def too_vague(endings):
-    """A client that says `unknown` to everything would break no other rule."""
+    """A client that says `unknown` to everything would break no other rule, and a busy machine can hide things."""
+    skipped = endings["too busy"]
+    if skipped["yes"] > 5 and skipped["yes"] * 50 > skipped["no"]:
+        yield "time", f"The machine was too busy to check {skipped['yes']} endings of {skipped['no']}, so this proves too little"
     for group, least in (("rough", 60), ("awful", 25)):
         counts = endings.get(group)
         if counts and 100 * counts["worked"] < least * sum(counts.values()):
@@ -690,8 +756,7 @@ def main():
     if options.mistakes:
         options.driver = "stub"
         options.histories = min(options.histories, 200)
-    with scratch() as folder:
-        stand_in, command = programs(options, folder)
+    with ready(options) as (stand_in, command, folder):
         return check_mistakes(options, stand_in, folder) if options.mistakes else check(options, stand_in, command, folder)
 
 

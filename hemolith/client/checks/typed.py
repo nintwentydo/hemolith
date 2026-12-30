@@ -180,7 +180,10 @@ def read_decimal(scan, places):
     found = DECIMAL.fullmatch(text)
     if found is None or (places is not None and len(found[1] or "") != places):
         raise Bad(f"{text!r} isn't a decimal{f' with {places} places' if places is not None else ''}")
-    return Decimal(text)
+    value = Decimal(text)
+    if value.is_zero() and value.is_signed():
+        raise Bad(f"{text!r} has a sign, and Hemolith has only one zero")
+    return value
 
 
 def read_float(scan):

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import typed
@@ -61,16 +62,21 @@ def add_arguments(parser):
     parser.add_argument("--driver", metavar="COMMAND", help="a driver that's already built, or `stub` for the one written in Python")
 
 
-def programs(options, folder):
-    """The stand-in and the command for the driver, built if they have to be."""
-    stand_in = options.stand_in or build_stand_in(folder)
-    if options.driver == "stub":
-        return stand_in, STUB
-    return stand_in, shlex.split(options.driver) if options.driver else [str(build_driver(folder))]
+@contextmanager
+def ready(options):
+    """The stand-in, the command for the driver, and a folder to run them in, which is in /tmp.
 
-
-def scratch():
-    return tempfile.TemporaryDirectory(prefix="hemolith-client-check-", dir=os.environ.get("CHECK_FOLDER"))
+    On a busy disk, a program can wait seconds for its own code to load, or to write a line to its log. That would
+    look like a slow client. Building needs more room, so that happens in CHECK_FOLDER.
+    """
+    with tempfile.TemporaryDirectory(prefix="hemolith-client-check-") as folder:
+        with tempfile.TemporaryDirectory(prefix="hemolith-client-build-", dir=os.environ.pop("CHECK_FOLDER", None)) as built:
+            stand_in = shutil.copy(options.stand_in or build_stand_in(built), Path(folder) / "stand_in")
+            command = STUB
+            if options.driver != "stub":
+                command = shlex.split(options.driver) if options.driver else [str(build_driver(built))]
+                command = [shutil.copy(command[0], Path(folder) / "driver"), *command[1:]]
+        yield stand_in, command, folder
 
 
 class Stopped(Exception):

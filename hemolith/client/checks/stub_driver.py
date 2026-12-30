@@ -61,7 +61,8 @@ class Stub:
     def __init__(self, address, user, password, settings, mistake):
         self.host, _, port = address.rpartition(":")
         self.port, self.user, self.password, self.mistake = int(port), user, password, mistake
-        self.settings = {"tries": 6, "total_ms": 60_000, "first_wait_ms": 50, "longest_wait_ms": 2_000, "threads": 1} | settings
+        self.settings = {"tries": 6, "total_ms": 60_000, "first_wait_ms": 50, "longest_wait_ms": 2_000, "threads": 1,
+                         "time_limit_ms": 30_000, "extra_wait_ms": 5_000} | settings
         self.lock, self.idle = threading.Lock(), []
 
     def client(self):
@@ -87,10 +88,15 @@ class Stub:
         write_id = given or (str(v7()) if writes else None)
         if writes and given is None:
             request = f'{{"write_id":"{write_id}",{request[1:]}'
+        limit = json.loads(parts.get("time_limit_ms", "null"))
+        if limit is None:
+            limit = self.settings["time_limit_ms"]
+            request = f'{{"time_limit_ms":{limit},{request[1:]}'
+        one_try = (limit + self.settings["extra_wait_ms"]) / 1000
         # The real library looks at every statement. These checks only ever send one.
         if not writes and not json.loads(parts["query"]).startswith("select "):
             raise Ended("refused", "not_a_read", "Only a request that starts with select can be sent as a read.", 0)
-        until = time.monotonic() + self.settings["total_ms"] / 1000
+        until = time.monotonic() + max(self.settings["total_ms"] / 1000, one_try)
         maybe = writes and given is not None and self.mistake != "trusts_given"
         wait, tries, self_client = self.settings["first_wait_ms"], 0, self.client()
         try:
@@ -98,7 +104,7 @@ class Stub:
                 tries += 1
                 progress = [0]
                 try:
-                    answer = self.one(self_client, do, request, until, progress)
+                    answer = self.one(self_client, do, request, min(until, time.monotonic() + one_try), progress)
                     return answer, write_id, tries
                 except Refused as e:
                     last = Ended("refused", e.code, e.message, tries, progress[0])
