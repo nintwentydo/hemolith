@@ -644,10 +644,10 @@ def too_many_connections(server, ann):
 
 
 def too_busy(server, ann):
-    with_time = [threading.Thread(target=lambda: server.client().ask("wait 1500")) for _ in range(2)]
+    with_time = [threading.Thread(target=lambda: server.client().ask("wait 3000")) for _ in range(2)]
     for t in with_time:
         t.start()
-    time.sleep(0.3)
+    wait_until_held(server, "running", 2)
     try:
         server.client().ask("who")
         raise Wrong("a third request ran beside two")
@@ -720,19 +720,29 @@ def more_memory_than_there_is(server, ann):
     print(f"      {len(worked)} of 12 big ones ran beside {small} small ones (slowest {slowest * 1000:.0f} ms), in {grew / MB:.0f} MB")
 
 
+def wait_until_held(server, what, least=1):
+    """What the server holds, once it holds this much of one thing. A fixed wait is too short on a busy machine."""
+    until = time.monotonic() + 5
+    while True:
+        held = server.held()
+        if held[what] >= least:
+            return held
+        expect(time.monotonic() < until, f"nothing was held for {what}: {held}")
+        time.sleep(0.01)
+
+
 def two_structures_at_once(server, ann):
     """One structure at a time, with its own limits, and queries carry on beside it."""
     c = server.client(timeout=30)
     got = []
 
     def structure():
-        status, body = c.post("/structure", query("read 1200 " + "x" * 5_000))
+        status, body = c.post("/structure", query("read 3000 " + "x" * 5_000))
         got.append((status, json.loads(body).get("rows")))
 
     t = threading.Thread(target=structure)
     t.start()
-    time.sleep(0.3)
-    held = server.held()
+    held = wait_until_held(server, "reading")
     expect(held["structures"] == 1 and held["reading"] == 16 * MB, f"while a structure was read, {held}")
     status, body = server.client().post("/structure", query("who"))
     expect(status == 503 and code_of(body) == "structure_busy", f"a second structure got {status} {body[:200]}")
@@ -788,9 +798,8 @@ def leaving_gives_memory_back(server, ann):
         for path in (b"/query", b"/structure"):
             s = connect(server.port)
             s.sendall(post(ann, query(text, time_limit_ms=limit), line=b"POST " + path + b" HTTP/1.1"))
-            time.sleep(0.15)
             if limit == 60_000:
-                expect(server.held()["reading"] > 0, "nothing was set aside")
+                wait_until_held(server, "reading")
                 (reset if path == b"/query" else socket.socket.close)(s)
             else:
                 expect(b'"error"' in s.recv(65536), "no error")
@@ -964,6 +973,122 @@ def stop_after_upkeep(server, ann):
     expect(got == ["yes"] and code == 0, f"got {got}, exit {code}")
 
 
+def start_with_log(program, folder, port, stderr):
+    process = subprocess.Popen([program, "serve", str(folder / "users"), f"port={port}", "idle_time_ms=60000"], stdout=subprocess.DEVNULL, stderr=stderr)
+    until = time.monotonic() + 15
+    while time.monotonic() < until:
+        try:
+            connect(port, 1).close()
+            return process
+        except OSError:
+            time.sleep(0.02)
+    process.kill()
+    raise Wrong("it didn't start")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def log_nobody_reads(server, ann):
+    """The log's reader gets stuck, or closes, or has no room. Requests don't notice, and lines that can't go
+    out are counted."""
+    # Each line about this user is nearly 1 KB, so a few thousand are more than the log ever keeps.
+    name = "\n" * 128
+    made = subprocess.run([server.program, "setup", name, server.folder / "users"], capture_output=True, timeout=10, text=True)
+    login = made.stdout.strip()
+    count, at_once = 4000, 16
+
+    def ask_all(port):
+        def some(_):
+            c = Client(port, name, login)
+            for _ in range(count // at_once):
+                started = time.monotonic()
+                expect(c.value("add 0") == "0", "a wrong answer")
+                worst.append(time.monotonic() - started)
+            c.close()
+
+        worst = []
+        started = time.monotonic()
+        side_by_side([lambda i=i: some(i) for i in range(at_once)], at_once)
+        expect(len(worst) == count, f"only {len(worst)} were answered")
+        return max(worst), time.monotonic() - started
+
+    def stop(process, most):
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        code = process.wait(20)
+        expect(code == 0 and time.monotonic() - started < most, f"exit {code} after {time.monotonic() - started:.1f} s")
+
+    # Stuck, and then it reads again.
+    for reads_again in (True, False):
+        port = free_port()
+        read, write = os.pipe()
+        process = start_with_log(server.program, server.folder, port, write)
+        os.close(write)
+        try:
+            worst, took = ask_all(port)
+            got = b""
+            if reads_again:
+                reader = threading.Thread(target=lambda: seen.append(read_pipe(read)))
+                seen = []
+                reader.start()
+                time.sleep(0.5)
+                ask_one = Client(port, name, login).value("add 0")
+                expect(ask_one == "0", "it stopped answering")
+            stop(process, 5)
+            if reads_again:
+                reader.join()
+                got = seen[0]
+                lines = got.decode().splitlines()
+                asked = [int(re.search(r" request=(\d+) ", line)[1]) for line in lines if " request=" in line]
+                left_out = sum(int(re.match(r"(\d+) lines were left out", line)[1]) for line in lines if "left out" in line)
+                expect(len(asked) == len(set(asked)) and all(line.endswith('"') for line in lines if " request=" in line), "a line was cut, or came twice")
+                expect(len(asked) + left_out == count + 1 and left_out > 0, f"{len(asked)} lines, and {left_out} left out, of {count + 1}")
+                expect("Stopping" in lines and "Stopped" in lines, "the last lines are missing")
+                print(f"      with nobody reading the log, {count} requests took {took:.1f} s, the slowest {worst * 1000:.0f} ms, and {left_out} lines were left out")
+        finally:
+            process.kill()
+            process.wait()
+            os.close(read)
+    # Closed from the start, and a disk with no room.
+    for where in ("closed", "full"):
+        port = free_port()
+        read, write = os.pipe()
+        if where == "full":
+            os.close(write)
+            write = os.open("/dev/full", os.O_WRONLY)
+        os.close(read)
+        process = start_with_log(server.program, server.folder, port, write)
+        os.close(write)
+        try:
+            ask_all(port)
+            expect(process.poll() is None, f"it died when its log was {where}")
+            stop(process, 3)
+        finally:
+            process.kill()
+            process.wait()
+
+
+def read_pipe(read):
+    got = b""
+    while piece := os.read(read, 65536):
+        got += piece
+    return got
+
+
+def log_has_everything(server, ann):
+    """Every request has its line by the time the server has stopped, even the last ones."""
+    side_by_side([lambda: [server.client().value("who") for _ in range(100)]] * 8, 8)
+    before = len(re.findall(r" request=\d+ ", server.log()))
+    code, _ = server.stop()
+    after = [int(n) for n in re.findall(r"^\S+ request=(\d+) ", server.log(), re.M)]
+    expect(code == 0 and sorted(after) == list(range(1, 801)), f"{len(after)} lines for 800 requests, and {before} of them before it stopped")
+    expect(server.log().index("\nStopped\n") > server.log().index(" request=800 "), "it said Stopped before the last line")
+
+
 # --- Stopping ----------------------------------------------------------------------------------------------
 
 
@@ -1036,9 +1161,11 @@ SLOW_ATTACKS = [
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
-    ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000}, 0),
-    ("upkeep beside requests", upkeep, {}, 0),
+    ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
+    ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
     ("upkeep once more at the end", stop_after_upkeep, {}, 1),
+    ("a log that nobody reads", log_nobody_reads, {}, 0),
+    ("a log with every request", log_has_everything, {}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),

@@ -3,7 +3,7 @@ namespace hemolith.server
 
 /// Takes connections until there are no more to come.
 priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     shared.started.fetch_add(1, .AcqRel)
     while true {
         let fd = waiting.recv() catch { std.sync.ChannelClosed {} => return }
@@ -40,7 +40,7 @@ priv fn with_conn(move fd: std.os.Fd, body: |std.os.Fd, mut Conn| -> ()) needs {
 
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
-    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared) != .More { return false }
     c.id = ""
     let started = std.sys.Clock.now()
@@ -49,7 +49,7 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     let outcome = Outcome {}
     let keep = answer_request(fd, mut c, started, mut room, mut outcome, shared)
     leave(move room, shared)
-    write_log(number, std.sys.Clock.now() - started, outcome)
+    write_log(shared.log, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
     keep && phase(shared) == SERVING
 }

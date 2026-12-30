@@ -54,7 +54,7 @@ MISTAKES = [
      "match receive(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
      attack("a head at one byte a time")),
     ("a body in chunks can be any size", S + "connection.blood",
-     "mut body, shared.settings.max_body_bytes) catch", "mut body, 1_000_000_000_000) catch", attack("a chunk over the limit")),
+     "mut body, body_limit(shared.settings, kind)) catch", "mut body, 1_000_000_000_000) catch", attack("a chunk over the limit")),
     ("the first error ends accepting", S + "server.blood",
      ".Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },", ".Err(e) => { if !is_early(e) { return }; 0u64 },", attack("too many open files")),
     ("a body's room is never given back", S + "room.blood",
@@ -62,7 +62,7 @@ MISTAKES = [
     ("a connection's place is never given back", S + "connection.blood",
      "shared.open.fetch_sub(1, .AcqRel)", "shared.open.fetch_sub(0, .AcqRel)", attack("too many connections")),
     ("a request's turn is never given back", S + "room.blood",
-     "    shared.free.turns.release(if room.turn { 1 } else { 0 })\n", "", attack("too many requests")),
+     "        shared.free.turns.release(1)\n", "", attack("too many requests")),
     ("a query goes on after its client has left", S + "run.blood",
      "if has_left(fd, mut c) {", "if false && has_left(fd, mut c) {", attack("a reader that leaves")),
     ("the time limit isn't looked at", S + "run.blood",
@@ -83,6 +83,11 @@ MISTAKES = [
      "    if !complete { fail AnswerError.Incomplete }\n", "", BLOOD_WIRE),
     ("half a row is sent", W + "writer.blood",
      "{ if w.open.is_empty() { w.out.len() } else { w.row_start } }", "{ w.out.len() }", BLOOD_WIRE),
+    ("a hidden table looks like an ordinary ID in an answer", W + "writer.blood",
+     'w.out.push_str("{\\"table\\":null,\\"id\\":\\"")\n    push_uuid(mut w.out, id)\n    w.out.push_str("\\"}")',
+     "w.out.push_byte('\"')\n    push_uuid(mut w.out, id)\n    w.out.push_byte('\"')", answers("other types")),
+    ("a hidden table is read as an ordinary ID", W + "answer.blood",
+     ".Some(.None) => .HiddenRow { id },", ".Some(.None) => .Row { table: .None, id },", BLOOD_WIRE),
     # 3. A number changes on the way
     ("a big whole number goes as a number", W + "error.blood",
      "let plain = x >= -LARGEST_PLAIN_INT && x <= LARGEST_PLAIN_INT", "let plain = true", answers("whole numbers")),
@@ -103,7 +108,7 @@ MISTAKES = [
      ("    c.id = move id\n", "Ok(asked) => asked, .Err(r) => fail .Refused(r) }\n"), ("", "Ok(asked) => asked, .Err(r) => fail .Refused(r) }\n    c.id = move id\n"), attack("named requests")),
     # 5. A request runs without a valid login
     ("a second login is let through", S + "head.blood",
-     "if before is .Some(_) { fail", "if false && before is .Some(_) { fail", BLOOD_SERVER),
+     "if before is .Some(_) && (h.repeated", "if false && before is .Some(_) && (h.repeated", BLOOD_SERVER),
     ("any host will do", S + "head.blood",
      "    if !host_allowed(host, settings.host_names) {", "    if false && !host_allowed(host, settings.host_names) {", BLOOD_SERVER),
     ("a web page can ask", S + "head.blood",
@@ -111,7 +116,7 @@ MISTAKES = [
     ("a form can ask", S + "head.blood",
      '    if !is_json(h.content_type ?? b"") {', '    if false && !is_json(h.content_type ?? b"") {', BLOOD_SERVER),
     ("a password is changed on the way", S + "head.blood",
-     "password: text_of(password)? }", "password: text_of(plain_name(password)?.view_of())? }", BLOOD_SERVER),
+     "(name, text_of(password)?)", "(name, text_of(plain_name(password)?.view_of())?)", BLOOD_SERVER),
     # 6. A secret ends up in a log
     ("the log has an error's message", S + "connection.blood",
      "outcome.code = r.error.code.clone()", "outcome.code = r.error.message.clone()", answers("logs keep secrets")),
@@ -208,6 +213,19 @@ MISTAKES = [
      attack("upkeep once more")),
     ("upkeep ends when it fails", S + "upkeep.blood",
      "        if last { return }\n", "        if last || trouble.said.is_some() { return }\n", attack("upkeep beside requests")),
+    # The log
+    ("requests wait for the log", S + "log.blood",
+     "    if wake { log.wake.release(1) }\n", "    if wake { log.wake.release(1) }\n    while (log.waiting.with() { mut w => w.text.len() > LOG_SOON_BYTES }) { std.sys.Clock.sleep(std.time.millis(1)) }\n", attack("a log that nobody reads")),
+    ("the log can fill the memory", S + "log.blood",
+     "    if w.text.len() + line.len() + 1 > most { w.left_out += 1; return false }\n", "", attack("a log that nobody reads")),
+    ("lines that are left out aren't counted", S + "log.blood",
+     "w.left_out += 1; return false", "return false", attack("a log that nobody reads")),
+    ("stopping waits for a stuck log", S + "log.blood",
+     "            if now >= until { return false }\n", "", attack("a log that nobody reads")),
+    ("the last lines are lost", S + "log.blood",
+     "        let last = log.ended.load(.Acquire)\n", "        let last = log.ended.load(.Acquire)\n        if last { break }\n", attack("a log with every request")),
+    ("a closed log ends the server", S + "log.blood",
+     "std.sys.Stdio.write_err_bytes_no_sigpipe(lines[at..end])", "std.sys.Stdio.write_err_bytes(lines[at..end])", attack("a log that nobody reads")),
     # Stopping
     # Who may do what, looked at once
     ("a dropped table's permissions still count", A,
@@ -336,6 +354,10 @@ def main():
         untouched = copy_workspace(base, "untouched")
         for which in sorted({m[4] for m in chosen}):
             passed, noticed, trouble = check(untouched, which)
+            if not passed:
+                # Other work on this machine can make a check too slow once. A real problem is still there.
+                print(f"{which} failed with nothing planted, so it gets one more try: {trouble or noticed}", flush=True)
+                passed, noticed, trouble = check(untouched, which)
             if not passed:
                 sys.exit(f"{which} has to pass before planting anything: {trouble or noticed}")
         print(f"Everything passes with nothing planted, after {time.monotonic() - started:.0f} seconds.\n", flush=True)

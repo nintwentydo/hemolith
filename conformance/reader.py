@@ -1,0 +1,440 @@
+"""Reads questions and data sets in the form format.md describes, and refuses sloppy ones."""
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import compare
+from .compare import Loose, problem, row_problem, split_type
+from .reference import text as t
+from .reference.check import Checker
+from .reference.errors import Refused
+from .reference.schema import Schema
+from .reference.values import from_json, to_json
+
+HERE = Path(__file__).resolve().parent
+sys.setrecursionlimit(20_000)       # A request can nest 100 levels, and reading one takes several calls for each.
+PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
+         "sql", "sqlite", "postgres")
+
+
+class BadQuestion(Exception):
+    """A question that's written wrongly, so running it would prove nothing."""
+
+
+@dataclass
+class Step:
+    line: int
+    ask: str
+    params: dict = field(default_factory=dict)
+    columns: list | None = None         # (heading, type)
+    rows: Loose | None = None
+    code: str | None = None
+    mentions: list = field(default_factory=list)
+    blockers: list = field(default_factory=list)
+    changed: int | None = None
+    after: list | None = None
+    sql: dict = field(default_factory=dict)
+
+
+@dataclass
+class Question:
+    title: str
+    file: str
+    line: int
+    why: str = ""
+    readings: tuple = ()
+    data: "Data | None" = None
+    steps: list = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Label:
+    """A row's label where its ID isn't known yet."""
+    name: str
+
+
+def words_in(page, heading):
+    """The names in the first column of the tables under a heading."""
+    text = (HERE / page).read_text().split(heading, 1)[1]
+    text = re.split(r"\n#{2,3} ", text, maxsplit=1)[0] if heading.startswith("###") else text
+    return {name for line in text.splitlines() if line.startswith("| `")
+            for name in re.findall(r"`([a-z0-9_-]+)`", line.split("|")[1])}
+
+
+def known_codes():
+    return words_in("format.md", "### Error codes")
+
+
+def known_readings():
+    return words_in("readings.md", "# Where the design is silent")
+
+
+def read_json(text, what, halves=False):
+    try:
+        return compare.read_json(text, halves)
+    except ValueError as error:
+        raise BadQuestion(f"{what} isn't JSON the runner can use: {text[:80]} ({error})") from None
+
+
+class Data:
+    """Tables and rows. Labels become fixed IDs, in the order the rows are written."""
+
+    def __init__(self, schema, rows):
+        self.schema_text = schema
+        self.schema = Schema()
+        add_tables(self.schema, schema, only_tables=True)
+        self.labels = {}                                            # label to (table, ID)
+        self.rows = {name: [] for name in self.schema.tables}       # in the form `open` uses
+        found, table, names = [], None, []
+        for line in rows.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            first, _, rest = line.partition(" ")
+            if first == "table":
+                table, *names = rest.split()
+                self.check_fields(table, names)
+                continue
+            if table is None:
+                raise BadQuestion(f"This row comes before any table line: {line[:80]}")
+            values = read_json(rest, f"Row {first}")
+            if not isinstance(values, list) or len(values) != len(names):
+                raise BadQuestion(f"Row {first} needs {len(names)} values, one for each field of {table}.")
+            self.add_label(first, table, f"019b0000-0000-7000-8000-{len(self.labels) + 1:012x}")
+            found.append((first, table, names, values))
+        for label, table, names, values in found:
+            fields = self.schema.tables[table].fields
+            row = {"id": self.labels[label][1]}
+            for name, f in fields.items():
+                value = values[names.index(name)] if name in names else None
+                row[name] = self.stored(value, f.type, f"Row {label}")
+            self.rows[table].append(row)
+
+    def check_fields(self, table, names):
+        if table not in self.schema.tables:
+            raise BadQuestion(f"The rows name a table the schema doesn't have: {table}")
+        for name in names:
+            if name not in self.schema.tables[table].fields or names.count(name) > 1:
+                raise BadQuestion(f"The rows give {table} a field it doesn't have, or the same one twice: {name}")
+
+    def add_label(self, label, table, id):
+        if label in self.labels:
+            raise BadQuestion(f"Two rows have the label {label!r}.")
+        self.labels[label] = table, id
+
+    def unlabel(self, value, labels, pending=()):
+        """Turns "@A" into an ID and "@@A" into the text "@A", at any depth."""
+        if isinstance(value, list):
+            return [self.unlabel(v, labels, pending) for v in value]
+        if isinstance(value, dict):
+            return {k: self.unlabel(v, labels, pending) for k, v in value.items()}
+        if not isinstance(value, str) or not value.startswith("@"):
+            return value
+        if value.startswith("@@"):
+            return value[1:]
+        if value[1:] in labels:
+            return labels[value[1:]][1]
+        if value[1:] in pending:
+            return Label(value[1:])
+        raise BadQuestion(f"There's no row with the label {value!r}. Write @@ for text that starts with @.")
+
+    def stored(self, value, type, where, labels=None, pending=()):
+        """The exact form a dump gives this value in. A label that's still to come stays a Label."""
+        labels = self.labels if labels is None else labels
+        plain = self.unlabel(value, labels, pending)
+        if isinstance(plain, Label):
+            return {"table": pending[plain.name], "id": plain} if len(type.tables) > 1 else plain
+        if type.name == "row" and len(type.tables) > 1 and isinstance(value, str):
+            plain = {"table": labels[value[1:]][0], "id": plain} if value[1:] in labels else plain
+        try:
+            return to_json(from_json(plain, type), type)
+        except Refused as error:
+            raise BadQuestion(f"{where} has a value that doesn't fit: {error.message}") from None
+
+
+def add_tables(schema, text, only_tables=False):
+    """Adds the tables a request makes, so the runner knows the type of each field."""
+    try:
+        made = [s for s in t.parse(text) if isinstance(s, t.Create) or only_tables]
+        Checker(schema, {}, text).request(made)
+    except Refused as error:
+        raise BadQuestion(f"The tables don't load: {error.message}") from None
+
+
+def writes(text):
+    """Whether a request changes anything, as far as its words say."""
+    try:
+        return any(not isinstance(s, t.Select) for s in t.parse(text))
+    except Refused:
+        return False
+
+
+class Reader:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.codes, self.readings, self.loaded = known_codes(), known_readings(), {}
+
+    def data(self, name):
+        if name not in self.loaded:
+            rows = self.folder / "data" / f"{name}.rows"
+            if not rows.exists():
+                raise BadQuestion(f"There's no data set called {name!r}.")
+            self.loaded[name] = self.load(rows.read_text(), name)
+        return self.loaded[name]
+
+    def load(self, rows, name=None, schema=None):
+        """Rows can name the tables they use with a first line of `schema shop`."""
+        lines = [x for x in rows.splitlines() if x.strip() and not x.startswith("#")]
+        if lines and lines[0].startswith("schema "):
+            if schema is not None:
+                raise BadQuestion("The rows name a schema, and the question has its own as well.")
+            name = lines[0].split(None, 1)[1].strip()
+            lines = lines[1:]
+        if schema is None:
+            if name is None:
+                raise BadQuestion("These rows have no tables. Add --- schema, or a first line such as schema shop.")
+            path = self.folder / "data" / f"{name}.sql"
+            if not path.exists():
+                raise BadQuestion(f"There are no tables in data/{name}.sql.")
+            schema = path.read_text()
+        return Data(schema, "\n".join(lines))
+
+    def files(self):
+        return sorted((self.folder / "questions").glob("*.txt"))
+
+    def read_all(self):
+        """Every question, and what's wrong with the ones that can't be used."""
+        questions, problems, titles = [], [], {}
+        for path in self.files():
+            for found in self.read_file(path):
+                if isinstance(found, str):
+                    problems.append(found)
+                    continue
+                if found.title in titles:
+                    problems.append(f"{found.file}:{found.line} has the same title as {titles[found.title]}")
+                titles[found.title] = f"{found.file}:{found.line}"
+                questions.append(found)
+        return questions, problems
+
+    def read_file(self, path):
+        lines = path.read_text().splitlines()
+        starts = [i for i, line in enumerate(lines) if line.startswith("=== ")]
+        head = self.head(lines[:starts[0]] if starts else lines)
+        found = []
+        for start, stop in zip(starts, [*starts[1:], len(lines)]):
+            try:
+                found.append(self.question(path.name, start + 1, lines[start:stop], head))
+            except BadQuestion as error:
+                found.append(f"{path.name}:{start + 1} {lines[start][4:]}\n    {error}")
+        return found
+
+    def head(self, lines):
+        """Lines such as `why: …`. A line with no such word carries on the one before."""
+        found, last = {}, None
+        for line in lines:
+            if not line.strip() or line.startswith("#"):
+                continue
+            match = re.match(r"(data|why|reading):\s*(.*)", line)
+            if match:
+                last = match[1]
+                if last in found:
+                    raise BadQuestion(f"There are two {last}: lines.")
+                found[last] = match[2]
+            elif last:
+                found[last] += " " + line.strip()
+            else:
+                raise BadQuestion(f"This line should start with data:, why: or reading:. It says {line[:60]!r}")
+        return found
+
+    def question(self, file, line, lines, defaults):
+        parts, at = [], 1
+        while at < len(lines) and not lines[at].startswith("--- "):
+            at += 1
+        head = {**defaults, **self.head(lines[1:at])}
+        for i in range(at, len(lines)):
+            if lines[i].startswith("--- "):
+                parts.append((lines[i][4:].strip(), line + i, []))
+            elif not lines[i].startswith("#") or parts[-1][0] in ("ask", "schema"):
+                parts[-1][2].append(lines[i])
+        question = Question(lines[0][4:].strip(), file, line, head.get("why", "").strip())
+        if not question.why:
+            raise BadQuestion("It has no why: line, so nobody can tell whether the answer is right.")
+        question.readings = tuple(head.get("reading", "").replace(",", " ").split())
+        for name in question.readings:
+            if name not in self.readings:
+                raise BadQuestion(f"There's no reading called {name!r}.")
+        own = {name: "\n".join(body) for name, _, body in parts if name in ("schema", "rows")}
+        if own:
+            question.data = self.load(own.get("rows", ""), head.get("data"), own.get("schema"))
+        elif head.get("data"):
+            question.data = self.data(head["data"])
+        else:
+            raise BadQuestion("It has no data: line and no --- schema.")
+        labels = dict(question.data.labels)
+        for name, at, body in parts:
+            if name not in ("schema", "rows"):
+                self.part(question, name, at, body, labels)
+        if not question.steps:
+            raise BadQuestion("It doesn't ask anything.")
+        for step in question.steps:
+            self.finish(step)
+        return question
+
+    def part(self, question, name, at, body, labels):
+        word, _, rest = name.partition(" ")
+        text = "\n".join(body).strip("\n")
+        if word == "ask" and not rest:
+            question.steps.append(Step(at, text))
+            return
+        if not question.steps:
+            raise BadQuestion(f"--- {name} comes before any --- ask.")
+        step = question.steps[-1]
+        done = step.columns is not None or step.code or step.changed is not None
+        if name == "params":
+            if done or step.params:
+                raise BadQuestion("--- params goes straight after --- ask, once.")
+            step.params = question.data.unlabel(read_json(text, "--- params", halves=True), labels)
+            if not isinstance(step.params, dict):
+                raise BadQuestion("--- params needs a JSON object.")
+        elif word == "answer" and rest in ("", "any order", "tied"):
+            if done:
+                raise BadQuestion("One --- ask has two results.")
+            self.answer(question.data, step, rest, body, labels)
+        elif word == "refuse":
+            if done:
+                raise BadQuestion("One --- ask has two results.")
+            self.refusal(step, rest, body)
+        elif word == "changed" and re.fullmatch(r"\d{1,9}", rest, re.ASCII):
+            if step.code or step.changed is not None:
+                raise BadQuestion("--- changed is here twice, or it follows a refusal.")
+            step.changed = int(rest)
+        elif name == "after":
+            if step.after is not None or not done or step.code:
+                raise BadQuestion("--- after goes once, after an answer or --- changed.")
+            step.after = self.after(body, labels)
+        elif name in ("sql", "sqlite", "postgres"):
+            if name in step.sql:
+                raise BadQuestion(f"One --- ask has two --- {name} parts.")
+            step.sql[name] = text
+        else:
+            raise BadQuestion(f"There's no part called --- {name}. Use one of {', '.join(PARTS)}.")
+
+    def answer(self, data, step, order, body, labels):
+        lines = [line.strip() for line in body]
+        while lines and not lines[0]:
+            lines.pop(0)
+        if not lines:
+            raise BadQuestion("The answer has no headings.")
+        columns = json.loads(lines[0], object_pairs_hook=list) if self.is_json(lines[0]) else None
+        if not columns or not all(isinstance(c, tuple) and isinstance(c[1], str) for c in columns):
+            raise BadQuestion(f"The answer should start with its headings and types, and not {lines[0][:80]}")
+        step.columns = [tuple(c) for c in columns]
+        types = [kind for _, kind in columns]
+        groups, takes = [[]], [None]
+        for line in lines[1:]:
+            if not line:
+                if order == "tied" and groups[-1]:
+                    groups.append([])
+                    takes.append(None)
+                continue
+            take = re.fullmatch(r"take (\d{1,9})", line, re.ASCII)
+            if take and order == "tied" and not groups[-1] and takes[-1] is None:
+                takes[-1] = int(take[1])
+                continue
+            row = data.unlabel(read_json(line, "A row"), labels)
+            if isinstance(row, list) and len(row) == len(types):
+                row = [self.loosen(k, v) for k, v in zip(types, row)]
+            wrong = row_problem(types, row)
+            if wrong:
+                raise BadQuestion(f"The expected row {line} can't be right. {wrong}.")
+            groups[-1].append(row)
+        if order == "tied":
+            pairs = [(tuple(g), len(g) if n is None else n) for g, n in zip(groups, takes) if g or n]
+            for members, take in pairs:
+                if not 0 < take <= len(members):
+                    raise BadQuestion(f"take {take} doesn't fit a group of {len(members)}.")
+            step.rows = Loose(tuple(pairs))
+        else:
+            step.rows = Loose.any_order(groups[0]) if order else Loose.in_order(groups[0])
+
+    @staticmethod
+    def is_json(line):
+        try:
+            json.loads(line)
+            return True
+        except ValueError:
+            return False
+
+    def loosen(self, type, value):
+        """Reads {"any order": [...]} where a list is expected."""
+        name, items = split_type(type)
+        if name != "list" or value is None:
+            return value
+        loose = isinstance(value, dict) and list(value) == ["any order"] and isinstance(value["any order"], list)
+        members = value["any order"] if loose else value
+        if not isinstance(members, list):
+            return value
+        if len(items) == 1:
+            members = [self.loosen(items[0], v) for v in members]
+        else:
+            members = [[self.loosen(k, x) for k, x in zip(items, v)] if isinstance(v, list) and len(v) == len(items)
+                       else v for v in members]
+        return Loose.any_order(members) if loose else members
+
+    def refusal(self, step, code, body):
+        if code not in self.codes:
+            raise BadQuestion(f"There's no error code called {code!r}.")
+        step.code = code
+        for line in filter(None, map(str.strip, body)):
+            blocked = re.fullmatch(r"blocked by (\w+)\.(\w+) (\d{1,9})", line, re.ASCII)
+            if line.startswith("mentions "):
+                step.mentions.append(line[9:].strip())
+            elif blocked:
+                step.blockers.append({"table": blocked[1], "field": blocked[2], "count": int(blocked[3])})
+            else:
+                raise BadQuestion(f"After --- refuse, use mentions or blocked by. It says {line[:80]!r}")
+
+    def after(self, body, labels):
+        """Gives (sign, table or None, label or None, values or None) for each line."""
+        found = []
+        for line in filter(None, map(str.strip, body)):
+            sign, _, rest = line.partition(" ")
+            table = re.fullmatch(r"table (\w+)", rest, re.ASCII)
+            row = re.fullmatch(r"(\w+)(?: ([^\s{]+))? (\{.*\})", rest)
+            changed = re.fullmatch(r"(\S+) (\{.*\})", rest)
+            if sign == "+" and table:
+                found.append(("table", table[1], None, None))
+            elif sign == "+" and row:
+                found.append(("+", row[1], row[2], self.fields(row[3])))
+                if row[2]:
+                    if row[2] in labels:
+                        raise BadQuestion(f"There's already a row with the label {row[2]!r}.")
+                    labels[row[2]] = row[1], Label(row[2])
+            elif sign == "-" and re.fullmatch(r"\S+", rest):
+                found.append(("-", None, rest, None))
+            elif sign == "~" and changed:
+                found.append(("~", None, changed[1], self.fields(changed[2])))
+            else:
+                raise BadQuestion(f"This line in --- after makes no sense: {line[:80]}")
+        for sign, _, label, _ in found:
+            if sign in "-~" and label not in labels:
+                raise BadQuestion(f"There's no row with the label {label!r}.")
+            if sign in "-~" and sum(label == other for _, _, other, _ in found) > 1:
+                raise BadQuestion(f"--- after names {label!r} twice.")
+        return found
+
+    def fields(self, text):
+        found = read_json(text, "A line in --- after")
+        if not isinstance(found, dict):
+            raise BadQuestion(f"This should be a JSON object: {text[:80]}")
+        return found
+
+    def finish(self, step):
+        if step.columns is None and step.code is None and step.changed is None:
+            raise BadQuestion("An --- ask has no --- answer, --- refuse or --- changed.")
+        if step.code is None and step.after is None and (writes(step.ask) or step.changed):
+            raise BadQuestion("It changes something and has no --- after. Say what's different, or leave --- after "
+                              "empty if nothing is.")
+        if step.after is not None and step.changed is None:
+            raise BadQuestion("It has --- after and no --- changed, so a wrong count would go unnoticed.")

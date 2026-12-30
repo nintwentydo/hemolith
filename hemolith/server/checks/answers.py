@@ -179,21 +179,30 @@ def other_types(server):
     c = server.client()
     some_id = str(uuid.UUID(int=rng.getrandbits(128)))
     deep = "[" * 128 + "]" * 128
-    document = '{"b": 1.10, "a": [1e400, 12345678901234567890, "\\u00e9"], "a": null}'
+    document = '{"b": 1.10, "a": [1e300, 9223372036854775807, "\\u00e9"], "A": null}'
     got = echo(c, f'{{"yes":true,"no":{{"boolean":false}},"none":null,"bytes":{{"bytes":"00ffAB"}},"choice":{{"enum":"open"}},'
                   f'"row":{{"id":"{some_id}"}},"there":{{"table":"Post","id":"{some_id}"}},"words":{{"text":"2026-12-31"}},"plain":"2026-12-31"}}')
     want = {"yes": ("boolean", True), "no": ("boolean", False), "none": ("null", None), "bytes": ("bytes", "00ffab"), "choice": ("enum", "open"),
             "row": ("id", some_id), "there": ("id", {"table": "Post", "id": some_id}), "words": ("text", "2026-12-31"), "plain": ("text", "2026-12-31")}
     expect(got == want, f"got {got}")
-    # JSON goes through untouched: big numbers, repeated keys and all.
+    # JSON goes through untouched, spaces, zeros and all. What an app couldn't read back is refused.
     status, body = c.send(f'{{"database":"shop","query":"echo","parameters":{{"j":{{"json":{document}}},"d":{{"json":{deep}}}}}}}'.encode())
     expect(document.encode() in body and deep.encode() in body, f"JSON came back changed: {body[:300]}")
     refused(c, f'{{"a":{{"json":[{deep}]}}}}', "json_too_deep")
+    refused(c, '{"a":{"json":{"b":1,"\\u0062":2}}}', "json_name_twice")
+    refused(c, '{"a":{"json":[9223372036854775808]}}', "json_int_too_big")
+    for number in ("1e400", "0.12345678901234567890", "1e-400"):
+        refused(c, f'{{"a":{{"json":{{"b":{number}}}}}}}', "json_too_many_digits")
     kinds = c.ask("parameters", {"words": {"text": "x"}, "plain": "x", "n": 1, "m": 1.5})["rows"]
     expect(kinds == [["words", "text"], ["plain", "text to match"], ["n", "int"], ["m", "decimal"]], f"got {kinds}")
     lists = c.ask("lists")
     expect([k["type"] for k in lists["columns"]] == ["list(int)", "list(text, decimal(2), list(boolean))"], f"got {lists['columns']}")
     expect(lists["rows"] == [[[1, 2, 3], [["bolt", "12.50", [True]]]]], f"got {lists['rows']}")
+    # A row in a hidden table is an object too, with no name in it. A parameter can't be written that way.
+    status, body = c.send(json.dumps({"database": "shop", "query": f"references {some_id}"}))
+    want = f'{{"columns":[{{"name":"about","type":"id"}}],"rows":[[{{"table":"Post","id":"{some_id}"}}],[{{"table":null,"id":"{some_id}"}}]],"changed":0,"complete":true}}'
+    expect(status == 200 and body.decode() == want, f"references came back as {status} {body.decode()}")
+    refused(c, f'{{"a":{{"table":null,"id":"{some_id}"}}}}', "bad_parameter")
     changed = c.ask("change 7")
     expect(changed == {"changed": 7, "complete": True}, f"got {changed}")
 

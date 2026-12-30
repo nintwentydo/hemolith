@@ -97,12 +97,21 @@ priv fn look_in<P: Raw>(p: P, level: u8, key: [u8], mut out: Vec<u8>) -> Found {
 
 /// Looks up `key`. If it's there, `out` becomes its value. If not, or if this fails, `out` is left empty.
 pub fn get<S: PageReader + std.Copy>(s: S, root: Root, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
     get_from(Source { s, drafts: .None }, root, key, mut out)?
 }
 
+/// Looks up `key`. If it's there, its value is added to the end of `out`. If not, or if this fails, `out` stays as it was.
+pub fn get_onto<S: PageReader + std.Copy>(s: S, root: Root, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    get_from(Source { s, drafts: .None }, root, key, mut out)?
+}
+
+/// Adds to the end of `out`. A page may be shown wrong before it's shown right, or before the read fails, so `out` always goes
+/// back to how long it was.
 priv fn get_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
-    out.clear()
     if root.entries == 0 { return false }
+    let had = out.len()
+    errdefer out.truncate(had)
     let at = root.at
     let level = root.level
     while true {
@@ -110,14 +119,14 @@ priv fn get_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, key: [u8]
         if at.page == 0 {
             if src.draft(at) is .Some(p) { found = look_in(p, level, key, mut out) }
         } else {
-            read(src.s, at) { p => out.clear(); found = look_in(p, level, key, mut out) }?
+            read(src.s, at) { p => out.truncate(had); found = look_in(p, level, key, mut out) }?
         }
         match found {
-            .Bad => { out.clear(); fail damaged(src.name(at)) },
+            .Bad => fail damaged(src.name(at)),
             .Below { to } => { at = to; level -= 1 },
             .Absent => return false,
             .Here { long } => {
-                if long is .Some(v) { load_long(src, v, mut out)? }
+                if long is .Some(v) { load_onto(src, v, mut out)? }
                 return true
             },
         }

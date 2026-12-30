@@ -230,6 +230,30 @@ test "a default has to fit its field exactly" {
     assert refusal([one(.Decimal(0), long)])?.starts_with("bad_default")
 }
 
+test "a choice can't have a control character in it" {
+    // Either side of both runs of them, and characters that end in the same byte as one.
+    let cases = [
+        (0x00u32, false), (0x1f, false), (0x20, true), (0x7e, true), (0x7f, false), (0x80, false), (0x85, false), (0x9f, false),
+        (0xa0, true), (0xc0, true), (0xdf, true), (0x100, true), (0x2019, true),
+    ]
+    for (scalar, allowed) in cases {
+        let odd: str = ""
+        std.text.push_scalar(mut odd, scalar)
+        for text in [odd.clone(), "a${odd.clone()}b", "é$odd"] {
+            let by_change: [Change; 4] = [
+                .CreateType { name: "E", choices: ["x", text.clone()] },
+                table("T", [field("a", .Choices([text.clone()]))]),
+                .AddChoice { of: .Named("Status"), choice: text.clone() },
+                rename_choice("sent", text),
+            ]
+            for change in by_change {
+                let said = refusal([change.clone()])?
+                if allowed { assert said == "allowed" } else { assert said.starts_with("bad_choice") }
+            }
+        }
+    }
+}
+
 test "types, rules and indexes that make no sense are refused" {
     assert refusal([table("T", [])])? == "no_fields all: T needs at least one field."
     assert refusal([table("T", [field("a", .Decimal(29))])])?.starts_with("bad_places")

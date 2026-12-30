@@ -103,7 +103,11 @@ priv fn pick_cell(mut p: Picker, t: ColumnType) -> Cell {
         .Date => .Value(.Date([hemolith.value.MIN_DATE, hemolith.value.MAX_DATE, 0i32, -1i32, 20_000i32][below(mut p, 5)])),
         .Time => .Value(.Time([0i64, hemolith.value.DAY_MICROS - 1, below(mut p, 86_400_000_000).to_i64()][below(mut p, 3)])),
         .Timestamp => .Value(.Timestamp([hemolith.value.MIN_TIMESTAMP, hemolith.value.MAX_TIMESTAMP, 0i64, -1i64, below(mut p, 4_000_000_000_000_000).to_i64()][below(mut p, 5)])),
-        .Id => .Row { table: if below(mut p, 2) == 0 { .None } else { .Some(pick_text(mut p)) }, id: pick_uuid(mut p) },
+        .Id => match below(mut p, 3) {
+            0 => .Row { table: .None, id: pick_uuid(mut p) },
+            1 => .HiddenRow { id: pick_uuid(mut p) },
+            _ => .Row { table: .Some(pick_text(mut p)), id: pick_uuid(mut p) },
+        },
         .Null => .Value(.Missing),
         .List(parts) => {
             let items: Vec<Cell> = []
@@ -128,6 +132,7 @@ priv fn write_cell(mut w: AnswerWriter, t: ColumnType, cell: Cell) fails { Error
         .Choice(name) => w.choice(name)?,
         .Row { table: .None, id } => w.id(id)?,
         .Row { table: .Some(table), id } => w.id_in(table, id)?,
+        .HiddenRow { id } => w.id_in_hidden(id)?,
         .List(items) => {
             let parts: Vec<ColumnType> = match t { .List(parts) => parts.clone(), _ => [] }
             w.begin_list()?
@@ -154,6 +159,7 @@ priv fn same_cell(a: Cell, b: Cell) -> bool {
         },
         (.Choice(x), .Choice(y)) => x == y,
         (.Row { table: s, id: x }, .Row { table: t, id: y }) => s == t && x == y,
+        (.HiddenRow { id: x }, .HiddenRow { id: y }) => x == y,
         (.List(x), .List(y)) => {
             if x.len() != y.len() { return false }
             for i in 0..x.len() { if !same_cell(x[i], y[i]) { return false } }

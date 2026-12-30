@@ -126,6 +126,32 @@ priv fn run(n: u64, hot: bool, file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdi
         for i in 0u64..looks { put_key(mut key, std.hash.mix64(i) % n); if hemolith.pages.get(s, root, key, mut val)? { sum += 1 } }
         say("get", std.perf.now_ns() - t, looks)?
         let t = std.perf.now_ns()
+        for i in 0u64..looks { put_key(mut key, std.hash.mix64(i) % n); val.clear(); if hemolith.pages.get_onto(s, root, key, mut val)? { sum += 1 } }
+        say("get_onto", std.perf.now_ns() - t, looks)?
+        // The same 20 entries as `under`, and then 20 from the middle of the tree on, with no end near.
+        let end: Vec<u8> = []
+        for way in [hemolith.pages.Direction.Forwards, hemolith.pages.Direction.Backwards] {
+            let name = if way == .Forwards { "forwards" } else { "backwards" }
+            let t = std.perf.now_ns()
+            for i in 0u64..looks {
+                let first = std.hash.mix64(i) % (n / PER)
+                key.clear()
+                key.push_u64_be(first)
+                end.clear()
+                end.push_u64_be(first + 1)
+                let _ = hemolith.pages.part(s, root, key, .Some(end), way, 1000, mut got)?
+                sum += got.len()
+            }
+            say("part, a range of 20, $name", std.perf.now_ns() - t, looks)?
+            let t = std.perf.now_ns()
+            for i in 0u64..looks {
+                put_key(mut key, std.hash.mix64(i) % n)
+                let _ = if way == .Forwards { hemolith.pages.part(s, root, key, .None, way, 20, mut got)? } else { hemolith.pages.part(s, root, [], .Some(key), way, 20, mut got)? }
+                sum += got.len()
+            }
+            say("part, 20 of a long range, $name", std.perf.now_ns() - t, looks)?
+        }
+        let t = std.perf.now_ns()
         let c = hemolith.pages.Cursor.open(s, root, [], .None, .Forwards)
         let seen: u64 = 0
         while c.next()? { seen += 1; sum = sum.wrapping_add(c.key().len()) }
