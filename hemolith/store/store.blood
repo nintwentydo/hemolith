@@ -334,8 +334,10 @@ pub fn Store.stats(s: Store) -> Stats {
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { core, log } = move s
     // So that nothing that happens to the log from here on can pass for a power cut. It's only a help, so it doesn't matter if it fails.
-    log.note() ?? {}
-    core.tell_end() ?? {}
+    if !core.is_stopped() {
+        log.note() ?? {}
+        core.tell_end() ?? {}
+    }
     log.close()
     core.close()
 }

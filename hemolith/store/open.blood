@@ -146,14 +146,16 @@ priv fn find_root(data: std.os.Fd) -> Found needs { std.sys.Fs } fails { Error }
     Found { space, root, older: holding, mark, unsure, known, room: size / hemolith.pages.PAGE }
 }
 
-/// How long each of the log's files is. Only ask while no write can add to the log. A file that's in the middle of growing might not
-/// stay that long.
+/// How long each of the log's files is, in bytes but only counting whole blocks. After a power cut there can be part of a block at the
+/// end, and the log drops that when it can't grow a file. Only ask while no write can add to the log. A file that's in the middle of
+/// growing might not stay that long.
 fn log_sizes(folder: str) -> (u64, u64) needs { std.sys.Fs } fails { Error } { (size_of_file("$folder/log0")?, size_of_file("$folder/log1")?) }
 
 priv fn size_of_file(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
     let file = std.sys.Fs.open(path, .Read) catch { e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.size(file) catch { e => fail disk_error(e) }
+    let size = std.sys.Fs.size(file) catch { e => fail disk_error(e) }
+    size / LOG_BLOCK * LOG_BLOCK
 }
 
 /// The log can't tell that the end of a file is gone, because what's left of it makes sense. Its files never get shorter, so this can.

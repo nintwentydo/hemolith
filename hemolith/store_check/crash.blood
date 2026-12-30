@@ -127,7 +127,8 @@ priv fn ask(s: hemolith.store.Session) needs { std.sys.Fs, std.sys.Stdio } fails
 priv fn keep_going(db: hemolith.store.Store, who: u64, callers: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { hemolith.store.Error } {
     let s = db.open_session()?
     defer s.close()
-    let i = who
+    // Each run starts somewhere else, so even a short one can come to a load.
+    let i = who + count_in(s)?
     while true {
         i += 1
         if who == callers { s.upkeep()?; std.tasks.sleep(std.time.millis(5)) ?? {} }
