@@ -303,6 +303,8 @@ MISTAKES = [
      attack("a client that has gone")),
     ("a client that has gone is looked for while still watching for room to send", S + "socket.blood",
      "    !watch(fd, mut c, false) || is_gone(", "    is_gone(", attack("a client that has gone")),
+    ("a big request's buffer stays", S + "socket.blood", "    if c.rx.cap() > 2 * READ_BYTES {", "    if false && c.rx.cap() > 2 * READ_BYTES {", BLOOD_SERVER),
+    ("a big answer's buffer stays", S + "socket.blood", "    if c.tx.cap() > 2 * READ_BYTES && ", "    if false && ", BLOOD_SERVER),
 
     # What the client is told
     ("the biggest body is told to try again for ever", S + "settings.blood",
