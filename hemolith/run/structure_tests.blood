@@ -1,0 +1,108 @@
+/// Commands that change the structure: what's refused, and that a refused one changes nothing.
+namespace hemolith.run
+
+priv const TWO_TABLES: str = "
+    create table Person (name text unique, size int check (size > 0) optional, day date optional, at timestamp optional, extra json optional);
+    create table Friend (a references Person, b references Person, between a and b inverse friends);
+    create table Follow (who references Person, whom references Person, from who to whom);
+    create table Chat (title text, named by title);
+    insert into Person set name = 'Ann', size = 1"
+
+/// The code for a request on its own copy of [[TWO_TABLES]], or "fine". A refused one has to change nothing.
+priv fn code_for(text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    let store = store_with(TWO_TABLES)?
+    defer MemoryStore.release(move store)
+    let before = hemolith.schema.save(store.schema())?
+    let said = say(store, text, Params.new(), anything)
+    if said.starts_with("changed") { return "fine" }
+    assert hemolith.schema.save(store.schema())? == before
+    said
+}
+
+/// Every request in a list has to be refused with a code.
+priv fn all_refused(code: str, requests: Vec<str>) needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    for text in requests {
+        let said = code_for(text)?
+        if !said.starts_with("$code ") { dbg("$text: $said") }
+        assert said.starts_with("$code ")
+    }
+}
+
+test "a starting value is a plain value of the field's type" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        all_refused("bad_rule", [
+            "create table T (n int default 1 + 1)",
+            "create table T (n int default -(1))",
+            "create table T (n int default $$a)",
+            "create table T (n int optional default null)",
+            "create table T (n int, m int default n)",
+            "alter table Person alter column size set default 1 + 1",
+            "alter table Person alter column size set default null",
+            "alter table Person alter column day set default 'soon'",
+            "create table T (j json default '{')",
+        ])?
+        for text in ["create table T (n int default -1)", "create table T (d date default '2026-01-01', t timestamp default now())", "alter table Person alter column day set default '2026-01-01'"] {
+            let said = code_for(text)?
+            if said != "fine" { dbg("$text: $said") }
+            assert said == "fine"
+        }
+    }
+}
+
+test "dropping something has to name what's there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (code, text) in [
+            ("bad_ends", "alter table Friend drop from a to b"),
+            ("bad_ends", "alter table Follow drop from whom to who"),
+            ("bad_ends", "alter table Follow drop between who and whom"),
+            ("bad_ends", "alter table Person drop between a and b"),
+            ("bad_ends", "alter table Follow drop inverse"),
+            ("bad_ends", "alter table Follow drop from who to whom, drop from who to whom"),
+            ("bad_rule", "alter table Chat drop named by name"),
+            ("bad_rule", "alter table Person drop named by name"),
+            ("unknown_rule", "alter table Person drop check (size > 1)"),
+            ("unknown_rule", "alter table Person drop unique (size)"),
+            ("unknown_rule", "alter table Person drop constraint nothing"),
+        ] { all_refused(code, [text.clone()])? }
+        for text in [
+            "alter table Friend drop between b and a",
+            "alter table Friend drop inverse",
+            "alter table Follow drop from who to whom, add between who and whom, drop between who and whom",
+            "alter table Chat drop named by title",
+            "alter table Chat rename column title to label, drop named by label",
+            "alter table Person drop check (size > 0), drop unique (name)",
+        ] {
+            let said = code_for(text)?
+            if said != "fine" { dbg("$text: $said") }
+            assert said == "fine"
+        }
+    }
+}
+
+test "a name can't be used twice, even inside one command" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        all_refused("field_taken", [
+            "alter table Person add column n int optional, add column n int optional",
+            "alter table Person add column size int optional",
+        ])?
+        all_refused("rule_taken", [
+            "alter table Person add constraint k check (size < 9), add constraint k check (size < 8)",
+            "create table T (a int, b int, constraint k check (a > 1), constraint k check (b > 1))",
+        ])?
+    }
+}
+
+test "half of a two-part character is refused in JSON, wherever it's written" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for text in [
+            "update Person set extra = json '\"\\ud800\"' where true",
+            "update Person set extra = '\"\\ud800\"' where true",
+            "select name from Person where extra = json '\"\\ud800\"'",
+            "create table T (j json default '\"\\ud800\"')",
+        ] {
+            let said = code_for(text)?
+            if !said.starts_with("bad_") { dbg("$text: $said") }
+            assert said.starts_with("bad_")
+        }
+    }
+}
