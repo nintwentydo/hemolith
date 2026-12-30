@@ -1,0 +1,421 @@
+/// The full check: whether everything in the tables agrees with everything else.
+///
+/// The rows and the schema say what should be in every other tree. This works that out in its own way, without [[Plan]] or the code
+/// that saves rows, so a mistake in those can't hide here too. It looks every reference up by ID, for the same reason.
+///
+/// For each tree it adds up a hash of every entry there should be, and of every entry there is. If the two sums and counts are the
+/// same, nothing is missing and nothing is extra. If they aren't, it goes through that tree again slowly, to name what's wrong.
+namespace hemolith.tables
+
+/// Something that doesn't agree with the rest.
+@derive(Eq, Show)
+pub struct Problem {
+    /// A short name that won't change.
+    pub code: str,
+    /// The table it's about, or 0.
+    pub table: u32,
+    /// The index it's about, or 0. For a link that goes both ways, the lower one of its two.
+    pub index: u32,
+    /// The row it's about, or 0.
+    pub number: u64,
+    pub detail: str = "",
+}
+
+/// Checks a moment, and gives up to `most` problems. An empty list means that all of it is right.
+///
+/// It reads everything, so it takes a while. Writes carry on, because it only looks at the moment. It doesn't look for damage in the
+/// files, beyond what it reads. [[Session.check_files]] does that.
+pub fn check(m: Moment, most: u64) -> Vec<Problem> needs { std.sys.Fs } fails { Error } {
+    let c = Checker { schema: m.s.plan.schema.clone(), keys: m.s.db.keys.clone(), hashes: two_keys(m.s.db.map_key), most, problems: [], limit: 0, wanted: Wanted {}, row: [] }
+    let done = try c.look(m.snapshot)
+    if done is .Err(e) { fail read_error(page_fault(e)) }
+    c.problems
+}
+
+/// Reads every page of the data file and checks that they make sense together. It moves what's safe in the log into the data file
+/// first.
+pub fn Session.check_files(s: Session) -> Vec<hemolith.pages.Problem> needs { std.sys.Fs } fails { Error } { s.inner.check() catch { e => fail store_error(e) } }
+
+priv struct Checker {
+    schema: hemolith.schema.Schema,
+    keys: Vec<IdKey>,
+    hashes: (std.crypto.SipKey, std.crypto.SipKey),
+    most: u64,
+    problems: Vec<Problem>,
+    /// Every ID of ours has to be from before this.
+    limit: u64,
+    wanted: Wanted,
+    row: Vec<u8>,
+}
+
+/// One tree that the rows of a table decide.
+priv struct Shape { tree: u64, index: u32, holds: Holds }
+
+priv enum Holds {
+    /// The number of each row, by ID.
+    Ids,
+    /// An entry for each row, by the value of some fields. `pair` is two of them that go smaller first.
+    Sorted { fields: Vec<SortedBy>, pair: Option<(u64, u64)>, is_unique: bool },
+    /// Rows by what they point at, through one field, or through both ends of a link.
+    Links { near: u16, far: Option<u16>, both_ways: bool, several: bool },
+}
+
+priv struct SortedBy { field: hemolith.schema.Field, descending: bool }
+
+/// The entries that one row should have, one after the other.
+priv struct Wanted { bytes: Vec<u8> = [], entries: Vec<WantedEntry> = [], points: Vec<Pointing> = [] }
+
+@derive(Copy)
+priv struct WantedEntry { shape: u64, at: u64, key: u64, value: u64 }
+
+/// Where a reference points, going by the ID in its row. `number` is 0 if that row isn't there.
+@derive(Copy)
+priv struct Pointing { slot: u16, table: u32, number: u64 }
+
+@derive(Copy, Eq)
+priv struct Sum { a: u64, b: u64, count: u64 }
+
+priv fn two_keys(key: std.crypto.SipKey) -> (std.crypto.SipKey, std.crypto.SipKey) {
+    let b: Vec<u8> = []
+    b.push_u64_be(key.hash24(b"one"))
+    b.push_u64_be(key.hash24(b"two"))
+    (key, sip_key(b))
+}
+
+@overflow(wrap)
+priv fn Sum.add(mut s: Sum, keys: (std.crypto.SipKey, std.crypto.SipKey), key: [u8], value: [u8], mut spare: Vec<u8>) {
+    spare.clear()
+    spare.push_u64_be(key.len())
+    spare.push_bytes(key)
+    spare.push_bytes(value)
+    s.a = s.a + keys.0.hash24(spare)
+    s.b = s.b + keys.1.hash24(spare)
+    s.count += 1
+}
+
+priv fn Checker.report(mut c: Checker, code: str, table: u32, index: u32, number: u64, detail: str) {
+    if c.problems.len() < c.most { c.problems.push(Problem { code: code.clone(), table, index, number, detail: detail.clone() }) }
+}
+
+/// Copies a cursor's value into `out`, whether it's short or long.
+priv fn take_value(t: hemolith.store.Tree, value: hemolith.pages.Value, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    match value {
+        .Short { bytes } => { out.clear(); out.push_bytes(bytes) },
+        .Long { value: long } => t.load(long, mut out)?,
+    }
+}
+
+priv fn Checker.look(mut c: Checker, n: hemolith.store.Snapshot) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let known: Vec<u64> = [META, REPLIES]
+    let reserves = c.look_at_settings(n)?
+    c.look_at_replies(n)?
+    let tables = c.schema.tables().to_vec()
+    for t in tables {
+        known.push(rows_tree(t.number))
+        known.push(used_tree(t.number))
+        let shapes = shapes_of(t)
+        for x in shapes { known.push(x.tree) }
+        let first_free: u64 = 0
+        for (table, number) in reserves { if table == t.number { first_free = number } }
+        c.look_at_table(n, t, shapes, first_free)?
+        c.look_at_used(n, t.number)?
+    }
+    for tree in n.trees()? { if !known.any({ x => x == tree }) { c.report("extra_tree", 0, 0, 0, "tree $tree") } }
+}
+
+/// Checks what the database remembers about itself, and gives the first number that isn't set aside in each table.
+priv fn Checker.look_at_settings(mut c: Checker, n: hemolith.store.Snapshot) -> Vec<(u32, u64)> needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let reserves: Vec<(u32, u64)> = []
+    let t = n.tree(META)?
+    let head: Vec<u8> = []
+    let pieces: u64 = if t.get(b"schema", mut head)? && head.len() == 20 { std.bytes.load_u32_be(head, 16).to_u64() } else { 0 }
+    let all = t.cursor([], .None, .Forwards)
+    let value: Vec<u8> = []
+    while all.next()? {
+        take_value(t, all.value(), mut value)?
+        let key = all.key()
+        if key == b"format" || key == b"database" || key == b"schema" || key == b"keys" || key == b"floor" { continue }
+        if key == b"ids" && value.len() == 8 { c.limit = std.bytes.load_u64_be(value, 0); continue }
+        if key.len() == 9 && key[..5] == b"piece" && std.bytes.load_u32_be(key, 5).to_u64() < pieces { continue }
+        if key.len() == 8 && key[..4] == b"next" && value.len() == 8 {
+            let table = std.bytes.load_u32_be(key, 4)
+            reserves.push((table, std.bytes.load_u64_be(value, 0)))
+            if c.schema.table(table).is_some() { continue }
+        }
+        c.report("extra_setting", 0, 0, 0, std.text.from_utf8_lossy(key))
+    }
+    reserves
+}
+
+priv fn Checker.look_at_replies(mut c: Checker, n: hemolith.store.Snapshot) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let floor: Vec<u8> = []
+    let has_floor = n.tree(META)?.get(b"floor", mut floor)?
+    let t = n.tree(REPLIES)?
+    let all = t.cursor([], .None, .Forwards)
+    let value: Vec<u8> = []
+    while all.next()? {
+        take_value(t, all.value(), mut value)?
+        let key = all.key()
+        if key.len() != 16 || value.len() < FINGERPRINT || !hemolith.value.is_v7(id_at(key, 0)) { c.report("bad_reply", 0, 0, 0, ""); continue }
+        if has_floor && !(std.bytes.cmp(key, floor) is .Greater) { c.report("reply_below_floor", 0, 0, 0, "${id_at(key, 0)}") }
+    }
+}
+
+/// An ID that's been used up belongs to an app, and no row has it.
+priv fn Checker.look_at_used(mut c: Checker, n: hemolith.store.Snapshot, table: u32) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let all = n.tree(used_tree(table))?.cursor([], .None, .Forwards)
+    let live = n.tree(ids_tree(table))?
+    let found: Vec<u8> = []
+    while all.next()? {
+        let key = all.key()
+        let is_empty = match all.value() { .Short { bytes } => bytes.len() == 0, .Long { .. } => false }
+        if key.len() != 16 || !is_empty { c.report("bad_used_id", table, 0, 0, ""); continue }
+        let id = id_at(key, 0)
+        if is_ours(c.keys, table, id) { c.report("used_id_is_ours", table, 0, 0, "$id") }
+        if live.get(key, mut found)? { c.report("used_id_has_a_row", table, 0, 0, "$id") }
+    }
+}
+
+/// Every tree that the rows of a table decide.
+priv fn shapes_of(t: hemolith.schema.Table) -> Vec<Shape> {
+    let shapes: Vec<Shape> = [Shape { tree: ids_tree(t.number), index: 0, holds: .Ids }]
+    for u in t.uniques {
+        let fields = [SortedBy { field: f.to_owned(), descending: false } for slot in u.fields if t.field(slot) is .Some(f)]
+        shapes.push(Shape { tree: index_tree(u.number), index: u.number, holds: .Sorted { fields, pair: t.either_way(u), is_unique: true } })
+    }
+    for x in t.indexes {
+        let fields = [SortedBy { field: f.to_owned(), descending: each.descending } for each in x.fields if t.field(each.slot) is .Some(f)]
+        shapes.push(Shape { tree: index_tree(x.number), index: x.number, holds: .Sorted { fields, pair: .None, is_unique: false } })
+    }
+    for f in t.fields {
+        let .Some(own) = f.index else { continue }
+        let several = if f.kind is .Reference(targets) { targets.len() > 1 } else { false }
+        let far: Option<u16> = .None
+        let both_ways = false
+        match t.ends {
+            .Some(.From { start, end }) => if f.slot == start { far = .Some(end) } else if f.slot == end { far = .Some(start) },
+            .Some(.Between { a, b, .. }) => if f.slot == a || f.slot == b { both_ways = true; far = .Some(if f.slot == a { b } else { a }) },
+            .None => {},
+        }
+        if both_ways {
+            // One tree for both ends, under the lower number. The first end to come up adds it.
+            let (a, b): (u16, u16) = if t.ends is .Some(.Between { a, b, .. }) { (a, b) } else { (f.slot, f.slot) }
+            let (x, y) = (index_in(t, a), index_in(t, b))
+            let lower = std.num.min(x, y)
+            if own == lower { shapes.push(Shape { tree: links_tree(lower), index: lower, holds: .Links { near: a, far: .Some(b), both_ways, several } }) }
+            continue
+        }
+        shapes.push(Shape { tree: links_tree(own), index: own, holds: .Links { near: f.slot, far, both_ways, several } })
+    }
+    shapes
+}
+
+priv fn index_in(t: hemolith.schema.Table, slot: u16) -> u32 { if t.field(slot) is .Some(f) { f.index ?? 0 } else { 0 } }
+
+priv fn Checker.look_at_table(mut c: Checker, n: hemolith.store.Snapshot, t: hemolith.schema.Table, shapes: [Shape], first_free: u64) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let want: Vec<Sum> = [Sum { a: 0, b: 0, count: 0 } for _ in shapes]
+    let spare: Vec<u8> = []
+    let rows = n.tree(rows_tree(t.number))?
+    let all = rows.cursor([], .None, .Forwards)
+    while all.next()? {
+        let .Some(number) = number_in(all.key()) else { c.report("bad_row_number", t.number, 0, 0, ""); continue }
+        take_value(rows, all.value(), mut c.row)?
+        if number >= first_free { c.report("number_not_set_aside", t.number, 0, number, "") }
+        c.look_at_row(n, t, number)?
+        c.want_entries(t, shapes, number)
+        for e in c.wanted.entries {
+            let (key, value) = c.wanted.parts(e)
+            want[e.shape].add(c.hashes, key, value, mut spare)
+        }
+    }
+    for i in 0..shapes.len {
+        let has = Sum { a: 0, b: 0, count: 0 }
+        let tree = n.tree(shapes[i].tree)?
+        let entries = tree.cursor([], .None, .Forwards)
+        let is_long = false
+        while entries.next()? {
+            match entries.value() { .Short { bytes } => has.add(c.hashes, entries.key(), bytes, mut spare), .Long { .. } => is_long = true }
+        }
+        if is_long || has != want[i] { c.name_differences(n, t, shapes, i)? }
+        if tree.entries() != has.count && !is_long { c.report("wrong_count", t.number, shapes[i].index, 0, "${tree.entries()} and ${has.count}") }
+        if shapes[i].holds is .Sorted { is_unique, .. } { if is_unique { c.look_for_clashes(n, t.number, shapes[i])? } }
+    }
+}
+
+/// What a field has in a row that's older than it counts as being there.
+priv fn value_in(row: hemolith.value.Row, f: hemolith.schema.Field) -> Option<hemolith.value.Value> {
+    match row.value(f.slot.to_u64(), f.kind) { .Here(v) => .Some(v), .Missing => .Some(.Missing), .NotYet => .Some(f.before.clone()), .Damaged => .None }
+}
+
+/// Checks a row, in `c.row`, by itself and against the rows it points at.
+priv fn Checker.look_at_row(mut c: Checker, n: hemolith.store.Snapshot, t: hemolith.schema.Table, number: u64) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    c.find_points(n, t)?
+    let bytes = c.row.clone()
+    let .Some(saved) = open_saved(bytes) else { c.report("damaged_row", t.number, 0, number, "too short"); return }
+    let .Some(row) = hemolith.value.Row.open(saved.row) else { c.report("damaged_row", t.number, 0, number, "no row in it"); return }
+    let form = try { if row.version == t.version { row.check(t.slots())? } else { row.check_old(t.slots())? } }
+    if row.version > t.version || form.is_err() { c.report("damaged_row", t.number, 0, number, "not a row of this table") }
+    if !hemolith.value.is_v7(saved.id) { c.report("bad_row_id", t.number, 0, number, "${saved.id}") }
+    if is_ours(c.keys, t.number, saved.id) && time_of(saved.id) >= c.limit { c.report("id_past_the_limit", t.number, 0, number, "${saved.id}") }
+    let pointers: Vec<Pointer> = []
+    if !read_pointers(saved.pointers, mut pointers) { c.report("damaged_row", t.number, 0, number, "bad pointers") }
+    for f in t.fields {
+        let .Some(v) = value_in(row, f) else { continue }
+        if v.is_missing() && !f.optional { c.report("missing_value", t.number, 0, number, f.name) }
+        if v is .Enum(choice) { if c.schema.choice_text(choice).is_none() { c.report("unknown_choice", t.number, 0, number, f.name) } }
+        if f.index.is_none() { continue }
+        let kept: u64 = 0
+        for p in pointers { if p.slot == f.slot { kept = p.number } }
+        let real = if c.wanted.point(f.slot) is .Some(p) { p.number } else { 0 }
+        if real == 0 && !v.is_missing() { c.report("points_at_nothing", t.number, 0, number, f.name) }
+        if kept != real { c.report("wrong_pointer", t.number, 0, number, "${f.name} has $kept and should have $real") }
+    }
+}
+
+priv fn Wanted.parts(w: Wanted, e: WantedEntry) -> ([u8], [u8]) from { w } {
+    let b = w.bytes.view_of()
+    (b[e.at..e.at + e.key], b[e.at + e.key..e.at + e.key + e.value])
+}
+
+priv fn Wanted.end_entry(mut w: Wanted, shape: u64, at: u64, key: u64) { w.entries.push(WantedEntry { shape, at, key, value: w.bytes.len() - at - key }) }
+
+priv fn Wanted.point(w: Wanted, slot: u16) -> Option<Pointing> {
+    for p in w.points { if p.slot == slot && p.number != 0 { return .Some(p) } }
+    .None
+}
+
+/// Works out every entry that the row in `c.row` should have. `find_points` comes first.
+priv fn Checker.want_entries(mut c: Checker, t: hemolith.schema.Table, shapes: [Shape], number: u64) {
+    c.wanted.bytes.clear()
+    c.wanted.entries.clear()
+    let .Some(saved) = open_saved(c.row) else { return }
+    let .Some(row) = hemolith.value.Row.open(saved.row) else { return }
+    for i in 0..shapes.len {
+        let at = c.wanted.bytes.len()
+        match shapes[i].holds {
+            .Ids => {
+                c.wanted.bytes.push_u64_be(saved.id.hi)
+                c.wanted.bytes.push_u64_be(saved.id.lo)
+                c.wanted.bytes.push_u64_be(number)
+                c.wanted.end_entry(i, at, 16)
+            },
+            .Sorted { fields, pair, .. } => {
+                let parts: Vec<Vec<u8>> = []
+                for each in fields {
+                    let part: Vec<u8> = []
+                    let v = value_in(row, each.field) ?? .Missing
+                    if (try hemolith.value.push_key(mut part, v, each.field.kind, each.descending)).is_err() { c.problems.push(Problem { code: "damaged_row", table: t.number, index: shapes[i].index, number }) }
+                    parts.push(part)
+                }
+                if pair is .Some((a, b)) { if std.bytes.cmp(parts[a], parts[b]) is .Greater { parts.swap(a, b) } }
+                for part in parts { c.wanted.bytes.push_bytes(part) }
+                c.wanted.bytes.push_u64_be(number)
+                let key = c.wanted.bytes.len() - at
+                c.wanted.end_entry(i, at, key)
+            },
+            .Links { near, far, both_ways, several } => {
+                let one = c.wanted.point(near)
+                let two: Option<Pointing> = if far is .Some(slot) { c.wanted.point(slot) } else { .None }
+                let (from, to) = (if one is .Some(p) { p.number } else { 0 }, if two is .Some(p) { p.number } else { 0 })
+                if from != 0 {
+                    if several { if one is .Some(p) { c.wanted.bytes.push_u32_be(p.table) } }
+                    c.wanted.bytes.push_u64_be(from)
+                    c.wanted.bytes.push_u64_be(number)
+                    let key = c.wanted.bytes.len() - at
+                    // The number at the other end times four, and which ends this row is at: 1, 2 or both.
+                    if far.is_some() { c.wanted.bytes.push_u64_le(to * 4 + if both_ways && from == to { 3 } else { 1 }) }
+                    c.wanted.end_entry(i, at, key)
+                }
+                if both_ways && to != 0 && to != from {
+                    let other = c.wanted.bytes.len()
+                    c.wanted.bytes.push_u64_be(to)
+                    c.wanted.bytes.push_u64_be(number)
+                    c.wanted.bytes.push_u64_le(from * 4 + 2)
+                    c.wanted.end_entry(i, other, 16)
+                }
+            },
+        }
+    }
+}
+
+/// Goes through one tree slowly, both ways round, to say which entries are missing, extra or wrong.
+priv fn Checker.name_differences(mut c: Checker, n: hemolith.store.Snapshot, t: hemolith.schema.Table, shapes: [Shape], i: u64) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let index = shapes[i].index
+    let already = c.problems.len()
+    let found: Vec<u8> = []
+    let rows = n.tree(rows_tree(t.number))?
+    let tree = n.tree(shapes[i].tree)?
+    let all = rows.cursor([], .None, .Forwards)
+    // Rows that make no sense by themselves have been reported, so this doesn't report them again.
+    let most = c.most
+    while c.problems.len() < most && all.next()? {
+        let number = number_in(all.key()) ?? continue
+        take_value(rows, all.value(), mut c.row)?
+        c.find_points(n, t)?
+        c.want_entries(t, shapes, number)
+        for at in 0..c.wanted.entries.len() {
+            let e = c.wanted.entries[at]
+            if e.shape != i { continue }
+            let (key, value) = c.wanted.parts(e)
+            let is_here = tree.get(key, mut found)?
+            let is_same = found.view_of() == value
+            if !is_here { c.report("missing_entry", t.number, index, number, "") } else if !is_same { c.report("wrong_entry", t.number, index, number, "") }
+        }
+    }
+    let entries = tree.cursor([], .None, .Forwards)
+    while c.problems.len() < most && entries.next()? {
+        let key = entries.key().to_vec()
+        take_value(tree, entries.value(), mut found)?
+        let number = (if shapes[i].holds is .Ids { number_in(found) } else { last_number(key) }) ?? 0
+        let is_wanted = false
+        if rows.get(number_key(number), mut c.row)? {
+            c.find_points(n, t)?
+            c.want_entries(t, shapes, number)
+            for e in c.wanted.entries { if e.shape == i && c.wanted.parts(e).0 == key { is_wanted = true } }
+        }
+        if !is_wanted { c.report("extra_entry", t.number, index, number, "") }
+    }
+    if c.problems.len() == already { c.report("entries_differ", t.number, index, 0, "") }
+}
+
+/// Looks up what the row in `c.row` points at, and reports nothing.
+priv fn Checker.find_points(mut c: Checker, n: hemolith.store.Snapshot, t: hemolith.schema.Table) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    c.wanted.points.clear()
+    let found: Vec<u8> = []
+    let bytes = c.row.clone()
+    let .Some(saved) = open_saved(bytes) else { return }
+    let .Some(row) = hemolith.value.Row.open(saved.row) else { return }
+    for f in t.fields {
+        let .Some(.Reference(to)) = value_in(row, f) else { continue }
+        let is_here = n.tree(ids_tree(to.table))?.get(id_key(to.id), mut found)?
+        c.wanted.points.push(Pointing { slot: f.slot, table: to.table, number: if is_here { number_in(found) ?? 0 } else { 0 } })
+    }
+}
+
+/// Rows with one whole key are next to each other in a unique rule. A key with a missing value never clashes.
+priv fn Checker.look_for_clashes(mut c: Checker, n: hemolith.store.Snapshot, table: u32, shape: Shape) needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let .Sorted { fields, .. } = shape.holds else { return }
+    let last: Vec<u8> = []
+    let has_last = false
+    let entries = n.tree(shape.tree)?.cursor([], .None, .Forwards)
+    while entries.next()? {
+        let key = entries.key()
+        if key.len() < 8 { continue }
+        let values = key[..key.len() - 8]
+        if has_last && values == last.view_of() {
+            if has_every_value(values, fields) { c.report("clash", table, shape.index, last_number(key) ?? 0, "") }
+        }
+        has_last = true
+        last.clear()
+        last.push_bytes(values)
+    }
+}
+
+priv fn has_every_value(values: [u8], fields: [SortedBy]) -> bool {
+    let r = hemolith.value.KeyReader.new(values)
+    for i in 0..fields.len {
+        let v = r.next(fields[i].field.kind, false)
+        if !(v is .Here(_)) { return false }
+    }
+    true
+}
