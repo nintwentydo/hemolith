@@ -256,8 +256,8 @@ MISTAKES = [
      "        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }\n", "        if !old.is_empty() { return .Err(undone()) }\n", BLOOD_USERS),
     ("saving the old state fails, and the answer is sure that nothing changed", S + "users.blood",
      "        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }\n", "        let _ = try Management.save_users(old.view_of())\n        if !old.is_empty() { return .Err(undone()) }\n", manage("saving fails")),
-    ("half of a refused change happens", S + "users.blood",
-     "    if edited is .Err(_) { return edited }\n", "", manage("tables by name")),
+    ("a refused change is saved", S + "users.blood",
+     "    if edited is .Err(_) { return edited }\n", "", BLOOD_USERS),
     ("a change waits for its turn without end", S + "users.blood",
      "take(u.turn, 1, until)", "take(u.turn, 1, until + 1_000_000_000_000)", manage("waiting ends")),
     ("a list waits for a change", S + "manage.blood",
@@ -276,8 +276,8 @@ MISTAKES = [
      "        require_admin(s, by)?\n        for p in numbered(", "        for p in numbered(", manage("refusals hide names")),
     ("a revoke looks for the database before it looks at who asks", S + "manage.blood",
      "        require_admin(s, by)?\n        let given =", "        let given =", manage("refusals hide names")),
-    ("someone who can't manage anything hears about their request first", S + "manage.blood",
-     "    if s.kind(by) == .Some(.Ordinary) { fail say(.NotAllowed) }\n", "", manage("refusals hide names")),
+    ("someone who can't change anything waits for a turn like everyone else", S + "manage.blood",
+     " == .Some(.Ordinary) { fail say(.NotAllowed) }\n", " == .Some(.Ordinary) && false { fail say(.NotAllowed) }\n", manage("waiting ends")),
     ("a manager counts as an admin", A,
      ".Manager { .. } => .Manager, .Ordinary { .. } => .Ordinary })", ".Manager { .. } => .Admin, .Ordinary { .. } => .Ordinary })", BLOOD_KIND),
 
@@ -331,7 +331,7 @@ def run(command, folder):
     # A mistake can leave a server that never stops, so the whole group goes when the time is up.
     process = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
-        return process.returncode, process.communicate(timeout=100)[0], process.returncode
+        return process.returncode, process.communicate(timeout=300)[0], process.returncode
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, 9)
         return None, "ran out of time", None
@@ -347,7 +347,7 @@ def check(folder, which):
         return code == 0, [f"test: {name}" for name in re.findall(r"assert failed in [\w.]+:hemolith\.\w+\.(.+?) \(", said)] or re.findall(r"^(.+) \(depth.*\n  fail", said, re.M), ""
     if not (folder / "stand_in").exists():
         _, said, code = run(["blood", "--db", "cache", "build", "hemolith/server/stand_in", "-o", "stand_in"], folder)
-        if code:
+        if code != 0:
             return False, [], "it doesn't compile: " + said[-900:]
     _, said, code = run([sys.executable, str(HERE / kind), "--program", str(folder / "stand_in"), "--only", words], folder)
     if code == 0 and "fine " not in said:

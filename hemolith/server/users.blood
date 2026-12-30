@@ -65,15 +65,14 @@ priv fn with_turn<R>(u: Users, until: u64, body: || -> Result<R, Refusal>) -> Re
 ///
 /// Only call this inside [[with_turn]].
 priv fn change_users<R>(u: Users, edit: |mut hemolith.access.State| -> Result<R, Refusal>) -> Result<R, Refusal> needs { Management } {
-    let before = look_at(u) { s => s.clone() }
-    let next = before.clone()
+    let next = look_at(u) { s => s.clone() }
     let edited = edit(mut next)
     if edited is .Err(_) { return edited }
     let bytes = next.to_bytes()
     let saved = try Management.save_users(bytes.view_of())
     if move saved is .Err(e) {
         if !e.maybe_done() { return .Err(Refusal { status: status_of(e.refusal()), error: e }) }
-        let old = before.to_bytes()
+        let old = look_at(u) { s => s.to_bytes() }
         if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }
         return .Err(Refusal { status: 500, error: e })
     }

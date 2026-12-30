@@ -52,6 +52,9 @@ priv fn manage(ready: ReadyToManage, until: u64, stop: || -> Option<Refusal>) ->
     Management.with_users() { users =>
         answer = if only_looks(ready.wanted) {
             look_at(users) { s => try look(s, ready) }
+        } else if (look_at(users) { s => try refuse_ordinary(s, ready) }) is .Err(why) {
+            // Before it waits, or someone who can't change anything could still hold up everyone who can.
+            .Err(why)
         } else {
             with_turn(users, until) {
                 if stop() is .Some(why) { .Err(why) }
@@ -78,6 +81,10 @@ priv fn log_in_now(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.a
 /// Refuses everyone but admins, before anything they named is looked up. So the refusal is the same whatever that was.
 priv fn require_admin(s: hemolith.access.State, by: hemolith.access.Login) fails { Refusal } {
     if s.kind(by) != .Some(.Admin) { fail say(.NotAllowed) }
+}
+
+priv fn refuse_ordinary(s: hemolith.access.State, ready: ReadyToManage) fails { Refusal } {
+    if s.kind(log_in_now(s, ready)?) == .Some(.Ordinary) { fail say(.NotAllowed) }
 }
 
 // --- Questions ------------------------------------------------------------------------------------
@@ -114,7 +121,6 @@ priv fn user_entry(u: hemolith.access.UserInfo) -> hemolith.wire.UserEntry {
 /// Makes one change to a copy of the users and roles. [[hemolith.access]] has the rules on who may do what.
 priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management, std.sys.Random } fails { Refusal } {
     let by = log_in_now(s, ready)?
-    if s.kind(by) == .Some(.Ordinary) { fail say(.NotAllowed) }
     // Logging in with a longer one is refused, so it would never work.
     if password_length(ready.wanted) > MAX_PASSWORD_BYTES {
         fail refusal(400, .BadRequest, "password_too_long", "A password can have up to $MAX_PASSWORD_BYTES bytes.")

@@ -606,6 +606,7 @@ def given_up(server):
 def waiting_ends(server):
     """A change that can't get its turn is told so, and does nothing."""
     root = server.client()
+    server.passwords["ann"] = root.manage("create_user", user="ann")["password"]
     root.ask("disk s")
     slow = threading.Thread(target=lambda: server.client().manage("create_role", role="slow"))
     slow.start()
@@ -615,6 +616,9 @@ def waiting_ends(server):
         raise Wrong("it didn't have to wait")
     except Refused as e:
         expect((e.status, e.code, e.maybe_done) == (503, "management_busy", False), str(e))
+    # Someone who can't change anything doesn't wait, and so can't make others wait either.
+    got = tried(server.client("ann"), "create_role", role="quick")
+    expect(got == "not_allowed" and slow.is_alive(), f"an ordinary login got {got}")
     # Looking doesn't wait.
     started = time.monotonic()
     everything(root)
