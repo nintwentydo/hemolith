@@ -80,7 +80,7 @@ The password isn't hidden on the way. Only use another address than `127.0.0.1` 
 | `query` | yes | The text, which can have several statements |
 | `parameters` | no | An object with a value for each `$name` in the text. Leave the `$` off here. Up to 10,000. |
 | `write_id` | no | A UUIDv7 that lets a write be sent again without happening twice. See [sending a write again](#sending-a-write-again). |
-| `time_limit_ms` | no | Time for running and sending the answer. It's 30 seconds if you leave it out, and can be up to 10 minutes. |
+| `time_limit_ms` | no | Time for waiting for a turn, running and sending the answer. It's 30 seconds if you leave it out, and can be up to 10 minutes. |
 | `row_limit` | no | Refuse if the answer has more rows than this. It never cuts an answer short. |
 | `read_only` | no | `true` refuses the request with `not_read_only` if any statement would change something. None of it runs then. |
 | `transaction` | no | Kept for later. A request that has it is refused. |

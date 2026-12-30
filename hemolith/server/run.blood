@@ -24,7 +24,7 @@ priv const CLIENT_LOOK_NS: u64 = 50_000_000
 priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep
-    if take_room(mut room, ready.work.kind, ready.work.request.query, shared) is .Some(e) {
+    if take_room(mut room, ready.work.kind, ready.work.request.query, ready.work.until, shared) is .Some(e) {
         give_back(mut room, shared)
         outcome.status = status_of(e.refusal())
         outcome.code = e.code.clone()

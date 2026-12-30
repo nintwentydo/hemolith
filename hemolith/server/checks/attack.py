@@ -618,6 +618,78 @@ def gone_holds_nothing(server, ann):
                     s.close()
 
 
+class Waiting:
+    """A server that runs one request at a time, with one running and one waiting for its turn."""
+
+    def __init__(self, server, first, second, **settings):
+        self.server = Server(server.program, running=1, **{"turn_wait_ms": 20_000, **settings})
+        self.texts, self.got, self.took = (first, second), {}, {}
+
+    def ask(self, which):
+        text, more = self.texts[which]
+        c = self.server.client(timeout=40)
+        c.http.connect()
+        started = time.monotonic()
+        try:
+            c.ask(text, **more)
+            self.got[which] = "yes"
+        except Refused as e:
+            self.got[which] = (e.status, e.code, e.settled, e.maybe_done)
+        self.took[which] = took_since(started)
+        c.close()
+
+    def __enter__(self):
+        self.server.__enter__()
+        self.threads = [threading.Thread(target=self.ask, args=(i,)) for i in range(2)]
+        self.threads[0].start()
+        one = wait_until_held(self.server, "running")["bodies"]
+        self.threads[1].start()
+        # Its body has been read by now, so the only thing left to wait for is its turn.
+        wait_until_held(self.server, "bodies", one + 1)
+        return self
+
+    def __exit__(self, *_):
+        for t in self.threads:
+            t.join(40)
+        self.server.__exit__()
+
+
+def waiting_ends(server, ann):
+    """A request that's waiting for its turn never runs once the server is stopping, or its own time is up."""
+    # `late` never looks at anything, so only the server can keep it from running.
+    # Stopping: the one that runs still gets its time to finish.
+    with Waiting(server, ("wait 3000", {}), ("late 0 1", {})) as w:
+        w.server.process.send_signal(signal.SIGTERM)
+        w.threads[1].join(10)
+        expect(w.got.get(1) == (503, "stopping", False, False) and 0 not in w.got, f"after the first signal: {w.got}")
+        code, _ = w.server.stop()
+        w.threads[0].join(10)
+        expect(w.got[0] == (503, "stopping", False, False) and code == 0 and w.server.ran == 1, f"after the second signal: {w.got}, and {w.server.ran} ran")
+    with Waiting(server, ("wait 2000", {}), ("late 0 1", {})) as w:
+        code, _ = w.server.stop()
+        w.threads[0].join(10)
+        expect(w.got == {0: "yes", 1: (503, "stopping", False, False)} and code == 0 and w.server.ran == 1, f"after one signal: {w.got}, and {w.server.ran} ran")
+    # Two signals at nearly the same moment. The turn comes free just after, while the other one still waits for it.
+    for _ in range(3):
+        with Waiting(server, ("wait 20000", {}), ("late 0 1", {})) as w:
+            w.server.process.send_signal(signal.SIGTERM)
+            code, _ = w.server.stop(signal.SIGINT)
+            for t in w.threads:
+                t.join(10)
+            expect(w.got == {i: (503, "stopping", False, False) for i in range(2)} and code == 0 and w.server.ran == 1, f"after two signals: {w.got}, and {w.server.ran} ran")
+    # Out of its own time.
+    with Waiting(server, ("wait 2500", {}), ("late 0 1", {"time_limit_ms": 300})) as w:
+        w.threads[1].join(10)
+        expect(w.got.get(1) == (422, "out_of_time", False, False) and 0 not in w.got, f"out of time: {w.got} after {w.took} s")
+        w.threads[0].join(10)
+        # This one is the second to run.
+        expect(w.got[0] == "yes" and w.server.client().value("runs") == 2 and not w.server.held()["running"], f"after that: {w.got}")
+    # The server's limit on waiting is still the shorter one here.
+    with Waiting(server, ("wait 2500", {}), ("late 0 1", {}), turn_wait_ms=300) as w:
+        w.threads[1].join(10)
+        expect(w.got.get(1) == (503, "too_busy", False, False), f"waited too long: {w.got}")
+
+
 def wait_for_log(server, text, seconds=5):
     until = time.monotonic() + seconds
     while text not in server.log():
@@ -1225,6 +1297,7 @@ SLOW_ATTACKS = [
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("waiting for a turn ends in time", waiting_ends, {}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),

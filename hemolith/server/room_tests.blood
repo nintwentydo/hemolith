@@ -33,3 +33,29 @@ test "each place is given out once, the lowest free one first" {
         assert take_place(places) == 0
     }
 }
+
+test "nothing that isn't running yet starts once the server is stopping, or its own time is up" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let later = now + 60_000 * MS
+        // The phase, when its time is up, and the code it's refused with. There's room for all of them.
+        for (at, deadline, want) in [(SERVING, later, ""), (FINISHING, later, "stopping"), (STOPPING, later, "stopping"), (SERVING, now, "out_of_time"), (FINISHING, now, "stopping")] {
+            for kind in [RequestKind.Query, RequestKind.Structure] {
+                let settings = Settings { small_reading_bytes: 0 }
+                let shared = Shared {
+                    settings: settings.clone(), phase: std.sync.Atomic.new(at), open: std.sync.Atomic.new(0u64),
+                    requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
+                    over: std.sync.Semaphore.new(0), log: new_log(), free: all_free(settings),
+                }
+                let room = Room {}
+                let got = match take_room(mut room, kind, "text", deadline, shared) { .Some(e) => e.code.clone(), .None => "" }
+                leave(move room, shared)
+                let held = held_line(shared)
+                let Shared { log, .. } = move shared
+                end_log(move log)
+                std.test.assert_eq("phase $at, $kind", got, want)
+                assert held.ends_with("bodies=0 structures=0 reading=0 running=0")
+            }
+        }
+    }
+}

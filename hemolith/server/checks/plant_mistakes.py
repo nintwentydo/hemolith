@@ -289,6 +289,12 @@ MISTAKES = [
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
     ("stopping never ends a long request", S + "server.blood",
      "        shared.phase.store(STOPPING, .Release)\n", "", attack("stopping ends a long request")),
+    ("a waiting request doesn't hear that the server is stopping", S + "room.blood",
+     "if left <= LOOK_NS || phase(shared) >= FINISHING { return false }", "if left <= LOOK_NS { return false }", attack("waiting for a turn")),
+    ("a request can wait for longer than its own time", S + "room.blood",
+     "let until = std.num.min(std.sys.Clock.now() + s.turn_wait_ms * MS, deadline)", "let until = std.sys.Clock.now() + s.turn_wait_ms * MS", attack("waiting for a turn")),
+    ("a request that got its turn too late still runs", S + "room.blood",
+     "    room.place = .Some(take_place(shared.free.places))\n    too_late(deadline, shared)\n", "    room.place = .Some(take_place(shared.free.places))\n    .None\n", BLOOD_SERVER),
 
     # What a client that has gone, or a big request, leaves behind
     ("bytes that wait hide that a client has gone", S + "socket.blood",
