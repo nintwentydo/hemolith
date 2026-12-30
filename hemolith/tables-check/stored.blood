@@ -1,0 +1,87 @@
+// The tables that are kept on the disk.
+namespace hemolith.tables_check
+
+priv fn serve_stored() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, SetClock } {
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
+    while next_ask(mut lines) is .Some(ask) {
+        let going = match ask {
+            .Open { folder, make, log_limit } => at_database(mut lines, folder, make, log_limit),
+            .Clock { ms } => { SetClock.set(ms); send(.Fine) },
+            _ => send(refused("not_here", "nothing is open")),
+        }
+        if !going { break }
+    }
+    0
+}
+
+/// Opens a database and answers lines until it closes. False if there are no more lines.
+priv fn at_database(mut lines: std.io.StdinLineReader, folder: str, make: bool, log_limit: Option<u64>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, SetClock } {
+    let options = hemolith.tables.Options { store: hemolith.store.Options { log_limit: log_limit ?? 67_108_864 } }
+    if make { hemolith.tables.create(folder, options) catch { e => return send(refused(e.code(), "$e")) } }
+    let db = hemolith.tables.open(folder, options) catch { e => return send(refused(e.code(), "$e")) }
+    defer db.close()
+    // Two sessions take turns, because one that has sat still has to notice what the other did.
+    let one = db.open_session() catch { e => return send(refused(e.code(), "$e")) }
+    defer one.close()
+    let two = db.open_session() catch { e => return send(refused(e.code(), "$e")) }
+    defer two.close()
+    let turn: u64 = 0
+    if !send(.Fine) { return false }
+    while next_ask(mut lines) is .Some(ask) {
+        let going = match ask {
+            .Close => return send(.Fine),
+            .Start => {
+                turn += 1
+                if turn % 3 == 0 { at_moment(db, mut two, mut lines) } else { at_moment(db, mut one, mut lines) }
+            },
+            .Tidy => send(tidy(one)),
+            .Check => send(check_files(one)),
+            .Clock { ms } => { SetClock.set(ms); send(.Fine) },
+            _ => send(refused("not_here", "no moment is open")),
+        }
+        if !going { return false }
+    }
+    false
+}
+
+priv fn tidy(s: hemolith.tables.Session) -> Answer needs { std.sys.Fs } {
+    s.tidy() catch { e => return refused(e.code(), "$e") }
+    .Fine
+}
+
+/// The layer's own full check of everything at a moment.
+priv fn check_tables(m: hemolith.tables.Moment) -> Answer needs { std.sys.Fs } {
+    let found = hemolith.tables.check(m, 20) catch { e => return refused(e.code(), "$e") }
+    .Problems { all: ["$p" for p in found] }
+}
+
+priv fn check_files(s: hemolith.tables.Session) -> Answer needs { std.sys.Fs } {
+    let found = s.check_files() catch { e => return refused(e.code(), "$e") }
+    .Problems { all: ["$p" for p in found] }
+}
+
+/// Answers lines at one moment, until it ends. A moment that starts inside another has a session of its own, so two requests can
+/// take turns. False if there are no more lines.
+priv fn at_moment(db: hemolith.tables.Database, mut s: hemolith.tables.Session, mut lines: std.io.StdinLineReader) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, SetClock } {
+    let m = s.start() catch { e => return send(refused(e.code(), "$e")) }
+    defer m.close()
+    provide { hemolith.tables.Tables.Stored(m) } {
+        let c = new_caller(hemolith.run.Structure.unknown()) catch { hemolith.run.ReadError { code, detail, .. } => return send(refused(code, detail)) }
+        let going = send(.Structure { structure: say_structure(c.known.id, c.known.schema) })
+        while going {
+            let .Some(ask) = next_ask(mut lines) else { return false }
+            going = match ask {
+                .End => break,
+                .Start => {
+                    let other = db.open_session() catch { e => return send(refused(e.code(), "$e")) }
+                    defer other.close()
+                    at_moment(db, mut other, mut lines)
+                },
+                .Clock { ms } => { SetClock.set(ms); send(.Fine) },
+                .Check => send(check_tables(m)),
+                _ => send(answer_call(ask, mut c)),
+            }
+        }
+    }
+    send(.Fine)
+}

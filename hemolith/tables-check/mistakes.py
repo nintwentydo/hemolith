@@ -1,0 +1,154 @@
+"""The mistakes that `plant_mistakes.py` puts in hemolith.tables, one at a time.
+
+Each is what the code would get wrong, what's most likely to notice, then the changes: a file, the code that's there and what goes in its
+place. `ROWS` is for what a request is told or leaves behind, so the random histories go first. `SAVING` is for power cuts, failures
+and waiting, so `power_tests.blood` goes first. Whichever goes first, the others get a turn if it sees nothing.
+"""
+ROWS, SAVING = "rows", "saving"
+
+WRITES, FINISH, REPLIES, IDS = "writes.blood", "finish.blood", "replies.blood", "ids.blood"
+READS, LAYER, RECORD, STRUCTURE, ENTRIES, OPEN = "reads.blood", "layer.blood", "record.blood", "structure.blood", "entries.blood", "tables.blood"
+
+# Code that several mistakes change
+END_EARLY_AND_WAIT = """        // Nothing to save, but what it read still has to be safe before anyone hears about it.
+        end_early(m, mut d)
+        settle_all(m, mut d)?
+"""
+KEPT_OR_WAITING = """    if saved is .Ok(.New) | .Err(.MaybeSaved(_)) { return saved? }
+    end_early(m, mut d)
+    settle_all(m, mut d)?
+"""
+BEGIN_WAITS = "            w.give_up(m.s.inner, ()).wait(m.s.inner) catch { e => fail store_refusal(e) }\n            fail why\n"
+FOR_READING = """    // It sees everything through its own write.
+    if d.trees.is_writing() { return }
+    // Saving failed, so what this request did is gone. Reading the moment would show a request that never happened.
+    if !(d.phase is .Idle) { fail fault("must_undo", 0) }
+    if d.is_over { fail fault("request_over", 0) }
+"""
+COVER_KEPT = "    if !d.common.is_empty() { if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? } }\n"
+CLOSED = """    w.earlier.append_copy(w.changed.keys())
+    w.changed.clear()
+"""
+
+MISTAKES = [
+    # Waiting until it's safe
+    ("nothing waits", SAVING, (LAYER, "    while !d.unsure.is_empty_linear() {\n", "    while !d.unsure.is_empty_linear() && !d.is_used {\n")),
+    ("whoever waited isn't told that it failed", SAVING, (LAYER, "    if why is .Some(e) { fail maybe_saved(e) }\n", "")),
+    ("whoever waited is told that nothing was saved", SAVING, (LAYER, "    if why is .Some(e) { fail maybe_saved(e) }\n", "    if why is .Some(e) { fail store_refusal(e) }\n")),
+    ("a request with nothing to save doesn't wait", SAVING, (FINISH, END_EARLY_AND_WAIT, "        end_early(m, mut d)\n")),
+    ("a kept refusal's earlier copy doesn't wait", SAVING, (REPLIES, KEPT_OR_WAITING, KEPT_OR_WAITING.replace("    settle_all(m, mut d)?\n", ""))),
+    ("settle doesn't wait", SAVING, (LAYER, "fail refused(\"must_undo\", 0) }; settle_all(here, mut d[0])? }", "fail refused(\"must_undo\", 0) } }")),
+    ("a changed structure is reported before it's safe", SAVING, (LAYER, BEGIN_WAITS, "            d.unsure.push_linear(w.give_up(m.s.inner, ()))\n            fail why\n")),
+    ("a changed structure is reported even if it's lost", SAVING, (LAYER, BEGIN_WAITS, "            wait_quietly(m.s.inner, w.give_up(m.s.inner, ()))\n            fail why\n")),
+    ("a save that worked is reported as an error if something it waited for failed", SAVING, (FINISH, "    forget_waits(m, mut d)\n}", "    d.is_unsettled = true\n    settle_all(m, mut d)?\n}")),
+    ("what writes share comes back after the next one has begun", SAVING,
+     (FINISH, "    give_common(m, mut d)\n    let done = try w.finish(m.s.inner, now, record, room)\n", "    let done = try w.finish(m.s.inner, now, record, room)\n    give_common(m, mut d)\n")),
+
+    # The four faults that these checks found, with the code as it was
+    ("after a structure change, only the references that restrict now are looked at", ROWS,
+     (FINISH, "if points.on_delete != .Restrict && !d.work.is_restructured { continue }", "if points.on_delete != .Restrict { continue }")),
+    ("an undo forgets that the moment is older than what was saved", ROWS,
+     (LAYER, "    d.plan = []\n    d.work.clear()\n    d.phase = .Idle\n", "    d.plan = []\n    d.work.clear()\n    d.phase = .Idle\n    d.is_over = false\n")),
+    ("a kept refusal leaves the limit on IDs alone", ROWS, (REPLIES, COVER_KEPT, "")),
+    ("a save that nobody knows about says that it failed", SAVING, (FINISH, "        if e == hemolith.store.Error.Stopped { fail maybe_saved(e) }\n", "")),
+
+    # Row IDs
+    ("an ID that Hemolith made can be used again after its row goes", ROWS, (WRITES, "    if is_ours(m.s.db.keys, table, id) { fail .IdTaken { table, id } }\n", "")),
+    ("an ID that an app made can be used again after its row goes", ROWS, (WRITES, "    let is_used = !is_ours(m.s.db.keys, row.table, id)\n", "    let is_used = false\n")),
+    ("an app's ID is taken if the row is gone, and not if it's there", ROWS, (WRITES, "    if is_here { fail .IdTaken { table, id } }\n", "")),
+    ("an ID that Hemolith made counts as an app's when its row goes", ROWS, (WRITES, "    let is_used = !is_ours(m.s.db.keys, row.table, id)\n", "    let is_used = true\n")),
+    ("an ID that's ours in one table is ours in every table", ROWS,
+     (IDS, "[(table >> 24).to_u8(), (table >> 16 & 255).to_u8(), (table >> 8 & 255).to_u8(), (table & 255).to_u8(),", "[0, 0, 0, 0,")),
+    ("the limit on IDs stays where it was first put", ROWS, (IDS, "    if time < limit { .None }", "    if limit != 0 { .None }")),
+    ("IDs start again from the clock when the database is opened", ROWS, (OPEN, "Maker.starting_after(known.ids)", "Maker.starting_after(0)")),
+    ("the limit on IDs isn't in the log", SAVING, (FINISH, "    if d.work.is_limit_new { push_limit(mut r, d.work.limit ?? 0) }\n", "")),
+
+    # Row numbers
+    ("the last number that's set aside is one too few", ROWS, (WRITES, "    if number >= reserve.first_free {", "    if number > reserve.first_free {")),
+    ("the numbers set aside aren't in the log", SAVING, (RECORD, "if reserve.is_new { reserve.first_free } else { 0 }", "0")),
+    ("a dropped table leaves its row numbers behind", ROWS, (STRUCTURE, "        let _ = w.delete(s, META, next_key(t.number)) catch { e => fail store_refusal(e) }\n", "")),
+
+    # Unique rules
+    ("a row that changes to a key that's taken isn't noticed", ROWS,
+     (ENTRIES, "if kit.is_noting && plan.indexes[index].job", "if kit.is_noting && kit.was.marks.is_empty() && plan.indexes[index].job")),
+    ("rows with a missing value clash", ROWS, (ENTRIES, "        if v.is_missing() { is_whole = false }\n", "")),
+    ("a pair counts as different the other way round", ROWS,
+     (ENTRIES, "    if plan.indexes[at].either_way is .Some((first, second)) { put_in_order(mut p, start, first, second) }\n", "")),
+    ("a clash names a rule that another row broke", ROWS, (FINISH, "            if second == 0 { continue }\n", "")),
+    ("only the newest key is looked at", ROWS, (ENTRIES, "    kit.suspects.push_u32_be(rule)\n", "    kit.suspects.clear()\n    kit.ends.clear()\n    kit.suspects.push_u32_be(rule)\n")),
+
+    # Deletes
+    ("a cascade stops after one step", ROWS, (WRITES, "        let row = doomed.keys_view()[next]\n        next += 1\n", "        let row = doomed.keys_view()[next]\n        next = doomed.len()\n")),
+    ("a cascade takes one row too many", ROWS, (WRITES, "                    if doomed.len() >= most { return false }\n", "                    if doomed.len() > most { return false }\n")),
+    ("rows that are cleared don't count towards the most", ROWS, (WRITES, "if own.is_empty() && doomed.len() + slots.len() >= most", "if own.is_empty() && slots.len() >= most")),
+    ("only one reference is cleared in each row", ROWS, (WRITES, "                own.push(slot)\n", "                own = [slot]\n")),
+    ("a row that was cleared isn't given back", ROWS, (WRITES, "        cleared.push(row)\n", "")),
+    ("a link counts for its other end too", ROWS, (WRITES, "            if across.side & points.side == 0 { return true }\n", "")),
+    ("the count of rows in the way stops at how many are named", ROWS, (FINISH, "    w.count += 1\n", "    w.count = std.num.min(w.count + 1, hemolith.run.MOST_BLOCKERS_SHOWN)\n")),
+    ("the rows in the way that are named aren't the lowest", ROWS, (FINISH, "    if at >= hemolith.run.MOST_BLOCKERS_SHOWN { return }\n", "    if w.count > hemolith.run.MOST_BLOCKERS_SHOWN { return }\n")),
+    ("a reference to a row that's just gone isn't in the way if it's new", ROWS, (FINISH, "        let was_deleted = d.work.gone_ids.contains(target)\n", "        let was_deleted = false\n")),
+
+    # References to rows that aren't there yet
+    ("a reference to a row that isn't there is saved", ROWS, (FINISH, "            if is_first { missing = .Some((each, to)) }\n", "            if is_first && each.index == 0 { missing = .Some((each, to)) }\n")),
+    ("a row that arrives later isn't linked", ROWS, (WRITES, "    if !d.work.pending.is_empty() { settle_pending(m, plan, mut d, table, own, number)? }\n", "")),
+    ("a reference is still waiting after it changed", ROWS,
+     (WRITES, "    if !is_here || !is_same_target(d.old, plan.indexes[i].parts[0], target) { return .None }\n", "    if !is_here { return .None }\n")),
+    ("the last missing row is named, not the first", ROWS, (FINISH, "by_row(a.row, b.row) is .Less }", "by_row(a.row, b.row) is .Greater }")),
+    ("only one row that waits for a target gets it", ROWS, (WRITES, "    if !list.any({ x => x.row == waiting.row && x.index == waiting.index }) { list.push(waiting) }\n", "    if list.is_empty() { list.push(waiting) }\n")),
+
+    # Links and reads
+    ("links from a row that's gone are still there until the end", ROWS, (READS, "    if d.work.is_gone(target.table, target.number) { return false }\n", "")),
+    ("the other end of a link can be a row that's gone", ROWS, (READS, "if work.is_gone(far_table, across.other) { 0 } else { across.other }", "across.other")),
+    ("a target that's gone is still a target", ROWS, (READS, "            if work.is_gone(table, number) { last = number; repeats = 0; return true }\n", "")),
+    ("a link that goes both ways is only found from one end", ROWS,
+     (ENTRIES, "    if far != 0 { push_link(mut p, at, far, number, Across { other: near, side: BOTH_SIDES - points.side }) }\n", "")),
+    ("a link's other end isn't updated when it moves", ROWS, (ENTRIES, "    for i in from..to { if p.key(i) == key && p.value(i) == value { return true } }", "    for i in from..to { if p.key(i) == key && p.value(i).len() == value.len() { return true } }")),
+    ("going backwards gives the last one twice", ROWS, (READS, "            if !ends || std.bytes.cmp(place.bytes, d.to) is .Less {", "            if !ends {")),
+    ("a missing row is left out", ROWS, (READS, "mut batch)? { batch.add_absent() }\n    }\n}\n\nfn read_find", "mut batch)? { continue }\n    }\n}\n\nfn read_find")),
+    ("trees from the last moment are used again", ROWS, (OPEN, "                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
+
+    # Keys and older rows
+    ("a key can be longer than the store takes", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key > hemolith.pages.MAX_KEY * 2 { fail")),
+    ("the longest key is refused", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key >= hemolith.pages.MAX_KEY { fail")),
+    ("an older row has nothing in a new field", ROWS, (ENTRIES, "        .NotYet => part.before.clone(),\n", "        .NotYet => .Missing,\n")),
+
+    # Write IDs and replies
+    ("another write with the same ID gets the first one's reply", ROWS, (REPLIES, "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.len() >= FINGERPRINT {")),
+    ("a write ID from far ahead is fine", ROWS, (REPLIES, " || time_of(write.id) > now + MOST_AHEAD { fail .BadWriteId }", " { fail .BadWriteId }")),
+    ("clearing old replies leaves no floor", ROWS, (REPLIES, "    d.trees.write[0].put(m.s.inner, META, b\"floor\", last) catch { e => fail store_refusal(e) }\n", "")),
+    ("a write at the floor is new", ROWS, (REPLIES, "    if has_floor && !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
+    ("replies are never cleared", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep >= ms || old.len() < CLEARED {")),
+    ("a reply that isn't old goes too", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {")),
+    ("finish keeps a second reply for one write", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r)? }\n", "")),
+    ("the reply isn't in the log", SAVING, (FINISH, "        push_reply(mut r, saved, floor)\n", "        let _ = floor\n")),
+    ("the floor isn't in the log", SAVING, (RECORD, "    if floor is .Some(id) {\n", "    if floor is .Some(id) && id == saved.write.id {\n")),
+    ("a kept refusal isn't in the log", SAVING, (REPLIES, "    push_reply(mut record, r, floor)\n", "    let _ = floor\n")),
+
+    # What the log leaves behind
+    ("an app's ID isn't used up after a replay", SAVING, (RECORD, "        if end == 2 { w.put(s, used_tree(table), bytes, [])", "        if end == 3 { w.put(s, used_tree(table), bytes, [])")),
+    ("a replay forgets the replies that went", SAVING, (RECORD, "    for key in old { let _ = w.delete(s, REPLIES, key) catch { e => fail store_error(e) } }\n", "")),
+    ("a replay forgets rows that went", SAVING, (RECORD, "        change_row(a.plan, t, number, a.old, [], mut w, s, mut a.kit) catch { e => fail change_error(e) }\n", "")),
+    ("a replay keeps the old structure", SAVING, (RECORD, "    save_schema(mut w, s, number, bytes) catch { e => fail store_error(e) }\n    a.plan = next\n", "    a.plan = next\n")),
+
+    # Structure changes, and what the request did before one
+    ("rows changed before the structure aren't in the log", SAVING, (STRUCTURE, "    push_rows(mut record, w)\n", "")),
+    ("the structure isn't in the log", SAVING, (STRUCTURE, "    push_structure(mut d.work.record, new.number, bytes, steps)\n", "    let _ = steps\n")),
+    ("a structure change forgets which rows went", ROWS, (STRUCTURE, CLOSED, CLOSED + "    w.gone.clear()\n    w.gone_ids.clear()\n")),
+    ("a structure change forgets which references wait", ROWS, (STRUCTURE, CLOSED, CLOSED + "    w.pending.clear()\n")),
+    ("a structure change forgets which rows changed, so a clash can't be named", ROWS, (STRUCTURE, CLOSED, "    w.changed.clear()\n")),
+    ("a structure change forgets new keys", ROWS, (STRUCTURE, "    close_rows(mut d.work)\n", "    close_rows(mut d.work)\n    d.kit.suspects.clear()\n    d.kit.ends.clear()\n")),
+    ("only a delete before the structure change is looked at again", ROWS, (STRUCTURE, "    d.work.is_restructured = true\n", "    d.work.is_restructured = d.work.pending.is_empty()\n")),
+    ("a structure that was undone leaves its number for the next one", ROWS, (STRUCTURE, "std.num.max(d.common[0].structures, plan.number) + 1", "plan.number + 1")),
+    ("a structure number from another opening is fine", ROWS, (LAYER, "    if structure.opened != m.s.db.opened || structure.number != number {", "    if structure.number != number {")),
+    ("a request can go on with an old structure", ROWS, (LAYER, "    if structure.opened != m.s.db.opened || structure.number != number {", "    if structure.opened != m.s.db.opened {")),
+    ("a dropped index leaves its tree", ROWS, (STRUCTURE, "    for i in unmatched(old, new) { w.drop_tree(s, old.indexes[i].tree) catch { e => fail store_refusal(e) } }\n", "")),
+    ("a dropped table leaves its used IDs", ROWS, (STRUCTURE, "for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)]", "for tree in [rows_tree(t.number), ids_tree(t.number)]")),
+    ("a change that needs every row goes ahead", ROWS, (STRUCTURE, "        if rows > 0 { fail refused(\"change_needs_every_row\", number.to_u64()) }\n", "        let _ = rows\n")),
+    ("a change that needs an empty table goes ahead", ROWS, (STRUCTURE, "        if rows > 0 { fail .NotEmpty { step: i } }\n", "        let _ = rows\n")),
+    ("nobody notices that a table's ends changed", ROWS, (STRUCTURE, "Points { on_delete: y.on_delete, ..x } == y", "x.several == y.several")),
+
+    # Calls in the wrong order
+    ("a request that failed can carry on", ROWS, (LAYER, "        .Failed => fail refused(\"must_undo\", 0),\n", "        .Failed => {},\n")),
+    ("reads after a save come from before it", ROWS, (LAYER, "    if d.is_over { fail fault(\"request_over\", 0) }\n", "")),
+    ("reads after a save that failed come from before it", SAVING, (LAYER, FOR_READING, FOR_READING.replace("    if !(d.phase is .Idle) { fail fault(\"must_undo\", 0) }\n", ""))),
+]
