@@ -116,7 +116,7 @@ priv fn try_once(m: hemolith.tables.Moment, asked: Asked, mut known: hemolith.ru
                  send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) -> Try
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
     provide { hemolith.tables.Tables.Stored(m) } {
-        if asked.work.once is .Some(once) { return write_once(asked, hemolith.run.WriteKey { id: once.id, fingerprint: once.fingerprint }, mut known, mut answer)? }
+        if asked.work.once is .Some(once) { return write_once(asked, hemolith.run.WriteKey { id: once.id, fingerprint: once.fingerprint }, mut known, mut answer, send)? }
         let .Some(request) = asked.request else { fail asked.refusal.clone() ?? never() }
         let q = question(asked, request)
         if asked.changes { return write(asked, q, mut known, mut answer, send)? }
@@ -186,15 +186,34 @@ priv fn write_done(done: hemolith.run.Done, mut answer: hemolith.wire.AnswerWrit
 }
 
 /// A request that has an ID, so its first reply is the one that every copy of it gets.
-priv fn write_once(asked: Asked, key: hemolith.run.WriteKey, mut known: hemolith.run.Structure, mut answer: hemolith.wire.AnswerWriter) -> Try
+///
+/// **Being cut short is never that reply.** If the time runs out or the client goes, nothing is saved, and the same ID can be sent again.
+priv fn write_once(asked: Asked, key: hemolith.run.WriteKey, mut known: hemolith.run.Structure, mut answer: hemolith.wire.AnswerWriter,
+                   send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) -> Try
     needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
     let bytes = match asked.request {
         .None => keep_refusal(key, asked.refusal.clone() ?? never())?,
         .Some(request) => {
-            let q = question(asked, request)
-            match move (try hemolith.run.change_request_once(q, key, mut known, { need => may(asked, need) }, { r => reply_bytes(asked, r) })) {
+            // `run` looks at this once more after the reply is made, just before it saves.
+            let is_over = std.sync.Atomic.new(false)
+            let why_over: Option<hemolith.wire.Error> = .None
+            let q = hemolith.run.Question { stop: .Some(is_over), ..question(asked, request) }
+            let made = try hemolith.run.change_request_once(q, key, mut known, { need => may(asked, need) }) { r =>
+                let bytes = reply_bytes(asked, r)
+                if r.is_ok() {
+                    // The last chance to hear that the time is up or that the client has gone. This sends nothing, because there's
+                    // nothing in `answer` yet.
+                    if send(mut answer) is .Some(why) {
+                        why_over = .Some(why.clone())
+                        is_over.store(true, .Release)
+                    }
+                }
+                bytes
+            }
+            match move made {
                 .Ok(bytes) => bytes,
                 .Err(e) => {
+                    if e.kind is .Stopped { if why_over is .Some(why) { fail why.clone() } }
                     if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
                     fail refuse(asked, e)
                 },
