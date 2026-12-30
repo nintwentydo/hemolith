@@ -16,6 +16,7 @@ import os
 import random
 import re
 import resource
+import shutil
 import signal
 import socket
 import subprocess
@@ -27,7 +28,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from client import Client, Incomplete, Refused, Server, basic, build, check_marks, side_by_side
+from client import SAVED, Client, Incomplete, NoAnswer, Refused, Server, basic, build, check_marks, no_answer, side_by_side
 
 MB = 1024 * 1024
 # Short enough to reach in a check.
@@ -74,11 +75,14 @@ def send(s, data):
 
 def read_all(s):
     """Everything until the server closes, and how that ended: closed, reset or silent."""
-    got = b""
+    got, started = b"", time.monotonic()
     while True:
         try:
             piece = s.recv(65536)
         except socket.timeout:
+            # With a very short wait, whoever asked expects nothing.
+            if not got and s.gettimeout() >= 2:
+                no_answer(s.getpeername()[1], "a request on a socket of its own", time.monotonic() - started)
             return got, "silent"
         except (ConnectionResetError, BrokenPipeError):
             return got, "reset"
@@ -328,6 +332,8 @@ def one_shot(server, data, want):
             except (Wrong, ValueError, KeyError):
                 pass
         codes = tuple(code_of(body) for _, _, body in answers_in(got))
+        if end == "silent" and len(codes) < n:
+            no_answer(server.port, f"{len(data)} bytes on a socket of its own", s.gettimeout())
         expect(end != "reset", f"the answer was lost to a reset, after {codes}")
         if wanted:
             expect(codes == wanted, f"wanted {wanted}, got {codes}")
@@ -1227,6 +1233,35 @@ def accepting_cannot_start(server, ann):
         expect(code == 1 and text.splitlines()[-2:] == ["Stopped", "Can't accept connections: Too many open files"], f"it ended with {code}, and said {text!r}")
         return
     raise Wrong("the limit on files came too late 8 times in a row")
+
+
+def silence_is_explained(server, ann):
+    """When a request gets no answer in time, `client.py` saves what the server was doing. Two on purpose: a query that
+    takes longer than its client waits, and a server that's stopped."""
+    for query, stopped in (("wait 7000", False), ("who", True)):
+        if stopped:
+            server.process.send_signal(signal.SIGSTOP)
+        try:
+            server.client(timeout=1.5).value(query)
+            raise Wrong("it got an answer")
+        except NoAnswer as e:
+            folder = Path(re.search(r" is in (/.*)$", str(e))[1])
+        finally:
+            server.process.send_signal(signal.SIGCONT)
+        saved = {f.name: f.read_text() for f in folder.iterdir()}
+        print(f"      that was on purpose, and {folder.name} is gone again")
+        shutil.rmtree(folder)
+        SAVED.clear()
+        expect(re.search(r"POST /query with \d+ bytes after 1\.\d s", saved["asked"]), saved["asked"])
+        expect(("within 2 seconds" if stopped else "running=1") in saved["held"], saved["held"])
+        states = [line.split()[2] for line in saved["threads"].splitlines()[1:]]
+        expect(len(states) == server.threads() and ({"T"} == set(states)) == stopped, f"{len(states)} threads were {set(states)}")
+        waiting = [line for line in saved["connections-2"].splitlines()[1:] if line.split()[1].endswith(f":{server.port:04X}") and not line.split()[4].endswith(":00000000")]
+        expect(bool(waiting) == stopped, f"waiting to be read: {waiting}")
+        expect("Listening on" in saved["log"] and "Max open files" in saved["limits"] and "some avg10" in saved["machine"], "something is missing")
+        expect(all(f"--- {what}" in saved["threads-2"] for what in ("status", "wchan", "schedstat", "syscall", "stack")), "part of the threads is missing")
+        for secret in (server.passwords["ann"], ann.decode()[6:], '"query"'):
+            expect(not any(secret in text for text in saved.values()), f"{secret!r} was saved")
 
 
 def few_files(server, ann):
@@ -2254,6 +2289,7 @@ SLOW_ATTACKS = [
     ("answers give their room back", answers_give_room_back, ANSWERS, 0),
     ("no room for answers", no_room_for_answers, ANSWERS, 0),
     ("lists that nobody reads", lists_nobody_reads, {**ANSWERS, "max_answers_bytes": 64 * MB - MB // 2}, 0),
+    ("a request with no answer is explained", silence_is_explained, {"idle_time_ms": 60_000}, 0),
     ("too many open files", few_files, {}, 0),
     ("files for every connection", files_for_every_connection, {}, 0),
     ("accepting can't start", accepting_cannot_start, {}, 0),
@@ -2335,6 +2371,8 @@ def attempt(what, server, attack, ends=False):
             still_right(server)
             all_room_is_free(server)
     except Exception as e:
+        if isinstance(e, TimeoutError) and not isinstance(e, NoAnswer):
+            no_answer(server.port, f"something in '{what}'", time.monotonic() - started)
         why = str(e) if isinstance(e, Wrong) else "".join(traceback.format_exception(e)[-2:])
         print(f"PROBLEM  {what}: {why}")
         if not server.alive() and not ends:

@@ -14,6 +14,7 @@ import shutil
 import signal
 import string
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -83,6 +84,130 @@ def permission(text):
     return sent if allow in ("structure", "export") else {**sent, "all_tables": True}
 
 
+class NoAnswer(TimeoutError):
+    """A request that had no whole answer in time. The message says where to read what the server was doing."""
+
+
+SAVING, SAVED = threading.Lock(), {}
+
+
+def no_answer(port, asked, waited):
+    """Saves what the server on this port is doing now, prints where, and gives back the line it printed.
+
+    Call it before you close or stop anything. The folder stays when the check ends. It has no passwords and no request
+    in it, so `asked` can't have any either: only a path and a size. It never raises anything."""
+    said = f"No whole answer to {asked} after {waited:.1f} s."
+    try:
+        # When many wait on one server, the first one to give up saves it for all of them.
+        with SAVING:
+            pid = process_on(port)
+            folder, at = SAVED.get((port, pid), (None, 0))
+            if folder is None or time.monotonic() - at > 30:
+                folder = Path(tempfile.mkdtemp(prefix="hemolith-no-answer-", dir=os.environ.get("CHECK_FOLDER")))
+                (folder / "asked").write_text(f"{time.strftime('%F %T')} {said}\n")
+                save_server(folder, port, pid)
+                SAVED[port, pid] = folder, time.monotonic()
+            else:
+                with open(folder / "asked", "a") as f:
+                    f.write(f"{time.strftime('%F %T')} {said}\n")
+        said += f" What the server was doing is in {folder}"
+    except Exception as e:
+        said += f" What the server was doing couldn't be saved: {e!r}"
+    print(said, file=sys.stderr, flush=True)
+    return said
+
+
+def peek(path):
+    """A file's text, or why it can't be read."""
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError as e:
+        return f"({e.strerror})\n"
+
+
+def sockets_on(port, ours_too):
+    """The lines for this port in Linux's tables of connections, with or without the client's own ends."""
+    lines = [line for table in ("tcp", "tcp6") for line in peek(f"/proc/net/{table}").splitlines()[1:]]
+    return [line for line in lines if any(end.endswith(f":{port:04X}") for end in line.split()[1: 3 if ours_too else 2])]
+
+
+def process_on(port):
+    """The process that has the server's side of this port, or None."""
+    sockets = {f"socket:[{line.split()[9]}]" for line in sockets_on(port, False)} - {"socket:[0]"}
+    for fd in Path("/proc").glob("[0-9]*/fd/*") if sockets else ():
+        try:
+            if os.readlink(fd) in sockets:
+                return int(fd.parts[2])
+        except OSError:
+            pass
+    return None
+
+
+def save_server(folder, port, pid):
+    """Two looks, a second apart, so that a thread that's stuck can be told from one that's slow."""
+    machine = ("/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io")
+    (folder / "machine").write_text("".join(f"{path}\n{peek(path)}\n" for path in machine))
+    if pid is None:
+        (folder / "threads").write_text(f"Nothing had port {port} open, so the server was gone.\n")
+        return
+    first, started = look(folder, 1, port, pid), time.monotonic()
+    for name in ("limits", "status", "maps"):
+        (folder / name).write_text(peek(f"/proc/{pid}/{name}"))
+    held = ask_what_is_held(pid, started + 2)
+    time.sleep(max(0.0, started + 1 - time.monotonic()))
+    between = time.monotonic() - started
+    second = look(folder, 2, port, pid)
+    lines = [f"{'thread':>8} {'name':16} {'state':13} {'ran':>9} {'waited to run':>13}   where, and then where {between:.1f} s later"]
+    for task in second:
+        name, state, where, ran, waited = second[task]
+        _, _, before, ran_before, waited_before = first.get(task, second[task])
+        lines.append(f"{task:>8} {name:16} {state:13} {(ran - ran_before) / 1e6:6.1f} ms {(waited - waited_before) / 1e6:10.1f} ms   {before} | {where}")
+    (folder / "threads").write_text("\n".join(lines) + "\n")
+    log = Path(f"/proc/{pid}/fd/2")
+    if log.is_file():
+        # Its end is what matters if it's huge.
+        with open(log, "rb") as f:
+            f.seek(max(0, log.stat().st_size - 50_000_000))
+            (folder / "log").write_bytes(f.read())
+    (folder / "held").write_text(held + "\n")
+
+
+def look(folder, number, port, pid):
+    """Saves what Linux says about each thread and each connection. Gives back the part that's worth comparing."""
+    found, whole = {}, []
+    for task in sorted(os.listdir(f"/proc/{pid}/task") if os.path.exists(f"/proc/{pid}/task") else [], key=int):
+        said = {what: peek(f"/proc/{pid}/task/{task}/{what}") for what in ("status", "wchan", "schedstat", "syscall", "stack")}
+        whole.append(f"=== thread {task}\n" + "".join(f"--- {what}\n{text.rstrip()}\n" for what, text in said.items()))
+        lines = dict(line.split(":", 1) for line in said["status"].splitlines() if ":" in line)
+        times = [int(n) for n in said["schedstat"].split()[:2] if n.isdigit()]
+        ran, waited = times if len(times) == 2 else (0, 0)
+        # The number of the system call says the most where `wchan` is hidden.
+        where = f"{said['wchan'].strip()} (call {said['syscall'].split()[0] if said['syscall'].strip() else '?'})"
+        found[task] = lines.get("Name", "?").strip(), lines.get("State", "?").strip(), where, ran, waited
+    (folder / f"threads-{number}").write_text("\n".join(whole))
+    titles = peek("/proc/net/tcp").splitlines()[:1]
+    (folder / f"connections-{number}").write_text("\n".join(titles + sockets_on(port, True)) + "\n")
+    return found
+
+
+def ask_what_is_held(pid, until):
+    """The line that the server logs about what's in use, or why there isn't one."""
+    signals = dict(line.split(":\t") for line in peek(f"/proc/{pid}/status").splitlines() if line.startswith("Sig"))
+    log = Path(f"/proc/{pid}/fd/2")
+    if not (int(signals.get("SigCgt", "0"), 16) | int(signals.get("SigBlk", "0"), 16)) >> (signal.SIGUSR1 - 1) & 1:
+        return "Not asked, because this process has no use for SIGUSR1, so it would have ended."
+    if not log.is_file():
+        return "Not asked, because its log isn't a file."
+    before = peek(log).count("\nHeld: ")
+    os.kill(pid, signal.SIGUSR1)
+    while time.monotonic() < until:
+        lines = re.findall(r"^Held: .*$", peek(log), re.M)
+        if len(lines) > before:
+            return lines[-1]
+        time.sleep(0.02)
+    return "The server didn't say what it holds within 2 seconds of SIGUSR1."
+
+
 class Client:
     """One connection. It opens again by itself after the server closes it."""
 
@@ -98,9 +223,14 @@ class Client:
         mine = "".join(random.choices(string.ascii_letters + string.digits + "-", k=random.randint(1, 64)))
         sent = {"Authorization": self.login, "Content-Type": "application/json", "Hemolith-Request": mine}
         sent.update({k.replace("_", "-"): v for k, v in headers.items()})
-        self.http.request("POST", path, body, sent)
-        answer = self.http.getresponse()
-        got = answer.read()
+        started = time.monotonic()
+        try:
+            self.http.request("POST", path, body, sent)
+            answer = self.http.getresponse()
+            got = answer.read()
+        except TimeoutError as e:
+            size = f"{len(body)} bytes" if hasattr(body, "__len__") else "a body in pieces"
+            raise NoAnswer(no_answer(self.http.port, f"POST {path} with {size}", time.monotonic() - started)) from e
         check_marks(got, body)
         check_status(answer.status, answer.getheader("Retry-After"), got)
         named = answer.headers.get_all("Hemolith-Request")
