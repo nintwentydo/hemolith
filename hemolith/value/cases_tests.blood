@@ -1,0 +1,332 @@
+// Runs the cases made by checks/make_cases.py, whose answers come from Python.
+//
+// A line is `rule arguments = answer`. A value is written `int:5`, `dec:1.20`, `txt:` and hex, or `-`
+// when it's missing. A refusal is `!` and its code.
+namespace hemolith.value
+
+priv fn case_type(s: str) -> FieldType {
+    let colon = s.find(":") ?? s.len()
+    let detail = if colon < s.len() { s[colon + 1..].clone() } else { "" }
+    match s[..colon] {
+        "txt" => .Text,
+        "bool" => .Bool,
+        "byt" => .Bytes,
+        "int" => .Int,
+        "flt" => .Float,
+        "date" => .Date,
+        "time" => .Time,
+        "ts" => .Timestamp,
+        // Plain `dec` is only for reading text, where 28 places can hold anything.
+        "dec" => .Decimal((std.num.parse_u64(detail) ?? 28).to_u8()),
+        "enum" => .Enum((std.num.parse_u64(detail) ?? 0).to_u32()),
+        _ => .Reference([(std.num.parse_u64(n) ?? 0).to_u32() for n in detail.split(",")]),
+    }
+}
+
+priv fn case_value(s: str) -> Value from {} fails { Error, std.Malformed, std.Overflow } {
+    if s == "-" { return .Missing }
+    let colon = s.find(":") ?? 0
+    let detail = s[colon + 1..].clone()
+    match s[..colon] {
+        "txt" => .Text(read_bytes(detail)?.into_str()?),
+        "dec" => .Decimal(read_decimal(detail)?),
+        "flt" => .Float(std.f64.from_bits(std.bytes.load_u64_be(read_bytes(detail)?, 0))),
+        "enum" => {
+            let parts = detail.split(".")
+            .Enum(EnumChoice { enum_type: std.num.parse_u64(parts[0])?.to_u32(), choice: std.num.parse_u64(parts[1])?.to_u16() })
+        },
+        "ref" => {
+            let parts = detail.split(".")
+            .Reference(RowRef { table: std.num.parse_u64(parts[0])?.to_u32(), id: read_uuid(parts[1])? })
+        },
+        kind => read_text(detail, case_type(kind))?,
+    }
+}
+
+/// A value written the way a case has it, so answers can be compared as text, places and all.
+priv fn case_text(v: Value) -> str {
+    match v {
+        .Missing => "-",
+        .Text(x) => "txt:${hex_of(x)}",
+        .Bytes(x) => "byt:${hex_of(x)}",
+        .Float(x) => {
+            let raw: Vec<u8> = []
+            raw.push_u64_be(std.f64.to_bits(x))
+            "flt:${hex_of(raw)}"
+        },
+        .Enum(x) => "enum:${x.enum_type}.${x.choice}",
+        .Reference(x) => "ref:${x.table}.${to_text(v) ?? "?"}",
+        .Json(_) => "json",
+        .Bool(_) => "bool:${to_text(v) ?? "?"}",
+        .Int(_) => "int:${to_text(v) ?? "?"}",
+        .Decimal(_) => "dec:${to_text(v) ?? "?"}",
+        .Date(_) => "date:${to_text(v) ?? "?"}",
+        .Time(_) => "time:${to_text(v) ?? "?"}",
+        .Timestamp(_) => "ts:${to_text(v) ?? "?"}",
+    }
+}
+
+priv fn hex_of(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    push_hex(mut out, b)
+    out.into_str() ?? "?"
+}
+
+priv fn case_answer(r: Result<Value, Error>) -> str {
+    match r {
+        .Ok(v) => case_text(v),
+        .Err(e) => "!${e.code()}",
+    }
+}
+
+priv fn unhex_text(s: str) -> str fails { Error, std.Malformed } {
+    if s == "." { return "" }
+    read_bytes(s)?.into_str()?
+}
+
+/// What Blood says for one line, in the same words as the answer after the `=`.
+priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow } {
+    match words[0] {
+        "math" => {
+            let op: Operator = match words[1] { "add" => .Add, "sub" => .Subtract, "mul" => .Multiply, _ => .Divide }
+            let a = case_value(words[2])?
+            let b = case_value(words[3])?
+            case_answer(try calculate(op, a, b))
+        },
+        "round" => {
+            let a = case_value(words[2])?
+            let b = case_value(words[3])?
+            case_answer(try divide_rounded(a, b, std.num.parse_u64(words[1])?.to_u8()))
+        },
+        "compare" => {
+            let a = case_value(words[1])?
+            let b = case_value(words[2])?
+            let there = compare_words(a, b)
+            // Every way of asking has to agree with the first.
+            if compare_words(b, a) != swap_words(there) { return "backwards gives ${compare_words(b, a)}" }
+            let ways = three_ways(a, b)
+            if ways != there { return "the operators give $ways" }
+            there
+        },
+        "fit" => {
+            let v = case_value(words[2])?
+            case_answer(try fit(v, case_type(words[1])))
+        },
+        "float" => {
+            let v = case_value(words[1])?
+            case_answer(try nearest_float(v))
+        },
+        "read" => {
+            let text = unhex_text(words[2])?
+            // `dec` on its own keeps the places it was written with.
+            if words[1] == "dec" { return case_answer(try { .Decimal(read_decimal(text)?) }) }
+            case_answer(try read_text(text, case_type(words[1])))
+        },
+        "json" => {
+            let text = unhex_text(words[1])?
+            match (try read_json(text)) {
+                .Ok(.Json(kept)) => if kept == text { "ok" } else { "changed" },
+                .Ok(_) => "not json",
+                .Err(e) => "!${e.code()}",
+            }
+        },
+        "show" => {
+            let v = case_value(words[1])?
+            let text = to_text(v)?
+            if case_text(read_text(text, .Float)?) != words[1] { return "$text doesn't read back" }
+            hex_of(text)
+        },
+        "key" => {
+            let t = case_type(words[1])
+            let down = words[2] == "down"
+            let v = case_value(words[3])?
+            let key: Vec<u8> = []
+            push_key(mut key, v, t, down)?
+            let r = KeyReader.new(key)
+            let back = read_words(r.next(t, down))
+            if back != words[3] || !r.is_done() { return "reads back as $back" }
+            hex_of(key)
+        },
+        "row" => run_row(words)?,
+        "count" | "min" | "max" | "sum" | "average" => run_total(words)?,
+        rule => if rule.starts_with("average/") { run_total(words)? } else { "no rule called $rule" },
+    }
+}
+
+priv fn read_words(r: Read<Value>) -> str {
+    match r {
+        .Here(v) => case_text(v),
+        .Missing => "-",
+        .NotYet => "not yet",
+        .Damaged => "damaged",
+    }
+}
+
+priv fn compare_words(a: Value, b: Value) -> str {
+    match (try compare(a, b)) {
+        .Ok(.Some(.Less)) => "less",
+        .Ok(.Some(.Equal)) => "equal",
+        .Ok(.Some(.Greater)) => "greater",
+        .Ok(.None) => "unknown",
+        .Err(e) => "!${e.code()}",
+    }
+}
+
+priv fn swap_words(s: str) -> str {
+    match s {
+        "less" => "greater",
+        "greater" => "less",
+        _ => s.clone(),
+    }
+}
+
+/// Works out the answer from the six operators, and refuses to choose if they disagree.
+priv fn three_ways(a: Value, b: Value) -> str {
+    let r = try {
+        let eq = equal(a, b)?
+        let ne = not_equal(a, b)?
+        let lt = less(a, b)?
+        let le = less_or_equal(a, b)?
+        let gt = greater(a, b)?
+        let ge = greater_or_equal(a, b)?
+        if ne != eq.not() || ge != lt.not() || gt != le.not() || le != lt.or(eq) { "nonsense" }
+        else if eq is .Unknown { "unknown" }
+        else if eq is .True { "equal" }
+        else if lt is .True { "less" }
+        else { "greater" }
+    }
+    match r {
+        .Ok(s) => s,
+        .Err(e) => "!${e.code()}",
+    }
+}
+
+priv fn run_row(words: [str]) -> str fails { Error, std.Malformed, std.Overflow } {
+    let types: Vec<Option<FieldType>> = []
+    let values: Vec<Value> = []
+    if words[2] != "." {
+        for word in words[2..] {
+            let at = word.find("=") ?? 0
+            types.push(.Some(case_type(word[..at].clone())))
+            values.push(case_value(word[at + 1..].clone())?)
+        }
+    }
+    let out: Vec<u8> = []
+    push_row(mut out, std.num.parse_u64(words[1])?.to_u32(), types, values)?
+    let .Some(row) = Row.open(out) else { return "doesn't open" }
+    row.check(types)?
+    for slot in 0..values.len() {
+        let .Some(t) = types[slot] else { return "no type" }
+        let back = read_words(row.value(slot, t))
+        if back != case_text(values[slot]) { return "slot $slot reads back as $back" }
+    }
+    if !(row.raw_is_not_yet(values.len())) { return "has a slot too many" }
+    hex_of(out)
+}
+
+priv fn Row.raw_is_not_yet(r: Row, slot: u64) -> bool { r.bytes(slot) is .NotYet }
+
+/// Adds the values up forwards, backwards, interleaved, and in parts that are then put together. The
+/// answers all have to match.
+priv fn run_total(words: [str]) -> str fails { Error, std.Malformed, std.Overflow } {
+    let rule = words[0].split("/")
+    let what: Aggregate = match rule[0] { "count" => .Count, "min" => .Min, "max" => .Max, "sum" => .Sum, _ => .Average }
+    let t = case_type(words[1])
+    let values: Vec<Value> = []
+    if words[2] != "." {
+        for word in words[2..] { values.push(case_value(word)?) }
+    }
+    let n = values.len()
+    let forwards = Total.new(what, t)?
+    let backwards = Total.new(what, t)?
+    let left = Total.new(what, t)?
+    let right = Total.new(what, t)?
+    for i in 0..n {
+        forwards.add(values[i])?
+        backwards.add(values[n - 1 - i])?
+        if i % 2 == 0 { left.add(values[i])? } else { right.add(values[i])? }
+    }
+    right.combine(left)?
+    let answers: Vec<str> = []
+    for total in [move forwards, move backwards, move right] {
+        answers.push(if rule.len() > 1 {
+            let places = std.num.parse_u64(rule[1])?.to_u8()
+            case_answer(try total.finish_rounded(places))
+        } else {
+            case_answer(try total.finish())
+        })
+    }
+    if answers[1] != answers[0] { return "forwards ${answers[0]} but backwards ${answers[1]}" }
+    if answers[2] != answers[0] { return "forwards ${answers[0]} but in parts ${answers[2]}" }
+    answers[0].clone()
+}
+
+/// Runs every line. Gives back how many it ran, and the ones that went wrong.
+priv fn run_cases(text: str) -> (u64, Vec<str>) {
+    let ran: u64 = 0
+    let wrong: Vec<str> = []
+    let types: Vec<FieldType> = []
+    let downs: Vec<bool> = []
+    let last: Vec<u8> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        ran += 1
+        let said = try {
+            let words = line.split(" ")
+            if words[0] == "sorted" {
+                types.clear()
+                downs.clear()
+                last.clear()
+                for word in words.view_of()[1..] {
+                    let parts = word.split("/")
+                    types.push(case_type(parts[0]))
+                    downs.push(parts[1] == "down")
+                }
+                "ok"
+            } else if words[0] == "next" || words[0] == "same" {
+                let key: Vec<u8> = []
+                for i in 0..types.len() { push_key(mut key, case_value(words[i + 1])?, types[i], downs[i])? }
+                let o = std.bytes.cmp(last, key)
+                last = move key
+                let want: Ordering = if words[0] == "same" { .Equal } else { .Less }
+                if o == want { "ok" } else { "the key before it is ${std.text.show(o)}" }
+            } else {
+                let half = line.find(" = ") ?? line.len()
+                let answer = line[half + 3..].clone()
+                let said = run_case(line[..half].clone().split(" "))?
+                if said == answer { "ok" } else { said }
+            }
+        } catch {
+            Error { .. } => "refused",
+            std.Malformed { .. } | std.Overflow { .. } => "a case that can't be read",
+        }
+        if said != "ok" && wrong.len() < 20 { wrong.push("$line\n    Blood says: $said") }
+    }
+    (ran, wrong)
+}
+
+/// Set HEMOLITH_VALUE_CASES to a file from `make_cases.py --out` to run that instead of the cases kept
+/// here.
+test "answers match Python" {
+    provide { std.sys.Host } {
+        let cases = GENERATED.clone()
+        if std.sys.Env.var("HEMOLITH_VALUE_CASES") is .Some(path) { cases = std.sys.Fs.read_text(path)? }
+        let (ran, wrong) = run_cases(cases)
+        if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n")) }
+        assert ran > 1000
+    }
+}
+
+test "every date prints and reads like Python's" {
+    let hash: u64 = 0xcbf29ce484222325
+    let text: Vec<u8> = []
+    let good = true
+    for days in MIN_DATE..=MAX_DATE {
+        text.clear()
+        push_date(mut text, days)?
+        for b in text { hash = (hash ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+        if read_date(text)? != days { good = false }
+    }
+    assert good
+    assert hash == EVERY_DATE
+}

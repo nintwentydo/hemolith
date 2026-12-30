@@ -1,0 +1,145 @@
+// `+ - * /` on values. Exact, or refused.
+namespace hemolith.value
+
+@derive(Copy, Eq, Show)
+pub enum Operator { Add, Subtract, Multiply, Divide }
+
+/// The kind of answer an operator gives, or a refusal if it doesn't work on these kinds. A query
+/// should ask this before it reads any rows: a missing value has no kind of its own, so by the time
+/// the rows are read it's too late to notice a mistake.
+pub fn result_kind(op: Operator, a: Kind, b: Kind) -> Kind fails { Error } {
+    match (a, b) {
+        (.Int, .Int) => if op is .Divide { .Decimal } else { .Int },
+        (.Int, .Decimal) | (.Decimal, .Int) | (.Decimal, .Decimal) => .Decimal,
+        (.Int, .Float) | (.Float, .Int) | (.Float, .Float) => .Float,
+        _ => fail bad(.WrongType),
+    }
+}
+
+pub fn add(a: Value, b: Value) -> Value fails { Error } { calculate(.Add, a, b)? }
+pub fn subtract(a: Value, b: Value) -> Value fails { Error } { calculate(.Subtract, a, b)? }
+pub fn multiply(a: Value, b: Value) -> Value fails { Error } { calculate(.Multiply, a, b)? }
+
+/// Divides exactly. Two ints give a decimal, so `5 / 2` is `2.5` and never 2. `1 / 3` never ends, so
+/// it's refused as `inexact`. Use [[divide_rounded]] to ask for a number of places.
+pub fn divide(a: Value, b: Value) -> Value fails { Error } { calculate(.Divide, a, b)? }
+
+/// Applies an operator. A missing side gives missing, even for `missing / 0`, but a type that can
+/// never work is refused first.
+pub fn calculate(op: Operator, a: Value, b: Value) -> Value fails { Error } {
+    if a.kind() is .Some(k) { check_number(k)? }
+    if b.kind() is .Some(k) { check_number(k)? }
+    match (a, b) {
+        (.Missing, _) => .Missing,
+        (_, .Missing) => .Missing,
+        (.Int(x), .Int(y)) => calculate_ints(op, x, y)?,
+        (.Int(x), .Decimal(y)) => .Decimal(calculate_decimals(op, decimal.Decimal.from_i64(x), y)?),
+        (.Decimal(x), .Int(y)) => .Decimal(calculate_decimals(op, x, decimal.Decimal.from_i64(y))?),
+        (.Decimal(x), .Decimal(y)) => .Decimal(calculate_decimals(op, x, y)?),
+        (.Int(x), .Float(y)) => .Float(calculate_floats(op, int_to_float(x)?, y)?),
+        (.Float(x), .Int(y)) => .Float(calculate_floats(op, x, int_to_float(y)?)?),
+        (.Float(x), .Float(y)) => .Float(calculate_floats(op, x, y)?),
+        // A decimal and a float. One is exact and the other isn't, so the query has to choose.
+        _ => fail bad(.WrongType),
+    }
+}
+
+pub fn negate(a: Value) -> Value fails { Error } {
+    match a {
+        .Missing => .Missing,
+        .Int(x) => {
+            if x == std.i64.MIN { fail bad(.Overflow) }
+            .Int(-x)
+        },
+        .Decimal(x) => .Decimal(x.neg()),
+        .Float(x) => .Float(finite(-x)?),
+        _ => fail bad(.WrongType),
+    }
+}
+
+/// Divides and rounds to `places`, half away from zero, like Postgres's `round`. For ints and
+/// decimals. It's the only way to get a rounded answer, and you have to ask for it by name.
+pub fn divide_rounded(a: Value, b: Value, places: u8) -> Value fails { Error } {
+    if places > MAX_PLACES { fail bad(.BadPlaces) }
+    let top = as_decimal(a)?
+    let bottom = as_decimal(b)?
+    match (top, bottom) {
+        (.Some(x), .Some(y)) => .Decimal(divide_decimals_rounded(x, y, places)?),
+        _ => .Missing,
+    }
+}
+
+/// The float closest to a number. It rounds, so only use it where the query asks for a float.
+pub fn nearest_float(a: Value) -> Value fails { Error } {
+    match a {
+        .Missing => .Missing,
+        .Int(x) => .Float(x.to_f64()),
+        .Decimal(x) => .Float(finite(x.to_f64())?),
+        .Float(x) => .Float(finite(x)?),
+        _ => fail bad(.WrongType),
+    }
+}
+
+priv fn as_decimal(a: Value) -> Option<decimal.Decimal> fails { Error } {
+    match a {
+        .Missing => .None,
+        .Int(x) => .Some(decimal.Decimal.from_i64(x)),
+        .Decimal(x) => .Some(x),
+        _ => fail bad(.WrongType),
+    }
+}
+
+priv fn check_number(k: Kind) fails { Error } {
+    match k {
+        .Int | .Decimal | .Float => {},
+        _ => fail bad(.WrongType),
+    }
+}
+
+priv fn calculate_ints(op: Operator, x: i64, y: i64) -> Value fails { Error } {
+    match op {
+        .Add => .Int(x.checked_add(y) catch { std.Overflow { .. } => fail bad(.Overflow) }),
+        .Subtract => .Int(x.checked_sub(y) catch { std.Overflow { .. } => fail bad(.Overflow) }),
+        .Multiply => .Int(x.checked_mul(y) catch { std.Overflow { .. } => fail bad(.Overflow) }),
+        .Divide => .Decimal(divide_ints(x, y)?),
+    }
+}
+
+priv fn divide_ints(x: i64, y: i64) -> decimal.Decimal fails { Error } {
+    if y == 0 { fail bad(.DivideByZero) }
+    // The lowest int divided by -1 would trap, so it goes the long way round.
+    if y != -1 && x % y == 0 { return decimal.Decimal.from_i64(x / y) }
+    divide_decimals(decimal.Decimal.from_i64(x), decimal.Decimal.from_i64(y))?
+}
+
+priv fn calculate_decimals(op: Operator, x: decimal.Decimal, y: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    match op {
+        .Add => add_decimals(x, y)?,
+        .Subtract => subtract_decimals(x, y)?,
+        .Multiply => multiply_decimals(x, y)?,
+        .Divide => divide_decimals(x, y)?,
+    }
+}
+
+/// Ordinary float arithmetic, except that an answer a float can't hold is refused.
+priv fn calculate_floats(op: Operator, x: f64, y: f64) -> f64 fails { Error } {
+    if !x.is_finite() || !y.is_finite() { fail bad(.NotFinite) }
+    if op is .Divide && y == 0.0f64 { fail bad(.DivideByZero) }
+    let answer: f64 = match op {
+        .Add => x + y,
+        .Subtract => x - y,
+        .Multiply => x * y,
+        .Divide => x / y,
+    }
+    if !answer.is_finite() { fail bad(.Overflow) }
+    if answer == 0.0f64 {
+        let vanished = match op {
+            .Add | .Subtract => false,
+            .Multiply => x != 0.0f64 && y != 0.0f64,
+            .Divide => x != 0.0f64,
+        }
+        if vanished { fail bad(.Underflow) }
+        return 0.0f64
+    }
+    answer
+}
