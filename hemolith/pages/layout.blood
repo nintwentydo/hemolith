@@ -1,0 +1,301 @@
+/// How a tree page is laid out, and how to find things in one.
+///
+/// Every tree page starts with 24 bytes: `TREE`, the level, the layout, how many entries it has, the number of the write
+/// that made it, and four 16-bit numbers. Then comes the prefix that all its keys share, padded to 8 bytes.
+///
+/// - **Fixed**: the rest of every key has the same length, and so does every value. The keys are packed together after the
+///   prefix, and the values are packed together at the end of the page. The four numbers are the prefix's length, a key's
+///   width, a value's width, and where the values start.
+/// - **Slotted**: anything else. After the prefix there's an 8-byte slot for each entry: where the entry is, how long the
+///   rest of its key is, and the first 4 bytes of that as a number. The entries fill the page from the end. Each is two
+///   bytes for the value's length, the rest of the key, then the value. The four numbers are the prefix's length, where the
+///   entries start, how many bytes among them are no longer used, and 0.
+///
+/// A branch (level 1 and up) is laid out the same way. Each of its values is a `PageRef`, and each key is at most every
+/// key under that page, and bigger than every key under the page before it.
+namespace hemolith.pages
+
+/// The first four bytes of each kind of page: "HmT1", "HmV1" and "HmL1".
+priv const TREE: u64 = 0x3154_6D48
+priv const PIECE: u64 = 0x3156_6D48
+priv const LIST: u64 = 0x314C_6D48
+
+/// Where the prefix starts.
+priv const START: u64 = 24
+/// No real tree gets near this. It's here so that a damaged level can't ask for much work.
+priv const MAX_LEVEL: u64 = 40
+/// Marks a value that's kept in pages of its own.
+priv const LONG: u64 = 0x8000
+/// What the leaf holds for such a value: its length, a `PageRef`, and the number of the write that made its pages.
+priv const LONG_BYTES: u64 = 20
+
+@inline(always)
+priv fn pad8(n: u64) -> u64 { (n + 7) & 0xFFFF_FFF8 }
+
+/// The numbers at the start of a tree page, once we know they fit together.
+@derive(Copy)
+struct Head {
+    level: u8,
+    fixed: bool,
+    count: u64,
+    prefix: u64,
+    /// Where the keys (fixed) or the slots (slotted) start.
+    keys: u64,
+    /// The width of a key's rest and of a value. Only for fixed.
+    kw: u64,
+    vw: u64,
+    /// Where the values (fixed) or the entries (slotted) start.
+    vals: u64,
+    /// Bytes among the entries that are no longer used. Only for slotted.
+    dead: u64,
+}
+
+/// `.None` if this isn't a tree page, or its numbers can't be right.
+@inline
+priv fn head_of<P: Raw>(p: P) -> Option<Head> {
+    let .Some(a) = p.u64(0) else { return .None }
+    let .Some(c) = p.u64(16) else { return .None }
+    let level = (a >> 32) & 0xFF
+    let layout = (a >> 40) & 0xFF
+    let count = a >> 48
+    let prefix = c & 0xFFFF
+    let x = (c >> 16) & 0xFFFF
+    let y = (c >> 32) & 0xFFFF
+    let z = c >> 48
+    if (a & 0xFFFF_FFFF) != TREE || level > MAX_LEVEL || layout > 1 || count == 0 || prefix > MAX_KEY { return .None }
+    let keys = START + pad8(prefix)
+    if layout == 0 {
+        if x + prefix > MAX_KEY || (x == 0 && count > 1) || z > PAGE - 8 || keys + count * x > z || z + count * y > PAGE { return .None }
+        return .Some(Head { level: level.to_u8(), fixed: true, count, prefix, keys, kw: x, vw: y, vals: z, dead: 0 })
+    }
+    if z != 0 || x > PAGE || keys + count * 8 > x || y > PAGE - x { return .None }
+    .Some(Head { level: level.to_u8(), fixed: false, count, prefix, keys, kw: 0, vw: 0, vals: x, dead: y })
+}
+
+/// How much of the page its entries take up.
+fn Head.used(h: Head) -> u64 {
+    if h.fixed { h.count * (h.kw + h.vw) } else { h.count * 8 + (PAGE - h.vals - h.dead) }
+}
+
+/// The first 8 bytes of `b` as a number, so that comparing two numbers compares the bytes. Short ones end in zeros.
+@inline
+priv fn head64(b: [u8]) -> u64 {
+    if b.len() >= 8 { return std.bytes.load_u64_be(b, 0) }
+    let n: u64 = 0
+    for i in 0u64..b.len() { n = n | (b[i].to_u64() << (56 - i * 8)) }
+    n
+}
+
+/// Keeps the first `len` bytes of such a number.
+@inline(always)
+priv fn first_bytes(len: u64) -> u64 { if len >= 8 { std.u64.MAX } else if len == 0 { 0 } else { std.u64.MAX << (64 - len * 8) } }
+
+/// Where a key is, or where it would go: `at` is the first entry that isn't before it.
+@derive(Copy, Eq, Show)
+struct Spot { at: u64, exact: bool }
+
+@inline
+priv fn seek<P: Raw>(p: P, h: Head, key: [u8]) -> Option<Spot> {
+    if h.prefix > 0 {
+        let .Some(order) = p.cmp(START, h.prefix, key[..std.num.min(h.prefix, key.len())]) else { return .None }
+        match order {
+            .Less => return .Some(Spot { at: h.count, exact: false }),
+            .Greater => return .Some(Spot { at: 0, exact: false }),
+            .Equal => {},
+        }
+    }
+    let rest = key[h.prefix..]
+    if h.fixed { seek_fixed(p, h, rest) } else { seek_slotted(p, h, rest) }
+}
+
+@inline
+priv fn seek_fixed<P: Raw>(p: P, h: Head, rest: [u8]) -> Option<Spot> {
+    let want = head64(rest)
+    let keep = first_bytes(h.kw)
+    let from: u64 = 0
+    let left = h.count
+    while left > 0 {
+        let half = left >> 1
+        let at = h.keys + (from + half) * h.kw
+        let .Some(got) = p.u64_be(at) else { return .None }
+        let head = got & keep
+        let less = head < want
+        if head == want {
+            // The first 8 bytes are the same, so it comes down to the rest, or to which is longer.
+            let order = if h.kw > 8 && rest.len() > 8 {
+                let .Some(o) = p.cmp(at + 8, h.kw - 8, rest[8..]) else { return .None }
+                o
+            } else { h.kw.cmp(rest.len()) }
+            if order is .Equal { return .Some(Spot { at: from + half, exact: true }) }
+            less = order is .Less
+        }
+        from = if less { from + half + 1 } else { from }
+        left = if less { left - half - 1 } else { half }
+    }
+    .Some(Spot { at: from, exact: false })
+}
+
+@inline
+priv fn seek_slotted<P: Raw>(p: P, h: Head, rest: [u8]) -> Option<Spot> {
+    let want = head64(rest) >> 32
+    let from: u64 = 0
+    let left = h.count
+    while left > 0 {
+        let half = left >> 1
+        let .Some(slot) = p.u64(h.keys + (from + half) * 8) else { return .None }
+        let head = slot >> 32
+        let less = head < want
+        if head == want {
+            let .Some(order) = p.cmp((slot & 0xFFFF) + 2, (slot >> 16) & 0xFFFF, rest) else { return .None }
+            if order is .Equal { return .Some(Spot { at: from + half, exact: true }) }
+            less = order is .Less
+        }
+        from = if less { from + half + 1 } else { from }
+        left = if less { left - half - 1 } else { half }
+    }
+    .Some(Spot { at: from, exact: false })
+}
+
+/// Which entry of a branch leads to a key, given where `seek` put it.
+@inline(always)
+fn Spot.child(s: Spot) -> u64 { if s.exact || s.at == 0 { s.at } else { s.at - 1 } }
+
+/// Where one entry's parts are. `key` is what's left of it after the page's prefix.
+@derive(Copy)
+priv struct Entry { key: u64, klen: u64, val: u64, vlen: u64, long: bool }
+
+/// Entry `i`. `.None` if there's no such entry, or any of it is outside the page.
+@inline
+priv fn entry_of<P: Raw>(p: P, h: Head, i: u64) -> Option<Entry> {
+    if i >= h.count { return .None }
+    if h.fixed { return .Some(Entry { key: h.keys + i * h.kw, klen: h.kw, val: h.vals + i * h.vw, vlen: h.vw, long: false }) }
+    let .Some(slot) = p.u64(h.keys + i * 8) else { return .None }
+    let at = slot & 0xFFFF
+    let klen = (slot >> 16) & 0xFFFF
+    let .Some(tag) = p.u16(at) else { return .None }
+    let long = (tag.to_u64() & LONG) != 0
+    let vlen = tag.to_u64() & (LONG - 1)
+    if at < h.vals || at + 2 + klen + vlen > PAGE || h.prefix + klen > MAX_KEY || (long && (vlen != LONG_BYTES || h.level > 0)) { return .None }
+    .Some(Entry { key: at + 2, klen, val: at + 2 + klen, vlen, long })
+}
+
+/// The page that entry `i` of a branch leads to.
+@inline
+priv fn child_of<P: Raw>(p: P, h: Head, i: u64) -> Option<PageRef> {
+    if h.fixed {
+        if h.vw != 8 || i >= h.count { return .None }
+        let .Some(word) = p.u64(h.vals + i * 8) else { return .None }
+        return .Some(ref_of(word))
+    }
+    let .Some(e) = entry_of(p, h, i) else { return .None }
+    if e.vlen != 8 { return .None }
+    let .Some(word) = p.u64(e.val) else { return .None }
+    .Some(ref_of(word))
+}
+
+@inline(always)
+priv fn ref_of(n: u64) -> PageRef { PageRef { page: (n & 0xFFFF_FFFF).to_u32(), sum: (n >> 32).to_u32() } }
+@inline(always)
+priv fn word_of(r: PageRef) -> u64 { r.page.to_u64() | (r.sum.to_u64() << 32) }
+
+/// Adds entry `i`'s whole key to the end of `out`.
+priv fn key_out<P: Raw>(p: P, h: Head, i: u64, mut out: Vec<u8>) -> bool {
+    let .Some(e) = entry_of(p, h, i) else { return false }
+    p.copy_out(START, h.prefix, mut out) && p.copy_out(e.key, e.klen, mut out)
+}
+
+/// How two parts of the same page sort.
+priv fn order_inside<P: Raw>(p: P, a: u64, alen: u64, b: u64, blen: u64) -> Option<Ordering> {
+    let both = std.num.min(alen, blen)
+    let i: u64 = 0
+    while i < both {
+        // Near the end of the page there may not be 8 bytes left to load, so step back.
+        let back = if a + i + 8 > PAGE || b + i + 8 > PAGE { std.num.max(a, b) + i + 8 - PAGE } else { 0 }
+        if back > a + i || back > b + i || back > 7 { return .None }
+        let .Some(x) = p.u64_be(a + i - back) else { return .None }
+        let .Some(y) = p.u64_be(b + i - back) else { return .None }
+        let keep = first_bytes(both - i)
+        let x = (x << (back * 8)) & keep
+        let y = (y << (back * 8)) & keep
+        if x != y { return .Some(if x < y { .Less } else { .Greater }) }
+        i += 8 - back
+    }
+    .Some(alen.cmp(blen))
+}
+
+/// Whether what a page holds makes sense by itself. A page that isn't one of ours passes: whoever reads it finds that out.
+priv fn is_whole<P: Raw>(p: P) -> bool {
+    let .Some(a) = p.u64(0) else { return false }
+    let kind = a & 0xFFFF_FFFF
+    let n = a >> 32
+    if kind == TREE { return is_whole_tree_page(p) }
+    if kind == PIECE { return n <= PER_PIECE }
+    if kind != LIST { return true }
+    if n < 2 || n > PER_PIECE / 8 { return false }
+    for i in 0u64..n {
+        let .Some(to) = p.u64(LONG_START + i * 8) else { return false }
+        if ref_of(to).page == 0 { return false }
+    }
+    true
+}
+
+/// Whether every part of a tree page makes sense by itself: its entries are inside it and in order, and it points at pages
+/// that could exist. How it fits with other pages is for the full check.
+priv fn is_whole_tree_page<P: Raw>(p: P) -> bool {
+    let .Some(h) = head_of(p) else { return false }
+    let .Some(born) = p.u64(8) else { return false }
+    let bytes: u64 = 0
+    let last: Option<Entry> = .None
+    for i in 0u64..h.count {
+        let .Some(e) = entry_of(p, h, i) else { return false }
+        if last is .Some(b) {
+            if !(order_inside(p, b.key, b.klen, e.key, e.klen) is .Some(.Less)) { return false }
+        }
+        if h.level > 0 {
+            let .Some(to) = child_of(p, h, i) else { return false }
+            if to.page == 0 { return false }
+        }
+        if e.long {
+            let .Some(v) = long_at(p, e.val) else { return false }
+            if v.at.page == 0 || v.len > MAX_VALUE || v.born > born { return false }
+        }
+        if !h.fixed {
+            let .Some(slot) = p.u64(h.keys + i * 8) else { return false }
+            if !head_matches(p, e, slot >> 32) { return false }
+            bytes += 2 + e.klen + e.vlen
+        }
+        last = .Some(e)
+    }
+    // Entries can't share bytes, or what's left after taking one out would be wrong.
+    h.fixed || bytes + h.dead == PAGE - h.vals
+}
+
+/// Whether a slot's number really is the first 4 bytes of its key.
+priv fn head_matches<P: Raw>(p: P, e: Entry, head: u64) -> bool {
+    let n: u64 = 0
+    for i in 0u64..4 {
+        if i < e.klen {
+            // An entry has two bytes before its key, so this load never starts before the page.
+            let .Some(two) = p.u16(e.key + i - 1) else { return false }
+            n = n | ((two >> 8).to_u64() << (24 - i * 8))
+        }
+    }
+    n == head
+}
+
+/// A value that's too long for a leaf, and is kept in pages of its own.
+@derive(Copy, Eq, Show)
+pub struct LongValue { pub len: u64, priv at: PageRef, priv born: u64 }
+
+priv fn long_at<P: Raw>(p: P, at: u64) -> Option<LongValue> {
+    let .Some(a) = p.u64(at) else { return .None }
+    let .Some(b) = p.u64(at + 8) else { return .None }
+    let .Some(c) = p.u64(at + 12) else { return .None }
+    .Some(LongValue { len: a & 0xFFFF_FFFF, at: ref_of((a >> 32) | (b << 32)), born: c })
+}
+
+priv fn push_long(v: LongValue, mut out: Vec<u8>) {
+    out.push_u32_le(v.len.to_u32())
+    out.push_u64_le(word_of(v.at))
+    out.push_u64_le(v.born)
+}

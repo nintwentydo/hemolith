@@ -1,0 +1,146 @@
+namespace hemolith.pages
+
+/// The plainest version of what a page holds.
+priv struct Pair { key: Vec<u8>, val: Vec<u8>, long: bool }
+
+/// Keys that share a lot, a little or nothing, all of one length or of many.
+priv fn some_key(mut t: std.rand.Rng, shape: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    if shape == 0 {
+        key.push_u64_be(1_000_000 + t.below(40))
+        key.push_u64_be(t.below(1000))
+    } else if shape == 1 {
+        for _ in 0u64..t.below(12) { key.push(t.below(3).to_u8()) }
+    } else if shape == 2 {
+        for _ in 0u64..900 { key.push(7) }
+        for _ in 0u64..t.below(4) { key.push(t.below(256).to_u8()) }
+    } else {
+        for _ in 0u64..5 { key.push(t.below(256).to_u8()) }
+    }
+    key
+}
+
+priv fn some_val(mut t: std.rand.Rng, shape: u64) -> Vec<u8> {
+    let len = if shape == 0 { 8 } else if shape == 1 { t.below(40) } else if shape == 2 { 0 } else { t.below(600) }
+    [t.below(256).to_u8() for _ in 0u64..len]
+}
+
+priv fn page_is(b: Vec<u8>, want: Vec<Pair>) needs { std.test.Asserts } {
+    let p = Plain { bytes: b }
+    let .Some(words) = PageWords.from_bytes(b) else { std.test.fail_msg("not a page"); return }
+    let v = words.as_view()
+    assert is_whole_tree_page(p) && is_whole_tree_page(v)
+    let .Some(h) = head_of(p) else { std.test.fail_msg("no head"); return }
+    assert h.count == want.len()
+    let run = Run.new()
+    assert run.take(p, h, 0, h.count)
+    let same = Run.new()
+    assert same.take(v, h, 0, h.count)
+    for i in 0u64..want.len() {
+        assert run.key(i) == want[i].key.view_of() && run.val(i) == want[i].val.view_of() && run.items[i].long == want[i].long
+        assert same.key(i) == want[i].key.view_of() && same.val(i) == want[i].val.view_of()
+        assert seek(p, h, want[i].key) == .Some(Spot { at: i, exact: true })
+        assert seek(v, h, want[i].key) == .Some(Spot { at: i, exact: true })
+    }
+}
+
+/// Where `key` belongs in a list, found the slow way.
+priv fn spot_in(all: Vec<Pair>, key: [u8]) -> Spot {
+    for i in 0u64..all.len() {
+        match std.bytes.cmp(all[i].key, key) {
+            .Equal => return Spot { at: i, exact: true },
+            .Greater => return Spot { at: i, exact: false },
+            .Less => {},
+        }
+    }
+    Spot { at: all.len(), exact: false }
+}
+
+test "a page changed in place, or laid out again, matches a plain list" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    let kshape = t.below(5)
+    let vshape = t.below(4)
+    let all: Vec<Pair> = []
+    let b: Vec<u8> = []
+    for step in 0u64..150 {
+        let key = if kshape == 4 { let s = t.below(4); some_key(mut t, s) } else { some_key(mut t, kshape) }
+        let spot = spot_in(all, key)
+        if all.len() > 0 {
+            let p = Plain { bytes: b }
+            let .Some(h) = head_of(p) else { std.test.fail_msg("no head"); return }
+            assert seek(p, h, key) == .Some(spot)
+        }
+        let done = false
+        if spot.exact && t.below(3) == 0 {
+            if all.len() == 1 { continue }
+            let .Some(h) = head_of(Plain { bytes: b }) else { return }
+            assert remove_from(mut b, h, spot.at)
+            let _ = all.try_remove(spot.at)
+            done = true
+        } else {
+            let val = some_val(mut t, vshape)
+            let long = vshape == 3 && val.len() == 20
+            if all.len() > 0 {
+                let .Some(h) = head_of(Plain { bytes: b }) else { return }
+                done = if spot.exact { replace_in(mut b, h, spot.at, val, long) } else { insert_into(mut b, h, spot.at, key, val, long) }
+            }
+            if spot.exact { let _ = all.set(spot.at, Pair { key, val, long }) ?? () }
+            else { let _ = all.insert(spot.at, Pair { key, val, long }) ?? () }
+        }
+        if !done {
+            let run = Run.new()
+            let f = NOTHING
+            for i in 0u64..all.len() { run.push(all[i].key, all[i].val, all[i].long); f = f.with(run, i) }
+            if !f.ok() { let _ = all.try_remove(spot.at); if all.len() == 0 { continue }; run.clear(); f = NOTHING; for i in 0u64..all.len() { run.push(all[i].key, all[i].val, all[i].long); f = f.with(run, i) } }
+            if !f.ok() { break }
+            run.lay_out(0, all.len(), f, 0, 5, mut b)
+        }
+        // A mistake stays in the page, so looking now and then still finds it.
+        if step % 5 == 0 { page_is(b, all) }
+    }
+    page_is(b, all)
+}
+
+test "items that don't fit on one page are cut into pages that do" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    for _ in 0u64..6 {
+        let shape = t.below(4)
+        let vshape = t.below(4)
+        let keys: Vec<Vec<u8>> = []
+        for _ in 0u64..t.below(700) + 1 { keys.push(some_key(mut t, shape)) }
+        if t.below(2) == 0 { keys.push([7u8, 7u8]) }
+        keys.sort_by { a, b => std.bytes.cmp(a, b) }
+        let run = Run.new()
+        for k in keys {
+            if run.len() > 0 && run.key(run.len() - 1) == k.view_of() { continue }
+            run.push(k, some_val(mut t, vshape), false)
+        }
+        let cuts: Vec<u64> = []
+        run.cuts(false, mut cuts)
+        cuts.push(run.len())
+        let from: u64 = 0
+        for to in cuts {
+            assert from < to
+            let f = NOTHING
+            for i in from..to { f = f.with(run, i) }
+            assert f.ok()
+            let b: Vec<u8> = []
+            run.lay_out(from, to, f, 0, 9, mut b)
+            page_is(b, [Pair { key: run.key(i).to_vec(), val: run.val(i).to_vec(), long: false } for i in from..to])
+            from = to
+        }
+        assert from == run.len()
+    }
+}
+
+test "a separator is bigger than everything before it, and short keys keep their length" {
+    let long = Vec.filled<u8>(100, 5)
+    let next = long.clone()
+    next[40] = 6
+    assert separator(long, next).len() == 41
+    assert separator([1u8, 2u8], [1u8, 3u8]).len() == 2
+    assert separator(long[..30], long).len() == 31
+    let a = Vec.filled<u8>(16, 1)
+    let b = Vec.filled<u8>(16, 2)
+    assert separator(a, b).len() == 16
+}

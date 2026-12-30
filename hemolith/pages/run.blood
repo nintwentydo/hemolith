@@ -1,0 +1,253 @@
+/// Laying entries out on pages.
+namespace hemolith.pages
+
+/// Entries taken out of their pages, in order, so they can be laid out again.
+struct Run { bytes: Vec<u8>, items: Vec<Item> }
+
+@derive(Copy)
+struct Item { key: u64, klen: u64, val: u64, vlen: u64, long: bool }
+
+fn Run.new() -> Run { Run { bytes: [], items: [] } }
+fn Run.clear(mut r: Run) { r.bytes.clear(); r.items.clear() }
+fn Run.len(r: Run) -> u64 { r.items.len() }
+fn Run.key(r: Run, i: u64) -> [u8] { let it = r.items[i]; r.bytes.view_of()[it.key..it.key + it.klen] }
+fn Run.val(r: Run, i: u64) -> [u8] { let it = r.items[i]; r.bytes.view_of()[it.val..it.val + it.vlen] }
+
+fn Run.push(mut r: Run, key: [u8], val: [u8], long: bool) {
+    let at = r.bytes.len()
+    r.bytes.push_bytes(key)
+    r.bytes.push_bytes(val)
+    r.items.push(Item { key: at, klen: key.len(), val: at + key.len(), vlen: val.len(), long })
+}
+
+fn Run.push_child(mut r: Run, key: [u8], to: PageRef) {
+    let at = r.bytes.len()
+    r.bytes.push_bytes(key)
+    r.bytes.push_u64_le(word_of(to))
+    r.items.push(Item { key: at, klen: key.len(), val: at + key.len(), vlen: 8, long: false })
+}
+
+fn Run.append(mut r: Run, more: Run) {
+    let at = r.bytes.len()
+    r.bytes.push_bytes(more.bytes)
+    for it in more.items { r.items.push(Item { key: it.key + at, val: it.val + at, ..it }) }
+}
+
+/// Adds a page's entries `from` to `to`, with their whole keys. False if any of them don't make sense.
+fn Run.take<P: Raw>(mut r: Run, p: P, h: Head, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let .Some(e) = entry_of(p, h, i) else { return false }
+        let at = r.bytes.len()
+        if !p.copy_out(START, h.prefix, mut r.bytes) || !p.copy_out(e.key, e.klen, mut r.bytes) || !p.copy_out(e.val, e.vlen, mut r.bytes) { return false }
+        let klen = h.prefix + e.klen
+        r.items.push(Item { key: at, klen, val: at + klen, vlen: e.vlen, long: e.long })
+    }
+    true
+}
+
+/// How much room some entries need on one page. They can be added from either end.
+@derive(Copy)
+struct Fit {
+    n: u64,
+    /// Every key so far starts with the first `prefix` bytes of this item's key.
+    like: u64,
+    prefix: u64,
+    /// The length of the first key and value, and whether the rest are the same.
+    klen: u64,
+    vlen: u64,
+    even: bool,
+    keys: u64,
+    vals: u64,
+}
+
+priv const NOTHING: Fit = Fit { n: 0, like: 0, prefix: 0, klen: 0, vlen: 0, even: true, keys: 0, vals: 0 }
+
+/// The room needed once item `i` is there too.
+fn Fit.with(f: Fit, r: Run, i: u64) -> Fit {
+    let it = r.items[i]
+    if f.n == 0 {
+        return Fit { n: 1, like: i, prefix: it.klen, klen: it.klen, vlen: it.vlen, even: !it.long, keys: it.klen, vals: it.vlen }
+    }
+    let shared = std.bytes.common_prefix_len(r.key(f.like)[..f.prefix], r.key(i))
+    Fit {
+        n: f.n + 1, prefix: shared, even: f.even && !it.long && it.klen == f.klen && it.vlen == f.vlen,
+        keys: f.keys + it.klen, vals: f.vals + it.vlen, ..f
+    }
+}
+
+fn Fit.size(f: Fit) -> u64 {
+    let start = START + pad8(f.prefix)
+    // A fixed page keeps at least 8 bytes after its keys, so that reading a short key 8 bytes at a time stays on the page.
+    if f.even { start + f.n * (f.klen - f.prefix) + std.num.max(f.n * f.vlen, 8) }
+    else { start + f.n * 10 + (f.keys - f.n * f.prefix) + f.vals }
+}
+
+fn Fit.ok(f: Fit) -> bool { f.size() <= PAGE }
+
+priv fn put_head(mut b: Vec<u8>, level: u64, fixed: bool, count: u64, born: u64, nums: (u64, u64, u64, u64)) {
+    b.put_u64_le(0, TREE | (level << 32) | ((if fixed { 0u64 } else { 1u64 }) << 40) | (count << 48))
+    b.put_u64_le(8, born)
+    let (x, y, z, w) = nums
+    b.put_u64_le(16, x | (y << 16) | (z << 32) | (w << 48))
+}
+
+/// Lays items `from` to `to` out as one page in `b`. `f` is their `Fit`, which has to be `ok`.
+fn Run.lay_out(r: Run, from: u64, to: u64, f: Fit, level: u64, born: u64, mut b: Vec<u8>) {
+    b.clear()
+    b.resize_u8(PAGE, 0)
+    let n = to - from
+    let keys = START + pad8(f.prefix)
+    b.copy_from_slice(START, r.key(from), 0, f.prefix)
+    if f.even {
+        let kw = f.klen - f.prefix
+        let width = std.num.max(kw + f.vlen, 1)
+        let room = (PAGE - keys - (if f.vlen < 8 { 8u64 } else { 0u64 })) / width
+        let vals = PAGE - std.num.max(room * f.vlen, 8)
+        put_head(mut b, level, true, n, born, (f.prefix, kw, f.vlen, vals))
+        for i in 0u64..n {
+            let it = r.items[from + i]
+            b.copy_from_slice(keys + i * kw, r.bytes, it.key + f.prefix, kw)
+            b.copy_from_slice(vals + i * f.vlen, r.bytes, it.val, f.vlen)
+        }
+        return
+    }
+    let heap = PAGE
+    for i in 0u64..n {
+        let it = r.items[from + i]
+        let klen = it.klen - f.prefix
+        heap -= 2 + klen + it.vlen
+        put_entry(mut b, keys + i * 8, heap, r.bytes.view_of()[it.key + f.prefix..it.key + it.klen], r.bytes.view_of()[it.val..it.val + it.vlen], it.long)
+    }
+    put_head(mut b, level, false, n, born, (f.prefix, heap, 0, 0))
+}
+
+/// Writes an entry and its slot. The caller has checked that they fit.
+priv fn put_entry(mut b: Vec<u8>, slot: u64, at: u64, rest: [u8], val: [u8], long: bool) {
+    b.put_u64_le(slot, at | (rest.len() << 16) | (head64(rest) & 0xFFFF_FFFF_0000_0000))
+    b.put_u16_le(at, (val.len() | (if long { LONG } else { 0u64 })).to_u16())
+    b.copy_from_slice(at + 2, rest, 0, rest.len())
+    b.copy_from_slice(at + 2 + rest.len(), val, 0, val.len())
+}
+
+/// Puts a new entry at `i` without laying the page out again. False, with the page as it was, if it needs that.
+///
+/// `h` is the page's own head, and `key` belongs at `i`.
+priv fn insert_into(mut b: Vec<u8>, h: Head, i: u64, key: [u8], val: [u8], long: bool) -> bool {
+    if key.len() < h.prefix || key[..h.prefix] != b.view_of()[START..START + h.prefix] { return false }
+    let rest = key[h.prefix..]
+    if h.fixed {
+        if long || rest.len() != h.kw || val.len() != h.vw || h.kw == 0 { return false }
+        if h.keys + (h.count + 1) * h.kw > h.vals || h.vals + (h.count + 1) * h.vw > PAGE { return false }
+        let key_at = h.keys + i * h.kw
+        let val_at = h.vals + i * h.vw
+        b.copy_within(key_at + h.kw, key_at, (h.count - i) * h.kw)
+        b.copy_from_slice(key_at, rest, 0, h.kw)
+        b.copy_within(val_at + h.vw, val_at, (h.count - i) * h.vw)
+        b.copy_from_slice(val_at, val, 0, h.vw)
+    } else {
+        let size = 2 + rest.len() + val.len()
+        if h.keys + (h.count + 1) * 8 + size > h.vals { return false }
+        let slot = h.keys + i * 8
+        let heap = h.vals - size
+        b.copy_within(slot + 8, slot, (h.count - i) * 8)
+        put_entry(mut b, slot, heap, rest, val, long)
+        b.put_u16_le(18, heap.to_u16())
+    }
+    b.put_u16_le(6, (h.count + 1).to_u16())
+    true
+}
+
+/// Changes entry `i`'s value without laying the page out again. False, with the page as it was, if it needs that.
+priv fn replace_in(mut b: Vec<u8>, h: Head, i: u64, val: [u8], long: bool) -> bool {
+    let .Some(e) = entry_of(Plain { bytes: b }, h, i) else { return false }
+    if e.vlen == val.len() && e.long == long {
+        b.copy_from_slice(e.val, val, 0, val.len())
+        return true
+    }
+    if h.fixed { return false }
+    let size = 2 + e.klen + val.len()
+    if h.keys + h.count * 8 + size > h.vals { return false }
+    let rest = b.view_of()[e.key..e.key + e.klen].to_vec()
+    let heap = h.vals - size
+    put_entry(mut b, h.keys + i * 8, heap, rest, val, long)
+    b.put_u16_le(18, heap.to_u16())
+    b.put_u16_le(20, (h.dead + 2 + e.klen + e.vlen).to_u16())
+    true
+}
+
+/// Takes entry `i` out. The page must have another. False if the entry doesn't make sense.
+priv fn remove_from(mut b: Vec<u8>, h: Head, i: u64) -> bool {
+    let .Some(e) = entry_of(Plain { bytes: b }, h, i) else { return false }
+    if h.count < 2 { return false }
+    let after = h.count - i - 1
+    if h.fixed {
+        b.copy_within(e.key, e.key + h.kw, after * h.kw)
+        b.copy_within(e.val, e.val + h.vw, after * h.vw)
+    } else {
+        let slot = h.keys + i * 8
+        b.copy_within(slot, slot + 8, after * 8)
+        b.put_u16_le(20, (h.dead + 2 + e.klen + e.vlen).to_u16())
+    }
+    b.put_u16_le(6, (h.count - 1).to_u16())
+    true
+}
+
+/// Points entry `i` of a branch at another page. False if there's no such entry.
+priv fn point_at(mut b: Vec<u8>, i: u64, to: PageRef) -> bool {
+    let .Some(h) = head_of(Plain { bytes: b }) else { return false }
+    let .Some(e) = entry_of(Plain { bytes: b }, h, i) else { return false }
+    if e.vlen != 8 { return false }
+    b.put_u64_le(e.val, word_of(to))
+    true
+}
+
+/// Where to cut items that don't fit on one page: pushes the first item of each page after the first.
+///
+/// `tail` says the last item is new and nothing in the whole tree comes after it. Then only that item moves, so that rows
+/// added in order leave full pages behind them.
+fn Run.cuts(r: Run, tail: bool, mut cuts: Vec<u64>) {
+    cuts.clear()
+    let n = r.len()
+    // How big a page of items 0 to i is, for each i, while it fits.
+    let left: Vec<u64> = Vec.with_capacity<u64>(n)
+    let f = NOTHING
+    for i in 0u64..n {
+        f = f.with(r, i)
+        if !f.ok() { break }
+        left.push(f.size())
+    }
+    if left.len() == n { return }
+    if tail && left.len() == n - 1 { cuts.push(n - 1); return }
+    // The most even way to make two pages, if there is one.
+    let best: Option<u64> = .None
+    let smallest = std.u64.MAX
+    let g = NOTHING
+    let i = n
+    while i > 1 {
+        i -= 1
+        g = g.with(r, i)
+        if !g.ok() { break }
+        if i <= left.len() {
+            let bigger = std.num.max(left[i - 1], g.size())
+            if bigger < smallest { smallest = bigger; best = .Some(i) }
+        }
+    }
+    if best is .Some(at) { cuts.push(at); return }
+    // It takes three or more. That's rare, such as one odd key in the middle of a page of very short ones.
+    let f = NOTHING
+    for i in 0u64..n {
+        let more = f.with(r, i)
+        if more.ok() { f = more } else { cuts.push(i); f = NOTHING.with(r, i) }
+    }
+}
+
+/// The least a separator keeps of a key, so that short keys all stay the same length.
+priv const KEEP: u64 = 16
+
+/// The shortest start of `right` that's bigger than `left`, but never cut below `KEEP` bytes. `left` sorts before `right`.
+priv fn separator(left: [u8], right: [u8]) -> [u8] from { right } {
+    right[..std.num.min(right.len(), std.num.max(KEEP, std.bytes.common_prefix_len(left, right) + 1))]
+}
+
+/// The start of a key that a branch's first entry keeps. It's never bigger than the key.
+priv fn cut_key(key: [u8]) -> [u8] from { key } { key[..std.num.min(key.len(), KEEP)] }
