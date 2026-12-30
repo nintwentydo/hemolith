@@ -350,8 +350,20 @@ class Truth:
         return [sorted(map(int, numbers.split(","))) for numbers, in found]
 
     def clashes(self):
-        """The clash to report is the first one in order of table, row and rule. "A row whose key changed" can be read a few ways,
-        and only the choice between several real clashes hangs on it, so each way's answer is right."""
+        """Every clash that `finish` can name. The rule is the first one in order of table, row, then rule.
+
+        A request can leave several clashes, and "a row whose key changed" can be read a few ways, so this accepts the first clash
+        among any of these:
+
+        - every row the request touched
+        - rows whose key changed at some point
+        - rows whose key isn't what it was when the request began
+        - rows where anything changed at some point
+        - rows where anything isn't what it was when the request began
+
+        That's all that's loose. The two rows named are always the lowest two with that key. A clash that isn't there, or one that's
+        missed, still fails.
+        """
         found = {}
         for t in self.shape.tables:
             for names, index in zip(t.uniques, t.unique_numbers):

@@ -105,7 +105,7 @@ priv struct Edge { values: Vec<Option<str>>, after: bool }
 @derive(std.Json)
 priv struct LookLinks { index: u32, table: u32, numbers: Vec<u64> }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct LookTargets { index: u32, table: u32 }
 
 @derive(std.Json)
@@ -176,5 +176,5 @@ priv struct SeenTable { rows: Vec<SeenRow>, get: Vec<Option<SeenRow>>, find: Vec
 @derive(std.Json)
 priv struct SeenRow { n: u64, id: str, v: Vec<Option<str>> }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct SeenLink { n: u64, other: Option<u64> }
