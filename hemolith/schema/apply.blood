@@ -408,9 +408,14 @@ priv fn new_default(s: Schema, table: str, field: str, kind: hemolith.value.Fiel
                     let choice = s.choice(number, text) catch { e => fail Error { owner: "$table.$field", ..e } }
                     return .Some(.Value(.Enum(choice)))
                 }
+                // It could have been dropped. If the rows that are here already showed it, no later check
+                // would notice.
+                if v is .Enum(choice) && choice.enum_type == number && s.choice_text(choice).is_none() {
+                    fail about(.UnknownChoice, "$table.$field", "${choice.choice}")
+                }
             }
             let made = written_as(v, kind) catch { e => fail about(.BadDefault(e.kind), table, field) }
-            if is_json_null(made) { fail about(.DefaultNotAllowed, table, field) }
+            check_default(table, field, made)?
             .Some(.Value(made))
         },
     }

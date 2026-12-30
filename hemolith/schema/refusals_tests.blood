@@ -76,8 +76,9 @@ priv fn code_of(r: Result<Applied, Error>) -> str {
 }
 
 /// What a list of changes to the shop is refused with: the code, which change, and the message.
-priv fn refusal(changes: [Change]) -> str fails { Error } {
-    let s = shop()?
+priv fn refusal(changes: [Change]) -> str fails { Error } { refusal_in(shop()?, changes) }
+
+priv fn refusal_in(s: Schema, changes: [Change]) -> str {
     match (try apply(s, changes, 0)) {
         .Ok(_) => "allowed",
         .Err(e) => {

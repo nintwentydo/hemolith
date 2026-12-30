@@ -40,9 +40,16 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         row("null", .Missing, []),
         Row { written: "now()", default: .Now, starts: [("timestamp", "now")] },
         row("true", .Bool(true), [("boolean", "true")]),
+        row("false", .Bool(false), [("boolean", "false")]),
         // An int fits a decimal field, and is the nearest float beside a float.
         row("0", .Int(0), [("int", "0"), ("decimal(0)", "0"), ("decimal(2)", "0"), ("decimal(28)", "0"), ("float", "0")]),
         row("-5", .Int(-5), [("int", "-5"), ("decimal(0)", "-5"), ("decimal(2)", "-5"), ("decimal(28)", "-5"), ("float", "-5")]),
+        // The most and the least that a decimal with 28 places can hold.
+        row("7", .Int(7), [("int", "7"), ("decimal(0)", "7"), ("decimal(2)", "7"), ("decimal(28)", "7"), ("float", "7")]),
+        row("8", .Int(8), [("int", "8"), ("decimal(0)", "8"), ("decimal(2)", "8"), ("float", "8")]),
+        row("-9007199254740993", .Int(-9007199254740993), [
+            ("int", "-9007199254740993"), ("decimal(0)", "-9007199254740993"), ("decimal(2)", "-9007199254740993"), ("float", "-9007199254740992"),
+        ]),
         row("9007199254740993", .Int(9007199254740993), [("int", "9007199254740993"), ("decimal(0)", "9007199254740993"), ("decimal(2)", "9007199254740993"), ("float", "9007199254740992")]),
         row("9007199254740995", .Int(9007199254740995), [("int", "9007199254740995"), ("decimal(0)", "9007199254740995"), ("decimal(2)", "9007199254740995"), ("float", "9007199254740996")]),
         row("9223372036854775807", .Int(std.i64.MAX), [
@@ -55,6 +62,7 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         dec("1.0", [("decimal(0)", "1"), ("decimal(2)", "1"), ("decimal(28)", "1"), ("float", "1")])?,
         dec("0.00", [("decimal(0)", "0"), ("decimal(2)", "0"), ("decimal(28)", "0"), ("float", "0")])?,
         dec("-0.0", [("decimal(0)", "0"), ("decimal(2)", "0"), ("decimal(28)", "0"), ("float", "0")])?,
+        dec("-3.00", [("decimal(0)", "-3"), ("decimal(2)", "-3"), ("decimal(28)", "-3"), ("float", "-3")])?,
         dec("0.1", [("decimal(2)", "0.1"), ("decimal(28)", "0.1"), ("float", "0.1")])?,
         dec("1.250", [("decimal(2)", "1.25"), ("decimal(28)", "1.25"), ("float", "1.25")])?,
         dec("1.255", [("decimal(28)", "1.255"), ("float", "1.255")])?,
@@ -84,6 +92,7 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         // A bare null would look like a missing value.
         quoted("null", []),
         quoted(" null\n", []),
+        quoted("\rnull\t", []),
         // These say their type, and fit no other.
         row("date '2026-12-31'", move day, [("date", "2026-12-31")]),
         row("time '09:30:00'", move clock, [("time", "09:30:00")]),
@@ -93,31 +102,58 @@ priv fn every_default() -> Vec<Row> fails { hemolith.value.Error } {
         row("json 'null'", hemolith.value.read_json("null")?, []),
         row("json ' null '", hemolith.value.read_json("\t null ")?, []),
         row("uuid '019b0000-…'", move row_id, []),
-        // Nothing can write these two, but `apply` can be given them. The enum type isn't there.
-        row("a choice by number", .Enum(hemolith.value.EnumChoice { enum_type: 77, choice: 0 }), []),
+        // Nothing can write these, but `apply` can be given them. The first is a choice that's there, by its
+        // number. The next two aren't there.
+        row("a choice by number", .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 1 }), [("named enum", "sent")]),
+        row("a choice that isn't there", .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 99 }), []),
+        row("a type that isn't there", .Enum(hemolith.value.EnumChoice { enum_type: 77, choice: 0 }), []),
+        // A request can only write 28 digits, so a printed structure with these couldn't be loaded again.
+        dec("12345678901234567890123456789", [("float", "1.2345678901234568e28")])?,
         row("not a number", .Float(0.0f64 / 0.0f64), []),
     ]
 }
 
-/// What a field called `x` in `Warehouse` starts as, or why the changes were refused.
+/// What the field called `x` starts as, or why the changes were refused.
 priv fn starts_as(s: Schema, changes: [Change]) -> str {
-    let made = match (try apply(s, changes, 0)) {
-        .Ok(applied) => applied.schema,
-        .Err(e) => return "refused: ${e.code()}",
-    }
-    let .Some(t) = made.table_named("Warehouse") else { return "no table" }
-    let .Some(f) = t.field_named("x") else { return "no field" }
-    match f.default {
-        .None => "no default",
-        .Some(.Now) => "now",
-        .Some(.Value(v)) => {
-            // It has to be in the field's own type already, down to the places of a decimal.
-            if v is .Decimal(d) && f.kind is .Decimal(places) && d.scale() != places { return "the wrong places" }
-            let saved = save(made) ?? []
-            if !((try load(saved)) is .Ok(back) && (save(back) ?? []) == saved) { return "doesn't load again" }
-            shown(made, v)
+    match (try apply(s, changes, 0)) {
+        .Err(e) => why(e),
+        .Ok(applied) => match find_x(applied.schema) {
+            .None => "no field",
+            .Some(f) => match f.default {
+                .None => "no default",
+                .Some(.Now) => "now",
+                .Some(.Value(v)) => in_its_type(applied.schema, f, v),
+            },
         },
     }
+}
+
+/// What rows show for `x` if they were there before it was added.
+priv fn older_rows_show(s: Schema, changes: [Change]) -> str {
+    match (try apply(s, changes, 0)) {
+        .Err(e) => why(e),
+        .Ok(applied) => if find_x(applied.schema) is .Some(f) { in_its_type(applied.schema, f, f.before) } else { "no field" },
+    }
+}
+
+/// A refusal has to say which change it's about, and `impossible` is only for a damaged file.
+priv fn why(e: Error) -> str {
+    if e.kind is .Impossible { return "impossible, though nothing is damaged" }
+    if e.change != .Some(0) { return "refused, and blamed on ${e.change}" }
+    "refused: ${e.code()}"
+}
+
+priv fn find_x(s: Schema) -> Option<view Field> {
+    for i in 0..s.tables.len() { if s.tables[i].field_named("x") is .Some(f) { return .Some(f) } }
+    .None
+}
+
+/// Shows a constant, if it's in the field's own type already, down to the places of a decimal.
+priv fn in_its_type(s: Schema, f: Field, v: hemolith.value.Value) -> str {
+    if v is .Decimal(d) && f.kind is .Decimal(places) && d.scale() != places { return "the wrong places" }
+    let saved = save(s) ?? []
+    if !((try load(saved)) is .Ok(back) && (save(back) ?? []) == saved) { return "doesn't load again" }
+    shown(s, v)
 }
 
 test "every type of field takes the defaults it should and no others" {
@@ -132,25 +168,52 @@ test "every type of field takes the defaults it should and no others" {
             for (listed, starts) in r.starts { if listed == name { want = starts.clone() } }
             let plain = NewField { name: "x", kind: kind.clone(), optional: true }
             let given = NewField { name: "x", kind: kind.clone(), optional: true, default: .Some(r.default.clone()) }
-            let change: Change = .SetDefault { table: "Warehouse", field: "x", default: .Some(r.default.clone()) }
-            let had = apply(start, [.AddField { table: "Warehouse", field: plain.clone() }], 0)?.schema
-            // On a field that's new, on one that's there, and on one from earlier in the list.
+            let add: Change = .AddField { table: "Warehouse", field: given.clone() }
+            let set: Change = .SetDefault { table: "Warehouse", field: "x", default: .Some(r.default.clone()) }
+            let clear: Change = .SetDefault { table: "Warehouse", field: "x", default: .None }
+            let had = apply(start, [.AddField { table: "Warehouse", field: plain }], 0)?.schema
             let answers = [
-                starts_as(start, [.AddField { table: "Warehouse", field: given }]),
-                starts_as(had, [change.clone()]),
-                starts_as(start, [.AddField { table: "Warehouse", field: plain }, change]),
+                starts_as(start, [table("New", [given])]),
+                starts_as(start, [add.clone()]),
+                starts_as(had, [set.clone()]),
             ]
-            for got in answers {
-                let good = if want == "refused" { got.starts_with("refused: ") } else { got == want }
-                if !good { wrong.push("$name default ${r.written}: should be $want, and it's $got") }
+            // Older rows show it too, and go on showing it when the same list takes the default away. `now()`
+            // is the moment it was added, and these are added when 1970 starts.
+            let older = if want == "now" { "1970-01-01T00:00:00Z" } else { want.clone() }
+            let shows = [older_rows_show(start, [add.clone()]), older_rows_show(start, [add, clear.clone()])]
+            for i in 0..answers.len() + shows.len() {
+                let got = if i < answers.len() { answers[i].clone() } else { shows[i - answers.len()].clone() }
+                let right = if i < answers.len() { want.clone() } else { older.clone() }
+                let good = if right == "refused" { got.starts_with("refused: ") } else { got == right }
+                if !good { wrong.push("$name default ${r.written}: should be $right, and it's $got") }
                 cells += 1
+            }
+            // On a field that's there already, rows go on showing what they did.
+            if want != "refused" {
+                assert older_rows_show(had, [set.clone()]) == "missing"
+                assert starts_as(had, [set, clear]) == "no default"
             }
         }
     }
     if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n")) }
-    // Nothing was left out: 12 kinds of value, and every one with 16 types of field, three ways.
+    // Nothing was left out: 12 kinds of value, and every default with 16 types of field, five ways.
     assert kinds.len() == 12
-    assert cells == every_default()?.len() * 16 * 3
+    assert cells == every_default()?.len() * 16 * 5
+}
+
+test "a choice that's gone can't be a default, not even for a moment" {
+    let gone: hemolith.value.Value = .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 1 })
+    let drop_sent: Change = .DropChoice { of: .Named("Status"), choice: "sent" }
+    let add: Change = .AddField { table: "Warehouse", field: with_default("x", .Enum("Status"), gone) }
+    let clear: Change = .SetDefault { table: "Warehouse", field: "x", default: .None }
+    let s = apply(shop()?, [drop_sent.clone()], 0)?.schema
+    // Every row in the table would have shown a choice that isn't there.
+    assert refusal_in(s, [add.clone(), clear.clone()]) == "unknown_choice 0: '1' isn't one of the choices for Warehouse.x."
+    assert refusal_in(shop()?, [drop_sent.clone(), add.clone(), clear.clone()]).starts_with("unknown_choice 1")
+    // If it goes afterwards, the rows of both tables that use the type have to be looked at.
+    let applied = apply(shop()?, [add, clear, drop_sent], 0)?
+    assert applied.steps.len() == 2
+    for i in 0..2 { assert applied.steps[i].table == applied.schema.tables[i].number && applied.steps[i].change == 2 && applied.steps[i].work is .CheckRows }
 }
 
 test "a saved default that's only a JSON null is refused" {
