@@ -156,6 +156,25 @@ priv fn deep_objects(last: str) -> str {
     text
 }
 
+test "JSON can be 128 levels deep and no deeper, whatever is at the bottom" {
+    for depth in [126u64, 127, 128, 129] {
+        for lists in 0..3u64 {
+            // Nothing but objects, nothing but lists, or one inside the other.
+            for bottom in ["1", "[]", "{}", "[ ]", "{\n}"] {
+                let has_level = bottom != "1"
+                let around = if has_level { depth - 1 } else { depth }
+                let text = ""
+                for i in 0..around { text.push(if lists == 1 || lists == 2 && i % 2 == 0 { "[" } else { "{\"a\":" }) }
+                text.push(bottom)
+                for i in 0..around { text.push(if lists == 1 || lists == 2 && (around - 1 - i) % 2 == 0 { "]" } else { "}" }) }
+                let said = json_said(text)
+                if depth <= 128 { assert said == "ok" } else { assert said.starts_with("json_too_deep ") }
+                assert (try check_json(text)).is_ok() == (depth <= 128)
+            }
+        }
+    }
+}
+
 test "an object remembers its names while others are open inside it" {
     assert json_said(deep_objects("last")) == "ok"
     // Every name from before the inner object and after it is still there to be compared with.
