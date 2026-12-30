@@ -1,0 +1,2 @@
+/// Users, roles, permissions and password hashes.
+namespace hemolith.access

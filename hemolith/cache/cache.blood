@@ -1,0 +1,2 @@
+/// Busy pages kept in memory and shared by many readers.
+namespace hemolith.cache

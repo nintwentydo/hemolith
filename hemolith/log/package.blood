@@ -1,0 +1,4 @@
+Package {
+    name: "hemolith.log"
+    caps: [.Fs, .Clock]
+}

@@ -1,0 +1,2 @@
+/// The log a save reaches before anything else, and reading it back after a crash.
+namespace hemolith.log

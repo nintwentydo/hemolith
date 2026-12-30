@@ -1,0 +1,2 @@
+/// Field types, values, comparison, exact sums, and how values are written as bytes.
+namespace hemolith.value
