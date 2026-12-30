@@ -49,7 +49,8 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | `exact-division` | `7 / 2` is `3.5`. `1 / 3` is refused with `inexact`. The same goes for `avg`. |
 | `float-total` | A total of floats is the exact total rounded once, so the order of the rows can't change it. |
 | `sum-end-only` | Only the finished total has to fit. It can pass the end of `int` on the way. |
-| `json-opaque` | JSON can be saved, shown and tested with `is null`. It can't be compared, sorted, grouped or made unique. A JSON field can't hold a bare `null`, because it would look like a missing value. |
+| `json-opaque` | JSON can be saved, shown and tested with `is null`. It can't be compared, sorted or grouped (`type_mismatch`), or made unique (`bad_rule`). A JSON field can't hold a bare `null`, because it would look like a missing value. |
+| `json-exact` | JSON comes back with the values it had, or it's refused (`bad_value`). So a name can't appear twice in one object, a whole number has to fit an `int`, and any other number can't have more digits than a float keeps. Spacing and the order of names can change. |
 | `bytes-hex` | Bytes are written in hex, such as `'00ff'`, and come back in lower case. |
 | `time-digits` | Times go down to a microsecond. More digits are refused. |
 | `sortable` | Text sorts by code point, `false` before `true`, and an enum in the order it was declared. `<`, `order by`, `min` and `max` all agree. |
@@ -59,7 +60,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | Name | What the reference does |
 | --- | --- |
 | `left-to-right` | `and` and `or` work from the left and stop once the answer is certain. `b != 0 and a / b > 2` never divides by zero. |
-| `null-parameter` | A parameter that's missing compares as missing, so nothing matches. Only a written `= null` is refused. |
+| `null-parameter` | A parameter that's missing compares as missing, so nothing matches. Only a written `= null` or `where null` is refused. |
 | `same-both-sides` | `shipment = shipment` is refused. It's nearly always a missing outer name. |
 | `own-names-first` | Inside a small table, its own fields beat an outer alias and a table with the same name. Adding a table later can't change what a query means. |
 | `one-looks-first` | A `one(…)` that doesn't mention an outer row is looked up once, before its statement runs. It has to find exactly one, even if no row needed it. |
@@ -89,7 +90,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | Name | What the reference does |
 | --- | --- |
 | `cost-rule` | `cheapest` needs a required `int` field with a check that keeps it at zero or more, such as `check (cost >= 0)`. That can be seen before reading any rows. |
-| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. |
+| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair. A program that never looks at the pair can answer, and no question tests that. |
 | `steps-from-one` | `paths(Shipment, 0)` is refused. |
 | `two-way-loop` | A two-way link from a row to itself is one step, not two. |
 

@@ -8,6 +8,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import NamedTuple
 
@@ -62,8 +63,10 @@ class Choice(NamedTuple):
     text: str
 
 
-class HugeNumber:
-    """A JSON number that no type can hold."""
+@dataclass(frozen=True)
+class Unkept:
+    """Something in JSON that would come back different. `why` finishes the sentence "The JSON …"."""
+    why: str
 
 
 # Exact numbers
@@ -200,17 +203,26 @@ def read_id(text):
 
 
 def parse_json(text):
-    """Reads JSON without losing anything. A number no type can hold becomes a HugeNumber."""
+    """Reads JSON without losing anything. Whatever would change becomes an Unkept."""
     def whole(digits):
-        return int(digits) if len(digits) < 4000 else HugeNumber()
+        value = int(digits) if len(digits) <= 20 else INT_MOST + 1
+        return value if INT_LEAST <= value <= INT_MOST else Unkept("holds a whole number that's too big for an int")
 
     def fraction(digits):
         value = float(digits)
-        return value if math.isfinite(value) else HugeNumber()
+        try:
+            same = math.isfinite(value) and Decimal(digits) == Decimal(repr(value))
+        except InvalidOperation:
+            same = False
+        return value if same else Unkept("holds a number with more digits than a float can keep")
+
+    def once(pairs):
+        found = dict(pairs)
+        return found if len(found) == len(pairs) else Unkept("uses one name twice in the same object")
 
     def refuse(word):
         raise ValueError(f"{word} isn't JSON")
-    return json.loads(text, parse_int=whole, parse_float=fraction, parse_constant=refuse)
+    return json.loads(text, parse_int=whole, parse_float=fraction, parse_constant=refuse, object_pairs_hook=once)
 
 
 def check_json(value, at=None):
@@ -219,8 +231,8 @@ def check_json(value, at=None):
     for _ in range(MOST_NESTING + 1):
         below = []
         for item in level:
-            if isinstance(item, HugeNumber):
-                raise Refused("bad_value", "The JSON holds a number that's too big.", at)
+            if isinstance(item, Unkept):
+                raise Refused("bad_value", f"The JSON {item.why}.", at)
             if isinstance(item, str):
                 check_text(item, at)
             elif isinstance(item, dict):

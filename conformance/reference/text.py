@@ -284,6 +284,8 @@ class Parser:
                 self.fail(f"Expected {word!r} here.")
 
     def fail(self, message, at=None):
+        if self.now.word == "take":
+            message = "Say limit 10 to keep the first ten rows."
         near = f" near {self.now.text!r}" if self.now.text else " at the end"
         raise Refused("syntax", f"Can't read this request{near}. {message}", self.now.at if at is None else at)
 

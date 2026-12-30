@@ -11,8 +11,8 @@ from fractions import Fraction
 from . import text as t
 from .errors import Refused
 from .schema import NOW, Declarer
-from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, INT, INT_LEAST, INT_MOST, MOST_PLACES, NULL, SORTABLE, TEXT,
-                     HugeNumber, Ref, Type, check_json, check_text, decimal, fits_decimal, read_decimal, read_int,
+from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, INT, MOST_PLACES, NULL, SORTABLE, TEXT,
+                     Ref, Type, Unkept, check_json, check_text, decimal, fits_decimal, read_decimal, read_int,
                      read_text_as, shorten, to_float)
 
 
@@ -376,6 +376,9 @@ class Checker:
         if node.type.name == "row":
             raise Refused("whole_row", f"{node.said!r} is a whole row, not true or false. Compare it with something.",
                           node.at)
+        if isinstance(node, Value) and node.type == NULL and not node.soft:
+            raise Refused("type_mismatch", "null is neither true nor false. To test for a missing value, say is null.",
+                          node.at)
         if node.type.name not in ("boolean", "null"):
             raise Refused("type_mismatch", f"{node.said!r} is {self.a(node.type)}, not true or false. Compare it with "
                           "something.", node.at)
@@ -451,8 +454,8 @@ class Checker:
             return Value(TEXT, at, said, "text", check_text(value, at), "param")
         if isinstance(value, float):
             return Value(FLOAT, at, said, "float", value + 0.0, "number")
-        if isinstance(value, HugeNumber) or isinstance(value, int) and not INT_LEAST <= value <= INT_MOST:
-            raise Refused("bad_value", f"The value of ${tree.name} is too big.", at)
+        if isinstance(value, Unkept):
+            raise Refused("bad_value", f"The value of ${tree.name} {value.why}.", at)
         if isinstance(value, int):
             return Value(INT, at, said, "int", value, "number")
         return Value(Type("json"), at, said, "json", check_json(value, at), "param")

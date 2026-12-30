@@ -217,6 +217,15 @@ class Readings(Case):
         self.table("bad_rule", "create table A (a json unique)")
         self.refuses("bad_value", "update Item set data = 'null' where number = 1")
 
+    def test_json_exact(self):
+        for text in ('{"a": 1, "a": 1}', '[{"b": {"a": 1, "a": 2}}]', "[9223372036854775808]", "[0.12345678901234567890]",
+                     "[1e400]", "[1e-400]", "[1e-99999999999999999999]"):
+            self.refuses("bad_value", f"update Item set data = '{text}' where number = 1")
+            line = '{"ask": "update Item set data = $x where number = 1", "params": {"x": %s}}' % text
+            self.assertEqual(self.server.answer(line.encode())["error"]["code"], "bad_value", text)
+        self.works("update Item set data = '[9223372036854775807, 0.1, 1.50, 1e2]' where number = 1", 1)
+        self.gives("select data from Item where number = 1", [[[9223372036854775807, 0.1, 1.5, 100.0]]])
+
     def test_bytes_hex(self):
         self.works("update Item set raw = 'AB0f' where number = 1", 1)
         self.gives("select raw from Item where number = 1", [["ab0f"]])

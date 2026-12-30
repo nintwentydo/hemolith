@@ -117,11 +117,13 @@ class Names(Case):
 
 class Values(Case):
     def test_missing_values_in_each_connective(self):
-        for text, value in [("null and false", False), ("null and true", None), ("null or true", True),
-                            ("null or false", None), ("not null", None), ("null + 1", None), ("(order > 1) is null", True),
+        for text, value in [("$x and false", False), ("$x and true", None), ("$x or true", True),
+                            ("$x or false", None), ("not $x", None), ("null + 1", None), ("(order > 1) is null", True),
                             ("not (order > 1)", None), ("order != 1", None), ("order is not null", False)]:
             with self.subTest(text):
-                self.gives(f"select {text} as x from Item where number = 2", [[value]])
+                self.gives(f"select {text} as x from Item where number = 2", [[value]], x=None)
+        self.refuses("type_mismatch", "select number from Item where null", "select number from Item where null or true",
+                     "select not null as x from Item")
         self.gives("select number from Item where order != $x or order = $x", [], x=None)
         self.refuses("use_is_null", "select number from Item where order = null", "select number from Item where (null) != order",
                      "select number from Item where order < null")
@@ -130,7 +132,7 @@ class Values(Case):
         self.gives("select number from Item where false and 1 / 0 = 1", [])
         self.gives("select number from Item where (true or 1 / 0 = 1) and number = 1", [[1]])
         self.refuses("divide_by_zero", "select number from Item where 1 / 0 = 1 and false",
-                     "select number from Item where null and 1 / 0 = 1")
+                     "select number from Item where $x and 1 / 0 = 1", x=None)
 
     def test_exact_numbers(self):
         self.gives("select 7 / 2 as a, 6 / 3 as b, price * 1.5 as c, price + 1.125 as d, -price as e from Item where number = 2",
