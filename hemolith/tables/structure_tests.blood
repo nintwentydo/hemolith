@@ -1,0 +1,226 @@
+/// Changing the structure in the middle of a request: what rows did before it, and what they do after.
+namespace hemolith.tables
+
+/// Opens the database again, so that what's there comes from the log, and runs the full check.
+priv fn check_again(before: [(u64, u64, u64)]) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.pages.Error } {
+    let db = open("/db", small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    assert fingerprint(mut s)? == before
+    check_all_is_well(mut s)?
+}
+
+test "structure: a reference that waits across a change is settled by a row that comes after it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let before: Vec<(u64, u64, u64)> = []
+        {
+            let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [ref_field("a", ["A"], .Restrict), ref_field("c", ["A"], .Restrict)], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                let a = number_of_table(schema, "A")
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    let _ = put_row(schema, "B", 11, [("a", ref_to(a, 1)), ("c", ref_to(a, 2))])?
+                    // Twice, and one of the references goes away while it's still waiting. That leaves one to settle.
+                    let _ = restructure_here([.RenameTable { table: "A", to: "Z" }])?
+                    let known = restructure_here([.DropField { table: "B", field: "c" }, new_table("New", [int_field("n")], [], .None)])?
+                    let _ = put_row(known.schema, "Z", 1, [])?
+                    assert whole_links(index_of(known.schema, "B", "a"), a, 1)? == [(1u64, 0u64)]
+                    save_it()?
+                }
+            }
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+        check_again(before)?
+    }
+}
+
+test "structure: a table can go while its rows are waiting, and while rows are waiting for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let before: Vec<(u64, u64, u64)> = []
+        {
+            let db = database_of([
+                new_table("A", [int_field("n")], [["n"]], .None),
+                new_table("B", [ref_field("a", ["A"], .Restrict)], [], .None),
+                new_table("C", [int_field("n"), ref_field("b", ["B"], .Restrict)], [], .None),
+            ])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    // Two rows that would clash, one that waits for nothing that ever comes, and one that waits for that one's table.
+                    for id in 1..=2u64 { let _ = put_row(schema, "A", id, [("n", .Int(5))])? }
+                    let _ = put_row(schema, "B", 11, [("a", ref_to(a, 99))])?
+                    let _ = put_row(schema, "C", 21, [("b", ref_to(b, 98))])?
+                    let _ = remove(schema, "B", [1], 5)?
+                    let _ = put_row(schema, "C", 22, [("b", ref_to(b, 11))])?
+                    let known = restructure_here([.DropField { table: "C", field: "b" }, .DropTable("B"), .DropTable("A")])?
+                    assert rows_text(known.schema, "C")? == ["1 n=-", "2 n=-"]
+                    save_it()?
+                }
+            }
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+        check_again(before)?
+    }
+}
+
+test "structure: a new reference can go on a table with rows, and old rows have nothing in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let before: Vec<(u64, u64, u64)> = []
+        {
+            let db = database_of([new_table("A", [int_field("n")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            {
+                let m = s.start()?
+                defer m.close()
+                let a = number_of_table(m.schema(), "A")
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    for id in 1..=3u64 { let _ = put_row(m.schema(), "A", id, [("n", .Int(id.to_i64()))])? }
+                    save_it()?
+                    begin_now()?
+                    let given = hemolith.schema.NewField { name: "k", kind: .Int, optional: true, default: .Some(.Value(.Int(7))) }
+                    let known = restructure_here([.AddField { table: "A", field: ref_field("up", ["A"], .SetNull) }, .AddField { table: "A", field: given }])?
+                    let up = index_of(known.schema, "A", "up")
+                    // A row from before a field has what the field says it had.
+                    assert rows_text(known.schema, "A")? == ["1 n=1 up=- k=7", "2 n=2 up=- k=7", "3 n=3 up=- k=7"]
+                    change_it(known.schema, "A", 2, [("n", .Int(2)), ("up", ref_to(a, 1))])?
+                    assert whole_links(up, a, 1)? == [(2u64, 0u64)]
+                    // Clearing one writes the row again in today's form, and the default has to come along.
+                    change_it(known.schema, "A", 1, [("n", .Int(1)), ("k", .Int(8)), ("up", ref_to(a, 3))])?
+                    assert remove(known.schema, "A", [3], 5)? == [1u64]
+                    assert rows_text(known.schema, "A")? == ["1 n=1 up=- k=8", "2 n=2 up=1 k=-"]
+                    save_it()?
+                }
+            }
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+        check_again(before)?
+    }
+}
+
+/// Two tables with a row each. Row 11 of `B` points at row 1 of `A` twice.
+priv fn two_rows() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([
+        new_table("A", [int_field("n"), text_field("t")], [], .None),
+        new_table("B", [end_field("x", "A", .Cascade), end_field("y", "A", .Cascade), int_field("n")], [["n"]], .None),
+        new_index("A", ["n"]),
+    ])?
+    errdefer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let a = number_of_table(m.schema(), "A")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            let _ = put_row(m.schema(), "A", 1, [("n", .Int(1))])?
+            let _ = put_row(m.schema(), "B", 11, [("x", ref_to(a, 1)), ("y", ref_to(a, 1)), ("n", .Int(1))])?
+            save_it()?
+        }
+    }
+    db
+}
+
+/// Changes that have to read every row of `A` or `B`.
+priv fn slow_ones() -> Vec<hemolith.schema.Change> {
+    [
+        new_index("A", ["t"]),
+        .AddUnique { table: "A", unique: hemolith.schema.NewUnique { fields: ["n"] } },
+        .SetOptional { table: "A", field: "n", optional: false },
+        .SetType { table: "A", field: "n", kind: .Float },
+        .SetType { table: "B", field: "x", kind: .Reference(["A", "B"]) },
+        .SetEnds { table: "B", ends: .Some(.From { start: "x", end: "y" }) },
+        .SetEnds { table: "B", ends: .Some(.Between { a: "x", b: "y" }) },
+    ]
+}
+
+test "structure: a change that has to read every row is refused with one code, and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = two_rows()?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let before = fingerprint(mut s)?
+        let quick: hemolith.schema.Change = .DropIndex(.On { table: "A", fields: [hemolith.schema.NewIndexField { name: "n" }] })
+        for slow in slow_ones() {
+            let m = s.start()?
+            defer m.close()
+            // Together with one that would be quick, so there's something that could have been left half done.
+            let applied = hemolith.schema.apply(m.schema(), [quick.clone(), slow.clone()], 777)?
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) is .Err(.Failed(e)) && e.code == "change_needs_every_row"
+                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
+                hemolith.run.Changes.undo()
+                hemolith.run.Changes.settle()?
+            }
+        }
+        {
+            // No row could have anything in this one, so it's another refusal.
+            let m = s.start()?
+            defer m.close()
+            let applied = hemolith.schema.apply(m.schema(), [quick.clone(), .AddField { table: "A", field: end_field("must", "A", .Restrict) }], 777)?
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) is .Err(.NotEmpty { .. })
+                hemolith.run.Changes.undo()
+            }
+        }
+        assert fingerprint(mut s)? == before
+        check_all_is_well(mut s)?
+    }
+}
+
+test "structure: the same changes work once a table is empty, even if its rows went a moment ago" {
+    for i in 0..slow_ones().len() {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let before: Vec<(u64, u64, u64)> = []
+            {
+                let db = two_rows()?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                {
+                    let m = s.start()?
+                    defer m.close()
+                    let a = number_of_table(m.schema(), "A")
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        // This takes the row of `B` with it.
+                        let _ = remove(m.schema(), "A", [1], 9)?
+                        let known = restructure_here([slow_ones()[i].clone()])?
+                        let n: hemolith.value.Value = if i == 3 { .Float(1.0) } else { .Int(1) }
+                        for id in 2..=3u64 { let _ = put_row(known.schema, "A", id, [("n", if id == 2 { n.clone() } else if i == 3 { .Float(2.0) } else { .Int(2) })])? }
+                        // The same number as the row that went, in the same unique rule.
+                        let _ = put_row(known.schema, "B", 12, [("x", ref_to(a, 2)), ("y", ref_to(a, 3)), ("n", .Int(1))])?
+                        assert whole_links(index_of(known.schema, "B", "x"), a, 2)? == [(2u64, if i > 4 { 3u64 } else { 0 })]
+                        save_it()?
+                    }
+                }
+                check_all_is_well(mut s)?
+                before = fingerprint(mut s)?
+            }
+            check_again(before)?
+        }
+    }
+}

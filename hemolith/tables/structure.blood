@@ -1,6 +1,20 @@
 /// Moving to a new schema.
 ///
-/// Saving and replaying both go through [[move_trees]], with the old plan and the new one.
+/// Saving and replaying both go through [[move_trees]], with the old plan and the new one. Only quick changes work so far. One that has
+/// to read every row of a table that has some is refused with `change_needs_every_row`, before anything changes.
+///
+/// For whoever builds the slow ones:
+///
+/// - Rewrite the rows first, then check them, then build indexes. A field that's rewritten moves to a new slot, and its indexes get new
+///   numbers, so old and new entries never mix.
+/// - The log only has the new schema and the steps, so a replay does the work again. It has to come out the same from the rows alone.
+/// - Setting the ends of a link gives no step, but both of its trees have to be built again. [[is_same_index]] notices.
+/// - The numbers in a row's tail go by slot, so a reference that's rewritten needs its number moved to the new slot. That goes for one
+///   to a row that this request deleted too, or `finish` can't see that it's in the way.
+/// - **`Work.pending` goes by index number.** A reference that's still waiting when it gets a new one has to be moved, or nobody checks it
+///   and it's saved pointing at nothing. That can't happen yet, because the row it's in makes the change a slow one.
+/// - `Kit.suspects` only has keys that went into a unique rule one row at a time. A new rule needs its own look for two rows that clash.
+///   The older one comes first, and a key with a missing field never clashes.
 namespace hemolith.tables
 
 fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) -> Plan needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
@@ -12,7 +26,7 @@ fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Sche
     d.work.is_restructured = true
     // Rows changed until now were for the old structure, so they get a part of the record to themselves.
     close_rows(mut d.work)
-    move_trees(mut d.trees.write[0], m.s.inner, plan, new, steps, mut d.kit)?
+    move_trees(mut d.trees.write[0], m.s.inner, plan, new, steps)?
     save_schema(mut d.trees.write[0], m.s.inner, new.number, bytes) catch { e => fail store_refusal(e) }
     push_structure(mut d.work.record, new.number, bytes, steps)
     new
@@ -55,27 +69,38 @@ priv fn unmatched(plan: Plan, other: Plan) -> Vec<u64> {
     out
 }
 
-/// Changes every tree from what the old plan needs to what the new one does.
-fn move_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step], mut kit: Kit) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+/// Refuses a change that needs to look at every row of a table that has some. It changes nothing.
+priv fn check_quick(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
         let rows = w.entries(s, rows_tree(steps[i].table)) catch { e => fail page_refusal(e) }
         if rows > 0 { fail .NotEmpty { step: i } }
     }
+    let build = unmatched(new, old)
+    for t in 0..old.tables.len() {
+        let number = old.tables[t].number
+        let .Some(at) = new.table_at(number) else { continue }
+        let is_slow = steps.any({ x => x.table == number && x.work is .CheckRows | .Rewrite { .. } }) || build.any({ i => new.indexes[i].table == at && !is_new_reference(old.tables[t], new.indexes[i]) })
+        if !is_slow { continue }
+        let rows = w.entries(s, rows_tree(number)) catch { e => fail page_refusal(e) }
+        if rows > 0 { fail refused("change_needs_every_row", number.to_u64()) }
+    }
+}
+
+/// Whether an index is for a reference field that the table didn't have. The field is missing in every row there is, so none of them has
+/// an entry.
+priv fn is_new_reference(was: TablePlan, index: IndexPlan) -> bool {
+    let .Points(points) = index.job else { return false }
+    points.far.is_none() && index.parts[0].slot.to_u64() >= was.slots.len()
+}
+
+/// Changes every tree from what the old plan needs to what the new one does.
+fn move_trees(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    check_quick(mut w, s, old, new, steps)?
     for i in unmatched(old, new) { w.drop_tree(s, old.indexes[i].tree) catch { e => fail store_refusal(e) } }
     for t in old.tables {
         if new.table_at(t.number).is_some() { continue }
         for tree in [rows_tree(t.number), ids_tree(t.number), used_tree(t.number)] { w.drop_tree(s, tree) catch { e => fail store_refusal(e) } }
         let _ = w.delete(s, META, next_key(t.number)) catch { e => fail store_refusal(e) }
     }
-    let build = unmatched(new, old)
-    for t in 0..old.tables.len() {
-        let number = old.tables[t].number
-        let .Some(at) = new.table_at(number) else { continue }
-        let needs_rows = steps.any({ x => x.table == number && x.work is .CheckRows | .Rewrite { .. } }) || build.any({ i => new.indexes[i].table == at })
-        if !needs_rows { continue }
-        let rows = w.entries(s, rows_tree(number)) catch { e => fail page_refusal(e) }
-        if rows > 0 { fail refused("change_needs_every_row", number.to_u64()) }
-    }
-    let _ = kit
 }
