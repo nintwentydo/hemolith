@@ -74,6 +74,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `unknown_table`, `unknown_field`, `unknown_function`, `unknown_param` | A name that isn't there. Where only a table or a small table will do, as in `exists(x)` or `list(y from x)`, it's `unknown_table`. |
 | `duplicate_name` | Two tables, fields, headings or aliases with one name, or one field set twice |
 | `reserved_name` | A word that can't be a name |
+| `long_name` | A name with more than 63 letters |
 | `type_mismatch` | Two types that don't go together, or a condition that isn't true or false |
 | `bad_value` | A value that doesn't fit its type, such as a date that isn't real or a timestamp with no zone |
 | `use_is_null` | `= null` and its relatives |
@@ -91,8 +92,10 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `needs_where` | An update or delete with no `where` |
 | `bad_count` | A `limit`, `offset` or number of steps that won't do |
 | `bad_ends` | Ends that can't make a link, or a table with none |
+| `end_inverse` | A way back from one end of a link that goes both ways |
 | `bad_cost` | A cost field that `cheapest` can't use |
-| `bad_rule` | A unique, check, delete or starting value rule that can't work |
+| `bad_field_option` | An option a field already has, such as a second `check`, or one it can't take |
+| `bad_rule` | A rule, index, choice or starting value that can't work |
 | `needs_value` | A required field with no value |
 | `id_taken`, `id_fixed` | An ID that's been used, or an attempt to change one |
 | `not_one` | `one` found none, or several |
@@ -100,6 +103,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `missing_row` | A reference to a row that isn't there |
 | `delete_blocked` | Something still points at a deleted row |
 | `number_overflow`, `inexact`, `divide_by_zero` | Arithmetic that has no exact answer |
+| `underflow` | A float result that isn't zero, and is too small for a float to hold |
 | `work_limit` | The request needs too much work |
 
 If your program uses other names, give the runner a JSON file that translates them with `--codes`.

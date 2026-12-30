@@ -14,7 +14,7 @@ from .reference.schema import Schema
 from .reference.values import from_json, to_json
 
 HERE = Path(__file__).resolve().parent
-sys.setrecursionlimit(20_000)       # A request can nest 100 levels, and reading one takes several calls for each.
+sys.setrecursionlimit(20_000)       # A request can nest 128 levels, and reading one takes several calls for each.
 PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
          "sql", "sqlite", "postgres")
 
@@ -156,7 +156,7 @@ class Data:
 def add_tables(schema, text, only_tables=False):
     """Adds the tables a request makes, so the runner knows the type of each field."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, t.Create) or only_tables]
+        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex)) or only_tables]
         Checker(schema, {}, text).request(made)
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None

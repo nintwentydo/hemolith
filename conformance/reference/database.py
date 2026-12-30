@@ -7,9 +7,8 @@ from .check import Change, Checker, Make, Read
 from .errors import Refused
 from .evaluate import MOST_WORK, Evaluator, Frame, show
 from .schema import NOW, Schema
-from .values import NULL, Ref, Type, from_json, read_id, to_json
+from .values import ID, NULL, Ref, from_json, read_id, to_json
 
-ID = Type("id")
 
 
 class State:
@@ -25,7 +24,8 @@ class State:
                      {t: set(ids) for t, ids in self.used.items()})
 
     def add_table(self, name):
-        self.rows[name], self.used[name] = {}, set()
+        self.rows.setdefault(name, {})
+        self.used.setdefault(name, set())
 
 
 class Database:
@@ -38,7 +38,7 @@ class Database:
         work = Work(state, self)
         for plan in self.check(state, schema, {}):
             if not isinstance(plan, Make):
-                raise Refused("syntax", "Only create table can go in a schema.")
+                raise Refused("syntax", "Only create table and create index can go in a schema.")
             state.add_table(plan.table)
         for name, found in rows.items():
             if name not in state.schema.tables:

@@ -184,11 +184,12 @@ class Making(unittest.TestCase):
                           "count(distinct …)", "list(distinct …)", "order by in a list", "limit in a list",
                           "count(distinct rows …)", "group by an expression", "a check between fields", "int default", "decimal default",
                           "float default", "text default", "boolean default", "date default", "time default", "timestamp default",
-                          "enum default", "json default", "bytes default"} - used, set())
+                          "enum default", "json default", "bytes default", "date '…'", "time '…'", "timestamp '…'", "bytes '…'",
+                          "uuid '…'", "an exponent"} - used, set())
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
-        for seed in range(80):
+        for seed in range(200):
             for table in Maker(seed).data()[0]:
                 alone |= {write(rule) for rule, _ in table.checks}
                 beside |= {write(rule) for f in table.fields for rule, _ in f.checks if f.name == "toll"}
