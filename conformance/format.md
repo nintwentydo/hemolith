@@ -44,7 +44,7 @@ Both directions use the same forms.
 | `text`, `enum` | Text | `"open"` |
 | `boolean` | `true` or `false` | `true` |
 | `bytes` | Hex text | `"00ff"` |
-| `json` | The JSON itself. As a parameter, text that holds JSON also works. | `{"a": 1}` |
+| `json` | The JSON itself. A parameter that's text is always read as JSON text, so the JSON text `hi` is sent as `"\"hi\""`. | `{"a": 1}` |
 | `date` | Text | `"2026-12-31"` |
 | `time` | Text, with a fraction only when there is one | `"09:30:00"`, `"09:30:00.5"` |
 | `timestamp` | Text in UTC | `"2026-12-31T09:30:00Z"` |
@@ -53,7 +53,7 @@ Both directions use the same forms.
 | `list(int)`, `list(int, text)` | An array, or an array of arrays | `[1, 4]`, `[[1, "a"]]` |
 | A missing value | `null` | |
 
-Floats are compared exactly, including the sign, so `-0.0` isn't `0.0`. Hemolith never gives `-0.0`.
+Floats are compared exactly, including the sign, so `-0.0` isn't `0.0`. A `float` never comes back as `-0.0`.
 
 A column's type is one of these names. `decimal` with no places is the result of a division. A bare `select null` has the type `null`.
 
