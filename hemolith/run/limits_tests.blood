@@ -470,6 +470,29 @@ priv fn memory_needed(store: MemoryStore, text: str, params: Params) -> u64 need
     high
 }
 
+test "values never get a place past what 32 bits can hold" {
+    assert has_place(0, 1)
+    assert has_place(0xfffe_ffff, 0)
+    assert !has_place(0xffff_0000, 0)
+    assert !has_place(0xfffe_0000, 0x1_0000)
+    assert !has_place(1, std.u64.MAX)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let .Ok(request) = try hemolith.query.parse("select n from T") else { assert false; return }
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let ready = check(request, "select n from T", known, Params.new(), 0, anything)?
+        // The smallest thing with a 32-bit number is an entry of a set.
+        for asked in [1_000u64, std.u64.MAX] {
+            let r = new_runner(ready, Limits { memory: asked, ..PLENTY }, .None)?
+            assert r.memory <= asked
+            assert r.memory / std.num.min(SEEN_EXTRA, std.mem.size_of<Cell>()) < std.u32.MAX.to_u64()
+        }
+        assert new_runner(ready, Limits { memory: 1_000, ..PLENTY }, .None)?.memory == 1_000
+    }
+}
+
 /// The plan of a request.
 priv fn plan_of(store: MemoryStore, text: str, params: Params) -> Plan needs { std.sys.Clock } fails { ReadError, Error } {
     let .Ok(request) = try hemolith.query.parse(text) else { assert false; return new_plan() }

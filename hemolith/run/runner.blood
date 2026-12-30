@@ -103,7 +103,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         problem: .None,
         work_left: limits.work,
         unpaid: 0,
-        memory: limits.memory,
+        memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,
         loop_bytes: 0,
         cutoff: Cutoff { until: limits.until, stop },
@@ -188,6 +188,10 @@ priv fn raise(mut r: Runner, move held: Option<Error>) fails { Stop } {
 }
 
 // --- Limits ---
+
+/// The most that a memory limit can be. Rows and values that are kept have 32-bit numbers, and each takes more
+/// than 8 bytes, so this is too little for them to run out.
+priv const MOST_MEMORY: u64 = 0x8_0000_0000
 
 @inline
 priv fn spend(mut r: Runner, units: u64) fails { Stop } {
@@ -429,8 +433,7 @@ priv fn keep_bytes(p: Plan, mut r: Runner, at: Stretch, place: Keep) -> Stretch 
     let h = take_held(mut r, place)
     let bytes = stretch(p, r, at)
     let size = bytes.len()
-    // Places in a buffer are 32 bits.
-    let fits = h.bytes.len() + bytes.len() < MOST_HELD_BYTES
+    let fits = has_place(h.bytes.len(), size)
     let kept = at
     if fits { kept = hold_bytes(mut h, bytes) }
     put_held(mut r, place, move h)
@@ -441,6 +444,11 @@ priv fn keep_bytes(p: Plan, mut r: Runner, at: Stretch, place: Keep) -> Stretch 
 }
 
 priv const MOST_HELD_BYTES: u64 = 0xffff_0000
+
+/// Whether a buffer that holds this much has room for more. Places in one are 32 bits, and a request can be
+/// allowed more memory than that.
+@inline
+priv fn has_place(held: u64, more: u64) -> bool { held.saturating_add(more) < MOST_HELD_BYTES }
 
 priv fn keep_list(p: Plan, mut r: Runner, at: ListPlace, place: Keep) -> ListPlace needs { std.sys.Clock } fails { Stop } {
     if at.buffer == number_of_held(place) { return at }
