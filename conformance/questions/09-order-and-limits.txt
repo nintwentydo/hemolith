@@ -211,6 +211,17 @@ select number, -number as cost from Shipment where number < 4 order by cost
 [2, -2]
 [1, -1]
 
+=== A heading beats a field inside a longer sort too
+why: In order by, cost is the heading, so cost + 1 is 0, -1 and -2 for shipments 1, 2 and 3. In the columns, cost is the field, so more is 501, 501 and 701. Sorting by more would put 3 last.
+reading: output-name-wins
+--- ask
+select number, -number as cost, cost + 1 as more from Shipment where number < 4 order by cost + 1
+--- answer
+{"number": "int", "cost": "int", "more": "int"}
+[3, -3, 701]
+[2, -2, 501]
+[1, -1, 501]
+
 === A heading named after a small table
 why: Departures are A 3, B 2, C 1, D 1 and E 0. count(departures) in order by is the column itself.
 --- ask

@@ -289,7 +289,7 @@ class Translator:
     # Expressions
 
     def value(self, tree, scope):
-        if scope.keys is not None:
+        if scope.keys is not None and not self.bare_names(tree) & scope.headings.keys():
             key = self.key(shape(tree), scope)
             if key:
                 return key
@@ -486,6 +486,16 @@ class Translator:
             source = source.base
         first = source.name if isinstance(source, t.Name) else None
         return first in own or bool(self.words(tree) & (names - {None}))
+
+    def bare_names(self, tree):
+        """The names in `order by` that could be headings. Inside a function or before a dot, they can't be."""
+        if isinstance(tree, t.Name):
+            return {tree.name}
+        if isinstance(tree, t.Call) or isinstance(tree, t.Dot) and isinstance(tree.base, t.Name):
+            return set()
+        if dataclasses.is_dataclass(tree):
+            return set().union(*(self.bare_names(getattr(tree, f.name)) for f in dataclasses.fields(tree)))
+        return set().union(*map(self.bare_names, tree)) if isinstance(tree, tuple) else set()
 
     def words(self, tree):
         if isinstance(tree, t.Name):
@@ -699,7 +709,8 @@ class Translator:
         order = []
         for tree, down in s.order:
             at = names.index(tree.name) if isinstance(tree, t.Name) and tree.name in names else None
-            if at is None and shape(tree) in shapes:
+            # `cost + 1` isn't the column with the same text if `cost` is a heading here.
+            if at is None and shape(tree) in shapes and not self.bare_names(tree) & headings.keys():
                 at = shapes.index(shape(tree))
             sorting = replace(scope, headings=headings)
             order.append((None if at is not None else self.value(tree, sorting), at, down))

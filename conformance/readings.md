@@ -78,7 +78,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | `having-needs-group` | `having` needs a group or a total. |
 | `having-first` | Groups that `having` drops never have their columns worked out. |
 | `errors-before-limit` | A row that `limit` would cut can still fail the request, because columns are worked out first. |
-| `output-name-wins` | In `order by`, a heading beats a field with the same name. It can't be used anywhere else. |
+| `output-name-wins` | In `order by`, a heading beats a field with the same name, even inside a longer expression. It can't be used anywhere else. |
 | `no-positions` | `order by 1` and `group by 1` are refused. |
 | `limit-forms` | `limit`, `offset` and the steps in `paths` take a whole number or a parameter, not a sum. |
 | `list-only-tail` | Only `list` takes `order by`, `limit` and `offset`. `one`, `exists`, `count` and the other totals don't. |

@@ -177,7 +177,7 @@ class Postgres:
         if docker("inspect", CONTAINER).returncode:
             made = docker("run", "-d", "--rm", "--name", CONTAINER, "--network", "none", "--memory", "1g",
                           "-e", f"POSTGRES_PASSWORD={secrets.token_hex(16)}", IMAGE, "-c", "fsync=off")
-            if made.returncode and docker("inspect", CONTAINER).returncode:     # Another run might have just started it.
+            if made.returncode and "already in use" not in made.stderr:     # Another run might have just started it.
                 raise SqlError(f"Postgres didn't start. {made.stderr.strip()}")
         for _ in range(300):
             # The first server only sets things up, and it listens on a socket. The real one listens on TCP.

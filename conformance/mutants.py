@@ -76,6 +76,8 @@ MISTAKES = [
      "if scope.row and tree.name in self.names(scope.row, scope.fields) and not (scope.outer and scope.outer.alias == tree.name):\n            return"),
     ("a field beats a heading in order by", "check.py", "if headings and scope.headings and tree.name in scope.headings[0]:",
      "if headings and scope.headings and tree.name in scope.headings[0] and self.find(tree, scope) is None:"),
+    ("a heading only counts on its own in order by", "check.py", 'self.sortable(self.expression(tree, scope), "order by")',
+     'self.sortable(self.expression(tree, scope if isinstance(tree, t.Name) else replace(scope, headings=None)), "order by")'),
     ("two headings can be the same", "check.py", "if c.heading in headings:", "if False:"),
     ("statements are checked one at a time", "check.py", "plans = [self.statement(s) for s in statements]", "plans = (self.statement(s) for s in statements)"),
     ("a total can follow a dot", "check.py", "if not tree.how and self.dotted(arg, level):", "if False:"),
