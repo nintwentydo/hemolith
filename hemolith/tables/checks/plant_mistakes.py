@@ -43,6 +43,25 @@ LOOKS_AT_THE_ROOT = """    let before = s.store.with_desk { mut d => d.saved.gen
 
 # What goes wrong, the file, the code as it is, and the broken version.
 MISTAKES = [
+    # The highest row number, and how many rows a delete removed
+    ("an error while finding the highest row counts as no answer", "layer.blood",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n"
+     "        match done { .Ok(last) => last, .Err(_) => .None }"),
+    ("only a disk that fails counts as no answer", "layer.blood",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n        done?",
+     "read_highest(here, pick(own, here.s.plan), mut d[0], table)? }\n        d[0].plan = own\n        here.give_desk(move d)\n"
+     "        if done is .Err(e) && e.code == \"disk_error\" { return .None }\n        done?"),
+    ("a damaged highest row counts as no answer", "reads.blood", "    if is_bad { fail damaged_row(0) }\n    last\n", "    last\n"),
+    ("the highest row number isn't given once the request has changed the table", "reads.blood",
+     "    let last: Option<u64> = .None\n    let is_bad",
+     "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad"),
+    ("a damaged entry of a unique rule counts as no row", "finish.blood",
+     "    if is_bad { fail .Failed(fault(\"damaged_entry\", plan.indexes[i].tree)) }\n", ""),
+    ("a delete leaves the rows it cascades to out of its count", "writes.blood",
+     "    doomed.len()\n}", "    std.num.min(doomed.len(), numbers.len)\n}"),
+    ("a delete counts the rows it cleared", "writes.blood", "    doomed.len()\n}", "    doomed.len() + cleared.len()\n}"),
+
     # What belongs in a tree
     ("a link that goes both ways is only found from one end", "entries.blood",
      "    if far != 0 { push_link(mut p, at, far, number, Across { other: near, side: BOTH_SIDES - points.side }) }\n", ""),

@@ -35,8 +35,10 @@ from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True, "gives_up": False},
-    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False, "gives_up": True},
+    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True, "gives_up": False,
+               "knows_highest": False, "reads_after_failure": True},
+    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False, "gives_up": True,
+               "knows_highest": True, "reads_after_failure": False},
 }
 
 
@@ -211,6 +213,8 @@ def main():
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
     required = REQUIRED | SLOW[layer["slow_changes"]] | (GIVES_UP if layer["gives_up"] else set())
+    if not layer["reads_after_failure"]:
+        required |= {"nothing could be read between a failure and the undo"}
     never = sorted(required - {name for name, n in counts.items() if n}) if options.stories is None else []
     if never:
         print("These never came up, so nothing was learned about them: " + ", ".join(never))

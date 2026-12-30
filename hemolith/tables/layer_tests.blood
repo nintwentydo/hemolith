@@ -333,7 +333,7 @@ test "layer: a row has to be written for the table as it is now" {
 
 test "layer: after a change that failed, nothing can be read until it's undone" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("p", ["P"], .Restrict)], [], .None)])?
+        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("p", ["P"], .Restrict)], [], .None), new_index("P", ["n"])])?
         defer db.close()
         let s = db.open_session()?
         defer s.close()
@@ -342,6 +342,7 @@ test "layer: after a change that failed, nothing can be read until it's undone" 
             defer m.close()
             let schema = m.schema()
             let p = number_of_table(schema, "P")
+            let .Some(t) = schema.table_named("P") else { assert false; return }
             let batch = hemolith.run.RowBatch.new()
             let numbers = hemolith.run.NumberBatch.new()
             provide { Tables.Stored(m) } {
@@ -356,6 +357,7 @@ test "layer: after a change that failed, nothing can be read until it's undone" 
                 assert (try hemolith.run.Rows.get(p, [1], mut batch)) == Result<(), hemolith.run.ReadError>.Err(no.clone())
                 assert (try hemolith.run.Rows.find(p, [uid(1)], mut batch)) == Result<(), hemolith.run.ReadError>.Err(no.clone())
                 assert (try hemolith.run.Rows.number_of(p, uid(1))) == Result<Option<u64>, hemolith.run.ReadError>.Err(no.clone())
+                assert (try hemolith.run.Rows.range(t.indexes[0].number, everything(), false, mut hemolith.run.Place {}, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())
                 let link = index_of(schema, "C", "p")
                 assert (try hemolith.run.Rows.links(link, hemolith.run.RowAt { table: p, number: 1 }, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())
                 assert (try hemolith.run.Rows.targets(link, p, .None, mut numbers)) == Result<bool, hemolith.run.ReadError>.Err(no.clone())

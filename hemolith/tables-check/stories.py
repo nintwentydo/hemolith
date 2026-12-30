@@ -165,6 +165,21 @@ def long_chains():
     return events + request(put("l1", "A", up=to("l2", "A")), put("l2", "A", up=to("l1", "A"))) + request(delete("l1", "l2"))
 
 
+@story("a row that goes for two reasons", "a row asked for twice in one delete", "a delete that cleared something")
+def rows_that_only_count_once():
+    """What a delete says it removed. Each row counts once, however many ways lead to it, and a row that's cleared doesn't count."""
+    events = restructure(table("Top", field("n", "int")),
+                         table("Low", ref("a", "Top", delete="cascade"), ref("b", "Top", delete="cascade"), ref("low", "Low", delete="cascade"),
+                               ref("c", "Top", delete="set null"), field("n", "int")))
+    events += request(*[put(f"t{i}", "Top", n=str(i)) for i in range(6)])
+    # Two ways from one row, a way from each of two rows, one that's also below another, and three that are only cleared.
+    events += request(put("same", "Low", a=to("t0", "Top"), b=to("t0", "Top")), put("both", "Low", a=to("t1", "Top"), b=to("t2", "Top")),
+                      put("under", "Low", a=to("t2", "Top"), low=to("both", "Low")), *[put(f"w{i}", "Low", c=to("t1", "Top"), n=str(i)) for i in range(3)])
+    events += request(delete("t0", "t0")) + request(delete("t1", "t2", "t1", "t2")) + request(delete("w0", "w0", "w1"))
+    # A row that's gone already doesn't count again, in the same request or a later one.
+    return events + request(delete("t3"), delete("t3", "t4"), delete("t3", "t4")) + request(delete("t3", "t5", "t5")) + request(delete("t0", "t5"))
+
+
 @story("a cascade that meets a restrict", "set null on a row that also cascades")
 def rules_that_meet():
     events = restructure(table("Top", field("n", "int")),

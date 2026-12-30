@@ -332,9 +332,11 @@ class Runner:
         if self.step(kind, found, right, ("delete", t, numbers, going)):
             self.counts["most passed by one"] += most == -1
             return
-        got = [(r["table"], r["number"]) for r in found["rows"]]
+        got = [(r["table"], r["number"]) for r in found["cleared"]]
         if sorted(got) != cleared:
             raise Wrong(f"the delete said it cleared {short(sorted(got))}, and it should have cleared {short(cleared)}")
+        if found["removed"] != len(gone):
+            raise Wrong(f"the delete said it removed {found['removed']} rows, and it should have removed {len(gone)}")
         self.note_delete(t, numbers, gone, cleared)
         self.truth.delete(t, numbers, gone, cleared)
         for spot in cleared:
@@ -489,6 +491,12 @@ class Runner:
                 kind, found = self.ask(what, **said)
                 if kind != "Refused" or found["why"]["code"] != right:
                     raise Wrong(f"after a refusal, {what} said {kind} {short(found)}, and it should have said {right}")
+        if t and right == "must_undo" and not self.layer["reads_after_failure"]:
+            for look in one_of_each([(t.number, [*t.unique_numbers, *t.index_numbers], [f.index for f in t.fields if f.points]) for t in self.truth.shape.tables]):
+                kind, found = self.ask("Look", look=look)
+                if kind != "Refused" or found["why"]["code"] != right:
+                    raise Wrong(f"after a refusal, a read said {kind} {short(found)}, and it should have said {right}: {short(look)}")
+            self.counts["nothing could be read between a failure and the undo"] += 1
 
     def keep_refusal(self, key, refused):
         reply = f"refused with {refused['code']} at {len(self.events)}"
@@ -655,7 +663,7 @@ class Runner:
         rng.shuffle(ids)
         asked["tables"].append({"table": t.number, "get": numbers, "find": ids})
         want["tables"].append(TableWant([wired[n] for n in sorted(wired)], [wired.get(n) for n in numbers], [by_id.get(i) for i in ids],
-                                        [by_id[i]["n"] if i in by_id else None for i in ids], top or None))
+                                        [by_id[i]["n"] if i in by_id else None for i in ids], top or None, self.layer["knows_highest"]))
 
     def ask_ranges(self, rng, t, rows, asked, want, names):
         values = {n: v for n, _, v in rows}
@@ -739,6 +747,7 @@ class Runner:
 
     def note_delete(self, t, numbers, gone, cleared):
         self.counts["a delete that cleared something"] += bool(cleared)
+        self.counts["a row asked for twice in one delete"] += len(set(numbers)) < len(numbers)
         if len(gone) > 400 or len(gone) < 2:
             return
         shape = self.truth.shape
@@ -751,6 +760,7 @@ class Runner:
             parents[n, r] = [by_ref[values[f.name]] for f in into if f.on_delete == "cascade"]
             if parents[n, r] and any(f.on_delete == "set null" for f in into):
                 self.counts["set null on a row that also cascades"] += 1
+        self.counts["a row that goes for two reasons"] += any(len(p) > 1 for p in parents.values())
         depth, level = {(t.number, n): 0 for n in numbers}, 0
         while True:
             more = [s for s in rows if s not in depth and any(depth.get(p) == level for p in parents[s])]
@@ -846,14 +856,27 @@ class Runner:
                         self.counts["unique values swapped between two rows"] += 1
 
 
-class TableWant:
-    """What a table should give back. The highest row number can be left out, but it can't be wrong."""
+def one_of_each(tables):
+    """Looks that read as little as they can: a table, an index, and a reference from both ends, each one by itself.
 
-    def __init__(self, rows, get, find, numbers, highest):
+    `tables` has the number of each table, the numbers of its indexes, and those of its references."""
+    first, looks = tables[0][0], []
+    indexes, references = ([n for t in tables for n in t[at]][:1] for at in (1, 2))
+    looks.append({"tables": [{"table": first, "get": [], "find": []}]})
+    looks += [{"ranges": [{"index": n, "backwards": False, "from": None, "to": None}]} for n in indexes]
+    looks += [look for n in references for look in ({"links": [{"index": n, "table": first, "numbers": [1]}]}, {"targets": [{"index": n, "table": first}]})]
+    return [{"rows": 1, "bytes": 1, "numbers": 1, "tables": [], "ranges": [], "links": [], "targets": []} | look for look in looks]
+
+
+class TableWant:
+    """What a table should give back. A layer that doesn't promise the highest row number can leave it out, but it can't be wrong."""
+
+    def __init__(self, rows, get, find, numbers, highest, always):
         self.want, self.highest = {"rows": rows, "get": get, "find": find, "numbers": numbers}, highest
+        self.fine = (highest,) if always else (None, highest)
 
     def __eq__(self, got):
-        return got["highest"] in (None, self.highest) and all(got[k] == v for k, v in self.want.items())
+        return got["highest"] in self.fine and all(got[k] == v for k, v in self.want.items())
 
 
 def first_difference(got, right):
