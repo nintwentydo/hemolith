@@ -1,0 +1,291 @@
+/// A login can't tell a table it isn't allowed to use from one that isn't there.
+///
+/// Each test sends the same random requests to two databases that a login mustn't be able to tell apart.
+/// Everything it gets back has to be the same: answers, refusals, places and suggestions.
+namespace hemolith.run
+
+/// The part of the database that a login can see. `badge` and `thing` are more fields for Person.
+priv fn seen_part(more: str) -> str {
+    "create table Shop (name text unique, size int optional, kind enum('big', 'small') default 'small');
+    create table Person (name text, age int optional, code text unique optional, shop references Shop optional inverse staff on delete set null, boss references Person optional inverse team, note json optional$more);
+    create table Trip (a references Shop inverse leaving on delete cascade, b references Shop inverse arriving on delete cascade, cost int check (cost >= 0), from a to b);"
+}
+
+priv const SEEN_ROWS: str = "
+    insert into Shop set name = 'North', size = 3; insert into Shop set name = 'South'; insert into Shop set name = 'West', size = 9, kind = 'big'; insert into Shop set name = 'Empty';
+    insert into Person set name = 'Ann', age = 40, code = 'a', shop = one(Shop where name = 'North');
+    insert into Person set name = 'Bo', age = 30, code = 'b', shop = one(Shop where name = 'South'), boss = one(Person where name = 'Ann');
+    insert into Person set name = 'Cy', boss = one(Person where name = 'Ann'), note = '[1]';
+    insert into Person set name = 'Di', age = 7;
+    insert into Trip set a = one(Shop where name = 'North'), b = one(Shop where name = 'South'), cost = 4;
+    insert into Trip set a = one(Shop where name = 'South'), b = one(Shop where name = 'West'), cost = 5;"
+
+/// Tables that hold on to rows that a login can see, with every kind of link to them.
+priv const PAYROLL: str = "
+    create table Payroll (person references Person inverse pay on delete restrict, salary int, secret text unique optional);
+    create table Knows (x references Person, y references Person, weight int check (weight > 0), between x and y inverse friends);
+    create index on Payroll (salary);"
+
+/// The same two tables, with every name in them different and other fields as well.
+priv const ZEBRA: str = "
+    create table Zebra (extra boolean optional, owner references Person inverse stripes on delete restrict, height decimal(2), label text unique optional);
+    create table Likes (p references Person, q references Person, depth int check (depth > 0), size float optional, between p and q inverse fans);
+    create index on Zebra (height, label);"
+
+priv const PAYROLL_ROWS: str = "
+    insert into Payroll set person = one(Person where name = 'Ann'), salary = 100, secret = 's1';
+    insert into Payroll set person = one(Person where name = 'Di'), salary = 200;
+    insert into Knows set x = one(Person where name = 'Ann'), y = one(Person where name = 'Bo'), weight = 1;"
+
+priv const ZEBRA_ROWS: str = "
+    insert into Zebra set owner = one(Person where name = 'Ann'), height = 1.5, label = 's1';
+    insert into Zebra set owner = one(Person where name = 'Di'), height = 2;
+    insert into Likes set p = one(Person where name = 'Ann'), q = one(Person where name = 'Bo'), depth = 1;"
+
+// --- Random requests ---
+
+/// Names from both databases, so that some are wrong in one, some in the other, and some in both.
+priv const TABLES: [str; 14] = ["Shop", "Person", "Trip", "Shop", "Person", "Trip", "Payroll", "Knows", "Zebra", "Likes", "Lease", "Stall", "Payrol", "Persn"]
+priv const NAMES: [str; 44] = ["name", "size", "kind", "age", "shop", "boss", "code", "note", "a", "b", "cost", "staff", "team", "leaving", "arriving", "id", "name", "age", "shop", "boss",
+    "hops", "start", "end", "first", "pay", "friends", "stripes", "fans", "salary", "secret", "height", "label", "weight", "depth", "x", "p", "person", "owner", "badge", "thing", "wearers", "things", "salry", "stripe"]
+priv const VALUES: [str; 10] = ["1", "0", "2.5", "'Ann'", "'big'", "null", "$$n", "$$gone", "'x'", "true"]
+
+/// Things that make sense in Shop, in Person and in Trip.
+priv const SHOP_VALUES: [str; 9] = ["size", "name", "kind", "count(staff)", "id", "exists(staff where age > 8)", "max(age from staff)", "count(leaving)", "list(name from staff)"]
+priv const PERSON_VALUES: [str; 11] = ["name", "age", "code", "shop.name", "shop", "boss.name", "badge", "thing", "count(team)", "one(Shop where name = 'North').size", "id"]
+priv const TRIP_VALUES: [str; 4] = ["a.name", "b.size", "cost", "a"]
+priv const SHOP_TESTS: [str; 6] = ["size > 2", "name = 'Empty'", "name = 'Far'", "exists(staff)", "size is null", "name = 'New'"]
+priv const PERSON_TESTS: [str; 8] = ["age > 8", "name = 'Di'", "name = 'Ann'", "name = 'Cy'", "shop is not null", "badge is not null", "exists(team)", "name = 'New'"]
+priv const TRIP_TESTS: [str; 3] = ["cost > 4", "a.name = 'North'", "b.size > 1"]
+priv const SHOP_SETS: [str; 6] = ["size = 4", "name = 'North'", "name = 'Far'", "kind = 'big'", "size = size + 1", "size = null"]
+priv const PERSON_SETS: [str; 11] = ["age = 1", "code = 'a'", "shop = $$gone", "boss = $$gone", "badge = $$gone", "thing = badge", "thing = shop", "badge = $$gone, thing = badge", "shop = one(Shop where name = 'South')", "name = 'Zoe'", "code = null"]
+priv const TRIP_SETS: [str; 4] = ["cost = 9", "cost = -1", "a = $$gone", "b = one(Shop where name = 'North')"]
+
+priv fn sensible(mut d: PlainDice, table: str, shop: [str], person: [str], trip: [str]) -> Option<str> {
+    if chance(mut d, 35) { return .None }
+    match table {
+        "Shop" => .Some(any_of(mut d, shop)),
+        "Person" => .Some(any_of(mut d, person)),
+        "Trip" => .Some(any_of(mut d, trip)),
+        _ => .None,
+    }
+}
+
+priv fn value_for(mut d: PlainDice, table: str) -> str {
+    if sensible(mut d, table, SHOP_VALUES, PERSON_VALUES, TRIP_VALUES) is .Some(good) { return good.clone() }
+    any_expression(mut d, 2)
+}
+
+priv fn test_for(mut d: PlainDice, table: str) -> str {
+    if sensible(mut d, table, SHOP_TESTS, PERSON_TESTS, TRIP_TESTS) is .Some(good) { return good.clone() }
+    any_condition(mut d, 1)
+}
+
+priv fn sets_for(mut d: PlainDice, table: str) -> str {
+    if sensible(mut d, table, SHOP_SETS, PERSON_SETS, TRIP_SETS) is .Some(good) { return good.clone() }
+    any_sets(mut d)
+}
+
+priv fn any_of(mut d: PlainDice, words: [str]) -> str { words[pick(mut d, words.len())].clone() }
+
+priv fn any_table(mut d: PlainDice) -> str { if chance(mut d, 70) { TABLES[pick(mut d, 6)].clone() } else { any_of(mut d, TABLES) } }
+
+priv fn any_name(mut d: PlainDice) -> str { if chance(mut d, 65) { NAMES[pick(mut d, 20)].clone() } else { any_of(mut d, NAMES) } }
+
+priv fn any_path(mut d: PlainDice) -> str {
+    let path = any_name(mut d)
+    while chance(mut d, 25) { path = "$path.${any_name(mut d)}" }
+    path
+}
+
+priv fn any_rows(mut d: PlainDice, depth: u64) -> str {
+    let from = if chance(mut d, 50) { any_table(mut d) } else { any_path(mut d) }
+    if chance(mut d, 25) { from = "$from as ${any_name(mut d)}" }
+    if chance(mut d, 60) { from = "$from where ${any_condition(mut d, depth)}" }
+    from
+}
+
+priv fn any_expression(mut d: PlainDice, depth: u64) -> str {
+    if depth == 0 || chance(mut d, 55) { return if chance(mut d, 70) { any_path(mut d) } else { any_of(mut d, VALUES) } }
+    match pick(mut d, 6) {
+        0 => "count(${any_rows(mut d, depth - 1)})",
+        1 => "list(${any_expression(mut d, depth - 1)} from ${any_rows(mut d, depth - 1)})",
+        2 => "one(${any_rows(mut d, depth - 1)}).${any_name(mut d)}",
+        3 => "max(${any_expression(mut d, depth - 1)} from ${any_rows(mut d, depth - 1)})",
+        4 => "sum(${any_path(mut d)})",
+        _ => "${any_expression(mut d, depth - 1)} + ${any_expression(mut d, depth - 1)}",
+    }
+}
+
+priv fn any_condition(mut d: PlainDice, depth: u64) -> str {
+    match pick(mut d, 8) {
+        0 => "true",
+        1 => "exists(${any_rows(mut d, if depth == 0 { 0 } else { depth - 1 })})",
+        2 => "${any_path(mut d)} is null",
+        3 => "${any_path(mut d)} is not null",
+        4 => "name = ${any_of(mut d, ["'Ann'", "'Bo'", "'Di'", "'North'", "'South'", "'Empty'"])}",
+        5 if depth > 0 => "${any_condition(mut d, depth - 1)} and ${any_condition(mut d, depth - 1)}",
+        _ => "${any_expression(mut d, depth)} ${any_of(mut d, ["=", "!=", "<", ">="])} ${any_expression(mut d, depth)}",
+    }
+}
+
+priv fn any_sets(mut d: PlainDice) -> str {
+    let sets: Vec<str> = []
+    for _ in 0..=pick(mut d, 3) {
+        // References get a row that isn't there quite often, and a row that is.
+        let value = if chance(mut d, 25) { "$$gone" } else if chance(mut d, 30) { "one(${any_table(mut d)} where ${any_condition(mut d, 0)})" } else { any_expression(mut d, 1) }
+        sets.push("${any_name(mut d)} = $value")
+    }
+    std.text.join(sets, ", ")
+}
+
+priv fn any_statement(mut d: PlainDice) -> str {
+    let table = any_table(mut d)
+    match pick(mut d, 12) {
+        0 | 1 | 2 | 3 | 4 => {
+            let from = match pick(mut d, 9) {
+                0 => "reachable($table)",
+                1 => "paths($table, ${any_of(mut d, ["1", "2"])})",
+                2 => "cheapest($table, ${any_name(mut d)})",
+                _ => table.clone(),
+            }
+            if chance(mut d, 20) { from = "$from as ${any_name(mut d)}" }
+            if chance(mut d, 50) { from = "$from where ${test_for(mut d, table)}" }
+            if chance(mut d, 12) { from = "$from group by ${any_path(mut d)}" }
+            if chance(mut d, 25) { from = "$from order by ${value_for(mut d, table)}" }
+            let heading: str = if chance(mut d, 20) { " as ${any_name(mut d)}" } else { "" }
+            "select ${value_for(mut d, table)}$heading, ${value_for(mut d, table)} as other from $from"
+        },
+        5 | 6 => {
+            // Most random inserts leave something out, so some start from a good one.
+            let start: str = if chance(mut d, 25) { "" } else if table == "Trip" { "cost = 1, a = one(Shop where name = 'North'), b = one(Shop where name = 'West'), " } else { "name = 'New', " }
+            "insert into $table set $start${sets_for(mut d, table)}"
+        },
+        7 | 8 => "update $table set ${sets_for(mut d, table)} where ${test_for(mut d, table)}",
+        9 | 10 => "delete from $table where ${test_for(mut d, table)}",
+        _ => any_of(mut d, ["create table Payroll (n int)", "create table Zebra (n int)", "create table Lunch (n int, p references Payroll)", "drop table Payroll restrict", "drop table Zebra restrict",
+            "create index on Payroll (salary)", "create index on Person (age)"]),
+    }
+}
+
+/// How often each kind of thing came back, so that a test can tell it wasn't about nothing.
+priv struct Heard { fine: u64, unknown: u64, refused: u64, missing: u64, blocked: u64, clash: u64, not_read: u64, other: u64 }
+
+priv fn hear(mut h: Heard, said: str) {
+    if said.starts_with("changed") { h.fine += 1 }
+    else if said.starts_with("unknown_table") { h.unknown += 1 }
+    else if said.starts_with("missing_permission") { h.refused += 1 }
+    else if said.starts_with("missing_row") { h.missing += 1 }
+    else if said.starts_with("delete_blocked") { if said.contains("this login can't see") { h.blocked += 1 } }
+    else if said.starts_with("unique_clash") { h.clash += 1 }
+    else if said.starts_with("not read") { h.not_read += 1 }
+    else { h.other += 1 }
+}
+
+/// What a login may do, from what it may do to `Shop`, `Person` and `Trip`. It can't do anything else.
+@derive(Copy)
+priv struct TestLogin { shop: [bool; 4], person: [bool; 4], trip: [bool; 4] }
+
+priv const ALL: [bool; 4] = [true, true, true, true]
+priv const READS: [bool; 4] = [true, false, false, false]
+priv const ADDS: [bool; 4] = [false, true, false, false]
+priv const NONE: [bool; 4] = [false, false, false, false]
+
+priv fn may_do(login: TestLogin, tables: [u32; 3], need: Need) -> bool {
+    let at: u64 = match need.action {
+        .Read => 0,
+        .Add => 1,
+        .Change => 2,
+        .Delete => 3,
+        .Structure => return false,
+    }
+    if need.table == tables[0] { login.shop[at] } else if need.table == tables[1] { login.person[at] } else if need.table == tables[2] { login.trip[at] } else { false }
+}
+
+/// Everything a login hears from one database, request by request, with what's saved after each.
+priv fn hear_all(setup: str, login: TestLogin, seed: u64, count: u64, others: Vec<str>, mut heard: Heard) -> Vec<str> fails { ReadError } {
+    let out: Vec<str> = []
+    // Both databases get the same clock and the same random numbers, so new rows get the same IDs.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(setup)?
+        defer MemoryStore.release(move store)
+        let s = store.schema()
+        let tables = [number_of_table(s, "Shop"), number_of_table(s, "Person"), number_of_table(s, "Trip")]
+        let params = Params.new()
+        params.set("n", .Int(1))
+        params.set("gone", .Text(uid(999).text()))
+        let d = PlainDice { state: seed }
+        let mine: Vec<str> = ["Shop", "Person", "Trip"]
+        let hidden = saved_rows(store, others)?
+        let before = saved_rows(store, mine)?
+        for _ in 0..count {
+            let text = any_statement(mut d)
+            let said = say(store, text, params, { need => may_do(login, tables, need) })
+            hear(mut heard, said)
+            let after = saved_rows(store, mine)?
+            // A refusal saves nothing, and nothing ever touches what's hidden.
+            if !said.starts_with("changed") { assert after == before }
+            assert saved_rows(store, others)? == hidden
+            out.push("$text\n  $said\n$after")
+            before = move after
+        }
+    }
+    out
+}
+
+priv fn compare_heard(a: Vec<str>, b: Vec<str>) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        if a[i] != b[i] { dbg("They differ.\n${start_of(a[i])}\n--- and\n${start_of(b[i])}") }
+        assert a[i] == b[i]
+    }
+}
+
+/// The request and what came back.
+priv fn start_of(text: str) -> str { "${text[..text.floor_char_boundary(600)]}…" }
+
+priv const LOGINS: [TestLogin; 4] = [
+    TestLogin { shop: ALL, person: ALL, trip: ALL },
+    TestLogin { shop: READS, person: ALL, trip: READS },
+    TestLogin { shop: READS, person: ADDS, trip: NONE },
+    TestLogin { shop: ADDS, person: [true, true, false, true], trip: READS },
+]
+
+test "a hidden table looks the same as no table" (seed: u64) {
+    let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
+    for i in 0..LOGINS.len() {
+        // With no rows in the hidden tables, even a delete is the same.
+        let with = hear_all("${seen_part("")}$PAYROLL$SEEN_ROWS", LOGINS[i], seed * 7 + i, 150, ["Payroll", "Knows"], mut heard)?
+        let without = hear_all("${seen_part("")}$SEEN_ROWS", LOGINS[i], seed * 7 + i, 150, [], mut heard)?
+        compare_heard(with, without)
+    }
+}
+
+test "nothing about a hidden table comes out, even if a row points to it or it points back" (seed: u64) {
+    let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
+    for i in 0..LOGINS.len() { compare_named(LOGINS[i], seed * 7 + i, 150, chance_of(seed), mut heard)? }
+}
+
+/// Half the time there's another hidden table, whose rows go when a shop does.
+priv fn chance_of(seed: u64) -> bool { seed % 2 == 0 }
+
+/// The same database twice, with every name in its hidden tables changed.
+priv fn compare_named(login: TestLogin, seed: u64, count: u64, cascades: bool, mut heard: Heard) fails { ReadError } {
+    let lease: str = if cascades { "create table Lease (shop references Shop on delete cascade, rent int);" } else { "" }
+    let stall: str = if cascades { "create table Stall (area int, spot references Shop inverse stalls on delete cascade);" } else { "" }
+    let a = "${seen_part(", badge references Payroll optional inverse wearers, thing references Shop | Payroll optional inverse things")}$PAYROLL$lease$SEEN_ROWS$PAYROLL_ROWS
+        update Person set badge = one(Payroll where salary = 100), thing = one(Payroll where salary = 200) where name = 'Bo'"
+    let b = "${seen_part(", badge references Zebra optional inverse holders, thing references Shop | Zebra optional inverse things")}$ZEBRA$stall$SEEN_ROWS$ZEBRA_ROWS
+        update Person set badge = one(Zebra where height = 1.5), thing = one(Zebra where height = 2) where name = 'Bo'"
+    let one = hear_all(a, login, seed, count, ["Payroll", "Knows"], mut heard)?
+    let two = hear_all(b, login, seed, count, ["Zebra", "Likes"], mut heard)?
+    compare_heard(one, two)
+}
+
+test "the random requests hear every kind of refusal" {
+    let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
+    for seed in 1_000..1_012u64 { for i in 0..LOGINS.len() { compare_named(LOGINS[i], seed * 7 + i, 150, seed % 2 == 0, mut heard)? } }
+    dbg("fine ${heard.fine} unknown ${heard.unknown} refused ${heard.refused} missing ${heard.missing} blocked ${heard.blocked} clash ${heard.clash} not read ${heard.not_read} other ${heard.other}")
+    assert heard.fine > 500 && heard.unknown > 500 && heard.refused > 500 && heard.missing > 20
+    assert heard.blocked > 20 && heard.clash > 10 && heard.not_read < heard.fine + heard.unknown + heard.refused + heard.other
+}

@@ -136,7 +136,7 @@ priv fn fill(store: hemolith.run.MemoryStore, text: str, rows: Option<std.json.C
     let request = hemolith.query.parse_structure(text) catch { e => fail unreadable(e) }
     let empty = hemolith.run.Structure.unknown()
     update(store, mut empty)?
-    let ready = hemolith.run.check(request, text, empty, hemolith.run.Params.new(), now()) catch { e => fail refused(e) }
+    let ready = hemolith.run.check(request, text, empty, hemolith.run.Params.new(), now(), hemolith.run.anything) catch { e => fail refused(e) }
     let schema = ready.schema()
     provide { hemolith.run.Tables.InMemory(store) } {
         hemolith.run.Changes.begin(empty.id) catch { e => fail stored(e) }
@@ -168,15 +168,15 @@ priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, 
     let request = hemolith.query.parse(text) catch { e => fail unreadable(e) }
     if !shortcuts {
         update(store, mut known)?
-        return ask_plainly(store, hemolith.run.check_plainly(request, text, known, params, now()) catch { e => fail refused(e) })?
+        return ask_plainly(store, hemolith.run.check_plainly(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) })?
     }
     let question = hemolith.run.Question { request, text, params, now: now(), limits: LIMITS }
     provide { hemolith.run.Tables.InMemory(store) } {
         if hemolith.run.changes_anything(request) {
-            let done = hemolith.run.change_request(question, mut known, { _ => .None }) catch { e => fail refused(e) }
+            let done = hemolith.run.change_request(question, mut known, hemolith.run.anything) catch { e => fail refused(e) }
             answer_json(done.answer, done.changed)?
         } else {
-            let answer = hemolith.run.read_request(question, mut known, { _ => .None }) catch { e => fail refused(e) }
+            let answer = hemolith.run.read_request(question, mut known, hemolith.run.anything) catch { e => fail refused(e) }
             answer_json(.Some(answer), 0)?
         }
     }
@@ -245,7 +245,7 @@ priv fn refused(e: hemolith.run.Error) -> Refusal {
 }
 
 priv fn run_error(e: hemolith.run.ReadError) -> hemolith.run.Error {
-    hemolith.run.Error { kind: .Storage(e.code.clone()), at: .None, message: "The store can't be read (${e.code} at ${e.at}). ${e.detail}", blockers: [] }
+    hemolith.run.Error { kind: .Storage(e.code.clone()), at: .None, message: "The store can't be read (${e.code} at ${e.at}). ${e.detail}", blockers: [], hidden_blockers: false }
 }
 
 /// A row that the store wouldn't take while a database was being opened.

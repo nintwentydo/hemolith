@@ -68,6 +68,10 @@ priv const MOST_TRIES: u64 = 5
 ///
 /// Every refusal is saved, even one from the check or because of `may`. If it weren't, two copies of a write
 /// could be told "no" and "yes".
+///
+/// A saved refusal says what the login could see when it was made, and a repeat gets the same words even
+/// if the login can see less by then. It isn't news to that login, and nobody else can get it, because
+/// the fingerprint in `key` has to cover the login.
 pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may: Need -> bool, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock, std.sys.Random } fails { Error } {
     let tries: u64 = 0
     while true {

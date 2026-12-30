@@ -1,0 +1,92 @@
+/// Helpers for tests that send whole requests, from the text to the answer.
+namespace hemolith.run
+
+priv const PLENTY: Limits = Limits { work: 10_000_000, memory: 64_000_000, rows: 100_000, until: .None }
+
+/// Sends one request the way a server does, and gives everything that comes back as text.
+priv fn say(store: MemoryStore, text: str, params: Params, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.code.name()} ${e.message}" }
+    match (try send(store, request, text, params, PLENTY, may)) {
+        .Ok(done) => {
+            let answer: str = if done.answer is .Some(a) { answer_text(a) } else { "" }
+            "changed ${done.changed} $answer"
+        },
+        .Err(e) => error_text(e),
+    }
+}
+
+priv fn error_text(e: Error) -> str {
+    let place: str = if e.at is .Some(at) { "${at.start}..${at.end}" } else { "nowhere" }
+    let hidden: str = if e.hidden_blockers { " and hidden ones" } else { "" }
+    "${e.code()} at $place: ${e.message} ${e.blockers}$hidden"
+}
+
+priv fn send(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params, limits: Limits, may: Need -> bool) -> Done needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let known = Structure.unknown()
+    let q = Question { request, text, params, now: 1_798_675_200_000_000, limits }
+    provide { Tables.InMemory(store) } {
+        if changes_anything(request) { change_request(q, mut known, may)? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
+    }
+}
+
+/// An answer as text: the headings, then each row.
+priv fn answer_text(a: Answer) -> str {
+    let rows: Vec<str> = [std.text.join([c.heading.clone() for c in a.columns], ", ")]
+    for row in 0..a.row_count() { rows.push(std.text.join([value_text(a, a.cell(row, column)) for column in 0..a.columns.len()], ", ")) }
+    std.text.join(rows, " | ")
+}
+
+priv fn value_text(a: Answer, v: Shown) -> str {
+    match v {
+        .Missing => "null",
+        .Text(t) => "'${std.text.from_utf8_lossy(t)}'",
+        .Choice(t) => std.text.from_utf8_lossy(t),
+        .Json(t) => std.text.from_utf8_lossy(t),
+        .Bytes(b) => "${b.len()} bytes",
+        .Bool(x) => "$x",
+        .Int(x) => "$x",
+        .Decimal(x) => "$x",
+        .Float(x) => "$x",
+        .Date(x) => "day $x",
+        .Time(x) => "time $x",
+        .Timestamp(x) => "moment $x",
+        .Id(id) => id.text(),
+        .List(list) => {
+            let items: Vec<str> = []
+            for i in 0..list.count { items.push(std.text.join([value_text(a, a.item(list, i, part)) for part in 0..list.width], "/")) }
+            "[${std.text.join(items, ", ")}]"
+        },
+    }
+}
+
+/// A new store with whatever this request makes. It has to be released.
+priv fn store_with(text: str) -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = MemoryStore.new()?
+    let said = say(store, text, Params.new(), anything)
+    if !said.starts_with("changed") { dbg(said.clone()) }
+    assert said.starts_with("changed")
+    store
+}
+
+/// Every row of some tables, as they're saved.
+priv fn saved_rows(store: MemoryStore, tables: Vec<str>) -> str fails { ReadError } {
+    let schema = store.schema()
+    let out: Vec<str> = []
+    let batch = RowBatch.new()
+    provide { Tables.InMemory(store) } {
+        for name in tables {
+            let table = number_of_table(schema, name)
+            let after: Option<u64> = .None
+            while true {
+                batch.reset(1_000, 1_000_000)
+                let more = Rows.scan(table, after, mut batch)?
+                for i in 0..batch.len() {
+                    out.push(plain_read(schema, table, batch.number(i), batch.id(i), batch.row(i)))
+                    after = .Some(batch.number(i))
+                }
+                if !more { break }
+            }
+        }
+    }
+    std.text.join(out, "\n")
+}

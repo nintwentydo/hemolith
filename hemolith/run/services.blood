@@ -211,7 +211,8 @@ pub struct ReadError {
     pub code: str,
     /// Where it went wrong, such as the number of the page.
     pub at: u64,
-    /// More for a person to read. Can be empty.
+    /// More for a person to read. Can be empty. It reaches whoever sent the request, so it can't name a
+    /// table or show a row: that login might not be allowed to see it.
     pub detail: str = "",
 }
 
