@@ -1,0 +1,58 @@
+namespace hemolith.query
+
+/// What a column of the answer is called: its `as` name, or else the last name in a field, or else
+/// the expression as [[print_expr]] writes it. Spacing and the case of keywords don't change it.
+pub fn Request.heading(r: Request, column: Column) -> str {
+    let out: str = ""
+    put_heading(mut out, r, column)
+    out
+}
+
+priv fn put_heading(mut out: str, r: Request, column: Column) {
+    if column.alias is .Some(name) {
+        out.push(name.text)
+        return
+    }
+    match r.expr(column.value) {
+        .Field(path) => out.push(last_name(r, path)),
+        .One { path, .. } if path.len() > 0 => out.push(last_name(r, path)),
+        _ => put_expr(mut out, r, column.value, OR),
+    }
+}
+
+/// The last name of a path that isn't empty.
+priv fn last_name(r: Request, path: Path) -> view str from { r } { r.names[path_end(path) - 1].text }
+
+/// Refuses two columns with the same heading.
+priv fn check_headings(mut p: Parser, columns: Vec<Column>) -> () fails { Stop } {
+    if columns.len() < 2 { return }
+    let labels = labels_for(columns.len())
+    for column in columns {
+        put_heading(mut labels.text, p.request, column)
+        end_label(mut labels)
+    }
+    if first_repeat(labels) is .Some(at) { fail same_heading(mut p, columns[at], label(labels, at).to_owned()) }
+}
+
+@cold
+priv fn same_heading(mut p: Parser, column: Column, move heading: str) -> Stop {
+    let value = with_brackets(p, p.request.span(column.value))
+    let span = if column.alias is .Some(name) { name.span } else { value }
+    let short = shorten(heading, 0, heading.len())
+    let fix: Option<str> = if column.alias.is_none() && written(p, value) is .Some(text) { .Some("$text as ...") } else { .None }
+    stop(mut p, .DuplicateHeading, span, "Two columns are called $short. Give one a different name with as.", move fix)
+}
+
+/// A column's span along with any brackets around the whole of it, which the tree doesn't keep.
+@cold
+priv fn with_brackets(p: Parser, span: Span) -> Span {
+    let first = p.tokens.len() - 1
+    while first > 0 && p.tokens[first].start > span.start { first -= 1 }
+    let last = first
+    while p.tokens[last].end < span.end && last + 1 < p.tokens.len() { last += 1 }
+    while first > 0 && last + 1 < p.tokens.len() && p.tokens[first - 1].kind == .Open && p.tokens[last + 1].kind == .Close {
+        first -= 1
+        last += 1
+    }
+    joined(span_of(p.tokens[first]), span_of(p.tokens[last]))
+}

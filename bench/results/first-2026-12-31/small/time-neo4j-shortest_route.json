@@ -1,0 +1,574 @@
+{
+ "balance": null,
+ "client_cores": "28-31",
+ "data": "5de9fb5b244e",
+ "database": "neo4j",
+ "depends_on": {
+  "client_cores": "28-31",
+  "clients": "1,8,32",
+  "data": "5de9fb5b244e",
+  "image": "neo4j@sha256:cc4a557fe6ca37e102b27f2955cacc761d5eb7429d1c7d44da85f3cf28f80fea",
+  "limit": 10,
+  "loading": "f319d19f20ad",
+  "options": [],
+  "preset": {
+   "repeats": 3,
+   "seconds": 3.0,
+   "settle": 240.0,
+   "warm": 1.0
+  },
+  "server_cores": "24-27",
+  "settings": "53965a024993"
+ },
+ "embedded": false,
+ "flush_us": null,
+ "is_database": true,
+ "isolation": "read committed (its default)",
+ "label": "Neo4j Community 2026.11",
+ "measurements": [
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19338744,
+   "clients": 1,
+   "database": "neo4j",
+   "errors": 0,
+   "notes": "other programs took up to 1.7 of the timing cores; unsteady (43% spread)",
+   "p50_us": 575.488,
+   "p95_us": 1052.672,
+   "p99_us": 1830.912,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 0.4297822587066921,
+     "client_cores_busy": 1.1165010776488404,
+     "frozen_seconds": 0,
+     "load_1min": 59.37,
+     "other_cores": 1.6519230021967024,
+     "other_read_bytes": 12328960,
+     "other_write_bytes": 5719040,
+     "per_second": 1404.9832451064744,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 4215,
+     "seconds": 3.000035776,
+     "server_cores": 0.7912019896387873,
+     "stolen_cores": 0.04665974652851008,
+     "write_bytes": 12288,
+     "write_ops": 3
+    },
+    {
+     "client_cores": 0.22227754475618258,
+     "client_cores_busy": 0.8611933746880341,
+     "frozen_seconds": 0,
+     "load_1min": 57.66,
+     "other_cores": 1.3465433228953365,
+     "other_read_bytes": 2703360,
+     "other_write_bytes": 17357312,
+     "per_second": 1005.5522743418248,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 3129,
+     "seconds": 3.111722861,
+     "server_cores": 0.4781201012908753,
+     "stolen_cores": 0.025707264916105976,
+     "write_bytes": 16384,
+     "write_ops": 2
+    },
+    {
+     "client_cores": 0.3700477502962807,
+     "client_cores_busy": 0.4643070577354332,
+     "frozen_seconds": 0,
+     "load_1min": 56.33,
+     "other_cores": 1.148990495819108,
+     "other_read_bytes": 6385664,
+     "other_write_bytes": 7655424,
+     "per_second": 1615.6058082837783,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 4871,
+     "seconds": 3.014968116,
+     "server_cores": 0.8024970425605709,
+     "stolen_cores": 0.03979774780581671,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 12215,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 10444.008491508486,
+     "per_second": 227.2848498882473,
+     "reads": 1.94005994005994,
+     "seconds": 8.808330168
+    },
+    {
+     "cpu_us": 4096.564276048713,
+     "per_second": 646.4345081942993,
+     "reads": 0.16644113667117727,
+     "seconds": 8.002357446000001
+    },
+    {
+     "cpu_us": 1863.5381853214233,
+     "per_second": 1388.858229622495,
+     "reads": 0.004729374671571204,
+     "seconds": 8.221141479
+    },
+    {
+     "cpu_us": 2441.888454011741,
+     "per_second": 949.0511805738074,
+     "reads": 0,
+     "seconds": 11.845515005
+    },
+    {
+     "cpu_us": 1020.8370122954784,
+     "per_second": 2558.6141189264467,
+     "reads": 0,
+     "seconds": 8.073902136000001
+    },
+    {
+     "cpu_us": 892.7908571428572,
+     "per_second": 2199.866829625154,
+     "reads": 0,
+     "seconds": 10.739286433999998
+    },
+    {
+     "cpu_us": 705.6460477597747,
+     "per_second": 3648.8859557272494,
+     "reads": 0,
+     "seconds": 8.06794193
+    },
+    {
+     "cpu_us": 587.2901950961564,
+     "per_second": 3949.367599338204,
+     "reads": 0,
+     "seconds": 9.097912285
+    },
+    {
+     "cpu_us": 461.28363460742446,
+     "per_second": 3356.688306527714,
+     "reads": 0,
+     "seconds": 12.953839031000003
+    },
+    {
+     "cpu_us": 467.7266112704562,
+     "per_second": 4711.572930395705,
+     "reads": 0,
+     "seconds": 10.063730457
+    },
+    {
+     "cpu_us": 437.2113388661133,
+     "per_second": 6213.624629225653,
+     "reads": 0,
+     "seconds": 8.047637729
+    },
+    {
+     "cpu_us": 418.06670883323795,
+     "per_second": 4571.724040157261,
+     "reads": 0,
+     "seconds": 11.066503480000003
+    },
+    {
+     "cpu_us": 419.7263416217101,
+     "per_second": 4902.384137881917,
+     "reads": 0,
+     "seconds": 10.057555387999997
+    },
+    {
+     "cpu_us": 414.86321482335,
+     "per_second": 5941.235045960966,
+     "reads": 0,
+     "seconds": 9.056534472000001
+    },
+    {
+     "cpu_us": 408.4807465618863,
+     "per_second": 5479.371135231606,
+     "reads": 0,
+     "seconds": 9.289387183999999
+    }
+   ],
+   "slowest_us": 1204745.69,
+   "started": "2026-12-30T19:11:03Z",
+   "timeouts": 0,
+   "workload": "shortest_route",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19338744,
+   "clients": 8,
+   "database": "neo4j",
+   "errors": 0,
+   "notes": "unsteady (20% spread)",
+   "p50_us": 1042.432,
+   "p95_us": 2084.864,
+   "p99_us": 3284.992,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 1.0943915206343,
+     "client_cores_busy": 1.3201702248375073,
+     "frozen_seconds": 0,
+     "load_1min": 57.02,
+     "other_cores": 0.20234684659109403,
+     "other_read_bytes": 2895872,
+     "other_write_bytes": 20916736,
+     "per_second": 7638.5464204809,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 22968,
+     "seconds": 3.006854804,
+     "server_cores": 3.3820513213042536,
+     "stolen_cores": 0.05320585289015043,
+     "write_bytes": 20480,
+     "write_ops": 3
+    },
+    {
+     "client_cores": 1.3177516250155146,
+     "client_cores_busy": 1.5792297606889103,
+     "frozen_seconds": 0,
+     "load_1min": 57.02,
+     "other_cores": 0.16836088517536574,
+     "other_read_bytes": 1511424,
+     "other_write_bytes": 44760064,
+     "per_second": 6297.573256017788,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 18901,
+     "seconds": 3.001314829,
+     "server_cores": 3.4314890230939428,
+     "stolen_cores": 0.15659029272668967,
+     "write_bytes": 16384,
+     "write_ops": 2
+    },
+    {
+     "client_cores": 1.3760430049192496,
+     "client_cores_busy": 1.695327455176506,
+     "frozen_seconds": 0,
+     "load_1min": 57.02,
+     "other_cores": 0.2687180614722875,
+     "other_read_bytes": 16048128,
+     "other_write_bytes": 102356480,
+     "per_second": 6634.850623221555,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 19919,
+     "seconds": 3.002177612,
+     "server_cores": 3.3979221696335276,
+     "stolen_cores": 0.1165745794324939,
+     "write_bytes": 90112,
+     "write_ops": 18
+    }
+   ],
+   "requests": 61788,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 10444.008491508486,
+     "per_second": 227.2848498882473,
+     "reads": 1.94005994005994,
+     "seconds": 8.808330168
+    },
+    {
+     "cpu_us": 4096.564276048713,
+     "per_second": 646.4345081942993,
+     "reads": 0.16644113667117727,
+     "seconds": 8.002357446000001
+    },
+    {
+     "cpu_us": 1863.5381853214233,
+     "per_second": 1388.858229622495,
+     "reads": 0.004729374671571204,
+     "seconds": 8.221141479
+    },
+    {
+     "cpu_us": 2441.888454011741,
+     "per_second": 949.0511805738074,
+     "reads": 0,
+     "seconds": 11.845515005
+    },
+    {
+     "cpu_us": 1020.8370122954784,
+     "per_second": 2558.6141189264467,
+     "reads": 0,
+     "seconds": 8.073902136000001
+    },
+    {
+     "cpu_us": 892.7908571428572,
+     "per_second": 2199.866829625154,
+     "reads": 0,
+     "seconds": 10.739286433999998
+    },
+    {
+     "cpu_us": 705.6460477597747,
+     "per_second": 3648.8859557272494,
+     "reads": 0,
+     "seconds": 8.06794193
+    },
+    {
+     "cpu_us": 587.2901950961564,
+     "per_second": 3949.367599338204,
+     "reads": 0,
+     "seconds": 9.097912285
+    },
+    {
+     "cpu_us": 461.28363460742446,
+     "per_second": 3356.688306527714,
+     "reads": 0,
+     "seconds": 12.953839031000003
+    },
+    {
+     "cpu_us": 467.7266112704562,
+     "per_second": 4711.572930395705,
+     "reads": 0,
+     "seconds": 10.063730457
+    },
+    {
+     "cpu_us": 437.2113388661133,
+     "per_second": 6213.624629225653,
+     "reads": 0,
+     "seconds": 8.047637729
+    },
+    {
+     "cpu_us": 418.06670883323795,
+     "per_second": 4571.724040157261,
+     "reads": 0,
+     "seconds": 11.066503480000003
+    },
+    {
+     "cpu_us": 419.7263416217101,
+     "per_second": 4902.384137881917,
+     "reads": 0,
+     "seconds": 10.057555387999997
+    },
+    {
+     "cpu_us": 414.86321482335,
+     "per_second": 5941.235045960966,
+     "reads": 0,
+     "seconds": 9.056534472000001
+    },
+    {
+     "cpu_us": 408.4807465618863,
+     "per_second": 5479.371135231606,
+     "reads": 0,
+     "seconds": 9.289387183999999
+    }
+   ],
+   "slowest_us": 12483.741,
+   "started": "2026-12-30T19:11:13Z",
+   "timeouts": 0,
+   "workload": "shortest_route",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 19338744,
+   "clients": 32,
+   "database": "neo4j",
+   "errors": 0,
+   "notes": "other programs took up to 1.0 of the timing cores",
+   "p50_us": 3137.536,
+   "p95_us": 6373.376,
+   "p99_us": 10059.776,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 1.4300494161230397,
+     "client_cores_busy": 2.430554013452349,
+     "frozen_seconds": 0,
+     "load_1min": 59.82,
+     "other_cores": 0.968704627020955,
+     "other_read_bytes": 466944,
+     "other_write_bytes": 5025792,
+     "per_second": 9365.031759665108,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 28124,
+     "seconds": 3.003086452,
+     "server_cores": 3.930674969973686,
+     "stolen_cores": 0.04328383859574035,
+     "write_bytes": 16384,
+     "write_ops": 2
+    },
+    {
+     "client_cores": 1.5495463175282718,
+     "client_cores_busy": 1.7180829275617246,
+     "frozen_seconds": 0,
+     "load_1min": 59.82,
+     "other_cores": 0.12571405898656174,
+     "other_read_bytes": 3145728,
+     "other_write_bytes": 5757952,
+     "per_second": 9389.065139888367,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 28195,
+     "seconds": 3.002961379,
+     "server_cores": 3.9351460826745726,
+     "stolen_cores": 0.05327388922672983,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 1.48289989326667,
+     "client_cores_busy": 2.041018132988771,
+     "frozen_seconds": 0,
+     "load_1min": 61.44,
+     "other_cores": 0.4912137985059273,
+     "other_read_bytes": 6623232,
+     "other_write_bytes": 1122089472,
+     "per_second": 8859.195510218187,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 26605,
+     "seconds": 3.003094352,
+     "server_cores": 3.7993372749528724,
+     "stolen_cores": 0.11986403391123382,
+     "write_bytes": 163840,
+     "write_ops": 30
+    }
+   ],
+   "requests": 82924,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 10444.008491508486,
+     "per_second": 227.2848498882473,
+     "reads": 1.94005994005994,
+     "seconds": 8.808330168
+    },
+    {
+     "cpu_us": 4096.564276048713,
+     "per_second": 646.4345081942993,
+     "reads": 0.16644113667117727,
+     "seconds": 8.002357446000001
+    },
+    {
+     "cpu_us": 1863.5381853214233,
+     "per_second": 1388.858229622495,
+     "reads": 0.004729374671571204,
+     "seconds": 8.221141479
+    },
+    {
+     "cpu_us": 2441.888454011741,
+     "per_second": 949.0511805738074,
+     "reads": 0,
+     "seconds": 11.845515005
+    },
+    {
+     "cpu_us": 1020.8370122954784,
+     "per_second": 2558.6141189264467,
+     "reads": 0,
+     "seconds": 8.073902136000001
+    },
+    {
+     "cpu_us": 892.7908571428572,
+     "per_second": 2199.866829625154,
+     "reads": 0,
+     "seconds": 10.739286433999998
+    },
+    {
+     "cpu_us": 705.6460477597747,
+     "per_second": 3648.8859557272494,
+     "reads": 0,
+     "seconds": 8.06794193
+    },
+    {
+     "cpu_us": 587.2901950961564,
+     "per_second": 3949.367599338204,
+     "reads": 0,
+     "seconds": 9.097912285
+    },
+    {
+     "cpu_us": 461.28363460742446,
+     "per_second": 3356.688306527714,
+     "reads": 0,
+     "seconds": 12.953839031000003
+    },
+    {
+     "cpu_us": 467.7266112704562,
+     "per_second": 4711.572930395705,
+     "reads": 0,
+     "seconds": 10.063730457
+    },
+    {
+     "cpu_us": 437.2113388661133,
+     "per_second": 6213.624629225653,
+     "reads": 0,
+     "seconds": 8.047637729
+    },
+    {
+     "cpu_us": 418.06670883323795,
+     "per_second": 4571.724040157261,
+     "reads": 0,
+     "seconds": 11.066503480000003
+    },
+    {
+     "cpu_us": 419.7263416217101,
+     "per_second": 4902.384137881917,
+     "reads": 0,
+     "seconds": 10.057555387999997
+    },
+    {
+     "cpu_us": 414.86321482335,
+     "per_second": 5941.235045960966,
+     "reads": 0,
+     "seconds": 9.056534472000001
+    },
+    {
+     "cpu_us": 408.4807465618863,
+     "per_second": 5479.371135231606,
+     "reads": 0,
+     "seconds": 9.289387183999999
+    }
+   ],
+   "slowest_us": 28872.06,
+   "started": "2026-12-30T19:11:24Z",
+   "timeouts": 0,
+   "workload": "shortest_route",
+   "wrong": 0
+  }
+ ],
+ "memory": {
+  "cap": 3221225472,
+  "swap_cap": "0",
+  "used": 1855660032
+ },
+ "options": [],
+ "preset": "first",
+ "server_cores": "24-27",
+ "settings": {
+  "client.allow_telemetry": "false",
+  "db.checkpoint": "PERIODIC",
+  "db.format": "block",
+  "db.logs.query.enabled": "OFF",
+  "db.query.default_language": "CYPHER_25",
+  "db.transaction.concurrent.maximum": "1000",
+  "db.tx_log.preallocate": "true",
+  "dbms.fleet_manager.enabled": "false",
+  "dbms.security.auth_enabled": "false",
+  "dbms.usage_report.enabled": "false",
+  "flush at commit": "always; Neo4j has no setting to turn it off",
+  "java options": "[-XX:+UseG1GC -XX:-OmitStackTraceInFastThrow -XX:+AlwaysPreTouch -XX:+UnlockExperimentalVMOptions -XX:+TrustFinalNonStaticFields -XX:+DisableExplicitGC -Djdk.nio.maxCachedBufferSize=1024 -Dio.netty.tryReflectionSetAccessible=true -Dio.netty.leakDetection.level=DISABLED -Djdk.tls.ephemeralDHKeySize=2048 -Djdk.tls.rejectClientInitiatedRenegotiation=true -XX:FlightRecorderOptions=stackdepth=256 -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/jdk.internal.platform=ALL-UNNAMED --enable-native-access=ALL-UNNAMED -Dorg.neo4j.shaded.lucene9.vectorization.upperJavaFeatureVersion=25 --add-modules=jdk.incubator.vector -Dlog4j2.disable.jmx=true -Dlog4j.layout.jsonTemplate.maxStringLength=32768 -XX:ActiveProcessorCount=4 --sun-misc-unsafe-memory-access=allow -Dfile.encoding=UTF-8 -Xms1024000k -Xmx1024000k]",
+  "server.bolt.advertised_address": "127.0.0.1:53687",
+  "server.bolt.enabled": "true",
+  "server.bolt.listen_address": "127.0.0.1:53687",
+  "server.default_listen_address": "127.0.0.1",
+  "server.directories.configuration": "/data/conf",
+  "server.directories.data": "/data/neo4j",
+  "server.directories.import": "/var/lib/neo4j/import",
+  "server.directories.logs": "/data/logs",
+  "server.directories.neo4j_home": "/var/lib/neo4j",
+  "server.fleet_discovery.enabled": "false",
+  "server.http.enabled": "false",
+  "server.https.enabled": "false",
+  "server.jvm.additional": "-XX:+UseG1GC\n-XX:-OmitStackTraceInFastThrow\n-XX:+AlwaysPreTouch\n-XX:+UnlockExperimentalVMOptions\n-XX:+TrustFinalNonStaticFields\n-XX:+DisableExplicitGC\n-Djdk.nio.maxCachedBufferSize=1024\n-Dio.netty.tryReflectionSetAccessible=true\n-Dio.netty.leakDetection.level=DISABLED\n-Djdk.tls.ephemeralDHKeySize=2048\n-Djdk.tls.rejectClientInitiatedRenegotiation=true\n-XX:FlightRecorderOptions=stackdepth=256\n-XX:+UnlockDiagnosticVMOptions\n-XX:+DebugNonSafepoints\n--add-opens=java.base/java.nio=ALL-UNNAMED\n--add-opens=java.base/java.io=ALL-UNNAMED\n--add-opens=java.base/sun.nio.ch=ALL-UNNAMED\n--add-opens=java.base/java.util.concurrent=ALL-UNNAMED\n--add-opens=java.base/jdk.internal.platform=ALL-UNNAMED\n--enable-native-access=ALL-UNNAMED\n-Dorg.neo4j.shaded.lucene9.vectorization.upperJavaFeatureVersion=25\n--add-modules=jdk.incubator.vector\n-Dlog4j2.disable.jmx=true\n-Dlog4j.layout.jsonTemplate.maxStringLength=32768\n-XX:ActiveProcessorCount=4",
+  "server.memory.heap.initial_size": "1000.00MiB",
+  "server.memory.heap.max_size": "1000.00MiB",
+  "server.memory.pagecache.size": "1.27GiB",
+  "server.windows_service_name": "neo4j",
+  "version": "2026.11.0 community"
+ },
+ "size": "small",
+ "started_from": "a clone",
+ "workload": "shortest_route"
+}

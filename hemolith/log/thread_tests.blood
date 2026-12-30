@@ -1,0 +1,434 @@
+/// Many callers at once, on real threads. A test that never ends means somebody waited for ever.
+namespace hemolith.log
+
+/// Whether what's flushed right now, and nothing else, has this record: in the log, or covered by a root.
+priv fn is_on_disk(r: Record) -> bool needs { Drive } {
+    let files = Drive.flushed()
+    let .Some(root) = newer(roots_in(files[2].view_of())) else { return false }
+    if r.number <= root.mark.number { return true }
+    let joiner = new_joiner(root.mark.number, true)
+    for g in [root.mark.generation, root.mark.generation + 1] {
+        let file = files[g % 2].view_of()
+        for i in 0u64..file.len / BLOCK {
+            let block = file[i * BLOCK..(i + 1) * BLOCK]
+            let ours = match read_block(block) { .Whole { header: h } => h.generation == g && join(mut joiner, h, block), _ => false }
+            if !ours { break }
+        }
+    }
+    while joiner.ready.pop_front() is .Some(got) { if got.number == r.number { return got.time == r.time && got.bytes == r.bytes } }
+    false
+}
+
+/// Waits until some caller is lined up to do the next flush.
+priv fn wait_for_a_leader(log: Log) needs { std.tasks.Tasks } {
+    while true {
+        let led = log.state.with { mut s => s.led }
+        if led { return }
+        std.tasks.sleep(std.time.millis(1)) ?? {}
+    }
+}
+
+/// Puts the test itself in line, as a caller with nothing to do.
+priv fn in_line(log: Log) -> std.sync.Shared<std.sync.Latch> { gate_of(log.state.with { mut s => line_up(mut s) }) }
+
+/// The gate a step says to wait at, or a closed one if it says anything else.
+priv fn gate_of(move step: Step) -> std.sync.Shared<std.sync.Latch> {
+    match move step { .Wait { gate, .. } => gate, .Done { .. } | .Refuse { .. } | .Write { .. } | .Grow { .. } => new_gate() }
+}
+
+/// What the callers saw between them.
+priv struct Seen { priv saved: std.sync.Atomic<u64>, priv lies: std.sync.Atomic<u64>, priv refused: std.sync.Atomic<u64> }
+
+priv fn nothing_seen() -> Seen { Seen { saved: std.sync.Atomic.new<u64>(0), lies: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<u64>(0) } }
+
+priv fn save_one(log: Log, r: Record, another: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let number = log.append(r.time, r.bytes.view_of())?
+    if another { let _ = log.append(0, "one more")? }
+    log.wait(number)?
+    number
+}
+
+priv fn switch_and_note(log: Log) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    log.finish(log.switch()?) { m => save_root(m, 0)? }?
+    log.note()?
+}
+
+priv fn switches_fine(log: Log) -> bool needs { std.sys.Fs } {
+    let went: Option<()> = try switch_and_note(log)
+    went.is_some()
+}
+
+/// Saves records one after another, and checks each one's on the disk the moment the log says so.
+priv fn caller(log: Log, who: u64, count: u64, seen: Seen) needs { std.sys.Fs, Drive } {
+    for n in 0u64..count {
+        let r = made_up(who * 1000 + n, 3, SIZES[stir(who * 77 + n) % 12])
+        // Now and then one caller has several on the go.
+        if (try save_one(log, r, stir(who + n) % 4 == 0)) is .Ok(number) {
+            let _ = seen.saved.fetch_add(1, .Relaxed)
+            if !is_on_disk(Record { number, ..r }) { let _ = seen.lies.fetch_add(1, .Relaxed) }
+        } else {
+            let _ = seen.refused.fetch_add(1, .Relaxed)
+            return
+        }
+    }
+}
+
+test "threads: saved means it's on the disk, with switches and notes going on" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(seed)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { slow: true })
+        let seen = nothing_seen()
+        let bad_switches = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for([w for w in 0u64..13]) { who =>
+            if who < 12 { caller(log, seed * 100 + who, 25, seen) } else {
+                for _ in 0u64..20 {
+                    if !switches_fine(log) { let _ = bad_switches.fetch_add(1, .Relaxed) }
+                }
+            }
+        }
+        let c = Drive.counts()
+        let _ = dbg("${seen.saved.load(.Relaxed)} saves by 12 callers in ${c.flushes} flushes")
+        assert seen.saved.load(.Relaxed) == 300 && seen.lies.load(.Relaxed) == 0 && seen.refused.load(.Relaxed) == 0
+        assert bad_switches.load(.Relaxed) == 0
+    }
+}
+
+test "threads: callers share flushes" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        scope {
+            let leader = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            // These all arrive while the first flush is running, so one more flush is enough for all of them.
+            let numbers = [log.append(0, "later") ?? 0 for _ in 0u64..8]
+            let others = fork { std.tasks.par_for(numbers) { n => log.wait(n) ?? {} } }
+            // Somebody has to be waiting before the first flush ends, or this shows nothing.
+            wait_for_a_leader(log)
+            Drive.let_go()
+            std.tasks.Task.join_ok(move leader)
+            std.tasks.Task.join_ok(move others)
+        }
+        let flushes = Drive.counts().flushes
+        assert flushes == 2
+        assert log.state.with { mut s => s.safe } == 9
+    }
+}
+
+test "threads: a flush that fails is heard by everyone" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(seed)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { slow: true, flush: 6 + seed, shows_lost: true })
+        let seen = nothing_seen()
+        std.tasks.par_for([w for w in 0u64..12]) { who => caller(log, seed * 100 + who, 1000, seen) }
+        assert seen.lies.load(.Relaxed) == 0
+        assert seen.refused.load(.Relaxed) == 12
+        assert log.why_stopped().is_some()
+    }
+}
+
+test "threads: a flush that was running when the log stopped doesn't say saved" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        // The switch has nothing to flush, so the held one is the caller's.
+        Drive.set_faults(Faults { hold: 1 })
+        let number = std.sync.Atomic.new<u64>(0)
+        let ready = std.sync.Latch.new(1)
+        let heard = ""
+        let went = ""
+        scope {
+            let leader = fork { ready.wait(); waited(log, number.load(.Acquire)) }
+            went = try { log.finish(log.switch()?) { _ =>
+                number.store(log.append(0, "x") ?? 0, .Release)
+                ready.count_down()
+                Drive.wait_for_hold()
+                fail broken("no root")
+            }?; "finished" } catch { std.sys.IoError { .. } => "no root", e => e.code() }
+            Drive.let_go()
+            heard = std.tasks.Task.join_ok(move leader)
+        }
+        assert heard == "log_stopped"
+        assert went == "no root"
+    }
+}
+
+test "threads: cancelling the next leader doesn't strand the callers behind it" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        scope {
+            let leader = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            let second = log.append(0, "second") ?? 0
+            let _ = log.append(0, "third") ?? 0
+            let next = fork { log.wait(second) ?? {} }
+            wait_for_a_leader(log)
+            // The test is the caller behind it, so it's sure to be in line before the cancel.
+            let behind = in_line(log)
+            std.tasks.Task.cancel(move next)
+            Drive.let_go()
+            wait_at(move behind)
+            std.tasks.Task.join_ok(move leader)
+        }
+        assert waited(log, 3) == "3"
+        assert Drive.counts().flushes == 2
+    }
+}
+
+priv fn is_open(g: std.sync.Shared<std.sync.Latch>) -> bool { g.with { l => l.try_wait() } }
+
+/// The test plays every caller itself here, one step at a time, so nothing depends on timing.
+test "threads: whoever is first in line is woken by this turn, and the rest by the next" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        // Big enough that nothing has to grow it, because that would wait for a turn this test is holding.
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        for n in 0u64..4 {
+            let _ = log.append(0, "first")?
+            let turn = log.state.with { mut s => begin_flush(mut s) }
+            let _ = log.append(0, "during the first turn")?
+            let leader = in_line(log)
+            let behind = in_line(log)
+            // Callers who don't have to wait don't wake anybody.
+            let _ = log.append(0, "during the first turn too") ?? 0
+            // This record is in the batch, so whoever waits for it mustn't wait for the turn after.
+            let covered = gate_of(log.state.with { mut s => wait_for(mut s, n * 4 + 1) })
+            let early = (is_open(leader), is_open(behind), is_open(covered))
+            run_turn(log, move turn)
+            let first_turn = (is_open(leader), is_open(behind), is_open(covered))
+            let safe = log.state.with { mut s => s.safe }
+            // The leader looks again, finds nobody busy, and takes everyone's records.
+            let another = log.state.with { mut s => begin_flush(mut s) }
+            let _ = log.append(0, "during the second turn") ?? 0
+            let late = in_line(log)
+            run_turn(log, move another)
+            let second_turn = (is_open(behind), is_open(late))
+            std.sync.Shared.release(move leader)
+            std.sync.Shared.release(move behind)
+            std.sync.Shared.release(move late)
+            std.sync.Shared.release(move covered)
+            assert early == (false, false, false)
+            assert first_turn == (true, false, true)
+            assert safe == n * 4 + 1
+            assert second_turn == (true, true)
+        }
+        assert waited(log, 16) == "16"
+    }
+}
+
+test "threads: a caller who needs no turn only wakes the others if nobody has one" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        let _ = log.append(0, "first")?
+        let turn = log.state.with { mut s => begin_flush(mut s) }
+        let leader = in_line(log)
+        let behind = in_line(log)
+        pass_on(log)
+        let during = is_open(behind)
+        run_turn(log, move turn)
+        pass_on(log)
+        let after = is_open(behind)
+        std.sync.Shared.release(move leader)
+        std.sync.Shared.release(move behind)
+        assert !during && after
+    }
+}
+
+test "threads: what a turn did is in the state before anyone else can have one" {
+    for fails in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            log.state.with { mut s => begin(mut s) }
+            let during = (false, false)
+            end_turn(log, if fails { .Some(broken("flush")) } else { .None }) { mut s => during = (s.busy, s.stopped) }
+            let after = log.state.with { mut s => (s.busy, s.stopped) }
+            // A switch that got in first would have its numbers overwritten. An append that got in before the stop would be lost.
+            assert during == (true, fails) && after == (false, fails)
+        }
+    }
+}
+
+/// The disk is full, so an append puts the file back as it was. Before that's done, something else stops the log.
+test "threads: an append that finds the disk full says so only if the log carries on" {
+    for stops in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            Drive.set_faults(Faults { write: 1, says_full: true, hold: 1 })
+            let heard = ""
+            scope {
+                let grower = fork { answer(try log.append(0, Vec.filled<u8>(9 * ROOM, 7).view_of())) }
+                Drive.wait_for_hold()
+                if stops { stop(log, .None) }
+                Drive.let_go()
+                heard = std.tasks.Task.join_ok(move grower)
+            }
+            assert heard == (if stops { "log_stopped" } else { "disk_full" })
+        }
+    }
+}
+
+test "threads: a note takes its turn like everyone else" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        app_adds(mut a, log, 1, false)?
+        app_waits(mut a, log, 1)?
+        let step = log.state.with { mut s => say_it(mut s) }
+        let second = answer(try log.append(0, "second"))
+        // Nobody else can start a flush until the note is written, or it might land on top of theirs.
+        let behind = gate_of(log.state.with { mut s => wait_for(mut s, 2) })
+        let early = is_open(behind)
+        let wrote = match move step { .Write { turn } => { run_turn(log, move turn); true }, .Wait { gate, .. } => { std.sync.Shared.release(move gate); false }, .Done { .. } | .Refuse { .. } | .Grow { .. } => false }
+        let late = is_open(behind)
+        std.sync.Shared.release(move behind)
+        assert wrote && !early && late
+        assert second == "2" && waited(log, 2) == "2"
+    }
+}
+
+test "threads: a stop wakes everyone in line" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { flush: 1 })
+        let _ = log.append(0, "first")?
+        let turn = log.state.with { mut s => begin_flush(mut s) }
+        let leader = in_line(log)
+        let behind = in_line(log)
+        run_turn(log, move turn)
+        let woken = (is_open(leader), is_open(behind))
+        std.sync.Shared.release(move leader)
+        std.sync.Shared.release(move behind)
+        assert woken == (true, true)
+        assert waited(log, 1) == "log_stopped"
+    }
+}
+
+test "threads: an append that's first in line and then needs no turn wakes whoever is behind it" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        for _ in 0u64..4 { app_adds(mut a, log, ROOM - PREFIX, false)? }
+        app_waits(mut a, log, 4)?
+        Drive.set_faults(Faults { hold: 1 })
+        let stranded = false
+        scope {
+            // This has to make the file bigger, and it's held there.
+            let grower = fork { log.append(0, "grows") ?? 0 }
+            Drive.wait_for_hold()
+            // This needs the bigger file too, so it's first in line.
+            let second = fork { log.append(0, "waits for room") ?? 0 }
+            wait_for_a_leader(log)
+            // This one fits in the space that's kept back, and its caller waits behind the append.
+            let _ = log.append_freeing(0, "small") ?? 0
+            let behind = in_line(log)
+            Drive.let_go()
+            let _ = std.tasks.Task.join_ok(move grower)
+            let _ = std.tasks.Task.join_ok(move second)
+            stranded = !is_open(behind)
+            std.sync.Shared.release(move behind)
+        }
+        assert !stranded
+    }
+}
+
+/// Too much is waiting, and somebody has the turn. So this append has to line up, then flush what's there before it goes in.
+test "threads: an append waits its turn when too much is pending" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, pending_limit: 2 * BLOCK, ..small() })?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        let number = ""
+        let flushes: u64 = 0
+        scope {
+            let flusher = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            let _ = log.append(0, Vec.filled<u8>(2 * BLOCK - PREFIX, 7).view_of()) ?? 0
+            let over = fork { answer(try log.append(0, "over")) }
+            wait_for_a_leader(log)
+            Drive.let_go()
+            std.tasks.Task.join_ok(move flusher)
+            number = std.tasks.Task.join_ok(move over)
+            flushes = Drive.counts().flushes
+        }
+        let (safe, pending) = log.state.with { mut s => (s.safe, s.pending.len()) }
+        assert number == "3" && flushes == 2 && safe == 2 && pending == PREFIX + 4
+    }
+}
+
+/// Two callers can wait for the same file to grow. If the first one's try fails, the second is refused without a turn.
+test "threads: a caller who's first in line and then refused wakes whoever is behind it" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        let heard = ""
+        let stranded = false
+        scope {
+            let flusher = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            let refused = fork { answer(try log.append(0, Vec.filled<u8>(5 * ROOM, 7).view_of())) }
+            wait_for_a_leader(log)
+            let behind = in_line(log)
+            // What a failed try leaves behind.
+            log.state.with { mut s => s.no_room_for = 0 }
+            Drive.let_go()
+            std.tasks.Task.join_ok(move flusher)
+            heard = std.tasks.Task.join_ok(move refused)
+            stranded = !is_open(behind)
+            std.sync.Shared.release(move behind)
+        }
+        assert heard == "disk_full"
+        assert !stranded
+    }
+}
+
+/// Some callers only append, some wait, and the file keeps running out of room or switching. Each round ends with everyone quiet,
+/// because that's when somebody who was left behind would wait for ever.
+test "threads: nobody is left behind by callers who don't wait" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(seed)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults { slow: true })
+        let bad = std.sync.Atomic.new<u64>(0)
+        for round in 0u64..60 {
+            std.tasks.par_for([w for w in 0u64..7]) { who =>
+                let r = made_up(round * 10 + who, seed, SIZES[stir(seed * 1000 + round * 10 + who) % 12])
+                let went = if who < 3 { (try only_append(log, r)).is_ok() } else if who < 6 { (try append_and_wait(log, r)).is_ok() } else { switches_fine(log) }
+                if !went { let _ = bad.fetch_add(1, .Relaxed) }
+            }
+        }
+        assert bad.load(.Relaxed) == 0
+    }
+}
+
+priv fn only_append(log: Log, r: Record) needs { std.sys.Fs } fails { Error } { let _ = log.append(r.time, r.bytes.view_of())? }
+
+priv fn append_and_wait(log: Log, r: Record) needs { std.sys.Fs } fails { Error } { let _ = save_one(log, r, false)? }

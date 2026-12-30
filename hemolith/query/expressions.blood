@@ -1,0 +1,263 @@
+namespace hemolith.query
+
+// How tightly each operator holds, loosest first. `a or b and c` is `a or (b and c)`.
+priv const OR: u8 = 1
+priv const AND: u8 = 2
+priv const NOT: u8 = 3
+priv const COMPARE: u8 = 4
+priv const ADD: u8 = 5
+priv const MULTIPLY: u8 = 6
+priv const NEGATE: u8 = 7
+priv const WHOLE: u8 = 8
+
+/// An expression that's just been read.
+@derive(Copy)
+priv struct Parsed {
+    id: ExprId,
+    /// Where it is in the text, including brackets around it.
+    span: Span,
+    /// How many levels it has.
+    depth: u64,
+    /// How tightly its outermost operator holds. Brackets make it `WHOLE`.
+    level: u8,
+}
+
+@derive(Copy)
+priv enum Infix { None, Or, And, Is, Compare(CompareOp), Math(MathOp) }
+
+@inline
+priv fn infix_of(token: Token) -> (Infix, u8) {
+    match token.kind {
+        .Word => match token.word {
+            .Or => (.Or, OR),
+            .And => (.And, AND),
+            .Is => (.Is, COMPARE),
+            _ => (.None, 0),
+        },
+        .Equal => (.Compare(.Equal), COMPARE),
+        .NotEqual => (.Compare(.NotEqual), COMPARE),
+        .Less => (.Compare(.Less), COMPARE),
+        .LessEqual => (.Compare(.LessEqual), COMPARE),
+        .Greater => (.Compare(.Greater), COMPARE),
+        .GreaterEqual => (.Compare(.GreaterEqual), COMPARE),
+        .Plus => (.Math(.Add), ADD),
+        .Minus => (.Math(.Subtract), ADD),
+        .Star => (.Math(.Multiply), MULTIPLY),
+        .Slash => (.Math(.Divide), MULTIPLY),
+        _ => (.None, 0),
+    }
+}
+
+/// Adds an expression to the request. Its parts are already there, so parts always have lower ids.
+priv fn add(mut p: Parser, move expr: Expr, span: Span, depth: u64, level: u8) -> Parsed fails { Stop } {
+    if depth > MAX_DEPTH { fail too_deep(mut p) }
+    let id = ExprId { at: p.request.exprs.len().to_u32() }
+    p.request.exprs.push(move expr)
+    p.request.spans.push(span)
+    Parsed { id, span, depth, level }
+}
+
+@inline
+priv fn joined(left: Span, right: Span) -> Span { Span { start: left.start, end: right.end } }
+
+/// Reads a whole expression.
+priv fn any_expression(mut p: Parser) -> ExprId fails { Stop } {
+    let read = expression(mut p, OR)?
+    read.id
+}
+
+/// Reads an expression, stopping before any operator that holds less tightly than `min`.
+priv fn expression(mut p: Parser, min: u8) -> Parsed fails { Stop } {
+    let left = prefix(mut p, min)?
+    while true {
+        let token = peek(p)
+        let (infix, level) = infix_of(token)
+        if level < min || level == 0 { break }
+        match infix {
+            .None => break,
+            .Or => { left = run_of(mut p, left, .Or, AND)? },
+            .And => { left = run_of(mut p, left, .And, NOT)? },
+            .Is => {
+                if left.level == COMPARE { fail chained(mut p, left) }
+                left = null_test(mut p, left)?
+            },
+            .Compare(op) => {
+                if left.level == COMPARE { fail chained(mut p, left) }
+                p.at += 1
+                let right = expression(mut p, ADD)?
+                if is_null(p, left) || is_null(p, right) { fail compared_with_null(mut p, op, token, left, right) }
+                left = add(mut p, .Compare { op, left: left.id, right: right.id }, joined(left.span, right.span), std.num.max(left.depth, right.depth) + 1, COMPARE)?
+            },
+            .Math(op) => {
+                p.at += 1
+                let right = expression(mut p, level + 1)?
+                left = add(mut p, .Math { op, left: left.id, right: right.id }, joined(left.span, right.span), std.num.max(left.depth, right.depth) + 1, level)?
+            },
+        }
+    }
+    left
+}
+
+priv fn is_null(p: Parser, side: Parsed) -> bool { p.request.exprs[side.id.at.to_u64()] is .Literal(.Null) }
+
+/// `value is null` or `value is not null`, from the `is`.
+priv fn null_test(mut p: Parser, value: Parsed) -> Parsed fails { Stop } {
+    let is = advance(mut p)
+    let negated = eat_word(mut p, .Not)
+    if !at_word(p, .Null) { fail bad_is(mut p, value, is, negated) }
+    let last = advance(mut p)
+    add(mut p, .IsNull { value: value.id, negated }, joined(value.span, span_of(last)), value.depth + 1, COMPARE)?
+}
+
+/// The rest of `left and b and c ...`, or the same with `or`, from the first `and`. However many
+/// there are, they make one list. A bracketed run at the front joins it, because `(a and b) and c`
+/// means what `a and b and c` does.
+priv fn run_of(mut p: Parser, left: Parsed, word: Word, part_level: u8) -> Parsed fails { Stop } {
+    let base = p.operands.len()
+    let depth = left.depth
+    let inner: Option<ExprList> = match p.request.exprs[left.id.at.to_u64()] {
+        .And(list) if word == .And => .Some(list),
+        .Or(list) if word == .Or => .Some(list),
+        _ => .None,
+    }
+    if inner is .Some(list) {
+        // `left` was the last thing read, so it and its list are the last ones in the request.
+        let from = list.first.to_u64()
+        for i in from..list_end(list) { p.operands.push(p.request.ids[i]) }
+        p.request.ids.truncate(from)
+        let _ = p.request.exprs.try_pop()
+        let _ = p.request.spans.try_pop()
+        depth -= 1
+    } else {
+        p.operands.push(left.id)
+    }
+    let span = left.span
+    while eat_word(mut p, word) {
+        let part = expression(mut p, part_level)?
+        p.operands.push(part.id)
+        depth = std.num.max(depth, part.depth)
+        span.end = part.span.end
+    }
+    let list = finish_list(mut p, base)
+    let whole: Expr = if word == .And { .And(list) } else { .Or(list) }
+    add(mut p, move whole, span, depth + 1, part_level - 1)?
+}
+
+/// Moves the unfinished list that starts at `base` into the request.
+priv fn finish_list(mut p: Parser, base: u64) -> ExprList {
+    let first = p.request.ids.len().to_u32()
+    for i in base..p.operands.len() { p.request.ids.push(p.operands[i]) }
+    let count = (p.operands.len() - base).to_u32()
+    p.operands.truncate(base)
+    ExprList { first, count }
+}
+
+/// Reads whatever an expression can start with: a value, a field, a call, brackets, `not` or `-`.
+priv fn prefix(mut p: Parser, min: u8) -> Parsed fails { Stop } {
+    let token = peek(p)
+    match token.kind {
+        .Word => word_expression(mut p, token, min)?,
+        .Parameter => {
+            p.at += 1
+            let text = p.source[token.start.to_u64() + 1..token.end.to_u64()].clone()
+            let span = span_of(token)
+            add(mut p, .Parameter(Name { text, span }), span, 1, WHOLE)?
+        },
+        .Integer | .Decimal | .Float => {
+            p.at += 1
+            number(mut p, token, token.start, false)?
+        },
+        .Text => {
+            p.at += 1
+            let text = unquote(p, token)
+            add(mut p, .Literal(.Text(text)), span_of(token), 1, WHOLE)?
+        },
+        .Minus => {
+            p.at += 1
+            let next = peek(p)
+            if next.kind is .Integer | .Decimal | .Float {
+                p.at += 1
+                return number(mut p, next, token.start, true)?
+            }
+            enter(mut p)?
+            let value = expression(mut p, NEGATE)?
+            leave(mut p)
+            add(mut p, .Negate(value.id), joined(span_of(token), value.span), value.depth + 1, NEGATE)?
+        },
+        .Open => bracketed(mut p)?,
+        _ => fail no_expression(mut p),
+    }
+}
+
+priv fn number(mut p: Parser, token: Token, start: u32, negative: bool) -> Parsed fails { Stop } {
+    let at = Span { start, end: token.end }
+    let literal = number_literal(mut p, token, at, negative)?
+    add(mut p, .Literal(move literal), at, 1, WHOLE)?
+}
+
+priv fn bracketed(mut p: Parser) -> Parsed fails { Stop } {
+    let open = peek(p)
+    enter(mut p)?
+    open_bracket(mut p, "")?
+    let inner = expression(mut p, OR)?
+    close_bracket(mut p, "an operator or )")?
+    leave(mut p)
+    let whole = Parsed { id: inner.id, span: Span { start: open.start, end: previous(p).end }, depth: inner.depth, level: WHOLE }
+    after_dot(mut p, whole)?
+}
+
+/// Reads the `.b` in `(a).b` and `one(...).b`. A dot follows one row, so nothing else can have one.
+priv fn after_dot(mut p: Parser, before: Parsed) -> Parsed fails { Stop } {
+    if !at_kind(p, .Dot) { return before }
+    let at = before.id.at.to_u64()
+    // `before` was the last thing read, so its path's names are the last ones in the request.
+    let found: Option<Path> = match p.request.exprs[at] {
+        .Field(path) => .Some(path),
+        .One { path, .. } => .Some(path),
+        _ => .None,
+    }
+    let .Some(path) = found else { fail bad_dot(mut p, .Some(before)) }
+    more_path(mut p, mut path)?
+    let old = std.Vec.replace(mut p.request.exprs, at, .Now) catch { NotFound => fail bad_dot(mut p, .Some(before)) }
+    p.request.exprs[at] = match move old {
+        .One { rows, .. } => .One { rows, path },
+        _ => .Field(path),
+    }
+    let whole = Parsed { span: Span { start: before.span.start, end: previous(p).end }, ..before }
+    p.request.spans[at] = whole.span
+    whole
+}
+
+/// An expression that starts with a word.
+priv fn word_expression(mut p: Parser, token: Token, min: u8) -> Parsed fails { Stop } {
+    match token.word {
+        .Not => {
+            if min > NOT { fail tight_not(mut p) }
+            p.at += 1
+            enter(mut p)?
+            let value = expression(mut p, NOT)?
+            leave(mut p)
+            return add(mut p, .Not(value.id), joined(span_of(token), value.span), value.depth + 1, NOT)?
+        },
+        .Null => return simple(mut p, .Null)?,
+        .True => return simple(mut p, .Bool(true))?,
+        .False => return simple(mut p, .Bool(false))?,
+        _ => (),
+    }
+    if is_reserved(token.word) { fail no_expression(mut p) }
+    let next = look(p, 1)
+    match next.kind {
+        .Open => return call(mut p)?,
+        .Text => return typed_literal(mut p)?,
+        _ => (),
+    }
+    let path = dotted_path(mut p, "the name of a field")?
+    if at_kind(p, .Open) { fail dotted_call(mut p, token) }
+    add(mut p, .Field(path), Span { start: token.start, end: previous(p).end }, 1, WHOLE)?
+}
+
+/// A literal that's one word.
+priv fn simple(mut p: Parser, move literal: Literal) -> Parsed fails { Stop } {
+    let token = advance(mut p)
+    add(mut p, .Literal(move literal), span_of(token), 1, WHOLE)?
+}

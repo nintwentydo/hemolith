@@ -1,0 +1,63 @@
+/// What each thread asks, with the right answers. Worked out before any clock starts, and without reading a page.
+namespace hemolith.cache_bench
+
+@derive(Copy, Eq, Show)
+enum Access { Even, Skewed }
+
+fn Access.name(a: Access) -> str { match a { .Even => "even", .Skewed => "skewed" } }
+
+@derive(Copy)
+struct Question { person: u64, sum: u64 }
+
+/// `Skewed` is Zipf with 0.99: the most popular person is asked about most, the second half as often, and so on. Popular
+/// people are spread all over the file.
+priv fn questions(access: Access, threads: u64, asks: u64) -> Vec<Vec<Question>> {
+    let near = Vec.with_capacity<u64>(PEOPLE)
+    for p in 0u64..PEOPLE {
+        let sum: u64 = 0
+        for i in 0u64..EACH { sum += friend(p, i) }
+        near.push(sum)
+    }
+    let upto = Vec.with_capacity<f64>(PEOPLE)
+    let total = 0.0
+    for r in 0u64..PEOPLE { total += 1.0 / std.f64.pow((r + 1).to_f64(), 0.99); upto.push(total) }
+    [[question(access, near, upto, mix(t * 1_000_003 + i)) for i in 0u64..asks] for t in 0u64..threads]
+}
+
+priv fn question(access: Access, near: [u64], upto: [f64], random: u64) -> Question {
+    let person = match access {
+        .Even => random % PEOPLE,
+        .Skewed => {
+            let want = (random >> 12).to_f64() / 4503599627370496.0 * upto[PEOPLE - 1]
+            let low: u64 = 0
+            let high = PEOPLE - 1
+            while low < high { let mid = (low + high) / 2; if upto[mid] < want { low = mid + 1 } else { high = mid } }
+            mix(low) % PEOPLE
+        },
+    }
+    let sum: u64 = 0
+    for i in 0u64..EACH { sum += near[friend(person, i)] }
+    Question { person, sum }
+}
+
+/// Asks for the friends of each person's friends, and returns how many answers were wrong.
+priv fn ask<P: hemolith.pages.PageReader>(r: P, root: hemolith.pages.PageRef, all: [Question]) -> u64
+    needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let near = Vec.with_capacity<u64>(64)
+    let far = Vec.with_capacity<u64>(64)
+    let wrong: u64 = 0
+    for q in all {
+        near.clear()
+        friends(r, root, q.person, mut near)?
+        let sum: u64 = 0
+        let found: u64 = 0
+        for n in near {
+            far.clear()
+            friends(r, root, n, mut far)?
+            found += far.len()
+            for x in far { sum += x }
+        }
+        if sum != q.sum || found != EACH * EACH { wrong += 1 }
+    }
+    wrong
+}

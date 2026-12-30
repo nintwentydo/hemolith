@@ -1,0 +1,90 @@
+/// What goes in the two files. Everything is a 4,096-byte block, laid out as README.md says.
+///
+/// Every block starts with our own header, so nothing a user saves is ever at the start of a block, where it could pass for one.
+namespace hemolith.log
+
+priv const BLOCK: u64 = 4096
+priv const HEADER: u64 = 64
+/// How many bytes of records fit in one block.
+priv const ROOM: u64 = BLOCK - HEADER
+/// "HMLG" when the bytes are read in order.
+priv const MAGIC: u32 = 0x474c_4d48
+priv const VERSION: u16 = 1
+
+@derive(Copy, Eq)
+priv enum Kind { Records, Note, Unknown }
+
+@derive(Copy, Eq)
+priv struct Header {
+    priv kind: Kind,
+    /// How many bytes of records it holds. A note holds none.
+    priv used: u64,
+    priv generation: u64,
+    /// The block's place in its file.
+    priv index: u64,
+    /// How many blocks of this generation the last flush had covered when this block was made.
+    priv safe_blocks: u64,
+    /// How many blocks of the generation before were flushed when this one began. 0 if opening began it.
+    priv previous_blocks: u64,
+    /// The number of the last record before this generation.
+    priv base: u64,
+    /// The newest generation whose root the caller has said is safe.
+    priv root: u64,
+}
+
+@derive(Copy)
+priv enum Block {
+    /// Torn, wiped, never written, or not one of ours.
+    NotWhole,
+    OtherVersion { version: u64 },
+    Whole { header: Header },
+}
+
+/// How many blocks it takes to hold this many bytes of records.
+priv fn blocks_for(bytes: u64) -> u64 { bytes / ROOM + (if bytes % ROOM == 0 { 0 } else { 1 }) }
+
+/// Puts records into as many blocks as they need. `first` is the header of the first one. No records at all makes a note.
+priv fn build_blocks(first: Header, records: [u8]) -> std.bytes.Bytes {
+    let count = std.num.max(blocks_for(records.len), 1)
+    let out = std.bytes.Bytes.with_capacity(count * BLOCK)
+    for i in 0u64..count {
+        let start = i * BLOCK
+        let from = i * ROOM
+        let part = records[from..std.num.min(from + ROOM, records.len)]
+        out.push_u32_le(0) // the checksum goes here
+        out.push_u32_le(MAGIC)
+        out.push_u16_le(VERSION)
+        out.push_u16_le(if records.len == 0 { 2 } else { 1 })
+        out.push_u32_le(part.len.to_u32())
+        out.push_u64_le(first.generation)
+        out.push_u64_le(first.index + i)
+        out.push_u64_le(first.safe_blocks)
+        out.push_u64_le(first.previous_blocks)
+        out.push_u64_le(first.base)
+        out.push_u64_le(first.root)
+        out.push_bytes(part)
+        out.resize(start + BLOCK, 0)
+        let sum = std.hash.crc32(out.view_range(start + 4, start + BLOCK))
+        out.put_u32_le(start, sum)
+    }
+    out
+}
+
+/// Reads the header of one whole block, with any bytes at all in it. Whether what it says fits its place is for the caller to check.
+priv fn read_block(block: [u8]) -> Block {
+    if std.bytes.load_u32_le(block, 4) != MAGIC { return .NotWhole }
+    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }
+    let version = std.bytes.load_u16_le(block, 8)
+    if version != VERSION { return .OtherVersion { version: version.to_u64() } }
+    let kind = std.bytes.load_u16_le(block, 10)
+    .Whole { header: Header {
+        kind: if kind == 1 { Kind.Records } else if kind == 2 { Kind.Note } else { Kind.Unknown },
+        used: std.bytes.load_u32_le(block, 12).to_u64(),
+        generation: std.bytes.load_u64_le(block, 16),
+        index: std.bytes.load_u64_le(block, 24),
+        safe_blocks: std.bytes.load_u64_le(block, 32),
+        previous_blocks: std.bytes.load_u64_le(block, 40),
+        base: std.bytes.load_u64_le(block, 48),
+        root: std.bytes.load_u64_le(block, 56),
+    } }
+}
