@@ -116,7 +116,7 @@ fn World.read<S: Steps + std.Shareable>(w: World, r: Reader<S>, name: u64, insid
 fn World.put<S: Steps + std.Shareable>(w: World, c: Cache<S>, name: u64, version: u64) -> Option<Ticket> {
     let ticket = match try c.put(w.ref_of(name, version), w.page(name, version)) {
         .Ok(ticket) => ticket,
-        .Err(.Full) => return .None,
+        .Err(.Full) | .Err(.Busy) => return .None,
         .Err(_) => { w.fault(.Other); return .None },
     }
     w.newest[name].store(version, .SeqCst)

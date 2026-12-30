@@ -66,6 +66,11 @@ fn Seating.count_hit(s: Seating) { s.hits.store(s.hits.load(.Relaxed).wrapping_a
 fn Seating.hits(s: Seating) -> u64 { s.hits.load(.Relaxed) }
 
 /// A place for one thread to read from. Open one for each, and close each one once.
+///
+/// **After a read fails, close the seat and open another.** `hemolith.pages.read` doesn't tell the cache that a read
+/// failed, so to the cache that read is still going. It might yet turn up with an old page, so from then on the cache
+/// won't keep any page read through this seat that has changed since the read began. Everything stays right, but those
+/// pages come from the file every time.
 pub linear struct Seat<S> { priv cache: view Cache<S>, priv n: u64 }
 
 /// Reads pages of one file through a seat. This is the `hemolith.pages.PageReader` that trees use.

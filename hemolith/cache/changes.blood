@@ -14,17 +14,18 @@ pub struct Ticket { priv page: u32, priv n: u64 }
 /// it fails, nothing has changed.
 pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) -> Ticket fails { Error } {
     if at.page == NO_PAGE { fail .NoSuchPage { page: at.page } }
+    let full = false
     let f = c.locked { mut b =>
         // Replacing an unwritten page doesn't add to them once we're done, so it may go one over until then.
         let old = c.frames.find(at.page)
         let spare: u64 = if old != NONE && b.frames[old.to_u64()].place == .Unwritten { 1 } else { 0 }
-        if b.unwritten >= b.most_unwritten + spare { NONE } else {
+        if b.unwritten >= b.most_unwritten + spare { full = true; NONE } else {
             let f = c.claim(mut b)
             if f != NONE { b.unwritten += 1 }
             f
         }
     }
-    if f == NONE { fail .Full }
+    if f == NONE { fail if full { Error.Full } else { Error.Busy } }
     c.fill(f, pack(at), page)
     c.locked { mut b =>
         b.tickets += 1

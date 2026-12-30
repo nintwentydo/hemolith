@@ -23,8 +23,10 @@ pub struct Config {
 
 @derive(Copy, Eq)
 pub enum Error {
-    /// Nothing can be dropped to make room for a new page. Save some unwritten pages and call `written`, then try again.
+    /// Too many pages aren't in the file yet. Save some of them and call `written`, then try again.
     Full,
+    /// Every page that could make room is being looked at. Saving pages won't help. Try again shortly: looks are short.
+    Busy,
     /// The last page number, 4,294,967,295, can't be used.
     NoSuchPage { page: u32 },
     /// The cache can't work in this little memory. `least` is what these seats need.
@@ -38,6 +40,7 @@ pub enum Error {
 pub fn Error.code(e: Error) -> str {
     match e {
         .Full => "cache_full",
+        .Busy => "cache_busy",
         .NoSuchPage { .. } => "no_such_page",
         .TooSmall { .. } => "cache_too_small",
         .TooManySeats { .. } => "too_many_seats",
@@ -49,6 +52,7 @@ impl Show for Error {
     fn show(e: Self, mut s: str) {
         match e {
             .Full => s.push("the cache is full of pages that aren't in the file yet"),
+            .Busy => s.push("every page that could leave the cache is being read, so try again shortly"),
             .NoSuchPage { page } => s.push("$page is too high for a page number"),
             .TooSmall { least } => s.push("the cache needs at least $least bytes"),
             .TooManySeats { most } => s.push("the cache can have at most $most seats"),

@@ -53,6 +53,38 @@ test "unwritten pages can't take every frame, and putting one again always works
     }
 }
 
+/// Looks at pages 1 to `depth`, each inside the last, and calls `inside` in the middle of them all.
+priv fn hold_open<S: Steps + std.Shareable>(r: Reader<S>, page: u32, depth: u32, inside: () -> ()) {
+    if page > depth { inside(); return }
+    let _ = r.look(at(page, 1)) { _ => hold_open(r, page + 1, depth, inside) }
+}
+
+test "when every page is being looked at, put says to try again, not to save pages" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        // Up to 8 looks have a word in the seat. The rest are pinned.
+        for frames in [2u32, 3, 8, 12] {
+            let c = Cache.new(small(frames.to_u64(), 1))?
+            defer Cache.close(move c)
+            let seat = c.open_seat()?
+            defer Seat.close(move seat)
+            let page = page_words(1, 1)?
+            for p in 1..frames + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+            let got: Option<Error> = .None
+            hold_open(seat.reader(file), 1, frames) { => got = (try c.put(at(100, 1), page.as_view())).err() }
+            assert got == .Some(Error.Busy)
+            assert Error.Busy.code() == "cache_busy" && Error.Full.code() == "cache_full"
+            assert c.stats().unwritten == 0
+            assert audit(c) == ""
+            // Nobody is looking now, so it works.
+            let _ = c.put(at(100, 1), page.as_view())?
+            assert audit(c) == ""
+        }
+    }
+}
+
 test "seats run out with an error, and come back" {
     let c = Cache.new(small(4, 2))?
     defer Cache.close(move c)
