@@ -133,6 +133,82 @@ test "a range never gives a key from outside it, even if the first page has noth
     }
 }
 
+test "the list of a long value that a write has replaced isn't used again either" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        // Enough of them that a new value's list would end up where an old one's was.
+        for i in 0u64..8 { w.put(1, name_key(i), Vec.filled<u8>(20_000, 1))? }
+        let got = Entries.new()
+        w.under(1, [], mut got)?
+        for i in 0u64..8 { assert w.delete(1, name_key(i))? }
+        for i in 0u64..4 { w.put(1, name_key(i), Vec.filled<u8>(20_000, 2))? }
+        let out: Vec<u8> = []
+        for i in 0u64..8 {
+            let .Long { value } = got.value(i) else { std.test.fail_msg("not long"); return }
+            assert (try w.load(value, mut out)) is .Err(.Damaged { .. })
+        }
+    }
+}
+
+test "entries from leaves of different kinds can go in one buffer" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Two leaves with entries all alike, but not like the other's, and one of all sorts. In every order.
+        for order in [[0u64, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let toy = Toy.new()
+            let top = Run.new()
+            let all: Vec<Pair> = []
+            for n in 0u64..3 {
+                let run = Run.new()
+                for i in 0u64..4 {
+                    let key = [n.to_u8(), i.to_u8()].to_vec()
+                    if order[n] == 1 { key.push(9) }
+                    let val = Vec.filled<u8>(if order[n] == 0 { 8 } else if order[n] == 1 { 3 } else { i * 5 }, i.to_u8())
+                    run.push(key, val, false)
+                    all.push(Pair { key, val, long: false })
+                }
+                top.push_child([n.to_u8()], toy.place(20 + n.to_u32(), page_of(run, 0, 5)))
+            }
+            toy.name_it(31, Root { at: toy.place(30, page_of(top, 1, 5)), level: 1, entries: 12 })
+            let s = OnShelf { shelf: toy.shelf, file }
+            no_problems(check_space(s, toy.space, toy.names, []))
+            let got = Entries.new()
+            under(s, find_tree(s, toy.names, 1)?, [], mut got)?
+            assert got.len() == all.len()
+            for i in 0u64..all.len() { assert got.key(i) == all[i].key.view_of() && got.value(i) is .Short { bytes } && bytes == all[i].val.view_of() }
+        }
+    }
+}
+
+test "a long value that a write has replaced can't be loaded any more" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // One page, and three with a list.
+        for len in [5000u64, 20_000] {
+            let toy = Toy.new()
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            w.put(1, [1u8], Vec.filled<u8>(len, 1))?
+            let got = Entries.new()
+            w.under(1, [], mut got)?
+            let .Long { value } = got.value(0) else { std.test.fail_msg("not long"); return }
+            let out: Vec<u8> = []
+            // The new value is as long as the old one, so nothing about its pages looks different.
+            w.put(1, [1u8], Vec.filled<u8>(len, 2))?
+            w.put(2, [1u8], Vec.filled<u8>(len, 3))?
+            assert (try w.load(value, mut out)) is .Err(.Damaged { .. })
+            assert out.len() == 0 && w.get(1, [1u8], mut out)? && out == Vec.filled<u8>(len, 2)
+            let sealed = w.seal(mut toy.space)?
+            // The pages of the old value never got a number.
+            assert sealed.pages.len() == 3 + 2 * (if len == 5000 { 1 } else { 4 })
+        }
+    }
+}
+
 test "a write can load the long values that it finds, its own and older ones" {
     provide { std.sys.MemFs } {
         let file = no_file()?

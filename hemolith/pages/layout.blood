@@ -237,7 +237,8 @@ priv fn order_inside<P: Raw>(p: P, a: u64, alen: u64, b: u64, blen: u64) -> Opti
 @inline
 priv fn could_be_ours(at: PageRef) -> bool { at.page.to_u64() >= FIRST_FREE }
 
-/// Whether what a page holds makes sense by itself. A page that isn't one of ours passes: whoever reads it finds that out.
+/// Whether what a page holds makes sense by itself. Every page has to pass this before it's written, and again when it's read
+/// from the file. A page that isn't one of ours passes: whoever reads it finds that out.
 priv fn is_whole<P: Raw>(p: P) -> bool {
     let .Some(a) = p.u64(0) else { return false }
     let kind = a & 0xFFFF_FFFF

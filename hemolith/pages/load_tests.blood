@@ -178,6 +178,8 @@ test "a load given to the wrong write doesn't lose its pages" {
             assert pages.len() > 2 && toy.space.free() == 0
             let two = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 2)
             assert (try two.adopt(1, move loaded)) == .Err(Error.OtherWritesLoad)
+            // Putting the write down doesn't lose them either.
+            two = two.put_down().pick_up(OnShelf { shelf: toy.shelf, file })
             if sealing {
                 // Nothing went wrong with the write itself, so it carries on.
                 two.put(1, [1u8], [2u8])?
@@ -193,6 +195,23 @@ test "a load given to the wrong write doesn't lose its pages" {
     }
 }
 
+test "a page that's put together wrong never leaves a load" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let l = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1).loader(100)
+        let pages: Vec<NewPage> = []
+        for i in 0u64..20 { l.add(mut toy.space, name_key(i), [1u8], mut pages)? }
+        // As if the loader had mixed up two entries.
+        let one = l.levels[0].run.items[3]
+        l.levels[0].run.items[3] = l.levels[0].run.items[4]
+        l.levels[0].run.items[4] = one
+        assert (try l.finish(mut toy.space, mut pages)) is .Err(.Damaged { what: .Contents, .. })
+        assert pages.len() == 0 && toy.space.free() == toy.space.pages() - FIRST_FREE
+    }
+}
+
 test "a load isn't lost if the tree it replaces can't be read" {
     provide { std.sys.MemFs } {
         let file = no_file()?
@@ -205,6 +224,8 @@ test "a load isn't lost if the tree it replaces can't be read" {
             let loaded = small_load(w, mut toy.space, mut pages)?
             let free = toy.space.free()
             assert (try w.adopt(1, move loaded)) == .Err(Error.Damaged { page: 12, what: .Missing })
+            // A write that has failed is still one that has failed after it's been put down.
+            w = w.put_down().pick_up(OnShelf { shelf: toy.shelf, file })
             if sealing { assert (try w.seal(mut toy.space)) is .Err(.WriteStopped) } else { w.abandon(mut toy.space) }
             assert pages.len() > 2 && toy.space.free() == free + pages.len()
         }

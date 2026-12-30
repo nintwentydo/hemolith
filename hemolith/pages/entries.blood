@@ -69,7 +69,8 @@ pub fn load<S: PageReader + std.Copy>(s: S, value: LongValue, mut out: Vec<u8>) 
 
 /// Loads a long value that came from this write, whether or not the write put it there. If it fails, `out` is left empty.
 ///
-/// Do it before the write changes anything else. After that, the value's pages may hold something new.
+/// If the write has replaced or deleted the value since, one that this write put there gives `Error.Damaged`. An older one can
+/// still be loaded.
 pub fn Write.load<S: PageReader + std.Copy>(w: Write<S>, value: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     out.clear()
     if w.stopped { fail Error.WriteStopped }

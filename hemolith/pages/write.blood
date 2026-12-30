@@ -13,8 +13,10 @@ pub struct Write<S> {
     priv s: S,
     priv number: u64,
     priv drafts: Vec<Draft>,
-    /// Drafts that aren't used any more, to use again.
+    /// Drafts of tree pages that aren't used any more, to use again.
     priv spare: Vec<u32>,
+    /// How many drafts gave their memory back, and won't be used again.
+    priv emptied: u64,
     priv replaced: Vec<Replaced>,
     /// The trees this write has touched. The first is the tree of names.
     priv trees: Vec<Open>,
@@ -66,7 +68,7 @@ pub struct NewPage { pub at: PageRef, pub words: PageWords }
 /// Starts a write from the state that `names` leads to. `number` has to be higher than any write before it.
 pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> Write<S> {
     Write {
-        s, number, drafts: [], spare: [], replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
+        s, number, drafts: [], spare: [], emptied: 0, replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
         stopped: false, made_long: false, loaded: Bits.new(), refused: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
     }
 }
@@ -159,7 +161,8 @@ priv fn let_go<S>(mut w: Write<S>, at: PageRef, born: u64) {
     let i = at.sum.to_u64()
     if i < w.drafts.len() && w.drafts[i].used {
         w.drafts[i].used = false
-        w.spare.push(at.sum)
+        // A caller may still have a long value that points here. If another one took its place, that would be loaded instead.
+        if w.drafts[i].rank < 2 { w.drafts[i].bytes = []; w.emptied += 1 } else { w.spare.push(at.sum) }
     }
 }
 
@@ -584,6 +587,9 @@ priv fn only_child<P: Raw>(p: P, level: u8) -> Option<Only> {
 
 /// Finishes the write: its pages get numbers from `space` and their checksums, and nothing about them changes after this.
 ///
+/// It checks that every page makes sense first. So a page that was already wrong, but still matched its checksum, isn't copied
+/// and given a new one. That's `Error.Damaged`, with the number of the old page.
+///
 /// If it fails, `space` is as it was, the write is gone, and so are any trees that were loaded for it. Afterwards, call
 /// `space.publish` when readers may see it, or `space.forget` if they never will.
 pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) -> Sealed needs { std.sys.Fs } fails { Error } {
@@ -634,9 +640,11 @@ priv fn finish_drafts<S>(mut w: Write<S>, mut space: Space, mut done: Vec<PageRe
         let i = order[n] & 0xFFFF_FFFF
         let bytes = std.mem.take(mut w.drafts[i].bytes)
         w.drafts[i].used = false
-        if !point_at_finished(mut bytes, w.drafts[i].rank, w.made_long, done) {
+        // A mistake has to be found here, before the page gets a checksum. When it's read again, the old one may be gone.
+        if !point_at_finished(mut bytes, w.drafts[i].rank, w.made_long, done) || !is_whole(Plain { bytes }) {
             for m in n..numbers.len() { free_page(mut space, numbers[m]) }
-            fail damaged(w.drafts[i].was)
+            let was = w.drafts[i].was
+            fail damaged(if was != 0 { was } else { numbers[n] })
         }
         let at = PageRef { page: numbers[n], sum: checksum(bytes) }
         done[i] = at
