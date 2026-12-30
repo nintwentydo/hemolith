@@ -40,6 +40,8 @@ linear struct Place {
     name: str,
     /// One if it's open, or none.
     open: Vec<std.sync.Shared<Opened>>,
+    /// The numbers of the tables it had when it was last closed, in order. `.None` if it hasn't been open since the server started.
+    known: Option<Vec<u32>>,
     health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
@@ -50,14 +52,21 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), health: .Opening, is_removed: false, is_claimed: false, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_claimed: false, next_look: 0, tries: Tries {} }
+}
+
+/// The numbers of its tables, if it's open or has been. The caller has the lock on the places.
+fn Place.tables_known(p: Place) -> Option<Vec<u32>> {
+    if p.open.len_linear() == 0 { return p.known.clone() }
+    let numbers: Vec<u32> = p.open[0].with { o => o.with_tables { t => [x.number for x in t.all] } }
+    .Some(numbers)
 }
 
 /// What a request finds under a name.
 linear enum Found {
     Open(std.sync.Shared<Opened>),
     /// It's there, but can't be used now.
-    Shut { number: u32, health: Health },
+    Shut { number: u32, health: Health, known: Option<Vec<u32>> },
     NotThere,
 }
 
@@ -71,7 +80,7 @@ fn Places.find(p: Places, name: str) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].name != name { continue }
-            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, health: all[i].health.clone() } }
+            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, health: all[i].health.clone(), known: all[i].tables_known() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere
@@ -83,7 +92,7 @@ fn Places.find_number(p: Places, number: u32) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].number != number { continue }
-            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number, health: all[i].health.clone() } }
+            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number, health: all[i].health.clone(), known: all[i].tables_known() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere

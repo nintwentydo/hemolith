@@ -129,6 +129,7 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
             return .Wait(MS)
         }
         all[i].is_claimed = true
+        all[i].known = all[i].tables_known()
         .Finish { number, open: std.mem.replace(mut all[i].open, Vec.new_linear<std.sync.Shared<Opened>>()), is_removed }
     }
 }

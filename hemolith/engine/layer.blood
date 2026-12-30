@@ -73,9 +73,9 @@ fn Engine.allowed(e: Engine, by: hemolith.access.Login, database: str) -> Option
             let_go(move o)
             .Some(found)
         },
-        // Its tables can't be read, so permissions on ones that were dropped count too. All those let a login hear is that the
-        // database can't be used.
-        .Shut { number, .. } => .Some(e.users.allowed(by, number, { _ => true })),
+        // If it hasn't been open since the server started, nobody knows its tables. Then permissions on ones that were dropped count
+        // too. All those let a login hear is that the database can't be used.
+        .Shut { number, known, .. } => .Some(e.users.allowed(by, number, { table => match known { .Some(tables) => tables.contains(table), .None => true } })),
         .NotThere => {
             // About as much work as for a database that's there but hidden, so the time says nothing. No database has number 0.
             let _ = e.users.allowed(by, 0, { _ => false })

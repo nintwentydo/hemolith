@@ -133,6 +133,31 @@ def hidden_things(program):
         check(server.alive() and not server.odd_lines(), server.odd_lines())
 
 
+def gone_offline(program):
+    """While a database's disk fails, only logins that can use it hear about it. A permission on a dropped table doesn't count."""
+    with Real(program, ("shop",), plug=True) as server:
+        server.start()
+        admin = server.client()
+        admin.ask("create table Gone (n int); create table Kept (n int)")
+        for role, table in (("old", "Gone"), ("current", "Kept")):
+            admin.manage("create_role", role=role)
+            admin.manage("grant", role=role, permissions=[{"allow": "read", "database": "shop", "table": table}])
+        zoe, eve = make_user(server, admin, "zoe", ["old"]), make_user(server, admin, "eve", ["current"])
+        admin.ask("drop table Gone")
+        query = "select count(*) as n from Kept"
+        check((refusal(zoe.ask, query), refusal(eve.ask, query)) == ("unknown_database", None), "it's already wrong while the database works")
+        server.fail_flush("/databases/1/", always=100)
+        refusal(admin.ask, "insert into Kept set n = 1")
+        heard, until = {"zoe": collections.Counter(), "eve": collections.Counter()}, time.monotonic() + 3
+        while time.monotonic() < until:
+            heard["zoe"][refusal(zoe.ask, query)] += 1
+            heard["eve"][refusal(eve.ask, query)] += 1
+        server.mend()
+        print(f"  {({who: dict(what) for who, what in heard.items()})}")
+        check(heard["eve"]["database_unavailable"] > 10, "the database never went offline, so this shows nothing")
+        check(set(heard["zoe"]) == {"unknown_database"}, "someone whose only table was dropped can tell that the database is there")
+
+
 def write_over(path, offset, length, rng):
     with open(path, "r+b") as f:
         f.seek(offset)
@@ -534,7 +559,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, odd_settings]
 
 
 def main():
