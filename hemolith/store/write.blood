@@ -295,14 +295,16 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
 
 /// If the log's file is full and can't grow, a tidy-up moves on to the other one.
 priv fn append(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
-    let first = try append_once(log, time, record, room)
+    let first = try append_once(s, log, time, record, room)
     match first {
         .Ok(n) => n,
-        .Err(e) => { if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }; append_once(log, time, record, room)? },
+        .Err(e) => { if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }; append_once(s, log, time, record, room)? },
     }
 }
 
-priv fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn append_once(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {
+    // The database may have stopped while this write was making room.
+    if s.store.is_stopped() { fail Error.Stopped }
     let got = if room == .Frees { try log.append_freeing(time, record) } else { try log.append(time, record) }
     match got { .Ok(n) => n, .Err(e) => fail log_error(e) }
 }

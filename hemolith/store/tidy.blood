@@ -82,12 +82,12 @@ fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Er
         (d.room, std.num.max(top, d.space.pages() - d.space.free() + d.promised + spare), d.no_room_for)
     }
     if want <= have { return }
-    if s.is_stopped() { fail Error.Stopped }
     let full = known_full
     let step = std.num.max(s.options.step / hemolith.pages.PAGE, 1)
     // If a whole step doesn't fit, what's needed might. After a crash, that can be what decides if the database opens again.
     for to in [have + (want - have + step - 1) / step * step, want] {
         if to >= full { continue }
+        if s.is_stopped() { fail Error.Stopped }
         let .Err(e) = (try write_zeros(s.data, have, to)) else { s.with_desk { mut d => d.room = to }; return }
         // Give back what this took, so that the log can have it. Nobody has used anything past the old end.
         let cut = try std.sys.Fs.truncate(s.data, have * hemolith.pages.PAGE)
@@ -291,7 +291,7 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
 /// session of its own. It does a tidy-up if one is due.
 ///
 /// If not, it leaves a note in the log that everything so far is safe. **Without that note, damage to the last few saves looks just
-/// like a power cut, and they'd vanish without an error.** `close` leaves one too, and so does each tidy-up.
+/// like a power cut, and they'd vanish without an error.** Each tidy-up leaves one too, and `close` tells the root instead.
 ///
 /// Once a second it also lets writes try a disk that was full again.
 ///
@@ -329,7 +329,8 @@ priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
 
 /// What the newest root still has to say about the log before anyone can hear that record `logged` is safe. That record has been flushed.
 ///
-/// - How long the log's files are, if one has grown. It never gets shorter, so this is rare.
+/// - How long the log's files are, once a save goes past the length that the root knows. Until then there's nothing in the new part to
+///   lose. They never get shorter, so this is rare.
 /// - That there's something in the file that `logged` is in. Without that, a file that had been wiped would look like a new one. So this
 ///   happens once for each tidy-up. Nothing moves on to the other file before that has been said about this one.
 priv fn news(d: Desk, logged: u64) -> Option<Known> {
@@ -369,7 +370,7 @@ fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } {
     store.with_desk { mut d => d.known = known; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
 }
 
-/// Notices if the log's file has grown. The caller has the turn. Only a write makes a file longer, and that's flushed before it goes on,
+/// Notices when a save goes in a part of the log's file that the root doesn't know about. The caller has the turn. Only a write makes a file longer, and that's flushed before it goes on,
 /// so these sizes are certain.
 fn Core.look_at_sizes(s: Core, used: u64) needs { std.sys.Fs } fails { Error } {
     let size = s.with_desk { mut d => if d.log_file == 0 { d.log_sizes.0 } else { d.log_sizes.1 } }

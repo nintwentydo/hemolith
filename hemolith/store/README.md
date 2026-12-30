@@ -48,7 +48,7 @@ A crash at any point leaves the last root and everything it needs.
 
 The data file is flushed after every 8 MB as well (`burst`), so that a tidy-up doesn't leave the disk with everything to do at once.
 
-Sometimes a save has to change what the root says about the log. It then saves the last root again, in between two of a tidy-up's flushes, before anyone hears about the save. That happens once after each tidy-up, once after opening, and whenever the log's file grows. Every other save flushes only the log.
+Sometimes a save has to change what the root says about the log. It then saves the last root again, in between two of a tidy-up's flushes, before anyone hears about the save. That happens for three saves: the first after a tidy-up, the first after opening, and the first that goes in a part that has been added to the log's file. The file grows a little ahead of time, so that last one often comes after the save that made it grow. Every other save flushes only the log.
 
 After a crash, opening makes each change in the log again in a write of its own, as it was the first time. Several in one write would be faster, but could need more room than the disk has.
 
