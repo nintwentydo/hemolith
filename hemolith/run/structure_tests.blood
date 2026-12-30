@@ -166,3 +166,33 @@ test "a request that takes too much checking is refused, not left running" {
         assert say(store, std.text.join(tables[0..200].to_vec(), ";"), Params.new(), anything).starts_with("changed 200")
     }
 }
+
+test "data is only dropped if the request says so" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, wanted) in [
+            ("alter table Person drop column size", "field_in_use"),
+            ("alter table Person drop column day", "loses_data at 31..34: This would lose what's in Person.day"),
+            ("drop table Person", "table_in_use"),
+            ("drop table Chat", "fine"),
+            ("insert into Chat set title = 'One'; drop table Chat", "loses_data at 47..51: This would lose the rows of Chat"),
+            ("insert into Chat set title = 'One'; drop table Chat with data", "fine"),
+            ("alter table Person drop column day with data", "fine"),
+        ] {
+            let said = code_for(text)?
+            if !said.starts_with(wanted) { dbg("$text: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
+test "clearing a reference can't break a rule" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Shop (name text); create table Person (shop references Shop optional on delete set null, spare boolean, check (shop is not null or spare));
+            insert into Shop set name = 'North'; insert into Shop set name = 'South'; insert into Person set shop = one(Shop where name = 'North'), spare = false; insert into Person set shop = one(Shop where name = 'South'), spare = true")?
+        defer MemoryStore.release(move store)
+        let before = saved_rows(store, ["Shop", "Person"])?
+        assert say(store, "delete from Shop where name = 'North'", Params.new(), anything).starts_with("check_failed at nowhere: This breaks a rule of Person")
+        assert saved_rows(store, ["Shop", "Person"])? == before
+        assert say(store, "delete from Shop where name = 'South'", Params.new(), anything).starts_with("changed 1")
+    }
+}

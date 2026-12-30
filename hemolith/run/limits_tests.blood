@@ -100,3 +100,20 @@ test "a request stops when its time is up" {
         }
     }
 }
+
+test "the memory limit counts every buffer of rows" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table Kid (words text, of references T inverse kids); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(100_000)))
+        assert say(store, "insert into Kid set words = $$words, of = one(T)", params, anything).starts_with("changed 1")
+        let limits = PLENTY
+        limits.memory = 4_000_000
+        // Every small table has a buffer of its own, which holds that long row.
+        for (count, wanted) in [(10u64, "changed 0 n | 1"), (100, "memory_limit")] {
+            let tests: Vec<str> = ["exists(kids where words = 'no $i')" for i in 0..count]
+            assert limited(store, "select n from T where ${std.text.join(tests, " or ")} or n = 1", limits) == wanted
+        }
+    }
+}
