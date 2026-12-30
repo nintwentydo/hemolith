@@ -446,6 +446,31 @@ def a_begin_that_gives_up_hands_its_turn_back(s):
     s.ask("End")
 
 
+@script
+def a_begin_that_waits_can_give_up(s):
+    """A has the turn, and B gives up waiting for it. Nothing of A's is lost, and B's write works later with the same ID."""
+    simple(s)
+    s.start()
+    s.begin()
+    s.insert("A", "r1", "1", None)
+    for look in (1, 2, 3):
+        for how in ("flag", "time"):
+            s.start()
+            cut(s, look, how, "Begin", structure=None, opened=None)
+            s.ask("End")
+    s.finish()
+    s.ask("End")
+    s.start()
+    s.begin()
+    s.earlier(s.key("w"), "new")
+    s.insert("A", "r2", "2", None)
+    s.finish(s.key("w"), "yes")
+    s.ask("End")
+    s.start()
+    s.expect(s.rows("A"), {"r1": ["1", None], "r2": ["2", None]}, "rows")
+    s.ask("End")
+
+
 # The wrong order
 
 @script
