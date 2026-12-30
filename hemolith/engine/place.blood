@@ -21,6 +21,18 @@ fn Tables.has(t: Tables, number: u32) -> bool {
     match t.all.get_view(i) { .Some(x) => x.number == number, .None => false }
 }
 
+/// Whether requests can use a database.
+@derive(Eq)
+enum Health {
+    Fine,
+    /// Not yet, but in a moment.
+    Opening,
+    /// Opening it failed, but whatever this says can pass, so a keeper tries again.
+    Waiting(str),
+    /// Not until something changes on the disk. This says why.
+    Broken(str),
+}
+
 /// One database on the list. Whoever has claimed it is the only one who can open it, close it or take it off, and requests can go on
 /// using it meanwhile.
 linear struct Place {
@@ -28,26 +40,26 @@ linear struct Place {
     name: str,
     /// One if it's open, or none.
     open: Vec<std.sync.Shared<Opened>>,
-    /// Why requests can't use it now, in words for whoever asks. Empty if they can.
-    trouble: str,
+    health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
     is_claimed: bool,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
-    /// How many times it has failed to open in a row.
+    /// How many times in a row it has failed to open, or has stopped soon after it opened.
     failures: u64,
+    opened_at: u64,
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), trouble: "It's being opened.", is_removed: false, is_claimed: false, next_look: 0, failures: 0 }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), health: .Opening, is_removed: false, is_claimed: false, next_look: 0, failures: 0, opened_at: 0 }
 }
 
 /// What a request finds under a name.
 linear enum Found {
     Open(std.sync.Shared<Opened>),
-    /// It's there, but can't be used now. This is its number, and why.
-    Shut { number: u32, why: str },
+    /// It's there, but can't be used now.
+    Shut { number: u32, health: Health },
     NotThere,
 }
 
@@ -61,7 +73,7 @@ fn Places.find(p: Places, name: str) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].name != name { continue }
-            if !all[i].trouble.is_empty() || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, why: all[i].trouble.clone() } }
+            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, health: all[i].health.clone() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere
@@ -73,7 +85,7 @@ fn Places.find_number(p: Places, number: u32) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].number != number { continue }
-            if !all[i].trouble.is_empty() || all[i].open.len_linear() == 0 { return .Shut { number, why: all[i].trouble.clone() } }
+            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number, health: all[i].health.clone() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere

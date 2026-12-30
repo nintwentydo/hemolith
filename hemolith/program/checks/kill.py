@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kills the server again and again while many clients write, and checks that it kept every promise it made.
 
-    python3 hemolith/program/checks/kill.py [--program HEMOLITH] [--seconds 50] [--clients 16] [--seed N]
+    python3 hemolith/program/checks/kill.py [--program HEMOLITH] [--seconds 50] [--clients 16] [--seed N] [--plug] [--fail]
 
 What has to be true after every start:
 
@@ -13,8 +13,10 @@ What has to be true after every start:
   - Each running total is the sum of its rows, which every write changes together.
 
 No field is unique, because that would hide a write that happened twice. The server is killed with SIGKILL at random moments, while
-it's starting too, and is sometimes stopped with SIGTERM instead. A kill leaves Linux holding what wasn't flushed, so this doesn't
-test a power cut. The tests in hemolith/engine do.
+it's starting too, and is sometimes stopped with SIGTERM instead.
+
+A kill leaves Linux holding what wasn't flushed. With --plug, any part of that goes too, as in a power cut. With --fail, flushes of
+one database fail now and then while everyone is writing. That database has to come back by itself, and the other mustn't notice.
 """
 
 import argparse
@@ -44,6 +46,7 @@ COUNTERS = ("red", "blue")
 SLOTS = 5
 GONE = (ConnectionError, http.client.HTTPException, Incomplete, TimeoutError, OSError)
 
+failing = set()  # the databases whose flushes are made to fail
 problems = []
 problems_lock = threading.Lock()
 
@@ -83,6 +86,7 @@ class Writer:
         self.slots = {}  # slot -> the versions it could have, with None for no row
         self.counts = collections.Counter()
         self.is_cut_off = False
+        self.waits = []  # how long the database was away each time, in seconds
 
     def body(self, query, parameters, **more):
         return json.dumps({"database": self.database, "query": query, "parameters": parameters, **more})
@@ -102,7 +106,11 @@ class Writer:
             self.is_cut_off = True
             return "maybe", None
         self.counts[error["code"]] += 1
-        if error["code"] not in ("stopping", "too_busy", "clash", "too_many_connections"):
+        if self.database in failing and (error["code"] == "database_unavailable" or error["maybe_done"]):
+            self.is_away = True
+            if error["code"] == "database_unavailable" and "Send it again" not in error["message"]:
+                problem(f"writer {self.w} was told that a passing problem is for good: {error}")
+        elif error["code"] not in ("stopping", "too_busy", "too_many_connections"):
             problem(f"writer {self.w} got {status} {error}")
         return ("maybe" if error["maybe_done"] else "no"), None
 
@@ -202,14 +210,35 @@ class Writer:
         self.slots[slot] = {after} if went == "yes" else {now} if went == "no" else {now, after}
         self.counts["note " + went] += 1
 
+    def come_back(self, client):
+        """The disk failed under this database, and the server didn't stop. Everything still has to be as it was promised."""
+        started = time.monotonic()
+        while True:
+            try:
+                self.check(client)
+                break
+            except Refused as e:
+                if self.database not in failing or e.code != "database_unavailable" or "Send it again" not in str(e) or time.monotonic() > started + 20:
+                    raise
+                time.sleep(0.005)
+        if self.is_away:
+            self.waits.append(time.monotonic() - started)
+        self.is_away = False
+        self.send_again(client)
+
     def run(self, server, ending):
         client = server.client()
-        self.is_cut_off = False
+        self.is_cut_off = self.is_away = False
         try:
-            self.check(client)
-            self.send_again(client)
+            if failing:
+                self.come_back(client)
+            else:
+                self.check(client)
+                self.send_again(client)
             # Once the server has gone, nothing more would reach it, and trying would only look like testing.
             while not ending.is_set() and not self.is_cut_off:
+                if self.is_away:
+                    self.come_back(client)
                 self.note(client) if self.random.random() < 0.3 else self.add(client)
         except GONE:
             pass
@@ -240,6 +269,27 @@ def check_totals(client, seen):
 
 def read(server, seen, ending, rng):
     """Looks at totals and at other clients' newest writes, and remembers what it was shown."""
+    while not ending.is_set() and read_until_away(server, seen, ending, rng):
+        time.sleep(0.01)
+
+
+def fail_now_and_then(server, ending, rng):
+    """Makes a flush fail, and then one more, which can strike while the database is being opened again. A third would only make
+    everyone wait for longer, because the server leaves a longer pause each time."""
+    for _ in range(2):
+        if ending.wait(rng.random() * 0.4):
+            return
+        server.fail_flush(rng.choice(("databases/1/log", "databases/1/log", "databases/1/")), lose=rng.random() < 0.5)
+        while not server.flush_failed() and not ending.wait(0.01):
+            pass
+        fails[0] += server.flush_failed()
+
+
+fails = [0]
+
+
+def read_until_away(server, seen, ending, rng):
+    """Gives back whether to go on, because a database's disk failed and it'll be back."""
     client = server.client()
     try:
         while not ending.is_set():
@@ -253,6 +303,8 @@ def read(server, seen, ending, rng):
     except GONE:
         pass
     except Refused as e:
+        if failing and e.code == "database_unavailable":
+            return True
         if e.code != "stopping":
             problem(f"a reader: {e}")
     except Exception as e:
@@ -268,14 +320,18 @@ def main():
     options.add_argument("--clients", type=int, default=16)
     options.add_argument("--seed", type=int, default=None)
     options.add_argument("--log-mb", type=int, default=1, help="how big the log gets before its pages are moved. Small means often.")
+    options.add_argument("--plug", action="store_true", help="a kill also takes what wasn't flushed")
+    options.add_argument("--fail", action="store_true", help="flushes of one database fail now and then")
     given = options.parse_args()
+    if given.fail:
+        failing.add("one")
     seed = given.seed if given.seed is not None else random.randrange(10 ** 9)
     rng = random.Random(seed)
     program = given.program or build()
     seen = Seen()
     writers = [Writer(w, seed, seen) for w in range(given.clients)]
     endings = collections.Counter()
-    with Real(program, DATABASES, log_mb=given.log_mb) as server:
+    with Real(program, DATABASES, plug=given.plug or given.fail, log_mb=given.log_mb) as server:
         server.start()
         c = server.client()
         for database in DATABASES:
@@ -289,9 +345,11 @@ def main():
             ending = threading.Event()
             threads = [threading.Thread(target=w.run, args=(server, ending)) for w in writers]
             threads += [threading.Thread(target=read, args=(server, seen, ending, random.Random(rng.random()))) for _ in range(2)]
+            if given.fail:
+                threads.append(threading.Thread(target=fail_now_and_then, args=(server, ending, random.Random(rng.random()))))
             for t in threads:
                 t.start()
-            time.sleep(rng.choice((0.2, 1.0, 3.0)) * rng.random() + 0.05)
+            time.sleep(rng.choice((0.2, 1.0, 3.0)) * rng.random() + (1.0 if given.fail else 0.05))
             if not server.alive():
                 problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
                 ending.set()
@@ -301,7 +359,7 @@ def main():
                 if code != 0 or not server.log().endswith("Stopped\n"):
                     problem(f"SIGTERM ended it with {code}: {server.log()[-300:]}")
             else:
-                server.stop(signal.SIGKILL)
+                server.pull_plug(rng) if given.plug else server.stop(signal.SIGKILL)
                 endings["killed"] += 1
             ending.set()
             for t in threads:
@@ -309,17 +367,19 @@ def main():
                 if t.is_alive():
                     problem("a client is still waiting, a minute after the server went away")
             for line in server.odd_lines():
-                problem(f"the server said: {line}")
+                if not (given.fail and (line.startswith("plug: failed a flush") or line.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")))):
+                    problem(f"the server said: {line}")
+            (server.folder / "fail").unlink(missing_ok=True)
             while rng.random() < 0.3:
                 server.begin()
                 time.sleep(rng.random() * 0.25)
-                server.stop(signal.SIGKILL)
+                server.pull_plug(rng) if given.plug else server.stop(signal.SIGKILL)
                 endings["killed while starting"] += 1
             server.start()
         # One more look at everything, with nobody writing.
         c = server.client()
         for w in writers:
-            w.is_cut_off = False
+            w.is_cut_off = w.is_away = False
             w.check(c)
             w.send_again(c)
             w.check(c)
@@ -328,6 +388,13 @@ def main():
         check_totals(c, seen)
         c.close()
         server.stop()
+    if given.plug:
+        print(f"{server.sectors_lost} sectors that weren't flushed were taken away")
+    waits = sorted(t for w in writers for t in w.waits)
+    if given.fail:
+        print(f"{fails[0]} flushes failed. Clients waited {waits[len(waits) // 2]:.2f} s for the database, or {waits[-1]:.2f} s at most." if waits else "No flush failed.")
+        if not waits:
+            problem("no client noticed a flush that failed, so this tested nothing")
     counts = sum((w.counts for w in writers), collections.Counter())
     print(f"seed {seed}: {sum(endings.values())} endings ({', '.join(f'{n} {k}' for k, n in endings.items())})")
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))

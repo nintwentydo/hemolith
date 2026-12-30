@@ -15,6 +15,7 @@ WORKSPACE = Path(__file__).resolve().parents[3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 
+import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
 __all__ = ["Client", "Incomplete", "Refused", "Real", "build", "uuid7", "WORKSPACE"]
@@ -31,7 +32,7 @@ def uuid7(ms=None):
 
 
 def build(source=WORKSPACE, into=None):
-    into = Path(into or tempfile.mkdtemp(prefix="hemolith-built-", dir=os.environ.get("CHECK_FOLDER"))) / "hemolith"
+    into = Path(into or tempfile.mkdtemp(prefix="hemolith-built-", dir=os.environ.get("CHECK_FOLDER"))) / "server"
     made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", "hemolith.program.main", "--release", "-o", str(into)],
                           cwd=source, capture_output=True, text=True, timeout=600)
     if made.returncode:
@@ -42,10 +43,12 @@ def build(source=WORKSPACE, into=None):
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
 
-    def __init__(self, program, databases=("shop",), **settings):
+    def __init__(self, program, databases=("shop",), plug=False, **settings):
         self.program, self.settings = Path(program).resolve(), settings
         self.folder = Path(tempfile.mkdtemp(prefix="hemolith-real-", dir=os.environ.get("CHECK_FOLDER")))
         self.data, self.process, self.starts = self.folder / "data", None, 0
+        # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
+        self.plug, self.sectors_lost = plug_c.build(self.folder) if plug else None, 0
         made = self.command("setup", self.data, "ann")
         self.passwords = {"ann": made.stdout.strip()}
         for name in databases:
@@ -61,9 +64,12 @@ class Real:
         """Starts the process, and doesn't wait for it."""
         self.starts += 1
         self.log_path = self.folder / f"log{self.starts}"
+        env = dict(os.environ)
+        if self.plug:
+            env.update(LD_PRELOAD=str(self.plug), PLUG_JOURNAL=str(self.folder / "journal"), PLUG_FAIL=str(self.folder / "fail"))
         with open(self.log_path, "wb") as log:
             self.process = subprocess.Popen([self.program, "serve", self.data, "port=0", *(f"{k}={v}" for k, v in self.settings.items())],
-                                            stdout=log, stderr=log)
+                                            stdout=log, stderr=log, env=env)
 
     def start(self, timeout=60):
         self.begin()
@@ -79,6 +85,21 @@ class Real:
     def stop(self, how=signal.SIGTERM, timeout=60):
         self.process.send_signal(how)
         return self.process.wait(timeout)
+
+    def pull_plug(self, rng):
+        """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone."""
+        self.stop(signal.SIGKILL)
+        if self.plug:
+            self.sectors_lost += plug_c.pull(self.folder / "journal", rng)
+
+    def fail_flush(self, path, lose=False):
+        """Makes the next flush of a file with this in its path fail, once."""
+        ready = self.folder / "fail.new"
+        ready.write_text(f"{path}\n{'lose' if lose else 'keep'}\n")
+        ready.rename(self.folder / "fail")
+
+    def flush_failed(self):
+        return not (self.folder / "fail").exists()
 
     def log(self):
         return self.log_path.read_text(errors="replace")

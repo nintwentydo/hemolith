@@ -108,7 +108,8 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
 /// The name of every database, and why it can't be used if it can't.
 pub fn Engine.databases(e: Engine) -> Vec<(str, Option<str>)> {
     let found: Vec<(str, Option<str>)> = e.places.all.with { mut all =>
-        [(all[i].name.clone(), if all[i].trouble.is_empty() { .None } else { .Some(all[i].trouble.clone()) }) for i in 0..all.len_linear() if !all[i].is_removed]
+        [(all[i].name.clone(), match all[i].health { .Fine => .None, .Opening => .Some("It's being opened."), .Waiting(why) | .Broken(why) => .Some(why.clone()) })
+            for i in 0..all.len_linear() if !all[i].is_removed]
     }
     found.sort_by { a, b => a.0.cmp(b.0) }
     found
@@ -218,7 +219,8 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
                 fail why
             }
             let p = Place.new(number, name)
-            p.trouble = ""
+            p.health = .Fine
+            p.opened_at = std.sys.Clock.now()
             p.open.push_linear(std.sync.Shared.new(move opened))
             e.places.all.with { mut all => all.push_linear(move p) }
         },

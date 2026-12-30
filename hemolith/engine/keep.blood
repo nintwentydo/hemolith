@@ -5,9 +5,12 @@ namespace hemolith.engine
 priv const MS: u64 = 1_000_000
 /// How often each database gets its upkeep.
 priv const UPKEEP_NS: u64 = 100 * MS
-/// How long to wait before each new try at opening a database that failed to open. After the last, someone has to start the server
-/// again. Each try uses up one of the few places that a new root can go, so there can't be many. The store's README says why.
+/// How long to wait before opening a database again that failed to open, or that stopped soon after it opened. If it still can't be
+/// opened after the last, someone has to start the server again. Each try uses up one of the few places that a new root can go, so
+/// there can't be many. The store's README says why.
 priv const TRY_AGAIN_NS: [u64; 3] = [1_000 * MS, 10_000 * MS, 60_000 * MS]
+/// Once a database has worked for this long, earlier trouble doesn't count any more.
+priv const CALM_NS: u64 = 60_000 * MS
 /// How long to wait for the requests that are still using a database, before looking again.
 priv const WAIT_NS: u64 = 10 * MS
 
@@ -36,7 +39,7 @@ pub fn Engine.look_after(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.
                 let kept = open.with { o => try upkeep(o) }
                 let_go(move open)
                 if kept is .Err(why) { std.sys.Stdio.eprintln("Database $number stopped: $why. It'll be opened again.") }
-                e.end_job(number, .None, if kept is .Err(_) { "Its disk failed, and it's being opened again." } else { "" })
+                e.after_upkeep(number, kept.is_ok())
             },
             .Finish { number, open, is_removed } => {
                 Vec.drain_with(move open) { move o => let_go(move o) }
@@ -92,7 +95,7 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
         if all[i].next_look > now { return .Wait(all[i].next_look - now) }
         let number = all[i].number
         let is_removed = all[i].is_removed
-        if !is_removed && all[i].trouble.is_empty() && all[i].open.len_linear() > 0 {
+        if !is_removed && all[i].health == .Fine && all[i].open.len_linear() > 0 {
             all[i].is_claimed = true
             return .Upkeep { number, open: all[i].open[0].share() }
         }
@@ -106,21 +109,39 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
     }
 }
 
-/// Gives up the claim on a place, and says how it is now. `trouble` is empty if it's working.
-fn Engine.end_job(e: Engine, number: u32, move opened: Option<Opened>, trouble: str) needs { std.sys.Clock, std.sys.Fs } {
-    let next_look = std.sys.Clock.now() + UPKEEP_NS
-    let share = Vec.new_linear<std.sync.Shared<Opened>>()
-    if move opened is .Some(o) { share.push_linear(std.sync.Shared.new(move o)) }
+/// Gives up the claim on a place after its upkeep. If its store has stopped, it's opened again: at once the first time, and after a
+/// pause if that didn't last.
+priv fn Engine.after_upkeep(e: Engine, number: u32, is_working: bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].number != number { continue }
             all[i].is_claimed = false
-            all[i].trouble = trouble.clone()
-            all[i].next_look = if all[i].is_removed || !trouble.is_empty() { 0 } else { next_look }
-            if share.len_linear() > 0 {
-                std.mem.swap(mut all[i].open, mut share)
-                all[i].failures = 0
+            if now.saturating_sub(all[i].opened_at) >= CALM_NS { all[i].failures = 0 }
+            let n = all[i].failures
+            if is_working { all[i].next_look = now + UPKEEP_NS } else {
+                all[i].health = .Opening
+                all[i].failures = n + 1
+                all[i].next_look = if n == 0 { now } else { now + TRY_AGAIN_NS[std.num.min(n, TRY_AGAIN_NS.len()) - 1] }
             }
+            if all[i].is_removed { all[i].next_look = 0 }
+        }
+    }
+}
+
+/// Gives up the claim on a place that has just been opened.
+priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let share = Vec.new_linear<std.sync.Shared<Opened>>()
+    share.push_linear(std.sync.Shared.new(move opened))
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].number != number { continue }
+            all[i].is_claimed = false
+            all[i].health = .Fine
+            all[i].opened_at = now
+            all[i].next_look = if all[i].is_removed { 0 } else { now + UPKEEP_NS }
+            std.mem.swap(mut all[i].open, mut share)
         }
     }
     // A claimed place never goes away, so there's nothing left in here.
@@ -145,21 +166,36 @@ fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock,
 fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let opened = try open_database(e.database_folder(number), number, e.options.database)
     match move opened {
-        .Ok(o) => e.end_job(number, .Some(move o), ""),
+        .Ok(o) => e.put_in_place(number, move o),
         .Err(why) => {
             std.sys.Stdio.eprintln("Database $number can't be opened: $why")
             let text = "$why"
+            let can_pass = can_pass(why)
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
                 for i in 0..all.len_linear() {
                     if all[i].number != number { continue }
                     all[i].is_claimed = false
-                    all[i].trouble = text.clone()
                     let n = all[i].failures
+                    let is_worth_it = can_pass && n < TRY_AGAIN_NS.len()
                     all[i].failures = n + 1
-                    all[i].next_look = if all[i].is_removed { 0 } else if n < TRY_AGAIN_NS.len() { now + TRY_AGAIN_NS[n] } else { std.u64.MAX }
+                    all[i].health = if is_worth_it { .Waiting(text.clone()) } else { .Broken(text.clone()) }
+                    all[i].next_look = if all[i].is_removed { 0 } else if is_worth_it { now + TRY_AGAIN_NS[n] } else { std.u64.MAX }
                 }
             }
+        },
+    }
+}
+
+/// Whether trying again could help. Damage stays damaged, and only the machine or the disk can get better by itself.
+priv fn can_pass(why: hemolith.tables.Error) -> bool {
+    match why {
+        .NoRandomness => true,
+        .OtherFormat { .. } | .Failed { .. } => false,
+        .Store { error } => match error {
+            .Disk { .. } | .DiskFull | .Stopped | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
+            .Log { error: .Stopped | .DiskFull } => true,
+            _ => false,
         },
     }
 }

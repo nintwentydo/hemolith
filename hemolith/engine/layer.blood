@@ -70,7 +70,7 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
             let_go(move o)
             done?
         },
-        .Shut { why, .. } => fail shut(why),
+        .Shut { health, .. } => match health { .Broken(why) => fail shut(why), .Waiting(why) => fail waiting(why), .Fine | .Opening => fail shut_for_now() },
         .NotThere => fail not_there(work.request.database),
     }
 }

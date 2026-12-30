@@ -158,9 +158,14 @@ priv fn place(text: [u8], span: hemolith.query.Span) -> hemolith.wire.Position {
     hemolith.wire.Position { start, end: std.num.clamp(span.end.to_u64(), start, text.len()), line, column }
 }
 
-/// The database's disk failed a moment ago, and a keeper is about to open it again.
+/// The database's disk failed a moment ago and a keeper is opening it again, or the server has just started.
 priv fn shut_for_now() -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Busy, "database_unavailable", "This database's disk failed, and the database is being opened again. This request changed nothing. Send it again in a moment.")
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "This database is being opened. This request changed nothing. Send it again in a moment.")
+}
+
+/// Its disk won't let a keeper open it, and the keeper will try again.
+priv fn waiting(why: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "This database can't be opened just now: $why. The server is going to try again. This request changed nothing. Send it again in a moment.")
 }
 
 /// The database can't be used at all until someone does something about it.
