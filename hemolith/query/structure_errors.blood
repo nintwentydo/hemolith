@@ -348,20 +348,23 @@ priv fn no_type(mut p: Parser) -> Stop {
 priv fn index_apart(mut p: Parser, word: Token) -> Stop {
     let fields: Option<str> = .None
     if index_ends(p) is .Some(end) { fields = written(p, Span { start: peek(p).start, end }) }
-    let own: str = if previous(p).start == word.start { "" } else { "${shown(p, previous(p))} " }
+    // Nothing can be called `concurrently`, so a word like that isn't a name.
+    let own: str = if previous(p).start == word.start || lower(p, previous(p)) == "concurrently" { "" } else { "${shown(p, previous(p))} " }
     let command = "create index ${own}on ${altered_table(p)} ${fields ?? "(...)"}"
     stop(mut p, .NotSupported, span_of(word), "An index is made on its own. After this command, write $command.", .None)
 }
 
-/// Where a list of plain fields for an index ends, from its bracket.
+/// Where a list of plain fields for an index ends, from its bracket. An index can't have one twice.
 @cold
 priv fn index_ends(p: Parser) -> Option<u32> {
+    let labels = labels_for(4)
     let i: u64 = 1
     while is_plain_name(look(p, i)) {
+        add_label(mut labels, token_text(p, look(p, i)))
         i += 1
         if look(p, i).word is .Asc | .Desc { i += 1 }
         let token = look(p, i)
-        if token.kind == .Close { return .Some(token.end) }
+        if token.kind == .Close { return if first_repeat(labels).is_none() { .Some(token.end) } else { .None } }
         if token.kind != .Comma { return .None }
         i += 1
     }

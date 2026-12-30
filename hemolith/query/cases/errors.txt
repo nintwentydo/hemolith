@@ -444,6 +444,12 @@ expected	create table T (a references T, b references T, from a to b ‹inverse�
 reserved_word	create table T (a references T, b references T, between a and b inverse ‹is›)	
 expected	alter table T drop between a and b ‹inverse› friends	
 expected	alter table T set ‹optional›	
+misspelt_keyword	alter table T ‹ste› inverse friends	set
+misspelt_keyword	alter table T ‹ste› a = 1	
+misspelt_keyword	alter table T set ‹invere› friends	inverse
+misspelt_keyword	alter table T drop ‹invere›	inverse
+misspelt_keyword	alter table T drop ‹invere›, drop column a	inverse
+misspelt_keyword	alter table T alter column a drop ‹invere›	inverse
 expected	alter table T set ‹inverse›	
 duplicate_name	create table T (a int, b int, from a to ‹a›)	
 duplicate_name	create table T (a int, b int, from a to b, ‹between› a and b)	
@@ -543,6 +549,9 @@ not_supported	create index on T ‹using gin› (a)
 not_supported	create table T (a int, ‹index› (a))		After this command, write create index on T (a).
 not_supported	drop index x; create table Order (a int, ‹index› by_a (a, b desc))		create index by_a on Order (a, b desc).
 not_supported	create table T (create table optional, ‹index› (a))		create index on T (a).
+not_supported	create table T (a int, ‹index› (a asc, b desc))		create index on T (a asc, b desc).
+not_supported	create table T (a int, ‹index› (a, b, a))		create index on T (...).
+not_supported	create table T (a int, ‹index› concurrently (a))		create index on T (a).
 not_supported	create table T (a int, ‹index› (lower(a)))		create index on T (...).
 not_supported	create table T (a int, ‹index› (a), b int, index (b))		create index on T (a).
 not_supported	alter table T add column ‹index› (a)		create index on T (a).
