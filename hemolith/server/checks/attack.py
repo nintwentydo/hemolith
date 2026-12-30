@@ -286,6 +286,7 @@ def one_shot_attacks(ann):
         ("health", b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", ok),
         ("health from a browser", b"GET /health HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: none\r\n\r\n", ok),
         ("health from a page", b"GET /health HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\n\r\n", "web_page"),
+        ("health with an Origin", b"GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n", "web_page"),
         ("health by another name", b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n", "unknown_host"),
         ("POST on health", b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "wrong_method"),
         ("health with a body", b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999\r\n\r\n", ok),
@@ -618,6 +619,54 @@ def gone_holds_nothing(server, ann):
                     s.close()
 
 
+def in_chunks(body, size):
+    """A body in chunks of up to this many bytes."""
+    return b"".join(b"%x\r\n%s\r\n" % (len(body[i:i + size]), body[i:i + size]) for i in range(0, len(body), size)) + b"0\r\n\r\n"
+
+
+def biggest_body_in_chunks(server, ann):
+    """With the least room for bodies that the server accepts, a body of exactly the limit still gets in, however
+    it's cut up and whatever comes right after it."""
+    for limits in ((MB, MB // 2), (MB // 2, MB)):
+        settings = {"max_body_bytes": limits[0], "max_structure_body_bytes": limits[1]}
+        refused = subprocess.run([server.program, "serve", server.folder / "users", "port=0", "max_bodies_bytes=1", *(f"{k}={v}" for k, v in settings.items())],
+                                 capture_output=True, timeout=60, text=True)
+        least = re.search(r"max_bodies_bytes is 1\. It has to be from (\d+) ", refused.stdout + refused.stderr)
+        expect(least, f"it started with no room for bodies: {refused}")
+        with Server(server.program, max_bodies_bytes=int(least[1]), **settings) as small:
+            login = basic("ann", small.passwords["ann"]).encode()
+            for path, limit in ((b"/query", limits[0]), (b"/structure", limits[1])):
+                start, end = b'{"database":"shop","query":"who","parameters":{"a":"', b'"}}'
+                body = start + b"x" * (limit - len(start) - len(end)) + end
+                shapes = {
+                    "one chunk": in_chunks(body, limit), "chunks of 4 KB": in_chunks(body, 4096),
+                    "a last part in chunks of 1 byte": in_chunks(body[:-30_000], 65536)[:-5] + in_chunks(body[-30_000:], 1),
+                    "long lines between the last chunks": in_chunks(body[:-100], 65536)[:-5] + b"".join(b"1;" + b"y" * 4000 + b"\r\n%c\r\n" % b for b in body[-100:]) + b"0\r\n\r\n",
+                }
+                for shape, sent in shapes.items():
+                    s = connect(small.port)
+                    s.sendall(post(login, sent, b"Transfer-Encoding: chunked", b"Connection: close", line=b"POST " + path + b" HTTP/1.1", length=False) + b" " * 200_000)
+                    got = b""
+                    # What came after the request can make the server close with a reset, once it has answered.
+                    while b'"complete":true}' not in got and b'"error"' not in got and (piece := s.recv(65536)):
+                        got += piece
+                    s.close()
+                    expect(got.startswith(b"HTTP/1.1 200 ") and b'"complete":true}' in got, f"{path.decode()}, {shape}: got {got[:600]!r}")
+
+
+def says_when_it_closes(server, ann):
+    """An answer says that the connection closes after it, if that's what the client asked for, and only then."""
+    for text in ("who", "rows 200", "fail after 0"):
+        for asked in (True, False):
+            s = connect(server.port, 1)
+            s.sendall(post(ann, query(text), *([b"Connection: close"] if asked else [])))
+            got, end = read_all(s)
+            s.close()
+            ((_, headers, _),) = answers_in(got)
+            expect(headers.get("connection") == ("close" if asked else None) and end == ("closed" if asked else "silent"), f"{text}, asked to close: {asked}. Got {headers}, {end}")
+            expect(("transfer-encoding" in headers) == (text == "rows 200"), f"{text} has {headers}")
+
+
 class Waiting:
     """A server that runs one request at a time, with one running and one waiting for its turn."""
 
@@ -790,6 +839,11 @@ def too_many_bodies(server, ann):
     s.sendall(half)
     got, _ = read_all(s)
     expect(b" 503 " in got and b"too_many_bodies" in got, f"got {got!r}")
+    # A client that asks first hears about it before it's told to go on.
+    s = connect(server.port)
+    s.sendall(post(ann, b"", b"Content-Length: 900000", b"Expect: 100-continue", length=False))
+    got, _ = read_all(s)
+    expect([a[0] for a in answers_in(got)] == [503] and b"too_many_bodies" in got, f"after asking first, got {got!r}")
     for h in held:
         h.close()
     time.sleep(0.3)
@@ -1297,6 +1351,8 @@ SLOW_ATTACKS = [
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
+    ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
     ("waiting for a turn ends in time", waiting_ends, {}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),

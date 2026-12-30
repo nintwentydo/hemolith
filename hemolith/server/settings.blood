@@ -33,16 +33,17 @@ pub struct Settings {
     /// Memory for reading the text of all requests together. Reading takes far more than the text itself,
     /// so each one's worst case is set aside before it runs.
     pub max_reading_bytes: u64 = 1_073_741_824
-    /// What's set aside for each byte of text. The parser was tried with 36 shapes of text, and the most
-    /// it took was 197 bytes for each byte.
+    /// What's set aside for each byte of text. The parser was tried with about 60 shapes of text. From 5,000
+    /// bytes up, the most it took was 160 bytes for each byte. Shorter ones took up to 0.8 MB in all, which
+    /// `small_reading_bytes` covers.
     pub reading_bytes_per_byte: u64 = 200
-    /// The most to set aside for one query.
+    /// The most to set aside for one query. The worst one took 21.7 MB, once the parser had its limits.
     ///
     /// **This relies on limits that the parser doesn't have yet.** It has to refuse a query that would take
-    /// more than this. Until it does, one query of 256 KiB can take 47 MB, and only 20 MiB is set aside.
-    pub query_reading_bytes: u64 = 20_971_520
-    /// The same for one structure, and it relies on the same limits.
-    pub structure_reading_bytes: u64 = 251_658_240
+    /// more than this. Until it does, one query of 256 KiB can take 47 MB, and only 24 MiB is set aside.
+    pub query_reading_bytes: u64 = 25_165_824
+    /// The same for one structure, and it relies on the same limits. The worst one took 275 MB.
+    pub structure_reading_bytes: u64 = 314_572_800
     /// A request that needs no more than this doesn't have to wait for the others. That can add up to
     /// this times `running`, on top of `max_reading_bytes`.
     pub small_reading_bytes: u64 = 1_048_576
@@ -77,7 +78,8 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
         ("max_body_bytes", s.max_body_bytes, 1, 1_073_741_824), ("max_structure_body_bytes", s.max_structure_body_bytes, 1, 1_073_741_824),
         // Every request that's within its own limit has to fit in what they share. Otherwise it would be
         // told to try again for ever.
-        ("max_bodies_bytes", s.max_bodies_bytes, body_cost(largest_body(s)), LARGEST_BYTES),
+        // In chunks, that's the body, the start of a line, and as much again as one read can bring.
+        ("max_bodies_bytes", s.max_bodies_bytes, body_cost(largest_body(s).saturating_add(2 * READ_BYTES)), LARGEST_BYTES),
         ("structures_running", s.structures_running, 1, 1_000), ("reading_bytes_per_byte", s.reading_bytes_per_byte, 1, 1_000_000),
         ("max_reading_bytes", s.max_reading_bytes, std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST_BYTES),
         ("query_reading_bytes", s.query_reading_bytes, 1, LARGEST_BYTES), ("structure_reading_bytes", s.structure_reading_bytes, 1, LARGEST_BYTES),

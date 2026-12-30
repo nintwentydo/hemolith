@@ -180,7 +180,7 @@ MISTAKES = [
     ("an answer that was never whole reads as if nothing happened", W + "error.blood",
      "Look at the data.\").with_maybe_done()", "Look at the data.\")", answers("saving slowly")),
     ("every 503 says to try again", S + "run.blood",
-     "again = r.kind is .Busy }", "again = true }", answers("failures")),
+     "again = may_send_again(r) }", "again = true }", answers("failures")),
     # Memory that requests share
     ("memory isn't given back after an error", S + "run.blood",
      "    give_back(mut room, shared)\n    match move ran {", "    if ran is .Ok(_) { give_back(mut room, shared) } else { room.reading = 0 }\n    match move ran {", attack("every way out gives memory back")),
@@ -305,6 +305,16 @@ MISTAKES = [
      "    !watch(fd, mut c, false) || is_gone(", "    is_gone(", attack("a client that has gone")),
 
     # What the client is told
+    ("the biggest body is told to try again for ever", S + "settings.blood",
+     "body_cost(largest_body(s).saturating_add(2 * READ_BYTES))", "body_cost(largest_body(s))", attack("the biggest body in chunks")),
+    ("a write that may have happened is told to try again", S + "reply.blood",
+     "{ r.kind is .Busy && !r.maybe_done }", "{ r.kind is .Busy }", answers("failures")),
+    ("a long answer doesn't say that the connection will close", S + "run.blood",
+     "length: .None, keep: s.keep }", "length: .None, keep: true }", attack("says when it closes")),
+    ("a client is told to continue before there's room", S + "connection.blood",
+     "        if !head.chunked { hold_body(mut room, head.content_length, shared)? }\n", "", attack("too many bodies")),
+    ("a web page can ask for /health", S + "head.blood",
+     "let from_page = h.origin.is_some() || ", "let from_page = !health && h.origin.is_some() || ", attack("health with an Origin")),
     ("a byte that no character has counts as cut short", W + "scan.blood",
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
     ("two bytes that no character has count as cut short", W + "scan.blood",

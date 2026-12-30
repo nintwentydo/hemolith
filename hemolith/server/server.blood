@@ -315,10 +315,17 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
         std.sys.Poll.register_fd(mut poll, watched, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
     let events: Vec<std.sys.PollEvent> = []
+    let in_a_row: u64 = 0
     while true {
         let accepted = try std.sys.Net.accept_nonblocking(listener)
         let pause = match move accepted {
-            .Ok(fd) => { hand_over(move fd, waiting, extra, shared); continue },
+            .Ok(fd) => {
+                hand_over(move fd, waiting, extra, shared)
+                in_a_row += 1
+                // However many are waiting, a signal is never far off.
+                if in_a_row % ACCEPT_IN_A_ROW == 0 && must_stop(std.sys.Signals.wait(signals, .Some(0)) ?? .None, shared) { return }
+                continue
+            },
             .Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },
         }
         // Too many files are open, or a client left before it was accepted. A new connection would wake
@@ -337,6 +344,8 @@ priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool {
     }
 }
 
+/// How many connections are accepted before it looks for a signal.
+priv const ACCEPT_IN_A_ROW: u64 = 64
 /// How long to wait after a connection couldn't be accepted.
 priv const ACCEPT_PAUSE_NS: u64 = 20_000_000
 

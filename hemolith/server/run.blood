@@ -7,6 +7,8 @@ priv struct Sending {
     priv row_limit: Option<u64>,
     /// Whether all of the answer waits until `run` returns, because an earlier reply may take its place.
     priv held: bool,
+    /// Whether the connection can take another request after this one, if all goes well.
+    priv keep: bool,
     /// Whether the headers have gone. After that, an error can only cut the answer short.
     priv begun: bool = false,
     /// Whether nothing more can be sent.
@@ -32,7 +34,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         return finish_reply(fd, mut c, may_keep, shared)
     }
     ready.work.place = room.place ?? 0
-    let s = Sending { deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some() }
+    let s = Sending { deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = run_it(fd, mut c, move ready, mut s, mut answer, shared)
     // The request itself has gone now. A small answer goes out after this, so a slow reader of one doesn't
@@ -52,7 +54,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
     let again = false
     if answer.refusal() is .Some(r) {
         outcome.code = r.code.clone()
-        if !s.begun { outcome.status = status_of(r); again = r.kind is .Busy }
+        if !s.begun { outcome.status = status_of(r); again = may_send_again(r) }
     }
     if s.cut {
         if worked { outcome.code = "saved_but_client_left" }
@@ -114,7 +116,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
     // The ending waits for `run` to return, because the work can still fail.
     if a.has_ended() { return .None }
     if a.ready_len() < (if s.begun { shared.settings.piece_bytes } else { shared.settings.first_piece_bytes }) { return .None }
-    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: true }, c.id, std.sys.Clock.wall()); s.begun = true }
+    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: s.keep }, c.id, std.sys.Clock.wall()); s.begun = true }
     http.encode_chunk(mut c.tx, a.ready())
     s.bytes += a.ready_len()
     a.clear_ready()

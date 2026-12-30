@@ -372,14 +372,14 @@ def failures(server):
         pass
     # Every status that a kind of error has, and whether nobody knows what happened.
     for query, more, status, code, maybe_done in [("old", {}, 409, "write_id_too_old", True), ("new", {}, 400, "write_id_too_new", False),
-                                                  ("moved", {}, 503, "structure_changed", False), ("rows 5", {"row_limit": 4}, 422, "too_many_rows", False)]:
+                                                  ("moved", {}, 503, "structure_changed", False), ("unsure", {}, 500, "unsure", True), ("rows 5", {"row_limit": 4}, 422, "too_many_rows", False)]:
         try:
             c.ask(query, **more)
             raise Wrong(f"{query} worked")
         except Refused as e:
             expect((e.status, e.code, e.settled, e.maybe_done) == (status, code, False, maybe_done), f"{query} got {e}, with {e.settled} and {e.maybe_done}")
-    # Trying again soon only helps with some of them.
-    for query, want in [("moved", "1"), ("open 1 early", None), ("open 1 late", None), ("full", None), ("nonsense", None)]:
+    # Trying again soon only helps with some of them, and never when nobody knows whether it happened.
+    for query, want in [("unsure", None), ("moved", "1"), ("open 1 early", None), ("open 1 late", None), ("full", None), ("nonsense", None)]:
         c.http.request("POST", "/query", json.dumps({"database": "shop", "query": query}), {"Authorization": c.login, "Content-Type": "application/json"})
         answer = c.http.getresponse()
         expect(answer.getheader("Retry-After") == want, f"{query} has Retry-After: {answer.getheader('Retry-After')}")
