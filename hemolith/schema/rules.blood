@@ -39,7 +39,7 @@ priv fn check_enums(s: Schema) fails { Error } {
     for i in 0..s.enums.len() {
         if i > 0 && s.enums[i - 1].number >= s.enums[i].number { fail impossible("enum types out of order") }
         if s.enums[i].number == 0 || s.enums[i].number >= s.next_enum { fail impossible("an enum type's number") }
-        if s.enums[i].name is .Some(own) { check_name(own)? }
+        if s.enums[i].name is .Some(own) { check_type_name(own)? }
         if s.enums[i].choices.is_empty() { fail about(.NoChoices, enum_label(s, s.enums[i]), "") }
         let seen: std.Map<str, u64> = std.Map.new()
         for j in 0..s.enums[i].choices.len() {
@@ -139,7 +139,21 @@ priv fn check_ends(t: Table, ends: Ends) fails { Error } {
     check_end(t, b)?
     if ends is .Between { .. } {
         if !same_targets(a.kind, b.kind) { fail clash(.EndsDiffer, t.name, a.name, b.name) }
+        check_no_inverse(t, ends, a)?
+        check_no_inverse(t, ends, b)?
     }
+}
+
+/// On a link that goes both ways, an inverse of one field would leave out the links saved the other
+/// way round, and the answer would look complete.
+priv fn check_no_inverse(t: Table, ends: Ends, f: Field) fails { Error } {
+    let .Some(own) = f.inverse else { return }
+    let better = ends_text(t, ends)
+    if ends is .Between { inverse: .None, .. } {
+        better.push(" inverse ")
+        better.push(own)
+    }
+    fail clash(.EndInverse, t.name, f.name, better)
 }
 
 priv fn check_end(t: Table, f: Field) fails { Error } {
@@ -150,7 +164,7 @@ priv fn check_end(t: Table, f: Field) fails { Error } {
 priv fn both_ends(ends: Ends) -> (u16, u16) {
     match ends {
         .From { start, end } => (start, end),
-        .Between { a, b } => (a, b),
+        .Between { a, b, .. } => (a, b),
     }
 }
 
@@ -195,7 +209,7 @@ priv fn check_table_rules(t: Table) fails { Error } {
 /// written. So "no two links have the same `a`" would depend on that, and give a different answer
 /// for the same links.
 priv fn check_one_end(t: Table, unique: Unique) fails { Error } {
-    let .Some(.Between { a, b }) = t.ends else { return }
+    let .Some(.Between { a, b, .. }) = t.ends else { return }
     let has_a = unique.fields.contains(a)
     if has_a == unique.fields.contains(b) { return }
     let .Some(f) = t.field(if has_a { a } else { b }) else { return }
@@ -257,17 +271,27 @@ priv fn check_inverses(s: Schema) fails { Error } {
         for j in 0..s.tables[i].fields.len() {
             let f = s.tables[i].fields[j]
             let .Some(own) = f.inverse else { continue }
-            let .Reference(targets) = f.kind else { continue }
-            check_name(own)?
-            for k in 0..targets.len() {
-                let key = "${targets[k]}.$own"
-                if names.contains_str(key) {
-                    let .Some(target) = s.table(targets[k]) else { fail impossible("a reference to no table") }
-                    fail clash(.InverseTaken, target.name, own, "${s.tables[i].name}.${f.name}")
-                }
-                names.insert(key, true)
-            }
+            claim_inverse(mut names, s, f.kind, own, "${s.tables[i].name}.${f.name}")?
         }
+        if s.tables[i].ends is .Some(.Between { a, inverse: .Some(own), .. }) {
+            // Both ends point to the same tables, so this is once for the pair.
+            let .Some(f) = s.tables[i].field(a) else { continue }
+            claim_inverse(mut names, s, f.kind, own, s.tables[i].name)?
+        }
+    }
+}
+
+/// Takes a name on every table that a reference points to.
+priv fn claim_inverse(mut names: std.Map<str, bool>, s: Schema, kind: hemolith.value.FieldType, own: str, from: str) fails { Error } {
+    let .Reference(targets) = kind else { return }
+    check_name(own)?
+    for i in 0..targets.len() {
+        let key = "${targets[i]}.$own"
+        if names.contains_str(key) {
+            let .Some(target) = s.table(targets[i]) else { fail impossible("a reference to no table") }
+            fail clash(.InverseTaken, target.name, own, from)
+        }
+        names.insert(key, true)
     }
 }
 

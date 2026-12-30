@@ -20,7 +20,7 @@ pub struct Error {
 @derive(Copy, Eq, Show)
 pub enum Error.Kind {
     // Names.
-    BadName, LongName, ReservedName,
+    BadName, LongName, ReservedName, BuiltInType,
     UnknownTable, UnknownField, UnknownType, UnknownChoice, UnknownRule, UnknownIndex,
     TableTaken, FieldTaken, InverseTaken, RuleTaken, IndexTaken, ChoiceTaken,
     // Fields.
@@ -30,7 +30,7 @@ pub enum Error.Kind {
     NoChoices, BadChoice, ChoicesAreShared,
     // Rules, indexes and ends.
     FieldTwice, NotComparable, RuleTwice, IndexTwice, BadCheck,
-    SameEnds, EndNotReference, EndOptional, EndsDiffer, OneEndUnique,
+    SameEnds, EndNotReference, EndOptional, EndsDiffer, OneEndUnique, EndInverse, NotBothWays,
     // Things in the way.
     TableInUse, TypeInUse, FieldInUse, ChoiceInUse, ChoiceInCheck,
     NumbersRanOut, SlotsRanOut,
@@ -46,6 +46,7 @@ pub fn Error.code(e: Error) -> str {
         .BadName => "bad_name",
         .LongName => "long_name",
         .ReservedName => "reserved_name",
+        .BuiltInType => "built_in_type",
         .UnknownTable => "unknown_table",
         .UnknownField => "unknown_field",
         .UnknownType => "unknown_type",
@@ -82,6 +83,8 @@ pub fn Error.code(e: Error) -> str {
         .EndOptional => "end_optional",
         .EndsDiffer => "ends_differ",
         .OneEndUnique => "one_end_unique",
+        .EndInverse => "end_inverse",
+        .NotBothWays => "not_both_ways",
         .TableInUse => "table_in_use",
         .TypeInUse => "type_in_use",
         .FieldInUse => "field_in_use",
@@ -101,6 +104,7 @@ pub fn Error.message(e: Error) -> str {
         .BadName => "A name is letters, digits and _, and doesn't start with a digit. \"$name\" isn't.",
         .LongName => "A name can have at most $MAX_NAME_BYTES characters, and \"$name\" is longer.",
         .ReservedName => "The query language uses the word $name, so nothing can be called that.",
+        .BuiltInType => "$name is a built-in type, so an enum type can't be called that.",
         .UnknownTable => "There's no table called $name.",
         .UnknownField => "$owner has no field called $name.",
         .UnknownType => "There's no enum type called $name. If the same request creates it, create it first.",
@@ -137,6 +141,8 @@ pub fn Error.message(e: Error) -> str {
         .EndOptional => "$owner.$name can't be an end, because it's optional.",
         .EndsDiffer => "A link between $name and $other goes both ways, so both have to point to the same tables.",
         .OneEndUnique => "$owner goes both ways, so $name could be at either end. A unique rule on $owner needs both ends or neither.",
+        .EndInverse => "$owner goes both ways, so an inverse of $name would miss the links saved the other way round. Name the pair instead: $other.",
+        .NotBothWays => "$owner doesn't go both ways, so it has no pair to name. An inverse goes on a reference field.",
         .TableInUse => "$name can't be dropped, because $other points to it.",
         .TypeInUse => "$name can't be dropped, because $other uses it.",
         .FieldInUse => "$owner.$name is still used by $other. Drop that first. One request can do both.",

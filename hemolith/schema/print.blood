@@ -308,5 +308,9 @@ priv fn ends_text(t: Table, ends: Ends) -> str {
     put_field_name(mut out, t, first)
     out.push(if ends is .Between { .. } { " and " } else { " to " })
     put_field_name(mut out, t, second)
+    if ends is .Between { inverse: .Some(own), .. } {
+        out.push(" inverse ")
+        out.push(own)
+    }
     out
 }

@@ -16,13 +16,15 @@ pub enum Change {
     /// `.None` takes the default away.
     SetDefault { table: str, field: str, default: Option<NewDefault> },
     SetOnDelete { table: str, field: str, rule: OnDelete },
-    /// `.None` takes the inverse name away.
+    /// `.None` takes the inverse name away. For a link that goes both ways, see `SetPairInverse`.
     SetInverse { table: str, field: str, inverse: Option<str> },
     AddUnique { table: str, unique: NewUnique },
     AddCheck { table: str, check: Check },
     DropRule { table: str, rule: RuleName },
     /// `.None` makes it an ordinary table again.
     SetEnds { table: str, ends: Option<NewEnds> },
+    /// Only for a link that goes both ways. `.None` takes the inverse name away.
+    SetPairInverse { table: str, inverse: Option<str> },
     /// `.None` means messages show a row's ID.
     SetNamedBy { table: str, field: Option<str> },
     CreateIndex { table: str, index: NewIndex },
@@ -90,7 +92,7 @@ pub struct NewIndexField { pub name: str, pub descending: bool = false }
 
 pub enum NewEnds {
     From { start: str, end: str },
-    Between { a: str, b: str },
+    Between { a: str, b: str, inverse: Option<str> = .None },
 }
 
 /// Which rule. No table has the same rule twice, so a rule without a name is known by what it says.
