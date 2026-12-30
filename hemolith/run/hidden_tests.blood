@@ -290,3 +290,53 @@ test "the random requests hear every kind of refusal" {
     assert heard.fine > 500 && heard.unknown > 500 && heard.refused > 500 && heard.missing > 20
     assert heard.blocked > 20 && heard.clash > 10 && heard.not_read < heard.fine + heard.unknown + heard.refused + heard.other
 }
+
+/// Every refusal from the storage that carries a table, a field or a row's ID, and what each login hears.
+/// The first can read everything. The second can change and delete people, but not read them, can read
+/// shops, and can't see Payroll or Knows at all.
+test "a refusal from the storage says no more than the login can see" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("${seen_part(", badge references Payroll optional, thing references Shop | Payroll optional")}$PAYROLL")?
+        defer MemoryStore.release(move store)
+        let s = store.schema()
+        let (shop, person, payroll) = (number_of_table(s, "Shop"), number_of_table(s, "Person"), number_of_table(s, "Payroll"))
+        let (badge, thing) = (person_slot(s, "badge"), person_slot(s, "thing"))
+        let code_index: u32 = if s.table_named("Person") is .Some(t) { t.uniques[0].number } else { 0 }
+        let (one, two) = (uid(1), uid(2))
+        let blockers: Vec<Blocker> = [Blocker { table: person, slot: person_slot(s, "shop"), count: 2, first: [one] }, Blocker { table: payroll, slot: 0, count: 7, first: [two] }]
+        for (error, all, some) in [
+            (ChangeError.IdTaken { table: person, id: one }, "Person has already used the ID $one.", "Person has already used the ID $one."),
+            (.UniqueClash { table: person, index: code_index, ids: (one, two) }, "Two rows of Person have the same code, which has to be unique: $one and $two.", "Two rows of Person have the same code, which has to be unique."),
+            (missing_target(person, badge, payroll), "Person.badge points at a Payroll that isn't there.", "Person.badge points at a row that isn't there."),
+            (missing_target(person, thing, payroll), "Person.thing points at a Payroll that isn't there.", "Person.thing points at a row that isn't there."),
+            (missing_target(person, thing, shop), "Person.thing points at a Shop that isn't there.", "Person.thing points at a Shop that isn't there."),
+            (.KeyTooLong { table: person, index: code_index, id: one }, "What's in code of a Person is too long to index.", "What's in code of a Person is too long to index."),
+            (.DeleteBlocked(move blockers), "2 in Person, through shop and 7 in Payroll, through person", "Rows still point at what this deletes: some that this login can't see."),
+        ] {
+            assert hear_failure(store, error, anything).contains(all)
+            let heard = hear_failure(store, error, { need => if need.table == person { !(need.action is .Read) } else { need.table == shop && need.action is .Read } })
+            if !heard.contains(some) { dbg("$heard, and not: $some") }
+            assert heard.contains(some) && !heard.contains("Payroll") && !heard.contains("$two")
+        }
+    }
+}
+
+priv fn person_slot(s: hemolith.schema.Schema, name: str) -> u16 {
+    let .Some(t) = s.table_named("Person") else { return 0 }
+    if t.field_named(name) is .Some(f) { f.slot } else { 0 }
+}
+
+priv fn missing_target(table: u32, slot: u16, target: u32) -> ChangeError {
+    ChangeError.MissingRow { table, slot, id: uid(1), target: hemolith.value.RowRef { table: target, id: uid(2) } }
+}
+
+/// What a login hears when the storage refuses its change with a certain error.
+priv fn hear_failure(store: MemoryStore, error: ChangeError, may: Need -> bool) -> str needs { std.sys.Clock, std.sys.Random } {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    fail_change(watch, .Finish, 1, error)
+    match (try send_watched(store, watch, "insert into Person set name = 'Zoe'; delete from Person where true", PLENTY, may)) {
+        .Ok(_) => "fine",
+        .Err(e) => error_text(e),
+    }
+}

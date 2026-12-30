@@ -2,7 +2,7 @@
 namespace hemolith.run
 
 priv const TWO_TABLES: str = "
-    create table Person (name text unique, size int check (size > 0) optional, day date optional, at timestamp optional, extra json optional);
+    create table Person (name text unique, size int check (size > 0) optional, rate decimal(1) optional, day date optional, at timestamp optional, extra json optional);
     create table Friend (a references Person, b references Person, between a and b inverse friends);
     create table Follow (who references Person, whom references Person, from who to whom);
     create table Chat (title text, named by title);
@@ -104,5 +104,43 @@ test "half of a two-part character is refused in JSON, wherever it's written" {
             if !said.starts_with("bad_") { dbg("$text: $said") }
             assert said.starts_with("bad_")
         }
+    }
+}
+
+/// What the owner hears, and what someone hears who can change the structure but can't read a row.
+priv fn both_hear(text: str) -> (str, str) needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
+    let store = store_with("$TWO_TABLES; insert into Person set name = 'Bo', size = 1, rate = 1.5")?
+    defer MemoryStore.release(move store)
+    let before = hemolith.schema.save(store.schema())?
+    let owner = say(store, text, Params.new(), anything)
+    let other = say(store, text, Params.new(), { need => need.action is .Structure })
+    assert hemolith.schema.save(store.schema())? == before
+    (owner, other)
+}
+
+test "changing the structure doesn't give away a row's ID to someone who can't read it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (owner, other) = both_hear("alter table Person alter column rate type int")?
+        assert owner.starts_with("does_not_fit at 32..36: This doesn't suit what's already saved: a value in the row with the ID ")
+        assert other == "does_not_fit at 32..36: This doesn't suit what's already saved: a value in a row that this login can't read doesn't fit. []"
+
+        let (owner2, other2) = both_hear("alter table Person add unique (size)")?
+        assert owner2.starts_with("unique_clash at nowhere: Two rows of Person have the same size, which has to be unique: ")
+        assert other2 == "unique_clash at nowhere: Two rows of Person have the same size, which has to be unique. []"
+    }
+}
+
+test "a rule that can't be worked out is named, with no place in the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, big int default 1, check (10 / n > 1)); insert into T set n = 5")?
+        defer MemoryStore.release(move store)
+        let why = "There's no telling whether a row suits a rule of T, which is check"
+        for (text, said) in [
+            ("insert into T set n = 0", "divide_by_zero at nowhere: $why (10 / n > 1). This divides by zero. []"),
+            ("update T set n = 0 where true", "divide_by_zero at nowhere: $why (10 / n > 1). This divides by zero. []"),
+            ("alter table T add check (10 / (n - 5) > 1)", "divide_by_zero at nowhere: $why (10 / (n - 5) > 1). This divides by zero. []"),
+            ("alter table T add check (n > 7)", "check_failed at nowhere: This breaks a rule of T, which is check (n > 7). []"),
+            ("alter table T add check (big / 0 > 7)", "divide_by_zero at nowhere: $why (big / 0 > 7). This divides by zero. []"),
+        ] { assert say(store, text.clone(), Params.new(), anything) == said }
     }
 }

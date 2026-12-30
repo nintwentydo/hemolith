@@ -134,6 +134,9 @@ pub service Changes {
     ///
     /// If the write has a key, `reply` is saved **in the same step** as the changes, so a power cut can't
     /// keep one and lose the other. It's at most [[MAX_REPLY_BYTES]].
+    ///
+    /// Once the record has been handed over to be saved, only two things can come back: it worked, or
+    /// `MaybeSaved`. It waits as long as that takes. No time limit counts by then.
     fn finish(reply: Option<SavedReply>) fails { ChangeError }
 
     /// Saves the reply to a write that was refused, and nothing else. Call it after [[Changes.undo]]. It's
@@ -145,6 +148,8 @@ pub service Changes {
     /// - `New`: this refusal was kept. Send it.
     /// - `Same`: another copy got there first. Send its reply, and not this one.
     /// - `Different` and `Expired`: as for [[Changes.earlier]]. Nothing was kept.
+    ///
+    /// It fails with `Failed` and `MaybeSaved` as [[Changes.finish]] does.
     fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError }
 
     /// Forgets everything since [[Changes.begin]]. It's fine to call it twice.
@@ -241,8 +246,13 @@ pub enum ChangeError {
     NotEmpty { step: u64 },
     /// A saved row doesn't fit step `step` of a structure change.
     DoesNotFit { step: u64, slot: Option<u16>, id: std.Uuid },
-    /// The layer couldn't read, write or save. It may also refuse every change, with its own code.
+    /// The layer couldn't read, or couldn't get as far as saving. It may also refuse every change, with
+    /// its own code. **Nothing was saved, and nothing will be.**
     Failed(ReadError),
+    /// The record of the request had already been handed over to be saved, and then something failed.
+    /// Nobody knows whether it will be there after a restart. The layer has ended the request, so neither
+    /// `undo` nor `settle` comes after this. Only `finish`, `keep_refusal` and `settle` give it.
+    MaybeSaved(ReadError),
 }
 
 @derive(Eq, Show)
