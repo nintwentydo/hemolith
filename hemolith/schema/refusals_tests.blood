@@ -116,8 +116,24 @@ test "an enum type can't have a built-in type's name" {
         // Nothing else reads as a type, so tables and fields can still have these names.
         assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
-    for word in ["texts", "integer", "Status2", "optional"] {
+    for word in ["texts", "Status2", "concurrently"] {
         assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "allowed"
+    }
+}
+
+test "a type or an index can't have a name the query language reads as something else" {
+    // Its printed structure couldn't be loaded.
+    for word in ["integer", "uuid", "optional", "by", "key", "String"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "reserved_name 0: The query language reads $word as something else there, so an enum type can't be called that."
+        assert refusal([.RenameType { name: "Status", to: word.clone() }])?.starts_with("reserved_name 0")
+        // Tables, fields and indexes still can.
+        let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: word.clone() }] }
+        assert refusal([table(word, [field(word, .Int)]), .CreateIndex { table: word.clone(), index }])? == "allowed"
+    }
+    for word in ["concurrently", "Concurrently"] {
+        let index = NewIndex { name: .Some(word.clone()), fields: [NewIndexField { name: "number" }] }
+        assert refusal([.CreateIndex { table: "Shipment", index }])? == "reserved_name all: The query language reads $word as something else there, so an index can't be called that."
+        assert refusal([table(word, [field(word, .Int)])])? == "allowed"
     }
 }
 

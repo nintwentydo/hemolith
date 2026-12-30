@@ -212,7 +212,8 @@ priv fn value_type(mut p: Parser) -> ValueType fails { Stop } {
     found
 }
 
-/// Whether this can be the name of a type somebody makes. See [[is_type_word]].
+/// Whether this can be the name of a type somebody makes. See [[is_type_word]]. The schema package
+/// refuses the same names.
 priv fn can_name_type(p: Parser, token: Token) -> bool {
     !is_type_word(token.word) && !is_other_type(token_text(p, token))
 }
