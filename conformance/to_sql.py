@@ -137,7 +137,7 @@ class Translator:
             return self.float(value)
         if isinstance(value, str):
             return Sql(self.text(value), "text", raw=value, soft=soft)
-        return Sql(self.text(json.dumps(value)) + self.pick("", "::json"), "json")
+        return Sql(self.text(json.dumps(value)) + self.pick("", "::json"), "json", raw=value, soft=soft)
 
     def float(self, value):
         value += 0.0
@@ -166,6 +166,8 @@ class Translator:
                 return self.number(a.raw)
         if a.soft == "uuid" and b.kind == "row":
             return self.typed_text(a.raw, b)
+        if a.kind == "json" and a.soft == "param" and b.kind in ("row", "id", "table_and_id"):
+            return Sql(self.text(a.raw["id"].lower()), "row" if b.kind == "row" else "id", tables=(a.raw["table"],))
         if b.kind == "float" and a.kind in ("int", "decimal") and a.soft == "number":
             if a.raw is None:
                 return replace(a, code=self.pick(f"cast({a.code} as real)", f"({a.code})::float8"), kind="float")
@@ -274,6 +276,8 @@ class Translator:
     def dot(self, base, name):
         if base.kind == "route":
             return self.route_field(base, name)
+        if base.kind == "row" and len(base.tables) > 1 and name == "id":
+            return replace(base, kind="table_and_id")
         if base.kind != "row" or len(base.tables) != 1:
             raise Disagree(f"The reference let a dot follow {base.kind}.")
         table = self.tables[base.tables[0]]
@@ -440,12 +444,14 @@ class Translator:
         a, b = self.become(a, b), self.become(b, a)
         if "null" in (a.kind, b.kind):
             return Sql(self.pick("null", "null::boolean"), "boolean")
-        if a.kind != b.kind and {a.kind, b.kind} != {"int", "decimal"}:
+        if a.kind != b.kind and {a.kind, b.kind} not in ({"int", "decimal"}, {"id", "table_and_id"}):
             raise Disagree(f"The reference compared {a.kind} with {b.kind}.")
         self.exact_only(a)
         self.exact_only(b)
         sign = "<>" if tree.sign == "!=" else tree.sign
-        if a.kind == "row":
+        if a.kind == "row" or "table_and_id" in (a.kind, b.kind):
+            if tree.sign not in ("=", "!="):
+                raise Disagree("The reference put rows from several tables in order.")
             return Sql(f"({self.row_code(a, b)} {sign} {self.row_code(b, a)})", "boolean")
         if tree.sign in ("=", "!="):
             return Sql(f"({a.code} {sign} {b.code})", "boolean")

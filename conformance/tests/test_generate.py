@@ -284,6 +284,22 @@ class Making(unittest.TestCase):
                 with mock.patch.object(t, helper, wrong), self.assertRaisesRegex(Different, "read as something else"):
                     read_back(made)
 
+    def test_an_id_with_its_table_turns_up_everywhere_it_can_go(self):
+        found, checks = Counter(), Checks(None)
+        for c in self.cases:
+            asked = checks.ask(c)
+            if asked.answer:
+                kinds = [str(kind) for kind in asked.answer.types]
+                found["a column"] += "table_and_id" in kinds
+                found["in a list"] += any(kind.startswith("list(") and "table_and_id" in kind for kind in kinds)
+            both = {name for name, value in c.params.items() if isinstance(value, dict) and set(value) == {"table", "id"}}
+            for s in c.request:
+                found["set"] += asked.code is None and any(isinstance(x, t.Param) and x.name in both for _, _, x in getattr(s, "sets", ()))
+                found["compared"] += asked.code is None and any(isinstance(x, t.Compare) and any(
+                    isinstance(side, t.Param) and side.name in both for side in (x.left, x.right)) for x in generate.nodes(s))
+        for what in ["a column", "in a list", "set", "compared"]:
+            self.assertGreater(found[what], 0, what)
+
     def test_a_longer_condition_that_starts_with_a_key_turns_up(self):
         def longer(s):
             keys = [write(k) for k in getattr(s, "group", ()) if not isinstance(k, (t.Name, t.Dot))]

@@ -303,3 +303,40 @@ delete one from Shipment where number = 1
 - t20
 ~ i10 {"shipment": "@s2"}
 ~ i11 {"shipment": "@s2"}
+
+=== Reading through a reference to a row that's gone
+why: Comment 1 is on post p1, by both of its references. Once p1 is deleted there's no row left to read, for its ID or anything else. The references are still there, so the last request can find them and clear them, and then nothing blocks the delete.
+reading: row-gone, blocked-at-end, several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+c2 [2, "@h1", null]
+--- ask
+delete from Post where title = 'first'; select n, post.title from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n, post.id from Comment
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first'; select n, what.id from Comment
+--- refuse missing_row
+--- ask
+insert into Comment set n = 3, post = $id; select n, post.id from Comment; insert into Post set id = $id, title = 'late'
+--- params
+{"id": "019b0000-0000-7000-8000-00000000000a"}
+--- refuse missing_row
+--- ask
+delete from Post where title = 'first';
+update Comment set what = null, post = null where what = post
+--- changed 2
+--- after
+- p1
+~ c1 {"what": null, "post": null}

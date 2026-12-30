@@ -215,6 +215,7 @@ RARE = {"int": ["9223372036854775807", "-9223372036854775808", 9007199254740991,
 SIGNS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "!=": operator.ne}
 NUMBERS, ORDERED = ("int", "decimal"), ("int", "decimal", "float", "text", "boolean", "enum", "date", "time", "timestamp",
                                         "bytes", "id")
+DIFFERENT = (*ORDERED, "table_and_id")      # what `distinct` and `group by` can tell apart
 
 
 def too_long(value):
@@ -439,7 +440,7 @@ class Maker:
             found.append((tree, kind))
             if deep and kind[0] == "row" and len(kind[1]) == 1:
                 found += [(dot(tree, w), k) for w, k in self.fields(kind[1][0]) if w not in self.hidden(kind[1][0])]
-        return found
+        return found + [(dot(tree, "id"), ("table_and_id", kind[1])) for tree, kind in found if kind[0] == "row" and len(kind[1]) > 1]
 
     def hidden(self, table):
         ends = self.model[table].ends
@@ -468,6 +469,8 @@ class Maker:
         """A literal or parameter that suits a type, and often matches a row."""
         word, details = kind
         value = None
+        if word == "table_and_id" or word == "row" and (len(details) > 1 or self.chance(0.2)):
+            return self.table_and_id(details)
         if word not in ("id", "row"):
             seen = [row[f] for table in self.model.values() for f, k in table.fields.items() if k == kind
                     for row in self.rows[table.name] if row[f] is not None]
@@ -488,8 +491,15 @@ class Maker:
         if word == "float":
             return lit("number", self.pick([f"{value + 0.0:.2f}", str(int(value)) if value == int(value) else f"{value:.3f}",
                                             f"{value + 0.0:.3e}".replace("e+0", self.pick(["e", "E+", "e0"]))]))
-        typed = {"id": "uuid", "row": "uuid"}.get(word, word)       # A reference to several tables can't meet either form.
+        typed = {"id": "uuid", "row": "uuid"}.get(word, word)
         return lit(typed if typed in t.TYPED and self.chance(0.3) else "text", value)
+
+    def table_and_id(self, tables):
+        """A parameter for a row of one of these tables. Now and then the row isn't there."""
+        table = self.pick(tables)
+        rows = self.rows.get(table, ())
+        id = self.pick(rows)["id"] if rows and self.chance(0.9) else row_id(self.pick([1, 2, 999]))
+        return self.param({"table": table, "id": id.upper() if self.chance(0.1) else id})
 
     def param(self, value):
         word = f"p{len(self.params) + 1}"
@@ -577,18 +587,27 @@ class Maker:
         tree, kind = self.pick(paths)
         if kind[0] == "boolean" and self.chance(0.6):
             return tree
-        if roll < 0.65 or kind[0] == "json" or kind[0] == "row" and len(kind[1]) > 1:
+        if roll < 0.65 or kind[0] == "json":
             return t.IsNull(0, 0, tree, self.chance(0.5))
-        sign = self.pick(["=", "="] + ["!=", "<", "<=", ">", ">="] * (kind[0] != "row") + ["!="])
+        sign = self.pick(["=", "="] + ["!=", "<", "<=", ">", ">="] * (kind[0] in ORDERED) + ["!="])
         plain = self.plain(tree, place)
-        same = [x for x, k in paths if k == kind and self.plain(x, place) != plain]
+        same = [x for x, k in paths if self.meets(kind, k, sign) and self.plain(x, place) != plain]
         if same and self.chance(0.3):
             right = self.pick(same)
-        elif kind[0] == "row" and self.chance(0.5):
-            right = self.only_one(kind[1][0], place)
+        elif kind[0] in ("row", "table_and_id") and self.chance(0.4):
+            right = self.only_one(self.pick(kind[1]), place)
+            right = right if kind[0] == "row" else dot(right, "id")
+        elif kind[0] == "id" and sign in ("=", "!=") and self.chance(0.2):
+            right = self.table_and_id(kind[1])
         else:
             right = self.constant(kind)
         return t.Compare(0, 0, sign, *((tree, right) if self.chance(0.85) else (right, tree)))
+
+    @staticmethod
+    def meets(a, b, sign):
+        """Whether these two kinds can be compared. Rows can if they could be from the same table, and so can IDs."""
+        ids = ("id", "table_and_id") if sign in ("=", "!=") else ("id",)
+        return a == b or any(a[0] in pair and b[0] in pair and set(a[1]) & set(b[1]) for pair in (("row",), ids))
 
     def plain(self, tree, place):
         """`s.cost` as `cost`, because the two are the same thing."""
@@ -628,19 +647,21 @@ class Maker:
             table = self.pick(self.model)
             w, kind = self.pick([x for x in self.fields(table) if x[0] not in self.hidden(table) and x[1][0] != "row"])
             return dot(self.only_one(table, place), w), kind
-        return self.pick(paths) if paths else (lit("number", "1"), ("int", ()))
+        both = [(x, k) for x, k in paths if k[0] == "table_and_id"]      # Few tables have one, so pick it more often.
+        return self.pick(both if both and self.chance(0.25) else paths) if paths else (lit("number", "1"), ("int", ()))
 
     def list(self, place, depth):
         source, table = self.small(place)
         inner = Place(table, self.alias(table, place), place)
         how = "distinct" if self.chance(0.2) else ""
-        pool = [x for x, k in self.paths(inner) if k[0] != "row" and (not how or k[0] in ORDERED)]
+        paths = self.paths(inner)
+        pool = [x for x, k in paths if k[0] != "row" and (not how or k[0] in DIFFERENT) for _ in range(5 if k[0] == "table_and_id" else 1)]
         args = tuple(self.pick(pool) if self.chance(0.85) or how else self.list(inner, depth - 1) if depth > 1 else self.number(inner, 0)
                      for _ in range(self.pick([1, 1, 1, 2])))
         order = ()
         if self.chance(0.6):
-            keys = args if how else [x for x, k in self.paths(inner) if k[0] in ORDERED]
-            order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2])))
+            keys = [x for x, k in paths if k[0] in ORDERED and (not how or x in args)]
+            order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2]) if keys else 0))
         where = self.condition(inner, depth - 1) if self.chance(0.4) else None
         return t.Call(0, 0, "list", how, args, t.Small(0, 0, source, inner.alias, where, order, *self.page(0.25)))
 
@@ -666,7 +687,7 @@ class Maker:
         distinct, group, having = False, (), None
         columns, unsorted, worked_out = [], [], []
         if roll < 0.3:
-            keys = [(x, k) for x, k in self.paths(place) if k[0] in (*ORDERED, "row")]
+            keys = [(x, k) for x, k in self.paths(place) if k[0] in (*DIFFERENT, "row")]
             if roll < 0.08:
                 key, *more = worked_out = self.group_key(place)
                 group = (key, *(x for x, k in self.rng.sample(keys, min(len(keys), self.pick([0, 0, 1]))) if k[0] != "row"))
@@ -677,12 +698,15 @@ class Maker:
                 for g in group:
                     if kinds[g][0] != "row":
                         columns.append(g)
-                    elif len(kinds[g][1]) == 1:
+                    elif len(kinds[g][1]) > 1:
+                        columns.append(dot(g, "id"))
+                    else:
                         w, k = self.pick([x for x in self.fields(kinds[g][1][0]) if x[1][0] != "row" and x[0] not in self.hidden(kinds[g][1][0])])
                         columns.append(dot(g, w))
                         unsorted += [columns[-1]] * (k[0] not in ORDERED)
                     if self.chance(0.2) and kinds[g][0] in NUMBERS:
                         columns.append(t.Arithmetic(0, 0, g, (("+", lit("number", "1")),)))
+            unsorted += [x for x, k in self.paths(place) if k[0] == "table_and_id"]
             columns += [self.total(place) for _ in range(self.pick([1, 1, 2]))]
             if group and self.chance(0.4) or self.chance(0.1):
                 left = next((x for x in (self.total(place) for _ in range(9)) if x.name not in ("min", "max")), None)
@@ -694,7 +718,9 @@ class Maker:
                 columns.append(self.little_total(place, 1, rows=True))
             distinct = self.chance(0.15)
             if distinct:
-                columns = [self.pick([x for x, k in self.paths(place) if k[0] in ORDERED] or [lit("number", "1")]) for _ in columns]
+                found = [(x, k) for x, k in self.paths(place) if k[0] in DIFFERENT] or [(lit("number", "1"), ("int", ()))]
+                made = [self.pick(found) for _ in columns]
+                columns, unsorted = [x for x, _ in made], [x for x, k in made if k[0] not in ORDERED]
         named, words = [], iter("abcdefgh")
         for c in columns:
             heading = c.name if isinstance(c, (t.Name, t.Dot)) else None
@@ -787,8 +813,11 @@ class Maker:
             return lit("null", None)
         if word == "row":
             table = self.pick(details)
-            if len(details) == 1 and self.chance(0.3):
+            if self.chance(0.3):
                 return self.constant(kind)
+            same = [x for x, k in self.paths(place) if k[0] in ("row", "id", "table_and_id") and set(k[1]) <= set(details)]
+            if same and self.chance(0.3):
+                return self.pick(same)
             found = self.only_one(table, place)
             return dot(found, "id") if self.chance(0.3) else found
         same = [x for x, k in self.paths(place) if k == kind]
@@ -805,6 +834,7 @@ class Maker:
             return request
         old = self.pick(names)
         new = self.pick([name("nothing"), lit("null", None), lit("text", "x"), lit("number", "1.5"), name("id"), dot(old, "id"),
+                         self.table_and_id([*self.model, "Nothing"]),
                          *[name(w) for table in self.model.values() for w in [*table.fields, *table.ways]],
                          t.Call(0, 0, "sum", "", (old,), None), t.Call(0, 0, "count", "", (old,), None)])
         return tuple(swap(s, old, new) for s in request)
@@ -1175,8 +1205,8 @@ def as_question(case, why, seed):
     labels = {row["id"]: f"{name[0].lower()}{i}" for name, rows in case.rows.items() for i, row in enumerate(rows, 1)}
 
     def said(v):
-        if isinstance(v, dict) and set(v) == {"table", "id"}:
-            v = v["id"]
+        if isinstance(v, dict):
+            return {k: said(x) for k, x in v.items()}
         if isinstance(v, list):
             return [said(x) for x in v]
         if not isinstance(v, str):

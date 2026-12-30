@@ -125,6 +125,7 @@ Someone building an app would run into these before the rest. The tables further
 | --- | --- |
 | `row-rules-now` | Types, required fields and checks apply as each statement runs. Unique rules and references are looked at once, at the end of the request. |
 | `cascade-now` | `cascade` and `set null` happen with the delete, so the next statement sees them. |
+| `row-gone` | Until the request ends, a reference can point at a row that an earlier statement deleted, or that a later one will add. It can still be compared, changed and tested with `is null`. Reading any field through it is `missing_row`, and that goes for `id` too. |
 | `blocked-at-end` | A delete is refused if a row that still exists at the end of the request points at something it removed. |
 | `count-changed` | `changed` counts the rows each statement matched or added. It leaves out rows that went because of a delete rule. |
 | `set-by-id` | A reference can be set to a row's ID. That's how two rows that need each other can be added together. If the ID's table is known, the reference has to allow that table. |
