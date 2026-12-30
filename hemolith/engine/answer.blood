@@ -52,12 +52,10 @@ priv fn read_work(number: u32, options: Options, work: hemolith.server.Work) -> 
         },
         .Err(e) => refusal = .Some(unreadable(e)),
     }
-    let ms = sent.time_limit_ms ?? options.time_limit_ms
-    let until = std.sys.Clock.now().saturating_add(ms.saturating_mul(MS))
     let rows = std.num.min(options.limits.rows, sent.row_limit ?? std.u64.MAX)
     Asked {
         number, work, request, refusal, params: read_params(sent.parameters)?, now: std.sys.Clock.wall().ns / 1_000,
-        limits: hemolith.run.Limits { rows, until: .Some(until), ..options.limits }, changes, restructures,
+        limits: hemolith.run.Limits { rows, until: .Some(work.until), ..options.limits }, changes, restructures,
     }
 }
 

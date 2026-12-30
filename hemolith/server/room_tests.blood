@@ -3,13 +3,13 @@ namespace hemolith.server
 test "what's set aside is the text times its cost, and no more than the most for its kind" {
     let s = Settings {}
     assert reading_cost(.Query, "", s) == 0
-    assert reading_cost(.Query, "1234567890", s) == 2250
-    // 256 KiB is all a query can be, and it fits under the most. 8 MiB is all a structure can be.
-    let longest = std.text.repeat("x", 262_144)
-    assert reading_cost(.Query, longest, s) == 58_982_400
-    let whole = std.text.repeat("x", 8_388_608)
-    assert reading_cost(.Query, whole, s) == 67_108_864
-    assert reading_cost(.Structure, whole, s) == 1_887_436_800
+    assert reading_cost(.Query, "1234567890", s) == 2000
+    // 100 KiB costs what it can take. 256 KiB is all a query can be, and it reaches the most.
+    assert reading_cost(.Query, std.text.repeat("x", 102_400), s) == 20_480_000
+    assert reading_cost(.Query, std.text.repeat("x", 262_144), s) == 20_971_520
+    // The same for a structure, which can be 8 MiB.
+    assert reading_cost(.Structure, std.text.repeat("x", 1_048_576), s) == 209_715_200
+    assert reading_cost(.Structure, std.text.repeat("x", 8_388_608), s) == 251_658_240
 }
 
 test "a body counts for more than its bytes, and most of all when it's full of small parameters" {
@@ -19,4 +19,17 @@ test "a body counts for more than its bytes, and most of all when it's full of s
     assert body_cost(88_944) == 1_866_832
     assert body_cost(8_388_608) == 26_765_824
     assert body_cost(std.u64.MAX) == std.u64.MAX
+}
+
+test "each place is given out once, the lowest free one first" {
+    for n in [1u64, 5, 63, 64, 65, 130] {
+        let places = all_places(n)
+        for i in 0..n { assert take_place(places) == i }
+        // Whichever ones come back, the lowest is next.
+        for i in [n - 1, n / 2] { give_place(places, i) }
+        assert take_place(places) == n / 2
+        if n / 2 != n - 1 { assert take_place(places) == n - 1 }
+        for i in 0..n { give_place(places, i) }
+        assert take_place(places) == 0
+    }
 }

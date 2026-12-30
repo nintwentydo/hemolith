@@ -1,0 +1,68 @@
+// What the database needs done beside requests, on a thread of its own.
+namespace hemolith.server
+
+/// Why [[Database.upkeep]] failed. The message goes in the log, so it can't quote any data.
+@derive(Show)
+pub struct UpkeepError { pub message: str }
+
+/// The pause after each call.
+priv const UPKEEP_PAUSE_MS: i64 = 100
+
+/// Calls [[Database.upkeep]] until `over` has something to give, and then once more. Before each call it makes sure that the
+/// users in use are the ones on the disk. After the last one, a restart goes by what's on the disk.
+priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
+    shared.started.fetch_add(1, .AcqRel)
+    let trouble = Trouble {}
+    let last = false
+    loop {
+        settle_users()
+        let done = try Database.upkeep()
+        let failed: Option<str> = match move done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+        if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }
+        if last { return }
+        last = shared.over.acquire_timeout(1, std.time.millis(UPKEEP_PAUSE_MS))
+    }
+}
+
+/// What's been said about failures, so that one that goes on for days doesn't fill the log.
+priv struct Trouble {
+    /// The last message that was logged, while it still counts.
+    priv said: Option<str> = .None,
+    priv said_at: u64 = 0,
+    /// Failures since then.
+    priv more: u64 = 0,
+    /// Calls that worked, one after the other, since the last failure.
+    priv good: u64 = 0,
+}
+
+/// The same failure is logged again after this long.
+priv const SAME_AGAIN_NS: u64 = 60_000_000_000
+/// Another failure is logged after this long, so that two in turn can't fill the log either.
+priv const ANOTHER_NS: u64 = 1_000_000_000
+/// How many calls in a row have to work before it's over. One that fails now and then would log two lines
+/// each time otherwise.
+priv const GOOD_AGAIN: u64 = 5
+/// How much of a message is logged.
+priv const MAX_MESSAGE_BYTES: u64 = 1_000
+
+/// Takes in how a call went, and gives the line to log, if there's one.
+priv fn note(mut t: Trouble, failed: Option<str>, now: u64) -> Option<str> {
+    let .Some(message) = failed else {
+        if t.said is .None { return .None }
+        t.good += 1
+        if t.good < GOOD_AGAIN { return .None }
+        t = Trouble {}
+        return .Some("Upkeep works again")
+    }
+    t.good = 0
+    let shown = escaped(message[0..message.floor_char_boundary(std.num.min(message.len(), MAX_MESSAGE_BYTES))])
+    if t.said is .Some(before) {
+        let pause = if before == shown { SAME_AGAIN_NS } else { ANOTHER_NS }
+        if now.saturating_sub(t.said_at) < pause { t.more += 1; return .None }
+    }
+    let count = if t.more > 0 { " (and ${t.more} more since the last line)" } else { "" }
+    t.said = .Some(shown.clone())
+    t.said_at = now
+    t.more = 0
+    .Some("Upkeep failed$count: $shown")
+}

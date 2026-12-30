@@ -123,6 +123,8 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
         },
         // The server has the same limit, but it only sees the rows after they've been saved.
         .RowLimit if row_limit.is_some() => hemolith.wire.Error.new(.Limit, "too_many_rows", "The answer has more than the ${row_limit ?? 0} rows that row_limit allows."),
+        .RowLimit => hemolith.wire.Error.new(.Limit, "too_many_rows", message),
+        .TimeLimit => hemolith.wire.Error.new(.Limit, "out_of_time", message),
         .Storage(code) => match code {
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
@@ -156,6 +158,10 @@ priv fn place(text: [u8], span: hemolith.query.Span) -> hemolith.wire.Position {
         } else if (b & 0xc0) != 0x80 { column += 1 }
     }
     hemolith.wire.Position { start, end: std.num.clamp(span.end.to_u64(), start, text.len()), line, column }
+}
+
+priv fn unavailable(health: Health) -> hemolith.wire.Error {
+    match health { .Broken(why) => shut(why), .Waiting(why) => waiting(why), .Fine | .Opening => shut_for_now() }
 }
 
 /// The database's disk failed a moment ago and a keeper is opening it again, or the server has just started.

@@ -3,7 +3,7 @@ namespace hemolith.server
 
 /// Takes connections until there are no more to come.
 priv fn take_connections(waiting: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     shared.started.fetch_add(1, .AcqRel)
     while true {
         let fd = waiting.recv() catch { std.sync.ChannelClosed {} => return }
@@ -40,7 +40,7 @@ priv fn with_conn(move fd: std.os.Fd, body: |std.os.Fd, mut Conn| -> ()) needs {
 
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
-    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared) != .More { return false }
     c.id = ""
     let started = std.sys.Clock.now()
@@ -49,7 +49,7 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     let outcome = Outcome {}
     let keep = answer_request(fd, mut c, started, mut room, mut outcome, shared)
     leave(move room, shared)
-    write_log(number, std.sys.Clock.now() - started, outcome)
+    write_log(shared.log, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
     keep && phase(shared) == SERVING
 }
@@ -106,8 +106,8 @@ priv fn put_error(mut c: Conn, status: u16, e: hemolith.wire.Error, allow: str, 
     body.len()
 }
 
-/// A request that may run.
-priv struct Ready { priv work: Work, priv keep: bool, priv deadline: u64 }
+/// A request that may run, once there's a place for it.
+priv struct Ready { priv work: Work, priv keep: bool }
 
 priv fn refuse(status: u16, kind: hemolith.wire.Error.Kind, code: str, message: str) -> Stopped { .Refused(refusal(status, kind, code, message)) }
 
@@ -167,7 +167,8 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     }
     let allowed = look_up_rights(login, kind, request)?
     let once = take_write_id(mut request, login.number(), kind) catch { e => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
-    .Run(Ready { work: Work { by: login, allowed, kind, request, once }, keep: head.keep_alive, deadline: std.sys.Clock.now() + asked_ms * MS })
+    let until = std.sys.Clock.now() + asked_ms * MS
+    .Run(Ready { work: Work { by: login, allowed, kind, request, once, until, place: 0 }, keep: head.keep_alive })
 }
 
 /// The head at the front of `c.rx`, and where it ends.

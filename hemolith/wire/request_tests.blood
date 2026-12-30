@@ -133,6 +133,8 @@ test "values that aren't right are refused, with the name of the parameter" {
         (r#"{"int":1,"int":1}"#, "bad_parameter"), (r#"{"table":"Post"}"#, "bad_parameter"), (r#"{"table":1,"id":"019b0000-0000-7000-8000-000000000001"}"#, "bad_parameter"),
         (r#"{"id":"019b0000-0000-7000-8000-000000000001","id":"019b0000-0000-7000-8000-000000000001"}"#, "bad_parameter"),
         (r#"{"table":"a","table":"b","id":"019b0000-0000-7000-8000-000000000001"}"#, "bad_parameter"),
+        // This is how an answer writes a row whose table is hidden. A parameter has to name a table it can see.
+        (r#"{"table":null,"id":"019b0000-0000-7000-8000-000000000001"}"#, "bad_parameter"), (r#"{"id":"019b0000-0000-7000-8000-000000000001","table":null}"#, "bad_parameter"),
         (r#"{"id":"019b"}"#, "bad_text"), (r#"{"id":[]}"#, "bad_parameter"), (r#"{"text":5}"#, "wrong_type"), (r#"{"text":null}"#, "wrong_type"), (r#"{"date":5}"#, "wrong_type"),
         (r#"{"int":true}"#, "wrong_type"), (r#"{"int":1.5}"#, "bad_text"), (r#"{"boolean":"true"}"#, "bad_text"), (r#"{"boolean":1}"#, "bad_text"),
         (r#"{"bytes":"0"}"#, "bad_text"), (r#"{"date":"2026-02-30"}"#, "out_of_range"), (r#"{"timestamp":"2026-12-31T09:30:00"}"#, "no_time_zone"),

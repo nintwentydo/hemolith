@@ -25,6 +25,7 @@
 /// | `slowly N MS` | N rows, one at a time, with a pause after each |
 /// | `fail after N` | N rows, then an error. It's the error alone if they fit in the first piece. |
 /// | `lists` | lists inside lists |
+/// | `references ID` | two rows with that ID, in a column that could be from several tables. The first is in `Post`, and the second is in a table that's hidden. |
 /// | `change N` | no rows, and N changed |
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
@@ -49,8 +50,16 @@
 /// | `table NAME` | makes a table in this database |
 /// | `drop NAME` | drops a table of this database |
 /// | `disk LETTERS` | says how the next saves for `/manage` go, with a letter for each. `registry.blood` lists them. |
+/// | `shut yes` or `shut no` | whether `/manage` is told that no tables can be read |
 /// | `may PERMISSION MS` | asks twice whether the login may do that, with a pause between |
 /// | `runs` | how many queries have run so far, with this one |
+/// | `place MS` | waits, then says which place it ran in |
+/// | `places` | how often two queries had the same place at once, and the highest place so far |
+/// | `upkeep` | how many times upkeep has been called |
+/// | `upkeep MS MESSAGE` | the same, and from now on it takes MS, and fails with MESSAGE if there is one |
+///
+/// When it has stopped, it adds what it saw of upkeep to USERS_FILE.upkeep: how many calls, how many of them were
+/// on another thread or at the same time as one before, and how many queries ended after the last one began.
 namespace stand_in
 
 priv const MS: u64 = 1_000_000
@@ -86,11 +95,18 @@ priv fn start()
     let kept = std.sync.Shared.new(Kept {
         settings: settings.clone(), users: hemolith.server.Users.new(move users), users_path: path.clone(), runs: std.sync.Atomic.new(0u64),
         registry: std.sync.Mutex.new(move registry), fates: std.sync.Mutex.new(""),
+        places: [std.sync.Atomic.new(0u64) for _ in 0..settings.running], clashes: std.sync.Atomic.new(0u64), highest: std.sync.Atomic.new(0u64),
+        ended: std.sync.Atomic.new(0u64), upkeep: Upkeep { how: std.sync.Mutex.new((0u64, "")) },
         book: std.sync.Mutex.new(Book { path: "$path.saves", totals: Map.new<u32, u64>(), replies: Map.new<std.Uuid, SavedReply>() }), names: std.sync.Mutex.new([]),
     })
     let served = provide { StandIn(kept), Keeps(kept) } { try hemolith.server.serve(settings) }
+    // In a file, because this can't wait for whatever reads the log.
+    let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)}\n" }
+    let noted = try add_line("$path.upkeep", saw)
     std.sync.Shared.release_with(move kept) { move k =>
-        let Kept { users, names, book, registry, fates, .. } = move k
+        let Kept { users, names, book, upkeep, registry, fates, .. } = move k
+        let Upkeep { how, .. } = move upkeep
+        let _ = std.sync.Mutex.into_inner(move how)
         hemolith.server.Users.release(move users)
         let _ = std.sync.Mutex.into_inner(move registry)
         let _ = std.sync.Mutex.into_inner(move fates)
@@ -98,6 +114,7 @@ priv fn start()
         let _ = std.sync.Mutex.into_inner(move names)
     }
     if served is .Err(e) { fail Failed { text: e.message.clone() } }
+    if noted is .Err(_) { fail Failed { text: "What upkeep did can't be written down." } }
 }
 
 priv fn load_users(path: str) -> hemolith.access.State needs { std.sys.Fs, std.sys.Random } fails { Failed } {
@@ -171,8 +188,30 @@ priv struct Kept {
     priv fates: std.sync.Mutex<str>,
     priv runs: std.sync.Atomic<u64>,
     priv book: std.sync.Mutex<Book>,
+    /// 1 for each place that a query has now.
+    priv places: Vec<std.sync.Atomic<u64>>,
+    /// Queries that were given a place while another one had it.
+    priv clashes: std.sync.Atomic<u64>,
+    priv highest: std.sync.Atomic<u64>,
+    /// Queries that have ended.
+    priv ended: std.sync.Atomic<u64>,
+    priv upkeep: Upkeep,
     /// The name behind each login that has worked.
     priv names: std.sync.Mutex<Vec<(hemolith.access.Login, str)>>,
+}
+
+/// What the stand-in sees of upkeep, and how it behaves.
+priv struct Upkeep {
+    priv calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    priv inside: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// The thread that called first.
+    priv thread: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// Calls on another thread, or before the last one had ended.
+    priv wrong: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// How many queries had ended when it was last called.
+    priv seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// How long to take, and what to fail with, if anything.
+    priv how: std.sync.Mutex<(u64, str)>,
 }
 
 /// What `add` keeps: a total for each database, and the first reply to each write with an ID.
@@ -199,113 +238,170 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
     }
     fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
-        let request = work.request
-        let kind = work.kind
-        let run = kept.with() { k => k.runs.fetch_add(1, .AcqRel) } + 1
-        // From here on it's this number that counts. Someone could give the name to another database.
-        let database = number_now(kept, request.database)?
-        let words = request.query.split(" ")
-        if words.len() > 1 && words[0] == "select" { let _ = words.remove(0) ?? "" }
-        let first = word(words, 0)
-        // Before anything runs. One that can be sent again has to look for its first reply too, so `write` does it.
-        if request.read_only && changes(first) && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
-        if first == "echo" { echo(request.parameters, mut answer)? }
-        else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
-        else if first == "who" {
-            let name = kept.with() { k => k.names.with() { mut known => name_of(known, work.by) } }
-            one_text(mut answer, "name", name)?
-        }
-        else if first == "rows" { for i in 0..number(words, 1)? { push_order(mut answer, i)?; tell(send(mut answer))? } }
-        else if first == "slowly" {
-            for i in 0..number(words, 1)? { push_order(mut answer, i)?; pause(number(words, 2)?, mut answer, send)? }
-        }
-        else if first == "fail" {
-            for i in 0..number(words, 2)? { push_order(mut answer, i)?; tell(send(mut answer))? }
-            fail hemolith.wire.Error.new(.BadRequest, "made_to_fail", "This query always fails.")
-                .with_position(hemolith.wire.Position { start: 0, end: 4, line: 1, column: 1 }).with_detail("correction", "rows")
-        }
-        else if first == "lists" { lists(mut answer)? }
-        else if first == "change" { answer.changed(number(words, 1)?) }
-        else if first == "work" {
-            let until = std.sys.Clock.now() + number(words, 1)? * MS
-            let sum: u64 = 0
-            while std.sys.Clock.now() < until {
-                for i in 0..100_000u64 { sum = (sum * 31 + i) % 1_000_003 }
-                tell(send(mut answer))?
-            }
-            one_text(mut answer, "done", "${sum % 2}")?
-        }
-        else if first == "wait" { pause(number(words, 1)?, mut answer, send)?; one_text(mut answer, "done", "yes")? }
-        else if first == "late" {
-            std.sys.Clock.sleep(std.time.millis(number(words, 1)?.to_i64()))
-            for i in 0..number(words, 2)? { push_order(mut answer, i)? }
-            answer.finish()?
-            return
-        }
-        else if first == "read" {
-            // As much as the server's own sum, in small pieces that are all written to.
-            let most = kept.with() { k => match kind { .Query => k.settings.query_reading_bytes, .Structure => k.settings.structure_reading_bytes } }
-            let each = kept.with() { k => k.settings.reading_bytes_per_byte }
-            let pieces: Vec<Vec<u8>> = []
-            for _ in 0..std.num.min(request.query.len() * each, most) / 65_536 {
-                pieces.push([1u8; 65_536].to_vec())
-                tell(send(mut answer))?
-            }
-            pause(number(words, 1)?, mut answer, send)?
-            one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
-        }
-        else if has_replies(first) {
-            let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, database, words, mut answer, send) } }
-            written?
-            return
-        }
-        else if first == "flush" { return flush(kept, work, database, words, mut answer, send)? }
-        else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
-        else if first == "undo" {
-            let stopped = try pause(number(words, 1)?, mut answer, send)
-            fail hemolith.wire.Error.new(.Broken, "not_undone", "The stand-in can't undo this. Nobody knows whether it happened, and send ${if stopped.is_ok() { "didn't stop" } else { "stopped" }} it.").with_maybe_done()
-        }
-        else if first == "open" {
-            answer.columns([hemolith.wire.Column { name: "a", kind: .Int }])?
-            answer.begin_row()?
-            if word(words, 2) == "early" { answer.finish()? }
-            let more = number(words, 1)?
-            kept.with() { k => k.book.with() { mut book => add_total(mut book, database, more) } }
-            return
-        }
-        else if first == "total" || first == "saves" || first == "empty" || first == "damage" {
-            let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, database, words) } }
-            one_text(mut answer, first, "$n")?
-        }
-        else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" { with_databases(kept, database, words, mut answer, send)? }
-        else if first == "may" {
-            let need = need_from(word(words, 1))?
-            let before = work.allowed.may(need)
-            pause(number(words, 2)?, mut answer, send)?
-            let after = may_now(work, need)
-            one_text(mut answer, "may", "${if before { "yes" } else { "no" }} ${if after { "yes" } else { "no" }}")?
-        }
-        else if first == "old" { fail hemolith.wire.write_id_too_old("Nobody knows whether this write ran before.") }
-        else if first == "new" { fail hemolith.wire.write_id_too_new("This ID is from the future.") }
-        else if first == "moved" { fail hemolith.wire.structure_changed("The structure keeps changing. Nothing was changed.") }
-        else if first == "blocked" {
-            let ids = [std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 + i } for i in 1u64..3]
-            fail hemolith.wire.delete_blocked("Other rows still point at this one.", [hemolith.wire.Blocker { table: "Order", field: "customer", count: 12, first: ids }], true)
-        }
-        else if first == "runs" {
-            answer.columns([hemolith.wire.Column { name: "runs", kind: .Int }])?
-            answer.begin_row()?
-            answer.int(run.to_i64())?
-            answer.end_row()?
-        }
-        else { fail hemolith.wire.Error.new(.BadRequest, "unknown_query", "The stand-in only knows a few made-up queries.") }
-        // A real one saves after this.
-        answer.finish()?
-        tell(send(mut answer))?
+        let place = work.place
+        kept.with() { k => take_place(k, place) }
+        let done = try answer_query(kept, work, mut answer, send)
+        kept.with() { k => leave_place(k, place) }
+        done?
+    }
+    fn upkeep() fails { hemolith.server.UpkeepError } {
+        let (ms, message) = kept.with() { k => begin_upkeep(k) }
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        kept.with() { k => k.upkeep.inside.fetch_sub(1, .AcqRel) }
+        if !message.is_empty() { fail hemolith.server.UpkeepError { message } }
     }
 }
 
-/// The queries about databases, and about saving what `/manage` changes. They're not part of `run`, because Blood
+/// Notes that a request has this place, and whether another one still had it.
+priv fn take_place(k: Kept, place: u64) {
+    let before = k.highest.load(.Acquire)
+    while before < place {
+        let (now, won) = k.highest.compare_exchange(before, place, .AcqRel, .Acquire)
+        if won { break }
+        before = now
+    }
+    let clash = place >= k.places.len() || k.places[place].swap(1, .AcqRel) != 0
+    if clash { let _ = k.clashes.fetch_add(1, .AcqRel) }
+}
+
+priv fn leave_place(k: Kept, place: u64) {
+    if place < k.places.len() { k.places[place].store(0, .Release) }
+    let _ = k.ended.fetch_add(1, .AcqRel)
+}
+
+/// Notes who calls, and gives how long to take and what to fail with.
+priv fn begin_upkeep(k: Kept) -> (u64, str) {
+    let me = std.perf.thread_id()
+    let (first, _) = k.upkeep.thread.compare_exchange(0, me, .AcqRel, .Acquire)
+    if (first != 0 && first != me) || k.upkeep.inside.fetch_add(1, .AcqRel) > 0 { let _ = k.upkeep.wrong.fetch_add(1, .AcqRel) }
+    k.upkeep.seen.store(k.ended.load(.Acquire), .Release)
+    let _ = k.upkeep.calls.fetch_add(1, .AcqRel)
+    k.upkeep.how.with() { mut how => (how.0, how.1.clone()) }
+}
+
+/// How many times upkeep has been called. With more than one word, it also says how to go on.
+priv fn ask_upkeep(kept: std.sync.Shared<Kept>, words: Vec<str>) -> str fails { hemolith.wire.Error } {
+    if words.len() > 1 {
+        let ms = number(words, 1)?
+        let message = std.text.join([w.clone() for w in words.view_of()[2..]], " ")
+        kept.with() { k => k.upkeep.how.with() { mut how => how = (ms, message.clone()) } }
+    }
+    kept.with() { k => "${k.upkeep.calls.load(.Acquire)}" }
+}
+
+priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+                     send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
+    needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
+    let request = work.request
+    let kind = work.kind
+    let run = kept.with() { k => k.runs.fetch_add(1, .AcqRel) } + 1
+    // From here on it's this number that counts. Someone could give the name to another database.
+    let database = number_now(kept, request.database)?
+    let words = request.query.split(" ")
+    if words.len() > 1 && words[0] == "select" { let _ = words.remove(0) ?? "" }
+    let first = word(words, 0)
+    // Before anything runs. One that can be sent again has to look for its first reply too, so `write` does it.
+    if request.read_only && changes(first) && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
+    if first == "echo" { echo(request.parameters, mut answer)? }
+    else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
+    else if first == "who" {
+        let name = kept.with() { k => k.names.with() { mut known => name_of(known, work.by) } }
+        one_text(mut answer, "name", name)?
+    }
+    else if first == "rows" { for i in 0..number(words, 1)? { push_order(mut answer, i)?; tell(send(mut answer))? } }
+    else if first == "slowly" {
+        for i in 0..number(words, 1)? { push_order(mut answer, i)?; pause(number(words, 2)?, mut answer, send)? }
+    }
+    else if first == "fail" {
+        for i in 0..number(words, 2)? { push_order(mut answer, i)?; tell(send(mut answer))? }
+        fail hemolith.wire.Error.new(.BadRequest, "made_to_fail", "This query always fails.")
+            .with_position(hemolith.wire.Position { start: 0, end: 4, line: 1, column: 1 }).with_detail("correction", "rows")
+    }
+    else if first == "lists" { lists(mut answer)? }
+    else if first == "references" { references(word(words, 1), mut answer)? }
+    else if first == "change" { answer.changed(number(words, 1)?) }
+    else if first == "work" {
+        let until = std.sys.Clock.now() + number(words, 1)? * MS
+        let sum: u64 = 0
+        while std.sys.Clock.now() < until {
+            for i in 0..100_000u64 { sum = (sum * 31 + i) % 1_000_003 }
+            tell(send(mut answer))?
+        }
+        one_text(mut answer, "done", "${sum % 2}")?
+    }
+    else if first == "wait" { pause(number(words, 1)?, mut answer, send)?; one_text(mut answer, "done", "yes")? }
+    else if first == "late" {
+        std.sys.Clock.sleep(std.time.millis(number(words, 1)?.to_i64()))
+        for i in 0..number(words, 2)? { push_order(mut answer, i)? }
+        answer.finish()?
+        return
+    }
+    else if first == "read" {
+        // As much as the server's own sum, in small pieces that are all written to.
+        let most = kept.with() { k => match kind { .Query => k.settings.query_reading_bytes, .Structure => k.settings.structure_reading_bytes } }
+        let each = kept.with() { k => k.settings.reading_bytes_per_byte }
+        let pieces: Vec<Vec<u8>> = []
+        for _ in 0..std.num.min(request.query.len() * each, most) / 65_536 {
+            pieces.push([1u8; 65_536].to_vec())
+            tell(send(mut answer))?
+        }
+        pause(number(words, 1)?, mut answer, send)?
+        one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
+    }
+    else if has_replies(first) {
+        let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, database, words, mut answer, send) } }
+        written?
+        return
+    }
+    else if first == "flush" { return flush(kept, work, database, words, mut answer, send)? }
+    else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
+    else if first == "undo" {
+        let stopped = try pause(number(words, 1)?, mut answer, send)
+        fail hemolith.wire.Error.new(.Broken, "not_undone", "The stand-in can't undo this. Nobody knows whether it happened, and send ${if stopped.is_ok() { "didn't stop" } else { "stopped" }} it.").with_maybe_done()
+    }
+    else if first == "open" {
+        answer.columns([hemolith.wire.Column { name: "a", kind: .Int }])?
+        answer.begin_row()?
+        if word(words, 2) == "early" { answer.finish()? }
+        let more = number(words, 1)?
+        kept.with() { k => k.book.with() { mut book => add_total(mut book, database, more) } }
+        return
+    }
+    else if first == "total" || first == "saves" || first == "empty" || first == "damage" {
+        let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, database, words) } }
+        one_text(mut answer, first, "$n")?
+    }
+    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" || first == "shut" { with_databases(kept, database, words, mut answer, send)? }
+    else if first == "may" {
+        let need = need_from(word(words, 1))?
+        let before = work.allowed.may(need)
+        pause(number(words, 2)?, mut answer, send)?
+        let after = may_now(work, need)
+        one_text(mut answer, "may", "${if before { "yes" } else { "no" }} ${if after { "yes" } else { "no" }}")?
+    }
+    else if first == "old" { fail hemolith.wire.write_id_too_old("Nobody knows whether this write ran before.") }
+    else if first == "new" { fail hemolith.wire.write_id_too_new("This ID is from the future.") }
+    else if first == "moved" { fail hemolith.wire.structure_changed("The structure keeps changing. Nothing was changed.") }
+    else if first == "blocked" {
+        let ids = [std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 + i } for i in 1u64..3]
+        fail hemolith.wire.delete_blocked("Other rows still point at this one.", [hemolith.wire.Blocker { table: "Order", field: "customer", count: 12, first: ids }], true)
+    }
+    else if first == "place" { pause(number(words, 1)?, mut answer, send)?; one_text(mut answer, "place", "${work.place}")? }
+    else if first == "places" { one_text(mut answer, "places", kept.with() { k => "${k.clashes.load(.Acquire)} ${k.highest.load(.Acquire)}" })? }
+    else if first == "upkeep" { one_text(mut answer, "calls", ask_upkeep(kept, words)?)? }
+    else if first == "runs" {
+        answer.columns([hemolith.wire.Column { name: "runs", kind: .Int }])?
+        answer.begin_row()?
+        answer.int(run.to_i64())?
+        answer.end_row()?
+    }
+    else { fail hemolith.wire.Error.new(.BadRequest, "unknown_query", "The stand-in only knows a few made-up queries.") }
+    // A real one saves after this.
+    answer.finish()?
+    tell(send(mut answer))?
+}
+
+/// The queries about databases, and about saving what `/manage` changes. They're not part of `answer_query`, because Blood
 /// 0.0.27 refuses it with this many branches.
 priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
@@ -323,7 +419,8 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
         one_text(mut answer, "letters", left)?
         return
     }
-    if first == "disk" {
+    if first == "shut" { kept.with() { k => k.registry.with() { mut r => r.shut = word(words, 1) == "yes" } } }
+    else if first == "disk" {
         let letters = word(words, 1)
         kept.with() { k => k.fates.with() { mut f => f = letters.clone() } }
     } else {
@@ -338,7 +435,7 @@ priv fn has_replies(first: str) -> bool { first == "add" || first == "fill" || f
 /// Whether a query changes something, or would if it worked.
 priv fn changes(first: str) -> bool {
     has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "full" || first == "empty"
-        || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk"
+        || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut"
 }
 
 /// The write queries, in the order that a real one works in.
@@ -516,6 +613,7 @@ priv fn type_of(g: hemolith.wire.Given) -> hemolith.wire.ColumnType {
     match g {
         .Plain(_) => .Text,
         .Choice(_) => .Enum,
+        .Row { table: .Some(_), .. } => .TableAndId,
         .Row { .. } => .Id,
         .Value(v) => match v {
             .Missing => .Null,
@@ -577,6 +675,17 @@ priv fn lists(mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
     a.end_list()?
     a.end_item()?
     a.end_list()?
+    a.end_row()?
+}
+
+priv fn references(sent: str, mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
+    let id = hemolith.value.read_uuid(sent) catch { _ => fail hemolith.wire.Error.new(.BadRequest, "bad_query", "This query needs an ID.") }
+    a.columns([hemolith.wire.Column { name: "about", kind: .TableAndId }])?
+    a.begin_row()?
+    a.id_in("Post", id)?
+    a.end_row()?
+    a.begin_row()?
+    a.id_in_hidden(id)?
     a.end_row()?
 }
 

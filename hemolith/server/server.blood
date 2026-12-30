@@ -12,9 +12,10 @@
 /// | `run.blood` | running a request and sending its answer |
 /// | `management.blood` | managing users, roles and databases, and the service behind that |
 /// | `users.blood` | the users and roles that every request is checked against |
+/// | `upkeep.blood` | what the database needs done beside requests |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
-/// | `log.blood` | one line for each request |
+/// | `log.blood` | the log, which nothing ever waits for |
 /// | `setup.blood` | making the first admin |
 ///
 /// **One thread owns each connection**, reads its requests, runs them and writes the answers. So a slow
@@ -27,12 +28,14 @@
 /// `"complete":true`, and the connection is cut without HTTP's own ending, so any HTTP library notices.
 namespace hemolith.server
 
-/// The database behind the server. Every operation is called from many threads at once.
+/// The database behind the server. Every operation but `upkeep` is called from many threads at once.
 pub shareable service Database {
     /// Whether anyone can manage this server. It's asked once, before the server starts.
     fn has_admin() -> bool
 
     /// Whose name and password these are. A wrong name and a wrong password have to look the same.
+    ///
+    /// The server asks for every request, before it reads the request's body.
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error }
 
     /// What this login may do in this database now, or `.None` if there's no such database. Make it with
@@ -69,8 +72,11 @@ pub shareable service Database {
     /// 2. `send`, for the last time. It's the last chance for any of those to stop the request.
     /// 3. Save.
     ///
-    /// After saving, don't write to the answer or call `send`. If you can't avoid writing part of it then and
-    /// that fails, give `wire.saved_without_answer()`. Any other error would say that nothing was changed.
+    /// After saving, don't write to the answer or call `send`. If something can't work in that order:
+    ///
+    /// - When part of the answer can only be written after saving, and that fails, give
+    ///   `wire.saved_without_answer()`. Any other error would say that nothing was changed.
+    /// - Where there's no way to call `send`, let `work.until` stop the work. It's when the time is up.
     ///
     /// **Write nothing to `answer` until the work has really begun.** If the structure changes while a
     /// request is starting, starting over happens in here, and the new try needs an empty answer.
@@ -103,6 +109,8 @@ pub shareable service Database {
     /// | `BadWriteId` | `wire.write_id_too_new(message)`. An ID that isn't a UUIDv7 never gets this far. |
     /// | `SchemaChanged` | `wire.structure_changed(message)` |
     /// | `ReplyTooLong` | the kind `Limit` and the code `reply_too_big` |
+    /// | `TimeLimit` | the kind `Limit` and the code `out_of_time`, as `send` gives |
+    /// | `RowLimit` | the kind `Limit` and the code `too_many_rows`, as `send` gives |
     /// | `DeleteBlocked` | `wire.delete_blocked(message, …)`, with its `blockers` and `hidden_blockers` |
     /// | `Storage("disk_full")` | `wire.disk_full(message)` |
     ///
@@ -115,13 +123,26 @@ pub shareable service Database {
     /// `work.once` that's a refusal like any other, and is saved.
     ///
     /// **`work.kind` says how long the text can be.** Read a `Query` with the parser's ordinary limit, and a
-    /// `Structure` with its limit for structures. Reading one of those can take gigabytes, so the server has
-    /// already checked that this login may change the structure.
+    /// `Structure` with its limit for structures. Reading one of those can take far more memory, so the
+    /// server has already checked that this login may change the structure.
     ///
     /// The memory for reading the text is set aside before this is called and given back when it returns.
     /// Memory for anything else, such as sorting and grouping, isn't counted here.
     fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
         fails { hemolith.wire.Error }
+
+    /// Does what the storage needs done now and then, beside requests. The server calls it over and over, with a
+    /// pause of 100 ms after each call, so up to ten times a second.
+    ///
+    /// **One thread of its own makes every call, one at a time.** The thread starts before the server listens, and
+    /// calls this straight away. When the server stops, the last request ends, then this is called once more, and
+    /// then [[serve]] returns. Nothing uses the database after that.
+    ///
+    /// **Requests go on while it runs, however long it takes.** Only stopping waits for it.
+    ///
+    /// **When it fails, the server logs the message and calls it again.** The same failure is logged once a minute
+    /// at most. People who may not see the data can read the log, so never quote any data in the message.
+    fn upkeep() fails { UpkeepError }
 }
 
 /// Why the server didn't start, in words for whoever started it.
@@ -130,6 +151,8 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
+/// Those, the one that calls `upkeep`, and the one that writes the log.
+priv const OTHER_THREADS: u64 = TURNING_AWAY + 2
 
 /// What every connection shares.
 priv struct Shared {
@@ -140,6 +163,9 @@ priv struct Shared {
     priv requests: std.sync.Atomic<u64>,
     /// Threads that have started.
     priv started: std.sync.Atomic<u64>,
+    /// Has one to give once the last request has ended.
+    priv over: std.sync.Semaphore,
+    priv log: Log,
     priv free: Free,
 }
 
@@ -160,7 +186,8 @@ pub fn serve(settings: Settings)
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { StartError } {
     let address = check_settings(settings)?
-    let threads = settings.connections + TURNING_AWAY + 3
+    // And this one, with one to spare.
+    let threads = settings.connections + OTHER_THREADS + 2
     if threads > std.tasks.Tasks.carrier_limit() {
         fail StartError { message: "This machine allows ${std.tasks.Tasks.carrier_limit()} threads, and ${settings.connections} connections need $threads. Lower the number of connections." }
     }
@@ -174,44 +201,49 @@ pub fn serve(settings: Settings)
     let shared = Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
-        free: all_free(settings),
+        over: std.sync.Semaphore.new(0), log: new_log(), free: all_free(settings),
     }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     let all_started = false
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let writer = fork { write_lines(shared.log, shared.started) }
+        let upkeep = fork { keep_up(shared) }
         for _ in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
-        tasks.push_linear(fork { keep_users_sure(shared) })
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
         // started, a thread gets its share like any other. So they all start before anyone can ask for anything.
-        all_started = wait_for_threads(shared, settings.connections + TURNING_AWAY + 1)
+        all_started = wait_for_threads(shared, settings.connections + OTHER_THREADS)
         if all_started {
-            say_listening(settings, address.with_port(port))
+            say_listening(shared, address.with_port(port))
             let accepting = try accept_until_told(listener, signals, waiting, extra, shared)
-            if accepting is .Err(e) { std.sys.Stdio.eprintln("Can't accept connections: ${e.kind.message()}") }
+            if accepting is .Err(e) { say(shared.log, "Can't accept connections: ${e.kind.message()}") }
         }
         shared.phase.store(FINISHING, .Release)
         // New clients get a refusal from the machine rather than a wait.
         std.sys.Net.close_quiet(move listener)
         std.sync.Channel.close(waiting)
         std.sync.Channel.close(extra)
-        std.sys.Stdio.eprintln("Stopping")
+        say(shared.log, "Stopping")
         let until = std.sys.Clock.now() + settings.stop_time_ms * MS
         while shared.open.load(.Acquire) > 0 && std.sys.Clock.now() < until {
             if must_stop(std.sys.Signals.wait(signals, .Some(20 * MS)) ?? .None, shared) { break }
         }
         shared.phase.store(STOPPING, .Release)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
+        shared.over.release(1)
+        std.tasks.Task.join_ok(move upkeep)
+        say(shared.log, "Stopped")
+        shared.log.ended.store(true, .Release)
+        std.tasks.Task.join_ok(move writer)
     }
-    // The last chance before a restart goes by what's on the disk.
-    settle_users()
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
-    std.sys.Stdio.eprintln("Stopped")
+    let Shared { log, .. } = move shared
+    end_log(move log)
     if !all_started {
-        fail StartError { message: "This machine didn't start the ${settings.connections + TURNING_AWAY + 1} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
+        fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
 }
 
@@ -266,10 +298,10 @@ priv fn wait_for_threads(shared: Shared, wanted: u64) -> bool needs { std.sys.Cl
     true
 }
 
-priv fn say_listening(settings: Settings, address: std.sys.SocketAddr) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Listening on ${address.text()}")
-    if settings.unprotected_address is .Some(_) {
-        std.sys.Stdio.eprintln("Warning: passwords and data travel unprotected to this address. Only use it on a network you trust, or behind something that encrypts, such as Caddy.")
+priv fn say_listening(shared: Shared, address: std.sys.SocketAddr) {
+    say(shared.log, "Listening on ${address.text()}")
+    if shared.settings.unprotected_address is .Some(_) {
+        say(shared.log, "Warning: passwords and data travel unprotected to this address. Only use it on a network you trust, or behind something that encrypts, such as Caddy.")
     }
 }
 
@@ -281,7 +313,7 @@ priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { messa
 /// connection, or with accepting, ends this.
 priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -304,9 +336,9 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
 }
 
 /// Whether a signal means stop. The other one asks how much is in use.
-priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool needs { std.sys.Stdio } {
+priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool {
     match signal {
-        .Some(.Usr1) => { std.sys.Stdio.eprintln(held_line(shared)); false },
+        .Some(.Usr1) => { say(shared.log, held_line(shared)); false },
         .Some(_) => true,
         .None => false,
     }

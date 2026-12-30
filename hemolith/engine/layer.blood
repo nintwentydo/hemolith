@@ -19,6 +19,9 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         done?
     }
 
+    /// The keepers of [[Engine.look_after]] do this, on several threads. With one thread, a slow disk would hold up every database.
+    fn upkeep() fails { hemolith.server.UpkeepError } { }
+
     fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }
 
     fn save_users(state: [u8]) fails { hemolith.wire.Error } {
@@ -34,7 +37,10 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         }
     }
 
-    fn tables(database: u32) -> Vec<hemolith.server.Numbered> { shared.with { e => e.tables_of(database) } }
+    fn tables(database: u32) -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
+        let found = shared.with { e => try e.tables_of(database) }
+        found?
+    }
 
     fn prepare_database() fails { hemolith.wire.Error } {
         let done = shared.with { e => try e.prepare_database() }
@@ -81,7 +87,7 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
             let_go(move o)
             done?
         },
-        .Shut { health, .. } => match health { .Broken(why) => fail shut(why), .Waiting(why) => fail waiting(why), .Fine | .Opening => fail shut_for_now() },
+        .Shut { health, .. } => fail unavailable(health),
         .NotThere => fail not_there(work.request.database),
     }
 }
@@ -98,14 +104,15 @@ fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.F
     }
 }
 
-fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs } {
+fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs } fails { hemolith.wire.Error } {
     match move e.places.find_number(database) {
         .Open(o) => {
             let found = o.with { x => x.with_tables { tables => tables.all.clone() } }
             let_go(move o)
             found
         },
-        .Shut { .. } | .NotThere => [],
+        .Shut { health, .. } => fail unavailable(health),
+        .NotThere => [],
     }
 }
 

@@ -39,7 +39,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
-- **Keep your side of the connection open until you have the answer, and wait for it before you send the next request.** If you close your side, the server takes it that you've left. It stops if it still can, and sends nothing. A request to `/manage` is treated the same way if you've sent more than 64 KB after it.
+- **Keep your side of the connection open until you have the answer, and wait for it before you send the next request.** If you close your side, the server takes it that you've left. It stops if it still can, and sends nothing. A request to `/manage` is treated the same way if you've sent 64 KB or more after it.
 
 ### Naming a request
 
@@ -105,7 +105,7 @@ A field that's unknown, or there twice, is refused.
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
-| `id` | `{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"}` | `{"table": "Post", "id": "019b7e00-0000-7000-8000-000000000001"}` |
+| `table_and_id` | `{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"}` | `{"table": "Post", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `null` | `null` | `null` |
 
 **In a parameter:**
@@ -113,6 +113,7 @@ A field that's unknown, or there twice, is refused.
 - **Text on its own takes the type of whatever it meets in the query.** `"2026-12-31"` works as a date, an exact number, an enum's choice or an ID. To say a type, use an object with one key.
 - A number with a point or an exponent is a `decimal`, read exactly as it's written. If your JSON library only writes floats, send `{"decimal": "12.50"}`.
 - A list or any other object is refused. To send JSON, use `{"json": …}`.
+- **JSON comes back exactly as you sent it, or it's refused.** It's refused if most programs would lose part of it: a name that's there twice in one object, or a number with more digits than an `int` or a `float` can keep. Put such a number in quotes.
 
 **In an answer:**
 
@@ -120,7 +121,9 @@ A field that's unknown, or there twice, is refused.
 - A missing value is `null`, whatever the column's type.
 - `decimal(2)` means every value has 2 places. Plain `decimal` means each has as many as it needs.
 - Timestamps come in UTC. Times and timestamps go down to a microsecond, and leave out a fraction that's 0.
-- An `id` is an object with its table only when it could be from several tables.
+- An `id` is always text. A `table_and_id` is always an object, for a reference that could be to several tables.
+- **`{"table":null,"id":"…"}` means that the row is in a table this login can't see.** The answer doesn't say which. This login can't send that reference back as a parameter, because a reference to several tables has to name its table.
+- **Refuse an answer that has a type you don't know.** Later versions of Hemolith can add column types. Give a clear message that names the type, and don't guess what the values mean.
 - `list(int)` is `[1,2,3]`. `list(text, int)` is a list of small rows: `[["bolt",2],["nut",5]]`. Lists can have lists in them.
 
 ## An answer
@@ -350,6 +353,9 @@ These come from the server itself and from reading the request, and a few are sh
 | 400 | `bad_json` | It isn't valid JSON, or a `json` parameter isn't. | fix it |
 | 400 | `bad_utf8` | It isn't valid UTF-8. | fix it |
 | 400 | `json_too_deep` | The JSON has more than 128 levels. | fix it |
+| 400 | `json_name_twice` | A `json` parameter has the same name twice in one object. | fix it |
+| 400 | `json_int_too_big` | A `json` parameter has a whole number that doesn't fit an `int`. Put it in quotes. | fix it |
+| 400 | `json_too_many_digits` | A `json` parameter has a number that a `float` can't keep exactly. Put it in quotes. | fix it |
 | 400 | `missing_request_field` | There's no `database` or no `query`, or a field that the action needs is missing. | fix it |
 | 400 | `unknown_request_field` | It has a field that requests don't have, or that the action doesn't. | fix it |
 | 400 | `repeated_request_field` | It has a field twice. | fix it |

@@ -29,7 +29,6 @@ fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Opti
         let n = std.text.parse_u64(value) catch { _ => fail Failed { text: "The setting $name has to be a whole number, not '$value'." } }
         set(mut s, mut o, name, n)?
     }
-    o.time_limit_ms = s.time_limit_ms
     o.database.store.sessions = s.running.saturating_add(OTHER_SESSIONS)
     (s, o)
 }

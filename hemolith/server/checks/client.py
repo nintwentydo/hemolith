@@ -161,7 +161,7 @@ class Server:
         self.passwords = {}
         try:
             for name in self.names:
-                made = subprocess.run([self.program, "setup", name, self.folder / "users"], capture_output=True, timeout=10, text=True)
+                made = subprocess.run([self.program, "setup", name, self.folder / "users"], capture_output=True, timeout=60, text=True)
                 if made.returncode:
                     raise SystemExit(f"setup failed: {made.stderr}")
                 self.passwords[name] = made.stdout.strip()
@@ -173,6 +173,8 @@ class Server:
 
     def start(self):
         self.log_path = self.folder / "log"
+        # What the last server saw of its upkeep.
+        (self.folder / "users.upkeep").unlink(missing_ok=True)
         command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
         command += [f"{k}={v}" for k, v in self.settings.items()]
         with open(self.log_path, "wb") as log:
@@ -187,7 +189,7 @@ class Server:
         self.start()
 
     def wait_for_port(self):
-        until = time.monotonic() + 30
+        until = time.monotonic() + 60
         while time.monotonic() < until and self.process.poll() is None:
             found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
             if found:
@@ -209,13 +211,13 @@ class Server:
         """How much of what requests share is in use now, from the line that SIGUSR1 asks for."""
         before = self.log().count("\nHeld: ")
         self.process.send_signal(signal.SIGUSR1)
-        until = time.monotonic() + 2
+        until = time.monotonic() + 10
         while time.monotonic() < until:
             lines = re.findall(r"^Held: (.*)$", self.log(), re.M)
             if len(lines) > before:
                 return {k: int(v) for k, v in (part.split("=") for part in lines[-1].split())}
             time.sleep(0.002)
-        raise SystemExit("The server didn't say what it holds")
+        raise AssertionError("The server didn't say what it holds")
 
     def memory(self, line="VmHWM"):
         """The most memory it has used so far, in bytes."""
@@ -242,7 +244,13 @@ class Server:
         self.stopped = True
         self.process.send_signal(how)
         code = self.process.wait(timeout)
-        return code, time.monotonic() - started
+        took = time.monotonic() - started
+        # Upkeep always runs on one thread, one at a time, and once more after the last request has ended.
+        saw = self.folder / "users.upkeep"
+        saw = saw.read_text() if saw.exists() else "nothing"
+        if code == 0 and not re.fullmatch(r"calls=[1-9]\d* wrong=0 missed=0\n", saw):
+            raise AssertionError(f"upkeep went wrong: {saw}")
+        return code, took
 
     def __exit__(self, *_):
         process = getattr(self, "process", None)

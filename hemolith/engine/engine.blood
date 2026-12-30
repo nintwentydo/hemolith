@@ -39,8 +39,6 @@ pub struct Options {
     pub database: hemolith.tables.Options = hemolith.tables.Options {},
     /// How much one request may use. `until` isn't used, because each request has a time limit of its own.
     pub limits: hemolith.run.Limits = hemolith.run.Limits { work: 1_000_000_000, memory: 134_217_728, rows: 10_000_000, until: .None },
-    /// For a request that doesn't ask for its own. It has to be the same as the server's setting.
-    pub time_limit_ms: u64 = 30_000,
 }
 
 /// A folder of databases that's open. Many threads can share it.
