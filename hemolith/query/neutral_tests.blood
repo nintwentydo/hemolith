@@ -44,9 +44,26 @@ priv fn neutral_statement(mut out: str, r: Request, statement: Statement) {
             out.push("(index")
             neutral_name(mut out, name)
             out.push(" ${table.text} ")
-            neutral_names(mut out, fields)
+            neutral_indexed(mut out, fields)
         },
-        .DropIndex { name } => out.push("(dropindex ${name.text}"),
+        .DropIndex(.Named(name)) => out.push("(dropindex ${name.text}"),
+        .DropIndex(.On { table, fields }) => {
+            out.push("(dropindex (on ${table.text} ")
+            neutral_indexed(mut out, fields)
+            out.push(")")
+        },
+        .CreateType { name, values } => {
+            out.push("(createtype ${name.text}")
+            neutral_values(mut out, values)
+        },
+        .AlterType { name, change } => {
+            out.push("(altertype ${name.text} ")
+            match change {
+                .Rename(to) => out.push("(rename ${to.text})"),
+                .Value(value) => neutral_value_change(mut out, value),
+            }
+        },
+        .DropType { name } => out.push("(droptype ${name.text}"),
     }
     out.push(")")
 }
@@ -56,6 +73,40 @@ priv fn neutral_names(mut out: str, names: Vec<Name>) {
     for i in 0..names.len() {
         if i > 0 { out.push(" ") }
         out.push(names[i].text)
+    }
+    out.push(")")
+}
+
+priv fn neutral_indexed(mut out: str, fields: Vec<IndexField>) {
+    out.push("(")
+    for i in 0..fields.len() {
+        if i > 0 { out.push(" ") }
+        out.push(if fields[i].descending { "(desc ${fields[i].name.text})" } else { fields[i].name.text.clone() })
+    }
+    out.push(")")
+}
+
+priv fn neutral_values(mut out: str, values: Vec<EnumValue>) {
+    for i in 0..values.len() {
+        out.push(" ")
+        neutral_text(mut out, values[i].text)
+    }
+}
+
+priv fn neutral_value_change(mut out: str, change: ValueChange) {
+    match change {
+        .Add(value) => {
+            out.push("(addvalue")
+            neutral_values(mut out, [value.clone()])
+        },
+        .Rename { from, to } => {
+            out.push("(renamevalue")
+            neutral_values(mut out, [from.clone(), to.clone()])
+        },
+        .Drop(value) => {
+            out.push("(dropvalue")
+            neutral_values(mut out, [value.clone()])
+        },
     }
     out.push(")")
 }
@@ -73,12 +124,17 @@ priv fn neutral_table(mut out: str, r: Request, table: CreateTable) {
     }
     out.push(") ")
     if table.ends is .Some(ends) { neutral_ends(mut out, ends) } else { out.push("_") }
+    if table.named_by is .Some(field) { out.push(" (named ${field.text})") }
 }
 
 priv fn neutral_ends(mut out: str, ends: Ends) {
     match ends {
         .From { start, end } => out.push("(from ${start.text} ${end.text})"),
-        .Between { a, b } => out.push("(between ${a.text} ${b.text})"),
+        .Between { a, b, inverse } => {
+            out.push("(between ${a.text} ${b.text}")
+            if inverse is .Some(own) { out.push(" ${own.text}") }
+            out.push(")")
+        },
     }
 }
 
@@ -111,10 +167,7 @@ priv fn neutral_type(mut out: str, kind: ValueType) {
         .Json => out.push("json"),
         .Enum(values) => {
             out.push("(enum")
-            for i in 0..values.len() {
-                out.push(" ")
-                neutral_text(mut out, values[i].text)
-            }
+            neutral_values(mut out, values)
             out.push(")")
         },
         .Int => out.push("int"),
@@ -123,6 +176,7 @@ priv fn neutral_type(mut out: str, kind: ValueType) {
         .Date => out.push("date"),
         .Time => out.push("time"),
         .Timestamp => out.push("timestamp"),
+        .Named(name) => out.push("(type ${name.text})"),
     }
 }
 
@@ -198,10 +252,28 @@ priv fn neutral_change(mut out: str, r: Request, change: Change) {
             neutral_rule(mut out, r, rule)
         },
         .DropConstraint(name) => out.push("(unrule ${name.text}"),
+        .DropUnique(fields) => {
+            out.push("(unrule (unique ")
+            neutral_names(mut out, fields)
+            out.push(")")
+        },
+        .DropCheck(condition) => {
+            out.push("(unrule (check ")
+            neutral_expr(mut out, r, condition)
+            out.push(")")
+        },
+        .ChangeValue { column, change } => {
+            out.push("(value ${column.text} ")
+            neutral_value_change(mut out, change)
+        },
+        .AddNamedBy(field) => out.push("(named ${field.text}"),
+        .DropNamedBy(field) => out.push("(unnamed ${field.text}"),
         .AddEnds(ends) => {
             out.push("(ends ")
             neutral_ends(mut out, ends)
         },
+        .SetPairInverse(name) => out.push("(pair_inverse ${name.text}"),
+        .DropPairInverse => out.push("(pair_inverse"),
         .DropEnds(ends) => {
             out.push("(unends ")
             neutral_ends(mut out, ends)

@@ -285,7 +285,7 @@ priv fn check_free_type(s: Schema, name: str) fails { Error } {
 
 priv fn check_free_field(t: Table, name: str) fails { Error } {
     check_name(name)?
-    if t.field_named(name).is_some() { fail about(.FieldTaken, t.name, name) }
+    if name == ROW_ID || t.field_named(name).is_some() { fail about(.FieldTaken, t.name, name) }
 }
 
 priv fn check_free_choice(s: Schema, at: u64, text: str) fails { Error } {

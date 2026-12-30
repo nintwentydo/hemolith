@@ -201,7 +201,7 @@ priv fn put_constant(mut out: str, s: Schema, v: hemolith.value.Value) fails { E
             put_quoted(mut out, x.text())
         },
         .Bytes(x) => {
-            out.push("bytes '\\x")
+            out.push("bytes '")
             out.push(std.enc.hex_str(x))
             out.push("'")
         },

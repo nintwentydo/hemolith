@@ -17,7 +17,40 @@ priv fn put_create_table(mut out: str, r: Request, table: CreateTable) {
         out.push(",\n  ")
         put_ends(mut out, ends)
     }
+    if table.named_by is .Some(field) { put_words(mut out, ",\n  named by ", field) }
     out.push("\n)")
+}
+
+/// `T (a, b desc)`. Going up isn't written out.
+priv fn put_indexed(mut out: str, table: Name, fields: Vec<IndexField>) {
+    out.push(table.text)
+    out.push(" (")
+    for i in 0..fields.len() {
+        if i > 0 { out.push(", ") }
+        out.push(fields[i].name.text)
+        if fields[i].descending { out.push(" desc") }
+    }
+    out.push(")")
+}
+
+/// ` add value 'c'` and the like, which follows the name of a type or a field.
+priv fn put_value_change(mut out: str, change: ValueChange) {
+    match change {
+        .Add(value) => {
+            out.push(" add value ")
+            put_text(mut out, value.text)
+        },
+        .Rename { from, to } => {
+            out.push(" rename value ")
+            put_text(mut out, from.text)
+            out.push(" to ")
+            put_text(mut out, to.text)
+        },
+        .Drop(value) => {
+            out.push(" drop value ")
+            put_text(mut out, value.text)
+        },
+    }
 }
 
 /// Options come in this order whatever order they were written in. `on delete restrict` is left out,
@@ -59,14 +92,7 @@ priv fn put_type(mut out: str, kind: ValueType) {
         .Boolean => out.push("boolean"),
         .Bytes => out.push("bytes"),
         .Json => out.push("json"),
-        .Enum(values) => {
-            out.push("enum (")
-            for i in 0..values.len() {
-                if i > 0 { out.push(", ") }
-                put_text(mut out, values[i].text)
-            }
-            out.push(")")
-        },
+        .Enum(values) => put_enum(mut out, values),
         .Int => out.push("int"),
         .Decimal(places) => {
             out.push("decimal(")
@@ -77,7 +103,17 @@ priv fn put_type(mut out: str, kind: ValueType) {
         .Date => out.push("date"),
         .Time => out.push("time"),
         .Timestamp => out.push("timestamp"),
+        .Named(name) => out.push(name.text),
     }
+}
+
+priv fn put_enum(mut out: str, values: Vec<EnumValue>) {
+    out.push("enum (")
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        put_text(mut out, values[i].text)
+    }
+    out.push(")")
 }
 
 priv fn put_references(mut out: str, tables: Vec<Name>) {
@@ -130,11 +166,12 @@ priv fn put_ends(mut out: str, ends: Ends) {
             out.push(" to ")
             out.push(end.text)
         },
-        .Between { a, b } => {
+        .Between { a, b, inverse } => {
             out.push("between ")
             out.push(a.text)
             out.push(" and ")
             out.push(b.text)
+            if inverse is .Some(own) { put_words(mut out, " inverse ", own) }
         },
     }
 }
@@ -208,11 +245,23 @@ priv fn put_change(mut out: str, r: Request, change: Change) {
             put_words(mut out, "alter column ", column)
             out.push(" drop inverse")
         },
+        .ChangeValue { column, change } => {
+            put_words(mut out, "alter column ", column)
+            put_value_change(mut out, change)
+        },
         .AddRule(rule) => {
             out.push("add ")
             put_rule(mut out, r, rule)
         },
         .DropConstraint(name) => put_words(mut out, "drop constraint ", name),
+        .DropUnique(fields) => {
+            out.push("drop unique ")
+            put_names(mut out, fields)
+        },
+        .DropCheck(condition) => {
+            out.push("drop ")
+            put_check(mut out, r, Check { name: .None, condition })
+        },
         .AddEnds(ends) => {
             out.push("add ")
             put_ends(mut out, ends)
@@ -221,6 +270,10 @@ priv fn put_change(mut out: str, r: Request, change: Change) {
             out.push("drop ")
             put_ends(mut out, ends)
         },
+        .SetPairInverse(name) => put_words(mut out, "set inverse ", name),
+        .DropPairInverse => out.push("drop inverse"),
+        .AddNamedBy(field) => put_words(mut out, "add named by ", field),
+        .DropNamedBy(field) => put_words(mut out, "drop named by ", field),
     }
 }
 

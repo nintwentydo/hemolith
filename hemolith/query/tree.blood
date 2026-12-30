@@ -102,8 +102,13 @@ pub enum Statement {
     AlterTable { table: Name, changes: Vec<Change> },
     /// `with_data` means the writer agreed to lose the rows.
     DropTable { table: Name, with_data: bool },
-    CreateIndex { name: Option<Name>, table: Name, fields: Vec<Name> },
-    DropIndex { name: Name },
+    /// At least one field, and no two the same.
+    CreateIndex { name: Option<Name>, table: Name, fields: Vec<IndexField> },
+    DropIndex(IndexName),
+    /// An enum type with a name, which any table can use. At least one value, and no two the same.
+    CreateType { name: Name, values: Vec<EnumValue> },
+    AlterType { name: Name, change: TypeChange },
+    DropType { name: Name },
 }
 
 @derive(Eq)
@@ -252,9 +257,12 @@ pub struct CreateTable {
     pub name: Name,
     /// At least one. No two have the same name.
     pub fields: Vec<Field>,
-    /// The rules on lines of their own, in the order they were written.
+    /// The rules on lines of their own. The unique ones come first and then the checks, each in the
+    /// order they were written.
     pub rules: Vec<Rule>,
     pub ends: Option<Ends>,
+    /// `named by f`: the field that says which row it is, in messages. It's one of `fields`.
+    pub named_by: Option<Name>,
 }
 
 @derive(Eq)
@@ -289,6 +297,9 @@ pub enum ValueType {
     Date,
     Time,
     Timestamp,
+    /// The name of a type somebody made with `create type`. The parser can't tell whether there is one.
+    /// It's never the name of a type above, or a word that could come after a type.
+    Named(Name),
 }
 
 /// One value of an `enum`. Like a [[Name]], where it was in the text doesn't affect `==`.
@@ -328,8 +339,36 @@ pub enum Rule {
 pub enum Ends {
     /// `from a to b`: one way.
     From { start: Name, end: Name },
-    /// `between a and b`: both ways.
-    Between { a: Name, b: Name },
+    /// `between a and b inverse friends`: both ways. The inverse is what the table at both ends calls
+    /// the rows at the other end, so it belongs to the pair and not to `a` or `b`.
+    Between { a: Name, b: Name, inverse: Option<Name> },
+}
+
+/// One field of an index, and which way it runs. Leaving `asc` out means the same as writing it.
+@derive(Eq)
+pub struct IndexField { pub name: Name, pub descending: bool }
+
+/// Which index to drop. One with no name is known by what it's on.
+@derive(Eq)
+pub enum IndexName {
+    Named(Name),
+    On { table: Name, fields: Vec<IndexField> },
+}
+
+/// What `alter type` can do.
+@derive(Eq)
+pub enum TypeChange {
+    Rename(Name),
+    Value(ValueChange),
+}
+
+/// A change to the values of an enum, whether it has a name or is written on a field.
+@derive(Eq)
+pub enum ValueChange {
+    /// It goes after all the others.
+    Add(EnumValue),
+    Rename { from: EnumValue, to: EnumValue },
+    Drop(EnumValue),
 }
 
 @derive(Eq)
@@ -347,10 +386,23 @@ pub enum Change {
     SetDeleteRule { column: Name, rule: DeleteRule },
     SetInverse { column: Name, inverse: Name },
     DropInverse(Name),
+    /// For a field with its own `enum (...)`, and not one that uses a type with a name.
+    ChangeValue { column: Name, change: ValueChange },
     AddRule(Rule),
     DropConstraint(Name),
+    /// `drop unique (a, b)`, for a rule with no name.
+    DropUnique(Vec<Name>),
+    /// `drop check (condition)`, for a rule with no name.
+    DropCheck(ExprId),
     AddEnds(Ends),
+    /// This never has an inverse in it. Dropping the ends drops their name too.
     DropEnds(Ends),
+    /// `set inverse friends`: a new name for the pair in `between a and b`.
+    SetPairInverse(Name),
+    /// `drop inverse`.
+    DropPairInverse,
+    AddNamedBy(Name),
+    DropNamedBy(Name),
 }
 
 /// What `alter column c type ...` can say. The inverse name and delete rule of a reference have

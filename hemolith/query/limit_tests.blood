@@ -21,6 +21,7 @@ priv fn column(expr: str) -> str { verdict("select $expr from T") }
 test "limits: their sizes" {
     // Changing one of these is a decision, because people will have written requests that rely on it.
     assert MAX_TEXT_BYTES == 262_144
+    assert MAX_STRUCTURE_BYTES == 16_777_216
     assert MAX_DEPTH == 128
     assert MAX_NAME_BYTES == 63
     assert MAX_DECIMAL_DIGITS == 28
@@ -40,6 +41,67 @@ test "limits: text" {
     assert print(request).len() == MAX_TEXT_BYTES + 2
     assert verdict(print(request)) == "too_long"
 }
+
+/// The code of what `parse_structure` says is wrong, and the text it points at. It's `ok` if it reads
+/// and round-trips.
+priv fn structure_verdict(text: str) -> str {
+    match try parse_structure(text) {
+        .Ok(request) => {
+            let same = (try parse_structure(print(request))) is .Ok(again) && again == request
+            if same && real_depth(request) <= MAX_DEPTH { "ok" } else { "doesn't hold up" }
+        },
+        .Err(e) => "${e.code.name()} ${e.text}",
+    }
+}
+
+test "limits: a whole structure" {
+    // Everything but the length and the kinds of statement is the same as for any other request.
+    let table = "create table T (a int)"
+    let room = MAX_STRUCTURE_BYTES - table.len()
+    assert structure_verdict("$table${times(" ", room)}") == "ok"
+    assert structure_verdict("$table${times(" ", room + 1)}") == "too_long "
+    let long = times("create table T (a int, b Status, named by a);\n", 20_000)
+    assert long.len() > MAX_TEXT_BYTES * 3
+    assert structure_verdict(long) == "ok"
+    assert verdict(long) == "too_long"
+    let many = parse_structure(long) catch { Error { .. } => {
+        assert false
+        return
+    } }
+    assert many.statements.len() == 20_000
+    assert structure_verdict("create table T (a int default ${times("(", MAX_DEPTH)}1${times(")", MAX_DEPTH)})") == "ok"
+    assert structure_verdict("create table T (a int default ${times("(", MAX_DEPTH + 1)}1${times(")", MAX_DEPTH + 1)})") == "too_deep ("
+    assert structure_verdict("create table ${times("a", MAX_NAME_BYTES)} (a int)") == "ok"
+    assert structure_verdict("create table ${times("a", MAX_NAME_BYTES + 1)} (a int)").starts_with("bad_name ")
+}
+
+test "limits: a structure only has create, alter and drop" {
+    for text in [table_of_each(), "alter table T add named by a", "drop type T;", "CREATE TYPE T AS ENUM ('a'); Alter Type T Drop Value 'a'"] {
+        assert structure_verdict(text) == "ok"
+        assert verdict(text) == "ok"
+    }
+    // An empty database prints as an empty text.
+    for text in ["", "  \n", "-- nothing yet"] {
+        assert structure_verdict(text) == "ok"
+        assert verdict(text) == "empty_request"
+    }
+    let refused: [(str, str); 12] = [
+        ("select a from T", "select"), ("insert into T set a = 1", "insert"), ("update T set a = 1 where true", "update"),
+        ("delete from T where true", "delete"), ("DELETE one from T where a", "DELETE"), ("from T", "from"), ("with a", "with"),
+        ("begin", "begin"), ("T", "T"), ("(create table T (a int))", "("), ("5", "5"), ("truncate T", "truncate"),
+    ]
+    for i in 0..refused.len() {
+        let (text, word) = refused[i]
+        assert structure_verdict(text) == "not_structure $word"
+        // The first statement being right doesn't let the next one through.
+        assert structure_verdict("drop table T; $text") == "not_structure $word"
+    }
+    assert structure_verdict("crate table T (a int)") == "misspelt_keyword crate"
+    assert structure_verdict("drop table T;; drop table U") == "empty_statement ;"
+    assert structure_verdict(")") == "extra_bracket )"
+}
+
+priv fn table_of_each() -> str { "create type S as enum ('a'); create table T (a S); create index on T (a desc); drop index on T (a desc)" }
 
 test "limits: depth" {
     let most = MAX_DEPTH

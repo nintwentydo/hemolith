@@ -76,7 +76,7 @@ create table Note (
   a text default 'it''s
 ',
   b boolean default false,
-  c bytes default bytes '\\x00ff',
+  c bytes default bytes '00ff',
   d json default json '{\"it''s\": 1}',
   e float default 0.1e0,
   f float default 5e0,

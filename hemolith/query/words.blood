@@ -8,11 +8,11 @@ priv enum Word {
     Select, From, Where, Having, And, Or, Not, Is, Null, True, False, As, Distinct, All, Between, Unique, Check, Constraint, References,
     // Everything else is still an ordinary name wherever a name is expected.
     Add, Alter, Asc, Avg, Boolean, By, Bytes, Cascade, Cheapest, Column, Count, Create, Data, Date, Decimal, Default, Delete, Desc, Drop,
-    Enum, Exists, Float, Group, Index, Insert, Int, Into, Inverse, Json, Limit, List, Max, Min, Now, Offset, On, One, Optional, Order,
-    Paths, Reachable, Rename, Restrict, Set, Shortest, Sum, Table, Text, Time, Timestamp, To, Type, Update, Uuid, With,
+    Enum, Exists, Float, Group, Index, Insert, Int, Into, Inverse, Json, Limit, List, Max, Min, Named, Now, Offset, On, One, Optional, Order,
+    Paths, Reachable, Rename, Restrict, Set, Shortest, Sum, Table, Text, Time, Timestamp, To, Type, Update, Uuid, Value, With,
 }
 
-priv const WORDS: [(Word, str); 74] = [
+priv const WORDS: [(Word, str); 76] = [
     (.Select, "select"), (.From, "from"), (.Where, "where"), (.Having, "having"), (.And, "and"), (.Or, "or"), (.Not, "not"),
     (.Is, "is"), (.Null, "null"), (.True, "true"), (.False, "false"), (.As, "as"), (.Distinct, "distinct"), (.All, "all"),
     (.Between, "between"), (.Unique, "unique"), (.Check, "check"), (.Constraint, "constraint"), (.References, "references"),
@@ -21,24 +21,24 @@ priv const WORDS: [(Word, str); 74] = [
     (.Date, "date"), (.Decimal, "decimal"), (.Default, "default"), (.Delete, "delete"), (.Desc, "desc"), (.Drop, "drop"),
     (.Enum, "enum"), (.Exists, "exists"), (.Float, "float"), (.Group, "group"), (.Index, "index"), (.Insert, "insert"),
     (.Int, "int"), (.Into, "into"), (.Inverse, "inverse"), (.Json, "json"), (.Limit, "limit"), (.List, "list"), (.Max, "max"),
-    (.Min, "min"), (.Now, "now"), (.Offset, "offset"), (.On, "on"), (.One, "one"), (.Optional, "optional"), (.Order, "order"),
+    (.Min, "min"), (.Named, "named"), (.Now, "now"), (.Offset, "offset"), (.On, "on"), (.One, "one"), (.Optional, "optional"), (.Order, "order"),
     (.Paths, "paths"), (.Reachable, "reachable"), (.Rename, "rename"), (.Restrict, "restrict"), (.Set, "set"),
     (.Shortest, "shortest"), (.Sum, "sum"), (.Table, "table"), (.Text, "text"), (.Time, "time"), (.Timestamp, "timestamp"),
-    (.To, "to"), (.Type, "type"), (.Update, "update"), (.Uuid, "uuid"), (.With, "with"),
+    (.To, "to"), (.Type, "type"), (.Update, "update"), (.Uuid, "uuid"), (.Value, "value"), (.With, "with"),
 ]
 
-priv const WORD_COUNT: u64 = 74
+priv const WORD_COUNT: u64 = 76
 
 /// The first eight letters of each word in [[WORDS]], packed as [[pack]] does.
-priv const HEADS: [u64; 74] = word_heads()
+priv const HEADS: [u64; 76] = word_heads()
 
 /// Where in [[WORDS]] to look for a word, by [[slot_of]]. `NO_WORD` ends the search. It's worked
 /// out when Hemolith is compiled, and has room to spare so most lookups take one step.
 priv const SLOTS: [u8; 256] = word_slots()
 priv const NO_WORD: u8 = 255
 
-priv fn word_heads() -> [u64; 74] {
-    let heads: [u64; 74] = [0; 74]
+priv fn word_heads() -> [u64; 76] {
+    let heads: [u64; 76] = [0; 76]
     for i in 0..WORD_COUNT { heads[i] = pack(WORDS[i].1, 0, WORDS[i].1.len()) }
     heads
 }
@@ -104,4 +104,18 @@ priv fn word_text(word: Word) -> str {
 priv fn is_reserved(word: Word) -> bool {
     word is .Select | .From | .Where | .Having | .And | .Or | .Not | .Is | .Null | .True | .False | .As | .Distinct | .All
         | .Between | .Unique | .Check | .Constraint | .References
+}
+
+/// Whether a word that isn't reserved still can't be what a new type is called. It would mean
+/// something else as a field's type:
+///
+/// - `a text` is a field of a type we already have.
+/// - `a optional`, `a default 1`, `a inverse b` and `a on delete cascade` have left the type out.
+/// - `named by a` is what a row goes by, so it can't also be a field called `named`.
+///
+/// Every other word can only be read one way there, because a type has nothing after it but an option,
+/// a comma or a bracket. [[is_other_type]] refuses a few more to keep their hints.
+priv fn is_type_word(word: Word) -> bool {
+    word is .Text | .Boolean | .Bytes | .Json | .Enum | .Int | .Decimal | .Float | .Date | .Time | .Timestamp
+        | .Optional | .Default | .Inverse | .On | .By
 }
