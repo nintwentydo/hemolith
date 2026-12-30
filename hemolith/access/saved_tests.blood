@@ -1,0 +1,301 @@
+/// Saved bytes: they read back as the same state, and nothing that isn't a state gets in.
+namespace hemolith.access
+
+// --- Bytes written by hand, from the description at the top of saved.blood ----------------------
+
+priv fn name_bytes(name: str) -> Vec<u8> {
+    let out: Vec<u8> = [name.len().to_u8()]
+    out.push_bytes(name)
+    out
+}
+
+priv fn ids_bytes(ids: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(ids.len().to_u32())
+    for id in ids { out.push_u64_le(id) }
+    out
+}
+
+/// A role with grants that are already bytes.
+priv fn role_bytes(id: u64, name: str, grants: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(id)
+    out.push_bytes(name_bytes(name))
+    out.push_u32_le(grants.len().to_u32())
+    for g in grants { out.push_bytes(g) }
+    out
+}
+
+/// A user whose kind, with whatever goes with it, is already bytes. Every byte of the hash is the ID.
+priv fn user_bytes(id: u64, name: str, kind: [u8], roles: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(id)
+    out.push_bytes(name_bytes(name))
+    for _i in 0u64..32 { out.push(id.to_u8()) }
+    out.push_bytes(kind)
+    out.push_bytes(ids_bytes(roles))
+    out
+}
+
+priv fn state_bytes(next_user: u64, next_role: u64, roles: [Vec<u8>], users: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_u64_le(next_user)
+    out.push_u64_le(next_role)
+    out.push_u32_le(roles.len().to_u32())
+    for r in roles { out.push_bytes(r) }
+    out.push_u32_le(users.len().to_u32())
+    for u in users { out.push_bytes(u) }
+    out
+}
+
+priv fn everywhere(allowed: u8) -> Vec<u8> { [0, allowed] }
+priv fn in_database(d: u8, allowed: u8) -> Vec<u8> { [1, d, 0, 0, 0, allowed] }
+priv fn on_table(d: u8, t: u8, allowed: u8) -> Vec<u8> { [2, d, 0, 0, 0, t, 0, 0, 0, allowed] }
+
+/// The kind of a manager who can hand out these roles.
+priv fn manager(ids: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_bytes(ids_bytes(ids))
+    out
+}
+
+/// The kind of a user this manager made.
+priv fn made_by(id: u64) -> Vec<u8> {
+    let out: Vec<u8> = [3]
+    out.push_u64_le(id)
+    out
+}
+
+/// Roles 0, 2 and 3. Admin 0, manager 1 who can hand out 0 and 3, its user 4 with role 3, and 5 made by an admin.
+priv fn good_roles() -> Vec<Vec<u8>> {
+    [role_bytes(0, "all", [everywhere(32), in_database(1, 63), in_database(2, 16), on_table(1, 4, 15), on_table(3, 1, 1)]),
+     role_bytes(2, "b", []), role_bytes(3, "é", [on_table(1, 1, 2)])]
+}
+
+priv fn good_users() -> Vec<Vec<u8>> {
+    [user_bytes(0, "root", [0], []), user_bytes(1, "max", manager([0, 3]), [2]),
+     user_bytes(4, "una", made_by(1), [3]), user_bytes(5, "sam", [2], [0, 2])]
+}
+
+priv fn good_bytes() -> Vec<u8> { state_bytes(9, 4, good_roles(), good_users()) }
+
+test "bytes written by hand read as the state they describe, and write out the same" {
+    provide { std.sys.Random.Fixed } {
+        let bytes = good_bytes()
+        let s = State.from_bytes(bytes)?
+        assert s.to_bytes() == bytes
+        let root = Login { user: 0 }
+        let users = s.list_users(root)?
+        assert users.len() == 4
+        assert users[1] == UserInfo { name: "max", kind: .Manager, maker: .None, roles: ["b"], hands_out: ["all", "é"] }
+        assert users[2] == UserInfo { name: "una", kind: .Ordinary, maker: .Some("max"), roles: ["é"], hands_out: [] }
+        assert users[3] == UserInfo { name: "sam", kind: .Ordinary, maker: .None, roles: ["all", "b"], hands_out: [] }
+        assert s.users[2].hash == [4u8; 32]
+        let roles = s.list_roles(root)?
+        if roles[0].permissions is .Some(ps) {
+            assert permission_words(ps) == "add 1.*,add 1.4,change 1.*,change 1.4,delete 1.*,delete 1.4,export *,export 1,read 1.*,read 1.4,read 3.1,structure 1,structure 2"
+        } else { assert false }
+        // New ones carry on from the next ID, not the first free one.
+        s.create_role(root, "new")?
+        let _ = taken(s.create_user(root, "new", .Ordinary, [], .Some(a_password("new")))?)
+        assert s.roles[3].id == 4 && s.users[4].id == 9
+    }
+}
+
+test "an empty state saves and reads back" {
+    provide { std.sys.Random.Fixed } {
+        let bytes = State.new()?.to_bytes()
+        assert bytes == state_bytes(0, 0, [], [])
+        let s = State.from_bytes(bytes)?
+        assert s.to_bytes() == bytes && !s.has_admin()
+    }
+}
+
+priv fn damage_in(bytes: [u8]) -> Option<Damage> needs { std.sys.Random } {
+    try { let _ = State.from_bytes(bytes)?; .None } catch {
+        Error.BadBytes { at, damage } => { assert at <= bytes.len; .Some(damage) },
+        _ => { assert bytes.len == std.u64.MAX; .None },
+    }
+}
+
+test "every kind of damage is refused, and named" {
+    provide { std.sys.Random.Fixed } {
+        let roles = good_roles()
+        let users = good_users()
+        let root = users[0].clone()
+        assert damage_in(good_bytes()) == .None
+
+        assert damage_in([]) == .Some(.CutShort)
+        assert damage_in([0]) == .Some(.UnknownVersion)
+        assert damage_in([2]) == .Some(.UnknownVersion)
+        let longer = good_bytes()
+        longer.push(0)
+        assert damage_in(longer) == .Some(.TrailingBytes)
+
+        // One role that's wrong in one way.
+        let long_name = std.text.repeat("n", 129)
+        let bad_roles: Vec<(Vec<u8>, Damage)> = [
+            (role_bytes(4, "r", []), .IdNotGivenOut),
+            (role_bytes(0, "", []), .BadName),
+            (role_bytes(0, long_name, []), .BadName),
+            (role_bytes(0, "r", [everywhere(0)]), .UnknownValue),
+            (role_bytes(0, "r", [everywhere(1)]), .UnknownValue),
+            (role_bytes(0, "r", [everywhere(16)]), .UnknownValue),
+            (role_bytes(0, "r", [in_database(1, 64)]), .UnknownValue),
+            (role_bytes(0, "r", [in_database(1, 128 | 1)]), .UnknownValue),
+            (role_bytes(0, "r", [on_table(1, 1, 16)]), .UnknownValue),
+            (role_bytes(0, "r", [on_table(1, 1, 32)]), .UnknownValue),
+            (role_bytes(0, "r", [[3, 1]]), .UnknownValue),
+            (role_bytes(0, "r", [on_table(1, 1, 1), on_table(1, 1, 2)]), .OutOfOrder),
+            (role_bytes(0, "r", [on_table(1, 2, 1), on_table(1, 1, 1)]), .OutOfOrder),
+            (role_bytes(0, "r", [on_table(1, 1, 1), in_database(1, 1)]), .OutOfOrder),
+            (role_bytes(0, "r", [in_database(1, 1), everywhere(32)]), .OutOfOrder),
+        ]
+        for (role, damage) in bad_roles { assert damage_in(state_bytes(9, 4, [role.clone()], [])) == .Some(damage) }
+        assert damage_in(state_bytes(9, 4, [roles[1].clone(), roles[0].clone()], [])) == .Some(.OutOfOrder)
+        assert damage_in(state_bytes(9, 4, [roles[1].clone(), roles[1].clone()], [])) == .Some(.OutOfOrder)
+        assert damage_in(state_bytes(9, 4, [role_bytes(0, "r", []), role_bytes(1, "r", [])], [])) == .Some(.NameTwice)
+        let not_text = role_bytes(0, "ab", [])
+        not_text[10] = 0xff
+        assert damage_in(state_bytes(9, 4, [not_text], [])) == .Some(.BadName)
+
+        // One user that's wrong in one way, after the admin.
+        let bad_users: Vec<(Vec<u8>, Damage)> = [
+            (user_bytes(9, "u", [2], []), .IdNotGivenOut),
+            (user_bytes(0, "u", [2], []), .OutOfOrder),
+            (user_bytes(6, "", [2], []), .BadName),
+            (user_bytes(6, long_name, [2], []), .BadName),
+            (user_bytes(6, "root", [2], []), .NameTwice),
+            (user_bytes(6, "u", [4], []), .UnknownValue),
+            (user_bytes(6, "u", [2], [1]), .UnknownRole),
+            (user_bytes(6, "u", [2], [4]), .IdNotGivenOut),
+            (user_bytes(6, "u", [2], [2, 0]), .OutOfOrder),
+            (user_bytes(6, "u", [2], [2, 2]), .OutOfOrder),
+            (user_bytes(6, "u", manager([1]), []), .UnknownRole),
+            (user_bytes(6, "u", manager([3, 2]), []), .OutOfOrder),
+            // Made by nobody, by an admin, or by itself.
+            (user_bytes(6, "u", made_by(5), []), .UnknownMaker),
+            (user_bytes(6, "u", made_by(0), []), .UnknownMaker),
+            (user_bytes(6, "u", made_by(6), []), .UnknownMaker),
+        ]
+        for (user, damage) in bad_users { assert damage_in(state_bytes(9, 4, roles, [root.clone(), user.clone()])) == .Some(damage) }
+
+        // Made by an ordinary user, by a manager that comes later, and with a role off the manager's list.
+        let max = users[1].clone()
+        let una = users[2].clone()
+        assert damage_in(state_bytes(9, 4, roles, [root.clone(), max.clone(), una, user_bytes(6, "u", made_by(4), [])])) == .Some(.UnknownMaker)
+        assert damage_in(state_bytes(9, 4, roles, [root.clone(), user_bytes(1, "u", made_by(4), []), user_bytes(4, "m", manager([]), [])])) == .Some(.UnknownMaker)
+        assert damage_in(state_bytes(9, 4, roles, [root.clone(), max.clone(), user_bytes(6, "u", made_by(1), [2])])) == .Some(.RoleOffMakersList)
+        assert damage_in(state_bytes(9, 4, roles, [root.clone(), max.clone(), user_bytes(6, "u", made_by(1), [0, 2, 3])])) == .Some(.RoleOffMakersList)
+        assert damage_in(state_bytes(9, 4, roles, [root.clone(), max.clone(), user_bytes(6, "u", made_by(1), [0, 3])])) == .None
+    }
+}
+
+/// Goes through the state's fields and checks every rule again, without using the code that keeps them.
+priv fn keeps_the_rules(s: State) -> bool {
+    let names: Set<str> = Set.new()
+    for r in s.roles {
+        if r.id >= s.next_role || r.name.is_empty() || r.name.len() > 128 || !names.insert(r.name.clone()) { return false }
+        for g in r.grants { if g.allowed == 0 || g.allowed > 63 { return false } }
+    }
+    let role_there = [r.id for r in s.roles]
+    let people: Set<str> = Set.new()
+    for u in s.users {
+        if u.id >= s.next_user || u.name.is_empty() || u.name.len() > 128 || !people.insert(u.name.clone()) { return false }
+        for id in u.roles { if !role_there.contains(id) { return false } }
+        if u.standing is .Manager { hands_out } { for id in hands_out { if !role_there.contains(id) { return false } } }
+        if u.standing is .Ordinary { maker: .Some(maker) } {
+            let list: Option<Vec<u64>> = .None
+            for m in s.users { if m.id == maker { if m.standing is .Manager { hands_out } { list = .Some(hands_out.clone()) } } }
+            let .Some(allowed) = list else { return false }
+            for id in u.roles { if !allowed.contains(id) { return false } }
+        }
+    }
+    true
+}
+
+/// What came of feeding in some bytes.
+@derive(Copy, Eq)
+priv enum Fate { Refused, Same, Wrong }
+
+/// Whatever is accepted has to write out as exactly the bytes that came in, and keep every rule.
+priv fn feed(bytes: [u8]) -> Fate {
+    provide { std.sys.Random.Fixed } {
+        try {
+            let s = State.from_bytes(bytes)?
+            if s.to_bytes() == bytes && keeps_the_rules(s) { .Same } else { .Wrong }
+        } catch { e => if e is .BadBytes { .. } { .Refused } else { .Wrong } }
+    }
+}
+
+test "every one-byte change to saved bytes is refused or reads as a state that keeps the rules" {
+    let bytes = good_bytes()
+    let accepted: u64 = 0
+    let refused: u64 = 0
+    for at in 0u64..bytes.len() {
+        for change in 1u64..256 {
+            let changed = bytes.clone()
+            changed[at] = changed[at] ^ change.to_u8()
+            match feed(changed) {
+                .Same => accepted += 1,
+                .Refused => refused += 1,
+                .Wrong => assert at == bytes.len(),
+            }
+        }
+    }
+    assert accepted + refused == bytes.len() * 255
+    // Some land on a password hash, a name or a permission, and those are fine.
+    assert accepted > 1000 && refused > 10_000
+}
+
+test "saved bytes cut short anywhere are refused" {
+    let bytes = good_bytes()
+    for len in 0u64..bytes.len() { assert feed(bytes[0..len]) == .Refused }
+    assert feed(bytes) == .Same
+}
+
+test "junk, and real bytes with pieces moved, dropped or repeated, never get past the rules" {
+    let good = good_bytes()
+    let accepted: u64 = 0
+    verify.property(.{ name: "junk", seed: 77, trials: 20_000 }) { mut t =>
+        let bytes = if t.pick(4) == 0 {
+            let junk = t.bytes(200)
+            // Give it a chance to get past the version.
+            if !junk.is_empty() && t.pick(4) != 0 { junk[0] = 1 }
+            junk
+        } else {
+            let from = t.pick(good.len())
+            let to = from + t.pick(good.len() - from + 1)
+            let at = t.pick(good.len() + 1)
+            let out: Vec<u8> = good[0..at].to_vec()
+            out.push_bytes(good[from..to])
+            // Carry on after the piece, or from where it was put.
+            out.push_bytes(good[if t.pick(2) == 0 { at } else { to }..good.len()])
+            out
+        }
+        let fate = feed(bytes)
+        if fate == .Same { accepted += 1 }
+        fate != .Wrong
+    }
+    assert accepted > 0
+}
+
+test "a length that promises more than is there doesn't use up memory" {
+    provide { std.sys.Random.Fixed } {
+        // The most a u32 can say: roles, grants of a role, users, a manager's list, and a user's roles.
+        let most: Vec<u8> = [255, 255, 255, 255]
+        let starts: Vec<Vec<u8>> = [
+            state_bytes(9, 4, [], [])[0..17].to_vec(),
+            state_bytes(9, 4, [role_bytes(0, "r", [])], [])[0..31].to_vec(),
+            state_bytes(9, 4, [], [])[0..21].to_vec(),
+            state_bytes(9, 4, [], [user_bytes(0, "m", manager([]), [])])[0..68].to_vec(),
+            state_bytes(9, 4, [], [user_bytes(0, "u", [2], [])])[0..68].to_vec(),
+        ]
+        for start in mut starts {
+            start.push_bytes(most)
+            let before = std.perf.heap_bytes()
+            assert damage_in(start) == .Some(.CutShort)
+            assert std.perf.heap_bytes() - before < 10_000
+        }
+    }
+}

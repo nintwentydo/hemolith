@@ -179,7 +179,7 @@ priv fn reply_to(mut r: Replay, request: [str]) -> str needs { std.sys.Random } 
 }
 
 /// Logs in as the user just made, so later requests can come from it even after it's removed.
-priv fn remember(mut r: Replay, name: str, password: str) needs { std.sys.Random } fails { Error } {
+priv fn remember(mut r: Replay, name: str, password: str) fails { Error } {
     let login = r.state.log_in(name, password)?
     r.logins.push(login)
     r.issued.push((name.clone(), password.clone()))
@@ -251,13 +251,13 @@ priv fn roles_word(s: State, by: Login) -> str {
 }
 
 /// Everything anyone can see, spelled the way `World.state` in Python spells it.
-priv fn everything(r: Replay, needs: [Need]) -> str needs { std.sys.Random } {
+priv fn everything(r: Replay, needs: [Need]) -> str {
     let out = ""
     for i in 0u64..r.logins.len() {
         let by = r.logins[i]
         out.push("users $i ${users_word(r.state, by)}\n")
         out.push("roles $i ${roles_word(r.state, by)}\n")
-        let gone = try { r.state.check(by, [])?; false } catch { _ => true }
+        let gone = (try r.state.check(by, [])) is .Err(_)
         out.push("can $i ")
         if gone { out.push("gone") } else {
             for n in needs { out.push(if (try r.state.check(by, [n])) is .Ok(_) { "1" } else { "0" }) }

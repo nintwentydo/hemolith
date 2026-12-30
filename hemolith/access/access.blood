@@ -268,17 +268,19 @@ pub fn State.add_admin_without_login(mut s: State, name: str, password: Option<s
 
 /// Logs someone in. A wrong name and a wrong password get the same error after the same work.
 pub fn State.log_in(s: State, name: str, password: str) -> Login fails { Error } {
-    s.match_login(name, std.crypto.sha256(password))?
+    match_login(s, name, std.crypto.sha256(password))?
 }
 
 /// What an unknown name is compared with. Nobody knows a password with this hash.
 priv const STAND_IN_HASH: [u8; 32] = [0u8; 32]
 
-priv fn State.match_login(s: State, name: str, hash: [u8; 32]) -> Login fails { Error } {
-    let id = s.user_ids.get_cloned_str(name) ?? NO_ID
-    let found = find_user(s, id)
-    let exists = found.is_some()
-    let kept = match found { .Some(u) => u.hash, .None => STAND_IN_HASH }
+/// Logs in whoever has this name and hash.
+priv fn match_login(s: State, name: str, hash: [u8; 32]) -> Login fails { Error } {
+    let known = s.user_ids.get_cloned_str(name)
+    let exists = known.is_some()
+    // An unknown name looks up an ID too, picked by the hash, so it takes as long. What it finds isn't used.
+    let id = known ?? std.bytes.load_u64_le(hash, 0) % std.num.max(s.next_user, 1)
+    let kept = match find_user(s, id) { .Some(u) if exists => u.hash, _ => STAND_IN_HASH }
     // Both answers are in before either is looked at.
     let matches = std.crypto.ct_eq(hash, kept)
     if exists && matches { Login { user: id } } else { fail Error.BadLogin }
@@ -426,7 +428,7 @@ pub fn State.remove_user(mut s: State, by: Login, name: str) -> Vec<str> fails {
     let id = user.id
     let gone = [u.name.clone() for u in s.users if u.goes_with(id)]
     s.users.retain { u => !u.goes_with(id) }
-    for name in gone { let _ = s.user_ids.remove(name) }
+    for old in gone { let _ = s.user_ids.remove(old) }
     gone
 }
 
@@ -753,7 +755,7 @@ priv fn make_password() -> str needs { std.sys.Random } fails { Error } {
     for b in raw {
         // 248 is the last multiple of 62 a byte can hold. Bytes from there up would make the first
         // few letters likelier.
-        if b < 248 && text.len() < MADE_PASSWORD_LEN { text.push_byte(PASSWORD_LETTERS[(b % 62).to_u64()]) }
+        if b < 248 && text.len() < MADE_PASSWORD_LEN { text.push_byte(PASSWORD_LETTERS[(b % 62).to_u64()] & 127) }
     }
     if text.len() == MADE_PASSWORD_LEN { text } else { fail Error.RandomFailed }
 }

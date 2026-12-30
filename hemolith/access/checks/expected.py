@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Works out what hemolith.access should answer, without using any of its code.
 
-It writes two Blood test files next to itself:
+It writes three Blood test files next to itself:
 
   permission_answers_tests.blood  every permission, and every pair, against every need
   history_tests.blood             thousands of random requests, with each reply and the state after it
+  password_hashes_tests.blood     a few passwords and their hashes
 
 Run it with no arguments to write them, or with --check to see whether they're up to date.
 `--history N --step S` prints the state in words after step S of history N, to help when a digest differs.
@@ -452,6 +453,14 @@ def history_file():
         "HISTORY", lines, {"HISTORY_REQUESTS": HISTORIES * STEPS})
 
 
+def hash_file():
+    """SHA-256 either side of its 55, 56 and 64 byte edges, and with longer characters."""
+    texts = ["a" * n for n in (20, 32, 55, 56, 63, 64, 65, 119, 120, 1000)]
+    texts += ["é" * 20, "correct horse battery staple", "🔑" * 21]
+    lines = [t + " = " + hashlib.sha256(t.encode()).hexdigest() for t in texts]
+    return blood_file("Passwords and their SHA-256.", "PASSWORD_HASHES", lines, {"PASSWORD_HASH_CASES": len(lines)})
+
+
 # --- Writing the Blood files --------------------------------------------------------------------
 
 
@@ -473,7 +482,8 @@ def main():
                 print("reply:  ", answer)
                 print(world.state(), end="")
         return
-    files = {"permission_answers_tests.blood": permission_file(), "history_tests.blood": history_file()}
+    files = {"permission_answers_tests.blood": permission_file(), "history_tests.blood": history_file(),
+             "password_hashes_tests.blood": hash_file()}
     stale = [n for n, text in files.items() if not (HERE / n).exists() or (HERE / n).read_text() != text]
     if args == ["--check"]:
         sys.exit("out of date: " + ", ".join(stale) if stale else 0)
