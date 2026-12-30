@@ -173,9 +173,11 @@ enum Scene {
     PinnedGone,
     /// A reader has missed a page and is reading the file while that page is forgotten.
     LateForget,
+    /// Two threads on one handle miss a page each, and one frame is set aside for both of them.
+    OneSpare,
 }
 
-fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .PinnedGone | .Again | .Deep => 3, .Unsaved => 4, _ => 2 } }
+fn Scene.frames(s: Scene) -> u64 { match s { .Nested | .Replace | .Shared | .Pinned | .PinnedGone | .Again | .Deep | .OneSpare => 3, .Unsaved => 4, _ => 2 } }
 fn Scene.threads(s: Scene) -> u64 { match s { .Reuse | .Shared => 3, _ => 2 } }
 
 fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
@@ -186,7 +188,11 @@ fn Scene.set_up(s: Scene, w: World, c: Cache<Turns>) {
         .LateKeep | .KeepOver | .TwoKeeps | .LateForget => { w.file[0].store(1, .Relaxed); w.newest[0].store(1, .Relaxed) },
         .Unsaved => { let _ = w.put(c, 0, 1); w.save(c, 1, 1); w.save(c, 2, 1) },
         .OldTicket => {},
-        .Spare => { w.save(c, 0, 1); w.save(c, 1, 1); w.file[2].store(1, .Relaxed); w.newest[2].store(1, .Relaxed) },
+        .Spare | .OneSpare => {
+            w.save(c, 0, 1)
+            w.save(c, 1, 1)
+            for name in [2u64, 3] { w.file[name].store(1, .Relaxed); w.newest[name].store(1, .Relaxed) }
+        },
     }
 }
 
@@ -197,6 +203,7 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
             .Reuse | .Shared => w.read(r, me - 1) {},
             .Nested => w.read(r, 0) { w.read(r, 1) {} },
             .Again => w.read(r, 0) { w.read(r, 0) {} },
+            .OneSpare => w.read(r, 3) {},
             .Deep => w.read(r, 0) { w.read(r, 1) { w.read(r, 2) {} } },
             .Newcomer => match try c.open_seat() {
                 .Ok(seat) => { w.read(seat.reader(r.file), 0) {}; Seat.close(move seat) },
@@ -238,7 +245,7 @@ fn Scene.act(s: Scene, me: u64, w: World, c: Cache<Turns>, r: Reader<Turns>) {
             c.forget(w.numbers[0])
             w.newest[0].store(0, .SeqCst)
         },
-        .Spare => w.read(r, 2) {},
+        .Spare | .OneSpare => w.read(r, 2) {},
         .OldTicket => {
             let one = w.put(c, 0, 1)
             w.file[0].store(1, .SeqCst)
@@ -275,7 +282,7 @@ priv fn one_order(s: Scene, w: World, c: Cache<Turns>, file: view std.os.Fd, mut
     defer Seat.close(move second)
     let third = c.open_seat()?
     defer Seat.close(move third)
-    let readers = [first.reader(file), second.reader(file), if s == .Shared { second.reader(file) } else { third.reader(file) }]
+    let readers = [first.reader(file), if s == .OneSpare { first.reader(file) } else { second.reader(file) }, if s == .Shared { second.reader(file) } else { third.reader(file) }]
     let threads = s.threads()
     s.set_up(w, c)
     c.steps.reset(threads)
