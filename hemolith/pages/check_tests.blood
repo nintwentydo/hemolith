@@ -173,8 +173,13 @@ test "a page that's in the wrong place is refused, even with the right checksum"
         let val: Vec<u8> = []
         assert (try get(s, root, [1u8], mut val)) == .Err(refused)
         reads_fail(toy, file, refused, "level")?
+        // Straight away, and not once it has handed out what's in the first leaf.
+        let c = Cursor.open(s, root, [], .None, .Forwards)
+        assert (try c.next()) == .Err(refused)
         let w = Write.begin(s, toy.names, 6)
         assert (try w.put(1, [1u8], [])) == .Err(refused)
+        let w = Write.begin(s, toy.names, 6)
+        assert (try w.delete(1, [9u8])) == .Err(refused)
         assert (try copy_page(mut w, root.at, 1)) == .Err(refused)
         let w = Write.begin(s, toy.names, 6)
         assert (try w.clear(1)) == .Err(refused)
@@ -202,9 +207,24 @@ test "an entry that isn't all inside its page is never used" {
         let b = good.clone()
         b.put_u16_le(e.key - 2, (PAGE - e.val + 1).to_u16())
         assert entry_of(Plain { bytes: b }, h, i).is_none() && !is_whole_tree_page(Plain { bytes: b })
-        // One that starts among the slots.
+        // One that starts in the empty part, before all the others.
         let b = good.clone()
-        b.put_u16_le(h.keys + i * 8, (h.vals - 1).to_u16())
+        b.put_u16_le(h.keys + i * 8, (h.vals - 40).to_u16())
         assert entry_of(Plain { bytes: b }, h, i).is_none() && !is_whole_tree_page(Plain { bytes: b })
+    }
+}
+
+test "the full check notices a page that went bad in memory" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for page in [10u64, 12, 14, 15] {
+            let toy = build(.Nothing)
+            // A part of the page that only the checksum covers.
+            if toy.shelf[page] is .Some(p) { p.words.words[WORDS - 20].store(1, .Relaxed) }
+            let found = check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, [])
+            assert found.len() > 0 && found[0].page.to_u64() == page
+            assert found[0].what == .Unreadable { error: Error.Damaged { page: page.to_u32(), what: .Checksum } }
+        }
     }
 }
