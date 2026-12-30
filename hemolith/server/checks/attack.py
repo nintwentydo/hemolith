@@ -644,10 +644,10 @@ def too_many_connections(server, ann):
 
 
 def too_busy(server, ann):
-    with_time = [threading.Thread(target=lambda: server.client().ask("wait 1500")) for _ in range(2)]
+    with_time = [threading.Thread(target=lambda: server.client().ask("wait 3000")) for _ in range(2)]
     for t in with_time:
         t.start()
-    time.sleep(0.3)
+    wait_until_held(server, "running", 2)
     try:
         server.client().ask("who")
         raise Wrong("a third request ran beside two")
@@ -720,19 +720,29 @@ def more_memory_than_there_is(server, ann):
     print(f"      {len(worked)} of 12 big ones ran beside {small} small ones (slowest {slowest * 1000:.0f} ms), in {grew / MB:.0f} MB")
 
 
+def wait_until_held(server, what, least=1):
+    """What the server holds, once it holds this much of one thing. A fixed wait is too short on a busy machine."""
+    until = time.monotonic() + 5
+    while True:
+        held = server.held()
+        if held[what] >= least:
+            return held
+        expect(time.monotonic() < until, f"nothing was held for {what}: {held}")
+        time.sleep(0.01)
+
+
 def two_structures_at_once(server, ann):
     """One structure at a time, with its own limits, and queries carry on beside it."""
     c = server.client(timeout=30)
     got = []
 
     def structure():
-        status, body = c.post("/structure", query("read 1200 " + "x" * 5_000))
+        status, body = c.post("/structure", query("read 3000 " + "x" * 5_000))
         got.append((status, json.loads(body).get("rows")))
 
     t = threading.Thread(target=structure)
     t.start()
-    time.sleep(0.3)
-    held = server.held()
+    held = wait_until_held(server, "reading")
     expect(held["structures"] == 1 and held["reading"] == 16 * MB, f"while a structure was read, {held}")
     status, body = server.client().post("/structure", query("who"))
     expect(status == 503 and code_of(body) == "structure_busy", f"a second structure got {status} {body[:200]}")
@@ -788,9 +798,8 @@ def leaving_gives_memory_back(server, ann):
         for path in (b"/query", b"/structure"):
             s = connect(server.port)
             s.sendall(post(ann, query(text, time_limit_ms=limit), line=b"POST " + path + b" HTTP/1.1"))
-            time.sleep(0.15)
             if limit == 60_000:
-                expect(server.held()["reading"] > 0, "nothing was set aside")
+                wait_until_held(server, "reading")
                 (reset if path == b"/query" else socket.socket.close)(s)
             else:
                 expect(b'"error"' in s.recv(65536), "no error")

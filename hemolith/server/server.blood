@@ -303,7 +303,7 @@ priv fn cannot(what: str, e: std.sys.IoError) -> StartError { StartError { messa
 /// connection, or with accepting, ends this.
 priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, waiting: std.sync.Channel<std.os.Fd>,
                           extra: std.sync.Channel<std.os.Fd>, shared: Shared)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -326,7 +326,7 @@ priv fn accept_until_told(listener: std.os.Fd, signals: std.sys.SignalWatcher, w
 }
 
 /// Whether a signal means stop. The other one asks how much is in use.
-priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool needs { std.sys.Stdio } {
+priv fn must_stop(signal: Option<std.sys.Signal>, shared: Shared) -> bool {
     match signal {
         .Some(.Usr1) => { say(shared.log, held_line(shared)); false },
         .Some(_) => true,

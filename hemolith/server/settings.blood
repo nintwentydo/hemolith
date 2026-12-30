@@ -32,13 +32,17 @@ pub struct Settings {
     pub structures_running: u64 = 1
     /// Memory for reading the text of all requests together. Reading takes far more than the text itself,
     /// so each one's worst case is set aside before it runs.
-    pub max_reading_bytes: u64 = 2_147_483_648
-    /// What's set aside for each byte of text.
-    pub reading_bytes_per_byte: u64 = 225
-    /// The most to set aside for one query. The parser has to refuse one that would take more.
-    pub query_reading_bytes: u64 = 67_108_864
-    /// The same for one structure.
-    pub structure_reading_bytes: u64 = 2_147_483_648
+    pub max_reading_bytes: u64 = 1_073_741_824
+    /// What's set aside for each byte of text. The parser was tried with 36 shapes of text, and the most
+    /// it took was 197 bytes for each byte.
+    pub reading_bytes_per_byte: u64 = 200
+    /// The most to set aside for one query.
+    ///
+    /// **This relies on limits that the parser doesn't have yet.** It has to refuse a query that would take
+    /// more than this. Until it does, one query of 256 KiB can take 47 MB, and only 20 MiB is set aside.
+    pub query_reading_bytes: u64 = 20_971_520
+    /// The same for one structure, and it relies on the same limits.
+    pub structure_reading_bytes: u64 = 251_658_240
     /// A request that needs no more than this doesn't have to wait for the others. That can add up to
     /// this times `running`, on top of `max_reading_bytes`.
     pub small_reading_bytes: u64 = 1_048_576
