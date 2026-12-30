@@ -60,7 +60,8 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
             let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
             might_name(mut c, link.table)
-            take_effort(mut c, c.needs.len() + c.named.len() + reached.len() + cleared.len(), name.span)?
+            // It looks each table up in these. Going past a number takes much less than most of what's counted.
+            take_effort(mut c, 1 + (c.needs.len() + c.named.len() + reached.len() + cleared.len()) / 8, name.span)?
             if hides(q, link.table) {
                 // This need can't be met, so it stops here. Any other refusal comes first, because this one
                 // says that there's a table.

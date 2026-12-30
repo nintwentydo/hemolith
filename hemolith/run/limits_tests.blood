@@ -607,6 +607,19 @@ test "a long best value doesn't leave its room behind" {
     }
 }
 
+test "finding a row's number by its ID costs work" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (n int); create table Knows (x references Person, y references Person, between x and y inverse friends); create table Note (about references Person)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into Person set n = $i; insert into Note set about = one(Person where n = $i)" for i in 0..100u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 200 "
+        // For each note: the note, the number of the row it points at, and a look for links that aren't there.
+        let (with, without) = (least_work(store, "select count(*) as c from Note where exists(about.friends)"), least_work(store, "select count(*) as c from Note where about is not null"))
+        if with - without < 190 || with - without > 210 { dbg("$with and $without units") }
+        assert with - without >= 190 && with - without <= 210
+    }
+}
+
 test "copying, comparing or hashing something long costs work by its length" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (n int); create table V (j json optional); create table Long (words text, more text, j json); create table Short (words text, more text, j json)")?
@@ -661,18 +674,21 @@ test "long rows bring the next look at the clock closer" {
             }
             for i in table + 1..table + 50 { assert say(store, "insert into Step set a = one(Long where n = ${i - 1}), b = one(Long where n = $i)", Params.new(), anything) == "changed 1 " }
         }
-        // The first 50 rows of `Long` hold five million bytes, so that's four or five looks. The rest hold next to nothing.
-        for text in [
-            "select count(long.words) as c from K where long.n >= A and long.n < B",
-            "select count(*) as c from K as k where exists(Long as x where x.id = k.long.id and x.n < 0)",
-            "select end.n as c from reachable(Step) where start.n = A",
-            "alter table Long add check (n < 400)",
-            "delete from Owner where n > A and n <= B",
+        // The first 50 rows of `Long` hold five million bytes, so that's four or five more looks than for the rest,
+        // which hold next to nothing.
+        let all_right = true
+        for (text, other) in [
+            ("select count(long.n) as c from K where long.n >= 0 and long.n < 50", "select count(*) as c from K where long is not null"),
+            ("select count(*) as c from K as k where k.long.n < 50 and exists(Long as x where x.id = k.long.id and x.n < 0)", "select count(*) as c from K as k where k.long.n >= 100 and exists(Long as x where x.id = k.long.id and x.n < 0)"),
+            ("select end.n as c from reachable(Step) where start.n = 0", "select end.n as c from reachable(Step) where start.n = 100"),
+            ("alter table Long add check (n < 400)", "alter table Owner add check (n < 400)"),
+            ("delete from Owner where n > 0 and n <= 50", "delete from Owner where n > 100 and n <= 150"),
         ] {
-            let long = looks_of(store, text.replace("A", "0").replace("B", "50"))
-            if long < 4 { dbg("$text: $long looks") }
-            assert long >= 4
+            let (long, short) = (looks_of(store, text), looks_of(store, other))
+            if long < short + 4 { dbg("$text: $long looks, and $short for short rows") }
+            all_right = all_right && long >= short + 4
         }
+        assert all_right
     }
 }
 
