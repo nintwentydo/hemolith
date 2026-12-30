@@ -51,16 +51,21 @@ priv fn look_at<R>(u: Users, body: |hemolith.access.State| -> R) -> R {
     found
 }
 
+/// Runs `body` while no other change to users, roles or databases can. It waits for that until `until`, on the
+/// clock of [[std.sys.Clock.now]].
+priv fn with_turn<R>(u: Users, until: u64, body: || -> Result<R, Refusal>) -> Result<R, Refusal> needs { std.sys.Clock } {
+    if !take(u.turn, 1, until) { return .Err(other_changes()) }
+    defer u.turn.release(1)
+    body()
+}
+
 /// Makes one change, and returns once it's saved and in use. `edit` gets a copy. If it fails, or the copy can't be
 /// saved, the copy is thrown away and nothing has changed.
 ///
-/// It waits for its turn until `until`, on the clock of [[std.sys.Clock.now]].
-priv fn change_users<R>(u: Users, until: u64, edit: |mut hemolith.access.State| -> Result<R, Refusal>) -> Result<R, Refusal>
-    needs { Management, std.sys.Clock } {
-    if !take(u.turn, 1, until) { return .Err(other_changes()) }
-    defer u.turn.release(1)
+/// Only call this inside [[with_turn]].
+priv fn change_users<R>(u: Users, edit: |mut hemolith.access.State| -> Result<R, Refusal>) -> Result<R, Refusal> needs { Management } {
     let before = look_at(u) { s => s.clone() }
-    if u.unsure.load(.Acquire) && !u.put_back(before) { return .Err(still_unsure()) }
+    if u.unsure.load(.Acquire) && !put_back(u, before) { return .Err(still_unsure()) }
     let next = before.clone()
     let edited = edit(mut next)
     if edited is .Err(_) { return edited }
@@ -69,15 +74,15 @@ priv fn change_users<R>(u: Users, until: u64, edit: |mut hemolith.access.State| 
     if move saved is .Err(e) {
         if !e.maybe_done() { return .Err(Refusal { status: status_of(e.refusal()), error: e }) }
         u.unsure.store(true, .Release)
-        if u.put_back(before) { return .Err(undone()) }
+        if put_back(u, before) { return .Err(undone()) }
         return .Err(Refusal { status: 500, error: e })
     }
-    u.show(move next)
+    show(u, move next)
     edited
 }
 
 /// Saves the state that's in use over whatever is on the disk. Says whether the two are surely the same again.
-priv fn Users.put_back(u: Users, before: hemolith.access.State) -> bool needs { Management } {
+priv fn put_back(u: Users, before: hemolith.access.State) -> bool needs { Management } {
     let bytes = before.to_bytes()
     if (try Management.save_users(bytes.view_of())) is .Err(_) { return false }
     u.unsure.store(false, .Release)
@@ -85,7 +90,7 @@ priv fn Users.put_back(u: Users, before: hemolith.access.State) -> bool needs { 
 }
 
 /// Puts a saved state in the place of the one that's in use.
-priv fn Users.show(u: Users, move next: hemolith.access.State) {
+priv fn show(u: Users, move next: hemolith.access.State) {
     let new = std.sync.Shared.new(move next)
     // Taking the old one apart can take a while, so that comes after the lock.
     let old = u.live.with() { mut live => std.mem.replace(mut live, move new) }

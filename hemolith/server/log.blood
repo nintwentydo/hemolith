@@ -12,6 +12,8 @@ priv struct Outcome {
     priv bytes: u64 = 0,
     /// Only after a good login.
     priv user: Option<str> = .None,
+    /// What a request to `/manage` asked for, once it's been read. It's one of a few fixed names.
+    priv action: str = "",
 }
 
 priv fn write_log(number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock, std.sys.Stdio } {
@@ -28,7 +30,8 @@ priv fn log_line(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) 
     let us = took_ns / 1000
     let status = if o.status == 0 { "-" } else { "${o.status}" }
     let user = match o.user { .Some(name) => " user=\"${escaped(name)}\"", .None => "" }
-    "${std.text.from_utf8_lossy(time.view_of())}.${three_digits(ms.to_u64())}Z request=$number status=$status code=${o.code} ms=${us / 1000}.${three_digits(us % 1000)} rows=${o.rows} bytes=${o.bytes}$user"
+    let action = if o.action.is_empty() { "" } else { " action=${o.action}" }
+    "${std.text.from_utf8_lossy(time.view_of())}.${three_digits(ms.to_u64())}Z request=$number status=$status code=${o.code} ms=${us / 1000}.${three_digits(us % 1000)} rows=${o.rows} bytes=${o.bytes}$action$user"
 }
 
 priv fn three_digits(n: u64) -> str { "${n / 100}${n / 10 % 10}${n % 10}" }

@@ -1,0 +1,205 @@
+// What comes back from a request to manage something: written by the server, read by the client.
+namespace hemolith.wire
+
+/// How a request to manage something went, when it worked.
+///
+/// It has no `Show`, because it can hold a password.
+@derive(Eq)
+pub enum Managed {
+    /// It's done, and there's nothing to tell.
+    Done,
+    /// The password that Hemolith made. It's never sent again.
+    Password(str),
+    /// The users that are gone: the one that was asked for, and everyone it made if it was a manager.
+    Removed(Vec<str>),
+    /// The users that lost the role, because a manager can't hand it out any more.
+    TakenFrom(Vec<str>),
+    /// The permissions the role still has that allow what was revoked. If it's empty, nothing does.
+    StillAllowedBy(Vec<Permission>),
+    Users(Vec<UserEntry>),
+    Roles(Vec<RoleEntry>),
+    Databases(Vec<str>),
+}
+
+/// A user, as whoever manages it sees it.
+@derive(Eq, Show)
+pub struct UserEntry {
+    pub name: str,
+    pub kind: UserKind,
+    pub roles: Vec<str>,
+    /// The roles a manager can hand out. Only managers have it.
+    pub hands_out: Option<Vec<str>>,
+    /// The manager that made this user, if one did.
+    pub made_by: Option<str>,
+}
+
+/// `permissions` is `.None` when the login isn't told what a role allows.
+@derive(Eq, Show)
+pub struct RoleEntry { pub name: str, pub permissions: Option<Vec<Permission>> }
+
+/// Writes a whole answer. Like every other, it ends with `"complete":true`.
+pub fn push_managed(mut out: std.bytes.Bytes, m: Managed) {
+    out.push_byte('{')
+    match m {
+        .Done => (),
+        .Password(text) => { out.push_str("\"password\":"); std.json.push_str(mut out, text) },
+        .Removed(names) => { out.push_str("\"removed\":"); push_names(mut out, names) },
+        .TakenFrom(names) => { out.push_str("\"taken_from\":"); push_names(mut out, names) },
+        .StillAllowedBy(permissions) => { out.push_str("\"still_allowed_by\":"); push_permissions(mut out, permissions) },
+        .Users(users) => {
+            out.push_str("\"users\":[")
+            for i in 0..users.len() {
+                if i > 0 { out.push_byte(',') }
+                push_user(mut out, users[i])
+            }
+            out.push_byte(']')
+        },
+        .Roles(roles) => {
+            out.push_str("\"roles\":[")
+            for i in 0..roles.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"name\":")
+                std.json.push_str(mut out, roles[i].name)
+                if roles[i].permissions is .Some(permissions) {
+                    out.push_str(",\"permissions\":")
+                    push_permissions(mut out, permissions)
+                }
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        },
+        .Databases(names) => { out.push_str("\"databases\":"); push_names(mut out, names) },
+    }
+    out.push_str(if m is .Done { "\"complete\":true}" } else { ",\"complete\":true}" })
+}
+
+priv fn push_user(mut out: std.bytes.Bytes, u: UserEntry) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, u.name)
+    push_field(mut out, "kind", u.kind.name())
+    out.push_str(",\"roles\":")
+    push_names(mut out, u.roles)
+    if u.hands_out is .Some(roles) {
+        out.push_str(",\"hands_out\":")
+        push_names(mut out, roles)
+    }
+    if u.made_by is .Some(name) { push_field(mut out, "made_by", name) }
+    out.push_byte('}')
+}
+
+/// Reads a whole answer to [[Manage]]. Bytes that stop early are [[AnswerError.Incomplete]], and so is an answer
+/// that ends without saying it's complete. Either way nobody can tell whether the change was made.
+///
+/// It skips a field it doesn't know, so that a newer server can add one.
+pub fn read_managed(body: [u8]) -> Managed fails { AnswerError } {
+    let s = open_json(body) catch { Trouble { at, kind } => fail spoilt(at, kind) }
+    read_managed_parts(mut s) catch {
+        Trouble { at, kind } => fail spoilt(at, kind),
+        AnswerError.Incomplete => fail AnswerError.Incomplete,
+        AnswerError.NotValid { at } => fail AnswerError.NotValid { at },
+        AnswerError.Refused(e) => fail AnswerError.Refused(e),
+    }
+}
+
+priv fn read_managed_parts(mut s: Scan) -> Managed fails { Trouble, AnswerError } {
+    let found: Option<Managed> = .None
+    let refusal: Option<Error> = .None
+    let complete = false
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        let at = s.at
+        // Whatever says how it ended has to come last.
+        if complete || refusal.is_some() { fail wrong(at) }
+        if key == "password" { set_once(mut found, .Password(take_text(mut s)?), at)? }
+        else if key == "removed" { set_once(mut found, .Removed(take_names(mut s)?), at)? }
+        else if key == "taken_from" { set_once(mut found, .TakenFrom(take_names(mut s)?), at)? }
+        else if key == "still_allowed_by" { set_once(mut found, .StillAllowedBy(take_permissions(mut s)?), at)? }
+        else if key == "users" { set_once(mut found, .Users(take_users(mut s)?), at)? }
+        else if key == "roles" { set_once(mut found, .Roles(take_roles(mut s)?), at)? }
+        else if key == "databases" { set_once(mut found, .Databases(take_names(mut s)?), at)? }
+        else if key == "error" { refusal = .Some(read_error(mut s)?) }
+        else if key == "complete" {
+            if take_raw(mut s)? != b"true" { fail wrong(at) }
+            complete = true
+        }
+        else { let _ = take_raw(mut s)? }
+    }
+    check_end(mut s)?
+    if refusal is .Some(e) { fail AnswerError.Refused(e.clone()) }
+    if !complete { fail AnswerError.Incomplete }
+    found ?? .Done
+}
+
+priv fn take_names(mut s: Scan) -> Vec<str> fails { Trouble } {
+    let found: Vec<str> = []
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? { found.push(take_text(mut s)?) }
+    found
+}
+
+priv fn take_permissions(mut s: Scan) -> Vec<Permission> fails { Trouble } {
+    let found: Vec<Permission> = []
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? {
+        let at = s.at
+        let p = read_permission(mut s) catch { Trouble { at, kind } => fail Trouble { at, kind }, Error { .. } => fail wrong(at) }
+        found.push(p)
+    }
+    found
+}
+
+priv fn take_users(mut s: Scan) -> Vec<UserEntry> fails { Trouble } {
+    let found: Vec<UserEntry> = []
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? {
+        let name: Option<str> = .None
+        let kind: Option<UserKind> = .None
+        let roles: Option<Vec<str>> = .None
+        let hands_out: Option<Vec<str>> = .None
+        let made_by: Option<str> = .None
+        take_byte(mut s, '{')?
+        let first_key = true
+        while next_key(mut s, mut first_key)? is .Some(key) {
+            let at = s.at
+            if key == "name" { set_once(mut name, take_text(mut s)?, at)? }
+            else if key == "kind" {
+                let .Some(k) = kind_from(take_text(mut s)?) else { fail wrong(at) }
+                set_once(mut kind, k, at)?
+            }
+            else if key == "roles" { set_once(mut roles, take_names(mut s)?, at)? }
+            else if key == "hands_out" { set_once(mut hands_out, take_names(mut s)?, at)? }
+            else if key == "made_by" { set_once(mut made_by, take_text(mut s)?, at)? }
+            else { let _ = take_raw(mut s)? }
+        }
+        let .Some(name) = name else { fail wrong(s.at) }
+        let .Some(kind) = kind else { fail wrong(s.at) }
+        let .Some(roles) = roles else { fail wrong(s.at) }
+        found.push(UserEntry { name, kind, roles, hands_out, made_by })
+    }
+    found
+}
+
+priv fn take_roles(mut s: Scan) -> Vec<RoleEntry> fails { Trouble } {
+    let found: Vec<RoleEntry> = []
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? {
+        let name: Option<str> = .None
+        let permissions: Option<Vec<Permission>> = .None
+        take_byte(mut s, '{')?
+        let first_key = true
+        while next_key(mut s, mut first_key)? is .Some(key) {
+            let at = s.at
+            if key == "name" { set_once(mut name, take_text(mut s)?, at)? }
+            else if key == "permissions" { set_once(mut permissions, take_permissions(mut s)?, at)? }
+            else { let _ = take_raw(mut s)? }
+        }
+        let .Some(name) = name else { fail wrong(s.at) }
+        found.push(RoleEntry { name, permissions })
+    }
+    found
+}

@@ -54,10 +54,10 @@ test "a change goes through the service, and is saved once" {
         provide { Kept(held) } {
             let done: Option<bool> = .None
             Management.with_users() { users =>
-                let made = change_users(users, 0) { mut s =>
+                let made = with_turn(users, 0) { change_users(users) { mut s =>
                     let root = s.log_in("root", ROOT) catch { _ => return .Err(other_changes()) }
                     (try s.create_role(root, "reads")).map_err({ move _ => other_changes() })
-                }
+                } }
                 done = .Some(made.is_ok())
             }
             assert done == .Some(true)

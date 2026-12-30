@@ -1,0 +1,173 @@
+// The databases of the stand-in, and the users: what a real layer for `Management` would do, in one small file each.
+namespace stand_in
+
+/// One database. It has the numbers and names of its tables, and no rows.
+priv struct Shop {
+    priv number: u32,
+    priv name: str,
+    priv next_table: u32,
+    priv tables: Vec<hemolith.server.Numbered>,
+}
+
+/// Every database. Numbers only go up, and the next one is saved too.
+priv struct Registry { priv path: str, priv next: u32, priv list: Vec<Shop> }
+
+/// What there is before anything's been saved.
+priv fn first_registry(path: str) -> Registry {
+    let shop = Shop { number: 1, name: "shop", next_table: 10, tables: [table(1, "Order"), table(2, "Customer"), table(9, "Old")] }
+    let vault = Shop { number: 2, name: "vault", next_table: 10, tables: [table(1, "Secret"), table(2, "Audit"), table(9, "Old")] }
+    Registry { path: path.clone(), next: 3, list: [shop, vault] }
+}
+
+priv fn table(number: u32, name: str) -> hemolith.server.Numbered { hemolith.server.Numbered { number, name: name.clone() } }
+
+priv fn load_registry(path: str) -> Registry needs { std.sys.Fs } fails { Failed } {
+    if !(std.sys.Fs.exists(path) ?? true) { return first_registry(path) }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 64_000_000) catch { _ => fail Failed { text: "The databases file can't be read." } }
+    let .Some(found) = read_registry(path, bytes.view_of()) else { fail Failed { text: "The databases file is damaged." } }
+    found
+}
+
+priv fn Registry.to_bytes(r: Registry) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(r.next)
+    out.push_u32_le(r.list.len().to_u32())
+    for d in r.list {
+        push_numbered(mut out, d.number, d.name)
+        out.push_u32_le(d.next_table)
+        out.push_u32_le(d.tables.len().to_u32())
+        for t in d.tables { push_numbered(mut out, t.number, t.name) }
+    }
+    out
+}
+
+priv fn push_numbered(mut out: Vec<u8>, number: u32, name: str) {
+    out.push_u32_le(number)
+    out.push_u32_le(name.len().to_u32())
+    out.push_bytes(name)
+}
+
+priv fn read_registry(path: str, bytes: [u8]) -> Option<Registry> {
+    let r = std.bytes.Reader.new(bytes)
+    let next = r.u32_le()?
+    let list: Vec<Shop> = []
+    for _ in 0..r.u32_le()? {
+        let d = read_numbered(mut r)?
+        let shop = Shop { number: d.number, name: d.name.clone(), next_table: r.u32_le()?, tables: [] }
+        for _ in 0..r.u32_le()? { shop.tables.push(read_numbered(mut r)?) }
+        list.push(shop)
+    }
+    .Some(Registry { path: path.clone(), next, list })
+}
+
+priv fn read_numbered(mut r: std.bytes.Reader) -> Option<hemolith.server.Numbered> {
+    let number = r.u32_le()?
+    let len = r.u32_le()?
+    let raw = r.take(len.to_u64())?
+    .Some(hemolith.server.Numbered { number, name: std.text.from_utf8_lossy(raw) })
+}
+
+/// The number of a database, and of its tables that are there now.
+priv fn find_database(r: Registry, name: str) -> Option<(u32, Vec<u32>)> {
+    for d in r.list { if d.name == name { return .Some((d.number, [t.number for t in d.tables])) } }
+    .None
+}
+
+/// The number of the database that has this name now.
+priv fn number_now(kept: std.sync.Shared<Kept>, name: str) -> u32 fails { hemolith.wire.Error } {
+    let found = kept.with() { k => k.registry.with() { mut r => find_database(r, name) } }
+    let .Some((number, _)) = found else { fail hemolith.wire.Error.new(.NotFound, "unknown_database", "This database has just been removed.") }
+    number
+}
+
+// --- A disk that fails when it's told to ---------------------------------------------------------------------
+
+/// Saves a file as the next letter says, and as it should be once there are none left:
+///
+/// | Letter | What happens |
+/// | --- | --- |
+/// | `y` | It works. |
+/// | `s` | It works, but takes 400 ms. |
+/// | `n` | It fails, and what was there before still is. |
+/// | `f` | The same, because the disk is full. |
+/// | `o` | It fails without knowing. The old bytes are there. |
+/// | `w` | It fails without knowing. The new bytes are there. |
+priv fn save_file(kept: std.sync.Shared<Kept>, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.wire.Error } {
+    let how = kept.with() { k => k.fates.with() { mut f => next_fate(mut f) } }
+    let failed = hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk failed.")
+    if how == 'f' { fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
+    if how == 'n' { fail failed }
+    if how == 'o' { fail failed.with_maybe_done() }
+    if how == 's' { std.sys.Clock.sleep(std.time.millis(400)) }
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => fail failed.with_maybe_done() }
+    if how == 'w' { fail failed.with_maybe_done() }
+}
+
+priv fn next_fate(mut fates: str) -> u8 {
+    if fates.is_empty() { return 'y' }
+    let how = fates.byte(0)
+    fates = fates[1..fates.len()].clone()
+    how
+}
+
+priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs { std.sys.Clock, std.sys.Fs } {
+    fn with_users(look: |hemolith.server.Users| -> ()) { kept.with() { k => look(k.users) } }
+    fn save_users(state: [u8]) fails { hemolith.wire.Error } {
+        let path = kept.with() { k => k.users_path.clone() }
+        save_file(kept, path, state)?
+    }
+    fn databases() -> Vec<hemolith.server.Numbered> {
+        kept.with() { k => k.registry.with() { mut r => [table(d.number, d.name) for d in r.list] } }
+    }
+    fn tables(database: u32) -> Vec<hemolith.server.Numbered> {
+        kept.with() { k => k.registry.with() { mut r => tables_of(r, database) } }
+    }
+    fn create_database(name: str) fails { hemolith.wire.Error } {
+        change_registry(kept) { mut r =>
+            r.list.push(Shop { number: r.next, name: name.clone(), next_table: 1, tables: [] })
+            r.next += 1
+        }?
+    }
+    fn remove_database(number: u32) fails { hemolith.wire.Error } {
+        // Requests that are using it go on with its number, which nobody else will ever have.
+        change_registry(kept) { mut r => r.list.retain { d => d.number != number } }?
+    }
+}
+
+priv fn tables_of(r: Registry, database: u32) -> Vec<hemolith.server.Numbered> {
+    for d in r.list { if d.number == database { return d.tables.clone() } }
+    []
+}
+
+/// Makes a table with the next number, or drops one.
+priv fn change_tables(kept: std.sync.Shared<Kept>, database: u32, make: bool, name: str) needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
+    change_registry(kept) { mut r =>
+        for d in mut r.list {
+            if d.number == database {
+                d.tables.retain { t => t.name != name }
+                if make {
+                    d.tables.push(table(d.next_table, name))
+                    d.next_table += 1
+                }
+            }
+        }
+    }?
+}
+
+/// Changes a copy, saves it, and only then uses it. The server makes one change at a time, and so do the queries that
+/// call this.
+priv fn change_registry(kept: std.sync.Shared<Kept>, change: |mut Registry| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
+    let next = kept.with() { k => k.registry.with() { mut r => r.clone() } }
+    change(mut next)
+    let path = next.path.clone()
+    let saved = try save_file(kept, path, next.to_bytes().view_of())
+    if move saved is .Err(e) {
+        // This file always says which it is, so there's no need to stay unsure.
+        if e.maybe_done() {
+            let there = load_registry(path) catch { Failed { .. } => fail e.clone() }
+            kept.with() { k => k.registry.with() { mut r => r = there.clone() } }
+        }
+        fail e
+    }
+    kept.with() { k => k.registry.with() { mut r => r = next.clone() } }
+}

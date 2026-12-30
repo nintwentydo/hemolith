@@ -1,0 +1,315 @@
+// Doing what a request to /manage asks for, and sending the answer.
+namespace hemolith.server
+
+/// A request to `/manage` that has been read. It has the password it came with, so that the login can be checked
+/// again at the moment of the change.
+priv struct ReadyToManage { priv wanted: hemolith.wire.Manage, priv name: str, priv password: str, priv keep: bool }
+
+/// Does what a request to `/manage` asks for, and sends the answer. Says whether the connection can take another.
+priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
+    needs { Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // These share the limit on how many requests run at once.
+    let done: Result<hemolith.wire.Managed, Refusal> = if take_room(mut room, .Query, "", shared) is .Some(e) { .Err(Refusal { status: status_of(e.refusal()), error: e }) } else {
+        manage(ready, std.sys.Clock.now() + shared.settings.turn_wait_ms * MS) {
+            if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
+            else if has_left(fd, mut c) { .Some(Refusal { status: 422, error: client_left() }) }
+            else { .None }
+        }
+    }
+    give_back(mut room, shared)
+    let worked = done.is_ok()
+    match done {
+        .Ok(managed) => {
+            let body = std.bytes.Bytes.with_capacity(256)
+            hemolith.wire.push_managed(mut body, managed)
+            outcome.status = 200
+            outcome.bytes = body.len()
+            push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: ready.keep }, c.id, std.sys.Clock.wall())
+            c.tx.push_bytes(body.view_of())
+        },
+        .Err(r) => {
+            outcome.status = r.status
+            outcome.code = r.error.code.clone()
+            outcome.bytes = put_error(mut c, r.status, r.error, "", ready.keep)
+        },
+    }
+    if send_all(fd, mut c, std.sys.Clock.now() + LAST_PIECE_NS, shared) != .All {
+        if worked { outcome.code = "saved_but_client_left" }
+        return false
+    }
+    if !ready.keep { linger(fd, mut c, LINGER_MS, shared) }
+    ready.keep
+}
+
+/// Does what's asked for, or says why not. A change waits for its turn until `until`.
+///
+/// `stop` is asked once a change has its turn and before anything happens. A client that gave up on a new password
+/// may have asked for another one since. If this one still went ahead, it could come second, and the password that
+/// the client has would stop working.
+priv fn manage(ready: ReadyToManage, until: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
+    needs { Management, std.sys.Clock, std.sys.Random } {
+    let answer: Result<hemolith.wire.Managed, Refusal> = .Err(refusal(503, .Broken, "no_users", "The server couldn't get at its users. This request did nothing."))
+    Management.with_users() { users =>
+        answer = if only_looks(ready.wanted) {
+            look_at(users) { s => try look(s, ready) }
+        } else {
+            with_turn(users, until) {
+                if stop() is .Some(why) { .Err(why) }
+                else if changes_databases(ready.wanted) { try change_databases(users, ready) }
+                else { change_users(users) { mut s => try edit(mut s, ready) } }
+            }
+        }
+    }
+    answer
+}
+
+priv fn only_looks(m: hemolith.wire.Manage) -> bool { m is .ListUsers || m is .ListRoles || m is .ListDatabases }
+
+priv fn changes_databases(m: hemolith.wire.Manage) -> bool { m is .CreateDatabase { .. } || m is .RemoveDatabase { .. } }
+
+// --- Who's asking ---------------------------------------------------------------------------------
+
+/// Logs in again, in the state that the work is done in. The body can take 30 seconds to arrive, and an admin could
+/// have replaced a stolen password since the server first looked.
+priv fn log_in_now(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.access.Login fails { Refusal } {
+    s.log_in(ready.name, ready.password) catch { _ => fail bad_login() }
+}
+
+/// Refuses everyone but admins, before anything they named is looked up. So the refusal is the same whatever that was.
+priv fn require_admin(s: hemolith.access.State, by: hemolith.access.Login) fails { Refusal } {
+    if s.kind(by) != .Some(.Admin) { fail say(.NotAllowed) }
+}
+
+// --- Questions ------------------------------------------------------------------------------------
+
+priv fn look(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
+    let by = log_in_now(s, ready)?
+    match ready.wanted {
+        .ListUsers => .Users([user_entry(u) for u in s.list_users(by) catch { e => fail say(e) }]),
+        .ListRoles => {
+            let names = names_now()
+            let list: Vec<hemolith.wire.RoleEntry> = []
+            for r in s.list_roles(by) catch { e => fail say(e) } {
+                let permissions: Option<Vec<hemolith.wire.Permission>> = match r.permissions { .Some(ps) => .Some(in_words(mut names, ps)), .None => .None }
+                list.push(hemolith.wire.RoleEntry { name: r.name.clone(), permissions })
+            }
+            .Roles(list)
+        },
+        _ => {
+            require_admin(s, by)?
+            .Databases([d.name.clone() for d in Management.databases()])
+        },
+    }
+}
+
+priv fn user_entry(u: hemolith.access.UserInfo) -> hemolith.wire.UserEntry {
+    hemolith.wire.UserEntry {
+        name: u.name.clone(), kind: match u.kind { .Admin => .Admin, .Manager => .Manager, .Ordinary => .Ordinary }, roles: u.roles.clone(),
+        hands_out: if u.kind == .Manager { .Some(u.hands_out.clone()) } else { .None }, made_by: u.maker.clone(),
+    }
+}
+
+// --- Users and roles ------------------------------------------------------------------------------
+
+/// Makes one change to a copy of the users and roles. [[hemolith.access]] has the rules on who may do what.
+priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management, std.sys.Random } fails { Refusal } {
+    let by = log_in_now(s, ready)?
+    if ready.wanted is .Grant { role, permissions } {
+        require_admin(s, by)?
+        for p in numbered(permissions)? { s.grant(by, role, p) catch { e => fail say(e) } }
+        return .Done
+    }
+    if ready.wanted is .Revoke { role, permissions } {
+        require_admin(s, by)?
+        let given = numbered(permissions)?
+        for p in given { let _ = s.revoke(by, role, p) catch { e => fail say(e) } }
+        // Only once they're all gone does it show what's left. Taking one away twice changes nothing.
+        let left: Vec<hemolith.access.Permission> = []
+        for p in given {
+            for way in s.revoke(by, role, p) catch { e => fail say(e) } { if !left.contains(way) { left.push(way) } }
+        }
+        let names = names_now()
+        return .StillAllowedBy(in_words(mut names, left))
+    }
+    edit_users(mut s, by, ready.wanted) catch {
+        hemolith.access.Error.NameTaken { name } => fail name_taken(ready.wanted, name),
+        e => fail say(e),
+    }
+}
+
+priv fn edit_users(mut s: hemolith.access.State, by: hemolith.access.Login, wanted: hemolith.wire.Manage) -> hemolith.wire.Managed
+    needs { std.sys.Random } fails { hemolith.access.Error } {
+    match wanted {
+        .CreateUser { user, kind, roles, password } => {
+            let kind: hemolith.access.Kind = match kind { .Admin => .Admin, .Manager => .Manager, .Ordinary => .Ordinary }
+            shown_once(s.create_user(by, user, kind, roles, password)?)
+        },
+        .ReplacePassword { user, password } => shown_once(s.replace_password(by, user, password)?),
+        .RemoveUser { user } => .Removed(s.remove_user(by, user)?),
+        .GiveRole { user, role } => { s.give_role(by, user, role)?; .Done },
+        .TakeRole { user, role } => { s.take_role(by, user, role)?; .Done },
+        .AllowHandingOut { user, role } => { s.allow_handing_out(by, user, role)?; .Done },
+        .StopHandingOut { user, role } => .TakenFrom(s.stop_handing_out(by, user, role)?),
+        .CreateRole { role } => { s.create_role(by, role)?; .Done },
+        .RemoveRole { role } => { s.remove_role(by, role)?; .Done },
+        // Handled before this.
+        .Grant { .. } | .Revoke { .. } | .ListUsers | .ListRoles | .CreateDatabase { .. } | .RemoveDatabase { .. } | .ListDatabases => fail .NotAllowed,
+    }
+}
+
+/// The answer to a change that may have made a password. This is the only place one goes to.
+priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire.Managed {
+    match move made { .Some(p) => .Password(hemolith.access.Password.into_text(move p)), .None => .Done }
+}
+
+// --- Databases ------------------------------------------------------------------------------------
+
+/// Only call this inside [[with_turn]], so that no other database can get the same name meanwhile.
+priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
+    look_at(users) { s => try { require_admin(s, log_in_now(s, ready)?)? } }?
+    let there = Management.databases()
+    match ready.wanted {
+        .CreateDatabase { database } => {
+            if database.is_empty() { fail say(.NameEmpty) }
+            if database.len() > hemolith.access.MAX_NAME_BYTES { fail say(.NameTooLong) }
+            if number_of(there, database) is .Some(_) { fail name_taken(ready.wanted, database) }
+            Management.create_database(database) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
+        },
+        .RemoveDatabase { database } => {
+            let .Some(number) = number_of(there, database) else { fail no_such_database(database) }
+            Management.remove_database(number) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
+        },
+        _ => fail say(.NotAllowed),
+    }
+    .Done
+}
+
+// --- Names and numbers ----------------------------------------------------------------------------
+
+priv fn number_of(list: [Numbered], name: str) -> Option<u32> {
+    for x in list { if x.name == name { return .Some(x.number) } }
+    .None
+}
+
+/// Permissions with numbers, for a role to hold.
+priv fn numbered(permissions: [hemolith.wire.Permission]) -> Vec<hemolith.access.Permission> needs { Management } fails { Refusal } {
+    let databases = Management.databases()
+    // The tables of each database that's named, in order of name. Asking once for each permission could be slow.
+    let tables: Map<u32, Vec<Numbered>> = Map.new<u32, Vec<Numbered>>()
+    let found: Vec<hemolith.access.Permission> = []
+    for p in permissions {
+        found.push(match p {
+            .Rows { action, database, table } => {
+                let action: hemolith.access.Action = match action { .Read => .Read, .Add => .Add, .Change => .Change, .Delete => .Delete }
+                let number = database_number(databases, database)?
+                let which: hemolith.access.Tables = if table is .Some(name) {
+                    if !tables.contains(number) {
+                        let list = Management.tables(number)
+                        list.sort_by { a, b => a.name.cmp(b.name) }
+                        tables.insert(number, list)
+                    }
+                    let .Some(found) = table_number(tables, number, name) else { fail refusal(404, .NotFound, "unknown_table", "There's no table '${short_name(name)}' in '${short_name(database)}'.") }
+                    .One(found)
+                } else { .All }
+                .Rows { action, database: number, tables: which }
+            },
+            .Structure { database } => .Structure { database: database_number(databases, database)? },
+            .Export { database: .Some(database) } => .Export { databases: .One(database_number(databases, database)?) },
+            .Export { database: .None } => .Export { databases: .Every },
+        })
+    }
+    found
+}
+
+priv fn database_number(databases: [Numbered], name: str) -> u32 fails { Refusal } {
+    let .Some(number) = number_of(databases, name) else { fail no_such_database(name) }
+    number
+}
+
+/// The lists in `tables` are in order of name.
+priv fn table_number(tables: Map<u32, Vec<Numbered>>, database: u32, name: str) -> Option<u32> {
+    let .Some(list) = tables.get_view(database) else { return .None }
+    let at = std.slice.partition_point(list.view_of(), { t: Numbered => t.name < name })
+    match list.get_view(at) { .Some(t) if t.name == name => .Some(t.number), _ => .None }
+}
+
+/// The names behind numbers, each list looked up once and kept in order of number.
+priv struct Names { priv databases: Vec<Numbered>, priv tables: Map<u32, Vec<Numbered>> }
+
+priv fn names_now() -> Names needs { Management } { Names { databases: in_order(Management.databases()), tables: Map.new<u32, Vec<Numbered>>() } }
+
+/// Permissions as people know them. It leaves out those for a database or table that's gone. They allow nothing, and
+/// never will, because numbers aren't used again.
+priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> needs { Management } {
+    let found: Vec<hemolith.wire.Permission> = []
+    for p in permissions {
+        match p {
+            .Rows { action, database, tables } => {
+                let .Some(name) = name_of(names.databases.view_of(), database) else { continue }
+                let action: hemolith.wire.RowAction = match action { .Read => .Read, .Add => .Add, .Change => .Change, .Delete => .Delete }
+                match tables {
+                    .All => found.push(.Rows { action, database: name, table: .None }),
+                    .One(table) => {
+                        if !names.tables.contains(database) { names.tables.insert(database, in_order(Management.tables(database))) }
+                        let .Some(list) = names.tables.get_view(database) else { continue }
+                        if name_of(list.view_of(), table) is .Some(table) { found.push(.Rows { action, database: name, table: .Some(table) }) }
+                    },
+                }
+            },
+            .Structure { database } => { if name_of(names.databases.view_of(), database) is .Some(name) { found.push(.Structure { database: name }) } },
+            .Export { databases: .One(database) } => { if name_of(names.databases.view_of(), database) is .Some(name) { found.push(.Export { database: .Some(name) }) } },
+            .Export { databases: .Every } => found.push(.Export { database: .None }),
+        }
+    }
+    found
+}
+
+priv fn in_order(move list: Vec<Numbered>) -> Vec<Numbered> {
+    list.sort_by { a, b => a.number.cmp(b.number) }
+    list
+}
+
+priv fn name_of(list: [Numbered], number: u32) -> Option<str> {
+    let at = std.slice.partition_point(list, { x: Numbered => x.number < number })
+    if at < list.len() && list[at].number == number { .Some(list[at].name.clone()) } else { .None }
+}
+
+// --- Refusals -------------------------------------------------------------------------------------
+//
+// None of these says anything that the login may not know. A name in one always came from the request itself, apart
+// from the maker in `maker_cannot_hand_out`, which only admins see.
+
+priv fn bad_login() -> Refusal { refusal(401, .NotAllowed, "bad_login", "The user name or password is wrong.") }
+
+priv fn no_such_database(name: str) -> Refusal { refusal(404, .NotFound, "unknown_database", "There's no database '${short_name(name)}'.") }
+
+/// The one refusal that tells a manager about something it may not know. Two users can't have one name, so there's
+/// no way around it.
+priv fn name_taken(wanted: hemolith.wire.Manage, name: str) -> Refusal {
+    let what = match wanted { .CreateRole { .. } => "a role", .CreateDatabase { .. } => "a database", _ => "a user" }
+    let more = if wanted is .CreateUser { .. } { " If you sent this before and never heard back, that may be yours. Its password can't be shown again, but you can replace it." } else { "" }
+    refusal(409, .Conflict, "name_taken", "There's already $what called '${short_name(name)}'.$more")
+}
+
+/// What the users and roles refused, in words.
+priv fn say(e: hemolith.access.Error) -> Refusal {
+    let (status, kind, message): (u16, hemolith.wire.Error.Kind, str) = match e {
+        .NotAllowed => (403, .NotAllowed, "This login isn't allowed to do that. Admins can do everything here. Managers can only make ordinary users, and look after the ones they made."),
+        .BadLogin => (401, .NotAllowed, "The user name or password is wrong."),
+        .UnknownUser { name } => (404, .NotFound, "There's no user '${short_name(name)}' that this login can manage."),
+        .UnknownRole { name } => (404, .NotFound, "There's no role '${short_name(name)}' that this login can hand out."),
+        .NameTaken { name } => (409, .Conflict, "The name '${short_name(name)}' is taken."),
+        .NameEmpty => (400, .BadRequest, "A name can't be empty."),
+        .NameTooLong => (400, .BadRequest, "A name can have up to ${hemolith.access.MAX_NAME_BYTES} bytes."),
+        .PasswordTooShort => (400, .BadRequest, "A password needs at least ${hemolith.access.MIN_PASSWORD_CHARACTERS} characters. Leave it out, and Hemolith makes a good one."),
+        .LastAdmin => (409, .Conflict, "This is the last admin. Make another one first, or nobody could manage this server."),
+        .NotAManager { name } => (409, .Conflict, "'${short_name(name)}' isn't a manager, and only managers hand out roles."),
+        .MakerCannotHandOut { user, role, manager } =>
+            (409, .Conflict, "'$user' was made by the manager '$manager', who can't hand out '$role'. Whoever has that manager's login could use the role too. Let the manager hand it out first, or make another user."),
+        .IdsRunOut => (503, .Broken, "This server has used every number it has for users and roles."),
+        .RandomFailed => (503, .Broken, "This machine gave no random numbers, so there's no safe password. Nothing was changed."),
+        // Nothing here asks for these.
+        .MissingPermission { .. } | .BadBytes { .. } => (503, .Broken, "The server made a mistake with its users. Nothing was changed."),
+    }
+    refusal(status, kind, e.code(), message)
+}
