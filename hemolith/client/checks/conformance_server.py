@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""A small server that follows hemolith/client/format.md, with conformance's reference evaluator behind it.
+
+    conformance_server.py PASSWORD_FILE [MISTAKE]
+
+It prints its port, and stops when its standard input ends. A mistake is `rows`, `places`, `changed` or `code`, and
+conformance_check.py uses them to see that a wrong server fails.
+
+It's here so that conformance_target.py can be tried before Hemolith can answer real queries. It has one user, `ann`,
+and makes a database when it first hears its name. It keeps everything in memory and does one request at a time.
+"""
+
+import base64
+import json
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import typed
+import conformance_target  # noqa: F401  (it puts conformance/ on the path)
+
+from conformance.reference.serve import Server as Reference
+
+STATUS = {"unknown_table": 404, "work_limit": 422, "check_failed": 409, "unique_clash": 409, "missing_row": 409, "delete_blocked": 409, "id_taken": 409, "not_one": 409,
+          "needs_value": 409}
+FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit")
+
+
+class Refusal(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status, self.error = status, {"code": code, "message": message}
+
+
+def for_the_reference(name, raw):
+    """A parameter from a request, in the form the reference takes, as JSON text."""
+    if raw[0] != "{":
+        if raw[0] in "-0123456789" and re.search("[.eE]", raw):
+            return json.dumps(raw)      # An exact decimal. The reference takes those as text.
+        return raw
+    parts = typed.members_of(raw)
+    kind, value = next(iter(parts.items()), ("", ""))
+    if len(parts) != 1 or kind not in ("json", "float"):
+        # The reference can't be told these types. Only conformance_target.py asks here, and it doesn't send them.
+        raise Refusal(400, "not_built", f"The parameter {name!r} has a type that this small server doesn't know.")
+    if kind == "json":
+        return value if value[0] in "{[" else json.dumps(value)
+    return value if re.search("[.eE]", value) else value + ".0"
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True      # Otherwise each reply waits 40 ms between its headers and its body.
+
+    def do_POST(self):
+        try:
+            length = self.headers.get("Content-Length", "")
+            body = self.rfile.read(int(length)) if length.isdigit() else b""
+            self.reply(200, self.answer(body, length))
+        except Refusal as e:
+            self.reply(e.status, json.dumps({"error": e.error}))
+
+    def answer(self, body, length):
+        server = self.server
+        if self.path not in ("/query", "/structure") or not length.isdigit():
+            raise Refusal(400, "bad_request", "This isn't a request.")
+        if self.headers.get("Authorization") != "Basic " + base64.b64encode(f"ann:{server.password}".encode()).decode():
+            raise Refusal(401, "bad_login", "The name or password is wrong.")
+        if self.headers.get("Content-Type") != "application/json" or not self.headers.get("Host"):
+            raise Refusal(400, "bad_request", "A header is missing.")
+        try:
+            parts = typed.members_of(body.decode())
+            parameters = typed.members_of(parts.get("parameters", "{}"))
+            database, query = json.loads(parts["database"]), json.loads(parts["query"])
+        except (ValueError, KeyError) as e:
+            raise Refusal(400, "bad_json", f"The body can't be read: {e}") from None
+        if set(parts) - set(FIELDS):
+            raise Refusal(400, "bad_request", "There's a field that isn't known.")
+        given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
+        with server.lock:
+            reference = server.databases.setdefault(database, Reference())
+            found = reference.answer(f'{{"ask":{json.dumps(query)},"params":{{{given}}}}}'.encode())
+        if "error" in found:
+            raise self.refusal(found["error"], query)
+        if server.mistake == "rows" and len(found.get("rows", ())) > 3:
+            found["rows"].pop()
+        if server.mistake == "changed":
+            found["changed"] += found["changed"] > 1
+        text = ""
+        if server.mistake == "places":
+            found = json.loads(re.sub(r'("-?[0-9]+)\.00"', r'\1"', json.dumps(found).replace("decimal(2)", "decimal")))
+        if "columns" in found:
+            text = '"columns":' + json.dumps([{"name": n, "type": t} for n, t in found["columns"]]) + ',"rows":' + json.dumps(found["rows"], ensure_ascii=False) + ","
+        return "{" + text + f'"changed":{found["changed"]},"complete":true}}'
+
+    def refusal(self, error, query):
+        if self.server.mistake == "code" and error["code"] == "unknown_field":
+            error["code"] = "unknown_table"
+        made = Refusal(STATUS.get(error["code"], 400), error["code"], error["message"])
+        if "line" in error:
+            before = query.split("\n")[:error["line"]]
+            before[-1] = before[-1][:error["column"] - 1]
+            start = len("\n".join(before).encode())
+            made.error["position"] = {"start": start, "end": start, "line": error["line"], "column": error["column"]}
+        if "blockers" in error:
+            made.error["details"] = {"blockers": error["blockers"]}
+        return made
+
+    def reply(self, status, text):
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        if self.headers.get("Hemolith-Request"):
+            self.send_header("Hemolith-Request", self.headers["Hemolith-Request"])
+        # A big answer goes in chunks, as the real server does it.
+        big = len(body) > 2_000
+        self.send_header(*(("Transfer-Encoding", "chunked") if big else ("Content-Length", str(len(body)))))
+        self.end_headers()
+        self.wfile.write(b"".join(b"%x\r\n%b\r\n" % (len(p), p) for p in (body[i:i + 1_500] for i in range(0, len(body), 1_500))) + b"0\r\n\r\n" if big else body)
+
+    def log_message(self, *_):
+        pass
+
+
+class ConformanceServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, password, mistake=""):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.mistake = mistake
+        self.password, self.databases, self.lock = password, {}, threading.Lock()
+
+
+if __name__ == "__main__":
+    sys.setrecursionlimit(20_000)
+    threading.stack_size(256 * 1024 * 1024)      # The reference calls itself a lot for a deep request.
+    made = ConformanceServer(Path(sys.argv[1]).read_text().removesuffix("\n"), *sys.argv[2:3])
+    print(made.server_port, flush=True)
+    threading.Thread(target=made.serve_forever, daemon=True).start()
+    sys.stdin.read()
