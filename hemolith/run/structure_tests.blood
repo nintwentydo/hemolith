@@ -75,6 +75,11 @@ test "dropping something has to name what's there" {
             ("bad_ends", "alter table Follow rename column who to one, drop from who to whom"),
             ("bad_rule", "alter table Person drop named by name"),
             ("bad_rule", "create index on Person (id)"),
+            ("bad_rule", "alter table Person add unique (id)"),
+            ("bad_rule", "alter table Person add unique (size, id)"),
+            ("unknown_table", "alter table Persona add unique (id)"),
+            ("unknown_field", "alter table Person drop column day with data, alter column day set default 'soon'"),
+            ("unknown_table", "drop table Person with data; alter table Person alter column day set default 'soon'"),
             ("bad_rule", "create index on Person (name, id)"),
             ("unknown_field", "create index on Person (name, idd)"),
             ("unknown_table", "create index on Persona (id)"),
@@ -261,6 +266,12 @@ test "a check that a later command drops or moves is read as it ends up" {
             // Wrong ones are still pointed at, whatever the table is called by then.
             ("create table A (x int check (y > 0)); alter table A rename to B; create table A (y text)", "unknown_field at 29..30:"),
             ("create table A (y int check (y > 0)); create table B (x int check (y > 0))", "unknown_field at 67..68:"),
+            // Two tables with the same check, and only the first is wrong, by its own name or by a new one.
+            ("create table A (x int check (y > 0)); create table B (y int check (y > 0))", "unknown_field at 29..30:"),
+            ("create table A (x int check (y > 0)); alter table A rename to C; create table B (y int check (y > 0))", "unknown_field at 29..30:"),
+            ("create table A (x int check (y > 0)); alter table A rename to C; create table A (y int check (y > 0))", "unknown_field at 29..30:"),
+            ("create table A (y int check (y > 0)); drop table A; create table A (x int check (y > 0))", "unknown_field at 81..82:"),
+            ("create table A (x int check (y > 0)); alter table A drop check (y > 0), add check (y > 0)", "unknown_field at 83..84:"),
             ("create table A (x int); alter table A add check (x > 'a')", "type_mismatch at"),
         ] {
             let said = code_for(text)?

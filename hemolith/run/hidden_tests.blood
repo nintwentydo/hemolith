@@ -414,3 +414,61 @@ test "the ID of a deleted row never gets out to someone who can't read its table
         }
     }
 }
+
+test "a login that may only do one thing with a table still knows that it's there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        for action in [Action.Read, .Add, .Change, .Delete] {
+            for (text, needs) in [("select n from T", Action.Read), ("insert into T set n = 2", .Add), ("update T set n = 3 where true", .Change), ("delete from T where true", .Delete)] {
+                let said = say(store, text, Params.new(), { need => need.action == action })
+                let right = said.starts_with("changed") || said.starts_with("missing_permission")
+                if !right || said.starts_with("changed") && needs != action { dbg("$action, $text: $said") }
+                assert right && (needs == action || said.starts_with("missing_permission"))
+            }
+        }
+        assert say(store, "delete from T where true", Params.new(), { _need => false }).starts_with("unknown_table")
+    }
+}
+
+/// How a request with little work left ends, for every amount up to `most`.
+priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return ["not read: ${e.message}"] }
+    let ends: Vec<str> = []
+    for work in 0..most {
+        match (try send(store, request, text, params, Limits { work, ..PLENTY }, may)) {
+            .Ok(done) => ends.push("changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}"),
+            .Err(e) => ends.push(error_text(e)),
+        }
+    }
+    ends
+}
+
+/// The login can guess at an ID in a table that it can't see. The answer doesn't say whether the row is there, and
+/// neither does the work it takes to find that nothing points at it.
+test "a guess at a hidden row's ID takes the same work, right or wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Payroll (salary int); create table Shop (size int); create table Person (name text, badge references Payroll optional, spot references Payroll | Shop optional inverse here);
+            insert into Payroll set id = '${uid(5).text()}', salary = 1; insert into Shop set size = 1")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into Person set name = 'p$i'" for i in 0..40u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 40")
+        let payroll = number_of_table(store.schema(), "Payroll")
+        let (there, not_there) = (Params.new(), Params.new())
+        there.set("guess", .Row { table: .None, id: uid(5) })
+        not_there.set("guess", .Row { table: .None, id: uid(6) })
+        for before in ["", "update Person set name = name where name = 'p7'; ", "update Shop set size = 2 where true; "] {
+            for ask in ["select name from Person where badge = $$guess", "select count(Person where badge = $$guess) as n from Shop", "select exists(Person as p where p.badge = $$guess and p.name = 'p3') as x from Shop"] {
+                let text = "$before$ask"
+                let right = ends_by_work(store, text, there, 150, { need => need.table != payroll })
+                let wrong = ends_by_work(store, text, not_there, 150, { need => need.table != payroll })
+                for work in 0..right.len() {
+                    if right[work] != wrong[work] { dbg("$text with $work: ${right[work]}, not ${wrong[work]}") }
+                    assert right[work] == wrong[work]
+                }
+                // Some of them were refused, and the last one wasn't. A change saves the same row each time.
+                assert right[0].starts_with("work_limit") && right[right.len() - 1].starts_with("changed")
+            }
+        }
+    }
+}

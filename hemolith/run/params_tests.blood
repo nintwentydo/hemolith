@@ -208,6 +208,8 @@ test "a row that came with its table fits a reference that can name the table" {
             // Only something that has a table of its own can meet it.
             ("select n from One where $$p = $$plain", "type_mismatch"),
             ("select n from One where $$p = $$text", "type_mismatch"),
+            ("select n from One where $$p = 'hello'", "type_mismatch"),
+            ("select n from One where 'hello' != $$p", "type_mismatch"),
             ("select n from One where $$p = $$two", "type_mismatch"),
             // A reference to several tables still needs to be told which.
             ("select count(*) as n from Every where any = $$plain", "type_mismatch"),

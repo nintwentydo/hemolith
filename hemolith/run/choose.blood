@@ -51,6 +51,8 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
     let written = filters.clone()
     if c.shortcuts {
         way = choose(c, q, level, source, filters, safe, all_safe, wanted)
+        // It looks for the row that the reference has to point at.
+        if way is .ByLink { index, .. } { for table in index_targets(q, source, index) { might_name(mut c, table) } }
         filters = cheap_first(c.plan, move filters, safe)
         // Moving them only happens among the safe ones, so this list still matches.
     }
@@ -209,6 +211,16 @@ priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u3
     }
     if move best is .Some(way) { return .ByIndex(move way) }
     .All
+}
+
+/// The tables that a reference with this index can point at.
+priv fn index_targets(q: Asked, source: Source, index: u32) -> Vec<u32> {
+    let .Table(number) = source else { return [] }
+    let .Some(t) = q.everything.table(number) else { return [] }
+    for i in 0..t.fields.len() {
+        if t.fields[i].index == .Some(index) { if t.fields[i].kind is .Reference(targets) { return targets.clone() } }
+    }
+    []
 }
 
 priv fn reference_index(p: Plan, t: hemolith.schema.Table, field: u32) -> Option<u32> {

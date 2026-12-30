@@ -102,7 +102,7 @@ priv fn add_value(mut a: Adder, p: Plan, mut r: Runner, value: u32) needs { Rows
     let found = try eval(p, mut r, value)
     match found {
         .Ok(cell) => add_cell(mut a, p, mut r, cell)?,
-        .Err(_) => a.failed = .Some(hold_back(mut r)?),
+        .Err(_) => a.failed = .Some(hold_back(mut r, before)?),
     }
     release(mut r, before)
 }
@@ -134,7 +134,7 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
         let before = mark(r)
         row.clear()
         if (try eval_all(p, mut r, s.args, mut row)) is .Err(_) {
-            why = .Some(hold_back(mut r)?)
+            why = .Some(hold_back(mut r, before)?)
             refused = .Values
             continue
         }
@@ -146,8 +146,9 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
             }
         }
         if refused is .Neither {
+            let sorting = mark(r)
             if (try eval_keys(p, mut r, order, mut row)) is .Err(_) {
-                why = .Some(hold_back(mut r)?)
+                why = .Some(hold_back(mut r, sorting)?)
                 refused = .Order
             } else if is_wanted(k, p, r, order, row) {
                 keep_row(mut k, p, mut r, order, row, .Short, from)?

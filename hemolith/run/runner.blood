@@ -41,8 +41,10 @@ priv struct Runner {
     priv work_left: u64,
     /// The most bytes it may hold.
     priv memory: u64,
-    /// Bytes held by things that don't count their own.
+    /// Bytes held by things that don't count their own, and that end before their statement does.
     priv other_bytes: u64,
+    /// Bytes in the buffers of loops, which last until their statement ends.
+    priv loop_bytes: u64,
     priv cutoff: Cutoff,
     /// Rows until the clock is looked at again.
     priv next_look: u64,
@@ -100,6 +102,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         work_left: limits.work,
         memory: limits.memory,
         other_bytes: 0,
+        loop_bytes: 0,
         cutoff: Cutoff { until: limits.until, stop },
         next_look: 0,
         shortcuts: r.shortcuts,
@@ -158,10 +161,13 @@ priv fn is_final(kind: Error.Kind) -> bool {
     kind is .WorkLimit | .MemoryLimit | .TimeLimit | .Stopped | .RowLimit | .Damaged | .Storage(_)
 }
 
-/// Takes the reason something was refused, to keep it until the steps before it are done for every row.
+/// Takes the reason something was refused, to keep it until the steps before it are done for every row. `from`
+/// is where it set out, and anything it held since then has gone.
+///
 /// Steps are refused in the order the request reads, not the order they happen to run in: `where`
 /// first, then groups, `having`, columns and `order by`.
-priv fn hold_back(mut r: Runner) -> Error fails { Stop } {
+priv fn hold_back(mut r: Runner, from: Mark) -> Error fails { Stop } {
+    r.other_bytes = from.other
     let found = std.mem.replace(mut r.problem, .None)
     let .Some(e) = move found else { fail .Refused }
     if is_final(e.kind) {
@@ -231,7 +237,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes + r.loop_bytes
 }
 
 @inline
@@ -409,10 +415,15 @@ priv fn keep_list(p: Plan, mut r: Runner, at: ListPlace, place: Keep) -> ListPla
 
 /// Where the short-lived values are up to, so that whatever comes after can be dropped.
 @derive(Copy)
-priv struct Mark { priv items: u64, priv bytes: u64 }
+priv struct Mark {
+    priv items: u64,
+    priv bytes: u64,
+    /// What `other_bytes` was. Only [[hold_back]] uses it, because what a step holds can outlast a row.
+    priv other: u64 = 0,
+}
 
 @inline
-priv fn mark(r: Runner) -> Mark { Mark { items: r.short.items.len(), bytes: r.short.bytes.len() } }
+priv fn mark(r: Runner) -> Mark { Mark { items: r.short.items.len(), bytes: r.short.bytes.len(), other: r.other_bytes } }
 
 @inline
 priv fn release(mut r: Runner, to: Mark) {
@@ -544,9 +555,9 @@ priv fn broken_storage(mut r: Runner) -> Stop {
 /// Lets go of what a statement needed, once it's done. No other statement has the same loops.
 priv fn end_step(mut r: Runner) {
     while r.counted.try_pop() is .Some(n) {
-        let_go(mut r, r.states[n.to_u64()].counted)
         r.states[n.to_u64()] = new_state()
     }
+    r.loop_bytes = 0
     end_walk(mut r.routes)
     drop_adders(mut r)
     for i in 0..r.known.len() { r.known[i] = .None }

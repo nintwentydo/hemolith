@@ -25,6 +25,8 @@ priv struct TablesWatch {
     stop: std.sync.Atomic<bool>,
     /// Whether [[WatchClock]] is far ahead.
     late: std.sync.Atomic<bool>,
+    /// Whether links come without their other ends.
+    endless: std.sync.Atomic<bool>,
 }
 
 priv struct WatchState { counts: Vec<WatchCount>, faults: Vec<WatchFault>, order: Vec<TablesOp>, cut: Option<WatchCut> }
@@ -43,7 +45,7 @@ priv struct WatchCount { op: TablesOp, calls: u64, rows: u64 }
 /// `error` is a [[ChangeError]] for both services. A read can only fail with `Failed`.
 priv struct WatchFault { op: TablesOp, nth: u64, error: ChangeError }
 
-priv fn new_watch() -> TablesWatch { TablesWatch { state: std.sync.Shared.new_mutex(WatchState { counts: [], faults: [], order: [], cut: .None }), stop: std.sync.Atomic.new(false), late: std.sync.Atomic.new(false) } }
+priv fn new_watch() -> TablesWatch { TablesWatch { state: std.sync.Shared.new_mutex(WatchState { counts: [], faults: [], order: [], cut: .None }), stop: std.sync.Atomic.new(false), late: std.sync.Atomic.new(false), endless: std.sync.Atomic.new(false) } }
 
 priv fn end_watch(move watch: TablesWatch) {
     let TablesWatch { state, .. } = move watch
@@ -102,7 +104,11 @@ priv fn reset_watch(watch: TablesWatch) {
     }
     set_flag(watch.stop, false)
     set_flag(watch.late, false)
+    set_flag(watch.endless, false)
 }
+
+/// From now on, links come without their other ends. No layer may do that.
+priv fn lose_ends(watch: TablesWatch) { set_flag(watch.endless, true) }
 
 priv fn count_of(watch: TablesWatch, op: TablesOp) -> WatchCount {
     std.sync.Shared.with_mutex(watch.state) { mut s =>
@@ -198,6 +204,13 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
     fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError } {
         note_read(watch, .Links)?
         let had = batch.len()
+        if is_up(watch.endless) {
+            let whole = NumberBatch.new()
+            whole.reset(1_000)
+            let more = Rows.links(index, target, after, mut whole)?
+            for n in whole.numbers() { batch.add(n) }
+            return more
+        }
         let more = Rows.links(index, target, after, mut batch)?
         note_rows(watch, .Links, batch.len() - had)
         more

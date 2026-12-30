@@ -325,3 +325,105 @@ test "the best few of many rows are the first of all of them sorted" {
         }
     }
 }
+
+/// How often a request looks at the clock.
+priv fn looks_of(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let before = std.sys.Clock.now()
+    let said = limited(store, text, Limits { until: .Some(std.u64.MAX), ..PLENTY })
+    let after = std.sys.Clock.now()
+    if !said.starts_with("changed") { dbg("$text: $said") }
+    assert said.starts_with("changed")
+    after - before - 1
+}
+
+test "going past something costs work and time, even if nothing reads it" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table Spot (n int); create table Step (a references Spot, b references Spot, from a to b); insert into Spot set n = 0;
+            create table T (a int); create table E (a int); create index on E (a); create table K (p references T inverse kids)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 0..50u64 { fill.push("insert into Spot set n = ${i + 1}; insert into Step set a = one(Spot where n = $i), b = one(Spot where n = ${i + 1})") }
+        for i in 0..200u64 { fill.push("insert into T set a = $i") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 300")
+        for (text, wanted) in [
+            // 125,000 links of the route in hand.
+            ("select count(r.edges as x where exists(r.edges as y where count(r.edges as z) < 0)) as c from paths(Step, 50) as r", "0"),
+            ("select count(r.nodes as x where exists(r.nodes as y where count(r.nodes as z) < 0)) as c from paths(Step, 50) as r", "0"),
+            // 10,000 times a look for something that isn't there: a value, a way back, and a row by its ID.
+            ("select count(*) as c from T as t where ${std.text.join(["exists(E as x where x.a = t.a + $i)" for i in 0..50u64], " or ")}", "0"),
+            ("select count(*) as c from T as t where ${std.text.join(["exists(t.kids as x where x.p.a > $i)" for i in 0..50u64], " or ")}", "0"),
+            ("select count(*) as c from T as t where ${std.text.join(["exists(T as x where x.id = t.id and x.a = -$i - 1)" for i in 0..50u64], " or ")}", "0"),
+        ] {
+            let looks = looks_of(store, text)
+            assert limited(store, text, PLENTY) == "changed 0 c | $wanted"
+            let limits = PLENTY
+            limits.work = 5_000
+            let on_work = limited(store, text, limits)
+            limits.work = PLENTY.work
+            limits.until = .Some(std.sys.Clock.now() + 5)
+            let on_time = limited(store, text, limits)
+            if looks < 9 || on_work != "work_limit" || on_time != "time_limit" { dbg("${text[..70]}: $looks looks, $on_work, $on_time") }
+            assert looks >= 9 && on_work == "work_limit" && on_time == "time_limit"
+        }
+    }
+}
+
+test "what's put aside for a refusal that nobody sees gives back its memory" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (g int); create table S (n int, words text)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(20_000)))
+        assert say(store, "insert into S set n = 1, words = $$words; insert into S set n = 2, words = 'b'", params, anything).starts_with("changed 2")
+        let fill: Vec<str> = ["insert into T set g = $i" for i in 0..40u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 40")
+        let limits = PLENTY
+        limits.memory = 200_000
+        // The second row of S refuses each total, after the first was kept to compare with. Then `having` drops the group.
+        for total in ["count(distinct words from S where n = 1 or 1 / (n - 2) = 0)", "count(S where words = max(words from S where n = 1 or 1 / (n - 2) = 0))"] {
+            let inside = limited(store, "select g, sum($total) as m from T group by g having count(*) > 999", limits)
+            if inside != "changed 0 g, m" { dbg("$total: $inside") }
+            assert inside == "changed 0 g, m"
+        }
+    }
+}
+
+test "a step gives back the rows it followed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, words text); create table K (t references T)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(50_000)))
+        for i in 0..6u64 { assert say(store, "insert into T set n = $i, words = $$words; insert into K set t = one(T where n = $i)", params, anything).starts_with("changed 2") }
+        let (first, second) = ("select count(t.words) as n from K", "select words from T")
+        let most = std.num.max(least_memory(store, first), least_memory(store, second))
+        let both = least_memory(store, "$first; $second")
+        if both > most + 2_000 { dbg("$both for both, and $most for one") }
+        assert both <= most + 2_000
+    }
+}
+
+test "sorting and grouping look at the clock as they go" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, words text)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = ["insert into T set n = ${i * 7_919 % 3_001}, words = 'w${i * 104_729 % 3_001}'" for i in 0..3_000u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 3000")
+        let plain = looks_of(store, "select n from T")
+        // 3,000 rows take about 30,000 comparisons, and it looks once for each 1,024.
+        for text in ["select n from T order by n", "select n from T order by words desc, n", "select count(list(n from T order by words)) as c from T limit 1"] {
+            let looks = looks_of(store, text)
+            if looks < plain + 10 { dbg("$text: $looks looks, and $plain without a sort") }
+            assert looks >= plain + 10
+            for more in [3u64, 10] {
+                let limits = PLENTY
+                limits.until = .Some(std.sys.Clock.now() + plain + more)
+                assert limited(store, text, limits) == "time_limit"
+            }
+        }
+        let few = looks_of(store, "select n > 5000 as x from T group by n > 5000 having count(*) > 9999")
+        let many = looks_of(store, "select n from T group by n having count(*) > 9999")
+        if many < few + 2 { dbg("$many looks for many groups, and $few for one") }
+        assert many >= few + 2
+    }
+}

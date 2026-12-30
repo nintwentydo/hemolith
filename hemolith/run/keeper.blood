@@ -69,9 +69,16 @@ priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<
     for i in 0..k.count { rows.push(i.to_u32()) }
     if order.is_empty() { return rows }
     spend(mut r, k.count)?
-    // Once it's going, a sort can't be stopped.
-    check_time(mut r, k.count)?
-    rows.sort_unstable_by { a, b => compare_rows(k, p, r, order, a, b) }
+    let cutoff = r.cutoff
+    let compared: u64 = 0
+    rows.sort_unstable_by { a, b =>
+        compared += 1
+        if compared % ROWS_PER_LOOK == 0 { cutoff.check()? }
+        compare_rows(k, p, r, order, a, b)
+    } catch {
+        ChangeError.Stopped => fail give_way(mut r),
+        _ => fail out_of_time(mut r),
+    }
     rows
 }
 

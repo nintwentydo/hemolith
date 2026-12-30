@@ -98,6 +98,9 @@ priv struct Small {
     priv order: Vec<SortKey>,
     priv limit: Option<u64>,
     priv offset: u64,
+    /// Where the request has them, if they came from a parameter.
+    priv limit_at: hemolith.query.Span,
+    priv offset_at: hemolith.query.Span,
     /// For `one`: the words of the request, for a refusal.
     priv words: str,
 }
@@ -369,6 +372,7 @@ priv fn same_all(p: Plan, text: [u8], a: [u32], b: [u32]) -> bool {
 
 priv fn same_small(p: Plan, text: [u8], a: Small, b: Small) -> bool {
     if a.work != b.work || a.distinct != b.distinct || a.limit != b.limit || a.offset != b.offset { return false }
+    if !same_sent(text, a.limit_at, b.limit_at) || !same_sent(text, a.offset_at, b.offset_at) { return false }
     if a.order.len() != b.order.len() || !same_all(p, text, a.args, b.args) { return false }
     for i in 0..a.order.len() {
         if a.order[i].descending != b.order[i].descending || !same(p, text, a.order[i].value, b.order[i].value) { return false }

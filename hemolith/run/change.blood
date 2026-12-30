@@ -158,7 +158,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         let made = try changed_row(p, mut r, s, spot)
         release(mut r, before)
         if made is .Err(_) {
-            why = .Some(hold_back(mut r)?)
+            why = .Some(hold_back(mut r, before)?)
             continue
         }
         bytes.push_bytes(r.new_row)

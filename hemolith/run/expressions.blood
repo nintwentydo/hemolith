@@ -506,8 +506,10 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     if !(op is .Equal | .NotEqual) && (one.soft is .Named || two.soft is .Named) {
         fail refuse(mut c, .TypeMismatch, at, "A row's ID with its table can be equal to something or not. It has no order.")
     }
-    let one_kind = one.kind.clone()
-    let left = meet(mut c, q, move one, two.kind)?
+    // Text never turns into an ID to meet a named row, because the two don't go together anyway.
+    let one_kind: Type = if one.soft is .Named && two.kind is .Text { .Null } else { one.kind.clone() }
+    let two_kind: Type = if two.soft is .Named && one.kind is .Text { .Null } else { two.kind.clone() }
+    let left = meet(mut c, q, move one, two_kind)?
     let right = meet(mut c, q, move two, one_kind)?
     if left.is_route || left.kind is .List(_) | .Json { fail cannot_compare(mut c, q, left) }
     if right.is_route || right.kind is .List(_) | .Json { fail cannot_compare(mut c, q, right) }

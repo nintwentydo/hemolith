@@ -455,6 +455,21 @@ priv fn count_between(setup: str, before: str, rows: str, after: str) -> str nee
     "more"
 }
 
+test "a link that's moved to a row that comes later leads nowhere until then" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let later = uid(50).text()
+        let setup = "create table Spot (n int); create table Way (a references Spot, b references Spot, from a to b); insert into Spot set n = 0; insert into Spot set n = 1; insert into Way set a = one(Spot where n = 0), b = one(Spot where n = 1)"
+        for rows in ["reachable(Way)", "paths(Way, 1)", "shortest(Way) where start.n = 0"] {
+            let move_it = "update Way set b = '$later' where true"
+            let there = "insert into Spot set id = '$later', n = 5"
+            assert count_between(setup, "update Spot set n = n where true", rows, there)? == "1"
+            let said = count_between(setup, move_it, rows, there)?
+            if said != "0" { dbg("$rows: $said") }
+            assert said == "0"
+        }
+    }
+}
+
 test "a link counts as a row before and after its ends are there, and leads nowhere" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let new = uid(50).text()

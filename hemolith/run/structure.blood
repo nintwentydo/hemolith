@@ -18,8 +18,8 @@ priv struct Asking {
 /// one request.
 priv const EFFORT_PER_TABLE: u64 = 200
 
-/// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table was
-/// called then.
+/// A check written in this request, so that a mistake in it can be pointed at. `table` is what its table is
+/// called now.
 priv struct NewCheck { priv table: str, priv text: str, priv condition: hemolith.query.ExprId }
 
 priv fn is_structure(s: hemolith.query.Statement) -> bool { !(s is .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. }) }
@@ -37,8 +37,8 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
         .Ok(done) => move done,
         .Err(e) => {
             let at = if e.change is .Some(i) { a.places[i] } else { a.places[0] }
-            if e.change is .Some(i) && e.code() == "unknown_field" && indexes_id(a.changes[i]) {
-                fail refuse(mut c, .BadRule, at, "An index can't use 'id'. Every table already finds a row by its ID. Leave it out.")
+            if e.change is .Some(i) && e.code() == "unknown_field" {
+                if about_id(a.changes[i]) is .Some(message) { fail refuse(mut c, .BadRule, at, message) }
             }
             fail refuse(mut c, .Structure(e.code()), at, e.message())
         },
@@ -77,22 +77,25 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     StructureStep { next, steps, again, unsaid, places }
 }
 
-/// `id` isn't in the list of a table's fields, so `schema` would only say that it doesn't know it.
-priv fn indexes_id(change: hemolith.schema.Change) -> bool {
-    let .CreateIndex { index, .. } = change else { return false }
-    for i in 0..index.fields.len() { if index.fields[i].name == "id" { return true } }
-    false
+/// What to say about an index or a unique rule on `id`. That isn't in the list of a table's fields, so `schema`
+/// would only say that it doesn't know it.
+priv fn about_id(change: hemolith.schema.Change) -> Option<str> {
+    match change {
+        .CreateIndex { index, .. } => {
+            for i in 0..index.fields.len() { if index.fields[i].name == "id" { return .Some("An index can't use 'id'. Every table already finds a row by its ID. Leave it out.") } }
+        },
+        .AddUnique { unique, .. } => {
+            for name in unique.fields { if name == "id" { return .Some("A unique rule can't use 'id'. No two rows ever have the same ID. Leave it out.") } }
+        },
+        _ => {},
+    }
+    .None
 }
 
-/// Where this request has a check, if it does. Two tables can have the same one, and then the name says
-/// which. If neither name fits, both were renamed, and a mistake in one is a mistake in the other's words.
+/// Where this request has a check, if it does. If it was dropped and written again, that's the last one.
 priv fn written_here(a: Asking, table: str, text: str) -> Option<hemolith.query.ExprId> {
     let found: Option<hemolith.query.ExprId> = .None
-    for k in a.checks {
-        if k.text != text { continue }
-        if k.table == table { return .Some(k.condition) }
-        found = .Some(k.condition)
-    }
+    for k in a.checks { if k.table == table && k.text == text { found = .Some(k.condition) } }
     found
 }
 
@@ -127,7 +130,10 @@ priv fn ask(mut c: Checker, q: Asked, mut a: Asking, s: hemolith.query.Statement
                 if changes[i] is .RenameTable(to) { name = to.text.clone() }
             }
         },
-        .DropTable { table, with_data } => add_agreed(mut a, .DropTable(table.text.clone()), table.span, with_data),
+        .DropTable { table, with_data } => {
+            a.checks.retain { k => k.table != table.text }
+            add_agreed(mut a, .DropTable(table.text.clone()), table.span, with_data)
+        },
         .CreateIndex { name, table, fields } => {
             add(mut a, .CreateIndex { table: table.text.clone(), index: hemolith.schema.NewIndex { name: optional_text(name), fields: index_fields(fields) } }, table.span)
         },
@@ -333,7 +339,10 @@ priv fn alter(mut c: Checker, q: Asked, mut a: Asking, table: str, at: hemolith.
             if f.check is .Some(k) { add_check(q, mut a, t, k) }
         },
         .DropColumn { column, with_data } => add_agreed(mut a, .DropField { table: t, field: column.text.clone() }, column.span, with_data),
-        .RenameTable(to) => add(mut a, .RenameTable { table: t, to: to.text.clone() }, to.span),
+        .RenameTable(to) => {
+            for i in 0..a.checks.len() { if a.checks[i].table == t { a.checks[i].table = to.text.clone() } }
+            add(mut a, .RenameTable { table: t, to: to.text.clone() }, to.span)
+        },
         .RenameColumn { from, to } => add(mut a, .RenameField { table: t, field: from.text.clone(), to: to.text.clone() }, from.span),
         .SetType { column, kind } => {
             let new: hemolith.schema.NewType = match kind {
@@ -403,6 +412,8 @@ priv fn kind_so_far(q: Asked, a: Asking, table: str, field: str) -> Option<hemol
             .RenameField { table: t, field: was, to } if t == owner && to == name => name = was.clone(),
             .SetType { table: t, field: f, kind } if t == owner && f == name => return plain_kind(kind),
             .AddField { table: t, field: f } if t == owner && f.name == name => return plain_kind(f.kind),
+            .DropField { table: t, field: f } if t == owner && f == name => return .None,
+            .DropTable(t) if t == owner => return .None,
             .CreateTable(t) if t.name == owner => {
                 for j in 0..t.fields.len() { if t.fields[j].name == name { return plain_kind(t.fields[j].kind) } }
                 return .None
