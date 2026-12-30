@@ -101,6 +101,9 @@ test "joined parts and unspaced letters give the words the rules say" {
         ("ΣΑΣ", "σασ"),
         // Two marks in the wrong order are the same word.
         ("\u{915}\u{94d}\u{93c}", "\u{915}\u{93c}\u{94d}"),
+        // So are two that never combine with anything, where only their classes say the order is wrong.
+        ("\u{f71}\u{ec8}", "\u{ec8}\u{f71}"),
+        ("\u{f40}\u{f71}\u{ec8}", "\u{f40}\u{ec8}\u{f71}"),
     ]
     for (text, expected) in cases { assert std.text.join(words(text), " ") == expected }
 }
