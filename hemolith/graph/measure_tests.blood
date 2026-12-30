@@ -5,29 +5,30 @@ namespace hemolith.graph
 
 priv const MEASURED_ROWS: u64 = 150_000
 priv const MEASURED_LINKS: u64 = 1_000_000
-priv const ROW_GAP: u64 = 1_000_003
+/// Far enough apart that a walk can't keep the rows in a plain array.
+priv const WIDE_GAP: u64 = 1_000_003
 
 priv struct Measured {
     source: SortedLinks,
     rows: u64,
+    /// The step from one row number to the next.
+    gap: u64,
 }
 
 /// A ring through every row, so each has a link both ways, and then `count` links that favour a
 /// few rows. The busiest row has about one link in 50.
-priv fn measured_graph(rows: u64, count: u64) -> Measured {
+priv fn measured_graph(rows: u64, count: u64, gap: u64) -> Measured {
     let d = Dice { state: 2_026 }
     let links: Vec<Link> = []
     for i in 0..rows {
-        links.push(Link { link: 3 * i, start: measured_row(i), end: measured_row((i + 1) % rows), cost: 50 })
+        links.push(Link { link: 3 * i, start: 7 + i * gap, end: 7 + (i + 1) % rows * gap, cost: 50 })
     }
     for i in 0..count {
         let (start, end) = (favoured(mut d, rows), favoured(mut d, rows))
-        links.push(Link { link: 3 * i + 1, start: measured_row(start), end: measured_row(end), cost: (1 + roll(mut d, 100)).to_i64() })
+        links.push(Link { link: 3 * i + 1, start: 7 + start * gap, end: 7 + end * gap, cost: (1 + roll(mut d, 100)).to_i64() })
     }
-    Measured { source: SortedLinks.new(links, false), rows }
+    Measured { source: SortedLinks.new(links, false), rows, gap }
 }
-
-priv fn measured_row(i: u64) -> u64 { 7 + i * ROW_GAP }
 
 /// A row picked with a cube, so low numbers come up most.
 priv fn favoured(mut d: Dice, rows: u64) -> u64 {
@@ -49,8 +50,8 @@ priv fn time_each(graph: Measured, ask: Ask, count: u64, most: u64, is_pair: boo
     let d = Dice { state: 99 }
     let timing = Timing { times: Vec.with_capacity(count), answers: 0, work: 0 }
     for _ in 0..count {
-        let start = measured_row(roll(mut d, graph.rows))
-        let end = measured_row(roll(mut d, graph.rows))
+        let start = 7 + roll(mut d, graph.rows) * graph.gap
+        let end = 7 + roll(mut d, graph.rows) * graph.gap
         let limits = Limits { work: std.u64.MAX, memory: 4_000_000_000 }
         let before = std.perf.now_ns()
         let walk = Walk.new(ask, only(start), if is_pair { only(end) } else { .Any }, limits)?
@@ -93,7 +94,7 @@ priv fn report(name: str, t: Timing) -> () needs { std.sys.Stdio } {
 @timeout(ms: 280000)
 test "measure walks on a big graph" {
     // Searching from both ends finds just what searching from one end does.
-    let small = measured_graph(1_000, 6_000)
+    let small = measured_graph(1_000, 6_000, WIDE_GAP)
     for ask in [Ask.Shortest, .Cheapest] {
         let both = time_each(small, ask, 60, std.u64.MAX, true, false)?
         let one = time_each(small, ask, 60, std.u64.MAX, true, true)?
@@ -103,7 +104,7 @@ test "measure walks on a big graph" {
     provide { std.sys.Host } {
         let wanted = std.sys.Env.var("HEMOLITH_GRAPH_MEASURE") ?? ""
         if wanted == "" { return }
-        let graph = measured_graph(MEASURED_ROWS, MEASURED_LINKS)
+        let graph = measured_graph(MEASURED_ROWS, MEASURED_LINKS, WIDE_GAP)
         let all = std.u64.MAX
         std.sys.Stdio.eprintln("| Question | Median µs | 99th percentile µs | Answers | Work | ns per unit of work |")
         std.sys.Stdio.eprintln("| --- | --- | --- | --- | --- | --- |")
@@ -115,6 +116,8 @@ test "measure walks on a big graph" {
             report("Reachable, all", time_each(graph, .Reachable, 100, all, false, false)?)
             report("Reachable, first 10", time_each(graph, .Reachable, 2_000, 10, false, false)?)
             report("Reachable, one pair", time_each(graph, .Reachable, 1_000, all, true, false)?)
+            let close = measured_graph(MEASURED_ROWS, MEASURED_LINKS, 1)
+            report("Reachable, all, rows numbered close together", time_each(close, .Reachable, 100, all, false, false)?)
         }
         if has_name(wanted, "shortest") {
             report("Shortest for one pair, from both ends", time_each(graph, .Shortest, 1_000, all, true, false)?)

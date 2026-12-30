@@ -218,6 +218,33 @@ test "a source that keeps changing its mind can't stop the server" (seed: u64) {
     }
 }
 
+test "a highest row that's wrong changes no answers" (seed: u64) {
+    let d = Dice { state: seed + 70 }
+    let limits = Limits { work: 100_000, memory: PLENTY.memory }
+    let compared: u64 = 0
+    for n in 0..8u64 {
+        let links = numbered_closely(random_links(mut d, 60, 90, n > 5, 9))
+        let source = SortedLinks.new(links, n % 2 == 1)
+        for ask in RANDOM_KINDS {
+            for is_pinned in [false, true] {
+                let starts: Vec<u64> = if is_pinned { [links[0].start] } else { [] }
+                let ends: Vec<u64> = if is_pinned { [links[1].end, 3, 999] } else { [] }
+                source.highest = .None
+                let wanted = run_within(source, ask, starts, ends, limits)
+                // Some graphs have too many routes that tie.
+                if wanted.error is .Some(_) { continue }
+                compared = compared + 1
+                for highest in [0u64, 3, 30, 59, 200, std.u64.MAX] {
+                    source.highest = .Some(highest)
+                    let run = run_within(source, ask, starts, ends, PLENTY)
+                    assert run.error is .None && run.briefs == wanted.briefs
+                }
+            }
+        }
+    }
+    assert compared > 40
+}
+
 test "asking for nothing gives nothing, and never everything" {
     let source = SortedLinks.new(shipments(), false)
     for ask in RANDOM_KINDS {

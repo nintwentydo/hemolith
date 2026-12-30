@@ -16,6 +16,10 @@ priv struct Slot {
 /// once, and goes back to using only the first few slots. So a small search after a big one
 /// doesn't pay for the big one's size.
 ///
+/// When row numbers are close together, a big walk switches to a plain array with a place for
+/// every row number. That's about a third faster over a whole table. It switches as soon as the
+/// array takes no more memory than its next set of slots would.
+///
 /// The table doesn't keep the keys in order itself. Its owner keeps them in a list, where each
 /// key's place is its index, and passes that list in so the table can rebuild when it grows.
 priv struct RowTable {
@@ -27,6 +31,12 @@ priv struct RowTable {
     /// The table grows once it holds this many keys.
     priv most: u64,
     priv turn: u32,
+
+    /// No row number is above this, if the source is right. The largest number if nobody knows.
+    priv highest: u64,
+    /// The place of every row number up to `highest`, used instead of the slots if `is_direct`.
+    priv places: Vec<u32>,
+    priv is_direct: bool,
 }
 
 priv const NO_PLACE: u32 = 0x7FFF_FFFF
@@ -36,7 +46,12 @@ priv const FREE_PROBES: u64 = 16
 priv const BIG_TABLE: u64 = 16_384
 
 priv fn new_row_table() -> RowTable {
-    RowTable { slots: [], size: 0, shift: 58, count: 0, most: 0, turn: 0 }
+    RowTable { slots: [], size: 0, shift: 58, count: 0, most: 0, turn: 0, highest: std.u64.MAX, places: [], is_direct: false }
+}
+
+/// Lets the table use an array. This is for an empty table that has never held a key.
+priv fn set_highest(mut t: RowTable, highest: u64) {
+    t.highest = highest
 }
 
 /// Spreads row numbers over the slots. Nearby numbers land far apart.
@@ -49,6 +64,7 @@ priv fn slot_of(t: RowTable, key: u64) -> u64 {
 /// Forgets every key.
 priv fn clear_table(mut t: RowTable) {
     t.count = 0
+    t.is_direct = false
     set_table_size(mut t, if t.slots.len() == 0 { 0 } else { FIRST_SLOTS })
     start_turn(mut t)
 }
@@ -72,6 +88,7 @@ priv fn start_turn(mut t: RowTable) {
 /// The place of `key`, or `NO_PLACE`.
 @inline
 priv fn find_place(t: RowTable, key: u64, mut meter: Meter) -> u32 fails { Error } {
+    if t.is_direct { return if key < t.places.len() { t.places[key] } else { NO_PLACE } }
     if t.size == 0 { return NO_PLACE }
     let at = slot_of(t, key)
     let probes: u64 = 0
@@ -90,7 +107,18 @@ priv fn find_place(t: RowTable, key: u64, mut meter: Meter) -> u32 fails { Error
 /// The table holds `keys[from..]`.
 @inline
 priv fn find_or_add(mut t: RowTable, key: u64, keys: Vec<u64>, from: u64, mut meter: Meter) -> u32 fails { Error } {
-    if t.count >= t.most { grow_table(mut t, keys, from, mut meter)? }
+    if !t.is_direct && t.count >= t.most { grow_table(mut t, keys, from, mut meter)? }
+    if t.is_direct {
+        if key < t.places.len() {
+            let known = t.places[key]
+            if known != NO_PLACE { return known }
+            let place = keys.len().to_u32()
+            t.places[key] = place
+            t.count = t.count + 1
+            return place
+        }
+        use_slots(mut t, keys, from, mut meter)?
+    }
     probe_or_add(mut t, key, keys.len().to_u32(), mut meter)?
 }
 
@@ -114,20 +142,57 @@ priv fn probe_or_add(mut t: RowTable, key: u64, place: u32, mut meter: Meter) ->
 }
 
 /// Loads the slots a batch of keys will need, if the table is big. The processor can then wait
-/// for many of them at once, instead of one after the other.
+/// for many of them at once, instead of one after the other. It made no difference to the array.
 @inline
 priv fn touch_slots(t: RowTable, keys: Vec<u64>) {
-    if t.size < BIG_TABLE { return }
+    if t.is_direct || t.size < BIG_TABLE { return }
     let seen: u32 = 0
     for key in keys { seen = seen ^ t.slots[slot_of(t, key)].turn }
     let _ = seen.black_box()
 }
 
-/// Doubles the slots in use and puts the keys back. The keys are in the owner's list, so the old
-/// slots can go before the new ones come.
+/// Doubles the slots in use, or switches to the array, and puts the keys back. The keys are in the
+/// owner's list, so the old slots can go before the new ones come.
 @cold
 priv fn grow_table(mut t: RowTable, keys: Vec<u64>, from: u64, mut meter: Meter) fails { Error } {
     let size = if t.size == 0 { FIRST_SLOTS } else { t.size * 2 }
+    let is_small = t.highest < MOST_ITEMS && t.highest * std.mem.size_of<u32>() < size * std.mem.size_of<Slot>()
+    if is_small && use_array(mut t, keys, from, mut meter)? { return }
+    fill_slots(mut t, size, keys, from, mut meter)?
+}
+
+/// Switches to the array. Returns false, for good, if a key is past the end of it. That can be a
+/// row someone asked for that doesn't exist, or a source that's wrong about its highest row.
+priv fn use_array(mut t: RowTable, keys: Vec<u64>, from: u64, mut meter: Meter) -> bool fails { Error } {
+    for i in from..keys.len() {
+        if keys[i] > t.highest {
+            t.highest = std.u64.MAX
+            return false
+        }
+    }
+    for place in mut t.places { place = NO_PLACE }
+    let length = t.highest + 1
+    if t.places.len() < length {
+        make_room(mut meter, mut t.places, length - t.places.len())?
+        for _ in t.places.len()..length { t.places.push(NO_PLACE) }
+    }
+    for i in from..keys.len() { t.places[keys[i]] = i.to_u32() }
+    t.is_direct = true
+    true
+}
+
+/// Goes back from the array to the slots, for good.
+@cold
+priv fn use_slots(mut t: RowTable, keys: Vec<u64>, from: u64, mut meter: Meter) fails { Error } {
+    t.is_direct = false
+    t.highest = std.u64.MAX
+    let size = FIRST_SLOTS
+    while size < MOST_ITEMS && size / 2 <= keys.len() - from { size = size * 2 }
+    fill_slots(mut t, size, keys, from, mut meter)?
+}
+
+/// Starts again with this many slots and puts the keys back.
+priv fn fill_slots(mut t: RowTable, size: u64, keys: Vec<u64>, from: u64, mut meter: Meter) fails { Error } {
     if size > t.slots.len() {
         let bytes = std.mem.size_of<Slot>()
         uncount_bytes(mut meter, t.slots.cap() * bytes)
@@ -146,7 +211,8 @@ priv fn grow_table(mut t: RowTable, keys: Vec<u64>, from: u64, mut meter: Meter)
 }
 
 /// Takes out `key`, which must be the last one added. Nothing was placed after it, so its slot
-/// can be emptied without breaking any other key's run of probes.
+/// can be emptied without breaking any other key's run of probes. This isn't for a table that uses
+/// the array.
 priv fn remove_last(mut t: RowTable, key: u64, mut meter: Meter) fails { Error } {
     if t.size == 0 { return }
     let at = slot_of(t, key)

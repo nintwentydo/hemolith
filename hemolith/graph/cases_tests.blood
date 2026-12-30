@@ -202,6 +202,8 @@ priv fn check_cases(seed: u64, first: u64, last: u64) -> () needs { std.sys.Fs, 
         if line.starts_with("#") || line.is_empty() || number % 8 != seed % 8 { continue }
         let case = parse_case(line)?
         let source = SortedLinks.new(case.links, case.two_way)
+        // Half of them don't say what their highest row is, so tables of rows work both ways.
+        if number / 8 % 2 == 0 { source.highest = .None }
         for k in first..last {
             let bad = differences(source, KINDS[k], case.rows, case.wanted[k])?
             if bad is .Some(what) { std.r#test.fail_msg("line $number, ${KINDS[k]}: $what") }

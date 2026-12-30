@@ -14,6 +14,8 @@ pub struct Link {
 /// Links in sorted lists, one set for each way they can be followed.
 pub struct SortedLinks {
     priv two_way: bool,
+    /// The highest row number that any link starts or ends at.
+    priv highest: Option<u64>,
     priv out: LinkLists,
     /// Empty for a two-way table, where both ways are the same.
     priv back: LinkLists,
@@ -32,9 +34,12 @@ priv struct LinkLists {
 
 /// Sorts the links. Each link number should appear once.
 pub fn SortedLinks.new(links: [Link], two_way: bool) -> SortedLinks {
+    let highest: u64 = 0
+    for l in links { highest = std.num.max(highest, std.num.max(l.start, l.end)) }
     if !two_way {
         return SortedLinks {
             two_way,
+            highest: .Some(highest),
             out: sort_links([l for l in links]),
             back: sort_links([Link { link: l.link, start: l.end, end: l.start, cost: l.cost } for l in links]),
         }
@@ -43,7 +48,7 @@ pub fn SortedLinks.new(links: [Link], two_way: bool) -> SortedLinks {
     for l in links {
         if l.start != l.end { both.push(Link { link: l.link, start: l.end, end: l.start, cost: l.cost }) }
     }
-    SortedLinks { two_way, out: sort_links(move both), back: sort_links([]) }
+    SortedLinks { two_way, highest: .Some(highest), out: sort_links(move both), back: sort_links([]) }
 }
 
 priv fn sort_links(move links: Vec<Link>) -> LinkLists {
@@ -88,6 +93,8 @@ priv fn place_of(lists: LinkLists, row: u64) -> Option<u64> {
 
 impl Links for SortedLinks {
     fn both_ways(s: SortedLinks) -> bool { s.two_way }
+
+    fn highest_row(s: SortedLinks) -> Option<u64> { s.highest }
 
     fn links(s: SortedLinks, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error } {
         let lists: view LinkLists = if way == .Out || s.two_way { s.out } else { s.back }

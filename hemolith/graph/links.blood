@@ -26,6 +26,10 @@ pub trait Links {
     /// links, and a loop is still given once.
     fn both_ways(s: Self) -> bool
 
+    /// The highest row number the table has, if that's quick to find. It makes big walks faster
+    /// when row numbers are close together. If it's too low, the answers are still right.
+    fn highest_row(_s: Self) -> Option<u64> { .None }
+
     /// Adds the links of `row` to the batch, in strictly ascending link number, starting with
     /// the first one above `after`. Stops when `batch.room()` is 0. Returns whether there are
     /// more, which can only be true if it added at least one.

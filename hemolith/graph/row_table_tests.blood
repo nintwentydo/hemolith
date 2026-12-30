@@ -52,6 +52,40 @@ test "row table matches a plain list" (seed: u64) {
     }
 }
 
+test "a table that knows its highest row matches a plain list" (seed: u64) {
+    let meter = plenty()
+    let d = Dice { state: seed + 40 }
+    let (arrays, fallbacks) = (0u64, 0u64)
+    for highest in [0u64, 63, 400, 899, 2_500, std.u64.MAX] {
+        let table = new_row_table()
+        set_highest(mut table, highest)
+        for turn in 0..12 {
+            clear_table(mut table)
+            let p = Plain { keys: [] }
+            for i in 0..[5u64, 600, 40, 1_500][turn % 4] {
+                // Keys stay within the highest row at first. After a while some go past it.
+                let is_early = turn < 6 || i < 200
+                let key = roll(mut d, if is_early && highest < 900 { highest + 1 } else { 900 })
+                let wanted = plain_place(p, key)
+                assert find_place(table, key, mut meter)? == wanted
+                let was_direct = table.is_direct
+                let place = find_or_add(mut table, key, p.keys, 0, mut meter)?
+                if was_direct && !table.is_direct { fallbacks = fallbacks + 1 }
+                if wanted == NO_PLACE {
+                    assert place.to_u64() == p.keys.len()
+                    p.keys.push(key)
+                } else {
+                    assert place == wanted
+                }
+                if table.is_direct { arrays = arrays + 1 }
+            }
+            assert table.count == p.keys.len()
+        }
+    }
+    // It used the array, and it went back to the slots once for each highest row that was too low.
+    assert arrays > 5_000 && fallbacks == 3
+}
+
 test "a table that runs out of turns starts clean" {
     let table = new_row_table()
     let meter = plenty()

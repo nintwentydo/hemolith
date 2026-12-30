@@ -61,6 +61,7 @@ priv fn trials(seed: u64) -> Vec<Trial> {
     for n in 0..4 {
         let two_way = n % 2 == 1
         let links = random_links(mut d, 7, 9, n > 1, 3)
+        if n == 1 || n == 2 { links = numbered_closely(links) }
         let rows = rows_of(links)
         let (a, b) = (rows[0], rows[rows.len() / 2])
         for ask in RANDOM_KINDS {
@@ -170,6 +171,7 @@ test "a warm walk allocates nothing, whatever it's asked" (seed: u64) {
     let answers: u64 = 0
     for two_way in [false, true] {
         let links = random_links(mut d, 60, 200, seed % 2 == 1, 1_000)
+        if seed % 4 > 1 { links = numbered_closely(links) }
         let source = SortedLinks.new(links, two_way)
         for ask in RANDOM_KINDS {
             for ends in [move rows_of(links), [], [links[0].end, 5], [links[0].end]] {
@@ -197,16 +199,18 @@ test "a warm walk allocates nothing, whatever it's asked" (seed: u64) {
 
 test "memory held is what the buffers really hold" {
     let d = Dice { state: 9 }
-    let source = SortedLinks.new(random_links(mut d, 3_000, 9_000, false, 50), false)
-    for ask in RANDOM_KINDS {
-        let before = std.perf.heap_bytes()
-        let walk = Walk.new(ask, .Any, .Any, PLENTY)?
-        let answers: u64 = 0
-        while answers < 200_000 && walk.next(source)? { answers = answers + 1 }
-        let counted = PLENTY.memory - walk.left().memory
-        // Bytes ever allocated include the old copies of lists that grew, so they're at least
-        // what's counted, and at most a little over twice that.
-        let allocated = std.perf.heap_bytes() - before
-        assert counted <= allocated && allocated <= counted * 5 / 2 + 4_096
+    let links = random_links(mut d, 3_000, 9_000, false, 50)
+    for source in [SortedLinks.new(links, false), SortedLinks.new(numbered_closely(links), false)] {
+        for ask in RANDOM_KINDS {
+            let before = std.perf.heap_bytes()
+            let walk = Walk.new(ask, .Any, .Any, PLENTY)?
+            let answers: u64 = 0
+            while answers < 200_000 && walk.next(source)? { answers = answers + 1 }
+            let counted = PLENTY.memory - walk.left().memory
+            // Bytes ever allocated include the old copies of lists that grew, so they're at least
+            // what's counted, and at most a little over twice that.
+            let allocated = std.perf.heap_bytes() - before
+            assert counted <= allocated && allocated <= counted * 5 / 2 + 4_096
+        }
     }
 }

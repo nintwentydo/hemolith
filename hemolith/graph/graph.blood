@@ -196,6 +196,7 @@ priv fn Walk.find_next<S: Links>(mut w: Walk, source: S) -> bool fails { Error }
     if w.stage == .New {
         w.plan.both_ways = source.both_ways()
         w.plan.way = if w.from_end { .In } else { .Out }
+        if source.highest_row() is .Some(highest) { w.tell_highest(highest) }
         w.stage = .Between
     }
     while w.stage != .Finished {
@@ -221,6 +222,20 @@ priv fn Walk.find_next<S: Links>(mut w: Walk, source: S) -> bool fails { Error }
         w.stage = .Between
     }
     false
+}
+
+/// Tells every table that holds rows how high they go. The far rows are left out, because a caller
+/// can ask for rows that don't exist.
+priv fn Walk.tell_highest(mut w: Walk, highest: u64) {
+    set_highest(mut w.exact.near.table, highest)
+    set_highest(mut w.exact.far.table, highest)
+    set_highest(mut w.reach.table, highest)
+    set_highest(mut w.reach.near.table, highest)
+    set_highest(mut w.reach.far.table, highest)
+    set_highest(mut w.steps.near.table, highest)
+    set_highest(mut w.steps.far.table, highest)
+    set_highest(mut w.costs.near.table, highest)
+    set_highest(mut w.costs.far.table, highest)
 }
 
 /// Moves to the next anchor. Returns false after the last one.

@@ -89,6 +89,10 @@ and fails if one is wrong. It can't check that a source gives the same answers
 each time, or the same links both ways. If a source breaks those promises, the
 answers can be wrong, but the walk still stops at its limits and doesn't crash.
 
+A source can also say what its highest row number is. If row numbers are close
+together, a walk that meets a good share of them then runs faster. A wrong number
+doesn't change the answers.
+
 ## Limits
 
 The limits cover the whole walk, not each answer.
