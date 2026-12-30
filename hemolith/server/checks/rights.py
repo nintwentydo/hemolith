@@ -115,6 +115,7 @@ def replies_stay_with_their_login(server):
             "the same again": request(query, write_id, parameters=parameters, row_limit=5),
             "more time": request(query, write_id, parameters=parameters, row_limit=5, time_limit_ms=9000),
             "parameters in another order": request(query, write_id, parameters=dict(sorted(parameters.items())), row_limit=5),
+            "read_only as it was": request(query, write_id, parameters=parameters, row_limit=5, read_only=False),
             "spaces between fields": json.dumps(json.loads(request(query, write_id, parameters=parameters, row_limit=5)), indent=3),
         }
         for what, body in same.items():
@@ -126,6 +127,7 @@ def replies_stay_with_their_login(server):
             "one parameter more": request(query, write_id, parameters={**parameters, "d": None}, row_limit=5),
             "no parameters": request(query, write_id, row_limit=5),
             "another database": request(query, write_id, "vault", parameters=parameters, row_limit=5),
+            "only allowed to read": request(query, write_id, parameters=parameters, row_limit=5, read_only=True),
             "another row limit": request(query, write_id, parameters=parameters, row_limit=6),
         }
         answers = {what: ann.send(body) for what, body in other.items()}

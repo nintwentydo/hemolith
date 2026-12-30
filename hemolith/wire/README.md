@@ -81,6 +81,7 @@ The password isn't hidden on the way. Only use another address than `127.0.0.1` 
 | `write_id` | no | A UUIDv7 that lets a write be sent again without happening twice. See [sending a write again](#sending-a-write-again). |
 | `time_limit_ms` | no | Time for running and sending the answer. It's 30 seconds if you leave it out, and can be up to 10 minutes. |
 | `row_limit` | no | Refuse if the answer has more rows than this. It never cuts an answer short. |
+| `read_only` | no | `true` refuses the request with `not_read_only` if any statement would change something. None of it runs then. |
 | `transaction` | no | Kept for later. A request that has it is refused. |
 
 A field that's unknown, or there twice, is refused.
@@ -193,7 +194,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 A connection can break after a write is saved and before you hear about it. **To be able to send a write again, give it a `write_id` the first time.**
 
 - Make a new UUIDv7 for each write, with today's time in it. Keep it with the write until you have an answer, even if your program restarts.
-- The same ID with the same write gets the first answer again, byte for byte, and the write doesn't happen again. It has to come from the same login, to the same path, with the same `database`, `query`, `parameters` and `row_limit`. The order of the parameters doesn't matter, and `time_limit_ms` can change.
+- The same ID with the same write gets the first answer again, byte for byte, and the write doesn't happen again. It has to come from the same login, to the same path, with the same `database`, `query`, `parameters`, `row_limit` and `read_only`. The order of the parameters doesn't matter, and `time_limit_ms` can change.
 - The same ID with anything else is refused with `write_id_reused`.
 - **An error from running the query is kept too,** and the same ID always gets it again. Those are the ones with `settled`. If you've fixed what it clashed with, send it with a new ID.
 - **Until you hear `settled` or get a whole answer, keep the ID.** Any other error is about one try, and an earlier one may have happened.
@@ -238,6 +239,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 400 | `write_id_too_new` | The time in the `write_id` is more than a day ahead. Check your clock. | fix it |
 | 400 | `time_limit_too_long` | The `time_limit_ms` is over the server's most. | fix it |
 | 400 | `not_supported` | It has a `transaction`. | fix it |
+| 400 | `not_read_only` | It was sent as `read_only`, and has a statement that would change something. | fix it |
 | 400 | `bad_parameter` | A parameter is a list, or an object that doesn't say a type. | fix it |
 | 400 | `bad_parameter_name` | A parameter has no name, or its name starts with `$`. | fix it |
 | 400 | `repeated_parameter` | A parameter is there twice. | fix it |

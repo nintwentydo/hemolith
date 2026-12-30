@@ -413,6 +413,25 @@ def writes_sent_again(server):
     expect(c.value("total") == "1", "a damaged reply made the write happen again")
 
 
+def only_reading(server):
+    """A request that's sent as read_only never changes anything, and one that only reads can't tell."""
+    c = server.client()
+    c.ask("add 5")
+    before = c.value("total")
+    for start in ("", "select "):
+        for query in ("add 1", "fill 1 100", "pad 1 1", "refuse", "clash 1", "flush 1 1 works", "change 0", "open 1 late", "empty", "role r read:1", "user u r"):
+            for write_id in (None, v7()):
+                more = {"write_id": write_id} if write_id else {}
+                body = json.dumps({"database": "shop", "query": start + query, "read_only": True, **more})
+                answer = c.send(body)
+                saved = write_id is not None and query.split()[0] in ("add", "fill", "pad", "refuse", "clash")
+                expect(outcome(answer) == (400, "not_read_only", saved, False), f"{start}{query} got {answer}")
+                expect(c.send(body) == answer, f"{start}{query} got something else when it was sent again")
+        for query in ("who", "rows 3", "total", "lists"):
+            expect(c.ask(start + query, read_only=True) == c.ask(query), f"{start}{query} is different with read_only")
+    expect(c.value("total") == before, f"the total went from {before} to {c.value('total')}")
+
+
 def saving_slowly(server):
     """Once a write has been handed over to be saved, it either worked or nobody knows. Nothing the server does
     in the meantime can change that."""
@@ -501,7 +520,7 @@ CHECKS = [
     (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
-    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
+    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
 ]
 
 

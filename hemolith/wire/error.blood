@@ -142,6 +142,14 @@ pub fn saved_without_answer() -> Error {
         "The request worked and any change is saved, but its answer couldn't be written. This is a mistake in Hemolith. Look at the data.").with_maybe_done()
 }
 
+/// A request that was sent as `read_only` has a statement that would change something.
+///
+/// This has to be decided before anything runs, whatever the statement would have done.
+pub fn not_read_only() -> Error {
+    Error.new(.BadRequest, "not_read_only",
+        "This request was sent as read_only, but it has a statement that changes something. None of it ran. Leave out read_only to allow changes.")
+}
+
 /// Rows that stop a delete, through one field that points at what would go.
 @derive(Eq, Show)
 pub struct Blocker {

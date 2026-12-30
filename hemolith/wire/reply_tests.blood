@@ -152,6 +152,7 @@ test "the errors that all of Hemolith shares have the same code, kind and marks 
         (structure_changed("x"), .Busy, "structure_changed", (false, false), (true, false)),
         (blocked, .Conflict, "delete_blocked", (false, false), (true, false)),
         (damaged(), .Broken, "damaged_reply", (false, true), (false, true)),
+        (not_read_only(), .BadRequest, "not_read_only", (false, false), (true, false)),
         (disk_full("x"), .Full, "disk_full", (false, false), (true, false)),
     ]
     for (e, kind, code, plain, saved) in all {

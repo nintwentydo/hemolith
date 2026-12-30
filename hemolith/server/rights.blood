@@ -15,7 +15,7 @@ pub struct Work {
 }
 
 /// The ID of a write, and a fingerprint of everything that makes it that write and no other: the login, the
-/// kind of request, the database, the text, the parameters and the row limit. Save both with the reply. One
+/// kind of request, the database, the text, the parameters, the row limit and `read_only`. Save both with the reply. One
 /// without the other could give someone else's reply away.
 @derive(Copy, Eq)
 pub struct Once { pub id: std.Uuid, pub fingerprint: [u8; 32] }

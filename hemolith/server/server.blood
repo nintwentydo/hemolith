@@ -108,6 +108,10 @@ pub shareable service Database {
     /// can't use any of them until it sees that the answer is complete. Even so, what they were based on has
     /// to be saved first.
     ///
+    /// **`work.request.read_only` means that nothing may change.** Decide it before anything runs: if any
+    /// statement would change something, give `wire.not_read_only()`, even when it would find no rows. With
+    /// `work.once` that's a refusal like any other, and is saved.
+    ///
     /// **`work.kind` says how long the text can be.** Read a `Query` with the parser's ordinary limit, and a
     /// `Structure` with its limit for structures. Reading one of those can take gigabytes, so the server has
     /// already checked that this login may change the structure.
