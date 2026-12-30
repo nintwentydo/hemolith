@@ -705,3 +705,19 @@ extra_bracket	select a, b‹)› from T	(take it out)
 extra_bracket	select a‹)›, b from T	(take it out)
 expected	alter table T add ‹index› idx	
 expected	alter table T add ‹key› idx	
+
+-- What the message says
+trailing_comma	select a from T where a = 1‹,› order by b	(take it out)
+trailing_comma	select a from T where a = 1‹,› limit 5	(take it out)
+trailing_comma	select a from T‹,› where a	(take it out)
+trailing_comma	select a from T group by a‹,› offset $n	(take it out)
+expected	select a from T where a = 1‹,› b	 and
+expected	select a from T where a = 1‹,› limit	 and
+implicit_alias	select case ‹x› from T where when = 1	as x
+implicit_alias	select case ‹x› from T order by when	as x
+not_supported	select ‹case› x when 1 then 2 end from T	
+not_supported	delete from T ‹from› U	
+not_supported	delete from T ‹from› U where a		A delete can't
+not_supported	update T set a = 1 ‹from› U where a		An update can't
+implicit_alias	select a from Orders ‹orders› order by date	as orders
+misspelt_keyword	select a from Orders ‹orders› by date	order

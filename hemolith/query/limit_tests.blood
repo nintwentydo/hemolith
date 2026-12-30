@@ -247,6 +247,17 @@ test "errors: comments from other languages" {
     assert problem("select a /* one\ntwo */\nfrom T").correction.is_none()
 }
 
+test "errors: every kind of space" {
+    // The last two are a vertical tab and a form feed.
+    for space in [" ", "\t", "\n", "\r", "\r\n", "\u{b}", "\u{c}"] {
+        assert verdict("select${space}a${space}from${space}T") == "ok"
+    }
+    // These look like spaces, or like nothing at all.
+    for other in ["\u{0}", "\u{85}", "\u{a0}", "\u{2003}", "\u{200b}", "\u{feff}"] {
+        assert verdict("select a${other}from T").starts_with("unexpected_character")
+    }
+}
+
 test "errors: bad UTF-8" {
     let sources: [([u8], u64); 6] = [
         (b"\xff", 0),

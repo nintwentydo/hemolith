@@ -153,7 +153,11 @@ priv fn case_before(p: Parser) -> Option<Token> {
                 depth -= 1
             },
             .Comma | .Semicolon => if depth == 0 { return .None },
-            .Word => if depth == 0 && lower(p, token) == "when" { return .Some(last) },
+            // Another clause ends it, so any `when` after that is a name.
+            .Word if depth == 0 => {
+                if clause_rank(token.word) > 0 && (is_reserved(token.word) || fits_after(p, token.word, p.tokens[i + 1])) { return .None }
+                if lower(p, token) == "when" { return .Some(last) }
+            },
             _ => (),
         }
         i += 1

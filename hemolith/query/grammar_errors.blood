@@ -68,7 +68,7 @@ priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
     while look(p, more).kind == .Comma { more += 1 }
     let next = look(p, more)
     let closes = next.kind is .Close | .End | .Semicolon || next.word is .From | .Where | .Having
-        || (next.word is .Order | .Group && look(p, more + 1).word == .By)
+        || (next.word is .Order | .Group | .Limit | .Offset && fits_after(p, next.word, look(p, more + 1)))
     if !closes && more == 0 { return .None }
     // In `a,, b` one of them has to stay.
     let extra = if closes { more } else { more - 1 }
@@ -516,6 +516,9 @@ priv fn after_select(mut p: Parser) -> Stop {
     let last = current_clause(p)
     if at_kind(p, .Close) { return extra_bracket(mut p) }
     if at_kind(p, .Comma) {
+        p.at += 1
+        if trailing_comma(mut p) is .Some(found) { return found }
+        p.at -= 1
         if !starts_value(look(p, 1)) { return unexpected(mut p, "an operator, another clause or ;", []) }
         return match last {
             .From => stop(mut p, .NotSupported, span_of(token), "A select reads from one table. Hemolith has no join. Follow a reference with a dot, or ask about related rows with exists(...).", .None),
@@ -530,6 +533,12 @@ priv fn after_select(mut p: Parser) -> Stop {
     let named = previous(p).word == .Name || previous(p).kind == .Close || is_plain_name(previous(p))
     if last == .From && is_plain_name(token) && named && !(p.at >= 2 && p.tokens[p.at - 2].word == .As) { return implicit_alias(mut p) }
     if last is .Limit | .Offset {
+        if p.at >= 2 && previous(p).word == last && p.tokens[p.at - 2].kind == .Comma {
+            // In `group by a, limit 5` the `limit` was read as a field.
+            p.at -= 1
+            if trailing_comma(mut p) is .Some(found) { return found }
+            p.at += 1
+        }
         let clause = word_text(last)
         return stop(mut p, .BadLimit, span_of(token), "$clause takes one whole number or one parameter. Work out anything else in the app.", .None)
     }
@@ -821,6 +830,7 @@ priv fn delete_needs_from(mut p: Parser) -> Stop {
 
 @cold
 priv fn missing_where(mut p: Parser, action: Word) -> Stop {
+    let what = if action == .Delete { "A delete" } else { "An update" }
     if !at_end(p) {
         if recognised(mut p, [.Where, .And, .Or, .Is]) is .Some(found) { return found }
         let token = peek(p)
@@ -831,7 +841,7 @@ priv fn missing_where(mut p: Parser, action: Word) -> Stop {
         if action == .Delete && (at_word(p, .As) || is_plain_name(token)) { return renamed_write(mut p, .Where) }
         if at_word(p, .From) {
             let at = span_of(peek(p))
-            return stop(mut p, .NotSupported, at, "An update can't read from another table here. Follow a reference with a dot, or use one(...).", .None)
+            return stop(mut p, .NotSupported, at, "$what can't read from another table here. Follow a reference with a dot, or use one(...).", .None)
         }
         return unexpected(mut p, "where", [])
     }
@@ -842,7 +852,6 @@ priv fn missing_where(mut p: Parser, action: Word) -> Stop {
     let span = joined(span_of(p.tokens[first]), span_of(last))
     // It's an accident as often as not, so this never writes `where true` for them.
     let fix: Option<str> = if written(p, span) is .Some(text) { .Some("$text where ...") } else { .None }
-    let what = if action == .Delete { "A delete" } else { "An update" }
     stop(mut p, .MissingWhere, span, "$what needs a where, so it can't change every row by accident. Write where true if you mean every row.", move fix)
 }
 
