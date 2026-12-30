@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from conformance.reference.database import Database  # noqa: E402
 from conformance.reference.errors import Refused  # noqa: E402
 
-from talk import NOT_BUILT  # noqa: E402
 
 MOST_ROWS = 400         # the reference reads every row for every step
 DAY_ONE = datetime.date(1970, 1, 1)
@@ -105,7 +104,7 @@ class Language:
             runner.counts[f"not said in the language: {why}"] += 1
             self.open_as = None if refused is None else self.open_as
             return None
-        if refused and refused["code"] in {"too_many_rows", "key_too_long"} | NOT_BUILT:
+        if refused and refused["code"] in {"too_many_rows", "key_too_long", "change_needs_every_row"}:
             runner.counts[f"not said in the language: {refused['code']}"] += 1
             return None
         step = runner.request["steps"][-1:]

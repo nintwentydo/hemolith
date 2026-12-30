@@ -17,10 +17,15 @@ VALUES = {
 DECIMALS = {0: ["0", "1", "-1", "100"], 1: ["0.0", "0.5", "-12.5"], 2: ["0.00", "1.50", "-1.50", "100.00", "99.99", "0.05", "2.00"]}
 CHOICES = ["open", "paid", "sent", "lost"]
 
+# How much a mixed request leans towards each structure change. The rest count 1.
+LEANING = {"SetOnDelete": 7, "DropField": 5, "DropUnique": 6, "AddUnique": 4, "SetEnds": 4, "DropTable": 6, "CreateTable": 3, "SetType": 2}
+
 
 class Histories:
-    def __init__(self, rng, runner, most_rows=30):
-        self.rng, self.runner, self.most_rows = rng, runner, most_rows
+    def __init__(self, rng, runner, mixed=False):
+        """`mixed` is for histories where most requests change rows and the structure too. Their tables stay small, because a table has
+        to be empty for some of those changes."""
+        self.rng, self.runner, self.mixed, self.most_rows = rng, runner, mixed, 8 if mixed else 30
         self.next = 0
         self.promised = []      # rows that something points at before they're there: (label, table)
         self.write = 0
@@ -40,26 +45,9 @@ class Histories:
 
     def first_shape(self):
         """The changes that make a new set of tables."""
-        rng, names = self.rng, self.rng.sample(TABLES, self.rng.randint(1, 4))
-        changes, made = [], []
-        for name in names:
-            fields = [self.new_field(f"n{i}") for i in range(rng.randint(1, 3))]
-            ends = None
-            if self.chance(0.55):
-                to = [rng.choice(names)]
-                other = to if self.chance(0.7) else [rng.choice(names)]
-                ends = {"first": "a", "second": "b", "both_ways": to == other and self.chance(0.7)}
-                fields += [self.reference(n, [], targets=t, end=True) for n, t in (("a", to), ("b", other))]
-            fields += [self.reference(f"r{i}", names) for i in range(rng.choice([0, 1, 1, 2]))]
-            rng.shuffle(fields)
-            uniques = []
-            for _ in range(rng.choice([0, 1, 1, 2])):
-                rule = self.some_fields(fields, ends)
-                if rule and sorted(rule) not in [sorted(u) for u in uniques]:
-                    uniques.append(rule)
-            changes.append({"CreateTable": {"name": name, "fields": fields, "uniques": uniques, "ends": ends}})
-            made.append((name, fields))
-        for name, fields in made:
+        rng, names = self.rng, self.rng.sample(TABLES, self.rng.randint(2 if self.mixed else 1, 4))
+        changes = [self.new_table(name, names) for name in names]
+        for name, fields in [(c["CreateTable"]["name"], c["CreateTable"]["fields"]) for c in changes]:
             seen = []
             for _ in range(rng.choice([0, 1, 2])):
                 index = self.new_index(fields)
@@ -67,6 +55,24 @@ class Histories:
                     seen.append(index)
                     changes.append({"CreateIndex": {"table": name, "fields": index}})
         return changes
+
+    def new_table(self, name, names):
+        rng = self.rng
+        fields = [self.new_field(f"n{i}") for i in range(rng.randint(1, 3))]
+        ends = None
+        if self.chance(0.55):
+            to = [rng.choice(names)]
+            other = to if self.chance(0.7) else [rng.choice(names)]
+            ends = {"first": "a", "second": "b", "both_ways": to == other and self.chance(0.7)}
+            fields += [self.reference(n, [], targets=t, end=True) for n, t in (("a", to), ("b", other))]
+        fields += [self.reference(f"r{i}", names) for i in range(rng.choice([0, 1, 1, 2]))]
+        rng.shuffle(fields)
+        uniques = []
+        for _ in range(rng.choice([0, 1, 1, 2])):
+            rule = self.some_fields(fields, ends)
+            if rule and sorted(rule) not in [sorted(u) for u in uniques]:
+                uniques.append(rule)
+        return {"CreateTable": {"name": name, "fields": fields, "uniques": uniques, "ends": ends}}
 
     def new_field(self, name, optional=None):
         rng = self.rng
@@ -165,7 +171,24 @@ class Histories:
 
     def request(self):
         rng, runner = self.rng, self.runner
-        said = {}
+        said = self.new_write()
+        runner.do(["begin", said])
+        self.promised = []
+        mixed = self.chance(0.75 if self.mixed else 0.03)
+        for step in self.mix() if mixed else [self.one_step] * rng.choice([1, 1, 2, 3, 4, 6, 9]):
+            if not runner.request:
+                return
+            step()
+        while runner.request and self.promised:
+            label, name = self.promised.pop()
+            if label not in runner.spots and self.chance(0.7 if mixed else 0.93) and self.shape.table(name):
+                self.insert(self.shape.table(name), label)
+        if runner.request:
+            runner.do([rng.choices(["finish", "undo", "leave", "kill"], [90, 6, 3, 1])[0]])
+
+    def new_write(self):
+        """The ID of a write, if it has one. Now and then it's one from before."""
+        rng, said = self.rng, {}
         if self.chance(0.4):
             self.write += 1
             said = {"key": f"w{self.write}", "print": 1}
@@ -173,21 +196,61 @@ class Histories:
             said = {"key": f"w{rng.randint(1, self.write)}", "print": rng.choice([1, 1, 2])}
         if said and self.chance(0.06):
             said["at"] = rng.choice([-2 * DAY, -DAY - 1, -DAY, -DAY + 1, -1, 1, DAY, DAY + 1, 2 * DAY])
-        runner.do(["begin", said])
-        self.promised = []
-        for _ in range(rng.choice([1, 1, 2, 3, 4, 6, 9])):
-            if not runner.request:
-                return
-            self.one_step()
-        while runner.request and self.promised:
-            label, name = self.promised.pop()
-            if label not in runner.spots and self.chance(0.93) and self.shape.table(name):
-                self.insert(self.shape.table(name), label)
-        if runner.request:
-            runner.do([rng.choices(["finish", "undo", "leave", "kill"], [90, 6, 3, 1])[0]])
+        return said
+
+    def mix(self):
+        """Steps that change rows and steps that change the structure, in any order, and mostly about the same few tables."""
+        rng = self.rng
+        order = rng.choice(["rs", "sr", "rsr", "rsr", "srs", "rss", "rsrs", "rsrsr", "rrsr", "srsr"])
+        near = self.neighbours(rng.choice(self.shape.tables).name) if self.shape.tables else []
+        for letter in order:
+            for _ in range(1 if letter == "s" else rng.choice([1, 1, 2, 3])):
+                here = [name for name in near if self.shape.table(name)] or [t.name for t in self.shape.tables]
+                name = rng.choice(here) if here and self.chance(0.85) else None
+                yield (lambda: self.restructure(name)) if letter == "s" or name is None else lambda: self.hard_step(self.shape.table(name))
+
+    def neighbours(self, name):
+        """A table, what points at it, and what it points to."""
+        t = self.shape.table(name)
+        return sorted({name, *(x.name for x, _ in self.shape.pointing_at(t)), *(n for f in t.fields if f.points for n in f.list)})
+
+    def hard_step(self, t):
+        """A change that leaves something for the end of the request to settle: a delete that may be blocked, a reference that waits, a
+        clash, or a table with nothing left in it."""
+        rng, runner, there = self.rng, self.runner, self.labels_in(t)
+        match rng.choices(["delete", "empty", "waiting", "clash", "any"], [30, 14, 22, 16, 18])[0]:
+            case "delete" if there:
+                runner.do(["delete", {"rows": rng.sample(there, min(len(there), rng.choice([1, 1, 2]))), "most": 1000}])
+            case "empty" if there:
+                runner.do(["delete", {"rows": there, "most": 1000}])
+            case "waiting" if any(f.points for f in t.fields):
+                values = {f.name: self.value(t, f, None) for f in t.fields}
+                f = rng.choice([f for f in t.fields if f.points])
+                target, label = rng.choice(f.list), self.label()
+                self.promised.append((label, target))
+                values[f.name] = {"row": label, "table": target}
+                runner.do(["insert", {"row": self.label(), "table": t.name, "values": values, "own": self.chance(0.5)}])
+            case "clash" if there and t.uniques:
+                values = {n: self.as_label(t, n, there) for n in rng.choice(t.uniques)}
+                values = {f.name: values.get(f.name) or self.value(t, f, None) for f in t.fields}
+                runner.do(["insert", {"row": self.label(), "table": t.name, "values": values, "own": self.chance(0.5)}])
+            case _:
+                self.one_step()
+
+    def as_label(self, t, name, there):
+        """What one of these rows has in a field, in the form that events take."""
+        value = self.runner.truth.row(t, self.runner.spots[there[0]][1])[2][name]
+        if not t.field(name).points or value is None:
+            return value
+        number, _, id = value.partition("/")
+        target = self.shape.numbered(int(number))
+        label = next((label for label, known in self.runner.ids.items() if known == id), None)
+        return {"row": label, "table": target.name} if label else None
 
     def one_step(self):
         rng, tables = self.rng, self.shape.tables
+        if not tables:
+            return self.restructure()
         t = rng.choice(tables)
         there = self.labels_in(t)
         what = rng.choices(["insert", "update", "delete", "look", "restructure"], [42, 30, 14 if len(there) < self.most_rows else 60, 5, 2.5])[0]
@@ -263,11 +326,16 @@ class Histories:
 
     # Structure
 
-    def restructure(self):
+    def restructure(self, near=None):
+        """`near` is the table that a mixed request is about. Then the changes lean towards the ones that rows can depend on."""
         changes, shape, typed = [], self.shape, set()
         for _ in range(self.rng.choice([1, 1, 2, 3])):
-            made = list(self.possible_changes(shape, typed))
-            (what, said), = (change := self.rng.choice(made)).items()
+            if not shape.tables:
+                made = [self.new_table(name, [name]) for name in TABLES[:2]]
+            else:
+                made = list(self.possible_changes(shape, typed, shape.table(near) if near else None))
+            leaning = [LEANING.get(next(iter(change)), 1) if near else 1 for change in made]
+            (what, said), = (change := self.rng.choices(made, leaning)[0]).items()
             if what in ("SetType", "DropChoice"):
                 t = shape.table(said["table"])
                 typed.add((t.number, t.field(said["field"]).slot))
@@ -275,11 +343,12 @@ class Histories:
             shape = shape.changed([change])
         self.runner.do(["restructure", {"changes": changes}])
 
-    def possible_changes(self, shape, typed):
+    def possible_changes(self, shape, typed, near=None):
         """One change of each sort, wherever the schema's rules allow one. A field in `typed` has changed its type already, and
         that can only happen once in a list."""
-        rng, t = self.rng, self.rng.choice(shape.tables)
-        name, f = t.name, rng.choice(t.fields)
+        rng, t = self.rng, near or self.rng.choice(shape.tables)
+        links = [f for f in t.fields if f.points]
+        name, f = t.name, rng.choice(links if near and links and self.chance(0.7) else t.fields)
         ends = {t.ends["first"], t.ends["second"]} if t.ends else set()
         ruled = {n for u in t.uniques for n in u} | {n for x in t.indexes for n, _ in x}
         plain = [{"name": g.name, "kind": {"name": g.kind}} for g in t.fields]
@@ -306,8 +375,8 @@ class Histories:
         spare = [n for n in TABLES if not shape.table(n)]
         if spare:
             yield {"RenameTable": {"table": name, "to": rng.choice(spare)}}
-            yield {"CreateTable": {"name": rng.choice(spare), "fields": [self.new_field(new), self.reference(new + "r", [name])], "uniques": [],
-                                   "ends": None}}
+            other = rng.choice(spare)
+            yield self.new_table(other, [other, name])
         if len(shape.tables) > 1 and all(x is t for x, _ in shape.pointing_at(t)):
             yield {"DropTable": {"table": name}}
         rule = self.some_fields(plain, None)
