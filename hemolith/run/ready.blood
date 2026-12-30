@@ -17,7 +17,7 @@ pub struct Ready {
     priv plan: Plan,
     priv steps: Vec<Step>,
     priv needs: Vec<Need>,
-    priv schema: view hemolith.schema.Schema,
+    priv known: view Structure,
     /// The enum types and tables that messages and answers need, once the structure has changed.
     priv next: Option<hemolith.schema.Schema>,
     priv changes: bool,
@@ -28,25 +28,25 @@ pub struct Ready {
 ///
 /// Every statement is checked before any of them runs, so a mistake in the last one beats a failure in
 /// the first.
-pub fn check(request: hemolith.query.Request, text: [u8], schema: view hemolith.schema.Schema, params: Params, now: i64) -> Ready from { schema } fails { Error } {
-    check_as(request, text, schema, params, now, true)?
+pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64) -> Ready from { known } fails { Error } {
+    check_as(request, text, known, params, now, true)?
 }
 
 /// [[check]], with every shortcut turned off: it looks at every row and follows every route. The answers
 /// have to be the same. It's for tests that make sure of that.
-pub fn check_plainly(request: hemolith.query.Request, text: [u8], schema: view hemolith.schema.Schema, params: Params, now: i64) -> Ready from { schema } fails { Error } {
-    check_as(request, text, schema, params, now, false)?
+pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64) -> Ready from { known } fails { Error } {
+    check_as(request, text, known, params, now, false)?
 }
 
-priv fn check_as(request: hemolith.query.Request, text: [u8], schema: view hemolith.schema.Schema, params: Params, now: i64, shortcuts: bool) -> Ready from { schema } fails { Error } {
+priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool) -> Ready from { known } fails { Error } {
     let c = new_checker(shortcuts)
-    let result = try statements(mut c, request, text, schema, params, now)
+    let result = try statements(mut c, request, text, known.schema, params, now)
     match move result {
         .Ok((steps, next)) => {
             let changes = false
             for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
             let Checker { plan, needs, .. } = move c
-            Ready { plan, steps, needs, schema, next, changes }
+            Ready { plan, steps, needs, known, next, changes }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c
@@ -116,5 +116,5 @@ pub fn Ready.needs(r: Ready) -> [Need] from { r } { r.needs }
 /// The schema once the request has run. It's only different if the request changes the structure.
 pub fn Ready.schema(r: Ready) -> view hemolith.schema.Schema from { r } {
     if r.next is .Some(made) { return made }
-    r.schema
+    r.known.schema
 }
