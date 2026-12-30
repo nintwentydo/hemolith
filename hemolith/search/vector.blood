@@ -1,0 +1,67 @@
+/// Vectors that have been checked, and their byte form.
+namespace hemolith.search
+
+/// The longest vector a field can declare.
+pub const MAX_LENGTH: u64 = 16_000
+
+/// Between 1 and [[MAX_LENGTH]] finite `f32` numbers. Negative zero is kept as zero, so equal
+/// vectors have equal bytes.
+pub struct Vector { priv numbers: Vec<f32> }
+
+pub fn Vector.from_f32s(numbers: [f32], declared: u64) -> Vector fails { Error } {
+    check_length(numbers.len(), declared)?
+    let kept: Vec<f32> = Vec.with_capacity(declared)
+    for at in 0..numbers.len() {
+        let x = numbers[at]
+        if !x.is_finite() { fail Error { kind: .NotFinite { at } } }
+        kept.push(x + 0.0)
+    }
+    Vector { numbers: move kept }
+}
+
+/// Rounds each number to the nearest `f32`. Numbers too close to zero for an `f32` become zero.
+pub fn Vector.from_f64s(numbers: [f64], declared: u64) -> Vector fails { Error } {
+    check_length(numbers.len(), declared)?
+    let kept: Vec<f32> = Vec.with_capacity(declared)
+    for at in 0..numbers.len() {
+        let x = numbers[at]
+        if !x.is_finite() { fail Error { kind: .NotFinite { at } } }
+        let rounded = x.to_f32()
+        if !rounded.is_finite() { fail Error { kind: .OutOfRange { at } } }
+        kept.push(rounded + 0.0)
+    }
+    Vector { numbers: move kept }
+}
+
+/// Reads the byte form. Any bytes are safe to pass.
+pub fn Vector.from_bytes(bytes: [u8], declared: u64) -> Vector fails { Error } {
+    check_declared(declared)?
+    if bytes.len() != declared * 4 {
+        fail Error { kind: .WrongByteCount { declared, found: bytes.len() } }
+    }
+    let kept: Vec<f32> = Vec.with_capacity(declared)
+    for at in 0..declared {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, at * 4))
+        if !x.is_finite() { fail Error { kind: .NotFinite { at } } }
+        kept.push(x + 0.0)
+    }
+    Vector { numbers: move kept }
+}
+
+/// The byte form: each number as a little-endian `f32`, in order, with nothing else.
+pub fn Vector.to_bytes(v: Vector) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(v.numbers.len() * 4)
+    for x in v.numbers { out.push_u32_le(x.to_bits()) }
+    out.into_vec()
+}
+
+pub fn Vector.numbers(v: Vector) -> [f32] { v.numbers }
+
+priv fn check_declared(declared: u64) fails { Error } {
+    if declared == 0 || declared > MAX_LENGTH { fail Error { kind: .DeclaredLength { declared } } }
+}
+
+priv fn check_length(found: u64, declared: u64) fails { Error } {
+    check_declared(declared)?
+    if found != declared { fail Error { kind: .WrongLength { declared, found } } }
+}
