@@ -45,7 +45,7 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
 
 /// Does what's asked for, or says why not. A change waits for its turn for up to `wait_ns`.
 ///
-/// `stop` is asked once a change has its turn and before anything happens. A client that gave up on a new password
+/// `stop` is asked once a change has its turn and before anything happens, and around the work that comes before that. A client that gave up on a new password
 /// may have asked for another one since. If this one still went ahead, it could come second, and the password that
 /// the client has would stop working.
 priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
@@ -56,7 +56,7 @@ priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) 
         let entered = look_at(users) { s => try enter(s, ready) }
         answer = if entered is .Err(why) { .Err(why) }
         else if only_looks(ready.wanted) && is_sure(users) { look_at(users) { s => try look(s, ready) } }
-        else if (try prepare_files(ready)) is .Err(why) { .Err(why) }
+        else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }
         else {
             with_turn(users, std.sys.Clock.now() + wait_ns) {
                 if stop() is .Some(why) { .Err(why) }
@@ -128,12 +128,15 @@ priv fn user_entry(u: hemolith.access.UserInfo) -> hemolith.wire.UserEntry {
 // --- After a failed save ---------------------------------------------------------------------------
 
 /// Tries again to save the users, if nobody knows what's on the disk. What's in use may be something else than what a
-/// restart would find, so that shouldn't last until someone asks. It never waits for a change that's running.
-priv fn settle_users() needs { Management, std.sys.Clock } {
+/// restart would find, so that shouldn't last until someone asks. It never waits for a change that's running. Says whether the
+/// two are surely the same now.
+priv fn settle_users() -> bool needs { Management, std.sys.Clock } {
+    let sure = true
     Management.with_users() { users =>
-        // If it fails, there's a next time.
         if !is_sure(users) { let _ = with_turn(users, std.sys.Clock.now()) { try settle(users) } }
+        sure = is_sure(users)
     }
+    sure
 }
 
 // --- Users and roles ------------------------------------------------------------------------------
@@ -200,10 +203,17 @@ priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire
 
 /// The slow part of making a database, so that other changes don't have to wait for it. Only call this once [[enter]] has let
 /// the login in. Everything is checked again when it's this change's turn.
-priv fn prepare_files(ready: ReadyToManage) needs { Management } fails { Refusal } {
+priv fn prepare_files(users: Users, ready: ReadyToManage, stop: || -> Option<Refusal>) needs { Management } fails { Refusal } {
     let .CreateDatabase { database } = ready.wanted else { return }
+    // Then nobody gets an answer about anything until that's settled, and this change will try to when it has its turn.
+    if !is_sure(users) { return }
+    if stop() is .Some(why) { fail why }
     check_new_name(ready.wanted, databases_now()?, database)?
-    Management.prepare_database() catch { e => fail did_nothing(e) }
+    if (try Management.prepare_database()) is .Err(e) {
+        // It can have taken a while.
+        if stop() is .Some(why) { fail why }
+        fail did_nothing(e)
+    }
 }
 
 priv fn check_new_name(wanted: hemolith.wire.Manage, there: [Numbered], name: str) fails { Refusal } {

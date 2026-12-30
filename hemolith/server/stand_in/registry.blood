@@ -16,8 +16,8 @@ priv struct Registry {
     priv list: Vec<Shop>,
     /// Whether something else may be in the file.
     priv unsure: bool = false,
-    /// Whether to say that no tables can be read.
-    priv shut: bool = false,
+    /// `yes` to say that no tables can be read, and `maybe` to say it with `maybe_done`.
+    priv shut: str = "",
 }
 
 /// What there is before anything's been saved.
@@ -154,8 +154,10 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
     }
     fn tables(database: u32) -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
         be_sure(kept)?
-        let shut = kept.with() { k => k.registry.with() { mut r => r.shut } }
-        if shut { fail hemolith.wire.Error.new(.Broken, "database_unavailable", "The stand-in was told that its tables can't be read.") }
+        let shut = kept.with() { k => k.registry.with() { mut r => r.shut.clone() } }
+        let failed = hemolith.wire.Error.new(.Broken, "database_unavailable", "The stand-in was told that its tables can't be read.")
+        if shut == "yes" { fail failed }
+        if shut == "maybe" { fail failed.with_maybe_done() }
         kept.with() { k => k.registry.with() { mut r => tables_of(r, database) } }
     }
     fn prepare_database() fails { hemolith.wire.Error } { prepare(kept)? }
@@ -193,12 +195,13 @@ priv fn tables_of(r: Registry, database: u32) -> Vec<hemolith.server.Numbered> {
 }
 
 /// After a save that nobody knows about, reads what's in the file. That fails for as long as the next letter is one of a disk
-/// that fails, and takes no letter.
+/// that fails, and takes no letter. It fails with `maybe_done`, which a layer shouldn't give for a question, to see that the
+/// server doesn't pass that on.
 priv fn be_sure(kept: std.sync.Shared<Kept>) needs { std.sys.Fs } fails { hemolith.wire.Error } {
     let failing = kept.with() { k => k.fates.with() { mut f => !f.is_empty() && "nfowNFOW".contains(f[0..1]) } }
     let done: Result<(), hemolith.wire.Error> = kept.with() { k => k.registry.with() { mut r => try {
         if r.unsure {
-            if failing { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk still fails, so it can't say which databases there are.") }
+            if failing { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in's disk still fails, so it can't say which databases there are.").with_maybe_done() }
             r = load_registry(r.path) catch { Failed { text } => fail hemolith.wire.Error.new(.Broken, "not_saved", text) }
         }
     } } }

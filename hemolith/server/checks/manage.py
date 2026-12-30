@@ -375,6 +375,14 @@ def saving_fails(server):
     print(f"      {n} changes met a bad disk")
 
 
+def keep_upkeep_busy(root):
+    """Keeps the thread busy that would settle what nobody knows by itself, for as long as the server runs."""
+    root.ask("upkeep 100000")
+    calls = -1
+    while calls != (calls := int(root.value("upkeep"))):
+        time.sleep(1)
+
+
 def unsure_databases(server):
     """After a save of the databases that nobody knows about, nobody hears anything about them until it's certain what's there."""
     root = server.client()
@@ -448,6 +456,13 @@ def unsure_settles_itself(server):
             root = server.client()
             expect(everything(root) == before, f"after {action} and {how}, something else was saved")
             expect(works(server, "fired", good) and not works(server, "ghost", good), f"after {action} and {how}, the wrong logins work")
+    # When the disk still fails, all the server can do is say so.
+    root.ask("disk wN")
+    expect(tried(root, "remove_user", user="fired") == "not_saved", "it was confirmed")
+    root.close()
+    server.stop()
+    expect("nobody knows whether the last change" in server.log(), "it stopped as if all was well")
+    server.start()
 
 
 def confirmed_means_saved(server):
@@ -643,11 +658,8 @@ def waiting_with_an_old_password(server):
 def lists_with_an_old_password(server):
     """The same, for a list. It only waits for a turn while the server isn't sure what's on its disk."""
     root = server.client()
-    # The thread that would try again is kept busy for the whole check, so that it's always the change that has the turn.
-    root.ask("upkeep 100000")
-    calls = -1
-    while calls != (calls := int(root.value("upkeep"))):
-        time.sleep(1)
+    # So that it's always the change that has the turn.
+    keep_upkeep_busy(root)
     for how in ("replace_password", "remove_user"):
         for what in ("list_users", "list_roles", "list_databases"):
             old = root.manage("create_user", user="boss", kind="admin")["password"]
@@ -883,6 +895,9 @@ def waiting_ends(server):
         for action, fields in (("create_role", {"role": "quick"}), ("create_database", {"database": "quick"}), ("create_user", {"user": "quick", "kind": "manager"})):
             got = tried(server.client(name), action, **fields)
             expect(got == "not_allowed", f"{name} got {got} for {action}")
+    for action, fields in (("create_user", {"user": "quick"}), ("remove_user", {"user": "mgr"}), ("replace_password", {"user": "ann"}), ("give_role", {"user": "ann", "role": "slow"}), ("take_role", {"user": "ann", "role": "slow"})):
+        got = tried(server.client("ann"), action, **fields)
+        expect(got == "not_allowed", f"ann got {got} for {action}")
     # Looking doesn't wait, or this would never come back.
     try:
         everything(root)
@@ -979,6 +994,33 @@ def files_come_first(server):
         expect((e.status, e.code, e.maybe_done) == (503, "not_saved", False), f"with no files it got {e.status} {e.error}")
     expect(everything(root) == before, "something changed")
 
+    root.ask("files work")
+    asked = root.value("files")
+    # While nobody knows what's saved, nobody hears anything about a name, and no files are made.
+    keep_upkeep_busy(root)
+    root.ask("disk wN")
+    expect(tried(root, "remove_user", user="o") == "not_saved", "it was sure")
+    for name in ("shop", "", "new"):
+        try:
+            raise Wrong(f"making {name!r} got {root.manage('create_database', database=name)}")
+        except Refused as e:
+            expect((e.status, e.code, e.maybe_done) == (503, "not_saved", False), f"making {name!r} got {e.status} {e.error}")
+    expect(root.value("files") == asked, "files were made while nobody knew what's saved")
+    root.ask("disk y")
+    expect(everything(root) == before, "something changed")
+    # Someone who leaves while their files are being made gets nothing, whatever becomes of the files.
+    root.ask("files hold")
+    with raw(server, "root", server.passwords["root"], b'{"action":"create_database","database":"left"}') as s:
+        until = time.monotonic() + 20
+        while root.value("files") == asked:
+            expect(time.monotonic() < until, "no files were made")
+            time.sleep(0.002)
+        s.shutdown(socket.SHUT_WR)
+        root.ask("files fail")
+        left = s.recv(65536)
+    expect(not left, f"someone who had left got {left}")
+    expect(everything(root) == before, "something changed")
+
     got, making = [], []
 
     def make(name, who):
@@ -1005,6 +1047,22 @@ def files_come_first(server):
         t.join()
     expect(sorted(got, key=str) == [("one", "root", "name_taken"), ("one", "root", {}), ("two", "boss", "bad_login")], f"they got {got}")
     expect(root.manage("list_databases")["databases"] == ["shop", "one"], "the wrong databases are there")
+
+
+def files_for_nobody(server):
+    """Someone who has left by the time there's a place to run in has no files made. There's only one place here."""
+    root = server.client()
+    query = threading.Thread(target=lambda: server.client().value("wait 500"))
+    query.start()
+    until = time.monotonic() + 20
+    while server.held()["running"] == 0:
+        expect(time.monotonic() < until, "the query never began")
+    with raw(server, "root", server.passwords["root"], b'{"action":"create_database","database":"left"}') as s:
+        s.shutdown(socket.SHUT_WR)
+        got = s.recv(65536)
+    query.join()
+    expect(not got, f"someone who had left got {got}")
+    expect(root.value("files") == "0", "files were made for someone who had left")
 
 
 def between_looking_and_running(server):
@@ -1074,6 +1132,10 @@ def tables_by_name(server):
     for what, more in [("list_roles", {}), ("grant", {"role": "s", "permissions": [permission("read:1.1")]}), ("revoke", {"role": "r", "permissions": [permission("read:1.1")]})]:
         got = tried(root, what, **more)
         expect(got == "database_unavailable", f"with no tables to go by, {what} got {got}")
+    root.ask("shut maybe")
+    for what, more in [("list_roles", {}), ("grant", {"role": "s", "permissions": [permission("read:1.1")]})]:
+        got = tried(root, what, **more)
+        expect(got == "not_saved", f"{what} got {got}")
     root.ask("shut no")
     expect(root.manage("list_roles") == before, "a role changed")
 
@@ -1272,12 +1334,12 @@ PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
     (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
-    (databases_come_and_go, ["root"], {}), (files_come_first, ["root"], PATIENT), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
+    (databases_come_and_go, ["root"], {}), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [saving_fails, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
+STAND_IN_ONLY = [saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
 
 
 def check_given(a, chosen):

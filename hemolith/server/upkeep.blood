@@ -15,7 +15,8 @@ priv fn keep_up(shared: Shared) needs { Database, Management, std.sys.Clock } {
     let trouble = Trouble {}
     let last = false
     loop {
-        settle_users()
+        let sure = settle_users()
+        if last && !sure { say(shared.log, "The disk still fails, so nobody knows whether the last change to users and roles was saved. After a restart it may be there.") }
         let done = try Database.upkeep()
         let failed: Option<str> = match move done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
         if note(mut trouble, failed, std.sys.Clock.now()) is .Some(line) { say(shared.log, line) }

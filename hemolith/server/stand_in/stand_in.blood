@@ -51,7 +51,7 @@
 /// | `drop NAME` | drops a table of this database |
 /// | `disk LETTERS` | says how the next saves for `/manage` go, with a letter for each. `registry.blood` lists them. |
 /// | `files HOW` | how often files were made for a new database. From now on that will `hold`, `fail`, or `work` |
-/// | `shut yes` or `shut no` | whether `/manage` is told that no tables can be read |
+/// | `shut yes`, `shut maybe` or `shut no` | whether `/manage` is told that no tables can be read, and whether with `maybe_done` |
 /// | `may PERMISSION MS` | asks twice whether the login may do that, with a pause between |
 /// | `runs` | how many queries have run so far, with this one |
 /// | `place MS` | waits, then says which place it ran in |
@@ -427,7 +427,7 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
         one_text(mut answer, "asked", "$asked")?
         return
     }
-    if first == "shut" { kept.with() { k => k.registry.with() { mut r => r.shut = word(words, 1) == "yes" } } }
+    if first == "shut" { kept.with() { k => k.registry.with() { mut r => r.shut = word(words, 1).clone() } } }
     else if first == "disk" {
         let letters = word(words, 1)
         kept.with() { k => k.fates.with() { mut f => f = letters.clone() } }
