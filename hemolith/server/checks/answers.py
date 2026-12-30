@@ -525,10 +525,15 @@ CHECKS = [
 
 
 def run(program, check, users, **settings):
+    return run_on(lambda: Server(program, users, **settings), check)
+
+
+def run_on(make, check):
+    """Runs a check on what `make` gives, and says how it went."""
     what = check.__name__.replace("_", " ")
     started = time.monotonic()
     try:
-        with Server(program, users, **settings) as server:
+        with make() as server:
             check(server)
             expect(server.alive() or server.stopped, "the server stopped")
     except Exception as e:

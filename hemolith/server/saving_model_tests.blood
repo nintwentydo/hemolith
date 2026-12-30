@@ -1,0 +1,164 @@
+/// Every order of two changes at once, with a disk that can fail at each save and a crash at any moment.
+///
+/// This tries out the steps that `with_turn` and `change_users` take, not the code itself. `users_tests.blood` does
+/// that. A change here adds one bit, so a state is a set of changes.
+///
+/// After a save that nobody knows about, the next change just goes ahead. That's safe, because each one saves
+/// everything.
+namespace hemolith.server
+
+/// Where one change has got to.
+@derive(Copy, Eq, Hash)
+priv enum At {
+    Waiting,
+    /// It has its turn.
+    Begun,
+    Copied(u8),
+    /// The save has worked, but it isn't in use yet.
+    Saved(u8),
+    /// The save failed without knowing, and the old state has to go back.
+    Unknown,
+    /// What the client was told.
+    Told(Reply),
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Reply { Done, Nothing, NobodyKnows }
+
+@derive(Copy, Eq, Hash)
+priv struct Desk {
+    priv first: At = .Waiting,
+    priv second: At = .Waiting,
+    priv live: u8 = 0,
+    priv disk: u8 = 0,
+    priv taken: bool = false,
+}
+
+/// How a save goes. The last two both say that nobody knows.
+@derive(Copy, Eq)
+priv enum Fate { Works, Fails, KeepsOld, WritesNew }
+
+@derive(Copy, Eq)
+priv enum Move { Take { who: u8 }, Copy { who: u8 }, Save { who: u8, fate: Fate }, PutBack { who: u8, fate: Fate }, Show { who: u8 }, Crash }
+
+/// A mistake in the steps, to show that the checks notice.
+@derive(Copy, Eq, Show)
+priv enum Blunder {
+    None,
+    /// Two changes can be made at once.
+    NoTurns,
+    /// The new state is in use before it's saved.
+    ShowsFirst,
+    /// The client hears that it's done before it's saved.
+    TellsFirst,
+    /// A save that failed without knowing is treated as one that surely failed.
+    ForgetsToPutBack,
+    /// Putting the old state back failed, and the client hears that nothing changed.
+    HopesItWasPutBack,
+}
+
+priv struct Saving { priv blunder: Blunder }
+
+priv fn at(d: Desk, who: u8) -> At { if who == 0 { d.first } else { d.second } }
+
+priv fn moved(d: Desk, who: u8, to: At) -> Desk { if who == 0 { Desk { first: to, ..d } } else { Desk { second: to, ..d } } }
+
+/// Ends a change, and lets the next one go.
+priv fn told(d: Desk, who: u8, reply: Reply) -> Desk { Desk { taken: false, ..moved(d, who, .Told(reply)) } }
+
+priv fn bit(who: u8) -> u8 { if who == 0 { 1 } else { 2 } }
+
+/// What's on the disk after trying to save `new`.
+priv fn wrote(d: Desk, fate: Fate, new: u8) -> u8 { if fate == .Works || fate == .WritesNew { new } else { d.disk } }
+
+priv const FATES: [Fate; 4] = [.Works, .Fails, .KeepsOld, .WritesNew]
+
+impl verify.Model<Desk, Move> for Saving {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk {}) }
+
+    fn actions(m: Self, s: Desk, mut out: Vec<Move>) {
+        for who in 0u8..2 {
+            match at(s, who) {
+                .Waiting => { if !s.taken || m.blunder == .NoTurns { out.push(.Take { who }) } },
+                .Begun => out.push(.Copy { who }),
+                .Copied(_) => for fate in FATES { out.push(.Save { who, fate }) },
+                .Unknown => for fate in FATES { out.push(.PutBack { who, fate }) },
+                .Saved(_) => out.push(.Show { who }),
+                .Told(_) => (),
+            }
+        }
+        out.push(.Crash)
+    }
+
+    fn step(m: Self, s: Desk, a: Move) -> Option<Desk> {
+        .Some(match a {
+            .Take { who } => Desk { taken: true, ..moved(s, who, .Begun) },
+            .Copy { who } => {
+                let copy = s.live | bit(who)
+                match m.blunder {
+                    .ShowsFirst => Desk { live: copy, ..moved(s, who, .Copied(copy)) },
+                    .TellsFirst => Desk { live: copy, ..told(s, who, .Done) },
+                    _ => moved(s, who, .Copied(copy)),
+                }
+            },
+            .Save { who, fate } => {
+                let .Copied(copy) = at(s, who) else { return .None }
+                let next = Desk { disk: wrote(s, fate, copy), ..s }
+                match fate {
+                    .Works => moved(next, who, .Saved(copy)),
+                    .Fails => told(next, who, .Nothing),
+                    _ => if m.blunder == .ForgetsToPutBack { told(next, who, .Nothing) } else { moved(next, who, .Unknown) },
+                }
+            },
+            .PutBack { who, fate } => {
+                let next = Desk { disk: wrote(s, fate, s.live), ..s }
+                told(next, who, if fate == .Works || m.blunder == .HopesItWasPutBack { .Nothing } else { .NobodyKnows })
+            },
+            .Show { who } => {
+                let .Saved(copy) = at(s, who) else { return .None }
+                told(Desk { live: copy, ..s }, who, .Done)
+            },
+            // Whoever hadn't heard back never will, and the server starts with what's on the disk.
+            .Crash => {
+                let next = Desk { live: s.disk, taken: false, ..s }
+                for who in 0u8..2 { if !(at(s, who) is .Told(_)) { next = moved(next, who, .Told(.NobodyKnows)) } }
+                next
+            },
+        })
+    }
+
+    fn check(_m: Self, s: Desk, mut errors: Vec<verify.FailureId>) {
+        for who in 0u8..2 {
+            let b = bit(who)
+            if at(s, who) is .Told(reply) {
+                if reply == .Done && (s.live & b) == 0 { errors.push(wrong_saving("a confirmed change isn't in use")) }
+                if reply == .Done && (s.disk & b) == 0 { errors.push(wrong_saving("a confirmed change isn't saved")) }
+                if reply == .Nothing && ((s.live | s.disk) & b) != 0 { errors.push(wrong_saving("a change that did nothing is there")) }
+            }
+        }
+        if (s.live & ~s.disk) != 0 { errors.push(wrong_saving("something is in use that isn't saved")) }
+    }
+}
+
+priv fn wrong_saving(what: str) -> verify.FailureId { verify.FailureId.invariant("saving", .Custom(what.clone())) }
+
+impl verify.Named<Move> for Saving {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Take { .. } => "take a turn", .Copy { .. } => "copy", .Save { .. } => "save", .PutBack { .. } => "put back", .Show { .. } => "show",
+            .Crash => "crash",
+        }
+    }
+}
+
+test "in every order, what's confirmed is saved, and nothing else is in use" {
+    let space = verify.spec<Saving, Desk, Move>(Saving { blunder: .None }).explore(.{ name: "saving" })
+    std.test.assert_eq("states", space.states_len(), 76)
+}
+
+test "each mistake in the steps is noticed" {
+    for blunder in [Blunder.NoTurns, .ShowsFirst, .TellsFirst, .ForgetsToPutBack, .HopesItWasPutBack] {
+        let found = verify.spec<Saving, Desk, Move>(Saving { blunder }).try_explore(.{ name: "saving" })
+        verify.breaks("$blunder", found.verdict, .{ op: .Some("saving") }).assert_caught()
+    }
+}

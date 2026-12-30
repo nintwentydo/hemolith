@@ -5,13 +5,19 @@ What the server should answer comes from hemolith/access/checks/expected.py. Tha
 and shares no code with Hemolith.
 
 Usage: manage.py [--program STAND_IN] [--only WORDS]
+       HEMOLITH_PASSWORD=... manage.py --server HOST:PORT --user ADMIN [--restart COMMAND] [--only WORDS]
 
 Without --program it builds the stand-in first.
+
+With --server it checks one that's running, whatever is behind it. It has to be a new one, with one admin and no
+roles or databases, because every check removes everything. COMMAND kills that server without warning and starts it
+again at the same address. The checks that need the stand-in's bad disk are left out, and it says which.
 """
 
 import argparse
 import base64
 import json
+import os
 import random
 import re
 import signal
@@ -23,8 +29,9 @@ from pathlib import Path
 
 sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "access" / "checks"))
 import expected
-from answers import Wrong, expect, run
-from client import DATABASES, TABLES, Client, Refused, basic, build, permission, side_by_side
+from answers import Wrong, expect, run, run_on
+from client import DATABASES, TABLES, Refused, basic, build, permission, side_by_side
+from given import Given
 
 STATUS = {
     "not_allowed": 403, "bad_login": 401, "unknown_user": 404, "unknown_role": 404, "unknown_database": 404, "unknown_table": 404, "name_taken": 409,
@@ -44,12 +51,18 @@ def tried(client, action, **fields):
 
 def works(server, name, password):
     """Whether someone can log in."""
-    c = Client(server.port, name, password)
+    c = server.log_in(name, password)
     status, body = c.send(json.dumps({"database": "no such one", "query": "who"}))
     c.close()
     code = json.loads(body)["error"]["code"]
     expect((status, code) in ((401, "bad_login"), (404, "unknown_database")), f"logging in as {name!r} got {status} {code}")
     return status == 404
+
+
+def sees(client, database):
+    """Whether a login is told that there's such a database. The query itself doesn't matter."""
+    status, body = client.send(json.dumps({"database": database, "query": "nonsense"}))
+    return json.loads(body)["error"]["code"] != "unknown_database"
 
 
 def everything(client):
@@ -139,12 +152,14 @@ def one_history(seed, steps):
                 # The setup command can't run beside a server. An admin making an admin comes to the same.
                 boss = next(i for i, p in enumerate(w.logins) if p in w.people and p.kind == "admin" and i < len(creds))
                 what, args = "create", (boss, args[0], "admin", [], args[1])
+            # Whatever goes wrong here, one of these is an admin.
+            server.admins = creds + [(p.name, p.password) for p in w.logins]
             if what == "login":
                 expect(works(server, *args) == want.startswith("ok"), f"step {step}: {request} should be {want}")
                 continue
             if what != "check":
                 by = args[0]
-                c = Client(server.port, *creds[by])
+                c = server.log_in(*creds[by])
                 gone = want == "not_allowed" and w.logins[by] not in w.people
                 fields, field = fields_for(what, args, rng)
                 got = tried(c, NAMES[what], **fields)
@@ -168,19 +183,22 @@ def one_history(seed, steps):
                 if not any(p.name == creds[who][0] and p.password == creds[who][1] for p in w.people):
                     expect(not works(server, *creds[who]), f"step {step}: {creds[who][0]} is gone and can still log in")
                 continue
-            c = Client(server.port, *creds[who])
+            c = server.log_in(*creds[who])
             for action, mine, shown in (("list_users", w.users, shown_users), ("list_roles", w.rolelist, shown_roles)):
                 right, got = expected.reply(mine, who), tried(c, action)
                 got = got if isinstance(got, str) else shown(got)
                 expect(got == right, f"step {step}: after {request}, {action} for {creds[who][0]} got\n{got}\nand should get\n{right}")
             for need in rng.sample(expected.NEEDS, 3):
                 person, d = w.logins[who], need[1]
-                may, sees = w.can(person, need), person.kind == "admin" or any(p[1] in (d, "*") for r in person.roles for p in r.permissions)
+                may, shows = w.can(person, need), person.kind == "admin" or any(p[1] in (d, "*") for r in person.roles for p in r.permissions)
+                if not server.is_stand_in:
+                    expect(sees(c, DATABASES[d]) == shows, f"step {step}: {creds[who][0]} {'should' if shows else 'should not'} see {DATABASES[d]}")
+                    continue
                 try:
                     got = c.value(f"may {short(need)} 0", database=DATABASES[d])
                 except Refused as e:
                     got = e.code
-                expect(got == (("yes yes" if may else "no no") if sees else "unknown_database"), f"step {step}: {creds[who][0]} asked for {need} and got {got}")
+                expect(got == (("yes yes" if may else "no no") if shows else "unknown_database"), f"step {step}: {creds[who][0]} asked for {need} and got {got}")
             c.close()
         print(f"      history {seed}: {asked} changes tried, refused in {len(codes)} ways")
 
@@ -339,7 +357,7 @@ def saving_fails(server):
                 expect(got == "not_saved", f"with nobody sure of what's saved, the next change got {got}")
             root.ask("disk y")
             if not sure:
-                # The next change puts back what's in use before it does anything else.
+                # The next change saves everything that's in use, so it settles what's on the disk.
                 expect(root.manage("take_role", user="gone", role="r") == {}, "the disk works again, and changes don't")
                 expect(everything(root) == before, "something changed once the disk worked again")
             if n % 5 == 0:
@@ -455,6 +473,8 @@ def two_at_once(server):
         expect(sum(isinstance(g, dict) for g in got) == 1 and got.count("name_taken") == 11, f"{action} twelve times at once got {got}")
         if field == "user":
             expect(works(server, "the one", next(g for g in got if isinstance(g, dict))["password"]), "the password that was given out doesn't work")
+    if not server.is_stand_in:
+        return
     following, numbers = number_in(server)
     expect(len(set(numbers.values())) == len(numbers) and following > max(numbers.values()), f"two databases share a number: {numbers}")
 
@@ -473,13 +493,13 @@ def nothing_works_after(server):
 
         def hammer():
             nonlocal tries
-            c = Client(server.port, name, old)
+            c = server.log_in(name, old)
             after = 0
             while after < 5 and time.monotonic() < stop:
                 started = time.monotonic()
                 after += bool(confirmed)
                 tries += 1
-                ok = c.send(json.dumps({"database": "shop", "query": "add 1"}))[0] == 200
+                ok = c.send(json.dumps({"database": "shop", "query": server.write}))[0] == 200
                 if ok and confirmed and started > confirmed[0]:
                     late.append((how, started - confirmed[0]))
             c.close()
@@ -503,7 +523,7 @@ def slow_body_with_an_old_password(server):
     for how in ("replace_password", "remove_user"):
         old = root.manage("create_user", user="mgr", kind="manager")["password"]
         body = json.dumps({"action": "create_user", "user": f"sneaked_in_{how}"}).encode()
-        with socket.create_connection(("127.0.0.1", server.port), 10) as s:
+        with socket.create_connection(server.address, 10) as s:
             s.sendall(f"POST /manage HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic('mgr', old)}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body[:5])
             time.sleep(0.1)
             root.manage(how, user="mgr")
@@ -562,7 +582,7 @@ def given_up(server):
         busy.start()
         time.sleep(0.1)
         body = b'{"action":"replace_password","user":"u"}'
-        s = socket.create_connection(("127.0.0.1", server.port), 10)
+        s = socket.create_connection(server.address, 10)
         s.sendall(f"POST /manage HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic('root', server.passwords['root'])}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
         time.sleep(0.1)
         s.close()
@@ -603,52 +623,58 @@ def databases_come_and_go(server):
     root.manage("grant", role="r", permissions=[permission(x) for x in ("add:1", "structure:1", "export:1", "read:1.1", "read:2")])
     server.passwords["ann"] = root.manage("create_user", user="ann", roles=["r"])["password"]
     ann = server.client("ann")
-    ann.ask("add 5")
-    # One request is using it when it goes.
-    got = []
-    busy = threading.Thread(target=lambda: got.append(server.client("ann").value("add_after 900 7")))
-    busy.start()
-    time.sleep(0.2)
-    started = time.monotonic()
+    expect(sees(ann, "shop") and sees(root, "shop"), "nobody could use it from the start")
     root.manage("remove_database", database="shop")
-    expect(time.monotonic() - started < 0.4 and busy.is_alive(), "removing waited for the request that's using it")
-    for c in (ann, root):
-        try:
-            c.ask("who")
-            raise Wrong("a removed database still works")
-        except Refused as e:
-            expect((e.status, e.code) == (404, "unknown_database"), str(e))
+    expect(not sees(ann, "shop") and not sees(root, "shop"), "a removed database still works")
     expect(root.manage("list_databases") == {"databases": ["vault"]}, "it's still on the list")
     root.manage("create_database", database="shop")
-    expect(root.value("total") == "0", "the new one has something from the old one")
-    busy.join()
-    expect(got == ["12"], f"the request that was running got {got}")
-    expect(root.value("total") == "0", "the request that was running changed the new one")
+    expect(sees(root, "shop") and not sees(ann, "shop"), "ann can use the new one, or root can't")
     seen = root.manage("list_roles")["roles"][0]["permissions"]
     expect(seen == [permission("read:2")], f"the role shows {seen}")
+    got = tried(root, "grant", role="r", permissions=[permission("read:1.1")])
+    expect(got == "unknown_table", f"the new one has a table from the old one: {got}")
     # However many come and go, even just before a crash, no number comes back.
     used = {1, 2}
+
+    def is_new(name):
+        if server.is_stand_in:
+            number = number_in(server)[1][name]
+            expect(number not in used, f"the number {number} was used before")
+            used.add(number)
+
     for go in range(12):
         name = f"again{go % 2}"
         root.manage("create_database", database=name)
-        number = number_in(server)[1][name]
-        expect(number not in used, f"the number {number} was used before")
-        used.add(number)
+        is_new(name)
+        root.manage("grant", role="r", permissions=[{"allow": "read", "database": name, "all_tables": True}])
+        expect(sees(ann, name), f"ann can't use {name}")
         root.manage("remove_database", database=name)
         if go % 3 == 2:
             server.crash()
             root, ann = server.client(), server.client("ann")
         root.manage("create_database", database=name)
-        number = number_in(server)[1][name]
-        expect(number not in used, f"the number {number} was used before")
-        used.add(number)
-        for database in ("shop", name):
-            try:
-                ann.ask("who", database=database)
-                raise Wrong(f"ann can use the new {database}")
-            except Refused as e:
-                expect(e.code == "unknown_database", str(e))
+        is_new(name)
+        expect(not sees(ann, name) and not sees(ann, "shop") and sees(ann, "vault"), f"ann can use the new {name} or shop, or can't use vault")
         root.manage("remove_database", database=name)
+
+
+def removed_while_in_use(server):
+    """Removing a database doesn't wait for the request that's using it. That one ends as if it came first."""
+    root = server.client()
+    root.ask("add 5")
+    got = []
+    busy = threading.Thread(target=lambda: got.append(server.client().value("add_after 900 7")))
+    busy.start()
+    time.sleep(0.2)
+    started = time.monotonic()
+    root.manage("remove_database", database="shop")
+    expect(time.monotonic() - started < 0.4 and busy.is_alive(), "removing waited for the request that's using it")
+    expect(not sees(root, "shop"), "a new request can still use it")
+    root.manage("create_database", database="shop")
+    expect(root.value("total") == "0", "the new one has something from the old one")
+    busy.join()
+    expect(got == ["12"], f"the request that was running got {got}")
+    expect(root.value("total") == "0", "the request that was running changed the new one")
 
 
 def between_looking_and_running(server):
@@ -698,8 +724,8 @@ def tables_by_name(server):
     root.manage("grant", role="r", permissions=all_of_them)
     order = lambda ps: sorted(json.dumps(p, sort_keys=True) for p in ps)
     expect(order(root.manage("list_roles")["roles"][0]["permissions"]) == order(all_of_them), "the list isn't what was granted")
-    root.ask("drop Old")
-    root.ask("table Old")
+    root.ask(server.drop_old)
+    root.ask(server.make_old)
     expect(order(root.manage("list_roles")["roles"][0]["permissions"]) == order(p for p in all_of_them if p.get("table") != "Old"), "a dropped table is still on the list")
     # What still allows something is worked out after all of them have gone.
     root.manage("create_role", role="s")
@@ -738,22 +764,26 @@ def passwords_stay_secret(server):
         send({"action": "create_user", "user": "", "password": word})
         send({"action": "create_user", "user": f"x{i}", "password": word * 60})
         send({"action": "create_user", "user": f"x{i}", "password": word[-19:]})
-        root.ask("disk n" if i % 2 else "disk ww")
+        if server.is_stand_in:
+            root.ask("disk n" if i % 2 else "disk ww")
         send({"action": "create_user", "user": f"y{i}", "password": word})
         send({"action": "create_user", "user": f"y{i}"})
-        root.ask("disk y")
+        if server.is_stand_in:
+            root.ask("disk y")
     for action in ("list_users", "list_roles", "list_databases"):
         send({"action": action})
         send({"action": action}, server.client("root"))
     got = b"\n".join(others).decode()
     names = [f"y{i}" for i in range(30)]
-    log = server.log()
+    log = server.log() or ""
     expect(len(set(made)) == len(made) and all(re.fullmatch("[A-Za-z0-9]{32}", p) for p in made), "made-up passwords repeat, or look odd")
     hashes = [__import__("hashlib").sha256(p.encode()) for p in made + supplied]
     for word in made + [w[-19:] for w in supplied] + [h.hexdigest() for h in hashes] + [base64.b64encode(h.digest()).decode() for h in hashes]:
         expect(word not in got, f"an answer has the password {word}")
         expect(word not in log, f"the log has the password {word}")
     expect(server.passwords["root"] not in got + log, "root's password came back")
+    if not log:
+        return
     # These could be saved after all, and their answers have the only copy.
     known = re.findall(r'\{"password":"([^"]*)","complete":true\}', got)
     expect(all(p not in log for p in known), "the log has a password")
@@ -779,7 +809,10 @@ def odd_names(server):
             expect(tried(root, action, **{field: name}, **more) == {}, f"{action} {name!r} didn't work")
         root.manage("grant", role=name, permissions=[{"allow": "read", "database": name, "all_tables": True}])
         root.manage("give_role", user=name, role=name)
-        expect(Client(server.port, name, good).value("who", database=name) == name, f"{name!r} can't use {name!r}")
+        c = server.log_in(name, good)
+        expect(sees(c, name) and not sees(c, "shop"), f"{name!r} can't use {name!r}, or can use another one")
+        expect(not server.is_stand_in or c.value("who", database=name) == name, f"{name!r} got to another database")
+        c.close()
     server.crash()
     root = server.client()
     users, roles, databases = everything(root)
@@ -868,7 +901,7 @@ def from_a_web_page(server):
 
 
 def many_users(server):
-    """Ten thousand users, saved whole with each change."""
+    """Hundreds of users, made from eight connections at once."""
     root = server.client()
     names = [f"user number {i}" for i in range(400)]
     side_by_side([lambda part=names[i::8]: [server.client().manage("create_user", user=n) for n in part] for i in range(8)], 8)
@@ -881,21 +914,47 @@ PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
     (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], {}), (waiting_ends, ["root"], {"turn_wait_ms": 50}),
-    (databases_come_and_go, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
+    (databases_come_and_go, ["root"], {}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
+
+# These need the stand-in's bad or slow disk, its slow queries, or its log.
+STAND_IN_ONLY = [saving_fails, nothing_early, given_up, waiting_ends, removed_while_in_use, between_looking_and_running]
+
+
+def check_given(a, chosen):
+    password = os.environ.get("HEMOLITH_PASSWORD")
+    if not a.user or not password:
+        raise SystemExit("Say who the admin is with --user, and put the password in HEMOLITH_PASSWORD.")
+    server = Given(a.server, a.user, password, a.restart)
+    if not a.restart:
+        print("Nothing is killed, because there's no --restart.")
+    failed = 0
+    for check, users, _ in chosen:
+        if check in STAND_IN_ONLY or check is confirmed_means_saved and not a.restart:
+            print(f"LEFT OUT {check.__name__.replace('_', ' ')}")
+            continue
+        failed += run_on(lambda: server.fresh(users), check)
+    server.put_back()
+    print(f"{failed} problems")
+    return 1 if failed else 0
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--program")
+    parser.add_argument("--server")
+    parser.add_argument("--user")
+    parser.add_argument("--restart")
     parser.add_argument("--only", default="")
     a = parser.parse_args()
-    signal.alarm(200)
-    program = a.program or build()
+    signal.alarm(900 if a.server else 200)
     chosen = [x for x in CHECKS if a.only in x[0].__name__.replace("_", " ")]
     if not chosen:
         raise SystemExit("There's no such check")
+    if a.server:
+        return check_given(a, chosen)
+    program = a.program or build()
     failed = sum(side_by_side([lambda x=x: run(program, x[0], x[1], **x[2]) for x in chosen], 8))
     print(f"{failed} problems")
     return 1 if failed else 0
