@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
 from conformance.compare import Loose, difference, key, problem, show  # noqa: E402
-from conformance.reader import BadQuestion, Label, Reader, add_tables, known_readings  # noqa: E402
+from conformance.reader import BadQuestion, Codes, Label, Reader, add_tables, known_readings  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -191,21 +191,23 @@ def check_reply(step, reply, expected, codes):
         code = error["code"]
         if code == "not_built":
             raise NotBuilt
-        ours = codes.get(code, code)
+        meanings = codes.meanings(code)
         said = f"{code}: {error.get('message', '')}"
         if step.code is None:
             raise Wrong(f"It was refused with {said}")
-        if ours != step.code:
+        if step.code not in meanings:
             raise Wrong(f"It should be refused with {step.code}, and it was refused with {said}")
         for word in step.mentions:
             if word not in str(error.get("message", "")):
                 raise Wrong(f"The message should mention {word!r}. It says {error.get('message', '')!r}")
-        if step.blockers:
+        if step.code == "delete_blocked":
             found = error.get("blockers")
             if not isinstance(found, list) or sorted(map(str, map(key_of, found))) != sorted(
                     map(str, map(key_of, step.blockers))):
                 wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
                 raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
+        if code != step.code and len(meanings) > 1:
+            codes.needed[code, step.code] += 1
         return
     if step.code is not None:
         raise Wrong(f"It should be refused with {step.code}, and it replied {json.dumps(reply, ensure_ascii=False)[:500]}")
@@ -300,10 +302,10 @@ def indent(text):
 def ask_all(questions, target, codes=None, shuffle=None, patience=None):
     """Asks every question. Gives (question, passed or failed or not built, what to print) for each.
     After `patience` replies that never came or made no sense, it gives up on the rest."""
-    results, troubles = [], 0
+    results, troubles, codes = [], 0, codes or Codes()
     for q in questions:
         try:
-            run_question(q, target, codes or {}, shuffle)
+            run_question(q, target, codes, shuffle)
             results.append((q, "passed", ""))
         except NotBuilt:
             results.append((q, "not built", ""))
@@ -328,7 +330,7 @@ def arguments(args):
     parser.add_argument("--only", metavar="TEXT", help="only questions with this in the title")
     parser.add_argument("--reading", metavar="NAME", help="only questions that depend on this reading")
     parser.add_argument("--file", metavar="NAME", help="only questions in this file")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
     parser.add_argument("--allow-not-built", action="store_true", help="pass even if the program answers not_built")
     parser.add_argument("--timeout", type=float, default=20, metavar="SECONDS", help="how long to wait for a reply")
     parser.add_argument("--shuffle", type=int, metavar="SEED", help="load each table's rows in a random order")
@@ -359,7 +361,11 @@ def main(args=None):
     if not questions:
         print("No questions to run, so this proves nothing.")
         return 1
-    codes = json.loads(Path(options.codes).read_text()) if options.codes else {}
+    try:
+        codes = Codes.read(options.codes) if options.codes else Codes()
+    except BadQuestion as error:
+        print(f"Can't use the codes in {options.codes}. {error}")
+        return 1
     target = Program(options.target or REFERENCE, options.timeout)
     shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
     results = ask_all(questions, target, codes, shuffle)
@@ -369,6 +375,8 @@ def main(args=None):
     count = Counter(outcome for _, outcome, _ in results)
     print(f"{count['passed']} passed, {count['failed']} failed"
           + (f", {count['not built']} not built" if count["not built"] else ""))
+    if codes.report():
+        print(codes.report())
     return 1 if count["failed"] or count["not built"] and not options.allow_not_built else 0
 
 
