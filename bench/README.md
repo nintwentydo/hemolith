@@ -5,6 +5,7 @@ real numbers. When Hemolith can answer the same questions, it gets measured the 
 
 - [WORKLOADS.md](WORKLOADS.md) says what each workload asks, and what the right answer is.
 - [results](results/) has the numbers.
+- [TARGETS.md](TARGETS.md) suggests speed targets for Hemolith. Nobody has agreed to them yet.
 - [settings](settings/) has each database's schema, queries and settings, with a reason beside every setting that isn't the default.
 
 **These are not LDBC Benchmark Results,** and the everyday workloads aren't derived from any TPC benchmark. The questions and the data generator
