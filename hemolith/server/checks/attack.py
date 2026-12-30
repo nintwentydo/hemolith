@@ -1745,7 +1745,11 @@ def every_thread_starts_first(server, ann):
 
 
 def busy_processors(server, ann):
-    """On two processors, 32 busy queries mustn't stop others from being answered."""
+    """On two processors, 32 busy queries mustn't stop others from being answered.
+
+    Other programs can have those two processors as well, and that isn't the server's doing. The queries always want
+    both, so whatever time the server didn't get on them went to others. This leaves that out, and any time that this
+    script waited for a processor of its own. A request that waits for the server's own work still counts in full."""
     got = []
 
     def work():
@@ -1758,14 +1762,23 @@ def busy_processors(server, ann):
     for t in busy:
         t.start()
     time.sleep(0.5)
-    slowest = 0
+    slowest = in_all = 0
     for _ in range(20):
-        slowest = max(slowest, healthy(server))
+        ran, waited = server.processor_time(), own_wait()
+        took = healthy(server)
+        in_all = max(in_all, took)
+        slowest = max(slowest, min(took, (server.processor_time() - ran) / 2) - (own_wait() - waited))
     for t in busy:
         t.join()
-    expect(slowest < 1, f"health took {slowest:.2f} s")
+    # It takes up to 75 ms. With fewer threads than connections, it takes 900 or more.
+    expect(slowest < 0.4, f"health took {slowest:.2f} s of the server's time, and {in_all:.2f} s in all")
     expect(len(got) == 32 and set(got) <= {"0", "1"}, f"got {set(got)}")
-    print(f"      health took {slowest * 1000:.0f} ms at worst, beside 32 busy queries on 2 processors")
+    print(f"      health took {slowest * 1000:.0f} ms of the server's time at worst, and {in_all * 1000:.0f} ms in all, beside 32 busy queries on 2 processors")
+
+
+def own_wait():
+    """How long this thread has waited for a processor, in seconds."""
+    return int(Path("/proc/thread-self/schedstat").read_text().split()[1]) / 1e9
 
 
 def places(server, ann):

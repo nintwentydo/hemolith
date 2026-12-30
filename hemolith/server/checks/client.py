@@ -390,6 +390,10 @@ class Server:
     def threads(self):
         return len(os.listdir(f"/proc/{self.process.pid}/task"))
 
+    def processor_time(self):
+        """How long its threads have had a processor, all together, in seconds. Waiting for one isn't in it."""
+        return sum(int(peek(task / "schedstat").split()[0]) for task in Path(f"/proc/{self.process.pid}/task").iterdir()) / 1e9
+
     def alive(self):
         return self.process.poll() is None
 
