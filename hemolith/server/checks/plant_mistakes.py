@@ -2,7 +2,7 @@
 """Plants one mistake at a time in hemolith.server, hemolith.wire or hemolith.access and checks that something notices.
 
 Each mistake goes into its own copy of the workspace, so nothing here changes your files. Next to each is
-the check that has to notice: Blood's own tests, attack.py or answers.py. It fails if:
+the check that has to notice: Blood's own tests, or one of the scripts here. It fails if:
 
   - that check doesn't pass before anything is planted
   - a mistake's code isn't there any more, or is there more than once
@@ -28,6 +28,7 @@ WORKSPACE = HERE.parents[2]
 S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
 BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
+BLOOD_USERS, BLOOD_KIND = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/access/access_tests.blood")
 
 
 def attack(words):
@@ -42,6 +43,10 @@ def rights(words):
     return ("rights.py", words)
 
 
+def manage(words):
+    return ("manage.py", words)
+
+
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice.
 MISTAKES = [
     # 1. A client can cause a trap or a hang
@@ -54,7 +59,7 @@ MISTAKES = [
      "match receive(fd, mut c, std.sys.Clock.now() + s.head_time_ms * MS, FINISHING, shared) {\n            .More => (),\n            .Closed => fail .Left,\n            .Late => fail refuse(408, .Limit, \"head",
      attack("a head at one byte a time")),
     ("a body in chunks can be any size", S + "connection.blood",
-     "mut body, shared.settings.max_body_bytes) catch", "mut body, 1_000_000_000_000) catch", attack("a chunk over the limit")),
+     "mut body, body_limit(shared.settings, path)) catch", "mut body, 1_000_000_000_000) catch", attack("a chunk over the limit")),
     ("the first error ends accepting", S + "server.blood",
      ".Err(e) => if is_early(e) { 0 } else { ACCEPT_PAUSE_NS },", ".Err(e) => { if !is_early(e) { return }; 0u64 },", attack("too many open files")),
     ("a body's room is never given back", S + "room.blood",
@@ -177,7 +182,7 @@ MISTAKES = [
     ("a structure counts as an ordinary request", S + "room.blood",
      "    if kind == .Structure {\n", "    if false && kind == .Structure {\n", attack("two structures at once")),
     ("a structure is read like a query", S + "head.blood",
-     '{ .Structure } else { .Query }\n', '{ .Query } else { .Query }\n', attack("two structures at once")),
+     'if target == b"/structure" { .Structure }', 'if target == b"/structure" { .Query }', attack("two structures at once")),
     ("a body's copies aren't counted", S + "room.blood",
      "bytes.saturating_mul(3).", "(bytes / 2).", attack("bodies cost what is counted")),
     ("small parameters count for nothing", S + "room.blood",
@@ -240,6 +245,71 @@ MISTAKES = [
     ("a blocked delete doesn't say that there's more", W + "error.blood",
      "value: .Bool(hidden_blockers) }", "value: .Bool(false) }", rights("a blocked delete")),
 
+    # Managing: a change that's saved, and the only one at that moment
+    ("two changes are made at once", S + "users.blood",
+     "    if !take(u.turn, 1, until) { return .Err(other_changes()) }\n    defer u.turn.release(1)\n", "", manage("two at once")),
+    ("a change works before it's saved", S + "users.blood",
+     "    let saved = try Management.save_users(bytes.view_of())\n", "    show(u, next.clone())\n    let saved = try Management.save_users(bytes.view_of())\n", manage("nothing early")),
+    ("a change that wasn't saved is confirmed", S + "users.blood",
+     "        if !e.maybe_done() { return .Err(Refusal { status: status_of(e.refusal()), error: e }) }\n", "        if !e.maybe_done() { return edited }\n", BLOOD_USERS),
+    ("the old state isn't saved again", S + "users.blood",
+     "        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }\n", "        if !old.is_empty() { return .Err(undone()) }\n", BLOOD_USERS),
+    ("saving the old state fails, and the answer is sure that nothing changed", S + "users.blood",
+     "        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }\n", "        let _ = try Management.save_users(old.view_of())\n        if !old.is_empty() { return .Err(undone()) }\n", manage("saving fails")),
+    ("half of a refused change happens", S + "users.blood",
+     "    if edited is .Err(_) { return edited }\n", "", manage("tables by name")),
+    ("a change waits for its turn without end", S + "users.blood",
+     "take(u.turn, 1, until)", "take(u.turn, 1, until + 1_000_000_000_000)", manage("waiting ends")),
+    ("a list waits for a change", S + "manage.blood",
+     "            look_at(users) { s => try look(s, ready) }\n", "            with_turn(users, until) { look_at(users) { s => try look(s, ready) } }\n", manage("waiting ends")),
+    ("a change goes ahead after its client has left", S + "manage.blood",
+     "if stop() is .Some(why) { .Err(why) }", "if stop() is .Some(why) && false { .Err(why) }", manage("given up")),
+    ("two databases get the same name", S + "manage.blood",
+     "if number_of(there, database) is .Some(_) { fail", "if number_of(there, database) is .Some(_) && false { fail", manage("sent again")),
+
+    # Managing: who may, and what a refusal gives away
+    ("a manager can list databases", S + "manage.blood",
+     "            require_admin(s, by)?\n            .Databases(", "            .Databases(", manage("refusals hide names")),
+    ("a manager can make databases", S + "manage.blood",
+     "s => try { require_admin(s, log_in_now(s, ready)?)? } }?", "s => try { let _ = log_in_now(s, ready)? } }?", manage("refusals hide names")),
+    ("a grant looks for the database before it looks at who asks", S + "manage.blood",
+     "        require_admin(s, by)?\n        for p in numbered(", "        for p in numbered(", manage("refusals hide names")),
+    ("a revoke looks for the database before it looks at who asks", S + "manage.blood",
+     "        require_admin(s, by)?\n        let given =", "        let given =", manage("refusals hide names")),
+    ("someone who can't manage anything hears about their request first", S + "manage.blood",
+     "    if s.kind(by) == .Some(.Ordinary) { fail say(.NotAllowed) }\n", "", manage("refusals hide names")),
+    ("a manager counts as an admin", A,
+     ".Manager { .. } => .Manager, .Ordinary { .. } => .Ordinary })", ".Manager { .. } => .Admin, .Ordinary { .. } => .Ordinary })", BLOOD_KIND),
+
+    # Managing: what's asked for, and what's said
+    ("leaving out the table means all of them", W + "manage.blood",
+     "(.None, .Some(true)) => .Rows {", "(.None, _) => .Rows {", BLOOD_WIRE),
+    ("leaving out the database means all of them", W + "manage.blood",
+     "(.None, .Some(true)) => .Export {", "(.None, _) => .Export {", BLOOD_WIRE),
+    ("a field that the action doesn't have is ignored", W + "manage.blood",
+     "    if left.len() > 0 { fail", "    if false && left.len() > 0 { fail", BLOOD_WIRE),
+    ("the start of an answer about managing passes for all of it", W + "managed.blood",
+     "    if !complete { fail AnswerError.Incomplete }\n", "", BLOOD_WIRE),
+    ("a password that no login can use is accepted", S + "manage.blood",
+     "    if password_length(ready.wanted) > MAX_PASSWORD_BYTES {", "    if password_length(ready.wanted) > 1_000_000 {", manage("nothing stops it")),
+    ("an error has the password in it", W + "manage.blood",
+     "        else if key == \"password\" { fill(", "        else if key == \"password\" && f.password is .Some(was) { fail bad_field(key, \"The password is '$was' already.\") }\n        else if key == \"password\" { fill(", manage("passwords stay secret")),
+    ("the log has a new password", S + "manage.blood",
+     "            outcome.status = 200\n", "            outcome.status = 200\n            if managed is .Password(text) { outcome.code = text.clone() }\n", manage("passwords stay secret")),
+    ("what still allows something is worked out too early", S + "manage.blood",
+     "        for p in given { let _ = s.revoke(by, role, p) catch { e => fail say(e) } }\n", "", manage("tables by name")),
+    ("a dropped table's permission is listed under the next table's name", S + "manage.blood",
+     "if at < list.len() && list[at].number == number {", "if at < list.len() {", manage("tables by name")),
+    ("a request to manage can be as big as a structure", S + "settings.blood",
+     ".Manage => s.max_manage_body_bytes }", ".Manage => s.max_structure_body_bytes }", manage("nothing stops it")),
+    ("an answer that nobody is sure of isn't a 500", S + "users.blood",
+     "return .Err(Refusal { status: 500, error: e })", "return .Err(Refusal { status: 503, error: e })", manage("saving fails")),
+    ("a new database gets the number of one that was removed", S + "stand_in/registry.blood",
+     "            r.list.push(Shop { number: r.next, name: name.clone(), next_table: 1, tables: [] })\n            r.next += 1\n",
+     "            let most: u32 = 0\n            for d in r.list { if d.number > most { most = d.number } }\n            r.list.push(Shop { number: most + 1, name: name.clone(), next_table: 1, tables: [] })\n            r.next = most + 2\n",
+     manage("databases come and go")),
+    ("a request runs in a new database that took the old one's name", S + "stand_in/stand_in.blood",
+     "    let may = work.allowed.may(.Rows { action: .Add, database, table: 1 })", "    let may = work.allowed.may(.Rows { action: .Add, database: 1, table: 1 })", manage("between looking and running")),
     ("stopping doesn't wait for requests", S + "server.blood",
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
     ("stopping never ends a long request", S + "server.blood",
