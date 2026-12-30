@@ -332,7 +332,7 @@ test "deleting most of a tree at random leaves it small" {
     }
 }
 
-test "a page that passes the check before it's written really is in order" (seed: u64) {
+test "a page that passes the check really is in order" (seed: u64) {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
@@ -363,7 +363,7 @@ test "a page that passes the check before it's written really is in order" (seed
     }
 }
 
-test "a wrong page with the right checksum is never copied into a new one" {
+test "damage with the right checksum is refused, and the error names the page" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .ReadWrite)?
@@ -375,17 +375,39 @@ test "a wrong page with the right checksum is never copied into a new one" {
         let s = Uncached { file }
         let .Some(top) = find_tree(s, toy.names, 2)?.top() else { return }
         let good = std.sys.Fs.read_exact_at(file, top.page.to_u64() * PAGE, PAGE)?
-        let free = toy.space.free()
         // The count, the level, the layout, the prefix's length, where the entries start, and the first slot's place and head.
         for at in [6u64, 4, 5, 16, 18, 24, 29] {
             let b = good.clone()
             b[at] = b[at] ^ 0x55
             let _ = std.sys.Fs.write_at(file, top.page.to_u64() * PAGE, b)?
             let root = Root { at: PageRef { page: top.page, sum: checksum(b) }, level: 1, entries: 300 }
-            let bad = Error.Damaged { page: top.page, what: .Contents }
-            // Every read checks the level and the layout. The rest only has to be safe to read.
             let val: Vec<u8> = []
-            if at == 4 || at == 5 { assert (try get(s, root, odd_key(1), mut val)) == .Err(bad) }
+            assert (try get(s, root, odd_key(1), mut val)) == .Err(Error.Damaged { page: top.page, what: .Contents })
+        }
+        assert good.len() == PAGE
+    }
+}
+
+test "a wrong page with the right checksum is never copied into a new one" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(7)
+        let toy = stocked(mut t, file, 300)?
+        let .Some(top) = find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 2)?.top() else { return }
+        let good: Vec<u8> = []
+        if toy.shelf[top.page.to_u64()] is .Some(p) { assert p.words.as_view().copy_out(0, PAGE, mut good) }
+        let free = toy.space.free()
+        // The count, the level, the layout, the prefix's length, where the entries start, and the first slot's place and head.
+        for at in [6u64, 4, 5, 16, 18, 24, 29] {
+            let b = good.clone()
+            b[at] = b[at] ^ 0x55
+            // On the shelf nobody checks it, as if it had gone wrong in memory.
+            let root = Root { at: PageRef { page: top.page, sum: checksum(b) }, level: 1, entries: 300 }
+            let .Some(words) = PageWords.from_bytes(b) else { return }
+            toy.shelf[top.page.to_u64()] = .Some(NewPage { at: root.at, words })
+            let bad = Error.Damaged { page: top.page, what: .Contents }
+            let s = OnShelf { shelf: toy.shelf, file }
             let k = Checker { seen: Bits.new(), problems: [] }
             let none: Vec<Named> = []
             k.tree(s, .Some(2), root, toy.number, false, mut none)

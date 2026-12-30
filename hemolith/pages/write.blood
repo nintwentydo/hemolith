@@ -640,7 +640,7 @@ priv fn finish_drafts<S>(mut w: Write<S>, mut space: Space, mut done: Vec<PageRe
         let i = order[n] & 0xFFFF_FFFF
         let bytes = std.mem.take(mut w.drafts[i].bytes)
         w.drafts[i].used = false
-        // Nobody checks this again when the page is read, so a mistake has to be found here, before it gets a checksum.
+        // A mistake has to be found here, before the page gets a checksum. When it's read again, the old one may be gone.
         if !point_at_finished(mut bytes, w.drafts[i].rank, w.made_long, done) || !is_whole(Plain { bytes }) {
             for m in n..numbers.len() { free_page(mut space, numbers[m]) }
             let was = w.drafts[i].was
