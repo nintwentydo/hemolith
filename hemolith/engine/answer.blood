@@ -22,6 +22,20 @@ struct Asked {
 enum Try { Answered, StartAgain(hemolith.wire.Error) }
 
 /// Runs a request on an open database. See `hemolith.server.Database.run` for the rules.
+///
+/// A new session reads the structure again, and that's a good part of what a short read costs. **Whoever keeps sessions or structures
+/// between requests has to keep these true:**
+///
+/// - **Every try starts a new moment, and goes by the structure of that moment.** Whether a kept structure is still right is something
+///   to ask the moment, never the session it came with. A kept moment would be an old state, and its pages could never be used again.
+/// - **Nothing about a login is kept.** What's kept goes to the next request, and that can be anyone's. The permissions are in
+///   `work.allowed`, which is one look for the whole request, so a new try doesn't look again.
+/// - **After a change to the structure, [[Opened.learn]] comes before the reply.** It's where the next request's permissions get their
+///   tables from. So does every request with a moment newer than that list.
+/// - **What's kept belongs to one [[Opened]], and goes before its database closes.** After a disk fails, the same database is opened
+///   again as another `Opened`, while requests may still be using the old one.
+/// - **There are only so many sessions:** `sessions` in the store's options. The program sets it to the most requests that run at once,
+///   and 8 more, which the keepers need. `work.place` is a number that no other running request has.
 priv fn answer_request(o: Opened, options: Options, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
