@@ -225,6 +225,22 @@ def broken_text(server):
         expect((status, code) == (400, want), f"text that ends in {end.hex(' ')} is {status} {code}, not {want}")
 
 
+def not_an_object(server):
+    """A body that's JSON but not an object is `bad_request_field`, and one that isn't JSON is `bad_json`. Python's own
+    reader says which is which."""
+    c = server.client()
+    for whole in ('[1, [2, {"a": null}]]', '"a\\u00e9\\n"', "true", "false", "null", "-12.50e+3", "0", " 123 ", "nope", "[" * 100 + "]" * 100):
+        for body in {whole[:n] + more for n in range(len(whole) + 1) for more in ("", "x", " ]", ",", " 1")}:
+            try:
+                json.loads(body)
+                want = "bad_request_field"
+            except json.JSONDecodeError:
+                want = "bad_json"
+            status, got = c.send(body)
+            code = json.loads(got)["error"]["code"]
+            expect((status, code) == (400, want), f"{body!r} is {status} {code}, not {want}")
+
+
 def order(i):
     """What row `i` of the made-up orders has to be."""
     odd = i * 2_654_435_761 % 2_147_483_647
@@ -544,7 +560,7 @@ def bad_write_ids(server):
 
 
 CHECKS = [
-    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
+    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
     (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),

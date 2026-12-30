@@ -319,6 +319,10 @@ MISTAKES = [
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
     ("two bytes that no character has count as cut short", W + "scan.blood",
      "return if second >= least && second <= most { back } else { 0 }", "return back", BLOOD_WIRE),
+    ("anything that starts like JSON counts as JSON", W + "scan.blood",
+     "    let _ = take_raw(mut s)?\n    if alone {", "    if alone {", BLOOD_WIRE),
+    ("what comes after a value that doesn't belong isn't looked at", W + "scan.blood",
+     "    if alone { check_end(mut s)?; return }\n", "    if alone { return }\n", answers("not an object")),
     ("a type can have two names", W + "types.blood",
      "        if at - first == 2 && s[first] == '0' { return .None }\n", "", BLOOD_WIRE),
 ]

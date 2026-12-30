@@ -252,7 +252,7 @@ def one_shot_attacks(ann):
         ("100,000 lists inside each other", given(b"[" * 100_000), "json_too_deep"),
         ("100,000 closed lists inside each other", given(b"[" * 100_000 + b"]" * 100_000), "json_too_deep"),
         ("100,000 objects inside each other", given(b'{"json":' * 100_000 + b"1" + b"}" * 100_000), "json_too_deep"),
-        ("8 MB of open brackets", post(ann, b"[" * (8 * MB)), "bad_request_field"),
+        ("8 MB of open brackets", post(ann, b"[" * (8 * MB)), "json_too_deep"),
         ("a number of 1,000,000 digits", given(b"9" * MB), ("overflow", "inexact", "bad_parameter")),
         ("a fraction of 1,000,000 digits", given(b"0." + b"3" * MB), "too_long"),
         ("a huge exponent", given(b"1e999999999"), ("overflow", "inexact", "bad_parameter")),

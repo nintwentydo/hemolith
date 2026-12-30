@@ -64,16 +64,22 @@ priv fn peek(mut s: Scan) -> u8 fails { Trouble } {
 }
 
 priv fn take_byte(mut s: Scan, want: u8) fails { Trouble } {
-    let found = peek(mut s)?
-    if found != want {
-        let opens = want == '{' || want == '['
-        fail Trouble { at: s.at, kind: if opens && starts_a_value(found) { .Wrong } else { .NotJson } }
-    }
-    s.at += 1
+    if peek(mut s)? == want { s.at += 1; return }
+    let at = s.at
+    if want == '{' || want == '[' { skip_other(mut s)?; fail wrong(at) }
+    fail Trouble { at, kind: .NotJson }
 }
 
-priv fn starts_a_value(b: u8) -> bool {
-    b == '"' || b == '{' || b == '[' || b == '-' || (b >= '0' && b <= '9') || b == 't' || b == 'f' || b == 'n'
+/// Moves past a value that isn't what belongs here, so that the caller can say so. If it isn't a whole JSON value,
+/// that's what is wrong, and this fails.
+priv fn skip_other(mut s: Scan) fails { Trouble } {
+    let _ = peek(mut s)?
+    let alone = s.at == std.json.skip_ws(s.src, 0)
+    let _ = take_raw(mut s)?
+    if alone { check_end(mut s)?; return }
+    // In an object or an array, it goes on after the value or ends.
+    let next = peek(mut s)?
+    if next != ',' && next != '}' && next != ']' { fail Trouble { at: s.at, kind: .NotJson } }
 }
 
 /// Checks that only spaces are left.
@@ -133,8 +139,9 @@ priv fn is_too_deep(src: [u8], start: u64) -> bool {
 
 /// A string, with its escapes undone.
 priv fn take_text(mut s: Scan) -> str fails { Trouble } {
-    if peek(mut s)? != '"' { fail wrong(s.at) }
+    let first = peek(mut s)?
     let start = s.at
+    if first != '"' { skip_other(mut s)?; fail wrong(start) }
     decode_text(take_raw(mut s)?) catch { Trouble { at, kind } => fail Trouble { at: start + at, kind } }
 }
 
