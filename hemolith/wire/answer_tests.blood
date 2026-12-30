@@ -37,8 +37,8 @@ test "every type looks the way it's meant to" {
     w.columns([
         column("a", "text"), column("b", "boolean"), column("c", "bytes"), column("d", "json"), column("e", "enum"),
         column("f", "int"), column("g", "decimal"), column("h", "float"), column("i", "date"), column("j", "time"),
-        column("k", "timestamp"), column("l", "id"), column("m", "id"), column("n", "null"), column("o", "list(int)"),
-        column("p", "list(int, text)"), column("q", "list(list(int))"), column("r", "id"),
+        column("k", "timestamp"), column("l", "id"), column("m", "table_and_id"), column("n", "null"), column("o", "list(int)"),
+        column("p", "list(int, text)"), column("q", "list(list(int))"), column("r", "table_and_id"),
     ])?
     w.begin_row()?
     w.text("a\"b\n")?
@@ -213,24 +213,31 @@ test "the start of a refusal is incomplete too" {
     assert outcome(body) == "refused: damaged"
 }
 
-test "a table that's hidden isn't the same as no table, or none at all" {
+test "an ID is always text, and a table and ID is always an object that says its table or that it's hidden" {
     let id = "019b0000-0000-7000-8000-00000000000f"
+    for (cell, want) in [(r#""ID""#, "bare"), ("null", "missing"), (r#"{"table":"Post","id":"ID"}"#, "refused"), (r#"{"table":null,"id":"ID"}"#, "refused")] {
+        std.test.assert_eq(cell, reference_in("id", cell.replace("ID", id)), want)
+    }
     let cells = [
-        (r#""ID""#, "bare"), (r#"{"table":"Post","id":"ID"}"#, "in Post"), (r#"{"table":"null","id":"ID"}"#, "in null"),
+        (r#""ID""#, "refused"), (r#"{"table":"Post","id":"ID"}"#, "in Post"), (r#"{"table":"null","id":"ID"}"#, "in null"),
         (r#"{"table":null,"id":"ID"}"#, "hidden"), (r#"{"id":"ID","table":null}"#, "hidden"), (r#"{"table": null ,"id":"ID","more":1}"#, "hidden"), ("null", "missing"),
         (r#"{"id":"ID"}"#, "refused"), (r#"{"table":null}"#, "refused"), (r#"{"table":null,"table":null,"id":"ID"}"#, "refused"),
         (r#"{"table":null,"table":"Post","id":"ID"}"#, "refused"), (r#"{"table":"Post","table":null,"id":"ID"}"#, "refused"),
         (r#"{"table":nul,"id":"ID"}"#, "refused"), (r#"{"table":0,"id":"ID"}"#, "refused"), (r#"{"table":null,"id":null}"#, "refused"),
     ]
     for (cell, want) in cells {
-        let body = r#"{"columns":[{"name":"a","type":"id"}],"rows":[[CELL]],"changed":0,"complete":true}"#.replace("CELL", cell.replace("ID", id))
-        std.test.assert_eq(cell, reference_in(body), want)
+        std.test.assert_eq(cell, reference_in("table_and_id", cell.replace("ID", id)), want)
     }
 }
 
 /// What the only cell of an answer says about its table.
-priv fn reference_in(body: str) -> str {
-    let a = read_answer(body) catch { _ => return "refused" }
+priv fn reference_in(kind: str, cell: str) -> str {
+    let body = r#"{"columns":[{"name":"a","type":"KIND"}],"rows":[[CELL]],"changed":0,"complete":true}"#
+    let a = read_answer(body.replace("KIND", kind).replace("CELL", cell)) catch {
+        AnswerError.NotValid { .. } => return "refused",
+        AnswerError.Incomplete => return "incomplete",
+        AnswerError.Refused(e) => return "the error ${e.code}",
+    }
     let .Some(t) = a.table else { return "no rows" }
     let .Some(cells) = t.row(0) else { return "no rows" }
     match cells[0] {
@@ -260,7 +267,7 @@ test "answers that aren't right are refused" {
         r#"{"columns":[{"name":"a","type":"decimal(2)"}],"rows":[["1.5"]],"changed":0,"complete":true}"#,
         r#"{"columns":[{"name":"a","type":"text"}],"rows":[["\ud800"]],"changed":0,"complete":true}"#,
         r#"{"columns":[{"name":"a","type":"list(int, text)"}],"rows":[[[[1]]]],"changed":0,"complete":true}"#,
-        r#"{"columns":[{"name":"a","type":"id"}],"rows":[[{"id":"019b0000-0000-7000-8000-000000000001"}]],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a","type":"table_and_id"}],"rows":[[{"id":"019b0000-0000-7000-8000-000000000001"}]],"changed":0,"complete":true}"#,
     ]
     for body in not_valid {
         if body.is_empty() { assert outcome(body) == "incomplete" } else if outcome(body) != "not valid" { std.test.fail_msg("${outcome(body)}: $body") }
@@ -302,12 +309,14 @@ test "JSON can be 128 levels deep in an answer, and no deeper" {
 }
 
 test "types read back from their names" {
-    let good = ["text", "boolean", "bytes", "json", "enum", "int", "decimal", "decimal(0)", "decimal(28)", "float", "date", "time", "timestamp", "id", "null", "list(int)", "list(int, text)", "list(list(int, decimal(2)), list(id))"]
+    let good = ["text", "boolean", "bytes", "json", "enum", "int", "decimal", "decimal(0)", "decimal(28)", "float", "date", "time", "timestamp", "id", "null", "list(int)", "list(int, text)", "list(list(int, decimal(2)), list(id))",
+        "table_and_id", "list(table_and_id)", "list(id, table_and_id)"]
     for name in good {
         let .Some(t) = ColumnType.from_name(name) else { std.test.fail_msg(name); return }
         assert t.name() == name
     }
-    for name in ["", "Text", "decimal(29)", "decimal(99)", "decimal(100)", "decimal()", "decimal(2", "decimal(-1)", "list", "list()", "list(int", "list(int,text)", "list(int, )", "int ", "text)", "row", "list(int))"] {
+    for name in ["", "Text", "decimal(29)", "decimal(99)", "decimal(100)", "decimal()", "decimal(2", "decimal(-1)", "list", "list()", "list(int", "list(int,text)", "list(int, )", "int ", "text)", "row", "list(int))",
+        "_", "_id", "id_", "table_and_", "table_and_ids", "_table_and_id", "table_and_id_", "table and id", "Table_and_id", "tableandid", "list(table_and_)", "list(_)"] {
         if ColumnType.from_name(name).is_some() { std.test.fail_msg(name) }
     }
     for depth in [MAX_LIST_DEPTH, MAX_LIST_DEPTH + 1, 100_000u64] {

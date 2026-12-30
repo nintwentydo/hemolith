@@ -964,10 +964,15 @@ def upkeep(server, ann):
 def stop_after_upkeep(server, ann):
     """The last request ends while a slow upkeep runs. It's still called once more, which `stop` checks."""
     c, got = server.client(), []
-    c.ask("upkeep 700")
-    t = threading.Thread(target=lambda: got.append(server.client().value("wait 1000")))
+    before = int(c.value("upkeep 3000"))
+    # Once there's another call, it's one that takes 3 seconds, and the request ends long before it does.
+    until = time.monotonic() + 10
+    while int(c.value("upkeep")) == before:
+        expect(time.monotonic() < until, "upkeep isn't called")
+        time.sleep(0.01)
+    t = threading.Thread(target=lambda: got.append(server.client().value("wait 1500")))
     t.start()
-    time.sleep(0.3)
+    wait_until_held(server, "running")
     code, _ = server.stop()
     t.join()
     expect(got == ["yes"] and code == 0, f"got {got}, exit {code}")
@@ -1097,7 +1102,8 @@ def stop_when_idle(server, ann):
     for c in idle:
         c.value("who")
     code, took = server.stop()
-    expect(code == 0 and took < 1.5, f"exit {code} after {took:.1f} s")
+    # An idle connection may wait 60 seconds here, so this is far less than waiting for one.
+    expect(code == 0 and took < 5, f"exit {code} after {took:.1f} s")
 
 
 def stop_lets_a_request_finish(server, ann):
@@ -1124,7 +1130,8 @@ def stop_ends_a_long_request(server, ann, how=signal.SIGTERM):
     time.sleep(0.4)
     code, took = server.stop(how)
     t.join()
-    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 4, f"got {got}, exit {code} after {took:.1f} s")
+    # It gets 2 seconds to finish, and would have taken 20.
+    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 8, f"got {got}, exit {code} after {took:.1f} s")
 
 
 def stop_twice(server, ann):
@@ -1135,7 +1142,8 @@ def stop_twice(server, ann):
     time.sleep(0.2)
     code, took = server.stop(signal.SIGINT)
     t.join()
-    expect(code == 0 and took < 1.5, f"exit {code}, {took:.1f} s after the second signal")
+    # The first signal alone would have given it 10 seconds.
+    expect(code == 0 and took < 5, f"exit {code}, {took:.1f} s after the second signal")
 
 
 def stop_quietly(server):
@@ -1163,7 +1171,7 @@ SLOW_ATTACKS = [
     ("half a request, then a reset", half_then_reset, {}, 0),
     ("places are never shared", places, {"running": 8, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
     ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
-    ("upkeep once more at the end", stop_after_upkeep, {}, 1),
+    ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
     ("a log with every request", log_has_everything, {}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),

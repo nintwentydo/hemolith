@@ -600,6 +600,7 @@ priv fn type_of(g: hemolith.wire.Given) -> hemolith.wire.ColumnType {
     match g {
         .Plain(_) => .Text,
         .Choice(_) => .Enum,
+        .Row { table: .Some(_), .. } => .TableAndId,
         .Row { .. } => .Id,
         .Value(v) => match v {
             .Missing => .Null,
@@ -666,7 +667,7 @@ priv fn lists(mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
 
 priv fn references(sent: str, mut a: hemolith.wire.AnswerWriter) fails { hemolith.wire.Error } {
     let id = hemolith.value.read_uuid(sent) catch { _ => fail hemolith.wire.Error.new(.BadRequest, "bad_query", "This query needs an ID.") }
-    a.columns([hemolith.wire.Column { name: "about", kind: .Id }])?
+    a.columns([hemolith.wire.Column { name: "about", kind: .TableAndId }])?
     a.begin_row()?
     a.id_in("Post", id)?
     a.end_row()?

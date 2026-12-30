@@ -103,7 +103,7 @@ A field that's unknown, or there twice, is refused.
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
-| `id` | `{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"}` | `{"table": "Post", "id": "019b7e00-0000-7000-8000-000000000001"}` |
+| `table_and_id` | `{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"}` | `{"table": "Post", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `null` | `null` | `null` |
 
 **In a parameter:**
@@ -119,7 +119,8 @@ A field that's unknown, or there twice, is refused.
 - A missing value is `null`, whatever the column's type.
 - `decimal(2)` means every value has 2 places. Plain `decimal` means each has as many as it needs.
 - Timestamps come in UTC. Times and timestamps go down to a microsecond, and leave out a fraction that's 0.
-- An `id` is an object with its table only when it could be from several tables. If `table` is `null`, the row is in a table that this login can't see, and the answer doesn't say which: `{"table":null,"id":"…"}`. To send that ID as a parameter, leave the table out: `{"id": "…"}`.
+- An `id` is always text. A `table_and_id` is always an object, for a reference that could be to several tables.
+- **`{"table":null,"id":"…"}` means that the row is in a table this login can't see.** The answer doesn't say which. This login can't send that reference back as a parameter, because a reference to several tables has to name its table.
 - **Refuse an answer that has a type you don't know.** Later versions of Hemolith can add column types. Give a clear message that names the type, and don't guess what the values mean.
 - `list(int)` is `[1,2,3]`. `list(text, int)` is a list of small rows: `[["bolt",2],["nut",5]]`. Lists can have lists in them.
 
