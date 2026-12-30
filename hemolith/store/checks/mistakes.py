@@ -100,6 +100,7 @@ MISTAKES = [
     ("doesn't leave a note when things go quiet", 'damage: to the last', '', [(TIDY, '    log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }\n', '    let _ = log\n')]),
     ("doesn't look at how long the log's files are", 'damage: a log file', '', [(OPEN, '        check_sizes(folder, found.log_sizes)?\n', '')]),
     ("doesn't save the size of a log file that grew", 'damage: a log file', '', [(WRITE, '    if s.log is .Some(log) && s.store.has_grown(log.used()) { s.save_sizes()? }\n', '')]),
+    ("believes how long a log file looks after a failed flush", 'errors: a failed', '', [(OPEN, 'mark, s.store.with_desk({ mut d => d.log_sizes }))?', 'mark, log_sizes(s.store.folder)?)?')]),
     ("the full check doesn't look at pages", 'damage: in any', '', [('hemolith/store/check.blood', '    problems\n}', '    let _ = problems\n    []\n}')]),
 
     # Room.

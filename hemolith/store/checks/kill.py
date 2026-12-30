@@ -31,6 +31,7 @@ CALLERS = 6
 SIDE_BY_SIDE = 4
 
 # The log has a reader of its own, which isn't written in Blood either.
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('log_kill', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../log/checks/kill.py'))
 log_kill = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(log_kill)
@@ -208,7 +209,7 @@ def kill_again_and_again(program, parent, seed, kills):
     last, generation = 0, 1
     for run in range(1, kills + 1):
         with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
-            p = subprocess.Popen([program, 'run', db, str(CALLERS)], stdout=out, stderr=errors)
+            p = subprocess.Popen([program, 'run', db, f'callers={CALLERS}'], stdout=out, stderr=errors)
             # Some of them die while they're still opening.
             time.sleep(rnd.uniform(0, 0.02) if run % 5 == 0 else rnd.uniform(0.02, 0.25))
             early = p.poll()

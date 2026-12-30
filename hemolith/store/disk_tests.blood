@@ -304,7 +304,8 @@ priv layer DriveState(): Drive {
                 for g in d.files[file].going { paste(mut landed, g.at, g.bytes.view_of()) }
                 d.files[file].safe = landed
                 d.files[file].going.clear()
-                if how is .Stable { d.files[file].sizes = [d.files[file].now.len()] }
+                // If a flush failed while the file grew, reads still show the longer file, and flushing again doesn't make that true.
+                if how is .Stable { d.files[file].sizes = [d.files[file].safe.len()] }
                 .None
             }
         }

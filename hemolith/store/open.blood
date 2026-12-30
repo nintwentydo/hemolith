@@ -190,12 +190,36 @@ priv fn replay<E>(core: Core, move opening: hemolith.log.Opening, move older: Ve
     let log = opening.start() { mark =>
         if (try save_first(s, state, changes, mark)) is .Err(e) { why = .Some(e); fail std.sys.io(.Invalid, "a new root") }
     } catch { std.sys.IoError { path, kind } => fail why ?? disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
+    errdefer log.close()
     release_all(core, mut older)
+    settle_sizes(core, log.used())?
     log
 }
 
+/// The log's files may be longer than the last root says, but that isn't certain yet. So this one says the same.
 priv fn save_first(s: Session, state: State, changes: hemolith.pages.MapChanges, mark: hemolith.log.Mark) needs { std.sys.Fs } fails { Error } {
-    s.save_root(state, changes, mark, log_sizes(s.store.folder)?)?
+    s.save_root(state, changes, mark, s.store.with_desk({ mut d => d.log_sizes }))?
+}
+
+/// Makes sure that the log's files really are as long as they look, and saves that. If one grew and the flush failed, Linux goes on
+/// showing the longer file, and flushing it again proves nothing. Writing its last block does.
+///
+/// The new root is safe and nobody can save anything yet, so nothing needs what was in that block.
+priv fn settle_sizes(core: Core, used: u64) needs { std.sys.Fs } fails { Error } {
+    let seen = log_sizes(core.folder)?
+    let known = core.with_desk { mut d => d.log_sizes }
+    // The first block or two may be in use already.
+    if seen == known || std.num.min(seen.0, seen.1) < used + LOG_BLOCK { return }
+    if seen.0 > known.0 { write_last_block("${core.folder}/log0", seen.0)? }
+    if seen.1 > known.1 { write_last_block("${core.folder}/log1", seen.1)? }
+    write_sizes(core, seen)?
+}
+
+priv fn write_last_block(path: str, size: u64) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.open(path, .ReadWrite) catch { e => fail disk_error(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, size - LOG_BLOCK, Vec.filled<u8>(LOG_BLOCK, 0).view_of()) catch { e => fail disk_error(e) }
+    std.sys.Fs.sync(file, .Stable) catch { e => fail disk_error(e) }
 }
 
 priv fn release_all(core: Core, mut older: Vec<u64>) {

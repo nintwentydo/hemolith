@@ -256,10 +256,10 @@ fn Session.save_sizes(s: Session) needs { std.sys.Fs } fails { Error } {
     let sizes = log_sizes(store.folder) catch { _ => { store.stop(); fail Error.Stopped } }
     if store.with_desk({ mut d => d.log_sizes }) == sizes { return }
     write_sizes(store, sizes) catch { _ => { store.stop(); fail Error.Stopped } }
-    store.with_desk { mut d => d.log_sizes = sizes; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
 }
 
-priv fn write_sizes(store: Core, sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
+/// The same root again, with these sizes. They have to be certain.
+fn write_sizes(store: Core, sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
     let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
@@ -267,6 +267,7 @@ priv fn write_sizes(store: Core, sizes: (u64, u64)) needs { std.sys.Fs } fails {
     let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(mark, unsure, sizes), ..root }
     hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), next) catch { e => fail page_error(e) }
     flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }
+    store.with_desk { mut d => d.log_sizes = sizes; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
 }
 
 /// Whether the log uses more of its file than the newest root knows about.
