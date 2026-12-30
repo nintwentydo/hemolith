@@ -279,3 +279,35 @@ test "entries that are all one size fill any number of pages, whatever that size
         }
     }
 }
+
+test "deleting a key that isn't there copies nothing" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(3)
+        let toy = stocked(mut t, file, 1500)?
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+        for i in 1500u64..1600 { assert !w.delete(1, even_key(i))? && !w.delete(2, odd_key(i))? && !w.delete(3, odd_key(i))? }
+        assert w.drafts.len() == 0 && w.replaced.len() == 0
+        let sealed = w.seal(mut toy.space)?
+        assert sealed.names == toy.names && sealed.pages.len() == 0 && sealed.replaced.len() == 0
+    }
+}
+
+test "a top page newer than the write is refused when the tree gets shorter" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let a = toy.place(10, leaf(5, [1u8]))
+        let b = toy.place(11, leaf(5, [5u8]))
+        // Page 12 says write 99 made it. Once the other side goes, it's the top page, with one page under it.
+        let left = toy.place(12, branch(1, 99, [(1u8, a)]))
+        let right = toy.place(13, branch(1, 5, [(5u8, b)]))
+        let top = toy.place(14, branch(2, 5, [(1u8, left), (5u8, right)]))
+        let names = toy.place(15, names_page(5, [(1, Root { at: top, level: 2, entries: 2 })]))
+        toy.names = Root { at: names, level: 0, entries: 1 }
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        assert (try w.delete(1, [5u8])) == .Err(Error.Damaged { page: 12, what: .Contents })
+    }
+}

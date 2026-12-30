@@ -24,6 +24,8 @@ pub struct Write<S> {
     priv made_long: bool,
     /// The pages of trees that were loaded for this write.
     priv loaded: Bits,
+    /// The pages of trees it was given that were loaded for another write.
+    priv refused: Bits,
     // What's below only matters during one call. It's kept so that calls don't have to allocate.
     priv path: Vec<Step>,
     priv run: Run,
@@ -65,7 +67,7 @@ pub struct NewPage { pub at: PageRef, pub words: PageWords }
 pub fn Write.begin<S: PageReader + std.Copy>(s: S, names: Root, number: u64) -> Write<S> {
     Write {
         s, number, drafts: [], spare: [], replaced: [], trees: [Open { name: 0, was: names, now: names }], places: Map.new<u64, u64>(),
-        stopped: false, made_long: false, loaded: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
+        stopped: false, made_long: false, loaded: Bits.new(), refused: Bits.new(), path: [], run: Run.new(), other: Run.new(), ups: Run.new(), cuts: [],
     }
 }
 
@@ -546,6 +548,7 @@ priv fn shorten<S: PageReader + std.Copy>(mut w: Write<S>, t: u64) needs { std.s
         }
         let .Some(top) = got else { fail damaged(source_of(w).name(root.at)) }
         if top.count > 1 { return }
+        if root.at.page != 0 && top.born > w.number { fail damaged(root.at.page) }
         let_go(mut w, root.at, top.born)
         w.trees[t].now = Root { at: top.to, level: root.level - 1, entries: root.entries }
     }
@@ -582,6 +585,7 @@ pub fn Write.seal<S: PageReader + std.Copy>(move w: Write<S>, mut space: Space) 
             fail e
         },
     }
+    free_pages(mut space, w.refused)
     Sealed { number: w.number, names, pages, replaced: std.mem.take(mut w.replaced), loaded: std.mem.replace(mut w.loaded, Bits.new()) }
 }
 

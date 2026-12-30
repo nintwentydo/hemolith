@@ -106,3 +106,109 @@ test "a load that finds the file full gives its pages back" {
         assert (try w.adopt(1, Loaded { number: 9, root: EMPTY, pages: Bits.new() })) == .Err(Error.OtherWritesLoad)
     }
 }
+
+/// A space where only `n` page numbers are left.
+priv fn nearly_full(n: u64) -> Space {
+    let sp = Space.new()
+    sp.pages = MAX_PAGES - n
+    sp.from = MAX_PAGES - n
+    sp.busy.ones = MAX_PAGES - n
+    sp
+}
+
+test "a load that failed can only be given up, even if there's room again" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for left in 1u64..6 {
+            let toy = Toy.new()
+            toy.space = nearly_full(left)
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            let l = w.loader(100)
+            let pages: Vec<NewPage> = []
+            let n: u64 = 0
+            // Every third value is a long one.
+            while (try l.add(mut toy.space, name_key(n), Vec.filled<u8>(if n % 3 == 0 { 20_000 } else { 100 }, 1), mut pages)).is_ok() { n += 1 }
+            // Pages that something else gives back meanwhile.
+            toy.space.busy.ones -= 50
+            toy.space.from = 100
+            let free = toy.space.free() + l.pages.ones
+            assert (try l.add(mut toy.space, name_key(n + 1), [1u8], mut pages)) == .Err(Error.WriteStopped)
+            if left % 2 == 0 { l.abandon(mut toy.space) } else { assert (try l.finish(mut toy.space, mut pages)) is .Err(.WriteStopped) }
+            assert toy.space.free() == free
+        }
+        // Being given a key it can't take isn't a failure like that.
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        let l = w.loader(100)
+        let pages: Vec<NewPage> = []
+        l.add(mut toy.space, [5u8], [1u8], mut pages)?
+        assert (try l.add(mut toy.space, [5u8], [1u8], mut pages)) == .Err(Error.OutOfOrder { at: 1 })
+        assert (try l.add(mut toy.space, Vec.filled<u8>(MAX_KEY + 1, 9), [1u8], mut pages)) is .Err(.KeyTooLong { .. })
+        assert (try l.add(mut toy.space, [6u8], Vec.filled<u8>(MAX_VALUE + 1, 9), mut pages)) is .Err(.ValueTooLong { .. })
+        l.add(mut toy.space, [6u8], [1u8], mut pages)?
+        assert l.finish(mut toy.space, mut pages)?.root.entries == 2
+    }
+}
+
+/// Loads a few pages for a write.
+priv fn small_load<S: PageReader + std.Copy>(w: Write<S>, mut space: Space, mut pages: Vec<NewPage>) -> Loaded fails { Error } {
+    let l = w.loader(100)
+    for i in 0u64..200 { l.add(mut space, name_key(i), Vec.filled<u8>(100, 1), mut pages)? }
+    l.finish(mut space, mut pages)?
+}
+
+test "a load given to the wrong write doesn't lose its pages" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for sealing in [false, true] {
+            let toy = Toy.new()
+            let pages: Vec<NewPage> = []
+            let one = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            let loaded = small_load(one, mut toy.space, mut pages)?
+            assert pages.len() > 2 && toy.space.free() == 0
+            let two = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 2)
+            assert (try two.adopt(1, move loaded)) == .Err(Error.OtherWritesLoad)
+            if sealing {
+                // Nothing went wrong with the write itself, so it carries on.
+                two.put(1, [1u8], [2u8])?
+                let sealed = two.seal(mut toy.space)?
+                toy.accept(move sealed)
+                no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+                assert toy.space.free() == toy.space.pages() - FIRST_FREE - 2
+            } else {
+                two.abandon(mut toy.space)
+                assert toy.space.free() == toy.space.pages() - FIRST_FREE
+            }
+        }
+    }
+}
+
+test "how full to make the pages of a load is up to the caller" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        for uneven in [false, true] {
+            let sizes: Vec<u64> = []
+            for fill in [0u64, 50, 75, 100, 200] {
+                let toy = Toy.new()
+                let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+                let l = w.loader(fill)
+                let pages: Vec<NewPage> = []
+                for i in 0u64..20_000 { l.add(mut toy.space, name_key(i), Vec.filled<u8>(if uneven { 16 + i % 7 } else { 16 }, 1), mut pages)? }
+                let _ = l.finish(mut toy.space, mut pages)?
+                sizes.push(pages.len())
+                // The leaves are as full as was asked for. The next entry can also shorten the prefix, and then every
+                // entry would have needed a byte more.
+                let full = std.num.clamp(fill, 50, 100)
+                for i in 0u64..pages.len() / 2 {
+                    let .Some(h) = head_of(pages[i].words.as_view()) else { std.test.fail_msg("not a page"); return }
+                    let used = START + pad8(h.prefix) + h.used()
+                    assert used <= START + (PAGE - START) * full / 100 && used + 50 + h.count > START + (PAGE - START) * full / 100
+                }
+            }
+            assert sizes[0] == sizes[1] && sizes[1] > sizes[2] && sizes[2] > sizes[3] && sizes[3] == sizes[4]
+        }
+    }
+}
