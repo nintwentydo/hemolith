@@ -43,10 +43,10 @@ priv fn longest(sample: str) -> u64 {
 /// How long this thread has waited while other programs had the processor, in nanoseconds. Linux
 /// keeps count in the second number of this file. Anywhere else it's 0.
 priv fn waited() -> u64 needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { _ => return 0 }
+    let text = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
     let numbers = text.split(" ")
     let .Some(wait) = numbers.get_view(1) else { return 0 }
-    std.num.parse_u64(wait) catch { _ => 0 }
+    std.num.parse_u64(wait) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
 }
 
 /// How long this thread has worked since `from`, when it had waited for `wait`. A wait while a clock
