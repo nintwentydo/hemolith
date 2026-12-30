@@ -70,7 +70,7 @@ MISTAKES = [
     ('12. tries a failed log flush again', 'errors: each', '', [(LOG, LOG_FLUSH, 'if !t.records.is_empty() { if !(try { flush(fd)?; true } catch { _ => false }) { flush(fd)? } }')]),
     ('12. tries a failed flush of the data file again', 'errors: each', '', [(TIDY, '{ std.sys.Fs.sync(data, .Stable)? }', '{ if (try std.sys.Fs.sync(data, .Stable)) is .Err(_) { std.sys.Fs.sync(data, .Stable)? } }')]),
     ("13. a tidy-up forgets what the last write did", 'power: any', '', [(TIDY, 'names: state.names, map, pages, extra', 'names: if saved.number > 1 { saved.names } else { state.names }, map, pages, extra')]),
-    ('14. trusts a root that might only be in memory', 'errors: a failed', '', [(OPEN, 'let proven = opening.root_proven() || core.options.machine_restarted', 'let proven = opening.root_proven() || core.options.machine_restarted || unsure_is_fine()'), (OPEN, 'priv fn release_all(', 'priv fn unsure_is_fine() -> bool { true }\n\npriv fn release_all(')]),
+    ('14. trusts a root that might only be in memory', 'errors: a root', '', [(OPEN, 'let proven = opening.root_proven() || core.options.machine_restarted', 'let proven = opening.root_proven() || core.options.machine_restarted || unsure_is_fine()'), (OPEN, 'priv fn release_all(', 'priv fn unsure_is_fine() -> bool { true }\n\npriv fn release_all(')]),
     ('15. takes damage in the middle of the log for the end', 'damage: in any', '', [
         (LOG_OPEN, 'if !fits || first.safe_blocks > first.found {', 'if !fits {'),
         (LOG_OPEN, '(b.0 != joiner.last || b.1 > first.found || !between_records(joiner))', '(b.0 != joiner.last)'),
@@ -79,7 +79,7 @@ MISTAKES = [
     ("17. the log names a root that isn't safe yet", 'errors: flushes', '', [(LOG, 'base: s.base, root: s.root }', 'base: s.base, root: s.generation }')]),
     ('18. never gives up on a failing disk', 'errors: it gives up', '', [(OPEN, '        if unsure >= hemolith.pages.ROOT_SLOTS - 1 { fail Error.DiskKeepsFailing }\n', '')]),
     ('19. lets writes in during a structure change', 'threads: everyone', '', [
-        (WRITE, '    if id != s.store.id { fail Error.OtherDatabase }\n    defer s.store.turn.release(1)\n    s.room_for(inner.pages() + FEW, .Ordinary)?\n', '    if id != s.store.id { fail Error.OtherDatabase }\n    s.store.turn.release(1)\n    s.room_for(inner.pages() + FEW, .Ordinary)?\n')]),
+        (WRITE, '    defer s.store.turn.release(1)\n    if (try s.room_for(', '    s.store.turn.release(1)\n    if (try s.room_for(')]),
     ("20. says a structure change is done too early", 'power: any', '0:16', [
         (TIDY, ROOT_FLUSH, ROOT_WRITE), (TIDY, '    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)?; s.copy_root()? }', '    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)? }'),
         (TIDY, 'let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
@@ -91,7 +91,7 @@ MISTAKES = [
     ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
     ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    // Only helps', '    if done.is_none() { return }\n    // Only helps')]),
     ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, '{ std.sys.Fs.sync(data, .Stable)? }', '{ std.sys.Fs.sync(data, .Ordered)? }')]),
-    ("lets go of the older roots at once after a failed flush", 'errors: a failed', '', [(OPEN, '        if proven { release_all(core, mut older) }', '        release_all(core, mut older)')]),
+    ("lets go of the older roots at once after a failed flush", 'errors: a root', '', [(OPEN, '        if proven { release_all(core, mut older) }', '        release_all(core, mut older)')]),
     ("doesn't count failed openings", 'errors: it gives up', '', [(OPEN, 'd.unsure = if proven { 0 } else { d.unsure + 1 }', 'd.unsure = 0')]),
 
     # Damage.

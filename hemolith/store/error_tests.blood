@@ -139,6 +139,68 @@ test "errors: a failed flush, then trouble while opening, loses nothing" (seed: 
     }
 }
 
+/// A tidy-up whose root never reaches the disk, though reads still show it. Writes that came in meanwhile are safe in the log, so
+/// opening has something to make again, and needs pages for that.
+priv fn loses_a_root(mut a: App, seed: u64) needs { std.sys.Fs, Drive } fails { Wrong } {
+    let .Some(db) = come_back(mut a, small())? else { fail Wrong.Unhealthy }
+    defer db.close()
+    let s = db.open_session() catch { _ => fail Wrong.Unhealthy }
+    defer s.close()
+    let .Some(log) = s.log else { fail Wrong.Unhealthy }
+    for i in 0u64..3 { app_saves(mut a, s, seed + i, false)? }
+    s.store.turn.acquire(1)
+    let started = try start_tidy(s, log)
+    s.store.turn.release(1)
+    let .Some(t) = ok(move started)? else { fail Wrong.Unhealthy }
+    let company = try { for i in 3u64..9 { app_hands_in(mut a, s, seed + i)? }; app_waits(mut a, s, a.steps.len())? }
+    // The first flush is for the pages, and the second is for the root.
+    Drive.set_faults(Faults { flush: 2, shows_lost: true })
+    let done = try finish_tidy(s, log, move t)
+    company?
+    if done.is_ok() { fail Wrong.Unhealthy }
+}
+
+/// Opens after that, and the power goes at write or flush number `at`. Says how many there were.
+priv fn opens_on_a_lost_root(seed: u64, at: u64, mix: u64) -> (u64, Option<Wrong>) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let edges: u64 = 0
+        let wrong = try {
+            new_folder()?
+            let a = new_app()
+            if !live(mut a, small(), seed, 20)? { fail Wrong.Unhealthy }
+            loses_a_root(mut a, seed + 1)?
+            Drive.all_let_go()
+            Drive.set_faults(Faults { power: at })
+            let opened = live(mut a, small(), seed + 2, 0)?
+            edges = Drive.counts().edges
+            if opened != (at == 0) { fail Wrong.Unhealthy }
+            Drive.cut(mix)
+            if !live(mut a, small(), seed + 3, 6)? { fail Wrong.Unhealthy }
+            if !live(mut a, small(), seed + 4, 0)? { fail Wrong.Unhealthy }
+            Option<Wrong>.None
+        } catch { e => .Some(e) }
+        (edges, wrong)
+    }
+}
+
+/// The pages of the root before it are all that's left after a power cut. So nothing can go over them until there's a new one.
+test "errors: a root that only Linux remembers doesn't cost the one before it its pages" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for i in 0u64..3 {
+            let day = seed * 300 + i * 100
+            let (edges, wrong) = opens_on_a_lost_root(day, 0, 0)
+            assert wrong is .None && edges > 4
+            for at in 1u64..edges + 1 {
+                for mix in 0u64..4 {
+                    let (_, wrong) = opens_on_a_lost_root(day, at, at * 4 + mix)
+                    if wrong is .Some(w) { let _ = dbg("day $day, power $at of $edges, mix $mix: $w") }
+                    assert wrong is .None
+                }
+            }
+        }
+    }
+}
+
 /// The same flush fails each time it opens, and then the power goes at `at`. New roots go in one place after another, so if it kept
 /// trying, the next would go over the last one that's really on the disk.
 priv fn keeps_failing(n: u64, times: u64, at: u64, mix: u64) -> (bool, Option<Wrong>) needs { std.sys.Fs } {

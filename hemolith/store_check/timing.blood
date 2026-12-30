@@ -27,13 +27,16 @@ priv fn no_counts() -> Counts {
     }
 }
 
+/// Whether there's time left, and rows left to change if there's a number of those.
+priv fn carries_on(w: Wanted, until: u64, c: Counts) -> bool needs { std.sys.Clock } { std.sys.Clock.now() < until && (w.changes == 0 || c.rows.load(.Relaxed) < w.changes) }
+
 /// Saves until the time is up, or until everyone together has changed `changes` rows if that's not 0. An order changes 5 rows and adds 6, and anything else changes `each` rows anywhere.
 priv fn save_until(db: hemolith.store.Store, w: Wanted, who: u64, order: bool, until: u64, c: Counts) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.store.Error } {
     let s = db.open_session()?
     defer s.close()
     let x = who * 7919 + 3
     let mine: u64 = 0
-    while std.sys.Clock.now() < until && (w.changes == 0 || c.rows.load(.Relaxed) < w.changes) {
+    while carries_on(w, until, c) {
         let changes = if order { 5 } else { w.each }
         let rows = [{ x = stir(x + i); (x % w.rows, x) } for i in 0u64..changes]
         // New rows go at the end of each caller's own range, as they do for things like order lines.
@@ -85,16 +88,16 @@ priv fn everyone(db: hemolith.store.Store, w: Wanted, order: bool, c: Counts) ne
     let until = std.sys.Clock.now() + w.millis * 1_000_000
     let people = w.callers + w.readers
     let went = std.tasks.for_n_bounded(people + 1, people + 1) { who =>
-        let went: Option<()> = if who < w.callers { try save_until(db, w, who, order, until, c) } else if who < people { try read_until(db, w, who, until, c) } else if w.upkeep == 1 { try look_after(db, until) } else { .Some(()) }
+        let went: Option<()> = if who < w.callers { try save_until(db, w, who, order, until, c) } else if who < people { try read_until(db, w, who, until, c) } else if w.upkeep == 1 { try look_after(db, w, until, c) } else { .Some(()) }
         went.is_some()
     }
     for fine in went { if !fine { let _ = c.failed.fetch_add(1, .Relaxed) } }
 }
 
-priv fn look_after(db: hemolith.store.Store, until: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { hemolith.store.Error } {
+priv fn look_after(db: hemolith.store.Store, w: Wanted, until: u64, c: Counts) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { hemolith.store.Error } {
     let s = db.open_session()?
     defer s.close()
-    while std.sys.Clock.now() < until { s.upkeep()?; std.tasks.sleep(std.time.millis(20)) ?? {} }
+    while carries_on(w, until, c) { s.upkeep()?; std.tasks.sleep(std.time.millis(20)) ?? {} }
 }
 
 /// Prints how many writes and rows there were, how long it took, the time spent making changes, the slowest write, how many pages went
