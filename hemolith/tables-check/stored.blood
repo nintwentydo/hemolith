@@ -35,6 +35,7 @@ priv fn at_database(mut lines: std.io.StdinLineReader, folder: str, make: bool, 
                 if turn % 3 == 0 { at_moment(db, mut two, mut lines) } else { at_moment(db, mut one, mut lines) }
             },
             .Tidy => send(tidy(one)),
+            .Check => send(check_files(one)),
             .Clock { ms } => { SetClock.set(ms); send(.Fine) },
             _ => send(refused("not_here", "no moment is open")),
         }
@@ -46,6 +47,17 @@ priv fn at_database(mut lines: std.io.StdinLineReader, folder: str, make: bool, 
 priv fn tidy(s: hemolith.tables.Session) -> Answer needs { std.sys.Fs } {
     s.tidy() catch { e => return refused(e.code(), "$e") }
     .Fine
+}
+
+/// The layer's own full check of everything at a moment.
+priv fn check_tables(m: hemolith.tables.Moment) -> Answer needs { std.sys.Fs } {
+    let found = hemolith.tables.check(m, 20) catch { e => return refused(e.code(), "$e") }
+    .Problems { all: ["$p" for p in found] }
+}
+
+priv fn check_files(s: hemolith.tables.Session) -> Answer needs { std.sys.Fs } {
+    let found = s.check_files() catch { e => return refused(e.code(), "$e") }
+    .Problems { all: ["$p" for p in found] }
 }
 
 /// Answers lines at one moment, until it ends. A moment that starts inside another has a session of its own, so two requests can
@@ -66,7 +78,7 @@ priv fn at_moment(db: hemolith.tables.Database, mut s: hemolith.tables.Session, 
                     at_moment(db, mut other, mut lines)
                 },
                 .Clock { ms } => { SetClock.set(ms); send(.Fine) },
-                .Check => send(.Problems { all: [] }),
+                .Check => send(check_tables(m)),
                 _ => send(answer_call(ask, mut c)),
             }
         }
