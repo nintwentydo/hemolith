@@ -289,6 +289,14 @@ MISTAKES = [
      "let until = std.sys.Clock.now() + settings.stop_time_ms * MS", "let until = std.sys.Clock.now()", attack("stopping lets a request finish")),
     ("stopping never ends a long request", S + "server.blood",
      "        shared.phase.store(STOPPING, .Release)\n", "", attack("stopping ends a long request")),
+
+    # What the client is told
+    ("a byte that no character has counts as cut short", W + "scan.blood",
+     "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
+    ("two bytes that no character has count as cut short", W + "scan.blood",
+     "return if second >= least && second <= most { back } else { 0 }", "return back", BLOOD_WIRE),
+    ("a type can have two names", W + "types.blood",
+     "        if at - first == 2 && s[first] == '0' { return .None }\n", "", BLOOD_WIRE),
 ]
 
 

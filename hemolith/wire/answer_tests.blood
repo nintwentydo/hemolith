@@ -315,7 +315,7 @@ test "types read back from their names" {
         let .Some(t) = ColumnType.from_name(name) else { std.test.fail_msg(name); return }
         assert t.name() == name
     }
-    for name in ["", "Text", "decimal(29)", "decimal(99)", "decimal(100)", "decimal()", "decimal(2", "decimal(-1)", "list", "list()", "list(int", "list(int,text)", "list(int, )", "int ", "text)", "row", "list(int))",
+    for name in ["", "Text", "decimal(29)", "decimal(02)", "decimal(00)", "decimal(99)", "decimal(100)", "decimal()", "decimal(2", "decimal(-1)", "list", "list()", "list(int", "list(int,text)", "list(int, )", "int ", "text)", "row", "list(int))",
         "_", "_id", "id_", "table_and_", "table_and_ids", "_table_and_id", "table_and_id_", "table and id", "Table_and_id", "tableandid", "list(table_and_)", "list(_)"] {
         if ColumnType.from_name(name).is_some() { std.test.fail_msg(name) }
     }

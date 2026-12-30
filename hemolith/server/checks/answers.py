@@ -207,6 +207,24 @@ def other_types(server):
     expect(changed == {"changed": 7, "complete": True}, f"got {changed}")
 
 
+def broken_text(server):
+    """A character that's cut short means that there's more to come. Bytes that no character has don't. Python's own
+    decoder says which is which."""
+    c = server.client()
+    ends = [bytes([a]) for a in range(0x80, 0x100)]
+    ends += [bytes([a, b]) for a in (0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5) for b in (0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0)]
+    ends += [bytes([a, b, z]) for a in (0xE0, 0xED, 0xF0, 0xF1, 0xF4, 0xF8) for b in (0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF) for z in (0x7F, 0x80, 0xBF, 0xC0)]
+    for end in ends:
+        try:
+            end.decode()
+            continue
+        except UnicodeDecodeError as e:
+            want = "bad_json" if e.reason == "unexpected end of data" else "bad_utf8"
+        status, body = c.send(b'{"database":"shop","query":"' + end)
+        code = json.loads(body)["error"]["code"]
+        expect((status, code) == (400, want), f"text that ends in {end.hex(' ')} is {status} {code}, not {want}")
+
+
 def order(i):
     """What row `i` of the made-up orders has to be."""
     odd = i * 2_654_435_761 % 2_147_483_647
@@ -526,7 +544,7 @@ def bad_write_ids(server):
 
 
 CHECKS = [
-    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
+    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
     (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
