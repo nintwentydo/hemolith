@@ -146,7 +146,7 @@ pub fn Client.read_each(c: Client, ask: Ask, each: |Row| -> Next) -> Last
         .Err(e) => {
             if given > 0 {
                 e.rows_before = given
-                e.message = "${e.message} The $given rows that came before this count for nothing."
+                e.message = "${e.message} Some rows came before this, and they count for nothing."
             }
             fail e
         },
