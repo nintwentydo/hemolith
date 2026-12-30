@@ -254,7 +254,7 @@ class Bench:
         name = self.container(db)
         if capture(["docker", "ps", "-aq", "--filter", f"name=^{name}$"]).strip():
             run(["docker", "stop", name], stdout=subprocess.DEVNULL, check=False)
-            run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, check=False)
+            remove_containers(name)
 
     @contextlib.contextmanager
     def server(self, db, data, cores, extra=(), memory=MEMORY):
@@ -471,10 +471,19 @@ class Bench:
         changed = self.changed("load", db)
         if changed != []:
             raise SystemExit(f"load {db['name']} first" + (f", because this changed: {', '.join(changed)}" if changed else ""))
+        self.clear_leftovers(os.path.join(self.home, db["name"]))
         target = os.path.join(self.home, db["name"], purpose)
         self.copy(self.base(db), target, db.get("log_dirs") or [], full)
         self.evict(target)
         return target
+
+    def clear_leftovers(self, folder):
+        """Delete copies left by runs that were killed. A copy's name has its run's process number in it."""
+        for name in os.listdir(folder):
+            m = re.fullmatch(r"(?:check|safety|timing|out)-([0-9]+)(?:-[0-9]+)?", name)
+            if m and not os.path.exists(f"/proc/{m[1]}"):
+                with contextlib.suppress(FileNotFoundError):  # another run may be clearing the same one
+                    self.remove(os.path.join(folder, name))
 
     # ------------------------------------------------------------ is saving really on?
 
@@ -844,7 +853,12 @@ def clean_up():
     """Leave no container of ours behind, however this ends."""
     left = capture(["docker", "ps", "-aq", "--filter", f"label=baselines.run={os.getpid()}"], check=False).split()
     if left:
-        run(["docker", "rm", "-f", *left], stdout=subprocess.DEVNULL, check=False)
+        remove_containers(*left)
+
+
+def remove_containers(*names):
+    """Their volumes go too. Some images ask for one that we never use, and it would be left behind, empty."""
+    run(["docker", "rm", "-f", "-v", *names], stdout=subprocess.DEVNULL, check=False)
 
 
 class Run:
@@ -1142,7 +1156,7 @@ def verdict(m, balance):
     if spread(m) > 0.2:
         notes.append(f"unsteady ({100 * spread(m):.0f}% spread)")
     settled = m.get("settling") or []
-    if m.get("clients") == 8 and settled and statistics.median(r["per_second"] for r in m["repeats"]) < settled[-1]["per_second"] / 2:
+    if m.get("clients") == 32 and settled and statistics.median(r["per_second"] for r in m["repeats"]) < settled[-1]["per_second"] / 2:
         notes.append(f"under half the {rate(settled[-1]['per_second'])} a second it had settled at")
     if still_climbing(settled):
         notes.append("still speeding up when timing began, so it's too slow here")

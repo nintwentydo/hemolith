@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import threading
@@ -237,8 +238,10 @@ class Runner(unittest.TestCase):
 
     def test_notices_when_a_workload_lost_what_it_had_warmed_up(self):
         settled = self.settling((900, 9, 0), (1000, 8, 0), (1000, 8, 0), (1000, 8, 0), (1000, 8, 0))
-        self.assertIn("under half the 1,000 a second", bench.verdict(measurement([100, 100], clients=8, settling=settled), None))
-        self.assertEqual(bench.verdict(measurement([900, 900], clients=8, settling=settled), None), "")
+        self.assertIn("under half the 1,000 a second", bench.verdict(measurement([100, 100], clients=32, settling=settled), None))
+        self.assertEqual(bench.verdict(measurement([900, 900], clients=32, settling=settled), None), "")
+        # It settles with 32 clients, so fewer clients being slower says nothing.
+        self.assertEqual(bench.verdict(measurement([100, 100], clients=8, settling=settled), None), "")
 
     def test_notices_a_server_that_was_still_warming_up(self):
         def notes(*stretches):
@@ -356,6 +359,18 @@ class Runner(unittest.TestCase):
 
             bench.at_once([lambda e=e: settle(e) for e in (True, True, False, False)])
             self.assertEqual((len(most), max(most), max(embedded)), (4, 2, 1))
+
+    def test_clears_what_a_killed_run_left_and_nothing_else(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        with tempfile.TemporaryDirectory() as d:
+            b = self.bench(d)
+            home = os.path.join(b.home, "sqlite")
+            keep = {"loaded", "answers", f"timing-{os.getpid()}-1", f"check-{os.getpid()}"}
+            for name in keep | {f"timing-{gone.pid}-2", f"check-{gone.pid}", f"out-{gone.pid}-0", f"safety-{gone.pid}"}:
+                os.makedirs(os.path.join(home, name))
+            b.clear_leftovers(home)
+            self.assertEqual(set(os.listdir(home)), keep)
 
     def test_core_list(self):
         self.assertEqual(bench.core_list("24-27"), [24, 25, 26, 27])

@@ -301,3 +301,16 @@ func TestPlantingNeedsSomethingToBreak(t *testing.T) {
 		t.Error("a mistake that changes nothing went unnoticed")
 	}
 }
+
+func TestHemolithIsOnlyAPlaceholder(t *testing.T) {
+	if _, there := adapters["hemolith"]; there {
+		t.Skip("Hemolith is registered now, so this test has done its job. Delete it.")
+	}
+	ctx := context.Background()
+	if _, err := (hemolithDB{}).Client(ctx); err != errNotBuilt {
+		t.Error(err)
+	}
+	if _, found, err := (hemolithClient{}).OrderByID(ctx, 1); found || err != errNotBuilt {
+		t.Error(found, err)
+	}
+}
