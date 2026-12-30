@@ -24,10 +24,12 @@ test "odd: what isn't there can't be opened" {
 
 test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u64) {
     provide { std.sys.MemFs } {
+        let finished: u64 = 0
         for at in 1u64..40 {
             provide { std.sys.MemFs, DriveState, DiskFs } {
                 Drive.set_faults(Faults { power: at })
                 let made = (try create("/db", small())).is_ok()
+                if made { finished += 1 }
                 if seed % 2 == 0 { Drive.cut(seed * 40 + at) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
                 let opened = try open<Error>("/db", small(), again)
                 match move opened {
@@ -36,6 +38,8 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
                 }
             }
         }
+        // Some of those cuts came while it was being made, and some came after.
+        assert finished > 0 && finished < 39
     }
 }
 
@@ -136,3 +140,26 @@ test "odd: a refused key or value doesn't end the write" {
         assert value_of(s, 1, "\t")? == .Some("\u{1}")
     }
 }
+
+test "odd: a cache bigger than the memory there is gets refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup")?
+        std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemFree:  1 kB\nMemTotal:       9000 kB\nBuffers: 5 kB\n"))?
+        provide { DriveState, DiskFs } {
+            create("/db", small())?
+            // The computer has 9,216,000 bytes, and `small` uses 8,388,608 of them.
+            open<Error>("/db", small(), again)?.close()
+            let r = try open<Error>("/db", Options { cache_bytes: 9_216_001, ..small() }, again)
+            assert refused(move r) == .Some(.NotEnoughMemory { most: 9_216_000 })
+            // A container's limit is lower, or is "max" when there isn't one.
+            std.sys.Fs.write("/sys/fs/cgroup/memory.max", std.bytes.of_str("max\n"))?
+            open<Error>("/db", small(), again)?.close()
+            std.sys.Fs.write("/sys/fs/cgroup/memory.max", std.bytes.of_str("8000000\n"))?
+            let r = try open<Error>("/db", small(), again)
+            assert refused(move r) == .Some(.NotEnoughMemory { most: 8_000_000 })
+        }
+    }
+}
+
+priv fn refused(move r: Result<Store, Error>) -> Option<Error> needs { std.sys.Fs } { match move r { .Ok(db) => { db.close(); .None }, .Err(e) => .Some(e) } }

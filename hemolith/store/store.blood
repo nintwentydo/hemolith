@@ -4,7 +4,7 @@
 namespace hemolith.store
 
 pub struct Options {
-    /// Memory for busy pages. It never uses more than this for them.
+    /// Memory for busy pages. It never uses more than this for them. Each session takes about 80 KB of it to read with.
     pub cache_bytes: u64 = 67_108_864,
     /// The most sessions that can be open at once.
     pub sessions: u64 = 64,
@@ -14,7 +14,7 @@ pub struct Options {
     pub step: u64 = 16_777_216,
     /// How much of the data file only a write that frees space can use. Tidy-ups need it too.
     pub kept_back: u64 = 4_194_304,
-    /// A tidy-up is due once this much is in the log.
+    /// A tidy-up is due once this much is in the log. See `Session.upkeep` for who does it.
     pub log_limit: u64 = 67_108_864,
     pub log: hemolith.log.Options = hemolith.log.Options {},
     /// Only for someone who has looked into `Error.DiskKeepsFailing`, and has restarted the machine since. It says that what we
@@ -46,6 +46,8 @@ pub enum Error {
     OtherDatabase,
     /// `NO_TIME` was given as the time of a write.
     NotATime,
+    /// `cache_bytes` is more memory than there is. Without this, Linux would stop the program.
+    NotEnoughMemory { most: u64 },
     /// A page couldn't be used, or a key or value was refused.
     Page { error: hemolith.pages.Error },
     Log { error: hemolith.log.Error },
@@ -68,6 +70,7 @@ pub fn Error.code(e: Error) -> str {
         .TooManySessions => "too_many_sessions",
         .OtherDatabase => "other_database",
         .NotATime => "not_a_time",
+        .NotEnoughMemory { .. } => "not_enough_memory",
         .Page { error } => error.code(),
         .Log { error } => error.code(),
         .Cache { error } => error.code(),
@@ -89,6 +92,7 @@ impl Show for Error {
             .TooManySessions => s.push("too many things are using this database at once"),
             .OtherDatabase => s.push("this write belongs to another database"),
             .NotATime => s.push("a write can't have the lowest possible time"),
+            .NotEnoughMemory { most } => s.push("the cache is set to more than the $most bytes of memory there are"),
             .Page { error } => s.push("$error"),
             .Log { error } => s.push("the log: $error"),
             .Cache { error } => s.push("$error"),
@@ -137,6 +141,9 @@ struct Desk {
     saved: Saved,
     /// How many roots before the next can't be shown to have reached the disk. See `open`.
     unsure: u64,
+    /// How long the newest root says the log's files are, and which of them is in use.
+    log_sizes: (u64, u64),
+    log_file: u64,
     /// For `Stats`.
     tidied: u64,
     written: u64,
@@ -150,21 +157,24 @@ struct Readers { number: u64, count: u64 }
 struct Shown {
     state: State,
     stopped: bool,
+    /// Whether anyone has called `Session.upkeep`.
+    looked_after: bool,
     readers: Vec<Readers>,
     /// States that nobody reads any more. Writers let go of them when they next publish.
     gone: Vec<u64>,
 }
 
 /// An open database. Many threads can share it, each with a session of its own.
-pub linear struct Store { priv core: Core, priv log: hemolith.log.Log }
+pub struct Store { priv core: Core, priv log: hemolith.log.Log }
 
 /// Everything but the log, which isn't there yet while a database is being opened.
 ///
 /// Locks are always taken in this order: `turn`, `file_turn`, `growing`, `desk`, `shown`.
-linear struct Core {
+struct Core {
     /// No two open databases in one program share this. It's in every write.
     priv id: u64,
     priv options: Options,
+    priv folder: str,
     priv lock: std.os.Fd,
     priv data: std.os.Fd,
     priv cache: hemolith.cache.Cache<hemolith.cache.NoSteps>,

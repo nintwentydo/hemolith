@@ -54,73 +54,55 @@ priv fn load(s: hemolith.store.Session, count: u64) needs { std.sys.Fs } fails {
     w.finish_without_log(s)?
 }
 
-priv fn ms(from: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - from).to_f64() / 1_000_000.0 }
-
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line
 ") ?? {} }
 
-/// How much a tidy-up writes after different numbers of rows change all over the place.
-priv fn scatter(s: hemolith.store.Session, db: hemolith.store.Store, rows: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemolith.store.Error } {
-    let x: u64 = 7
-    for (writes, each) in [(100u64, 1u64), (1000, 1), (1000, 10), (1000, 100), (4000, 100)] {
-        let before = db.stats()
-        let from = std.sys.Clock.now()
-        for w in 0u64..writes {
-            let some = [{ x = stir(x + i + w); (x % rows, w + 1) } for i in 0u64..each]
-            save_rows(s, some.view_of())?
+/// `name=number` arguments, for whichever timings want them. Memory and the log's limit are in megabytes.
+@derive(Copy)
+priv struct Wanted { rows: u64 = 100_000, callers: u64 = 1, millis: u64 = 1000, each: u64 = 1, cache: u64 = 64, log: u64 = 64, readers: u64 = 0, upkeep: u64 = 1 }
+
+priv fn wanted(args: Vec<str>) -> Wanted fails { Broken } {
+    let w = Wanted {}
+    for i in 2u64..args.len() {
+        let parts = args[i].split("=")
+        let pair = [part.clone() for part in parts]
+        if pair.len() != 2 { fail Broken.BadCommand }
+        let n = std.num.parse_u64(pair[1]) ?? { fail Broken.BadCommand }
+        match pair[0] {
+            "rows" => w.rows = n, "callers" => w.callers = n, "millis" => w.millis = n, "each" => w.each = n,
+            "cache" => w.cache = n, "log" => w.log = n, "readers" => w.readers = n, "upkeep" => w.upkeep = n,
+            _ => fail Broken.BadCommand,
         }
-        let saving = ms(from)
-        let middle = db.stats()
-        let then = std.sys.Clock.now()
-        s.tidy()?
-        let after = db.stats()
-        say("${writes * each} rows in $writes writes: ${saving} ms, log ${middle.log_bytes / 1024} KB, waiting ${middle.unwritten} pages, written before the tidy-up ${middle.written - before.written}, by it ${after.written - middle.written} in ${ms(then)} ms; file ${after.pages} pages, free ${after.free}")
     }
+    w
 }
 
-/// How many rows a second this many callers save, one row to a write.
-priv fn save(db: hemolith.store.Store, rows: u64, callers: u64, millis: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
-    let counts = std.sync.Atomic.new<u64>(0)
-    let from = std.sys.Clock.now()
-    let went = std.tasks.for_n_bounded(callers, callers) { who => let went: Option<()> = try save_for(db, rows, who, millis, counts); went.is_some() }
-    if went.any({ ok => !ok }) { say("a caller failed") }
-    let took = ms(from)
-    let n = counts.load(.Relaxed)
-    say("$callers callers: $n rows in $took ms, ${n.to_f64() * 1000.0 / took} a second; ${db.stats()}")
-}
-
-priv fn save_for(db: hemolith.store.Store, rows: u64, who: u64, millis: u64, counts: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.store.Error } {
-    let s = db.open_session()?
-    defer s.close()
-    let from = std.sys.Clock.now()
-    let x = who * 7919 + 3
-    while ms(from) < millis.to_f64() {
-        x = stir(x)
-        save_rows(s, [(x % rows, x)])?
-        let _ = counts.fetch_add(1, .Relaxed)
-    }
-}
-
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.store.Error, hemolith.pages.Error, Broken } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, hemolith.store.Error, Broken } {
     let args = std.os.args()
-    if args.len() < 2 { std.sys.Stdio.eprintln("usage: store_check create|scatter|save FOLDER [NUMBER...]"); return 2 }
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: store_check create|cramped|run|show|load|save|order|read|long|fill|open|idle|check FOLDER [name=number...]"); return 2 }
     let folder = args[1].clone()
-    let numbers = Vec.filled<u64>(4, 0)
-    for i in 2u64..std.num.min(args.len(), 6) { numbers[i - 2] = std.num.parse_u64(args[i])? }
-    let options = hemolith.store.Options {}
-    if args[0] == "create" { hemolith.store.create(folder, options)?; return 0 }
+    let w = wanted(args)?
+    match args[0] {
+        "create" => { hemolith.store.create(folder, options_for(w))?; return 0 },
+        "cramped" => { hemolith.store.create(folder, cramped(1))?; return 0 },
+        "run" => { provide { std.tasks.PoolTasks } { run(folder, w.callers)? }; return 1 },
+        "show" => { show(folder)?; return 0 },
+        _ => {},
+    }
     let from = std.sys.Clock.now()
-    let db = hemolith.store.open<hemolith.store.Error>(folder, options, again)?
+    let db = hemolith.store.open<hemolith.store.Error>(folder, options_for(w), again)?
     defer db.close()
-    say("opened in ${ms(from)} ms: ${db.stats()}")
-    let s = db.open_session()?
-    defer s.close()
+    let opening = micros(from)
     provide { std.tasks.PoolTasks } {
         match args[0] {
-            "load" => { let then = std.sys.Clock.now(); load(s, numbers[0])?; say("loaded in ${ms(then)} ms: ${db.stats()}") },
-            "scatter" => scatter(s, db, numbers[0])?,
-            "save" => save(db, numbers[0], numbers[1], numbers[2]),
-            "check" => { let then = std.sys.Clock.now(); let p = s.check()?; say("${p.len()} problems in ${ms(then)} ms") },
+            "open" => say("$opening"),
+            "load" => time_load(db, w)?,
+            "save" | "order" => time_saves(db, w, args[0] == "order")?,
+            "read" => time_reads(db, w)?,
+            "long" => time_long_read(db, w)?,
+            "fill" => fill(db, w)?,
+            "idle" => time_idle(db)?,
+            "check" => time_check(db)?,
             _ => fail Broken.BadCommand,
         }
     }

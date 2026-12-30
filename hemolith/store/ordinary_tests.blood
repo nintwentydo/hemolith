@@ -9,10 +9,13 @@ priv fn small() -> Options {
     }
 }
 
-/// `small`, with so little memory that new pages have to go to the file early.
-priv fn tight() -> Options { Options { cache_bytes: 1_048_576, ..small() } }
+/// `small`, with so little memory that new pages have to go to the file early. Each session takes 80 KB of it, which leaves room for
+/// about 50 pages.
+priv fn tight() -> Options { Options { cache_bytes: 1_500_000, sessions: 12, ..small() } }
 
-/// The record that tests save: the tree, then the key, then the value. An empty value means that the key goes.
+/// The record that tests save: the tree, then the key, then the value. An empty value means that the key goes. With `MANY` added to
+/// the tree, the key is a list of keys with commas between them, and all of those go.
+priv const MANY: u64 = 1000
 priv fn change(tree: u64, key: str, value: str) -> Vec<u8> {
     let b: Vec<u8> = []
     b.push_u64_le(tree)
@@ -25,6 +28,10 @@ priv fn change(tree: u64, key: str, value: str) -> Vec<u8> {
 priv fn make(mut w: Write, s: Session, record: [u8]) needs { std.sys.Fs } fails { Error } {
     let tree = std.bytes.load_u64_le(record, 0)
     let n = std.bytes.load_u64_le(record, 8)
+    if tree >= MANY {
+        for key in str.from_utf8_lossy(record[16..16 + n].to_vec()).split(",") { let _ = w.delete(s, tree - MANY, std.bytes.of_str(key).view_of())? }
+        return
+    }
     if record.len == 16 + n { let _ = w.delete(s, tree, record[16..16 + n])? } else { w.put(s, tree, record[16..16 + n], record[16 + n..record.len])? }
 }
 
@@ -156,5 +163,24 @@ test "ordinary: parts, lists of trees and values added to the end agree in a sna
         }
         w.give_up(s, ()).wait(s)?
         assert went.is_ok() && more == .Ok(true) && seen == ["b", "bb"] && added == .Ok(true) && out == [7, 97, 97, 1] && long == .Ok(30_000)
+    }
+}
+
+test "ordinary: looking after a quiet database writes one note, and then nothing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..3 {
+            save(s, 1, "k", "$i")?
+            Drive.set_faults(Faults {})
+            s.upkeep()?
+            assert Drive.counts().writes == 1
+            for _ in 0u64..50 { s.upkeep()? }
+            let c = Drive.counts()
+            assert c.writes == 1 && c.flushes == 0 && c.reads == 0
+        }
     }
 }
