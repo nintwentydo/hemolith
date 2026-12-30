@@ -338,3 +338,15 @@ def big_rows():
     events += request(put("r1", "A", t="x" * 3000, u="y" * 9000), put("r2", "A", t="é" * 40_000, r=to("r1", "A")), put("r3", "A", u="z" * 700_000, r=to("r2", "A")))
     events += request(change("r3", u="z" * 700_001), change("r2", t="short")) + [["reopen"]] + request(delete("r2")) + request(change("r1", t=None, u=None))
     return events + [["reopen"]] + request(delete("r1", "r3")) + [["tidy"]]
+
+
+@story("a cascade that meets a restrict", needs="files")
+def a_delete_rule_that_changes_after_the_delete():
+    """Rows that were in the way when the delete ran are still in the way, whatever the rule says by the end of the request."""
+    rule = lambda what: ["restructure", {"changes": [{"SetOnDelete": {"table": "Low", "field": "mid", "rule": what}}]}]
+    events = restructure(table("Top", field("n", "int")), table("Mid", ref("top", "Top", delete="cascade")), table("Low", ref("mid", "Mid")))
+    events += request(put("t", "Top", n="1"), put("m", "Mid", top=to("t", "Top")), put("w", "Low", mid=to("m", "Mid")))
+    events += request(delete("t")) + request(delete("t"), rule("cascade")) + request(delete("t"), rule("set null"))
+    # Moving the reference away first is fine. So is changing the rule first.
+    events += request(delete("t"), rule("cascade"), change("w", mid=None), end="undo") + request(rule("set null"), delete("t"))
+    return events + [["kill"]]

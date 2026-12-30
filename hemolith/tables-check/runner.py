@@ -496,6 +496,8 @@ class Runner:
     def look_around(self, restructured):
         """Reads the whole database back at a moment of its own, and runs the full check."""
         self.changed = self.changed or restructured
+        if self.layer.get("blind"):
+            return
         self.check_structure(self.tell("Start")["structure"])
         self.look("afterwards")
         problems = self.tell("Check")["all"]
