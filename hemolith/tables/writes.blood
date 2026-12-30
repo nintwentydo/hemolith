@@ -306,8 +306,8 @@ fn update_row(m: Here, plan: Plan, mut d: Desk, table: u32, number: u64, row: [u
 }
 
 /// It finds every row that has to go before it touches one, so a delete that reaches too far stops early and never holds more than
-/// `most` rows in memory.
-fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+/// `most` rows in memory. Gives how many went.
+fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let t = table_for(plan, table)?
     let doomed: std.SecureMap<RowKey, ()> = std.SecureMap.with_key(d.work.key)
     for number in numbers {
@@ -343,6 +343,7 @@ fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], mos
         remove_row(m, plan, mut d, row)?
     }
     clear_references(m, plan, mut d, doomed, most, cutoff, mut cleared)?
+    doomed.len()
 }
 
 priv fn has_rule(plan: Plan, i: u64, rule: hemolith.schema.OnDelete) -> bool { if plan.indexes[i].job is .Points(points) { points.on_delete == rule } else { false } }

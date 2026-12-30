@@ -39,12 +39,14 @@ fn rows_with_key(m: Here, plan: Plan, mut d: Desk, i: u64) -> (u64, u64) needs {
     let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
     let first: u64 = 0
     let second: u64 = 0
+    let is_bad = false
     d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, 2) { key, _value =>
-        let number = last_number(key) ?? 0
+        let .Some(number) = last_number(key) else { is_bad = true; return false }
         if first == 0 { first = number; return true }
         second = number
         false
     } catch { e => fail .Failed(e) }
+    if is_bad { fail .Failed(fault("damaged_entry", plan.indexes[i].tree)) }
     (first, second)
 }
 

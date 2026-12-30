@@ -44,7 +44,7 @@ test "ordinary: rows are there after opening again" {
             assert whole_range(t.indexes[0].number, everything(), false)? == [1u64, 3, 2]
             assert whole_range(t.indexes[0].number, everything(), true)? == [2u64, 3, 1]
             for i in 0..ids.len() { assert hemolith.run.Rows.number_of(person, ids[i])? == .Some(i + 1) }
-            assert hemolith.run.Rows.highest(person) == .Some(3)
+            assert hemolith.run.Rows.highest(person)? == .Some(3)
         }
     }
 }
