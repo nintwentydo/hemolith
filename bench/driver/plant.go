@@ -114,8 +114,8 @@ func (c *plantedClient) now(name string, every int64) bool {
 }
 
 func (c *plantedClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
-	if c.p.name == "slow-start" { // extra work that halves every six seconds, as a server that's still warming up might do
-		for range int(40 * math.Exp2(-time.Since(c.p.start).Seconds()/6)) {
+	if c.p.name == "slow-start" { // extra work that halves every 20 seconds, as a server that's still warming up might do
+		for range int(40 * math.Exp2(-time.Since(c.p.start).Seconds()/20)) {
 			if _, _, err := c.Client.OrderByID(ctx, id); err != nil {
 				return Order{}, false, err
 			}

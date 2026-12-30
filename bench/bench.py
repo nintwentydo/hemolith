@@ -732,7 +732,7 @@ class Bench:
                 ("a status change reported but never sent", "lost-update", "update_order", "orders on hold")):
             _, b = timed(workload, plant)
             note(mistake, after, not b["ok"] and shows in b["off_by"], b["off_by"])
-        self.settle_most = 24
+        self.settle_most = 90  # a stretch can take 20 s on busy cores, and it takes more than three to see a trend
         r, _ = timed("order_by_id", "slow-start")
         self.settle_most = 6
         note("a server timed before it was warm", "speeds while settling", "still speeding up" in r[0]["notes"], r[0]["notes"])
