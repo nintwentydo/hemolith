@@ -2,7 +2,7 @@
 # Nothing here runs during a measurement except the SQLite library, which is
 # linked into the driver.
 FROM golang:alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
-RUN apk add --no-cache gcc musl-dev strace
+RUN apk add --no-cache gcc musl-dev strace mimalloc2-dev
 # The SHA-256 was taken from a file that matched the SHA3-256 on sqlite.org's download page.
 RUN mkdir /sqlite && cd /sqlite \
  && wget -q https://sqlite.org/2026/sqlite-amalgamation-3550000.zip \

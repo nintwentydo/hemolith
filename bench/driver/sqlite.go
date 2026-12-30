@@ -6,10 +6,26 @@ package main
 
 /*
 #cgo CFLAGS: -I/sqlite -O2 -march=x86-64-v3
-#cgo LDFLAGS: -L/sqlite -lsqlite3 -static
+#cgo LDFLAGS: -L/sqlite -lsqlite3 -lmimalloc -static
 #include <sqlite3.h>
+#include <mimalloc.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The C library here is musl, whose memory allocator makes threads wait for each other. With it, eight clients sorting
+// were no faster than one. Linking mimalloc replaces that allocator for all the C code. This gives it to SQLite by name
+// as well, so the build fails if it ever goes missing.
+static void *bench_malloc(int n) { return mi_malloc(n); }
+static void bench_free(void *p) { mi_free(p); }
+static void *bench_realloc(void *p, int n) { return mi_realloc(p, n); }
+static int bench_size(void *p) { return (int)mi_usable_size(p); }
+static int bench_round(int n) { return (int)mi_good_size(n); }
+static int bench_init(void *x) { return SQLITE_OK; }
+static void bench_shutdown(void *x) {}
+static int use_mimalloc(void) {
+	static sqlite3_mem_methods m = { bench_malloc, bench_free, bench_realloc, bench_size, bench_round, bench_init, bench_shutdown, 0 };
+	return sqlite3_config(SQLITE_CONFIG_MALLOC, &m);
+}
 
 typedef struct { unsigned char *p; size_t n, cap; long long rows; } rowbuf;
 
@@ -85,6 +101,9 @@ func init() {
 		q, err := readQueries(filepath.Join(c.Settings, "sqlite", "queries.sql"), "-- name: ")
 		if err != nil {
 			return nil, err
+		}
+		if rc := C.use_mimalloc(); rc != 0 {
+			return nil, fmt.Errorf("choosing a memory allocator: code %d", int(rc))
 		}
 		pragmas, err := os.ReadFile(filepath.Join(c.Settings, "sqlite", "connection.sql"))
 		if err != nil {

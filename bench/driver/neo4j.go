@@ -133,6 +133,9 @@ func (d *neoDB) sumLinks(ctx context.Context, label, link, sums string) ([]int64
 	if err != nil {
 		return nil, err
 	}
+	if rows[0].Values[0] == nil { // no nodes left, such as after deleting every order
+		return make([]int64, 1+strings.Count(sums, "sum(")), nil
+	}
 	low, high := rows[0].Values[0].(int64), rows[0].Values[1].(int64)
 	const parts, workers = 64, 4
 	step := (high-low)/parts + 1

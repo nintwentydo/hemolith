@@ -80,7 +80,7 @@ The winner of each is in bold. Times are for the whole set of questions, and the
 | Neo4j | `friends_of_friends`, 2,000 questions | **A `CALL` subquery 2.9 s**, no labels 3.3 s, the plain pattern 4.2 s, `NOT EXISTS` 6.6 s |
 | Neo4j | `reachable_3` | The versions we tried were too close to separate |
 | SQLite | `reachable_3`, 400 questions | **Many small queries 3.1 s**. One big query for each question hadn't finished after 50 s |
-| SQLite | Memory allocator | **The C library's own** beat mimalloc in one short run of three workloads |
+| SQLite | Memory allocator, 8 clients | `products_by_category`: the C library's own 199 a second, **mimalloc 652**. `order_by_id`, `customer_orders` and `reachable_3` came out the same with either |
 
 Not compared yet:
 
