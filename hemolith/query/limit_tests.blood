@@ -184,7 +184,7 @@ test "limits: numbers" {
     assert column("${times("1", MAX_FLOAT_BYTES - 2)}e1") == "ok"
     assert column("${times("1", MAX_FLOAT_BYTES - 1)}e1") == "bad_number"
     assert verdict("create table T (a decimal($MAX_DECIMAL_PLACES))") == "ok"
-    assert verdict("create table T (a decimal(${MAX_DECIMAL_PLACES + 1}))") == "unknown_type"
+    assert verdict("create table T (a decimal(${MAX_DECIMAL_PLACES + 1}))") == "bad_decimal_places"
 }
 
 test "limits: moments" {

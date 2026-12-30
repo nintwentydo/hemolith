@@ -1,7 +1,8 @@
 /// Why a request was refused.
 namespace hemolith.run
 
-/// Nothing was changed, and there's no part of an answer. The code never changes, and the message can.
+/// There's no part of an answer, and nothing was changed unless `maybe_done` says so. The code never
+/// changes, and the message can.
 @derive(Eq, Show)
 pub struct Error {
     pub kind: Error.Kind,
@@ -14,6 +15,10 @@ pub struct Error {
     /// For `DeleteBlocked`: whether rows that this login can't read are in the way, too. There's nothing
     /// more to say about those.
     pub hidden_blockers: bool,
+    /// Whether the changes may have been made all the same, because nobody can tell. When it's false,
+    /// this request changed nothing. For a write with an ID, that covers every copy sent before it as
+    /// well, so an app that hears false can forget about the write.
+    pub maybe_done: bool,
 }
 
 /// Rows that stop a delete, through one reference field.
@@ -43,7 +48,7 @@ pub enum Error.Kind {
     Structure(str),
     // Only once it runs.
     NeedsValue, IdTaken, IdFixed, NotOne, CheckFailed, UniqueClash, MissingRow, DeleteBlocked, KeyTooLong,
-    NumberOverflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
+    NumberOverflow, Underflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
     // Limits.
     WorkLimit, MemoryLimit, RowLimit, TimeLimit, ReplyTooLong, SchemaChanged,
     /// Another write used this write's ID.
@@ -96,6 +101,7 @@ pub fn Error.code(e: Error) -> str {
         .DeleteBlocked => "delete_blocked",
         .KeyTooLong => "key_too_long",
         .NumberOverflow => "number_overflow",
+        .Underflow => "underflow",
         .Inexact => "inexact",
         .DivideByZero => "divide_by_zero",
         .NotEmpty => "not_empty",
@@ -116,8 +122,12 @@ pub fn Error.code(e: Error) -> str {
 
 @cold
 priv fn refusal(kind: Error.Kind, at: Option<hemolith.query.Span>, move message: str) -> Error {
-    Error { kind: kind.clone(), at, message, blockers: [], hidden_blockers: false }
+    Error { kind: kind.clone(), at, message, blockers: [], hidden_blockers: false, maybe_done: false }
 }
+
+/// The same error, for when nobody can tell whether the changes were made.
+@cold
+priv fn nobody_knows(move e: Error) -> Error { Error { maybe_done: true, ..e } }
 
 /// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly
 /// every function in it can fail without carrying a big error around.

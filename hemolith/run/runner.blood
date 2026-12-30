@@ -138,7 +138,7 @@ priv fn sum_refused(mut r: Runner, e: hemolith.value.Error, fixed: bool, at: hem
         .DivideByZero => stop(mut r, .DivideByZero, at, "This divides by zero."),
         .Inexact if !fixed => stop(mut r, .Inexact, at, "The exact result needs more digits than a decimal has, and Hemolith doesn't round."),
         .Damaged => damaged(mut r),
-        .Underflow => stop(mut r, .NumberOverflow, at, e.message()),
+        .Underflow => stop(mut r, .Underflow, at, e.message()),
         _ => stop(mut r, .NumberOverflow, at, "The result is too big."),
     }
 }

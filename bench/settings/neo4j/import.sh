@@ -1,0 +1,18 @@
+#!/bin/sh
+# Builds the database from the CSV files. The header of each file is in /settings/neo4j/import.
+set -e
+. /settings/neo4j/conf.sh
+export NEO4J_CONF=/data/conf HEAP_SIZE=1600m
+h=/settings/neo4j/import
+exec /var/lib/neo4j/bin/neo4j-admin database import full neo4j \
+  --id-type=integer --max-off-heap-memory=1600m --threads=8 --report-file=/data/import.report \
+  --nodes=Customer=$h/customers.csv,/csv/plain/customers.csv \
+  --nodes=Product=$h/products.csv,/csv/plain/products.csv \
+  --nodes=Order=$h/orders.csv,/csv/plain/orders.csv \
+  --nodes=Person=$h/people.csv,/csv/plain/people.csv \
+  --nodes=Post=$h/posts.csv,/csv/plain/posts.csv \
+  --relationships=PLACED=$h/placed.csv,/csv/plain/orders.csv \
+  --relationships=CONTAINS=$h/contains.csv,/csv/plain/order_lines.csv \
+  --relationships=FRIEND=$h/friend.csv,/csv/plain/friendships.csv \
+  --relationships=WROTE=$h/wrote.csv,/csv/plain/posts.csv \
+  --relationships=LIKES=$h/likes.csv,/csv/plain/likes.csv
