@@ -57,22 +57,30 @@ def read_root(folder):
     return best
 
 
-def read_generation(folder, generation):
-    """The bytes of every record in one generation, up to the first block that isn't part of it."""
+def read_generation(folder, generation, base, newest_root):
+    """The bytes of every record in one generation, up to the first block that isn't part of it, and how many blocks there are.
+
+    `base` is the number of the last record before it."""
     raw = open(f'{folder}/log{generation % 2}', 'rb').read()
-    joined, blocks = bytearray(), 0
+    joined, blocks, safe, befores = bytearray(), 0, 0, set()
     for at in range(0, len(raw), BLOCK):
         block = raw[at:at + BLOCK]
         if len(block) < BLOCK:
             break
-        crc, magic, version, kind, used, gen, index, *_ = HEAD.unpack_from(block)
+        crc, magic, version, kind, used, gen, index, safe_blocks, before, base_here, root = HEAD.unpack_from(block)
         if crc != zlib.crc32(block[4:]) or gen != generation:
             break
         assert (magic, version, index) == (0x474C4D48, 1, at // BLOCK), 'a block has the wrong header'
         assert (kind == 1 and 0 < used <= BLOCK - HEADER) or (kind == 2 and used == 0), 'a block is an unknown kind'
+        assert base_here == base, 'a block has the wrong record before its generation'
+        assert root <= min(generation, newest_root), 'a block names a root that was never safe'
+        assert safe <= safe_blocks <= index, 'a block has the wrong count of safe blocks'
+        safe = safe_blocks
+        befores.add(before)
         joined += block[HEADER:HEADER + used]
         blocks += 1
-    return bytes(joined), blocks
+    assert len(befores) <= 1, 'two blocks disagree about the generation before'
+    return bytes(joined), blocks, befores
 
 
 def read_records(folder):
@@ -81,7 +89,9 @@ def read_records(folder):
     _, generation, number, _ = root
     records, blocks = [], 0
     for g in (generation, generation + 1):
-        raw, more = read_generation(folder, g)
+        raw, more, befores = read_generation(folder, g, number, generation)
+        # The second one began when this many blocks of the first were flushed.
+        assert g == generation or all(before <= blocks for before in befores), 'blocks are missing from the generation before'
         blocks += more
         at = 0
         while at + RECORD.size <= len(raw):

@@ -249,6 +249,43 @@ test "threads: a caller who needs no turn only wakes the others if nobody has on
     }
 }
 
+test "threads: what a turn did is in the state before anyone else can have one" {
+    for fails in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            log.state.with { mut s => begin(mut s) }
+            let during = (false, false)
+            end_turn(log, if fails { .Some(broken("flush")) } else { .None }) { mut s => during = (s.busy, s.stopped) }
+            let after = log.state.with { mut s => (s.busy, s.stopped) }
+            // A switch that got in first would have its numbers overwritten. An append that got in before the stop would be lost.
+            assert during == (true, fails) && after == (false, fails)
+        }
+    }
+}
+
+/// The disk is full, so an append puts the file back as it was. Before that's done, something else stops the log.
+test "threads: an append that finds the disk full says so only if the log carries on" {
+    for stops in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            Drive.set_faults(Faults { write: 1, says_full: true, hold: 1 })
+            let heard = ""
+            scope {
+                let grower = fork { answer(try log.append(0, Vec.filled<u8>(9 * ROOM, 7).view_of())) }
+                Drive.wait_for_hold()
+                if stops { stop(log, .None) }
+                Drive.let_go()
+                heard = std.tasks.Task.join_ok(move grower)
+            }
+            assert heard == (if stops { "log_stopped" } else { "disk_full" })
+        }
+    }
+}
+
 test "threads: a note takes its turn like everyone else" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         let a = new_app(1)

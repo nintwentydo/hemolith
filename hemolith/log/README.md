@@ -144,6 +144,7 @@ python3 hemolith/log/checks/mistakes.py FOLDER --all                 # the same,
 blood build hemolith.log_check.main --release -o ./log_check
 python3 hemolith/log/checks/kill.py ./log_check 1600 FOLDER...       # kills a real program, and reads its files without Blood
 python3 hemolith/log/checks/timing.py ./log_check FOLDER...
+python3 hemolith/log/checks/flush_timing.py FOLDER...               # why files are filled with zeros first, without Blood
 ```
 
 `FOLDER` is an empty folder on the disk to use. Don't use `/tmp` if it's kept in memory.

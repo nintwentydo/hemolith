@@ -203,15 +203,15 @@ priv fn write_batch(mut w: World, batch: u8, who: u16, flaw: Flaw) {
 
 /// What reading one generation finds, by the same rules as `walk` and `open`.
 @derive(Copy)
-priv struct MWalk { priv found: u8, priv safe: u8, priv history: u16, priv cut: bool, priv began: u8, priv base: u8, priv previous: u8, priv bad: bool, priv proven: bool }
+priv struct MWalk { priv found: u8, priv safe: u8, priv history: u16, priv cut: bool, priv base: u8, priv previous: u8, priv bad: bool, priv proven: bool }
 
 priv fn m_walk(w: World, generation: u8, history: u16, root: u8, flaw: Flaw) -> MWalk {
-    let r = MWalk { found: 0, safe: 0, history, cut: false, began: 0, base: UNSET, previous: UNSET, bad: false, proven: false }
+    let r = MWalk { found: 0, safe: 0, history, cut: false, base: UNSET, previous: UNSET, bad: false, proven: false }
     let ended = false
     for place in 0u8..PLACES {
         let b = m_read(w, m_file(generation, flaw), place)
         if b.generation == 0 || (!b.whole && flaw != .NoChecksum) { ended = true; continue }
-        if b.generation > root + 1 || b.root > root || b.safe_blocks > place { r.bad = true }
+        if b.generation > root + 1 || b.root > root || b.root > b.generation { r.bad = true }
         if b.root == root { r.proven = true }
         if b.generation != generation && flaw != .NoGeneration { ended = true; continue }
         if r.base != UNSET && flaw != .NoGeneration && (b.base != r.base || b.previous != r.previous) { r.bad = true }
@@ -224,7 +224,7 @@ priv fn m_walk(w: World, generation: u8, history: u16, root: u8, flaw: Flaw) -> 
             if flaw == .NoGeneration { ended = true; continue }
             r.bad = true
         }
-        if b.half == 1 { r.cut = true; r.began = place } else { r.cut = false }
+        r.cut = b.half == 1
         r.history = joined(r.history, b.ends)
         r.found += 1
     }
@@ -236,8 +236,8 @@ priv fn m_open(mut w: World, flaw: Flaw) {
     let a = m_walk(w, root.generation, root.ends, root.generation, flaw)
     let b = m_walk(w, root.generation + 1, a.history, root.generation, flaw)
     // Nothing in this model damages the disk, so refusing is always wrong.
-    let bad = a.bad || b.bad || (a.base != UNSET && a.base != len_of(root.ends)) || a.safe > a.found || (a.cut && a.safe > a.began)
-        || (b.base != UNSET && (b.base != len_of(a.history) || b.previous > a.found || a.cut)) || b.safe > b.found || (b.cut && b.safe > b.began)
+    let bad = a.bad || b.bad || (a.base != UNSET && a.base != len_of(root.ends)) || a.safe > a.found
+        || (b.base != UNSET && (b.base != len_of(a.history) || b.previous > a.found || a.cut)) || b.safe > b.found
     if bad { w.mode = .WontOpen; return }
     if (a.proven || b.proven) && root.generation != w.root.generation { w.mode = .FalseProof; return }
     w.now = b.history
@@ -539,6 +539,9 @@ priv fn q_line_up(mut q: Queue, mut c: Caller, then: Place) {
 /// Goes to `then`, and forgets it, so that two situations that are the same look the same.
 priv fn q_go_on(mut c: Caller) { c.at = c.then; c.then = .Start }
 
+/// The end of a turn. Whatever it did goes in the state in the same step.
+priv fn q_let_go(mut q: Queue, mut c: Caller) { q.busy = false; c.gate = q.now; c.at = .Opens }
+
 /// The way out of `take_turns`. If it was first in line and took no turn, it passes that on.
 priv fn q_leave(mut c: Caller, to: Place, slip: Slip) {
     let silent = slip == .LeaderSaysNothing || (slip == .RefusedLeaderSaysNothing && to == .Refused)
@@ -585,7 +588,7 @@ priv fn q_step(mut q: Queue, who: u64, slip: Slip, limit: u8) {
     let c = q.callers[who]
     match c.at {
         .Start => q_start(mut q, mut c, slip, limit),
-        .Growing => { q.room += STEP; c.at = .LetsGo },
+        .Growing => { q.room += STEP; q_let_go(mut q, mut c) },
         .Look => {
             if slip == .NoStopCheck && c.number <= q.safe { q_leave(mut c, .Told, slip) }
             else if q.stopped { q_leave(mut c, .Refused, slip) }
@@ -600,8 +603,8 @@ priv fn q_step(mut q: Queue, who: u64, slip: Slip, limit: u8) {
         .StopLocks => { if slip != .FailureIgnored { q.stopped = true }; c.gate = q.now; c.gate2 = q.next; c.at = .StopOpensNow },
         .StopOpensNow => { q.open = q.open | (1u16 << c.gate); c.gate = UNSET; c.at = .StopOpensNext },
         .StopOpensNext => { if slip != .StopWakesOnlySome { q.open = q.open | (1u16 << c.gate2) }; c.gate2 = UNSET; c.at = .Counts },
-        .Counts => { if !q.stopped || slip == .NoStopCheck { q.safe = if slip == .NewestCountsAsSaved { q.last } else { q.taken } }; c.at = .LetsGo },
-        .LetsGo => { q.busy = false; c.gate = q.now; c.at = .Opens },
+        .Counts => { q.safe = if slip == .NewestCountsAsSaved { q.last } else { q.taken }; q_let_go(mut q, mut c) },
+        .LetsGo => q_let_go(mut q, mut c),
         .Opens => { if slip != .NextNotWoken { q.open = q.open | (1u16 << c.gate) }; c.gate = UNSET; q_go_on(mut c) },
         .PassesOn => if q.busy { q_go_on(mut c) } else { c.gate = new_next(mut q); c.at = .Opens },
         // The new root is safe, or the log had stopped.
@@ -649,7 +652,7 @@ impl verify.Model<Queue, Move> for Sharing {
             .Fails { who } => {
                 let c = q.callers[who.to_u64()]
                 // A full disk only refuses the record. A flush that fails stops the log.
-                if c.at == .Growing { q.refusals -= 1; q.full = true; c.at = .LetsGo; c.then = .Refused } else { q.failures -= 1; c.at = .StopLocks }
+                if c.at == .Growing { q.refusals -= 1; q.full = true; q_let_go(mut q, mut c); c.then = .Refused } else { q.failures -= 1; c.at = .StopLocks }
                 q.callers[who.to_u64()] = c
             },
             .Leaves { who } => { let c = q.callers[who.to_u64()]; q.callers[who.to_u64()] = Caller { at: .Refused, gate: UNSET, leads: false, ..c } },

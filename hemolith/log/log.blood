@@ -224,9 +224,13 @@ priv fn begin_flush(mut s: State) -> Turn {
     Turn { header, records: std.mem.take(mut s.pending), last: s.last, switched: false }
 }
 
-/// Lets the next caller have a turn, and wakes everyone this one served.
-priv fn end_turn(log: Log) {
-    open_gate(log.state.with { mut s => s.busy = false; s.now.share() })
+/// Lets the next caller have a turn, and wakes everyone this one served. `result` puts what the turn did in the state, under the
+/// same lock, because a switch that got in between would have its own numbers overwritten.
+priv fn end_turn(log: Log, failed: Option<std.sys.IoError>, result: (mut State) -> ()) {
+    // This has to come first, or somebody could take a turn after a flush that failed. Linux forgets the blocks it couldn't write,
+    // so their flush would look fine and wouldn't be.
+    if failed.is_some() { stop(log, failed) }
+    open_gate(log.state.with { mut s => result(mut s); s.busy = false; s.now.share() })
 }
 
 /// Refuses everything from here on. Everyone who's waiting wakes up and hears it.
@@ -249,16 +253,13 @@ priv fn run_turn(log: Log, move t: Turn) needs { std.sys.Fs } {
         if !t.records.is_empty() { flush(fd)? }
         Option<std.sys.IoError>.None
     } catch { e => .Some(e) }
-    // Never flush again after a failure. Linux forgets the blocks it couldn't write, so a second try looks fine and isn't.
-    if failed.is_some() { stop(log, failed) }
-    log.state.with { mut s =>
+    end_turn(log, failed) { mut s =>
         // If this failed, or something else stopped the log meanwhile, nobody looks at these again.
         if !note {
             s.safe = t.last
             if !t.switched { s.safe_blocks = t.header.index + blocks_for(t.records.len()) }
         }
     }
-    end_turn(log)
 }
 
 /// Makes a file bigger. False means the disk is full, and nothing changed.
@@ -273,13 +274,10 @@ priv fn run_grow(log: Log, generation: u64, size: u64, want: u64) -> bool needs 
         std.sys.Fs.sync(fd, .Stable)?
         Option<std.sys.IoError>.None
     } catch { e => .Some(e) }
-    if failed.is_some() { stop(log, failed) }
-    log.state.with { mut s =>
+    end_turn(log, failed) { mut s =>
         if full { s.no_room_for = want } else if generation % 2 == 0 { s.size0 = want } else { s.size1 = want }
     }
-    end_turn(log)
-    // If it stopped, the caller hears that when it looks again.
-    !full || failed.is_some()
+    !full
 }
 
 /// Adds a record to the next batch and returns its number. It isn't safe until `wait` says so.
@@ -329,7 +327,11 @@ priv fn take_turns(log: Log, look: (mut State) -> Step) -> u64 needs { std.sys.F
             .Wait { gate, leads } => { first = leads; wait_at(move gate) },
             // Taking the turn is what the others are waiting for.
             .Write { turn } => { first = false; run_turn(log, move turn) },
-            .Grow { generation, size, want } => { first = false; if !run_grow(log, generation, size, want) { fail Error.DiskFull } },
+            .Grow { generation, size, want } => {
+                first = false
+                // If the log has stopped as well, looking again says so.
+                if !run_grow(log, generation, size, want) && !is_stopped(log) { fail Error.DiskFull }
+            },
         }
     }
     0
