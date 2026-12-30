@@ -1,0 +1,415 @@
+// Writing an answer, a value at a time, into one buffer.
+namespace hemolith.wire
+
+/// The most bytes one row of an answer can take. A row leaves whole or not at all, so all of it has to
+/// be held.
+pub const MAX_ROW_BYTES: u64 = 67_108_864
+
+/// Writes one answer. The calls go in this order:
+///
+/// 1. [[AnswerWriter.columns]], once, unless the request ends in a change.
+/// 2. For each row: [[AnswerWriter.begin_row]], one value for each column, [[AnswerWriter.end_row]].
+/// 3. [[AnswerWriter.changed]], if anything did.
+///
+/// The server does the rest: it takes what's [[AnswerWriter.ready]] now and then, and ends the answer
+/// with [[AnswerWriter.finish]] or [[AnswerWriter.finish_with_error]].
+///
+/// A value of the wrong type, too many or too few of them, or a call out of order is an [[Error]] that
+/// leaves the writer as it was. A value takes no allocation of its own once the buffer has grown.
+pub struct AnswerWriter {
+    priv out: std.bytes.Bytes,
+    /// The type of each column.
+    priv types: Vec<ColumnType>,
+    /// The row that's being written, and the lists and items open inside it.
+    priv open: Vec<Level>,
+    priv stage: Stage,
+    /// Where the open row starts in `out`.
+    priv row_start: u64,
+    priv rows: u64,
+    priv changed: u64,
+    /// Whether any of the answer has been taken.
+    priv started: bool,
+    /// For dates and numbers.
+    priv scratch: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Empty, Rows, Ended }
+
+/// `done` is how many values, or how many items of a list, are finished.
+@derive(Copy)
+priv struct Level { priv kind: LevelKind, priv done: u64 }
+
+@derive(Copy, Eq)
+priv enum LevelKind { Row, List, Item }
+
+pub fn AnswerWriter.new() -> AnswerWriter {
+    AnswerWriter {
+        out: std.bytes.Bytes.new(), types: [], open: [], stage: .Empty, row_start: 0, rows: 0, changed: 0,
+        started: false, scratch: [],
+    }
+}
+
+/// Names the columns. An answer has rows once this is called, even if there turn out to be none.
+pub fn AnswerWriter.columns(mut w: AnswerWriter, columns: [Column]) fails { Error } {
+    if !(w.stage is .Empty) { fail broken("the columns came twice, or too late") }
+    for c in columns { if !is_sound(c.kind, 0) { fail broken("a column has a type that can't be written") } }
+    w.types = [c.kind.clone() for c in columns]
+    w.stage = .Rows
+    w.out.push_str("{\"columns\":[")
+    for i in 0..columns.len() {
+        if i > 0 { w.out.push_byte(',') }
+        w.out.push_str("{\"name\":")
+        std.json.push_str(mut w.out, columns[i].name)
+        w.out.push_str(",\"type\":\"")
+        w.out.push_str(columns[i].kind.name())
+        w.out.push_str("\"}")
+    }
+    w.out.push_str("],\"rows\":[")
+}
+
+pub fn AnswerWriter.begin_row(mut w: AnswerWriter) fails { Error } {
+    if !(w.stage is .Rows) || w.open.len() > 0 { fail broken("a row began out of order") }
+    w.row_start = w.out.len()
+    if w.rows > 0 { w.out.push_byte(',') }
+    w.out.push_byte('[')
+    w.open.push(Level { kind: .Row, done: 0 })
+}
+
+pub fn AnswerWriter.end_row(mut w: AnswerWriter) fails { Error } {
+    if w.open.len() != 1 { fail broken("a row ended out of order") }
+    if w.open[0].done != w.types.len() { fail broken("a row has too few values") }
+    w.open.clear()
+    w.out.push_byte(']')
+    w.rows += 1
+}
+
+/// Opens a list. If its type has one part, each item is one value. If it has several, each item goes
+/// between [[AnswerWriter.begin_item]] and [[AnswerWriter.end_item]].
+pub fn AnswerWriter.begin_list(mut w: AnswerWriter) fails { Error } {
+    if !(w.place() is .Some(.List(_))) { fail misplaced("a list") }
+    w.comma()
+    w.out.push_byte('[')
+    w.open.push(Level { kind: .List, done: 0 })
+}
+
+pub fn AnswerWriter.end_list(mut w: AnswerWriter) fails { Error } {
+    if !w.is_in(.List) { fail broken("a list ended out of order") }
+    w.close()?
+}
+
+pub fn AnswerWriter.begin_item(mut w: AnswerWriter) fails { Error } {
+    if !w.is_in(.List) || parts_of(w.types, w.open).0.len() < 2 { fail broken("an item began out of order") }
+    w.comma()
+    w.out.push_byte('[')
+    w.open.push(Level { kind: .Item, done: 0 })
+}
+
+pub fn AnswerWriter.end_item(mut w: AnswerWriter) fails { Error } {
+    if !w.is_in(.Item) { fail broken("an item ended out of order") }
+    if w.open[w.open.len() - 1].done != parts_of(w.types, w.open).0.len() { fail broken("an item has too few values") }
+    w.close()?
+}
+
+// --- Values ---------------------------------------------------------------------------------------
+
+/// A missing value fits every type.
+pub fn AnswerWriter.missing(mut w: AnswerWriter) fails { Error } {
+    if w.place() is .None { fail misplaced("a missing value") }
+    w.comma()
+    w.out.push_str("null")
+    w.count()?
+}
+
+/// `text` has to be UTF-8.
+pub fn AnswerWriter.text(mut w: AnswerWriter, text: [u8]) fails { Error } {
+    w.check(.Text)?
+    w.string(text)?
+}
+
+/// The name of an enum's choice, in UTF-8.
+pub fn AnswerWriter.choice(mut w: AnswerWriter, name: [u8]) fails { Error } {
+    w.check(.Enum)?
+    w.string(name)?
+}
+
+pub fn AnswerWriter.bool(mut w: AnswerWriter, x: bool) fails { Error } {
+    w.check(.Bool)?
+    w.comma()
+    w.out.push_str(if x { "true" } else { "false" })
+    w.count()?
+}
+
+pub fn AnswerWriter.int(mut w: AnswerWriter, x: i64) fails { Error } {
+    w.check(.Int)?
+    w.comma()
+    push_int(mut w.out, x)
+    w.count()?
+}
+
+pub fn AnswerWriter.bytes(mut w: AnswerWriter, bytes: [u8]) fails { Error } {
+    w.check(.Bytes)?
+    w.comma()
+    w.out.reserve(bytes.len() * 2 + 2)
+    w.out.push_byte('"')
+    for b in bytes {
+        w.out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        w.out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    w.out.push_byte('"')
+    w.count()?
+}
+
+/// JSON goes in exactly as it was saved. This checks it first. A `value.Json` has been checked already,
+/// so give that to [[AnswerWriter.value]].
+pub fn AnswerWriter.json(mut w: AnswerWriter, json: [u8]) fails { Error } {
+    w.check(.Json)?
+    hemolith.value.check_json(json) catch { hemolith.value.Error { .. } => fail broken("a JSON value isn't JSON") }
+    w.raw(json)?
+}
+
+/// In a column of `decimal(2)`, it has to have exactly two places.
+pub fn AnswerWriter.decimal(mut w: AnswerWriter, x: decimal.Decimal) fails { Error } {
+    w.check(.Decimal)?
+    if w.place() is .Some(.Decimal(.Some(places))) {
+        if x.scale() != places { fail broken("a decimal has the wrong number of places") }
+    }
+    w.scratch.clear()
+    hemolith.value.push_decimal(mut w.scratch, x)
+    w.quoted()?
+}
+
+pub fn AnswerWriter.float(mut w: AnswerWriter, x: f64) fails { Error } {
+    w.check(.Float)?
+    w.scratch.clear()
+    hemolith.value.push_float(mut w.scratch, x) catch { hemolith.value.Error { .. } => fail broken("a float isn't a number") }
+    w.comma()
+    w.out.push_bytes(w.scratch)
+    w.count()?
+}
+
+/// Days since 1970-01-01.
+pub fn AnswerWriter.date(mut w: AnswerWriter, days: i32) fails { Error } {
+    w.check(.Date)?
+    w.scratch.clear()
+    hemolith.value.push_date(mut w.scratch, days) catch { hemolith.value.Error { .. } => fail broken("a date is out of range") }
+    w.quoted()?
+}
+
+/// Microseconds since midnight.
+pub fn AnswerWriter.time(mut w: AnswerWriter, micros: i64) fails { Error } {
+    w.check(.Time)?
+    w.scratch.clear()
+    hemolith.value.push_time(mut w.scratch, micros) catch { hemolith.value.Error { .. } => fail broken("a time is out of range") }
+    w.quoted()?
+}
+
+/// Microseconds since 1970-01-01T00:00:00Z.
+pub fn AnswerWriter.timestamp(mut w: AnswerWriter, micros: i64) fails { Error } {
+    w.check(.Timestamp)?
+    w.scratch.clear()
+    hemolith.value.push_timestamp(mut w.scratch, micros) catch { hemolith.value.Error { .. } => fail broken("a timestamp is out of range") }
+    w.quoted()?
+}
+
+/// A row's ID, where its table is plain from the query.
+pub fn AnswerWriter.id(mut w: AnswerWriter, id: std.Uuid) fails { Error } {
+    w.check(.Reference)?
+    w.comma()
+    w.out.push_byte('"')
+    push_uuid(mut w.out, id)
+    w.out.push_byte('"')
+    w.count()?
+}
+
+/// A row's ID with the name of its table, for a reference that can point to several.
+pub fn AnswerWriter.id_in(mut w: AnswerWriter, table: str, id: std.Uuid) fails { Error } {
+    w.check(.Reference)?
+    w.comma()
+    w.out.push_str("{\"table\":")
+    std.json.push_str(mut w.out, table)
+    w.out.push_str(",\"id\":\"")
+    push_uuid(mut w.out, id)
+    w.out.push_str("\"}")
+    w.count()?
+}
+
+/// Any value but an enum's choice or a reference, which need names. Use [[AnswerWriter.choice]],
+/// [[AnswerWriter.id]] or [[AnswerWriter.id_in]] for those.
+pub fn AnswerWriter.value(mut w: AnswerWriter, v: hemolith.value.Value) fails { Error } {
+    match v {
+        .Missing => w.missing()?,
+        .Text(x) => w.text(x)?,
+        .Bool(x) => w.bool(x)?,
+        .Bytes(x) => w.bytes(x)?,
+        .Json(x) => {
+            w.check(.Json)?
+            w.raw(x.text())?
+        },
+        .Int(x) => w.int(x)?,
+        .Decimal(x) => w.decimal(x)?,
+        .Float(x) => w.float(x)?,
+        .Date(x) => w.date(x)?,
+        .Time(x) => w.time(x)?,
+        .Timestamp(x) => w.timestamp(x)?,
+        .Enum(_) => fail broken("an enum's choice needs its name"),
+        .Reference(_) => fail broken("a reference needs its row's ID, and maybe its table"),
+    }
+}
+
+// --- What the server does -------------------------------------------------------------------------
+
+/// How many rows changed. The last call counts.
+pub fn AnswerWriter.changed(mut w: AnswerWriter, rows: u64) { w.changed = rows }
+
+/// How many whole rows have been written.
+pub fn AnswerWriter.rows(w: AnswerWriter) -> u64 { w.rows }
+
+/// What can be sent: everything but a row that isn't finished.
+pub fn AnswerWriter.ready(w: AnswerWriter) -> [u8] from { w } { w.out.view_range(0, w.ready_len()) }
+
+pub fn AnswerWriter.ready_len(w: AnswerWriter) -> u64 { if w.open.is_empty() { w.out.len() } else { w.row_start } }
+
+/// Forgets everything that's [[AnswerWriter.ready]], because it's been sent.
+pub fn AnswerWriter.clear_ready(mut w: AnswerWriter) {
+    let n = w.ready_len()
+    if n == 0 { return }
+    w.out.consume(n)
+    w.row_start = 0
+    w.started = true
+}
+
+/// Whether any of the answer has been taken with [[AnswerWriter.clear_ready]]. Until then an error can
+/// still replace all of it.
+pub fn AnswerWriter.has_started(w: AnswerWriter) -> bool { w.started }
+
+/// Ends a whole answer.
+pub fn AnswerWriter.finish(mut w: AnswerWriter) fails { Error } {
+    if !w.open.is_empty() { fail broken("a row was never finished") }
+    match w.stage {
+        .Empty => w.out.push_byte('{'),
+        .Rows => w.out.push_str("],"),
+        .Ended => fail broken("the answer had already ended"),
+    }
+    w.out.push_str("\"changed\":")
+    w.out.push_u64(w.changed)
+    w.out.push_str(",\"complete\":true}")
+    w.stage = .Ended
+}
+
+/// Ends an answer that failed. A row that isn't finished is dropped. If nothing has been taken yet,
+/// the error replaces everything. It does nothing to an answer that has already ended.
+pub fn AnswerWriter.finish_with_error(mut w: AnswerWriter, e: Error) {
+    if w.stage is .Ended { return }
+    w.stage = .Ended
+    if !w.started {
+        w.open.clear()
+        w.out.clear()
+        push_error(mut w.out, e)
+        return
+    }
+    w.out.truncate(w.ready_len())
+    w.open.clear()
+    w.out.push_str("],\"error\":")
+    push_error_object(mut w.out, e)
+    w.out.push_byte('}')
+}
+
+// --- Keeping count --------------------------------------------------------------------------------
+
+/// The types that go side by side in what's open, and which of them comes next. Lists only go
+/// [[MAX_LIST_DEPTH]] deep, so this can't run out of stack.
+priv fn parts_of(types: [ColumnType], open: [Level]) -> ([ColumnType], u64) from { types } {
+    let at: u64 = 0
+    for i in 0..open.len() {
+        match open[i].kind {
+            .Row | .Item => at = open[i].done,
+            // Only a list can be opened as one, so there's always something inside.
+            .List => if at < types.len() && types[at] is .List(items) { return parts_of(items, open[i + 1..]) },
+        }
+    }
+    (types, at)
+}
+
+/// The type the next value should have. `.None` if no value can go here.
+priv fn AnswerWriter.place(w: AnswerWriter) -> Option<view ColumnType> from { w } {
+    if w.open.is_empty() { return .None }
+    let (parts, at) = parts_of(w.types, w.open)
+    // The items of a list with several parts have to be opened first.
+    if parts.len() > 1 && w.is_in(.List) { return .None }
+    if at < parts.len() { .Some(parts[at]) } else { .None }
+}
+
+priv fn AnswerWriter.is_in(w: AnswerWriter, kind: LevelKind) -> bool {
+    match w.open.get_view(w.open.len().wrapping_sub(1)) { .Some(level) => level.kind == kind, .None => false }
+}
+
+priv fn AnswerWriter.check(w: AnswerWriter, kind: hemolith.value.Kind) fails { Error } {
+    match w.place() {
+        .Some(t) if accepts(t, kind) => (),
+        _ => fail misplaced("a value"),
+    }
+}
+
+/// Goes before every value but the first.
+priv fn AnswerWriter.comma(mut w: AnswerWriter) {
+    if w.open[w.open.len() - 1].done > 0 { w.out.push_byte(',') }
+}
+
+/// Counts a value that's been written, and refuses a row that's grown too big to hold.
+priv fn AnswerWriter.count(mut w: AnswerWriter) fails { Error } {
+    let last = w.open.len() - 1
+    w.open[last].done += 1
+    if w.out.len() - w.row_start > MAX_ROW_BYTES {
+        fail Error.new(.Limit, "row_too_big", "One row of the answer is over $MAX_ROW_BYTES bytes. Select fewer fields, or put a limit on the list inside it.")
+    }
+}
+
+/// Closes a list or an item, which then counts as one value of what's around it.
+priv fn AnswerWriter.close(mut w: AnswerWriter) fails { Error } {
+    let _ = w.open.pop() catch { std.NotFound {} => fail broken("a list ended out of order") }
+    w.out.push_byte(']')
+    w.count()?
+}
+
+priv fn AnswerWriter.string(mut w: AnswerWriter, text: [u8]) fails { Error } {
+    std.bytes.validate_utf8(text) catch { std.Malformed { .. } => fail broken("some text isn't UTF-8") }
+    w.comma()
+    std.json.push_str_bytes(mut w.out, text)
+    w.count()?
+}
+
+priv fn AnswerWriter.raw(mut w: AnswerWriter, json: [u8]) fails { Error } {
+    w.comma()
+    w.out.push_bytes(json)
+    w.count()?
+}
+
+/// What's in `scratch`, as text. It never needs escapes.
+priv fn AnswerWriter.quoted(mut w: AnswerWriter) fails { Error } {
+    w.comma()
+    w.out.push_byte('"')
+    w.out.push_bytes(w.scratch)
+    w.out.push_byte('"')
+    w.count()?
+}
+
+/// `019b0000-0000-7000-8000-000000000001`, without the allocation that `id.text()` makes.
+priv fn push_uuid(mut out: std.bytes.Bytes, id: std.Uuid) {
+    out.push_hex(id.hi >> 32, 8, .Lower)
+    out.push_byte('-')
+    out.push_hex((id.hi >> 16) & 0xffff, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(id.hi & 0xffff, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(id.lo >> 48, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(id.lo & 0xffff_ffff_ffff, 12, .Lower)
+}
+
+/// A mistake in Hemolith, not in the request.
+priv fn broken(what: str) -> Error {
+    Error.new(.Broken, "broken_answer", "Hemolith couldn't write this answer: $what. That's a mistake in Hemolith.")
+}
+
+priv fn misplaced(what: str) -> Error { broken("$what came where the columns don't have one") }

@@ -1,0 +1,243 @@
+// Reading an answer back, for a client.
+namespace hemolith.wire
+
+/// A whole answer. There's no such thing as part of one.
+pub struct Answer {
+    /// `.None` if the request ended in a change, which isn't the same as finding no rows.
+    pub table: Option<Table>,
+    /// How many rows the request changed.
+    pub changed: u64,
+}
+
+/// The rows of an answer, in one long list, so a row costs no allocation of its own.
+pub struct Table { priv columns: Vec<Column>, priv cells: Vec<Cell>, priv rows: u64 }
+
+@derive(Show)
+pub enum Cell {
+    /// Anything but an enum's choice or a reference. A missing value is `Value(.Missing)`, whatever its
+    /// column's type is.
+    Value(hemolith.value.Value),
+    Choice(str),
+    /// `table` is only there when the reference could be to several.
+    Row { table: Option<str>, id: std.Uuid },
+    /// If the list's type has several parts, each item is a `List` of its own.
+    List(Vec<Cell>),
+}
+
+@derive(Show)
+pub enum AnswerError {
+    /// It stopped before the end, so some of it is lost. Whether a change happened isn't known.
+    Incomplete,
+    /// It isn't an answer, or it's one this version can't read. `at` is where, in bytes.
+    NotValid { at: u64 },
+    /// The server refused the request, or failed part way through the answer.
+    Refused(Error),
+}
+
+pub fn Table.columns(t: Table) -> [Column] from { t } { t.columns }
+
+pub fn Table.row_count(t: Table) -> u64 { t.rows }
+
+/// The cells of one row, one for each column.
+pub fn Table.row(t: Table, at: u64) -> Option<[Cell]> from { t } {
+    if at >= t.rows { return .None }
+    let width = t.columns.len()
+    .Some(t.cells[at * width..(at + 1) * width])
+}
+
+/// Reads a whole answer. Bytes that stop early are [[AnswerError.Incomplete]], and so is an answer
+/// that ends without saying it's complete.
+///
+/// It skips a field it doesn't know, so that a newer server can add one.
+pub fn read_answer(body: [u8]) -> Answer fails { AnswerError } {
+    let s = open_json(body) catch { Trouble { at, kind } => fail spoilt(at, kind) }
+    read_parts(mut s) catch {
+        Trouble { at, kind } => fail spoilt(at, kind),
+        AnswerError.Incomplete => fail AnswerError.Incomplete,
+        AnswerError.NotValid { at } => fail AnswerError.NotValid { at },
+        AnswerError.Refused(e) => fail AnswerError.Refused(e),
+    }
+}
+
+priv fn spoilt(at: u64, kind: TroubleKind) -> AnswerError {
+    if kind is .CutShort { .Incomplete } else { .NotValid { at } }
+}
+
+priv fn read_parts(mut s: Scan) -> Answer fails { Trouble, AnswerError } {
+    let columns: Option<Vec<Column>> = .None
+    let table: Option<Table> = .None
+    let changed: Option<u64> = .None
+    let refusal: Option<Error> = .None
+    let complete = false
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        let at = s.at
+        // Whatever says how it ended has to come last.
+        if complete || refusal.is_some() { fail wrong(at) }
+        if key == "columns" { set_once(mut columns, read_columns(mut s)?, at)? }
+        else if key == "rows" {
+            if table.is_some() { fail wrong(at) }
+            let .Some(found) = std.mem.take(mut columns) else { fail wrong(at) }
+            table = .Some(read_rows(mut s, move found)?)
+        }
+        else if key == "changed" { set_once(mut changed, take_count(mut s)?, at)? }
+        else if key == "error" { refusal = .Some(read_error(mut s)?) }
+        else if key == "complete" {
+            if take_raw(mut s)? != b"true" { fail wrong(at) }
+            complete = true
+        }
+        else { let _ = take_raw(mut s)? }
+    }
+    check_end(mut s)?
+    if refusal is .Some(e) { fail AnswerError.Refused(e.clone()) }
+    if !complete { fail AnswerError.Incomplete }
+    let .Some(changed) = changed else { fail wrong(s.at) }
+    // Columns that nobody took had no rows after them.
+    if columns.is_some() { fail wrong(s.at) }
+    Answer { table, changed }
+}
+
+priv fn read_columns(mut s: Scan) -> Vec<Column> fails { Trouble } {
+    let found: Vec<Column> = []
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? {
+        let name: Option<str> = .None
+        let kind: Option<ColumnType> = .None
+        take_byte(mut s, '{')?
+        let first_key = true
+        while next_key(mut s, mut first_key)? is .Some(key) {
+            let at = s.at
+            if key == "name" { set_once(mut name, take_text(mut s)?, at)? }
+            else if key == "type" {
+                let .Some(t) = ColumnType.from_name(take_text(mut s)?) else { fail wrong(at) }
+                set_once(mut kind, move t, at)?
+            }
+            else { let _ = take_raw(mut s)? }
+        }
+        let .Some(name) = name else { fail wrong(s.at) }
+        let .Some(kind) = kind else { fail wrong(s.at) }
+        found.push(Column { name, kind })
+    }
+    found
+}
+
+priv fn read_rows(mut s: Scan, move columns: Vec<Column>) -> Table fails { Trouble } {
+    let cells: Vec<Cell> = []
+    let rows: u64 = 0
+    let types = [c.kind.clone() for c in columns]
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? {
+        read_side_by_side(mut s, types, mut cells)?
+        rows += 1
+    }
+    Table { columns, cells, rows }
+}
+
+/// An array with one value for each type.
+priv fn read_side_by_side(mut s: Scan, types: [ColumnType], mut cells: Vec<Cell>) fails { Trouble } {
+    take_byte(mut s, '[')?
+    let first = true
+    for t in types {
+        if !next_item(mut s, mut first)? { fail wrong(s.at) }
+        cells.push(read_cell(mut s, t)?)
+    }
+    let at = s.at
+    if next_item(mut s, mut first)? { fail wrong(at) }
+}
+
+/// The types only go [[MAX_LIST_DEPTH]] deep, so this can't run out of stack.
+priv fn read_cell(mut s: Scan, t: ColumnType) -> Cell fails { Trouble } {
+    let first = peek(mut s)?
+    let start = s.at
+    if t is .Json {
+        // The text `null` is a value of its own in JSON, but an answer has no way to tell them apart.
+        let raw = take_raw(mut s)?
+        if raw == b"null" { return .Value(.Missing) }
+        return .Value(to_json(raw) catch { hemolith.value.Error { .. } => fail wrong(start) })
+    }
+    if first == 'n' {
+        let _ = take_raw(mut s)?
+        return .Value(.Missing)
+    }
+    match t {
+        .List(parts) => return .List(read_list(mut s, parts)?),
+        .Null => fail wrong(start),
+        .Bool => {
+            let raw = take_raw(mut s)?
+            if raw == b"true" { return .Value(.Bool(true)) }
+            if raw == b"false" { return .Value(.Bool(false)) }
+            fail wrong(start)
+        },
+        .Id => if first == '{' { return read_row_with_table(mut s)? },
+        .Float => {
+            if first != '-' && (first < '0' || first > '9') { fail wrong(start) }
+            let raw = take_raw(mut s)?
+            return .Value(.Float(hemolith.value.read_float(raw) catch { hemolith.value.Error { .. } => fail wrong(start) }))
+        },
+        .Int => if first != '"' {
+            let raw = take_raw(mut s)?
+            return .Value(.Int(hemolith.value.read_int(raw) catch { hemolith.value.Error { .. } => fail wrong(start) }))
+        },
+        _ => (),
+    }
+    let text = take_text(mut s)?
+    try {
+        let cell: Cell = match t {
+            .Text => .Value(.Text(text)),
+            .Enum => .Choice(text),
+            .Id => .Row { table: .None, id: hemolith.value.read_uuid(text)? },
+            .Int => .Value(.Int(hemolith.value.read_int(text)?)),
+            .Bytes => .Value(.Bytes(hemolith.value.read_bytes(text)?)),
+            .Date => .Value(.Date(hemolith.value.read_date(text)?)),
+            .Time => .Value(.Time(hemolith.value.read_time(text)?)),
+            .Timestamp => .Value(.Timestamp(hemolith.value.read_timestamp(text)?)),
+            .Decimal(places) => {
+                let d = hemolith.value.read_decimal(text)?
+                if places is .Some(p) { if d.scale() != p { fail hemolith.value.Error { kind: .BadPlaces } } }
+                .Value(.Decimal(d))
+            },
+            .Bool | .Json | .Float | .Null | .List(_) => fail hemolith.value.Error { kind: .WrongType },
+        }
+        cell
+    } catch {
+        hemolith.value.Error { .. } => fail wrong(start),
+    }
+}
+
+priv fn read_list(mut s: Scan, parts: [ColumnType]) -> Vec<Cell> fails { Trouble } {
+    let items: Vec<Cell> = []
+    take_byte(mut s, '[')?
+    let first = true
+    while next_item(mut s, mut first)? {
+        if parts.len() == 1 {
+            items.push(read_cell(mut s, parts[0])?)
+        } else {
+            let item: Vec<Cell> = []
+            read_side_by_side(mut s, parts, mut item)?
+            items.push(.List(item))
+        }
+    }
+    items
+}
+
+priv fn read_row_with_table(mut s: Scan) -> Cell fails { Trouble } {
+    let table: Option<str> = .None
+    let id: Option<std.Uuid> = .None
+    take_byte(mut s, '{')?
+    let first = true
+    while next_key(mut s, mut first)? is .Some(key) {
+        let at = s.at
+        if key == "table" { set_once(mut table, take_text(mut s)?, at)? }
+        else if key == "id" {
+            let text = take_text(mut s)?
+            set_once(mut id, hemolith.value.read_uuid(text) catch { hemolith.value.Error { .. } => fail wrong(at) }, at)?
+        }
+        else { let _ = take_raw(mut s)? }
+    }
+    let .Some(id) = id else { fail wrong(s.at) }
+    if table.is_none() { fail wrong(s.at) }
+    .Row { table, id }
+}

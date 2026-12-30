@@ -1,0 +1,281 @@
+namespace hemolith.wire
+
+/// How reading went, in a word that tests can compare.
+priv fn outcome(body: [u8]) -> str {
+    try { let _ = read_answer(body)?; "whole" } catch {
+        AnswerError.Incomplete => "incomplete",
+        AnswerError.NotValid { .. } => "not valid",
+        AnswerError.Refused(e) => "refused: ${e.code}",
+    }
+}
+
+priv fn column(name: str, kind: str) -> Column {
+    Column { name: name.clone(), kind: ColumnType.from_name(kind) ?? .Null }
+}
+
+priv fn written(w: AnswerWriter) -> str { std.text.from_utf8_slice(w.ready()) ?? "not UTF-8" }
+
+test "an answer looks the way it's meant to" {
+    let w = AnswerWriter.new()
+    w.columns([column("number", "int"), column("cost", "decimal(2)")])?
+    w.begin_row()?
+    w.int(1)?
+    w.decimal(hemolith.value.read_decimal("12.50")?)?
+    w.end_row()?
+    w.begin_row()?
+    w.int(2)?
+    w.missing()?
+    w.end_row()?
+    w.finish()?
+    assert written(w) == r#"{"columns":[{"name":"number","type":"int"},{"name":"cost","type":"decimal(2)"}],"rows":[[1,"12.50"],[2,null]],"changed":0,"complete":true}"#
+    assert w.rows() == 2
+}
+
+test "every type looks the way it's meant to" {
+    let w = AnswerWriter.new()
+    let id = hemolith.value.read_uuid("019B0000-0000-7000-8000-00000000000F")?
+    w.columns([
+        column("a", "text"), column("b", "boolean"), column("c", "bytes"), column("d", "json"), column("e", "enum"),
+        column("f", "int"), column("g", "decimal"), column("h", "float"), column("i", "date"), column("j", "time"),
+        column("k", "timestamp"), column("l", "id"), column("m", "id"), column("n", "null"), column("o", "list(int)"),
+        column("p", "list(int, text)"), column("q", "list(list(int))"),
+    ])?
+    w.begin_row()?
+    w.text("a\"b\n")?
+    w.bool(true)?
+    w.bytes([0u8, 255u8])?
+    w.json(r#"{"a": 1}"#)?
+    w.choice("open")?
+    w.int(LARGEST_PLAIN_INT + 1)?
+    w.decimal(hemolith.value.read_decimal("-0.125")?)?
+    w.float(0.1f64)?
+    w.date(0)?
+    w.time(1)?
+    w.timestamp(0)?
+    w.id(id)?
+    w.id_in("Post", id)?
+    w.missing()?
+    w.begin_list()?
+    w.int(1)?
+    w.missing()?
+    w.end_list()?
+    w.begin_list()?
+    w.begin_item()?
+    w.int(1)?
+    w.text("a")?
+    w.end_item()?
+    w.begin_item()?
+    w.int(2)?
+    w.missing()?
+    w.end_item()?
+    w.end_list()?
+    w.begin_list()?
+    w.begin_list()?
+    w.end_list()?
+    w.missing()?
+    w.end_list()?
+    w.end_row()?
+    w.changed(3)
+    w.finish()?
+    assert written(w).contains(r#""rows":[["a\"b\n",true,"00ff",{"a": 1},"open","9007199254740992","-0.125",0.1,"1970-01-01","00:00:00.000001","1970-01-01T00:00:00Z","019b0000-0000-7000-8000-00000000000f",{"table":"Post","id":"019b0000-0000-7000-8000-00000000000f"},null,[1,null],[[1,"a"],[2,null]],[[],null]]],"changed":3,"complete":true}"#)
+    assert outcome(w.ready()) == "whole"
+}
+
+test "a change has no columns or rows, and that's not the same as no rows" {
+    let w = AnswerWriter.new()
+    w.changed(7)
+    w.finish()?
+    assert written(w) == r#"{"changed":7,"complete":true}"#
+    let a = read_answer(w.ready())?
+    assert a.table.is_none() && a.changed == 7
+    let empty = AnswerWriter.new()
+    empty.columns([column("a", "int")])?
+    empty.finish()?
+    let b = read_answer(empty.ready())?
+    assert b.table is .Some(t) && t.row_count() == 0 && t.columns().len() == 1 && t.row(0).is_none()
+}
+
+test "an answer that fails says so, and never says it's complete" {
+    let e = Error { kind: .Broken, code: "damaged", message: "A page is \"damaged\".", position: .Some(Position { start: 1, end: 2, line: 3, column: 4 }) }
+    // Before anything has left, the error is all there is.
+    let early = AnswerWriter.new()
+    early.columns([column("a", "int")])?
+    early.begin_row()?
+    early.int(1)?
+    early.end_row()?
+    early.finish_with_error(e)
+    assert written(early) == r#"{"error":{"code":"damaged","message":"A page is \"damaged\".","position":{"start":1,"end":2,"line":3,"column":4}}}"#
+    // After that, it goes on the end. The row that was being written is dropped.
+    let late = AnswerWriter.new()
+    late.columns([column("a", "int"), column("b", "list(int)")])?
+    late.begin_row()?
+    late.int(1)?
+    late.missing()?
+    late.end_row()?
+    let all = late.ready().to_vec()
+    late.clear_ready()
+    late.begin_row()?
+    late.int(2)?
+    late.begin_list()?
+    late.int(3)?
+    late.finish_with_error(e)
+    all.push_bytes(late.ready())
+    assert (all.to_str() ?? "").contains(r#""rows":[[1,null]],"error":{"code":"damaged","#)
+    assert outcome(all) == "refused: damaged"
+    // Once it's finished, nothing can turn it into an error.
+    let done = AnswerWriter.new()
+    done.finish()?
+    done.finish_with_error(e)
+    assert outcome(done.ready()) == "whole"
+}
+
+test "an error keeps its place and its details" {
+    let e = Error {
+        kind: .Conflict, code: "delete_blocked", message: "Something still points at it.",
+        position: .Some(Position { start: 0, end: 6, line: 1, column: 1 }),
+        details: [
+            Detail { name: "correction", value: .Text("cost") },
+            Detail { name: "count", value: .Int(std.i64.MIN) },
+            Detail { name: "small", value: .Int(-3) },
+            Detail { name: "blockers", value: hemolith.value.read_json(r#"[{"table":"Inspection","count":2}]"#)? },
+            Detail { name: "none", value: .Missing },
+            Detail { name: "sure", value: .Bool(true) },
+        ],
+    }
+    let out = std.bytes.Bytes.new()
+    push_error(mut out, e)
+    try { let _ = read_answer(out.view_of())?; assert false } catch {
+        AnswerError.Refused(got) => {
+            assert got.kind is .NotSent
+            assert got.code == e.code && got.message == e.message && got.position == e.position
+            assert got.details.len() == 6
+            assert got.details[0].value is .Text(t) && t == "cost"
+            // An int that JavaScript would round travels as text, and there's no column to say it's an int.
+            assert got.details[1].value is .Text(t) && t == "-9223372036854775808"
+            assert got.details[2].value is .Int(-3)
+            assert got.details[3].value is .Json(j) && j.text() == r#"[{"table":"Inspection","count":2}]"#
+            assert got.details[4].value is .Missing
+            assert got.details[5].value is .Bool(true)
+        },
+        _ => { assert false },
+    }
+}
+
+@timeout(ms: 60000)
+test "random answers come back the same, in every detail" (seed: u64) {
+    let p = picker(seed * 7 + 1)
+    for _ in 0..400 {
+        let made = make_answer(mut p)?
+        let back = read_answer(made.text) catch { e => { std.test.fail_msg("$e in ${std.text.from_utf8_lossy(made.text)}"); return } }
+        let .Some(t) = back.table else { assert false; return }
+        assert t.columns() == made.columns
+        assert t.row_count() == made.rows.len()
+        for r in 0..made.rows.len() {
+            let .Some(cells) = t.row(r) else { assert false; return }
+            assert cells.len() == made.rows[r].len()
+            for c in 0..cells.len() { assert same_cell(cells[c], made.rows[r][c]) }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "the start of an answer never passes for all of it" (seed: u64) {
+    let p = picker(seed * 11 + 3)
+    for _ in 0..30 {
+        let made = make_answer(mut p)?
+        for n in 0..made.text.len() {
+            if outcome(made.text[0..n]) != "incomplete" { std.test.fail_msg("${outcome(made.text[0..n])}: ${std.text.from_utf8_lossy(made.text[0..n])}") }
+        }
+    }
+}
+
+test "the start of a refusal is incomplete too" {
+    let e = Error.new(.Broken, "damaged", "\u{1f6a2} \u{0}").with_detail("a", "b")
+    let out = std.bytes.Bytes.new()
+    push_error(mut out, e)
+    let body = out.view_of()
+    for n in 0..body.len() { assert outcome(body[0..n]) == "incomplete" }
+    assert outcome(body) == "refused: damaged"
+}
+
+test "answers that aren't right are refused" {
+    let head = r#"{"columns":[{"name":"a","type":"int"}],"rows":"#
+    let end = r#","changed":0,"complete":true}"#
+    let not_valid = [
+        "", "[]", "1", "{\"changed\":0,\"complete\":true} x", "{\"changed\":0,\"complete\":true}{}",
+        "{\"changed\":0,\"complete\":false}", "{\"changed\":0,\"complete\":1}", "{\"complete\":true,\"changed\":0}",
+        "{\"complete\":true}", "{\"changed\":0,\"changed\":0,\"complete\":true}", "{\"changed\":-1,\"complete\":true}",
+        "{\"changed\":0,\"complete\":true,\"error\":{\"code\":\"a\",\"message\":\"b\"}}",
+        "{\"changed\":0,\"complete\":true,}", "{\"changed\":0 \"complete\":true}",
+        "${head}[[1],[\"a\"]]$end", "${head}[[1,2]]$end", "${head}[[]]$end", "${head}[[1.5]]$end", "${head}[1]$end",
+        "${head}[[1]],\"rows\":[[2]]$end", "${head}[[1]],\"columns\":[]$end", "${head}[[9223372036854775808]]$end",
+        "${head}[[true]]$end", "${head}[[1],]$end", "{\"rows\":[]$end",
+        r#"{"columns":[{"name":"a","type":"money"}],"rows":[],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a"}],"rows":[],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a","type":"int"}],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a","type":"decimal(2)"}],"rows":[["1.5"]],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a","type":"text"}],"rows":[["\ud800"]],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a","type":"list(int, text)"}],"rows":[[[[1]]]],"changed":0,"complete":true}"#,
+        r#"{"columns":[{"name":"a","type":"id"}],"rows":[[{"id":"019b0000-0000-7000-8000-000000000001"}]],"changed":0,"complete":true}"#,
+    ]
+    for body in not_valid {
+        if body.is_empty() { assert outcome(body) == "incomplete" } else if outcome(body) != "not valid" { std.test.fail_msg("${outcome(body)}: $body") }
+    }
+    assert outcome(b"{\"\xff\":1}") == "not valid"
+    // It ended properly, but never said it was all there.
+    assert outcome("${head}[[1]],\"changed\":0}") == "incomplete"
+    assert outcome("{}") == "incomplete"
+    assert outcome("{\"changed\":0}") == "incomplete"
+    // Something new from a later server doesn't get in the way.
+    assert outcome(r#"{"columns":[{"name":"a","type":"int","unit":["kg"]}],"rows":[[1]],"took_ms":{"a":[1]},"changed":0,"complete":true}"#) == "whole"
+    assert outcome(" {\"columns\" : [ { \"type\":\"int\" , \"name\":\"a\"} ] , \"rows\":[ [ 1 ] ,[2]] , \"changed\": 0,\"complete\" :true } \n") == "whole"
+}
+
+test "JSON can be 128 levels deep in an answer, and no deeper" {
+    for depth in [1u64, 126, 127, 128, 129, 5000] {
+        let json = std.bytes.Bytes.new()
+        for _ in 0..depth { json.push_byte('[') }
+        for _ in 0..depth { json.push_byte(']') }
+        let w = AnswerWriter.new()
+        w.columns([column("a", "list(json)")])?
+        w.begin_row()?
+        w.begin_list()?
+        let took = try w.json(json.view_of())
+        assert took.is_ok() == (depth <= 128)
+        // Whoever made it, reading has the same limit.
+        let body = std.bytes.Bytes.new()
+        body.push_str(r#"{"columns":[{"name":"a","type":"list(json)"}],"rows":[[["#)
+        body.push_bytes(json.view_of())
+        body.push_str(r#"]]],"changed":0,"complete":true}"#)
+        assert outcome(body.view_of()) == (if depth <= 128 { "whole" } else { "not valid" })
+        if took.is_ok() {
+            w.end_list()?
+            w.end_row()?
+            w.finish()?
+            assert w.ready() == body.view_of()
+        }
+    }
+}
+
+test "types read back from their names" {
+    let good = ["text", "boolean", "bytes", "json", "enum", "int", "decimal", "decimal(0)", "decimal(28)", "float", "date", "time", "timestamp", "id", "null", "list(int)", "list(int, text)", "list(list(int, decimal(2)), list(id))"]
+    for name in good {
+        let .Some(t) = ColumnType.from_name(name) else { std.test.fail_msg(name); return }
+        assert t.name() == name
+    }
+    for name in ["", "Text", "decimal(29)", "decimal(99)", "decimal(100)", "decimal()", "decimal(2", "decimal(-1)", "list", "list()", "list(int", "list(int,text)", "list(int, )", "int ", "text)", "row", "list(int))"] {
+        if ColumnType.from_name(name).is_some() { std.test.fail_msg(name) }
+    }
+    for depth in [MAX_LIST_DEPTH, MAX_LIST_DEPTH + 1, 100_000u64] {
+        let deep = std.bytes.Bytes.new()
+        for _ in 0..depth { deep.push_str("list(") }
+        deep.push_str("int")
+        for _ in 0..depth { deep.push_byte(')') }
+        assert ColumnType.from_name(deep.to_str()?).is_some() == (depth <= MAX_LIST_DEPTH)
+    }
+    let deep: ColumnType = .Int
+    for _ in 0..MAX_LIST_DEPTH + 1 { deep = .List([deep]) }
+    let w = AnswerWriter.new()
+    let took = try w.columns([Column { name: "a", kind: deep }])
+    assert took.is_err()
+}
