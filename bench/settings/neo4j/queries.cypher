@@ -1,14 +1,15 @@
 // The queries the driver sends. Each starts with its name.
+// A relationship type here only ever joins one kind of node to another, so most far ends need no label, which saves a check.
 
 // name: order_by_id
-MATCH (o:Order {id: $id})<-[:PLACED]-(c:Customer)
+MATCH (o:Order {id: $id})<-[:PLACED]-(c)
 RETURN o.id, c.id, o.placed_at, o.status, o.total, o.note
 
 // name: customer_by_email
 MATCH (c:Customer {email: $email}) RETURN c.id, c.email, c.name, c.city, c.joined, c.note
 
 // name: customer_orders
-MATCH (c:Customer {id: $id}) OPTIONAL MATCH (c)-[:PLACED]->(o:Order)
+MATCH (c:Customer {id: $id}) OPTIONAL MATCH (c)-[:PLACED]->(o)
 RETURN c.name, o.id AS id, o.placed_at AS at, o.status, o.total ORDER BY at DESC, id DESC LIMIT 10
 
 // name: products_by_category
@@ -45,11 +46,14 @@ MATCH (o:Order {id: $id}) SET o.status = $status RETURN 1
 MATCH (o:Order {id: $id}) DETACH DELETE o RETURN 1
 
 // name: friends_of_friends
-MATCH (me:Person {id: $id})-[:FRIEND]-(f:Person)
+MATCH (me:Person {id: $id})-[:FRIEND]-(f)
 WITH me, collect(f) AS mine
-UNWIND mine AS f
-MATCH (f)-[:FRIEND]-(other:Person) WHERE other <> me
-WITH mine, other, count(*) AS shared WHERE NOT other IN mine
+CALL (me, mine) {
+  UNWIND mine AS f
+  MATCH (f)-[:FRIEND]-(other) WHERE other <> me
+  RETURN other, count(*) AS shared
+}
+WITH mine, other, shared WHERE NOT other IN mine
 RETURN other.id AS id, shared ORDER BY shared DESC, id LIMIT 20
 
 // name: reachable_3
@@ -62,6 +66,6 @@ MATCH p = SHORTEST 1 (a:Person {id: $from})-[:FRIEND]-+(b:Person {id: $to}) RETU
 MATCH p = SHORTEST 1 (a:Person {id: $from})-[r:FRIEND WHERE r.since >= $since]-+(b:Person {id: $to}) RETURN [n IN nodes(p) | n.id]
 
 // name: friend_feed
-MATCH (:Person {id: $id})-[:FRIEND]-(f:Person)-[:WROTE]->(p:Post)
+MATCH (:Person {id: $id})-[:FRIEND]-(f)-[:WROTE]->(p)
 WITH f, p, p.created_at AS at, p.id AS id ORDER BY at DESC, id DESC LIMIT 10
 RETURN id, at, f.id, f.name, p.text, COUNT { (p)<-[:LIKES]-() } ORDER BY at DESC, id DESC

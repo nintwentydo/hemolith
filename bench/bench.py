@@ -8,6 +8,7 @@ A step that has already finished is skipped, unless you pass --again. See README
 """
 
 import argparse
+import atexit
 import contextlib
 import datetime
 import fcntl
@@ -30,12 +31,12 @@ SETTINGS = os.path.join(HERE, "settings")
 TOOLS = "baselines-tools"
 MEMORY = 3 << 30
 PRESETS = {
-    # A chunk is the workloads that share one turn of the timing lock.
-    "first": {"repeats": 3, "seconds": 3.0, "warm": 1.5, "settle": 12.0},
+    # The warm-up here comes after settling, so it only has to wake things up on the timing cores.
+    "first": {"repeats": 3, "seconds": 3.0, "warm": 1.0, "settle": 12.0},
     "final": {"repeats": 5, "seconds": 10.0, "warm": 5.0, "settle": 40.0},
 }
 CLIENTS = [1, 8, 32]
-LONGEST_CHUNK = 290  # seconds. The lock may be held for five minutes at most
+LONGEST_TURN = 290  # seconds. The lock may be held for five minutes at most
 
 
 def say(text):
@@ -111,6 +112,8 @@ class Bench:
         if os.path.exists(self.done(*parts)) and not self.args.again:
             say(f"{' '.join(parts)}: already done")
             return True
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.done(*parts))
         return False
 
     def mark(self, *parts):
@@ -158,7 +161,7 @@ class Bench:
         return f"baselines-{db['name']}"
 
     def docker_args(self, db, data, cores, memory=MEMORY):
-        a = ["docker", "run", "--name", self.container(db), "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}",
+        a = ["docker", "run", "--name", self.container(db), "--label", f"baselines.run={os.getpid()}", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}",
              "--memory", str(memory), "--memory-swap", str(memory), "--shm-size", "1g", "--cpuset-cpus", cores,
              "--ulimit", "nofile=65536:65536", "--stop-timeout", "120",
              "-e", f"CORES={len(core_list(self.args.server_cores))}", "-e", f"GOMAXPROCS={len(core_list(self.args.server_cores))}",
@@ -308,7 +311,7 @@ class Bench:
             plain = self.plain_csv() if db.get("plain_csv") else None
             # Loading isn't timed, so it may use more memory and cores than the measurements do.
             for step in db.get("prepare") or []:
-                c = self.docker_args(db, data, "0-23", 4 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
+                c = self.docker_args(db, data, "0-23", 5 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
                 c[c.index("--name") + 1] += f"-prepare-{self.size}"
                 if step.get("entrypoint"):
                     c += ["--entrypoint", step["entrypoint"]]
@@ -453,122 +456,76 @@ class Bench:
 
     # ------------------------------------------------------------ timing
 
-    def chunks(self):
-        """Group workloads so each turn of the lock stays short. Each write workload gets a chunk and a fresh copy of its own."""
-        p = PRESETS[self.args.preset]
-        slack = 2.0  # a slow request can outlast the end of its repeat
-        each = len(self.counts()) * (p["warm"] + p["repeats"] * p["seconds"] + slack)
-        out, group = [], []
-        for w in self.workloads(writes=False):
-            if group and (len(group) + 1) * each > min(LONGEST_CHUNK, self.args.chunk):
-                out.append(group)
-                group = []
-            group.append(w)
-        if group:
-            out.append(group)
-        out += [[w] for w in self.workloads(writes=True)]
-        for c in out:
-            if len(c) * each > LONGEST_CHUNK and not self.args.no_lock:
-                raise SystemExit(f"{c} would hold the timing lock for {len(c) * each:.0f} s, and the most allowed is {LONGEST_CHUNK} s")
-        return out, each
-
     def counts(self):
         return [int(c) for c in self.args.clients.split(",")]
 
-    def time(self):
-        chunks, each = self.chunks()
-        dbs = self.databases()
+    def workload_seconds(self):
         p = PRESETS[self.args.preset]
-        locked = sum(len(c) for c in chunks) * each * len(dbs)
-        outside = len(dbs) * sum(45 + len(c) * p["settle"] for c in chunks)
-        say(f"timing {len(dbs)} databases: about {locked / 60:.0f} min measuring, and up to {outside / 60:.0f} min of copying, "
-            "starting, settling and checking, plus any wait for the lock")
-        for chunk in chunks:
-            for db in dbs:
-                missing = [w for w in chunk if self.args.again or not os.path.exists(self.result_path(db, w))]
-                if missing:
-                    self.time_chunk(db, missing)
+        return len(self.counts()) * (p["warm"] + p["repeats"] * p["seconds"])
+
+    def turns(self):
+        """Plan the turns of the timing lock. Each is a list of (database, workloads).
+
+        A turn takes every database in order, one running at a time. For each it does a few read workloads and then at most
+        one write workload, so every write workload starts from a new copy of the loaded data.
+        """
+        dbs = self.databases()
+        todo = lambda db, w: self.args.again or not os.path.exists(self.result_path(db, w))
+        room = max(1, int(min(self.args.turn, LONGEST_TURN - 15) // self.workload_seconds()))
+        reads, writes = self.workloads(writes=False), self.workloads(writes=True)
+        if self.args.no_lock:
+            room = 10**6  # nothing to share, so each database does everything it can in one go
+        out = []
+        while reads or writes:
+            share = max(1, room // len(dbs) - bool(writes))
+            now, reads = reads[:share], reads[share:]
+            now += writes[:1]
+            writes = writes[1:]
+            turn = [(db, [w for w in now if todo(db, w)]) for db in dbs]
+            turn = [(db, ws) for db, ws in turn if ws]
+            while turn:  # split a turn that's too long, which happens when there's room for less than one workload each
+                part = []
+                while turn and (not part or sum(len(ws) for _, ws in part) + len(turn[0][1]) <= room):
+                    part.append(turn.pop(0))
+                out.append(part)
+        longest = max((sum(len(ws) for _, ws in t) for t in out), default=0) * self.workload_seconds()
+        if longest > LONGEST_TURN and not self.args.no_lock:
+            raise SystemExit(f"a turn would hold the timing lock for {longest:.0f} s, and the most allowed is {LONGEST_TURN} s")
+        return out
+
+    def time(self):
+        turns = self.turns()
+        jobs = sum(len(ws) for t in turns for _, ws in t)
+        say(f"{jobs} workloads to time in {len(turns)} turns of the lock: about {jobs * self.workload_seconds() / 60:.0f} min measuring, and "
+            f"{len(turns) * 1.5:.0f} to {len(turns) * 4} min of copying, starting, settling and checking, plus any wait for the lock")
+        for turn in turns:
+            self.time_turn(turn)
 
     def result_path(self, db, workload):
         return os.path.join(self.raw, f"time-{db['name']}{self.args.tag}-{workload}.json")
 
-    def time_chunk(self, db, workloads, plant=None, full_copy=False, options=(), save=True):
-        """Settle outside the lock on the quiet cores, take the lock, move to the timing cores, measure, let go."""
-        p = PRESETS[self.args.preset]
-        a = self.args
-        name = db["name"]
-        write = any(w in self.spec["writes"] for w in workloads)
-        data = self.fresh(db, "timing", full_copy) if db["is_database"] else None
-        out = ensure(os.path.join(self.home, name, "out"))
-        options = [*a.opt, *options]
-        embedded = db.get("embedded")
-        with self.server(db, data, a.quiet_cores) as server:
-            client_name = f"baselines-{name}-client"
-            args = ["-workloads", ",".join(workloads), "-clients", a.clients, "-repeats", str(p["repeats"]),
-                    "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(p["settle"]),
-                    "-limit", str(a.limit), "-out", self.inside(db, out), "-disk", self.disk]
-            if embedded:
-                args += ["-cgroup", "/sys/fs/cgroup"]
-            elif server:
-                args += ["-cgroup", server.cgroup]
-            if plant:
-                args += ["-plant", plant]
-            proc = subprocess.Popen(self.driver_command(db, "time", *args, data=data, name=client_name, options=options),
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            try:
-                expect(proc, "READY")
-                memory = self.memory_seen(db, server, client_name)
-                waited = time.time()
-                with held_lock(a.lock, a.no_lock):
-                    waited = time.time() - waited
-                    began = time.time()
-                    guard = None
-                    if not a.no_lock:
-                        guard = threading.Timer(LONGEST_CHUNK, proc.kill)
-                        guard.start()
-                    if embedded:
-                        move_container(client_name, a.server_cores)
-                    else:
-                        if server:
-                            move_container(server.name, a.server_cores)
-                        move_process(proc.pid, a.client_cores)
-                    proc.stdin.write("GO\n")
-                    proc.stdin.flush()
-                    lines = expect(proc, "DONE")
-                    if guard:
-                        guard.cancel()
-                    if server:
-                        move_container(server.name, a.quiet_cores)
-                    held = time.time() - began
-            finally:
-                if proc.poll() is None:
-                    proc.stdin.close()
-                    try:
-                        proc.wait(60)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-            if proc.returncode:
-                raise SystemExit(f"{name}: the driver failed")
-            for line in lines:
-                if line.startswith("RESULT"):
-                    print(f"  {name:9}{line[6:]}", flush=True)
-            say(f"{name}: held the lock for {held:.0f} s after waiting {waited:.0f} s")
-            results = read_json(os.path.join(out, "measurements.json"))
-            balance = self.balance(db, data, out) if write and db["is_database"] else None
-            settings = json.loads(self.drive(db, "settings", data=data, options=options)) if save else {}
-        for m in results:
-            m["notes"] = verdict(m, balance)
-        if save:
-            for w in workloads:
-                write_json(self.result_path(db, w), {
-                    "database": name + a.tag, "label": db["label"] + (f" ({a.tag.strip('+')})" if a.tag else ""),
-                    "is_database": db["is_database"], "embedded": bool(embedded), "isolation": db["isolation"], "workload": w, "size": self.size,
-                    "preset": a.preset, "options": options, "server_cores": a.server_cores,
-                    "client_cores": a.server_cores if embedded else a.client_cores, "memory": memory, "settings": settings,
-                    "balance": balance, "measurements": [m for m in results if m["workload"] == w]})
-        if data:
-            self.remove(data)
-        return results, balance
+    def time_turn(self, turn, **how):
+        """Get everything ready outside the lock, on the quiet cores. Take the lock, measure one at a time, and let go."""
+        runs = [Run(self, db, ws, quiet=k, **how) for k, (db, ws) in enumerate(turn)]
+        try:
+            at_once([r.start for r in runs])
+            waited = time.time()
+            with held_lock(self.args.lock, self.args.no_lock):
+                waited = time.time() - waited
+                began = time.time()
+                for r in runs:
+                    r.measure(None if self.args.no_lock else began + LONGEST_TURN)
+                held = time.time() - began
+            say(f"held the lock for {held:.0f} s after waiting {waited:.0f} s")
+            at_once([r.finish for r in runs])
+        finally:
+            for r in runs:
+                r.close()
+        return runs
+
+    def time_chunk(self, db, workloads, **how):
+        r = self.time_turn([(db, workloads)], **how)[0]
+        return r.results, r.balance
 
     def memory_seen(self, db, server, client_name):
         """The cap that Linux is really applying, read back from the cgroup."""
@@ -676,6 +633,132 @@ class Bench:
         self.safety()
         self.time()
         self.report()
+
+
+def clean_up():
+    """Leave no container of ours behind, however this ends."""
+    left = capture(["docker", "ps", "-aq", "--filter", f"label=baselines.run={os.getpid()}"], check=False).split()
+    if left:
+        run(["docker", "rm", "-f", *left], stdout=subprocess.DEVNULL, check=False)
+
+
+class Run:
+    """One database with a few workloads, from a new copy of the data to saved results."""
+
+    def __init__(self, bench, db, workloads, quiet=0, plant=None, full_copy=False, options=(), save=True):
+        self.bench, self.db, self.workloads, self.plant = bench, db, workloads, plant
+        self.full_copy, self.save = full_copy, save
+        self.options = [*bench.args.opt, *options]
+        self.embedded = bool(db.get("embedded"))
+        self.client = f"baselines-{db['name']}-client-{bench.size}-{os.getpid()}"
+        self.write = any(w in bench.spec["writes"] for w in workloads)
+        spare = bench.args.quiet_sets.split("/")  # so that databases settling together don't share cores
+        self.quiet_cores, self.quiet_client = spare[quiet % len(spare)].split(":")
+        self.results, self.balance, self.proc, self.data, self.server, self.context = [], None, None, None, None, None
+        self.settings, self.memory, self.lines = {}, None, []
+
+    def start(self):
+        b, db = self.bench, self.db
+        p = PRESETS[b.args.preset]
+        if db["is_database"]:
+            self.data = b.fresh(db, "timing", self.full_copy)
+        self.context = b.server(db, self.data, self.quiet_cores)
+        self.server = self.context.__enter__()
+        self.out = ensure(os.path.join(b.home, db["name"], "out"))
+        self.settings = json.loads(b.drive(db, "settings", data=self.data, options=self.options))
+        args = ["-workloads", ",".join(self.workloads), "-clients", b.args.clients, "-repeats", str(p["repeats"]),
+                "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(p["settle"]),
+                "-limit", str(b.args.limit), "-out", b.inside(db, self.out), "-disk", b.disk]
+        if self.embedded:
+            args += ["-cgroup", "/sys/fs/cgroup"]
+        elif self.server:
+            args += ["-cgroup", self.server.cgroup]
+        if self.plant:
+            args += ["-plant", self.plant]
+        cores = self.quiet_cores if self.embedded else self.quiet_client
+        self.proc = subprocess.Popen(b.driver_command(db, "time", *args, data=self.data, name=self.client, options=self.options, cores=cores),
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        expect(self.proc, "READY")
+        self.memory = b.memory_seen(db, self.server, self.client)
+
+    def measure(self, deadline):
+        a = self.bench.args
+        guard = None
+        if deadline:
+            guard = threading.Timer(max(1, deadline - time.time()), self.proc.kill)
+            guard.start()
+        try:
+            if self.embedded:
+                move_container(self.client, a.server_cores)
+            else:
+                if self.server:
+                    move_container(self.server.name, a.server_cores)
+                move_process(self.proc.pid, a.client_cores)
+            self.proc.stdin.write("GO\n")
+            self.proc.stdin.flush()
+            self.lines = expect(self.proc, "DONE")
+        finally:
+            if guard:
+                guard.cancel()
+        if self.server:  # off the timing cores before the next database starts
+            move_container(self.server.name, self.quiet_cores)
+
+    def finish(self):
+        b, db = self.bench, self.db
+        self.proc.stdin.close()
+        if self.proc.wait(60):
+            raise SystemExit(f"{db['name']}: the driver failed")
+        for line in self.lines:
+            if line.startswith("RESULT"):
+                print(f"  {db['name']:9}{line[6:]}", flush=True)
+        self.results = read_json(os.path.join(self.out, "measurements.json"))
+        if self.write and db["is_database"]:
+            self.balance = b.balance(db, self.data, self.out)
+        for m in self.results:
+            wrote = m["workload"] in b.spec["writes"]
+            m["notes"] = verdict(m, self.balance if wrote else None)
+        a = b.args
+        for w in self.workloads if self.save else ():
+            write_json(b.result_path(db, w), {
+                "database": db["name"] + a.tag, "label": db["label"] + (f" ({a.tag.strip('+')})" if a.tag else ""),
+                "is_database": db["is_database"], "embedded": self.embedded, "isolation": db["isolation"], "workload": w, "size": b.size,
+                "preset": a.preset, "options": self.options, "server_cores": a.server_cores,
+                "client_cores": a.server_cores if self.embedded else a.client_cores, "memory": self.memory, "settings": self.settings,
+                "balance": self.balance if w in b.spec["writes"] else None,
+                "measurements": [m for m in self.results if m["workload"] == w]})
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.stdin.close()
+            try:
+                self.proc.wait(30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if self.context:
+            self.context.__exit__(None, None, None)
+            self.context = None
+        if self.data:
+            self.bench.remove(self.data)
+            self.data = None
+
+
+def at_once(jobs):
+    """Run these side by side, and raise the first failure once all have stopped."""
+    failures = []
+
+    def go(job):
+        try:
+            job()
+        except BaseException as e:  # a SystemExit in a thread would otherwise vanish
+            failures.append(e)
+
+    threads = [threading.Thread(target=go, args=(j,)) for j in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if failures:
+        raise failures[0]
 
 
 class Server:
@@ -938,7 +1021,8 @@ def main():
     p.add_argument("--quiet-cores", default="20-23", help="where servers sit outside the lock")
     p.add_argument("--quiet-client-cores", default="16-19", help="where the client sits outside the lock")
     p.add_argument("--limit", type=float, default=10, help="seconds before a slow request counts as failed")
-    p.add_argument("--chunk", type=float, default=240, help="most seconds to hold the lock at once")
+    p.add_argument("--quiet-sets", default="20-23:16-19/12-15:16-19/8-11:16-19", help="SERVER:CLIENT cores for each database settling at the same time")
+    p.add_argument("--turn", type=float, default=275, help="most seconds to hold the lock at once")
     p.add_argument("--lock", default="/mnt/data/databases/.timing.lock")
     p.add_argument("--no-lock", action="store_true", help="on a machine nothing else is using")
     p.add_argument("--work", default="/mnt/data/databases/baselines", help="databases go here. It must be a real disk")
@@ -958,6 +1042,7 @@ def main():
     if a.size == "large" and a.step == "plant":
         p.error("plant mistakes on tiny or small data")
     os.makedirs(a.work, exist_ok=True)
+    atexit.register(clean_up)
     getattr(Bench(a), a.step.replace("-", "_"))()
 
 

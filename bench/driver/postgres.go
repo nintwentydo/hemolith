@@ -144,8 +144,30 @@ func (d *pgDB) Load(ctx context.Context, csvDir string) error {
 			return err
 		}
 	}
-	_, err = conn.Exec(ctx, "CHECKPOINT")
-	return err
+	return d.trimLog(ctx, conn)
+}
+
+// trimLog gets rid of the gigabytes of spare log files that loading leaves behind, because every timed copy would carry them.
+// Postgres only drops a spare file once it has been used, so use them up, a file at a time.
+func (d *pgDB) trimLog(ctx context.Context, conn *pgx.Conn) error {
+	for range 40 {
+		for range 50 {
+			if _, err := conn.Exec(ctx, "SELECT pg_logical_emit_message(false, 'spare', ''), pg_switch_wal()"); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.Exec(ctx, "CHECKPOINT"); err != nil {
+			return err
+		}
+		var left int64
+		if err := conn.QueryRow(ctx, "SELECT sum(size)::bigint FROM pg_ls_waldir()").Scan(&left); err != nil {
+			return err
+		}
+		if left < 1800<<20 { // min_wal_size, and the 800 MB this loop has just used
+			return nil
+		}
+	}
+	return nil
 }
 
 // runGroup runs statements four at a time.

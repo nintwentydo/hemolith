@@ -53,9 +53,9 @@ WITH one AS MATERIALIZED (SELECT friend FROM friendships WHERE person = $1),
      two AS MATERIALIZED (
         SELECT friend FROM one
         UNION SELECT f.friend FROM one JOIN friendships f ON f.person = one.friend)
-SELECT count(*) FROM (
+SELECT count(DISTINCT friend) FROM (
     SELECT friend FROM two
-    UNION SELECT f.friend FROM two JOIN friendships f ON f.person = two.friend) three
+    UNION ALL SELECT f.friend FROM two JOIN friendships f ON f.person = two.friend) three
 WHERE friend <> $1;
 
 -- name: route

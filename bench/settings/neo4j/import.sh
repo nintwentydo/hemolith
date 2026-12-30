@@ -4,10 +4,10 @@ set -e
 rm -rf /data/conf
 cp -r /var/lib/neo4j/conf /data/conf
 cp /settings/neo4j/neo4j.conf /data/conf/neo4j.conf
-export NEO4J_CONF=/data/conf HEAP_SIZE=1200m
+export NEO4J_CONF=/data/conf HEAP_SIZE=1600m
 h=/settings/neo4j/import
 exec /var/lib/neo4j/bin/neo4j-admin database import full neo4j \
-  --id-type=integer --max-off-heap-memory=2500m --threads=8 --report-file=/data/import.report \
+  --id-type=integer --max-off-heap-memory=1600m --threads=8 --report-file=/data/import.report \
   --nodes=Customer=$h/customers.csv,/csv/plain/customers.csv \
   --nodes=Product=$h/products.csv,/csv/plain/products.csv \
   --nodes=Order=$h/orders.csv,/csv/plain/orders.csv \
