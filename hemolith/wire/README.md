@@ -39,7 +39,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
-- **Keep your side of the connection open until you have the answer, and wait for it before you send the next request.** If you close your side, the server takes it that you've left. It stops if it still can, and sends nothing. A request to `/manage` is treated the same way if you've sent more than 64 KB after it.
+- **Keep your side of the connection open until you have the answer, and wait for it before you send the next request.** If you close your side, the server takes it that you've left. It stops if it still can, and sends nothing. A request to `/manage` is treated the same way if you've sent 64 KB or more after it.
 
 ### Naming a request
 

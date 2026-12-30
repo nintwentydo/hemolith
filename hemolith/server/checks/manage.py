@@ -16,6 +16,8 @@ again at the same address. The checks that need the stand-in's bad disk are left
 
 import argparse
 import base64
+import http.client
+import itertools
 import json
 import os
 import random
@@ -30,7 +32,7 @@ from pathlib import Path
 sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "access" / "checks"))
 import expected
 from answers import Wrong, expect, run, run_on
-from client import DATABASES, TABLES, Refused, basic, build, permission, side_by_side
+from client import DATABASES, TABLES, Incomplete, Refused, basic, build, permission, side_by_side
 from given import Given
 
 STATUS = {
@@ -340,7 +342,7 @@ def saving_fails(server):
         for action, fields in try_changes(root, n):
             n += 1
             if "database" in fields and fates not in ("n", "f", "o"):
-                # A layer looks after its own list of databases, so there's no second try to put it back.
+                # A layer looks after its own list of databases, so there's no second try to put it back. See `unsure_databases`.
                 continue
             root.ask(f"disk {fates}")
             try:
@@ -371,6 +373,47 @@ def saving_fails(server):
         expect(everything(root) == before, f"after {fates}, what was saved isn't what was in use")
         expect(works(server, "keep", first), f"after {fates}, the password is another one")
     print(f"      {n} changes met a bad disk")
+
+
+def unsure_databases(server):
+    """After a save of the databases that nobody knows about, nobody hears anything about them until it's certain what's there."""
+    root = server.client()
+    root.manage("create_role", role="r")
+    root.manage("grant", role="r", permissions=[permission("read:1"), permission("read:1.1")])
+    names = lambda: root.manage("list_databases")["databases"]
+    n = 0
+    for first, then in itertools.product("ow", ["", "O", "N", "W", "F"]):
+        for action in ("create_database", "remove_database"):
+            n += 1
+            name = f"d{n}"
+            if action == "remove_database":
+                root.manage("create_database", database=name)
+            before = names()
+            changed = [*before, name] if action == "create_database" else [x for x in before if x != name]
+            root.ask(f"disk {first}{then}")
+            try:
+                raise Wrong(f"{action} was confirmed with {first}{then}: {root.manage(action, database=name)}")
+            except Refused as e:
+                expect((e.status, e.code, e.maybe_done) == (500, "not_saved", True), f"{action} with {first}{then} got {e.status} {e.error}")
+            if then:
+                for what, more in [("list_databases", {}), ("create_database", {"database": name}), ("remove_database", {"database": name}), ("create_database", {"database": "shop"}), ("remove_database", {"database": "never"}), ("list_roles", {}),
+                                   ("grant", {"role": "r", "permissions": [permission("add:1")]}), ("grant", {"role": "r", "permissions": [{"allow": "structure", "database": name}]}), ("revoke", {"role": "r", "permissions": [permission("read:1")]})]:
+                    try:
+                        raise Wrong(f"after {action} with {first}{then}, {what} {more} got {root.manage(what, **more)}")
+                    except Refused as e:
+                        expect((e.status, e.code, e.maybe_done) == (503, "not_saved", False), f"after {action} with {first}{then}, {what} {more} got {e.status} {e.error}")
+                expect([u["name"] for u in root.manage("list_users")["users"]] == ["root"] and root.value("may read:1.1 0") == "yes yes", "users or queries had to wait as well")
+                root.ask("disk y")
+            there = changed if first == "w" else before
+            expect(names() == there, f"{action} with {first}{then} left {names()}")
+            server.crash()
+            root = server.client()
+            expect(names() == there, f"after {action} with {first}{then} and a crash, there's {names()}")
+            # Sending it again gives what the README says.
+            again = tried(root, action, database=name)
+            expect(again == ({} if first == "o" else "name_taken" if action == "create_database" else "unknown_database"), f"{action} again after {first}{then} got {again}")
+            expect(names() == changed, f"{action} again after {first}{then} left {names()}")
+    expect(root.manage("list_roles")["roles"][0]["permissions"] == [permission("read:1"), permission("read:1.1")], "a role changed")
 
 
 def unsure_settles_itself(server):
@@ -597,6 +640,65 @@ def waiting_with_an_old_password(server):
         expect(everything(root) == before, f"{what} happened")
 
 
+def lists_with_an_old_password(server):
+    """The same, for a list. It only waits for a turn while the server isn't sure what's on its disk."""
+    root = server.client()
+    # The thread that would try again is kept busy for the whole check, so that it's always the change that has the turn.
+    root.ask("upkeep 100000")
+    calls = -1
+    while calls != (calls := int(root.value("upkeep"))):
+        time.sleep(1)
+    for how in ("replace_password", "remove_user"):
+        for what in ("list_users", "list_roles", "list_databases"):
+            old = root.manage("create_user", user="boss", kind="admin")["password"]
+            root.ask("disk wN")
+            expect(tried(root, "create_role", role="unsure") == "not_saved", "it was sure")
+            saving = Saving(server, how, user="boss")
+            with raw(server, "boss", old, json.dumps({"action": what}).encode()) as s:
+                time.sleep(0.3)
+                saving.finish()
+                got = s.recv(65536)
+            expect(b" 401 " in got.split(b"\r\n")[0] and b"bad_login" in got, f"after {how}, {what} got {got}")
+            if how == "replace_password":
+                root.manage("remove_user", user="boss")
+
+
+def in_pieces(server):
+    """A request can come in chunks of any size, as the README says."""
+    root = server.client()
+    login = basic(server.names[0], server.passwords[server.names[0]])
+    for n, size in enumerate((1, 7, 1000)):
+        body = json.dumps({"action": "create_role", "role": f"r{n}"}).encode()
+        chunks = b"".join(b"%x\r\n%s\r\n" % (len(body[i: i + size]), body[i: i + size]) for i in range(0, len(body), size)) + b"0\r\n\r\n"
+        with socket.create_connection(server.address, 30) as s:
+            s.sendall(f"POST /manage HTTP/1.1\r\nHost: localhost\r\nAuthorization: {login}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".encode() + chunks)
+            got = s.recv(65536)
+        expect(got.startswith(b"HTTP/1.1 200 ") and got.endswith(b'{"complete":true}'), f"chunks of {size} got {got}")
+        expect(f"r{n}" in [r["name"] for r in root.manage("list_roles")["roles"]], f"chunks of {size} made nothing")
+
+
+def a_clean_end(server):
+    """A client that goes on sending after its last request still gets the answer, and then an ordinary end."""
+    login = basic("root", server.passwords["root"])
+    for go in range(3):
+        saving = Saving(server, "create_role", role=f"slow{go}")
+        body = json.dumps({"action": "create_role", "role": f"last{go}"}).encode()
+        with socket.create_connection(server.address, 30) as s:
+            s.sendall(f"POST /manage HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {login}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            saving.finish()
+            got = s.recv(65536)
+            # The server has nothing more to say now, and hasn't read this.
+            try:
+                for _ in range(20):
+                    s.sendall(b"x" * 1000)
+                    time.sleep(0.005)
+                s.shutdown(socket.SHUT_WR)
+                rest = s.recv(65536)
+            except OSError as e:
+                raise Wrong(f"the connection was cut: {e}") from None
+        expect(got.endswith(b'{"complete":true}') and not rest, f"it got {got} and {rest}")
+
+
 def someone_else_with_the_same_login(server):
     """A manager's request never goes on as someone new who was given the same name and password."""
     root = server.client()
@@ -717,6 +819,14 @@ def other_limits(server):
     expect(root.manage("list_roles") == {"roles": []}, "it happened anyway")
 
 
+def tried_query(server):
+    """How a query that runs for a minute ended."""
+    try:
+        return server.client(timeout=90).ask("wait 60000")
+    except (Refused, Incomplete, OSError, http.client.HTTPException) as e:
+        return repr(e)
+
+
 def stopping(server):
     """A change that's still waiting when the server is told to stop now does nothing, and says so. The one that's being
     saved is finished."""
@@ -734,11 +844,21 @@ def stopping(server):
         time.sleep(0.002)
     second = threading.Thread(target=change, args=("second",))
     second.start()
+    # This one ends when the server cuts requests short, which it does when it's told a second time.
+    query = threading.Thread(target=lambda: got.update(query=tried_query(server)))
+    query.start()
     time.sleep(0.2)
     server.process.send_signal(signal.SIGTERM)
-    time.sleep(0.1)
-    expect(not got, "the first was saved too soon to say anything")
-    expect(server.stop()[0] == 0, "it didn't stop well")
+    until = time.monotonic() + 20
+    while "\nStopping\n" not in server.log():
+        expect(time.monotonic() < until, "it never began to stop")
+        time.sleep(0.01)
+    server.process.send_signal(signal.SIGTERM)
+    query.join()
+    expect(list(got) == ["query"], f"the first was saved too soon to say anything: {got}")
+    (server.folder / "users.go").touch()
+    server.stopped = True
+    expect(server.process.wait(20) == 0, "it didn't stop well")
     for t in (first, second):
         t.join()
     server.start()
@@ -891,6 +1011,20 @@ def tables_by_name(server):
     root.manage("grant", role="s", permissions=[permission(x) for x in ("read:1.1", "change:1.1", "delete:1")])
     left = root.manage("revoke", role="s", permissions=[permission("read:1.1"), permission("change:1.1")])
     expect(left == {"still_allowed_by": [permission("delete:1")]}, f"still allowed by {left}")
+    # One that still allows two of them is only there once.
+    root.manage("grant", role="s", permissions=[permission(x) for x in ("add:1.1", "add:1.9", "add:1")])
+    left = root.manage("revoke", role="s", permissions=[permission("add:1.1"), permission("add:1.9")])
+    expect(left == {"still_allowed_by": [permission("add:1")]}, f"still allowed by {left}")
+    if not server.is_stand_in:
+        return
+    # When tables can't be read, a list without them would look right and be wrong.
+    before = root.manage("list_roles")
+    root.ask("shut yes")
+    for what, more in [("list_roles", {}), ("grant", {"role": "s", "permissions": [permission("read:1.1")]}), ("revoke", {"role": "r", "permissions": [permission("read:1.1")]})]:
+        got = tried(root, what, **more)
+        expect(got == "database_unavailable", f"with no tables to go by, {what} got {got}")
+    root.ask("shut no")
+    expect(root.manage("list_roles") == before, "a role changed")
 
 
 # --- Secrets ----------------------------------------------------------------------------------------------
@@ -1085,14 +1219,14 @@ MB = 1 << 20
 ONE_AT_A_TIME = {"reading_bytes_per_byte": 4096, "query_reading_bytes": 16 * MB, "structure_reading_bytes": 16 * MB, "max_reading_bytes": 16 * MB, "small_reading_bytes": MB, "turn_wait_ms": 5000}
 PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
-    (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
-    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
+    (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
+    (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
     (databases_come_and_go, ["root"], {}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [saving_fails, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
+STAND_IN_ONLY = [saving_fails, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
 
 
 def check_given(a, chosen):

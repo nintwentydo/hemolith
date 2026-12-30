@@ -30,11 +30,18 @@ pub shareable service Management {
     fn save_users(state: [u8]) fails { hemolith.wire.Error }
 
     /// Every database there is now, in any order.
-    fn databases() -> Vec<Numbered>
+    ///
+    /// **Fail if it isn't certain what a restart would find,** which is so after a save that failed with `maybe_done`. The
+    /// list would look right, and someone who's finding out what became of their change would believe it. Give the kind
+    /// `Broken` and the code `not_saved`, without `maybe_done`, because asking changes nothing.
+    fn databases() -> Vec<Numbered> fails { hemolith.wire.Error }
 
-    /// Every table of this database now, or nothing if it isn't there any more. Permissions hold numbers, and
-    /// people use names. The order doesn't matter.
-    fn tables(database: u32) -> Vec<Numbered>
+    /// Every table of this database now, in any order, or nothing if the database isn't there any more. Permissions
+    /// hold numbers, and people use names.
+    ///
+    /// **Fail if they can't be read just now.** With no tables to go by, a list of roles would leave out permissions that
+    /// still count.
+    fn tables(database: u32) -> Vec<Numbered> fails { hemolith.wire.Error }
 
     /// Makes an empty database. The server has checked that no other has this name. It can be any text of up to 128
     /// bytes, slashes and control characters included, so **never make a file name out of it.** Use the number.
@@ -43,8 +50,9 @@ pub shareable service Management {
     /// Permissions for removed databases stay in the roles, and would come alive again.
     ///
     /// Returning means that it's saved, and that [[Database.allowed]] and [[Database.run]] find it. Failing works
-    /// as in [[Management.save_users]]. After `maybe_done`, say `Broken` to every later call until it's certain
-    /// what's on the disk.
+    /// as in [[Management.save_users]], but the server doesn't try to put anything back. After `maybe_done`, this,
+    /// [[Management.remove_database]] and [[Management.databases]] have to fail until the layer has made certain what's
+    /// on the disk. Requests that use a database can go on.
     fn create_database(name: str) fails { hemolith.wire.Error }
 
     /// Removes a database and everything in it.

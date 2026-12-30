@@ -45,7 +45,7 @@ priv enum Fate { Works, Fails, KeepsOld, WritesNew }
 @derive(Copy, Eq)
 priv enum Move {
     Take { who: u8 }, Settle { who: u8, fate: Fate }, Copy { who: u8 }, Refuse { who: u8 }, Save { who: u8, fate: Fate }, PutBack { who: u8, fate: Fate }, Show { who: u8 },
-    /// Someone asks for a list while nobody is making a change.
+    /// Someone asks for a list. That doesn't wait for a change that's running.
     List,
     /// The server tries again by itself.
     TryAgain { fate: Fate },
@@ -88,6 +88,14 @@ priv fn changed(who: u8, users: u8) -> u8 { if who == 0 { users | 1 } else { use
 
 priv fn is_changed(who: u8, users: u8) -> bool { changed(who, users) == users }
 
+/// What's different between memory and the disk, apart from what a change is doing at this moment. That one hasn't been
+/// confirmed, so a list from just before it is right.
+priv fn unexplained(d: Desk) -> u8 {
+    let different = d.live ^ d.disk
+    for who in 0u8..2 { if !(at(d, who) is .Waiting) && !(at(d, who) is .Told(_)) { different = different & ~(who + 1) } }
+    different
+}
+
 /// What's on the disk after trying to save `new`.
 priv fn wrote(d: Desk, fate: Fate, new: u8) -> u8 { if fate == .Works || fate == .WritesNew { new } else { d.disk } }
 
@@ -108,7 +116,7 @@ impl verify.Model<Desk, Move> for Saving {
                 .Told(_) => (),
             }
         }
-        if !s.taken && (!s.unsure || m.blunder == .ListsUnsure) { out.push(.List) }
+        if !s.unsure || m.blunder == .ListsUnsure { out.push(.List) }
         if !s.taken && s.unsure { for fate in FATES { out.push(.TryAgain { fate }) } }
         out.push(.Crash)
     }
@@ -148,7 +156,7 @@ impl verify.Model<Desk, Move> for Saving {
                 let .Saved(copy) = at(s, who) else { return .None }
                 told(Desk { live: copy, ..s }, who, .Done)
             },
-            .List => Desk { misled: s.misled || s.live != s.disk, ..s },
+            .List => Desk { misled: s.misled || unexplained(s) != 0, ..s },
             .TryAgain { fate } => Desk { disk: wrote(s, fate, s.live), unsure: fate != .Works, ..s },
             // Whoever hadn't heard back never will, and the server starts with what's on the disk.
             .Crash => {

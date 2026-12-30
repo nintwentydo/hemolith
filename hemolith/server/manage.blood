@@ -105,15 +105,15 @@ priv fn look(s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Ma
     match ready.wanted {
         .ListUsers => .Users([user_entry(u) for u in s.list_users(by) catch { e => fail refusal_for(e) }]),
         .ListRoles => {
-            let names = names_now()
+            let names = names_now()?
             let list: Vec<hemolith.wire.RoleEntry> = []
             for r in s.list_roles(by) catch { e => fail refusal_for(e) } {
-                let permissions: Option<Vec<hemolith.wire.Permission>> = match r.permissions { .Some(ps) => .Some(in_words(mut names, ps)), .None => .None }
+                let permissions: Option<Vec<hemolith.wire.Permission>> = match r.permissions { .Some(ps) => .Some(in_words(mut names, ps)?), .None => .None }
                 list.push(hemolith.wire.RoleEntry { name: r.name.clone(), permissions })
             }
             .Roles(list)
         },
-        _ => .Databases([d.name.clone() for d in in_order(Management.databases())]),
+        _ => .Databases([d.name.clone() for d in in_order(databases_now()?)]),
     }
 }
 
@@ -156,8 +156,8 @@ priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wir
         for p in given {
             for way in s.revoke(by, role, p) catch { e => fail refusal_for(e) } { if !left.contains(way) { left.push(way) } }
         }
-        let names = names_now()
-        return .StillAllowedBy(in_words(mut names, left))
+        let names = names_now()?
+        return .StillAllowedBy(in_words(mut names, left)?)
     }
     edit_users(mut s, by, ready.wanted) catch {
         hemolith.access.Error.NameTaken { name } => fail name_taken(ready.wanted, name),
@@ -200,17 +200,17 @@ priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire
 /// Only call this inside [[with_turn]], so that no other database can get the same name meanwhile.
 priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
     let _ = look_at(users) { s => try enter(s, ready) }?
-    let there = Management.databases()
+    let there = databases_now()?
     match ready.wanted {
         .CreateDatabase { database } => {
             if database.is_empty() { fail refusal_for(.NameEmpty) }
             if database.len() > hemolith.access.MAX_NAME_BYTES { fail refusal_for(.NameTooLong) }
             if number_of(there, database) is .Some(_) { fail name_taken(ready.wanted, database) }
-            Management.create_database(database) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
+            Management.create_database(database) catch { e => fail passed_on(e) }
         },
         .RemoveDatabase { database } => {
             let .Some(number) = number_of(there, database) else { fail no_such_database(database) }
-            Management.remove_database(number) catch { e => fail Refusal { status: status_of(e.refusal()), error: e } }
+            Management.remove_database(number) catch { e => fail passed_on(e) }
         },
         _ => fail refusal_for(.NotAllowed),
     }
@@ -219,6 +219,14 @@ priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Ma
 
 // --- Names and numbers ----------------------------------------------------------------------------
 
+/// The databases there are, or a refusal while nobody knows. Nothing is worked out from a list that may be wrong.
+priv fn databases_now() -> Vec<Numbered> needs { Management } fails { Refusal } { Management.databases() catch { e => fail passed_on(e) } }
+
+priv fn tables_now(database: u32) -> Vec<Numbered> needs { Management } fails { Refusal } { Management.tables(database) catch { e => fail passed_on(e) } }
+
+/// What the layer said, in its own words.
+priv fn passed_on(e: hemolith.wire.Error) -> Refusal { Refusal { status: status_of(e.refusal()), error: e.clone() } }
+
 priv fn number_of(list: [Numbered], name: str) -> Option<u32> {
     for x in list { if x.name == name { return .Some(x.number) } }
     .None
@@ -226,7 +234,7 @@ priv fn number_of(list: [Numbered], name: str) -> Option<u32> {
 
 /// Permissions with numbers, for a role to hold.
 priv fn numbered(permissions: [hemolith.wire.Permission]) -> Vec<hemolith.access.Permission> needs { Management } fails { Refusal } {
-    let databases = Management.databases()
+    let databases = databases_now()?
     // The tables of each database that's named, in order of name. Asking once for each permission could be slow.
     let tables: Map<u32, Vec<Numbered>> = Map.new<u32, Vec<Numbered>>()
     let found: Vec<hemolith.access.Permission> = []
@@ -237,7 +245,7 @@ priv fn numbered(permissions: [hemolith.wire.Permission]) -> Vec<hemolith.access
                 let number = database_number(databases, database)?
                 let which: hemolith.access.Tables = if table is .Some(name) {
                     if !tables.contains(number) {
-                        let list = Management.tables(number)
+                        let list = tables_now(number)?
                         list.sort_by { a, b => a.name.cmp(b.name) }
                         tables.insert(number, list)
                     }
@@ -269,11 +277,11 @@ priv fn table_number(tables: Map<u32, Vec<Numbered>>, database: u32, name: str) 
 /// The names behind numbers, each list looked up once and kept in order of number.
 priv struct Names { priv databases: Vec<Numbered>, priv tables: Map<u32, Vec<Numbered>> }
 
-priv fn names_now() -> Names needs { Management } { Names { databases: in_order(Management.databases()), tables: Map.new<u32, Vec<Numbered>>() } }
+priv fn names_now() -> Names needs { Management } fails { Refusal } { Names { databases: in_order(databases_now()?), tables: Map.new<u32, Vec<Numbered>>() } }
 
 /// Permissions as people know them. It leaves out those for a database or table that's gone. They allow nothing, and
 /// never will, because numbers aren't used again.
-priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> needs { Management } {
+priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) -> Vec<hemolith.wire.Permission> needs { Management } fails { Refusal } {
     let found: Vec<hemolith.wire.Permission> = []
     for p in permissions {
         match p {
@@ -283,7 +291,7 @@ priv fn in_words(mut names: Names, permissions: [hemolith.access.Permission]) ->
                 match tables {
                     .All => found.push(.Rows { action, database: name, table: .None }),
                     .One(table) => {
-                        if !names.tables.contains(database) { names.tables.insert(database, in_order(Management.tables(database))) }
+                        if !names.tables.contains(database) { names.tables.insert(database, in_order(tables_now(database)?)) }
                         let .Some(list) = names.tables.get_view(database) else { continue }
                         if name_of(list.view_of(), table) is .Some(table) { found.push(.Rows { action, database: name, table: .Some(table) }) }
                     },

@@ -50,6 +50,7 @@
 /// | `table NAME` | makes a table in this database |
 /// | `drop NAME` | drops a table of this database |
 /// | `disk LETTERS` | says how the next saves for `/manage` go, with a letter for each. `registry.blood` lists them. |
+/// | `shut yes` or `shut no` | whether `/manage` is told that no tables can be read |
 /// | `may PERMISSION MS` | asks twice whether the login may do that, with a pause between |
 /// | `runs` | how many queries have run so far, with this one |
 /// | `place MS` | waits, then says which place it ran in |
@@ -370,7 +371,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, database, words) } }
         one_text(mut answer, first, "$n")?
     }
-    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" { with_databases(kept, database, words, mut answer, send)? }
+    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" || first == "shut" { with_databases(kept, database, words, mut answer, send)? }
     else if first == "may" {
         let need = need_from(word(words, 1))?
         let before = work.allowed.may(need)
@@ -418,7 +419,8 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
         one_text(mut answer, "letters", left)?
         return
     }
-    if first == "disk" {
+    if first == "shut" { kept.with() { k => k.registry.with() { mut r => r.shut = word(words, 1) == "yes" } } }
+    else if first == "disk" {
         let letters = word(words, 1)
         kept.with() { k => k.fates.with() { mut f => f = letters.clone() } }
     } else {
@@ -433,7 +435,7 @@ priv fn has_replies(first: str) -> bool { first == "add" || first == "fill" || f
 /// Whether a query changes something, or would if it worked.
 priv fn changes(first: str) -> bool {
     has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "full" || first == "empty"
-        || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk"
+        || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut"
 }
 
 /// The write queries, in the order that a real one works in.
