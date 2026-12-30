@@ -114,6 +114,7 @@ priv fn explain(u: cli.Usage, args: Vec<str>) -> str {
         .Error { err: .UnknownFlag { flag, suggestion, .. } } => {
             // Everything from the `=` on is a value.
             let name = flag[0..flag.find("=") ?? flag.len()]
+            if flag.contains(" ") || flag.contains("\n") { return "A request that starts with a comment looks like an option. Use --file or standard input for it, or put -- by itself before it. $more" }
             let hint = if suggestion is .Some(s) { " Did you mean $s?" } else { "" }
             "There's no option called $name.$hint"
         },

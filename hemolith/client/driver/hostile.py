@@ -57,6 +57,7 @@ class Peer:
                 raise ConnectionError
             self.held += got
         body, self.held = self.held[:self.length], self.held[self.length:]
+        self.body = body
         self.seen.append((time.monotonic(), self.number, self.id, head.replace(self.id, b"?"), body))
 
     def send(self, data):
