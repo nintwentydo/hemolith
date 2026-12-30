@@ -284,3 +284,60 @@ test "saving: when the disk fails, everyone who was waiting hears it, and nobody
         provide { Tables.Stored(m) } { assert rows_text(m.schema(), "T")?.is_empty() }
     }
 }
+
+test "saving: a structure change that didn't fit on the disk leaves the old structure, and the next one works" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let numbers: Vec<u64> = []
+        {
+            let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for is_full in [true, false] {
+                let m = s.start()?
+                defer m.close()
+                let schema = m.schema()
+                assert schema.table_named("U").is_none()
+                numbers.push(m.structure().number)
+                let changes: Vec<hemolith.schema.Change> = if is_full { [new_table("U", [int_field("n")], [], .None), new_index("T", ["body"])] } else { [new_table("V", [ref_field("t", ["T"], .Restrict)], [], .None)] }
+                let applied = hemolith.schema.apply(schema, changes, 777)?
+                let next = applied.schema
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    hemolith.run.Changes.restructure(next, applied.steps)?
+                    if is_full {
+                        for i in 1u64..400 { let _ = put_row(next, "T", i, [("body", .Text("x".repeat(1000)))])? }
+                        Shaker.fill(true)
+                        let done = try save_it()
+                        Shaker.fill(false)
+                        assert done is .Err(.Failed(e)) && e.code == "disk_full"
+                        hemolith.run.Changes.undo()
+                        // The same request goes on with the structure there was.
+                        begin_now()?
+                        assert rows_text(schema, "T")?.is_empty()
+                        let _ = put_row(schema, "T", 500, [("body", .Text("fits"))])?
+                        save_it()?
+                    } else {
+                        let _ = put_row(next, "V", 1, [("t", ref_to(number_of_table(next, "T"), 500))])?
+                        save_it()?
+                    }
+                }
+            }
+        }
+        // The first one was never there, so the second carries on from the same structure.
+        assert numbers[0] == numbers[1]
+        let db = open("/db", small())?
+        defer db.close()
+        check_database(db)?
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        assert [t.name.clone() for t in m.schema().tables()] == ["T", "V"]
+        provide { Tables.Stored(m) } {
+            // The numbers of the rows that didn't fit are never used again.
+            assert rows_text(m.schema(), "T")? == ["400 body=fits"]
+            assert rows_text(m.schema(), "V")? == ["1 t=500"]
+        }
+    }
+}
