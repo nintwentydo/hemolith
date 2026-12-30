@@ -39,6 +39,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
+- **Keep your side of the connection open until you have the answer, and wait for it before you send the next request.** If you close your side, the server takes it that you've left. It stops if it still can, and sends nothing. A request to `/manage` is treated the same way if you've sent more than 64 KB after it.
 
 ### Naming a request
 
@@ -326,6 +327,7 @@ curl -u 'keeper:PASSWORD' -H 'Content-Type: application/json' \
 There's no `write_id` here, because keeping an answer would mean keeping a password. If an answer has `maybe_done`, or none comes, the change may have happened. **Send it again,** and the table above says what to expect if it had.
 
 - **`name_taken` after `create_user`:** the user may be yours from the first try. If nothing else makes users with that name, use `replace_password` to get a password that works.
+- **You may get `not_saved` for a while,** even for a list. The server doesn't know yet what's on its disk, so it can't give a sure answer. It keeps trying to find out.
 - **Sending a removal again is only safe if nobody has used the name again since.** Otherwise it removes the new one. If you aren't sure, look at the list first.
 
 ## Error codes
@@ -420,7 +422,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `too_busy` | Too many requests are running. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
-| 503 | `not_saved` | The server's disk failed, and nothing changed. | fix it |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |
 | 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
 | 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |

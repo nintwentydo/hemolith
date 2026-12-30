@@ -253,31 +253,61 @@ MISTAKES = [
     ("a change that wasn't saved is confirmed", S + "users.blood",
      "        if !e.maybe_done() { return .Err(Refusal { status: status_of(e.refusal()), error: e }) }\n", "        if !e.maybe_done() { return edited }\n", BLOOD_USERS),
     ("the old state isn't saved again", S + "users.blood",
-     "        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }\n", "        if !old.is_empty() { return .Err(undone()) }\n", BLOOD_USERS),
+     "        if (try settle(u)) is .Ok(_) { return .Err(undone()) }\n", "        if !is_sure(u) { return .Err(undone()) }\n", BLOOD_USERS),
     ("saving the old state fails, and the answer is sure that nothing changed", S + "users.blood",
-     "        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }\n", "        let _ = try Management.save_users(old.view_of())\n        if !old.is_empty() { return .Err(undone()) }\n", manage("saving fails")),
-    ("half of a refused change happens", S + "users.blood",
-     "    if edited is .Err(_) { return edited }\n", "", manage("tables by name")),
+     "        if (try settle(u)) is .Ok(_) { return .Err(undone()) }\n", "        let _ = try settle(u)\n        if !e.code.is_empty() { return .Err(undone()) }\n", manage("saving fails")),
+    ("a refused change is saved", S + "users.blood",
+     "    if edited is .Err(_) { return edited }\n", "", BLOOD_USERS),
     ("a change waits for its turn without end", S + "users.blood",
      "take(u.turn, 1, until)", "take(u.turn, 1, until + 1_000_000_000_000)", manage("waiting ends")),
     ("a list waits for a change", S + "manage.blood",
-     "            look_at(users) { s => try look(s, ready) }\n", "            with_turn(users, until) { look_at(users) { s => try look(s, ready) } }\n", manage("waiting ends")),
+     "only_looks(ready.wanted) && is_sure(users) {", "only_looks(ready.wanted) && is_sure(users) && false {", manage("waiting ends")),
+    ("a list is answered while nobody knows what's saved", S + "manage.blood",
+     "only_looks(ready.wanted) && is_sure(users) {", "only_looks(ready.wanted) {", manage("saving fails")),
+    ("a change goes ahead while nobody knows what's saved", S + "manage.blood",
+     "                else if (try settle(users)) is .Err(why) { .Err(why) }\n", "", manage("saving fails")),
+    ("the server forgets that nobody knows what's saved", S + "users.blood",
+     "        u.unsure.store(true, .Release)\n", "", BLOOD_USERS),
+    ("the server never tries again by itself", S + "manage.blood",
+     "            std.sys.Clock.sleep(std.time.millis(50))\n        }\n        settle_users()\n", "            std.sys.Clock.sleep(std.time.millis(50))\n        }\n", manage("unsure settles itself")),
+    ("stopping leaves something else on the disk", S + "server.blood",
+     "    settle_users()\n", "", manage("unsure settles itself")),
     ("a change goes ahead after its client has left", S + "manage.blood",
      "if stop() is .Some(why) { .Err(why) }", "if stop() is .Some(why) && false { .Err(why) }", manage("given up")),
+    ("a client that sent more before it left counts as waiting", S + "manage.blood",
+     "!still_waits(fd, mut c)", "has_left(fd, mut c)", manage("given up")),
+    ("a client that sent more than can be read counts as waiting", S + "socket.blood",
+     "        if c.rx.len() == before { return true }\n    }\n    false\n", "        if c.rx.len() == before { return true }\n    }\n    true\n", manage("given up")),
+    ("a client that has left still gets an answer", S + "manage.blood",
+     "            if left { return false }\n", "", manage("given up")),
+    ("a change begins when the server has to stop", S + "manage.blood",
+     "if phase(shared) >= STOPPING { .Some(", "if phase(shared) >= STOPPING && false { .Some(", manage("stopping")),
+    ("managing doesn't count as a running request", S + "manage.blood",
+     "shared) is .Some(e) { .Err(", "shared) is .Some(e) && false { .Err(", manage("other limits")),
+    ("the login isn't checked again once it's its turn", S + "manage.blood",
+     ("else { change_users(users) { mut s => try edit(mut s, ready) } }", "priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) ->", "    let by = enter(s, ready)?\n    // Logging in"),
+     ("else if entered is .Ok(by) { change_users(users) { mut s => try edit(mut s, ready, by) } } else { .Err(bad_login()) }",
+      "priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage, by: hemolith.access.Login) ->", "    // Logging in"), manage("waiting with an old password")),
+    ("the login isn't checked again before a database is made", S + "manage.blood",
+     "    let _ = look_at(users) { s => try enter(s, ready) }?\n", "", manage("waiting with an old password")),
+    ("an old request goes on as someone new with the same login", S + "manage.blood",
+     "    if by.number() != ready.number { fail bad_login() }\n", "", manage("someone else with the same login")),
+    ("databases are listed in any order", S + "manage.blood",
+     "for d in in_order(Management.databases())]", "for d in Management.databases()]", manage("odd names")),
     ("two databases get the same name", S + "manage.blood",
      "if number_of(there, database) is .Some(_) { fail", "if number_of(there, database) is .Some(_) && false { fail", manage("sent again")),
 
     # Managing: who may, and what a refusal gives away
     ("a manager can list databases", S + "manage.blood",
-     "            require_admin(s, by)?\n            .Databases(", "            .Databases(", manage("refusals hide names")),
+     (" | .ListUsers | .ListRoles => false,", " | .ListDatabases => true,"), (" | .ListDatabases | .ListUsers | .ListRoles => false,", " => true,"), manage("refusals hide names")),
     ("a manager can make databases", S + "manage.blood",
-     "s => try { require_admin(s, log_in_now(s, ready)?)? } }?", "s => try { let _ = log_in_now(s, ready)? } }?", manage("refusals hide names")),
+     (" | .ListUsers | .ListRoles => false,", "            | .CreateDatabase { .. } |"), (" | .CreateDatabase { .. } | .ListUsers | .ListRoles => false,", "            |"), manage("refusals hide names")),
     ("a grant looks for the database before it looks at who asks", S + "manage.blood",
-     "        require_admin(s, by)?\n        for p in numbered(", "        for p in numbered(", manage("refusals hide names")),
+     (" | .ListUsers | .ListRoles => false,", " | .Grant { .. } | .Revoke { .. }\n"), (" | .Grant { .. } | .ListUsers | .ListRoles => false,", " | .Revoke { .. }\n"), manage("refusals hide names")),
     ("a revoke looks for the database before it looks at who asks", S + "manage.blood",
-     "        require_admin(s, by)?\n        let given =", "        let given =", manage("refusals hide names")),
-    ("someone who can't manage anything hears about their request first", S + "manage.blood",
-     "    if s.kind(by) == .Some(.Ordinary) { fail say(.NotAllowed) }\n", "", manage("refusals hide names")),
+     (" | .ListUsers | .ListRoles => false,", " | .Grant { .. } | .Revoke { .. }\n"), (" | .Revoke { .. } | .ListUsers | .ListRoles => false,", " | .Grant { .. }\n"), manage("refusals hide names")),
+    ("someone who can't change anything waits for a turn like everyone else", S + "manage.blood",
+     "if entered is .Err(why) { .Err(why) }", "if entered is .Err(why) && false { .Err(why) }", manage("waiting ends")),
     ("a manager counts as an admin", A,
      ".Manager { .. } => .Manager, .Ordinary { .. } => .Ordinary })", ".Manager { .. } => .Admin, .Ordinary { .. } => .Ordinary })", BLOOD_KIND),
 
@@ -292,6 +322,8 @@ MISTAKES = [
      "    if !complete { fail AnswerError.Incomplete }\n", "", BLOOD_WIRE),
     ("a password that no login can use is accepted", S + "manage.blood",
      "    if password_length(ready.wanted) > MAX_PASSWORD_BYTES {", "    if password_length(ready.wanted) > 1_000_000 {", manage("nothing stops it")),
+    ("a password that no login can use can replace one", S + "manage.blood",
+     " | .ReplacePassword { password: .Some(p), .. } => p.len()", " => p.len()", manage("nothing stops it")),
     ("an error has the password in it", W + "manage.blood",
      "        else if key == \"password\" { fill(", "        else if key == \"password\" && f.password is .Some(was) { fail bad_field(key, \"The password is '$was' already.\") }\n        else if key == \"password\" { fill(", manage("passwords stay secret")),
     ("the log has a new password", S + "manage.blood",
@@ -331,7 +363,7 @@ def run(command, folder):
     # A mistake can leave a server that never stops, so the whole group goes when the time is up.
     process = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
-        return process.returncode, process.communicate(timeout=100)[0], process.returncode
+        return process.returncode, process.communicate(timeout=300)[0], process.returncode
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, 9)
         return None, "ran out of time", None
@@ -347,7 +379,7 @@ def check(folder, which):
         return code == 0, [f"test: {name}" for name in re.findall(r"assert failed in [\w.]+:hemolith\.\w+\.(.+?) \(", said)] or re.findall(r"^(.+) \(depth.*\n  fail", said, re.M), ""
     if not (folder / "stand_in").exists():
         _, said, code = run(["blood", "--db", "cache", "build", "hemolith/server/stand_in", "-o", "stand_in"], folder)
-        if code:
+        if code != 0:
             return False, [], "it doesn't compile: " + said[-900:]
     _, said, code = run([sys.executable, str(HERE / kind), "--program", str(folder / "stand_in"), "--only", words], folder)
     if code == 0 and "fine " not in said:

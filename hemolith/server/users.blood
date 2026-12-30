@@ -14,11 +14,14 @@ pub struct Users {
     /// Whoever makes a change holds this, from before the copy is made until it's in place. Otherwise the second of
     /// two at once would save a copy without the first.
     priv turn: std.sync.Semaphore,
+    /// Whether something else may be on the disk than what's in use, after a save that nobody knows about. Until
+    /// that's settled, nobody gets a sure answer about users and roles.
+    priv unsure: std.sync.Atomic<bool>,
 }
 
 /// `state` has to be what's saved.
 pub fn Users.new(move state: hemolith.access.State) -> Users {
-    Users { live: std.sync.Mutex.new(std.sync.Shared.new(move state)), turn: std.sync.Semaphore.new(1) }
+    Users { live: std.sync.Mutex.new(std.sync.Shared.new(move state)), turn: std.sync.Semaphore.new(1), unsure: std.sync.Atomic.new(false) }
 }
 
 /// Lets go of the memory, once the server has stopped.
@@ -61,25 +64,37 @@ priv fn with_turn<R>(u: Users, until: u64, body: || -> Result<R, Refusal>) -> Re
 /// saved, the copy is thrown away and nothing has changed.
 ///
 /// If a save fails without knowing, what's in use is saved again, so that the two are the same. If that fails too,
-/// the client hears that nobody knows. The next change that's saved settles it, because it saves everything.
+/// the client hears that nobody knows.
 ///
-/// Only call this inside [[with_turn]].
+/// Only call this inside [[with_turn]], after [[settle]].
 priv fn change_users<R>(u: Users, edit: |mut hemolith.access.State| -> Result<R, Refusal>) -> Result<R, Refusal> needs { Management } {
-    let before = look_at(u) { s => s.clone() }
-    let next = before.clone()
+    let next = look_at(u) { s => s.clone() }
     let edited = edit(mut next)
     if edited is .Err(_) { return edited }
     let bytes = next.to_bytes()
     let saved = try Management.save_users(bytes.view_of())
     if move saved is .Err(e) {
         if !e.maybe_done() { return .Err(Refusal { status: status_of(e.refusal()), error: e }) }
-        let old = before.to_bytes()
-        if (try Management.save_users(old.view_of())) is .Ok(_) { return .Err(undone()) }
+        u.unsure.store(true, .Release)
+        if (try settle(u)) is .Ok(_) { return .Err(undone()) }
         return .Err(Refusal { status: 500, error: e })
     }
     show(u, move next)
     edited
 }
+
+/// After a save that nobody knows about, saves what's in use, so that the two are surely the same again.
+///
+/// Without this, someone could hear that a user isn't there, and find it after a restart. Only call it inside
+/// [[with_turn]].
+priv fn settle(u: Users) needs { Management } fails { Refusal } {
+    if is_sure(u) { return }
+    let bytes = look_at(u) { s => s.to_bytes() }
+    Management.save_users(bytes.view_of()) catch { _ => fail still_unsure() }
+    u.unsure.store(false, .Release)
+}
+
+priv fn is_sure(u: Users) -> bool { !u.unsure.load(.Acquire) }
 
 /// Puts a saved state in the place of the one that's in use.
 priv fn show(u: Users, move next: hemolith.access.State) {
@@ -95,4 +110,8 @@ priv fn other_changes() -> Refusal {
 
 priv fn undone() -> Refusal {
     refusal(503, .Broken, "not_saved", "The disk failed while this was being saved. What was there before is saved again, so nothing changed.")
+}
+
+priv fn still_unsure() -> Refusal {
+    refusal(503, .Broken, "not_saved", "The disk failed during an earlier change to the users and roles, and it's still failing. This request did nothing.")
 }

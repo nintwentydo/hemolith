@@ -87,7 +87,7 @@ test "a request to manage something that isn't right is refused, and says why" {
         (r#"{"action":"create_user","user":"a","password":null}"#, "bad_request_field", "'password'"), (r#"{"action":"create_user","user":"a","password":["p"]}"#, "bad_request_field", "'password'"),
         (r#"{"action":"create_user","user":"a","roles":"r"}"#, "bad_request_field", "'roles'"), (r#"{"action":"create_user","user":"a","roles":["r",1]}"#, "bad_request_field", "'roles'"),
         (r#"{"action":"grant","role":"r","permissions":[]}"#, "bad_request_field", "nothing in it"), (r#"{"action":"grant","role":"r","permissions":{}}"#, "bad_request_field", "'permissions'"),
-        (r#"["action"]"#, "bad_request_field", "a JSON object"), ("", "bad_json", ""), (r#"{"action":"list_users"}}"#, "bad_json", ""), (r#"{"action":"list_users",}"#, "bad_json", ""),
+        (r#"["action"]"#, "bad_request_field", "a JSON object"), (r#""a""#, "bad_request_field", "a JSON object"), ("null", "bad_request_field", "a JSON object"), ("", "bad_json", ""), ("xyz", "bad_json", ""), ("}", "bad_json", ""), (",", "bad_json", ""), ("\u{0}", "bad_json", ""), (r#"{"action":"list_users"}}"#, "bad_json", ""), (r#"{"action":"list_users",}"#, "bad_json", ""),
         ("{\"action\":\"create_user\",\"user\":\"a\",\"roles\":[$many]}", "too_many_listed", "$MAX_LISTED"),
     ]
     for (json, code, part) in cases {

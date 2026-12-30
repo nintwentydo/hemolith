@@ -277,7 +277,7 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
             let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, database, words) } }
             one_text(mut answer, first, "$n")?
         }
-        else if first == "add_after" || first == "table" || first == "drop" || first == "disk" { with_databases(kept, database, words, mut answer, send)? }
+        else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" { with_databases(kept, database, words, mut answer, send)? }
         else if first == "may" {
             let need = need_from(word(words, 1))?
             let before = work.allowed.may(need)
@@ -316,6 +316,11 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
         kept.with() { k => k.book.with() { mut book => add_total(mut book, database, more) } }
         let total = kept.with() { k => k.book.with() { mut book => total_of(book, database) } }
         one_text(mut answer, "total", "$total")?
+        return
+    }
+    if first == "letters" {
+        let left = kept.with() { k => k.fates.with() { mut f => f.clone() } }
+        one_text(mut answer, "letters", left)?
         return
     }
     if first == "disk" {

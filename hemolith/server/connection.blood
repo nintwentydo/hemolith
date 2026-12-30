@@ -151,7 +151,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         whole = head.keep_alive
         let wanted = match move read { .Ok(wanted) => wanted, .Err(e) => fail .Refused(Refusal { status: status_of(e.refusal()), error: e }) }
         outcome.action = wanted.action()
-        return .Manage(ReadyToManage { wanted, name, password, keep: head.keep_alive })
+        return .Manage(ReadyToManage { wanted, name, password, number: login.number(), keep: head.keep_alive })
     }
     let kind: RequestKind = if path == .Structure { .Structure } else { .Query }
     let read = if head.chunked { read_chunks(fd, mut c, path, mut room, until, shared) { body => try hemolith.wire.read_request(body) }? }
