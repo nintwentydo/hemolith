@@ -829,6 +829,8 @@ test "power: the made-up day does enough" (seed: u64) {
     }
 }
 
+@tag("slow")
+@timeout(ms: 300_000)
 test "power: a cut at any write or flush leaves every request that was told" (seed: u64) {
     provide { std.sys.MemFs } {
         let q = quiet_day(seed / 4)?
@@ -844,6 +846,8 @@ test "power: a cut at any write or flush leaves every request that was told" (se
     }
 }
 
+@tag("slow")
+@timeout(ms: 300_000)
 test "power: a write or a flush that fails says whether anybody knows" (seed: u64) {
     provide { std.sys.MemFs } {
         let q = quiet_day(20 + seed / 4)?

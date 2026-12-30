@@ -127,7 +127,7 @@ class Workshop:
         return failed, wrong
 
     def test_now(self, target, *words):
-        done = self.blood("test", target, "--release", "--skip-tag", "slow", *words)
+        done = self.blood("test", target, "--release", *words)
         try:
             report = json.loads(done.stdout)
         except ValueError:
