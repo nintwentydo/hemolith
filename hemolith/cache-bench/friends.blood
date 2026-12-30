@@ -85,7 +85,7 @@ priv fn friends_of_friends(folder: str, threads: [u64], rounds: u64, fits: bool)
     defer std.sys.Fs.close_quiet(move file)
     let most = most_of(threads)
     let pages = if fits { s.pages + 100 } else { s.pages / 4 }
-    let config = hemolith.cache.Config { bytes: pages * (hemolith.pages.PAGE + 208) + most * 30_000, seats: most }
+    let config = hemolith.cache.Config { bytes: pages * (hemolith.pages.PAGE + 208) + most * 82_100, seats: most }
     let c = hemolith.cache.Cache.new(config)?
     defer hemolith.cache.Cache.close(move c)
     std.sys.Stdio.write_out("room for ${c.stats().frames} of ${s.pages} pages\n")?
@@ -115,7 +115,7 @@ priv fn cold(folder: str, threads: [u64], rounds: u64) needs { std.sys.Fs, std.t
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let most = most_of(threads)
-    let config = hemolith.cache.Config { bytes: (s.pages + 100) * (hemolith.pages.PAGE + 208) + most * 30_000, seats: most }
+    let config = hemolith.cache.Config { bytes: (s.pages + 100) * (hemolith.pages.PAGE + 208) + most * 82_100, seats: most }
     let all = questions(.Even, most, FILL)
     for same in [false, true] { for n in threads {
         let row = Row.new("")

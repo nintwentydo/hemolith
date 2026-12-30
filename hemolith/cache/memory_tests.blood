@@ -3,7 +3,8 @@ namespace hemolith.cache
 
 test "everything fits in the limit, and most of the limit is used" {
     for seats in [1u64, 8, 64] {
-        for bytes in [2_000_000u64, 3_333_333, 16 * 1024 * 1024, 64 * 1024 * 1024] {
+        for room in [500_000u64, 1_777_777, 16 * 1024 * 1024, 64 * 1024 * 1024] {
+            let bytes = room + seats * READ_BUFFERS
             let before = std.perf.heap_bytes()
             let c = Cache.new(Config { bytes, seats })?
             let used = std.perf.heap_bytes() - before
