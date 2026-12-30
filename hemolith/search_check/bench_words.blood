@@ -1,0 +1,71 @@
+/// Times splitting text into words.
+namespace hemolith.search_check
+
+/// Each line of `input` is one row's text.
+priv fn bench_words(input: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let lines = input.lines()
+    let splitting: Vec<u64> = []
+    let counting: Vec<u64> = []
+    let found: u64 = 0
+    for round in 0u64..8 {
+        let start = std.perf.now_ns()
+        found = 0
+        for line in lines { found += hemolith.search.words(line).len() }
+        let middle = std.perf.now_ns()
+        let total: u64 = 0
+        for line in lines { total += hemolith.search.count_words(line).total() }
+        let end = std.perf.now_ns()
+        assert total == found
+        // The first round only warms up.
+        if round > 0 {
+            splitting.push(middle - start)
+            counting.push(end - middle)
+        }
+    }
+    splitting.sort()
+    counting.sort()
+    std.sys.Stdio.write_out("${lines.len()} texts, ${input.len() / 1_000_000} MB, $found words\n")?
+    std.sys.Stdio.write_out("  split: ${pace(input.len(), splitting)}\n  split and count: ${pace(input.len(), counting)}\n")?
+}
+
+priv fn pace(bytes: u64, sorted: [u64]) -> str {
+    let median = sorted[sorted.len() / 2]
+    "median ${ms(median)} ms, lowest ${ms(sorted[0])}, highest ${ms(sorted[sorted.len() - 1])}, ${bytes * 1_000 / median} MB/s"
+}
+
+/// Texts made to be slow. Four times the text should take about four times as long.
+priv fn bench_strange() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let kinds = [
+        ("one word", "", "a"),
+        ("a.a.a.", "", "a."),
+        ("one letter with accents", "a", "\u{301}"),
+        ("one letter with marks out of order", "\u{915}", "\u{5b0}\u{93c}\u{94d}\u{5b7}"),
+        ("one kana with voicing marks", "\u{304b}", "\u{3099}"),
+        ("marks on their own", "", "\u{94d}\u{93c}"),
+        ("ignored characters after a joiner", "a-", "\u{200d}"),
+        ("Hangul parts", "", "\u{1112}\u{1161}\u{11ab}"),
+        ("Han", "", "\u{6771}\u{4eac}"),
+        ("Thai", "", "\u{e01}\u{e31}\u{e19}"),
+        ("Han and Latin in turn", "", "\u{6771}a"),
+        ("emoji", "", "\u{1f525}"),
+        ("unassigned", "", "\u{378}\u{10ffff}"),
+        ("spaces", "", " "),
+        ("letters to spell out", "", "\u{df}"),
+    ]
+    for (name, first, again) in kinds {
+        let times: Vec<u64> = []
+        let found: u64 = 0
+        for size in [1_000_000u64, 4_000_000] {
+            let text = first.clone()
+            text.push(again.repeat(size / again.len()))
+            let best = std.u64.MAX
+            for _ in 0u64..3 {
+                let start = std.perf.now_ns()
+                found = hemolith.search.count_words(text).total()
+                best = std.num.min(best, std.perf.now_ns() - start)
+            }
+            times.push(best)
+        }
+        std.sys.Stdio.write_out("  $name: 1 MB ${ms(times[0])} ms, 4 MB ${ms(times[1])} ms (${times[1] * 10 / times[0]} tenths), $found words\n")?
+    }
+}

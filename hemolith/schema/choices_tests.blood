@@ -1,0 +1,53 @@
+// Reading and printing the values that need names from the schema.
+namespace hemolith.schema
+
+priv const ID: str = "01930000-0000-7000-8000-000000000000"
+
+/// Reads some text as a type and prints it again, or says why not.
+priv fn there_and_back(s: Schema, text: str, kind: hemolith.value.FieldType) -> str {
+    let v = s.read_text(text, kind) catch { e => return e.code() }
+    printed(s, v, kind)
+}
+
+priv fn printed(s: Schema, v: hemolith.value.Value, kind: hemolith.value.FieldType) -> str {
+    let out: Vec<u8> = []
+    s.push_text(mut out, v, kind) catch { e => return if out.is_empty() { e.code() } else { "left something behind" } }
+    out.into_str() ?? "not text"
+}
+
+test "values that need names read back the same" {
+    let s = shop()?
+    let status = s.tables[1].fields[4].kind.clone()
+    let size = s.tables[1].fields[5].kind.clone()
+    assert there_and_back(s, "sent", status) == "sent"
+    assert there_and_back(s, "large", size) == "large"
+    assert there_and_back(s, "large", status) == "unknown_choice"
+    assert there_and_back(s, "", status) == "unknown_choice"
+    // A reference to one table is only an ID. To several, it says which.
+    let warehouse = s.tables[0].number
+    let shipment = s.tables[1].number
+    assert there_and_back(s, ID, .Reference([warehouse])) == ID
+    for name in ["Warehouse", "Shipment"] { assert there_and_back(s, "$name:$ID", .Reference([shipment, warehouse])) == "$name:$ID" }
+    assert there_and_back(s, "Bin:$ID", .Reference([shipment, warehouse])) == "unknown_table"
+    assert there_and_back(s, ID, .Reference([shipment, warehouse])) == "bad_value"
+    assert there_and_back(s, "Warehouse:x", .Reference([shipment, warehouse])) == "bad_value"
+    assert there_and_back(s, "12.50", .Decimal(2)) == "12.50"
+    assert there_and_back(s, "12.505", .Decimal(2)) == "bad_value"
+}
+
+test "a value that wouldn't read back the same isn't printed" {
+    let s = apply(shop()?, [table("Bin", [field("a", .Int)])], 0)?.schema
+    let (warehouse, shipment, bin) = (s.tables[0].number, s.tables[1].number, s.tables[2].number)
+    let row: hemolith.value.Value = .Reference(hemolith.value.RowRef { table: bin, id: hemolith.value.read_uuid(ID)? })
+    assert printed(s, row, .Reference([shipment, bin])) == "Bin:$ID"
+    // The field can't point to a Bin. With one table, the ID alone would have read back as a Warehouse.
+    assert printed(s, row, .Reference([shipment, warehouse])) == "bad_value"
+    assert printed(s, row, .Reference([warehouse])) == "bad_value"
+    assert printed(s, row, .Int) == "bad_value"
+    // Two enums can both have a choice that's written the same.
+    let first: hemolith.value.Value = .Enum(hemolith.value.EnumChoice { enum_type: s.enums[0].number, choice: 0 })
+    assert printed(s, first, .Enum(s.enums[0].number)) == "open"
+    assert printed(s, first, .Enum(s.enums[1].number)) == "bad_value"
+    assert printed(s, .Enum(hemolith.value.EnumChoice { enum_type: s.enums[0].number, choice: 9 }), .Enum(s.enums[0].number)) == "bad_value"
+    assert printed(s, .Missing, .Int) == "bad_value"
+}

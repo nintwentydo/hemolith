@@ -1,0 +1,114 @@
+namespace hemolith.value
+
+/// A clock that always says the same thing, before 1970 included.
+priv layer ClockAt(ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// Randomness that's the same byte over and over, and as many bytes as it likes.
+priv layer Always(byte: u8, most: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(std.num.min(n, most), byte) }
+}
+
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+priv const MS: i64 = 1_000_000
+priv const NOW: i64 = 1_798_000_000_000_000_000
+
+priv fn millisecond(id: std.Uuid) -> u64 { id.hi >> 16 }
+
+test "row IDs go up, whatever the clock does" {
+    let maker = IdMaker.new()
+    let last = std.Uuid.nil()
+    let borrowed = false
+    // Forwards, still, backwards a little, backwards to before 1970, and as far as a clock can say.
+    for ns in [NOW, NOW, NOW + MS, NOW - 5 * MS, -1, std.i64.MIN, 0, NOW + 9 * MS, std.i64.MAX, NOW] {
+        for random in [0u8, 0xffu8, 0x5au8] {
+            for _ in 0..200 {
+                let id = provide { ClockAt(ns), Always(random, std.u64.MAX) } { maker.next()? }
+                assert id > last
+                assert is_v7(id)
+                if millisecond(id).to_i64() > ns / MS && ns > 0 { borrowed = true }
+                last = id
+            }
+        }
+    }
+    assert borrowed
+}
+
+test "row IDs start with the time and don't repeat" {
+    provide { std.sys.Host } {
+        let maker = IdMaker.new()
+        let seen: Set<std.Uuid> = Set.new<std.Uuid>()
+        let before = (std.sys.Clock.wall().ns / MS).to_u64()
+        let last = maker.next()?
+        let closest = std.u64.MAX
+        for _ in 0..50_000 {
+            let id = maker.next()?
+            assert id > last && is_v7(id)
+            assert seen.insert(id)
+            // Two IDs in one millisecond are a random step of up to 2^56 apart.
+            if id.hi == last.hi { closest = std.num.min(closest, id.lo - last.lo) }
+            last = id
+        }
+        let after = (std.sys.Clock.wall().ns / MS).to_u64()
+        assert millisecond(last) >= before && millisecond(last) <= after + 1
+        // The chance of any of 50,000 steps being this small is about one in 90 million.
+        assert closest > 16_384
+    }
+}
+
+test "running out of steps moves to the next millisecond" {
+    // One step short of the end of this millisecond.
+    let full = std.Uuid { hi: (1000u64 << 16) | 0x7fff, lo: 0xbfff_ffff_ffff_ffff }
+    let maker = IdMaker.starting_after(full)?
+    let id = provide { ClockAt(0), Always(0, 1024) } { maker.next()? }
+    assert id > full && is_v7(id) && millisecond(id) == 1001
+}
+
+test "the very last millisecond is a refusal and not a repeat" {
+    let end = std.Uuid { hi: 0xffff_ffff_ffff_7fff, lo: 0xbfff_ffff_ffff_ffff }
+    let maker = IdMaker.starting_after(end)?
+    let r = try { provide { ClockAt(NOW), Always(0, 1024) } { maker.next()? } }
+    assert r is .Err(e) && e.kind is .IdsExhausted
+}
+
+test "only a row ID can be started after" {
+    // The next ID after either of the first two would have sorted before it.
+    let other_version = std.Uuid { hi: (1000u64 << 16) | 0xffff, lo: 0xbfff_ffff_ffff_ffff }
+    let no_variant = std.Uuid { hi: (1000u64 << 16) | 0x7000, lo: std.u64.MAX }
+    for id in [other_version, no_variant, std.Uuid.nil(), read_uuid("01930000-0000-4000-8000-000000000000")?] {
+        assert (try IdMaker.starting_after(id)) is .Err(e) && e.kind is .BadText
+    }
+    let last = read_uuid("01930000-0000-7000-8000-000000000000")?
+    let maker = IdMaker.starting_after(last)?
+    let id = provide { ClockAt(0), Always(0, 1024) } { maker.next()? }
+    assert id > last
+}
+
+test "no randomness is a refusal" {
+    for short in [0u64, 7u64] {
+        let maker = IdMaker.new()
+        let r = try { provide { ClockAt(NOW), Always(9, short) } { maker.next()? } }
+        assert r is .Err(e) && e.kind is .NoRandomness
+    }
+    let maker = IdMaker.new()
+    let r = try { provide { ClockAt(NOW), NoRandom } { maker.next()? } }
+    assert r is .Err(e) && e.kind is .NoRandomness
+    // And it carries on once there is some.
+    let id = provide { ClockAt(NOW), Always(9, 1024) } { maker.next()? }
+    assert is_v7(id)
+}
+
+test "only version 7 counts as a row ID" {
+    assert is_v7(read_uuid("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")?)
+    assert !is_v7(read_uuid("017f22e2-79b0-4cc3-98c4-dc0c0c07398f")?)
+    assert !is_v7(read_uuid("017f22e2-79b0-7cc3-18c4-dc0c0c07398f")?)
+    assert !is_v7(read_uuid("017f22e2-79b0-7cc3-d8c4-dc0c0c07398f")?)
+    assert !is_v7(std.Uuid.nil())
+}

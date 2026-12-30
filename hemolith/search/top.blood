@@ -1,0 +1,81 @@
+/// Keeps the best few of any number of results.
+namespace hemolith.search
+
+@derive(Copy, Eq, Show)
+pub struct Hit { pub value: f64, pub row: u64 }
+
+/// Which values come first: the smallest for distances, the largest for scores.
+@derive(Copy, Eq, Show)
+pub enum Best { Smallest, Largest }
+
+/// The best `limit` results so far. The best value comes first, and equal values go by the lowest
+/// row number. So the answer never depends on the order results arrive in. Two results with the
+/// same value and row number are both kept.
+///
+/// Memory grows with the results kept, never with `limit`, so any `limit` is safe.
+pub struct Top {
+    priv limit: u64
+    priv best: Best
+    /// The worst result kept is at the top.
+    priv kept: std.BinaryHeap<Ranked>
+}
+
+/// A smaller `Ranked` is a better result. `cost` is the value, or minus the value when the largest
+/// is best.
+@derive(Copy, Eq, Ord)
+priv struct Ranked { cost: f64, row: u64 }
+
+pub fn Top.new(limit: u64, best: Best) -> Top {
+    Top { limit, best, kept: std.BinaryHeap.new() }
+}
+
+/// Refuses NaN. Negative zero counts as zero.
+pub fn Top.offer(mut t: Top, value: f64, row: u64) fails { Error } {
+    if value.is_nan() { fail Error { kind: .NotANumber, row: .Some(row) } }
+    let cost = match t.best {
+        .Smallest => value + 0.0,
+        .Largest => 0.0 - value,
+    }
+    keep(mut t, Ranked { cost, row })
+}
+
+/// What a result has to match or beat to be kept. `.None` until there are `limit` results.
+priv fn worst_kept(t: Top) -> Option<f64> {
+    if t.kept.len() < t.limit { return .None }
+    let .Some(worst) = t.kept.peek_view() else { return .None }
+    .Some(match t.best {
+        .Smallest => worst.cost,
+        .Largest => 0.0 - worst.cost,
+    })
+}
+
+/// The results kept, best first.
+pub fn Top.finish(move t: Top) -> Vec<Hit> {
+    let Top { best, kept, .. } = move t
+    [
+        Hit {
+            value: match best {
+                .Smallest => r.cost,
+                .Largest => 0.0 - r.cost,
+            },
+            row: r.row,
+        }
+        for r in kept.into_sorted_vec()
+    ]
+}
+
+/// Adds everything `other` kept. Both must have the same `best`.
+priv fn absorb(mut t: Top, move other: Top) {
+    let Top { kept, .. } = move other
+    for r in kept.into_vec() { keep(mut t, r) }
+}
+
+@inline
+priv fn keep(mut t: Top, r: Ranked) {
+    if t.kept.len() < t.limit {
+        t.kept.push(r)
+        return
+    }
+    let beats_worst = if t.kept.peek_view() is .Some(worst) { r < worst } else { false }
+    if beats_worst { let _ = t.kept.replace_top(r) }
+}

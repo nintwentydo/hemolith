@@ -1,0 +1,295 @@
+/// Splits text into the words a row is found by, and a typed search into the words to look for.
+///
+/// - Letters, numbers and combining marks make words. Everything else ends one.
+/// - Two words with a joiner between them, such as `-` or `'`, are also one word run together.
+///   `SKU-1042` gives `sku`, `1042` and `sku1042`.
+/// - Scripts written without spaces give each letter and each neighbouring pair.
+/// - A word too long to keep is cut, and ends with a hash of the whole word.
+///
+/// The words are saved in indexes. A change to what comes out has to change [[RULES]] too.
+namespace hemolith.search
+
+/// Every word a row is found by, in order, with repeats.
+pub fn words(text: str) -> Vec<str> {
+    let s = Splitter.new(false)
+    // A fair guess for most text, to save growing it over and over.
+    s.words.reserve(text.len() / 8)
+    s.split(text)
+    s.words
+}
+
+/// A word, and how many times a text has it.
+@derive(Eq, Show)
+pub struct WordCount { pub word: str, pub times: u64 }
+
+/// The different words of one text, in byte order.
+@derive(Eq, Show)
+pub struct CountedWords {
+    priv words: Vec<WordCount>
+    /// Counts every repeat.
+    priv total: u64
+}
+
+pub fn CountedWords.words(c: CountedWords) -> [WordCount] { c.words }
+
+/// How many words the text has, counting every repeat.
+pub fn CountedWords.total(c: CountedWords) -> u64 { c.total }
+
+pub fn count_words(text: str) -> CountedWords {
+    let all = words(text)
+    let order = [Spot { start: first_bytes(all[at]), at } for at in 0..all.len()]
+    order.sort_unstable_by { (a: Spot, b: Spot) -> Ordering =>
+        // A zero at the end means the whole word is in `start`.
+        if a.start != b.start || a.start & 0xFF == 0 { a.start.cmp(b.start) } else { all[a.at].cmp(all[b.at]) }
+    }
+    let counted: Vec<WordCount> = []
+    for spot in order {
+        let last = counted.len()
+        if last > 0 && counted[last - 1].word == all[spot.at] {
+            counted[last - 1].times += 1
+        } else {
+            counted.push(WordCount { word: all[spot.at].clone(), times: 1 })
+        }
+    }
+    CountedWords { words: move counted, total: all.len() }
+}
+
+/// Where a word is, with its first bytes beside it. Most comparisons need nothing more.
+@derive(Copy)
+priv struct Spot { start: u64, at: u64 }
+
+/// The first 8 bytes as one number that sorts the same way, with zeros after a shorter word. No word
+/// has a zero byte in it.
+priv fn first_bytes(word: str) -> u64 {
+    let bytes: [u8] = word
+    let out: u64 = 0
+    for i in 0u64..8 { out = (out << 8) | (if i < bytes.len() { bytes[i].to_u64() } else { 0 }) }
+    out
+}
+
+/// What a person typed, ready to look for.
+@derive(Eq, Show)
+pub struct Search {
+    /// The different words, in byte order.
+    priv words: Vec<str>
+    /// The different things typed, in no useful order.
+    priv groups: Vec<Group>
+}
+
+/// One thing typed. The numbers are positions in [[Search]]'s words, in order, with no repeats.
+@derive(Eq, Ord, Show)
+priv struct Group {
+    /// A row has the group if it has all of these, or `joined`. Where neighbouring pairs were typed,
+    /// their single letters aren't listed, because a row with a pair always has both letters.
+    parts: Vec<u64>
+    joined: Option<u64>
+}
+
+/// Refuses a search with no words in it, because no row could be the right answer.
+pub fn read_search(text: str) -> Search fails { Error } {
+    let s = Splitter.new(true)
+    s.split(text)
+    if s.words.is_empty() { fail Error { kind: .NoWords } }
+    let distinct = s.words.clone()
+    distinct.sort_unstable()
+    distinct.dedup()
+    let place = [distinct.binary_search(w) ?? 0 for w in s.words]
+    // Typing something again asks for nothing more, and each repeat would cost another look at every
+    // matching row.
+    let groups: Vec<Group> = []
+    for g in s.groups {
+        let parts = [place[i] for i in g.parts]
+        parts.sort_unstable()
+        parts.dedup()
+        groups.push(Group { parts: move parts, joined: if g.joined is .Some(i) { .Some(place[i]) } else { .None } })
+    }
+    groups.sort_unstable()
+    groups.dedup()
+    Search { words: move distinct, groups: move groups }
+}
+
+/// The different words to look for, in byte order.
+pub fn Search.words(s: Search) -> [str] { s.words }
+
+/// The longest word kept whole, in bytes.
+priv const LONGEST: u64 = 200
+/// How much of a longer one is kept.
+priv const KEPT: u64 = 160
+
+/// A long word becomes its first 160 bytes, a `0x01` byte, and 32 hex digits of its SHA-256.
+priv fn shorten(word: view str) -> str {
+    if word.len() <= LONGEST { return word.to_owned() }
+    let out = word[0..word.floor_char_boundary(KEPT)].clone()
+    out.push_byte(1)
+    out.push(std.enc.hex_str(std.crypto.sha256(word)[0..16]))
+    out
+}
+
+/// What each byte of a text does.
+@derive(Copy, Eq)
+priv enum Byte { Ends, Joins, Letter, Wide }
+
+priv const BYTES: [Byte; 256] = byte_table()
+
+priv fn byte_table() -> [Byte; 256] {
+    let out = [Byte.Ends; 256]
+    for b in 0u64..256 {
+        if std.text.is_ascii_alnum(b.to_u8()) { out[b] = .Letter }
+        if b >= 128 { out[b] = .Wide }
+    }
+    for c in "-'._&".chars() { out[c.to_u64()] = .Joins }
+    out
+}
+
+/// Words joined by joiners make a chain. A chain is one thing typed.
+priv struct Splitter {
+    words: Vec<str>
+    known: Known
+    run: Run
+    /// The chain's finished runs, end to end, if there's more than one.
+    chain: str
+    runs: u64
+    /// No run in the chain has unspaced letters.
+    spaced: bool
+    keep_groups: bool
+    groups: Vec<Group>
+    parts: Vec<u64>
+}
+
+priv fn Splitter.new(keep_groups: bool) -> Splitter {
+    Splitter { words: [], known: Known { slots: [] }, run: Run { letters: "" }, chain: "", runs: 0, spaced: true, keep_groups, groups: [], parts: [] }
+}
+
+priv fn Splitter.split(mut s: Splitter, text: str) {
+    // Doing ASCII case first means an ASCII word is simply a slice of this.
+    let low = std.text.ascii_lower_str(text)
+    let bytes: [u8] = low
+    let at: u64 = 0
+    while at < bytes.len() {
+        match BYTES[bytes[at].to_u64()] {
+            .Letter => {
+                let end = at + 1
+                while end < bytes.len() && BYTES[bytes[end].to_u64()] == .Letter { end += 1 }
+                // Anything outside ASCII on either side could belong to the same word.
+                if s.run.letters.is_empty() && (end == bytes.len() || bytes[end] < 128) {
+                    let joiner = end < bytes.len() && BYTES[bytes[end].to_u64()] == .Joins
+                    s.add_ascii(low[at..end], joiner)
+                    at = end + 1
+                } else {
+                    push_ascii(mut s.run, low[at..end])
+                    at = end
+                }
+            },
+            .Wide => {
+                let next = std.text.decode_char(low, at)
+                at += next.len
+                match look_up(mut s.known, next.c) {
+                    .Ignored => {},
+                    .Joins => s.end_run(true),
+                    .Ends => s.end_run(false),
+                    .Settled => push_settled(mut s.run, next.c),
+                    .Becomes(f) => push_done(mut s.run, f),
+                    .Folds => push_folded(mut s.run, next.c),
+                }
+            },
+            .Joins => {
+                s.end_run(true)
+                at += 1
+            },
+            .Ends => {
+                s.end_run(false)
+                at += 1
+            },
+        }
+    }
+    s.end_run(false)
+}
+
+/// Adds a whole ASCII word and deals with whatever byte came after it.
+@inline
+priv fn Splitter.add_ascii(mut s: Splitter, word: view str, joiner: bool) {
+    if s.keep_groups { s.parts.push(s.words.len()) }
+    s.words.push(shorten(word))
+    if joiner || s.runs > 0 { s.chain.push(word) }
+    s.runs += 1
+    if !joiner { s.end_chain() }
+}
+
+/// Ends the word being collected, at a joiner or at anything else.
+priv fn Splitter.end_run(mut s: Splitter, joiner: bool) {
+    if s.run.unsettled {
+        s.run.letters = composed(s.run.letters)
+        s.run.unsettled = false
+    }
+    let empty = s.run.letters.is_empty()
+    if !empty {
+        if s.run.unspaced { s.add_unspaced() } else { s.add_part(0, s.run.letters.len()) }
+        if joiner || s.runs > 0 { s.chain.push(s.run.letters) }
+        s.runs += 1
+        s.run.letters.clear()
+        s.run.class = 0
+        s.run.unspaced = false
+    }
+    // A second joiner in a row ends the chain, like anything else.
+    if (!joiner || empty) && s.runs > 0 { s.end_chain() }
+}
+
+priv fn Splitter.end_chain(mut s: Splitter) {
+    let joined: Option<u64> = .None
+    if s.runs > 1 && s.spaced {
+        joined = .Some(s.words.len())
+        s.words.push(shorten(s.chain))
+    }
+    if s.keep_groups { s.groups.push(Group { parts: std.mem.take(mut s.parts), joined }) }
+    if !s.chain.is_empty() { s.chain.clear() }
+    s.runs = 0
+    s.spaced = true
+}
+
+/// Adds the run's letters from byte `from` up to `to` as one word that a match needs.
+@inline
+priv fn Splitter.add_part(mut s: Splitter, from: u64, to: u64) {
+    if s.keep_groups { s.parts.push(s.words.len()) }
+    s.words.push(shorten(s.run.letters[from..to]))
+}
+
+/// Splits a run with unspaced letters into stretches of one kind. `東京2020` is two stretches.
+priv fn Splitter.add_unspaced(mut s: Splitter) {
+    let size = s.run.letters.len()
+    let from: u64 = 0
+    let first = std.text.decode_char(s.run.letters, 0)
+    let unspaced = is_unspaced(first.c)
+    // Where each letter of an unspaced stretch starts. Its marks go with it.
+    let starts: Vec<u64> = [0]
+    let at = first.len
+    while at < size {
+        let next = std.text.decode_char(s.run.letters, at)
+        let same = is_unspaced(next.c) == unspaced
+        let mark = is_known_mark(mut s.known, next.c)
+        if !same && !mark {
+            s.add_stretch(from, at, unspaced, starts)
+            from = at
+            unspaced = !unspaced
+            starts.clear()
+            starts.push(at)
+        } else if unspaced && !mark {
+            starts.push(at)
+        }
+        at += next.len
+    }
+    s.add_stretch(from, size, unspaced, starts)
+}
+
+priv fn Splitter.add_stretch(mut s: Splitter, from: u64, to: u64, unspaced: bool, starts: [u64]) {
+    if !unspaced || starts.len() == 1 {
+        if unspaced { s.spaced = false }
+        s.add_part(from, to)
+        return
+    }
+    s.spaced = false
+    let count = starts.len()
+    for i in 0..count {
+        s.words.push(shorten(s.run.letters[starts[i]..if i + 1 < count { starts[i + 1] } else { to }]))
+    }
+    for i in 0..count - 1 { s.add_part(starts[i], if i + 2 < count { starts[i + 2] } else { to }) }
+}

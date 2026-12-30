@@ -1,0 +1,540 @@
+/// Particular cases, each with the answer written out by hand.
+namespace hemolith.access
+
+// --- Random sources -----------------------------------------------------------------------------
+
+priv layer BrokenRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+/// Gives one byte fewer than it was asked for, all zero.
+priv layer ShortRandom(keep: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(std.num.min(n, keep), 0) }
+}
+
+/// Gives the same byte over and over.
+priv layer SameByte(b: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(n, b) }
+}
+
+/// Counts up from `first`, starting again from 0 after 255.
+priv layer CountingUp(first: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { [((first + i) % 256).to_u8() for i in 0u64..n] }
+}
+
+// --- A server to try things on ------------------------------------------------------------------
+
+/// `root` is an admin. `max` and `mia` are managers. Max can hand out `reader` and made `una`, who
+/// has it. Mia can hand out `writer` and made `vic`. `writer` isn't on Max's list. Root made `sam`.
+priv struct Cast { state: State, root: Login, max: Login, mia: Login, una: Login, sam: Login }
+
+priv const ALL_READ: Permission = .Rows { action: .Read, database: 1, tables: .All }
+
+priv fn a_password(name: str) -> str { "a-password-just-for-$name" }
+
+priv fn cast() -> Cast needs { std.sys.Random } fails { Error } {
+    let s = State.new()?
+    let _ = taken(s.add_admin_without_login("root", .Some(a_password("root")))?)
+    let root = s.log_in("root", a_password("root"))?
+    s.create_role(root, "reader")?
+    s.create_role(root, "writer")?
+    s.grant(root, "reader", ALL_READ)?
+    let _ = taken(s.create_user(root, "max", .Manager, [], .Some(a_password("max")))?)
+    let _ = taken(s.create_user(root, "mia", .Manager, [], .Some(a_password("mia")))?)
+    s.allow_handing_out(root, "max", "reader")?
+    s.allow_handing_out(root, "mia", "writer")?
+    let max = s.log_in("max", a_password("max"))?
+    let mia = s.log_in("mia", a_password("mia"))?
+    let _ = taken(s.create_user(max, "una", .Ordinary, ["reader"], .Some(a_password("una")))?)
+    let _ = taken(s.create_user(mia, "vic", .Ordinary, ["writer"], .Some(a_password("vic")))?)
+    let _ = taken(s.create_user(root, "sam", .Ordinary, [], .Some(a_password("sam")))?)
+    let una = s.log_in("una", a_password("una"))?
+    let sam = s.log_in("sam", a_password("sam"))?
+    Cast { state: s, root, max, mia, una, sam }
+}
+
+/// Whether names lead to the right IDs, with none missing or left over. Saved bytes don't show this.
+priv fn names_match(s: State) -> bool {
+    for u in s.users { if s.user_ids.get_cloned_str(u.name) != .Some(u.id) { return false } }
+    for r in s.roles { if s.role_ids.get_cloned_str(r.name) != .Some(r.id) { return false } }
+    s.user_ids.len() == s.users.len() && s.role_ids.len() == s.roles.len()
+}
+
+/// Runs every operation as `by`, naming `user` and `role`, and answers with the error each one gave.
+/// Each starts from the same state, and has to leave it alone when it fails.
+priv fn try_everything(s: State, by: Login, user: str, role: str) -> Vec<str> needs { std.sys.Random } {
+    let replies: Vec<str> = []
+    let before = s.to_bytes()
+    for i in 0u64..15 {
+        let c = s.clone()
+        let reply = try {
+            if i == 0 { let _ = taken(c.create_user(by, "someone", .Ordinary, [role.clone()], .Some(a_password("someone")))?) }
+            if i == 1 { let _ = taken(c.create_user(by, "someone", .Manager, [], .Some(a_password("someone")))?) }
+            if i == 2 { let _ = taken(c.create_user(by, "someone", .Admin, [], .Some(a_password("someone")))?) }
+            if i == 3 { let _ = c.remove_user(by, user)? }
+            if i == 4 { let _ = taken(c.replace_password(by, user, .Some(a_password("new")))?) }
+            if i == 5 { c.give_role(by, user, role)? }
+            if i == 6 { c.take_role(by, user, role)? }
+            if i == 7 { c.allow_handing_out(by, user, role)? }
+            if i == 8 { let _ = c.stop_handing_out(by, user, role)? }
+            if i == 9 { c.create_role(by, "something")? }
+            if i == 10 { c.remove_role(by, role)? }
+            if i == 11 { c.grant(by, role, ALL_READ)? }
+            if i == 12 { let _ = c.revoke(by, role, ALL_READ)? }
+            if i == 13 { let _ = c.list_users(by)? }
+            if i == 14 { let _ = c.list_roles(by)? }
+            "ok"
+        } catch { e => error_word(e) }
+        if reply != "ok" { assert c.to_bytes() == before }
+        assert names_match(c)
+        replies.push(reply)
+    }
+    replies
+}
+
+test "someone who can't manage anything gets the same answer whatever they name" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let gone = c.state.log_in("vic", a_password("vic"))?
+        let _ = c.state.remove_user(c.root, "vic")?
+        for by in [c.una, c.sam, gone, NOBODY_LOGIN] {
+            for user in ["una", "max", "root", "nobody", ""] {
+                for role in ["reader", "nothing", ""] {
+                    for reply in try_everything(c.state, by, user, role) { assert reply == "not_allowed" }
+                }
+            }
+        }
+    }
+}
+
+test "a manager can't tell someone else's user or role from one that isn't there" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        // For Max: `vic` is Mia's, `sam` is root's, and `writer` isn't on the list.
+        for user in ["vic", "sam", "root", "mia", "max", "nobody"] {
+            let replies = try_everything(c.state, c.max, user, "reader")
+            for i in 3u64..7 { assert replies[i] == "unknown_user $user" }
+        }
+        for role in ["writer", "nothing"] {
+            let replies = try_everything(c.state, c.max, "una", role)
+            assert replies[0] == "unknown_role $role"
+            assert replies[5] == "unknown_role $role"
+            assert replies[6] == "unknown_role $role"
+        }
+        // Everything only an admin can do is refused before the names matter.
+        for user in ["una", "vic", "nobody"] {
+            for role in ["reader", "writer", "nothing"] {
+                let replies = try_everything(c.state, c.max, user, role)
+                for i in [1u64, 2, 7, 8, 9, 10, 11, 12] { assert replies[i] == "not_allowed" }
+            }
+        }
+        let users = c.state.list_users(c.max)?
+        assert users.len() == 1 && users[0].name == "una" && users[0].maker == .Some("max")
+        assert c.state.list_roles(c.max)? == [RoleInfo { name: "reader", permissions: .None }]
+    }
+}
+
+test "an admin sees every user, and what every role allows" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let users = c.state.list_users(c.root)?
+        assert [u.name.clone() for u in users] == ["root", "max", "mia", "una", "vic", "sam"]
+        assert users[1] == UserInfo { name: "max", kind: .Manager, maker: .None, roles: [], hands_out: ["reader"] }
+        assert users[3] == UserInfo { name: "una", kind: .Ordinary, maker: .Some("max"), roles: ["reader"], hands_out: [] }
+        assert users[5].maker == .None
+        assert c.state.list_roles(c.root)? == [
+            RoleInfo { name: "reader", permissions: .Some([ALL_READ]) },
+            RoleInfo { name: "writer", permissions: .Some([]) },
+        ]
+    }
+}
+
+test "an admin can't take a manager's user past that manager's list" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let before = c.state.to_bytes()
+        let refused = try c.state.give_role(c.root, "una", "writer")
+        assert refused == .Err(.MakerCannotHandOut { user: "una", role: "writer", manager: "max" })
+        assert c.state.to_bytes() == before
+        // Once it's on the list it's fine, and taking it off again takes it back.
+        c.state.allow_handing_out(c.root, "max", "writer")?
+        c.state.give_role(c.root, "una", "writer")?
+        assert c.state.stop_handing_out(c.root, "max", "writer")? == ["una"]
+        assert c.state.list_users(c.max)?[0].roles == ["reader"]
+    }
+}
+
+test "removing a manager removes its users, and an old login gets nothing from a new user with that name" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        assert c.state.remove_user(c.root, "max")? == ["max", "una"]
+        for by in [c.max, c.una] {
+            assert (try c.state.check(by, [])) == .Err(.NotAllowed)
+            assert (try c.state.list_users(by)) == .Err(.NotAllowed)
+        }
+        let _ = taken(c.state.create_user(c.root, "una", .Admin, [], .Some(a_password("new una")))?)
+        assert (try c.state.check(c.una, [])) == .Err(.NotAllowed)
+        assert (try c.state.log_in("una", a_password("una"))) is .Err(.BadLogin)
+        let _ = c.state.log_in("una", a_password("new una"))?
+    }
+}
+
+test "the last admin stays, and an admin can remove itself while another remains" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        assert (try c.state.remove_user(c.root, "root")) == .Err(.LastAdmin)
+        let _ = taken(c.state.add_admin_without_login("spare", .Some(a_password("spare")))?)
+        let spare = c.state.log_in("spare", a_password("spare"))?
+        assert c.state.remove_user(c.root, "root")? == ["root"]
+        assert (try c.state.remove_user(spare, "spare")) == .Err(.LastAdmin)
+        assert c.state.has_admin()
+    }
+}
+
+test "setup makes the first admin, and another one when a password is lost" {
+    provide { std.sys.Random.Fixed } {
+        let s = State.new()?
+        assert !s.has_admin()
+        assert (try s.log_in("root", a_password("root"))) is .Err(.BadLogin)
+        for name in ["root", "rescue"] {
+            let made = taken(s.add_admin_without_login(name, .None)?) ?? ""
+            assert s.has_admin()
+            let login = s.log_in(name, made)?
+            s.check(login, [.Export { database: 9 }])?
+        }
+        let before = s.to_bytes()
+        for (name, reply) in [("root", "name_taken root"), ("", "name_empty"), (std.text.repeat("n", 129), "name_too_long")] {
+            let got = try { let _ = taken(s.add_admin_without_login(name, .None)?); "ok" } catch { e => error_word(e) }
+            assert got == reply && s.to_bytes() == before && names_match(s)
+        }
+    }
+}
+
+// --- Checking -----------------------------------------------------------------------------------
+
+test "a refusal names the first need that isn't allowed, in the order given" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let fine: Need = .Rows { action: .Read, database: 1, table: 40 }
+        let first: Need = .Rows { action: .Delete, database: 1, table: 41 }
+        let second: Need = .Export { database: 1 }
+        c.state.check(c.una, [])?
+        c.state.check(c.una, [fine, fine])?
+        assert (try c.state.check(c.una, [fine, first, second, fine])) == .Err(.MissingPermission { need: first })
+        assert (try c.state.check(c.una, [second, first])) == .Err(.MissingPermission { need: second })
+        // Taking access away works from the next check, with the same login.
+        c.state.take_role(c.max, "una", "reader")?
+        assert (try c.state.check(c.una, [fine])) == .Err(.MissingPermission { need: fine })
+    }
+}
+
+test "taking away a permission lists every other one that still allows it" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let read: Permission = .Rows { action: .Read, database: 1, tables: .One(5) }
+        let others: Vec<Permission> = [
+            .Rows { action: .Change, database: 1, tables: .One(5) },
+            .Rows { action: .Delete, database: 1, tables: .One(5) },
+            .Rows { action: .Read, database: 1, tables: .All },
+            .Rows { action: .Change, database: 1, tables: .All },
+            .Rows { action: .Delete, database: 1, tables: .All },
+        ]
+        c.state.grant(c.root, "writer", read)?
+        for p in others { c.state.grant(c.root, "writer", p)? }
+        // None of these allows it.
+        c.state.grant(c.root, "writer", .Rows { action: .Add, database: 1, tables: .All })?
+        c.state.grant(c.root, "writer", .Rows { action: .Read, database: 2, tables: .All })?
+        c.state.grant(c.root, "writer", .Rows { action: .Read, database: 1, tables: .One(6) })?
+        assert c.state.revoke(c.root, "writer", read)? == others
+        assert c.state.revoke(c.root, "writer", read)? == others
+        for p in others { let _ = c.state.revoke(c.root, "writer", p)? }
+        assert c.state.revoke(c.root, "writer", read)? == []
+    }
+}
+
+/// A role with thousands of single-table permissions, and a user who has it. The admin is user 0,
+/// and the rest have IDs from `first_id` up.
+priv fn big_state(users: u64, tables: u32, first_id: u64) -> (State, Login) needs { std.sys.Random } fails { Error } {
+    let (s, root) = with_admin()?
+    s.create_role(root, "big")?
+    s.roles[0].grants = [Grant { place: .Table { database: 1, table: t * 2 }, allowed: READ } for t in 0u32..tables]
+    s.next_user = first_id
+    for i in 0u64..users {
+        let _ = taken(s.create_user(root, "user-$i", .Ordinary, ["big"], .Some(a_password("user-$i")))?)
+    }
+    let login = s.log_in("user-${users / 2}", a_password("user-${users / 2}"))?;
+    (s, login)
+}
+
+test "allowing something takes no memory, even with thousands of permissions" {
+    provide { std.sys.Random.Fixed } {
+        let (s, login) = big_state(20, 5000, 1)?
+        let needs: Vec<Need> = [
+            .Rows { action: .Read, database: 1, table: 0 },
+            .Rows { action: .Read, database: 1, table: 4998 },
+            .Rows { action: .Read, database: 1, table: 9998 },
+        ]
+        let before = std.perf.heap_allocs()
+        s.check(login, needs)?
+        assert std.perf.heap_allocs() == before
+        // The numbers in between weren't granted.
+        assert (try s.check(login, [.Rows { action: .Read, database: 1, table: 4999 }])) is .Err(_)
+    }
+}
+
+// --- Names, IDs and errors ----------------------------------------------------------------------
+
+test "a name needs at least one character and at most 128 bytes" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let password: Option<str> = .Some(a_password("x"))
+        for name in [std.text.repeat("n", 128), std.text.repeat("é", 64), " ", "n"] {
+            let _ = taken(c.state.create_user(c.max, name, .Ordinary, [], password)?)
+            c.state.create_role(c.root, name)?
+        }
+        for name in [std.text.repeat("n", 129), std.text.repeat("é", 65), std.text.repeat("n", 100_000)] {
+            assert (try c.state.create_role(c.root, name)) == .Err(.NameTooLong)
+            let code = try { let _ = taken(c.state.create_user(c.max, name, .Ordinary, [], password)?); "ok" } catch { e => e.code() }
+            assert code == "name_too_long"
+        }
+        assert (try c.state.create_role(c.root, "")) == .Err(.NameEmpty)
+        let code = try { let _ = taken(c.state.create_user(c.max, "", .Ordinary, [], password)?); "ok" } catch { e => e.code() }
+        assert code == "name_empty"
+    }
+}
+
+test "running out of IDs is an error, and nothing changes" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        c.state.next_user = std.u64.MAX - 1
+        c.state.next_role = std.u64.MAX - 1
+        let _ = taken(c.state.create_user(c.root, "last", .Ordinary, [], .Some(a_password("last")))?)
+        c.state.create_role(c.root, "last")?
+        let before = c.state.to_bytes()
+        let code = try { let _ = taken(c.state.create_user(c.root, "more", .Ordinary, [], .None)?); "ok" } catch { e => e.code() }
+        assert code == "ids_run_out"
+        assert (try c.state.create_role(c.root, "more")) == .Err(.IdsRunOut)
+        assert c.state.to_bytes() == before
+        // The last ones given out still work.
+        let last = c.state.log_in("last", a_password("last"))?
+        c.state.give_role(c.root, "last", "last")?
+        c.state.check(last, [])?
+        assert State.from_bytes(before)?.to_bytes() == before
+    }
+}
+
+test "the ID of a removed user or role is never given out again" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let used_users: Set<u64> = Set.new()
+        let used_roles: Set<u64> = Set.new()
+        for u in c.state.users { let _ = used_users.insert(u.id) }
+        for r in c.state.roles { let _ = used_roles.insert(r.id) }
+        for i in 0u64..20 {
+            // Take away the newest, the oldest or both, then use the names again.
+            if i % 3 != 1 { let _ = c.state.remove_user(c.root, "sam")?; c.state.remove_role(c.root, "writer")? }
+            if i % 3 != 0 { let _ = c.state.remove_user(c.root, "max")?; c.state.remove_role(c.root, "reader")? }
+            // Saving and reading back doesn't forget where the IDs were up to.
+            if i % 2 == 0 { c.state = State.from_bytes(c.state.to_bytes())? }
+            for name in ["max", "sam"] {
+                if c.state.user_ids.contains_str(name) { continue }
+                let _ = taken(c.state.create_user(c.root, name, .Manager, [], .Some(a_password(name)))?)
+                assert used_users.insert(c.state.users[c.state.users.len() - 1].id)
+            }
+            for name in ["reader", "writer"] {
+                if c.state.role_ids.contains_str(name) { continue }
+                c.state.create_role(c.root, name)?
+                assert used_roles.insert(c.state.roles[c.state.roles.len() - 1].id)
+            }
+        }
+        assert used_users.len() > 25 && used_roles.len() > 25
+    }
+}
+
+test "each error has its own short code" {
+    let need: Need = .Structure { database: 1 }
+    let codes = [e.code() for e in [
+        Error.NotAllowed, .BadLogin, .MissingPermission { need }, .UnknownUser { name: "" }, .UnknownRole { name: "" },
+        .NameTaken { name: "" }, .NameEmpty, .NameTooLong, .PasswordTooShort, .LastAdmin, .NotAManager { name: "" },
+        .MakerCannotHandOut { user: "", role: "", manager: "" }, .IdsRunOut, .RandomFailed, .BadBytes { at: 0, damage: .CutShort },
+    ]]
+    assert codes == [
+        "not_allowed", "bad_login", "missing_permission", "unknown_user", "unknown_role",
+        "name_taken", "name_empty", "name_too_long", "password_too_short", "last_admin", "not_a_manager",
+        "maker_cannot_hand_out", "ids_run_out", "random_failed", "bad_bytes",
+    ]
+}
+
+// --- Passwords ----------------------------------------------------------------------------------
+
+test "hashes match Python's" {
+    let cases: u64 = 0
+    provide { std.sys.Random.Fixed } {
+        for line in PASSWORD_HASHES.lines() {
+            let parts = line.split(" = ")
+            let (s, root) = with_admin()?
+            let _ = taken(s.create_user(root, "ada", .Ordinary, [], .Some(parts[0].clone()))?)
+            assert std.enc.hex_str(s.users[1].hash) == parts[1]
+            let _ = s.log_in("ada", parts[0])?
+            cases += 1
+        }
+    }
+    assert cases == PASSWORD_HASH_CASES && cases == 13
+}
+
+test "a password needs 20 characters, and they count as characters rather than bytes" {
+    provide { std.sys.Random.Fixed } {
+        for (text, fine) in [
+            (std.text.repeat("a", 19), false), (std.text.repeat("a", 20), true),
+            (std.text.repeat("é", 19), false), (std.text.repeat("é", 20), true),
+            (std.text.repeat("🔑", 19), false), (std.text.repeat("🔑", 20), true),
+            ("", false),
+        ] {
+            let c = cast()?
+            let before = c.state.to_bytes()
+            let replies = [
+                try { let _ = taken(c.state.create_user(c.max, "new", .Ordinary, [], .Some(text.clone()))?); "ok" } catch { e => e.code() },
+                try { let _ = taken(c.state.replace_password(c.max, "una", .Some(text.clone()))?); "ok" } catch { e => e.code() },
+                try { let _ = taken(c.state.add_admin_without_login("new admin", .Some(text.clone()))?); "ok" } catch { e => e.code() },
+            ]
+            for reply in replies { assert reply == (if fine { "ok" } else { "password_too_short" }) }
+            assert (c.state.to_bytes() == before) == !fine
+            assert names_match(c.state)
+        }
+    }
+}
+
+test "only the newest password works, and nothing else gets the same answer as a right one" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let _ = taken(c.state.replace_password(c.max, "una", .Some(a_password("una again")))?)
+        assert (try c.state.log_in("una", a_password("una"))) is .Err(.BadLogin)
+        assert c.state.log_in("una", a_password("una again"))? == c.una
+        for (name, password) in [
+            ("una", ""), ("una", a_password("una again ")), ("una", a_password("sam")), ("Una", a_password("una again")),
+            ("", a_password("una again")), ("nobody", a_password("una again")), ("nobody", ""),
+        ] {
+            assert (try c.state.log_in(name, password)) is .Err(.BadLogin)
+        }
+    }
+}
+
+test "one different bit anywhere in the hash is a wrong password" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let right = std.crypto.sha256(a_password("una"))
+        assert match_login(c.state, "una", right)? == c.una
+        for bit in 0u64..256 {
+            let wrong = right
+            wrong[bit / 8] = wrong[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+            assert (try match_login(c.state, "una", wrong)) is .Err(.BadLogin)
+        }
+    }
+}
+
+test "an unknown name is refused even with the hash it's compared with" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        assert (try match_login(c.state, "nobody", STAND_IN_HASH)) is .Err(.BadLogin)
+        assert (try match_login(State.new()?, "nobody", STAND_IN_HASH)) is .Err(.BadLogin)
+    }
+}
+
+test "an unknown name is refused even with the password of the user it's sent to instead" {
+    provide { std.sys.Random.Fixed } {
+        // With one user, every unknown name goes to that one.
+        let s = State.new()?
+        let _ = taken(s.add_admin_without_login("root", .Some(a_password("root")))?)
+        let root = s.log_in("root", a_password("root"))?
+        assert (try s.log_in("nobody", a_password("root"))) is .Err(.BadLogin)
+        // With IDs missing at the start and in between, and whoever it goes to.
+        s.next_user = 1000
+        for i in 0u64..40 { let _ = taken(s.create_user(root, "user-$i", .Ordinary, [], .Some(a_password("user-$i")))?) }
+        for i in 0u64..40 { if i % 3 != 0 { let _ = s.remove_user(root, "user-$i")? } }
+        for i in 0u64..40 {
+            assert (try s.log_in("nobody", a_password("user-$i"))) is .Err(.BadLogin)
+            assert (try s.log_in("user-$i", a_password("user-$i"))) is .Ok(_) == (i % 3 == 0)
+        }
+    }
+}
+
+test "made passwords are 32 letters and digits, each as likely as the next" {
+    // Every byte below 248 gives a letter, and each of the 62 letters comes from exactly four of them.
+    let counts: Map<str, u64> = Map.new()
+    for b in 0u64..256 {
+        provide { SameByte(b.to_u8()) } {
+            let made = try { make_password()? } catch { e => { assert e == .RandomFailed && b >= 248; continue } }
+            assert b < 248 && made.len() == 32
+            let letter = made[0..1].clone()
+            assert made == std.text.repeat(letter, 32)
+            counts.insert(letter.clone(), (counts.get_cloned(letter) ?? 0) + 1)
+        }
+    }
+    assert counts.len() == 62
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    for i in 0u64..62 { assert counts.get_cloned(letters[i..i + 1].clone()) == .Some(4) }
+    // Bytes from 248 up are skipped, not turned into something else. 240 is 3 times 62 and 54 over, which is "2".
+    provide { CountingUp(240) } { assert make_password()? == "23456789ABCDEFGHIJKLMNOPQRSTUVWX" }
+}
+
+test "made passwords from the machine's own randomness differ, and each one logs in" {
+    provide { std.sys.Random.Live } {
+        let (s, root) = with_admin()?
+        let seen: Set<str> = Set.new()
+        let letters: Set<str> = Set.new()
+        for i in 0u64..200 {
+            let made = taken(s.create_user(root, "user-$i", .Ordinary, [], .None)?) ?? ""
+            assert made.len() == 32 && seen.insert(made.clone())
+            for at in 0u64..32 { let _ = letters.insert(made[at..at + 1].clone()) }
+            let _ = s.log_in("user-$i", made)?
+        }
+        // 6,400 letters without seeing one of the 62 would take worse luck than a broken machine.
+        assert letters.len() == 62
+        let made = taken(s.replace_password(root, "user-7", .None)?) ?? ""
+        let _ = s.log_in("user-7", made)?
+        assert taken(s.replace_password(root, "user-7", .Some(a_password("mine")))?) is .None
+    }
+}
+
+/// Everything that makes a password, with the machine's random source not working.
+priv fn all_fail(c: Cast) -> bool needs { std.sys.Random } {
+    let before = c.state.to_bytes()
+    let s = c.state.clone()
+    let codes = [
+        try { let _ = taken(s.create_user(c.max, "new", .Ordinary, ["reader"], .None)?); "ok" } catch { e => e.code() },
+        try { let _ = taken(s.replace_password(c.max, "una", .None)?); "ok" } catch { e => e.code() },
+        try { let _ = taken(s.add_admin_without_login("new admin", .None)?); "ok" } catch { e => e.code() },
+    ]
+    codes == ["random_failed", "random_failed", "random_failed"] && s.to_bytes() == before && names_match(s)
+}
+
+test "nothing changes when the machine has no random bytes to give" {
+    let c = provide { std.sys.Random.Fixed } { cast()? }
+    provide { BrokenRandom } {
+        assert all_fail(c)
+        assert (try State.new()) is .Err(.RandomFailed)
+        assert (try State.from_bytes(c.state.to_bytes())) is .Err(.RandomFailed)
+        // A password that was supplied needs no random bytes.
+        assert taken(c.state.replace_password(c.max, "una", .Some(a_password("supplied")))?) is .None
+    }
+    provide { ShortRandom(31) } { assert all_fail(c) }
+    provide { SameByte(255) } { assert all_fail(c) }
+}
+
+test "no error shows a password or a hash" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let secret = "sup3rsecret"
+        let texts: Vec<str> = []
+        texts.push(try { let _ = c.state.log_in("una", secret)?; "" } catch { e => "$e" })
+        texts.push(try { let _ = c.state.log_in("nobody", secret)?; "" } catch { e => "$e" })
+        texts.push(try { let _ = taken(c.state.replace_password(c.max, "una", .Some(secret.clone()))?); "" } catch { e => "$e" })
+        texts.push(try { let _ = taken(c.state.replace_password(c.max, "vic", .Some(secret.clone()))?); "" } catch { e => "$e" })
+        texts.push(try { let _ = taken(c.state.create_user(c.max, "una", .Ordinary, [], .Some(secret.clone()))?); "" } catch { e => "$e" })
+        texts.push(try { let _ = taken(c.state.create_user(c.max, "new", .Ordinary, ["reader"], .Some(secret.clone()))?); "" } catch { e => "$e" })
+        for text in texts { assert !text.is_empty() && !text.contains(secret) }
+        // What's saved doesn't hold the password either.
+        let saved = std.text.from_utf8_lossy(c.state.to_bytes())
+        assert saved.contains("una") && !saved.contains(a_password("una"))
+    }
+}
