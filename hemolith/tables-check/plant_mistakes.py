@@ -5,7 +5,8 @@
 
 The mistakes are in `mistakes.py`. Each one goes into a copy of the code, so nothing here changes your files. Three things look for it,
 until one notices: `check.py`, then `power_tests.blood`, then the rest of the tests in hemolith.tables. A mistake about saving starts
-with `power_tests.blood`. Tests that fail before anything is planted are named, and don't count. It fails if:
+with `power_tests.blood`. Tests that fail before anything is planted are named, and don't count. If something runs out of time, it only
+counts if it does that again with nothing else running here. It fails if:
 
   - `check.py` sees something wrong before anything is planted
   - a mistake's code isn't there any more, or is there more than once
@@ -13,6 +14,7 @@ with `power_tests.blood`. Tests that fail before anything is planted are named, 
   - nothing notices
 """
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -21,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,6 +31,47 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[1]
+
+
+class Turns:
+    """Many can run with others, or one by itself."""
+
+    def __init__(self):
+        self.changed, self.running, self.waiting = threading.Condition(), 0, 0
+
+    @contextlib.contextmanager
+    def with_others(self):
+        if getattr(MINE, "has_it_all", False):
+            yield
+            return
+        with self.changed:
+            self.changed.wait_for(lambda: self.running >= 0 and not self.waiting)
+            self.running += 1
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.running -= 1
+                self.changed.notify_all()
+
+    @contextlib.contextmanager
+    def by_itself(self):
+        with self.changed:
+            self.waiting += 1
+            self.changed.wait_for(lambda: self.running == 0)
+            self.waiting -= 1
+            self.running = -1
+        MINE.has_it_all = True
+        try:
+            yield
+        finally:
+            MINE.has_it_all = False
+            with self.changed:
+                self.running = 0
+                self.changed.notify_all()
+
+
+ALONE, MINE = Turns(), threading.local()
 
 
 class Workshop:
@@ -50,21 +94,40 @@ class Workshop:
         return "" if done.returncode == 0 else (done.stdout + done.stderr)[:800]
 
     def check(self, seeds):
-        """What the driver noticed, or nothing. No answer in a minute only counts if it happens twice, because a busy disk can do that."""
+        """What the driver noticed, or nothing."""
+        said = self.drive("--seeds", str(seeds), "--jobs", "4", "--patience", "60")
+        if "got no answer in" not in said:
+            return said
+        # A busy machine can do that, so it has to happen again with nothing else from here running.
+        name = said.partition(": ")[0]
+        only = ["--seeds", "1", "--first-seed", name, "--stories"] if name.isdigit() else ["--seeds", "0", "--stories", name]
+        with ALONE.by_itself():
+            again = self.drive(*only, "--jobs", "1", "--patience", "300")
+        return again or self.drive("--seeds", str(seeds), "--jobs", "2", "--patience", "600")
+
+    def drive(self, *words):
         command = [sys.executable, str(HERE / "check.py"), "--program", str(self.folder / "program"), "--layer", self.layer, "--folder",
-                   str(self.folder), "--first", "--patience", "60", "--jobs", "4", "--seeds", str(seeds)]
-        for _ in range(2):
+                   str(self.folder), "--first", *words]
+        with ALONE.with_others():
             done = subprocess.run(command, capture_output=True, text=True)
-            if done.returncode == 0:
-                return ""
-            said = next((line for line in done.stdout.splitlines() if ": " in line and not line[0].isspace()), done.stderr[-600:])
-            if "got no answer in" not in said:
-                break
-        return said
+        if done.returncode == 0:
+            return ""
+        return next((line for line in done.stdout.splitlines() if ": " in line and not line[0].isspace()), done.stderr[-600:])
 
     def test(self, target):
         """Which tests failed and how, then what went wrong if they didn't run."""
-        done = self.blood("test", target, "--release", "--skip-tag", "slow")
+        with ALONE.with_others():
+            failed, wrong = self.test_now(target)
+        for name in [name for name, end in failed.items() if end == "Timeout"]:
+            # The same goes for a test that ran out of time.
+            with ALONE.by_itself():
+                again, wrong = self.test_now(target, "--exact", "-k", f"hemolith.tables.{name}", "--timeout", "300")
+            del failed[name]
+            failed |= again
+        return failed, wrong
+
+    def test_now(self, target, *words):
+        done = self.blood("test", target, "--release", "--skip-tag", "slow", *words)
         try:
             report = json.loads(done.stdout)
         except ValueError:
@@ -130,7 +193,7 @@ def module_folder(layer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", default="", help="only the mistakes whose description matches this")
-    parser.add_argument("--jobs", type=int, default=4, help="how many mistakes to try at the same time")
+    parser.add_argument("--jobs", type=int, default=2, help="how many copies to run at the same time")
     parser.add_argument("--seeds", type=int, default=60, help="how many random histories to try each one with")
     parser.add_argument("--folder", default=tempfile.gettempdir(), help="where to put the copies")
     parser.add_argument("--layer", default="stored")
@@ -147,8 +210,9 @@ def main():
             sys.exit(f"this has to be right before anything is planted: {wrong}")
         # Copied before the tests start, because the copies need a cache that nothing is changing.
         for_tests = Workshop(base, "tests", options.layer, like=clean)
-        with ThreadPoolExecutor(options.jobs) as pool, ThreadPoolExecutor(1) as aside:
-            known = aside.submit(already_failing, for_tests)
+        with ThreadPoolExecutor(options.jobs) as pool:
+            # This is first in the queue, so nobody who waits for it can keep it from starting.
+            known = pool.submit(already_failing, for_tests)
             jobs = {pool.submit(plant, base, clean, job, known, options): job[1][0] for job in enumerate(chosen)}
             for done in as_completed(jobs):
                 noticed, problem = done.result()
