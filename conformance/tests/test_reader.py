@@ -1,0 +1,254 @@
+"""A sloppy question proves nothing, so the reader refuses it."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from conformance.compare import Loose, difference, key, problem, rows_fit
+from conformance.reader import known_codes, known_readings
+from conformance.tests.test_run import runner
+
+GOOD = """data: tiny
+
+=== Both things
+why: They're the two rows.
+--- ask
+select number from Thing order by number
+--- answer
+{"number": "int"}
+[1]
+[2]
+"""
+CHANGE = """
+=== Take one away
+why: Row b is number 2.
+--- ask
+delete from Thing where number = 2
+--- changed 1
+--- after
+- b
+"""
+
+
+def files(folder, text, rows='table Thing number\na [1]\nb [2]\n', **more):
+    for name in ("questions", "data"):
+        (Path(folder) / name).mkdir()
+    (Path(folder) / "questions" / "q.txt").write_text(text)
+    (Path(folder) / "data" / "tiny.sql").write_text(
+        "create table Thing (number int, next references Thing optional, note text optional)")
+    (Path(folder) / "data" / "tiny.rows").write_text(rows)
+    for name, body in more.items():
+        (Path(folder) / "data" / f"{name}.rows").write_text(body)
+
+
+class Reading(unittest.TestCase):
+    def run_text(self, text, **more):
+        with tempfile.TemporaryDirectory() as folder:
+            files(folder, text, **more)
+            return runner(folder=folder)
+
+    def passes(self, text, **more):
+        code, out = self.run_text(text, **more)
+        self.assertEqual(code, 0, out)
+
+    def refuses(self, text, why, **more):
+        code, out = self.run_text(text, **more)
+        self.assertEqual(code, 1, out)
+        self.assertIn("Can't use", out)
+        self.assertRegex(out, why)
+
+    def fails(self, text, why, **more):
+        code, out = self.run_text(text, **more)
+        self.assertEqual(code, 1, out)
+        self.assertIn("✗", out)
+        self.assertRegex(out, why)
+
+    def test_good_ones(self):
+        self.passes(GOOD + CHANGE)
+
+    def test_sloppy_ones(self):
+        for name, old, new, why in [
+            ("no why", "why: They're the two rows.\n", "", "why:"),
+            ("empty why", "why: They're the two rows.", "why:", "why:"),
+            ("unknown reading", "why:", "reading: made-up\nwhy:", "made-up"),
+            ("unknown data", "data: tiny", "data: huge", "huge"),
+            ("no result", GOOD[GOOD.index("--- answer"):], "", "no --- answer"),
+            ("unknown part", "--- answer", "--- anser", "anser"),
+            ("wrong form", "[1]\n", '["1"]\n', "isn't how int is written"),
+            ("true for one", "[1]\n", "[true]\n", "isn't how int is written"),
+            ("too many values", "[1]\n", "[1, 2]\n", "should have 1"),
+            ("not JSON", "[1]\n", "[1\n", "JSON"),
+            ("unknown type", '"int"', '"integer"', "no type"),
+        ]:
+            with self.subTest(name):
+                self.assertIn(old, GOOD)
+                self.refuses(GOOD.replace(old, new, 1), why)
+
+    def test_sloppy_changes(self):
+        for name, old, new, why in [
+            ("no after", "--- after\n- b\n", "", "no --- after"),
+            ("unknown label", "- b", "- c", "label 'c'"),
+            ("after with no count", "--- changed 1\n", "--- answer\n{\"n\": \"int\"}\n", "no --- changed"),
+            ("unknown code", "--- changed 1\n--- after\n- b", "--- refuse nonsense", "nonsense"),
+            ("after a refusal", "--- changed 1", "--- refuse not_one", "after an answer"),
+            ("two results", "--- changed 1", "--- changed 1\n--- changed 1", "twice"),
+            ("odd line", "- b", "b", "makes no sense"),
+        ]:
+            with self.subTest(name):
+                self.assertIn(old, CHANGE)
+                self.refuses(GOOD + CHANGE.replace(old, new, 1), why)
+        self.refuses(GOOD + GOOD.replace("data: tiny", ""), "same title")
+        self.refuses(GOOD.replace("select", "delete from Thing where true; select"), "no --- after")
+
+    def test_labels(self):
+        ask = """
+=== A label in params, and @ in text
+why: Row a is number 1.
+--- ask
+update Thing set note = $note, next = $next where number = 1
+--- params
+{"note": "@@home", "next": "@b"}
+--- changed 1
+--- after
+~ a {"note": "@@home", "next": "@b"}
+--- ask
+select id, next.id as next, note from Thing where number = 1
+--- answer
+{"id": "id", "next": "id", "note": "text"}
+["@a", "@b", "@@home"]
+"""
+        self.passes(GOOD + ask)
+        self.refuses(GOOD + ask.replace('"@b"}\n--- changed', '"@z"}\n--- changed'), "label '@z'")
+        self.fails(GOOD + ask.replace('["@a", "@b"', '["@b", "@b"'), "'id' should be")
+
+    def test_new_rows(self):
+        ask = """
+=== Two new rows that point at each other
+why: They're the two inserts.
+--- ask
+insert into Thing set id = $x, number = 3, next = $y; insert into Thing set id = $y, number = 4, next = $x
+--- params
+{"x": "019b0000-0000-7000-8000-0000000000f1", "y": "019b0000-0000-7000-8000-0000000000f2"}
+--- changed 2
+--- after
++ Thing c {"number": 3, "next": "@d"}
++ Thing d {"number": 4, "next": "@c"}
+--- ask
+delete from Thing where id = $c or id = $d
+--- params
+{"c": "@c", "d": "@d"}
+--- changed 2
+--- after
+- c
+- d
+"""
+        self.passes(GOOD + ask)
+        self.passes(GOOD + ask.replace('c {"number"', 'c {"id": "019b0000-0000-7000-8000-0000000000f1", "number"'))
+        self.fails(GOOD + ask.replace('c {"number"', 'c {"id": "019b0000-0000-7000-8000-0000000000f2", "number"'), "new row")
+        self.fails(GOOD + ask.replace('"@d"}\n+', '"@c"}\n+'), "new row")
+
+    def test_new_rows_through_a_reference_to_several_tables(self):
+        ask = """
+=== A new row that points at another new row
+why: The comment is on the new post.
+--- schema
+create table Post (title text); create table Photo (title text); create table Comment (n int, about references Post | Photo)
+--- rows
+table Post title
+--- ask
+insert into Post set title = 'a'; insert into Comment set n = 1, about = one(Post)
+--- changed 2
+--- after
++ Comment c {"n": 1, "about": "@p"}
++ Post p {"title": "a"}
+"""
+        self.passes(GOOD + ask)
+        self.fails(GOOD + ask.replace('"@p"', '"@c"'), 'should have a new row .*"id": "@c"')
+
+    def test_new_tables(self):
+        ask = """
+=== A new table
+why: It's made and filled in one request.
+--- ask
+create table Extra (n int); insert into Extra set n = 1
+--- changed 1
+--- after
++ table Extra
++ Extra {"n": 1}
+"""
+        self.passes(GOOD + ask)
+        self.fails(GOOD + ask.replace("+ table Extra\n", "").replace('+ Extra {"n": 1}\n', ""), "Extra")
+        self.fails(GOOD + ask.replace('+ Extra {"n": 1}\n', ""), "shouldn't be there")
+
+    def test_rows_can_share_tables(self):
+        self.passes(GOOD.replace("data: tiny", "data: other"),
+                    other="# the same tables\nschema tiny\ntable Thing number\nx [1]\n\ny [2]\n")
+        own = GOOD.replace("--- ask", "--- schema\ncreate table Thing (number int)\n--- rows\ntable Thing number\n"
+                           "q [2]\nr [1]\n--- ask")
+        self.passes(own)
+
+    def test_comments(self):
+        self.passes(GOOD.replace("===", "# a note\n===") + "\n# another\n" + CHANGE)
+
+
+class Lists(unittest.TestCase):
+    def test_loose_lists_are_paired_up(self):
+        """Each expected row can only be used once, even when a loose list could match two of them."""
+        types = ["list(int)"]
+        loose = Loose.any_order([[Loose.any_order([1, 2])], [[1, 2]]])
+        self.assertTrue(rows_fit(types, loose, [[[1, 2]], [[2, 1]]]))
+        self.assertTrue(rows_fit(types, loose, [[[1, 2]], [[1, 2]]]))
+        self.assertFalse(rows_fit(types, loose, [[[2, 1]], [[2, 1]]]))
+
+    def test_a_number_too_big_for_a_float_only_fails_to_match(self):
+        for huge in (10**400, -10**400):
+            reply = {"columns": [["f", "float"], ["l", "list(float)"]], "rows": [[huge, [huge]]], "changed": 0}
+            columns = [("f", "float"), ("l", "list(float)")]
+            self.assertTrue(difference(columns, Loose.in_order([[1.0, [1.0]]]), reply))
+        self.assertEqual(key("float", 5), key("float", 5.0))
+
+    def test_ties(self):
+        loose = Loose((((([1]), ([2]), ([2])), 2),))
+        self.assertTrue(rows_fit(["int"], loose, [[2], [2]]))
+        self.assertTrue(rows_fit(["int"], loose, [[2], [1]]))
+        self.assertFalse(rows_fit(["int"], loose, [[1], [1]]))
+        self.assertFalse(rows_fit(["int"], loose, [[1]]))
+
+    def test_exact_values(self):
+        def fits(type, expected, actual):
+            return rows_fit([type], Loose.in_order([[expected]]), [[actual]])
+        for type, a, b in [("int", 1, True), ("int", 1, "1"), ("int", 1, 1.0), ("list(int)", [1], 1),
+                           ("float", 0.0, -0.0), ("json", {"a": 1}, {"a": 1.0}), ("json", {"a": 1}, {"a": True}),
+                           ("text", "é", "e\u0301"), ("decimal(2)", "1.50", "1.5"), ("int", None, 0),
+                           ("list(int, text)", [[1, "a"]], [1, "a"]), ("boolean", False, 0), ("list(int)", [], None)]:
+            with self.subTest(type=type, a=a, b=b):
+                self.assertFalse(fits(type, a, b))
+                self.assertFalse(fits(type, b, a))
+        self.assertTrue(fits("float", 5.0, 5))
+        self.assertTrue(fits("json", {"a": 1, "b": 2}, {"b": 2, "a": 1}))
+
+    def test_impossible_expectations(self):
+        for type, value in [("int", 2**53), ("int", "5"), ("decimal(2)", "1.5"), ("decimal", "1.50"), ("decimal", 1),
+                            ("time", "09:30:00.50"), ("timestamp", "2026-01-01 00:00:00Z"), ("bytes", "0F"),
+                            ("list(int)", 1), ("null", 0)]:
+            with self.subTest(type=type, value=value):
+                self.assertIsNotNone(problem(type, value))
+
+
+class Pages(unittest.TestCase):
+    def test_names_come_from_the_pages(self):
+        self.assertTrue({"syntax", "work_limit", "same_both_sides", "id_taken", "divide_by_zero"} <= known_codes())
+        self.assertTrue({"whole-request-first", "heading-text", "set-by-id"} <= known_readings())
+        self.assertNotIn("name", known_readings())
+
+    def test_every_code_in_the_reference_is_on_the_page(self):
+        import re
+        used = set()
+        for path in (Path(__file__).resolve().parents[1] / "reference").glob("*.py"):
+            used |= set(re.findall(r'Refused\(\s*"([a-z_]+)"', path.read_text()))
+        self.assertGreater(len(used), 30)
+        self.assertEqual(used - known_codes(), set())
+        self.assertEqual(known_codes() - used, set())
+
+
+if __name__ == "__main__":
+    unittest.main()
