@@ -2,7 +2,7 @@
 namespace hemolith.tables_check
 
 priv fn serve_memory() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, SetClock } {
-    let store = hemolith.run.MemoryStore.new() catch { _ => return 1 }
+    let store = hemolith.run.MemoryStore.new() catch { hemolith.run.ReadError { .. } => return 1 }
     let known = hemolith.run.Structure.unknown()
     let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
     while next_ask(mut lines) is .Some(ask) {
@@ -12,7 +12,7 @@ priv fn serve_memory() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Rando
             continue
         }
         if ask is .Open { make: true, .. } {
-            let fresh = hemolith.run.MemoryStore.new() catch { _ => break }
+            let fresh = hemolith.run.MemoryStore.new() catch { hemolith.run.ReadError { .. } => break }
             std.mem.swap(mut store, mut fresh)
             hemolith.run.MemoryStore.release(move fresh)
             known = hemolith.run.Structure.unknown()
