@@ -188,7 +188,7 @@ class Making(unittest.TestCase):
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
-        for seed in range(80):
+        for seed in range(200):
             for table in Maker(seed).data()[0]:
                 alone |= {write(rule) for rule, _ in table.checks}
                 beside |= {write(rule) for f in table.fields for rule, _ in f.checks if f.name == "toll"}

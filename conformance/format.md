@@ -91,6 +91,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `needs_where` | An update or delete with no `where` |
 | `bad_count` | A `limit`, `offset` or number of steps that won't do |
 | `bad_ends` | Ends that can't make a link, or a table with none |
+| `end_inverse` | A way back from one end of a link that goes both ways |
 | `bad_cost` | A cost field that `cheapest` can't use |
 | `bad_field_option` | An option a field already has, such as a second `check`, or one it can't take |
 | `bad_rule` | A rule, index, choice or starting value that can't work |
@@ -101,6 +102,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `missing_row` | A reference to a row that isn't there |
 | `delete_blocked` | Something still points at a deleted row |
 | `number_overflow`, `inexact`, `divide_by_zero` | Arithmetic that has no exact answer |
+| `underflow` | A float result that isn't zero, and is too small for a float to hold |
 | `work_limit` | The request needs too much work |
 
 If your program uses other names, give the runner a JSON file that translates them with `--codes`.

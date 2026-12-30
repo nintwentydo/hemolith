@@ -51,7 +51,7 @@ Someone building an app would run into these before the rest. The tables further
 | `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
 | `ends-rules` | The two ends are different, required references, and each names one table. |
 | `two-way` | `between a and b inverse friends`. Both ends name the same table. `friends` gives the rows at the other end, once per link. |
-| `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. |
+| `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. For the same reason, `a` and `b` can't have an `inverse` each (`end_inverse`). The pair can, as in `two-way`. |
 | `two-way-unique` | `unique (a, b)` treats both orders as one pair. A unique rule on only one of the two ends is refused. |
 | `check-own-row` | A check reads its own row and nothing else. It can't follow a reference. |
 | `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. A dot through it is `unsupported`. |
@@ -63,7 +63,7 @@ Someone building an app would run into these before the rest. The tables further
 | `text-takes-type` | A quoted literal or a text parameter takes the type of what it meets: a date, time, timestamp, enum, bytes, JSON, or the ID of a row. A text *field* never does. A value that doesn't fit is `bad_value`, before any row is read. |
 | `text-numbers` | A text parameter can also be an `int` or a `decimal`, because that's how exact numbers travel. A quoted literal can't. |
 | `float-apart` | A `float` mixes with other floats, and with number literals and parameters. Mixing a float field with an `int` or `decimal` field is refused. |
-| `float-finite` | A `float` is never infinite or "not a number". A result that's too big is `number_overflow`. `-0.0` is saved and given as `0.0`. |
+| `float-finite` | A `float` is never infinite or "not a number". A result that's too big is `number_overflow`. One that isn't zero but would round to it is `underflow`. An exact zero is fine. `-0.0` is saved and given as `0.0`. |
 | `decimal-size` | A decimal is a whole number below 2^96 with 0 to 28 places, the same as Blood's. |
 | `decimal-places` | Places come from the type. `+` and `-` keep the larger number of places, `*` adds them, and `sum`, `min` and `max` keep them. `/` and `avg` give as few as needed. |
 | `fits-by-value` | `1.250` fits a `decimal(2)`, because nothing is rounded. `1.255` doesn't. An `int` fits a decimal field. A decimal never fits an `int` field. |
