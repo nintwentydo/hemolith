@@ -360,6 +360,8 @@ MISTAKES = [
     ("only one more part can follow a group's sum", "check.py", "for n in range(len(node.rest) - 1, 0, -1):", "for n in [len(node.rest) - 1][:len(node.rest) > 1]:"),
     ("a group's inner rows need the same names", "check.py", "if node in group or isinstance(node, (Total, Heading)):",
      'if any(node == g and (" as " not in g.said + node.said or node.said == g.said) for g in group) or isinstance(node, (Total, Heading)):'),
+    ("a parameter is the same as its value", "check.py", "replace(self.param_value(tree), param=tree.name)", "self.param_value(tree)"),
+    ("a parameter is never the same as itself", "check.py", "param=tree.name)", "param=str(tree.at))"),
     ("a heading loses its brackets", "text.py", "heading = last.text if ends_in_name else", "heading = value.name if isinstance(value, (Name, Dot)) else"),
     ("a dot after a function keeps its text", "text.py", "ends_in_name = isinstance(value, (Name, Dot)) and", "ends_in_name = isinstance(value, (Name, Dot)) and not isinstance(getattr(value, 'base', None), Call) and"),
     ("a heading can stand in inside a total", "check.py", 'inner = replace(scope, headings=None, totals="A total can\'t', 'inner = replace(scope, totals="A total can\'t'),

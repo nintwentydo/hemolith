@@ -443,6 +443,10 @@ class Readings(Case):
     def test_group_expression(self):
         self.gives("select qty > 1 as big, count(*) as n from Item group by qty > 1 order by big", [[False, 1], [True, 2]])
         self.refuses("not_fixed", "select qty > 2 as big from Item group by qty > 1")
+        same = {"y": 1, "z": 1}
+        self.gives("select qty > $z as big, count(*) as n from Item group by qty > $z order by big", [[False, 1], [True, 2]], **same)
+        self.refuses("not_fixed", "select qty > 1 as big from Item group by qty > $z", "select qty > $z as big from Item group by qty > 1",
+                     "select qty > $y as big from Item group by qty > $z", **same)
 
     def test_having_needs_group(self):
         self.refuses("having_needs_group", "select number from Item having number > 1")

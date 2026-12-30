@@ -31,6 +31,7 @@ class Value(Node):
     kind: str
     value: object
     soft: str = field(default="", compare=False)      # quoted, param or number
+    param: str = ""     # the parameter's name. Two that hold the same value now aren't the same expression.
 
 
 @dataclass(frozen=True)
@@ -445,6 +446,9 @@ class Checker:
         return Value(found[0], tree.at, said, found[0].name, found[1], "number")
 
     def param(self, tree):
+        return replace(self.param_value(tree), param=tree.name)
+
+    def param_value(self, tree):
         if tree.name not in self.params:
             raise Refused("unknown_param", f"There's no value for ${tree.name}. "
                           + self.suggest(tree.name, self.params), tree.at)

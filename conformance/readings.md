@@ -98,7 +98,7 @@ Someone building an app would run into these before the rest. The tables further
 | `count-reference` | `count(customer)` is refused. Say `count(distinct customer)` or `count(*)`. |
 | `count-table` | `count(orders where …)` counts a small table. So does `count(* from orders where …)`. `count(distinct friends)` counts each row once. `count(* where …)` is `syntax`. |
 | `missing-group` | Rows with a missing key make one group. `distinct` treats missing values as the same. |
-| `group-expression` | You can group by an expression, then select that same expression, or a longer one that starts with it. It has to have the same parts in the same order. Spacing, brackets that change nothing and the names of inner aliases don't matter. `a and b` can start a longer run of `and` in the same way, and so can `a or b`. |
+| `group-expression` | You can group by an expression, then select that same expression, or a longer one that starts with it. It has to have the same parts in the same order. Spacing, brackets that change nothing and the names of inner aliases don't matter. A parameter is only the same as itself, whatever it holds. `a and b` can start a longer run of `and` in the same way, and so can `a or b`. |
 | `having-needs-group` | `having` needs a group or a total. |
 | `having-first` | Groups that `having` drops never have their columns worked out. |
 | `errors-before-limit` | A row that `limit` would cut can still fail the request, because columns are worked out first. |

@@ -317,6 +317,45 @@ select number + 1 + 2 + count(*) as x from Shipment where number < 3 group by nu
 --- sql
 select k + 2 + n from (select number + 1 as k, count(*) as n from shipment where number < 3 group by 1) g order by 1
 
+=== A parameter in a group's key is only the same as itself
+why: Costs 2 and 3 are above 1, so there are groups of 1 and 2 rows. A request has to be right or wrong whatever is sent with it, so $z isn't the same as 1, or as another parameter, even while they're equal.
+reading: group-expression
+--- schema
+create table Parcel (cost int)
+--- rows
+table Parcel cost
+a [1]
+b [2]
+c [3]
+--- ask
+select cost > $z as big, cost > $z and count(*) > 1 as more, count(*) as n from Parcel group by cost > $z order by n
+--- params
+{"z": 1}
+--- answer
+{"big": "boolean", "more": "boolean", "n": "int"}
+[false, false, 1]
+[true, true, 2]
+--- ask
+select cost > 1 as big from Parcel group by cost > $z
+--- params
+{"z": 1}
+--- refuse not_fixed
+--- ask
+select cost > $z as big from Parcel group by cost > 1
+--- params
+{"z": 1}
+--- refuse not_fixed
+--- ask
+select cost > $y as big from Parcel group by cost > $z
+--- params
+{"y": 1, "z": 1}
+--- refuse not_fixed
+--- ask
+select cost + 1 + count(*) as x from Parcel group by cost + $z
+--- params
+{"z": 1}
+--- refuse not_fixed
+
 === A longer sum can start with the group's expression
 why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.
 reading: group-expression
