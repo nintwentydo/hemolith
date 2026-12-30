@@ -203,9 +203,10 @@ test "a timestamp needs a time zone" {
     assert read_as("2026-12-30T09:30:15.25+10:00", .Timestamp) == "2026-12-29T23:30:15.25Z"
     assert read_as("2026-12-30T09:30:00-03:30", .Timestamp) == "2026-12-30T13:00:00Z"
     assert read_as("2026-12-30T09:30:00+15:59", .Timestamp) == "2026-12-29T17:31:00Z"
+    for zone in ["+00:00", "-00:00"] { assert read_as("2026-12-30T09:30:00$zone", .Timestamp) == "2026-12-30T09:30:00Z" }
     assert read_as("0001-01-01T00:00:00+00:01", .Timestamp) == "out_of_range"
     assert read_as("9999-12-31T23:59:59.999999-00:01", .Timestamp) == "out_of_range"
-    for word in ["2026-12-30T24:00:00Z", "2026-12-30T09:30:60Z", "2026-12-30T09:30:00+16:00", "2026-12-30T09:30:00-16:00", "2026-12-30T09:30:00+10:60"] {
+    for word in ["2026-12-30T24:00:00Z", "2026-12-30T09:60:00Z", "2026-12-30T09:30:60Z", "2026-12-30T09:30:00+16:00", "2026-12-30T09:30:00-16:00", "2026-12-30T09:30:00+10:60"] {
         assert read_as(word, .Timestamp) == "out_of_range"
     }
 }
@@ -213,7 +214,7 @@ test "a timestamp needs a time zone" {
 test "a date, a time and a timestamp can each be written one way" {
     assert read_as("2026-12-30", .Date) == "2026-12-30"
     for text in ["2026-12-3", "2026-1-30", "26-12-30", "02026-12-30", "20261230", "2026/12/30", "2026-12-30 ", " 2026-12-30", "2026-12-30T00:00:00Z", "today", ""] {
-        assert read_as(text, .Date) == "bad_text"
+        assert (try read_date(text)) is .Err(e) && e.kind is .BadDate
     }
     assert read_as("2023-02-29", .Date) == "out_of_range"
     assert read_as("0000-12-31", .Date) == "out_of_range"
@@ -223,9 +224,11 @@ test "a date, a time and a timestamp can each be written one way" {
     assert read_as("23:59:59.999999", .Time) == "23:59:59.999999"
     // The seconds are always there, and a seventh digit after them never is, even if it's a zero.
     for text in ["09:30", "24:00", "9:30:00", "09:3:00", "09:30:0", "093000", "09:30:00.", "09:30:00,5", "09:30:00.1234567", "09:30:00.1234560", "09:30:00 AM", "09:30:00Z", " 09:30:00"] {
-        assert read_as(text, .Time) == "bad_text"
+        assert (try read_time(text)) is .Err(e) && e.kind is .BadTime
     }
+    assert read_as("09:30", .Time) == "bad_text"
     assert read_as("24:00:00", .Time) == "out_of_range"
+    assert read_as("12:60:00", .Time) == "out_of_range"
     assert read_as("23:59:60", .Time) == "out_of_range"
 
     assert read_as("2026-12-30T09:30:00Z", .Timestamp) == "2026-12-30T09:30:00Z"
@@ -238,7 +241,7 @@ test "a date, a time and a timestamp can each be written one way" {
         "2026-12-30T09:30:00+10", "2026-12-30T09:30:00+1000", "2026-12-30T09:30:00+1:00", "2026-12-30T09:30:00+10:0", "2026-12-30T09:30:00+10:00:00",
         "2026-12-30T09:30:00UTC", "2026-12-30T09:30:00+", "now", "infinity",
     ]
-    for text in wrong { assert read_as(text, .Timestamp) == "bad_text" }
+    for text in wrong { assert (try read_timestamp(text)) is .Err(e) && e.kind is .BadTimestamp }
 }
 
 test "a refused date or time says what to write instead" {
@@ -268,6 +271,13 @@ test "errors say where the problem is" {
     assert (try read_int("12x4")) is .Err(a) && a.at == 2
     assert (try read_date("2026-1x-01")) is .Err(b) && b.at == 6
     assert (try read_timestamp("2026-12-30T09:30:15")) is .Err(c) && c.at == 19
+    // A part that's written right and still can't be is pointed to at its start.
+    for (text, at) in [("2026-02-30T09:30:00Z", 0u64), ("2026-12-30T24:00:00Z", 11), ("2026-12-30T09:30:00+16:00", 19), ("2026-12-30T09:30:00-10:60", 19)] {
+        assert (try read_timestamp(text)) is .Err(e) && e.kind is .OutOfRange && e.at == at
+    }
+    for (text, at) in [("2026-12-30 09:30:00Z", 10u64), ("2026-12-30T09:30Z", 16), ("2026-12-30T09:30:00.1234567Z", 26), ("2026-12-30T09:30:00+1000", 22), ("2026-12-30T09:30:00Zz", 20)] {
+        assert (try read_timestamp(text)) is .Err(e) && e.kind is .BadTimestamp && e.at == at
+    }
     assert (try check_json("[1, 2,, 3]")) is .Err(d) && d.at == 6
 }
 

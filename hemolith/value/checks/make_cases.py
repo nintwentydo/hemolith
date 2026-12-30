@@ -721,9 +721,9 @@ def time_near(p, t):
     changed = {
         "date": [day + " ", " " + day, day.replace("-", "/"), day.replace("-", ""), day[1:], "0" + day, day[:8] + str(int(day[8:])), day + "T", day[:7]],
         "time": [short, clock[1:], clock + "0", clock[:8] + ".", clock[:8] + ".1234560", clock[:8] + ".000000", clock[:8] + ",5", clock + "Z", " " + clock,
-                 "24:00:00", "23:59:60", short + ":" + clock[7], clock.replace(":", "")],
+                 "24:00:00", "12:60:00", "23:59:60", short + ":" + clock[7], clock.replace(":", "")],
         "ts": [day + r.choice([" ", "t", "", "  ", "_"]) + clock + zone, day + "T" + short + zone, day + "T" + clock[:8] + ".1234567" + zone,
-               day + "T24:00:00" + zone, day + "T23:59:60" + zone] + [day + "T" + clock + z for z in odd_zones],
+               day + "T24:00:00" + zone, day + "T12:60:00" + zone, day + "T23:59:60" + zone] + [day + "T" + clock + z for z in odd_zones],
     }[t]
     return r.choice(changed)
 

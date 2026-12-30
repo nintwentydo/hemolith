@@ -159,7 +159,7 @@ def main():
                 differ[name, kind, "refuses" if found == "refused" else "takes" if right == "refused" else "reads differently"].append(text)
     for kind in FIXED:
         print(f"{kind}: {good[kind, True]} right, {good[kind, False]} wrong")
-        if min(good[kind, True], good[kind, False]) < args.count // 50:
+        if min(good[kind, True], good[kind, False]) < max(1, args.count // 50):
             sys.exit(f"That's too few of one sort of {kind} to show much.")
     for (name, kind, what), found in differ.items():
         print(f"\nBeside the reference, {name} {what} {len(found)} of these. The shortest are:")
