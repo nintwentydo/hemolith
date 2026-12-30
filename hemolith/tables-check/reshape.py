@@ -53,6 +53,23 @@ def reshape(truth, changes):
     return shape, rows, misfits(shape, rows, added, truth.shape)
 
 
+def tables_to_read(truth, changes):
+    """The numbers of the tables whose rows have to be read or written again for these changes. A table with no rows is never one.
+
+    It's a generous list: a layer that manages without is fine, and one that says it for any other table is wrong.
+    """
+    shape, found = truth.shape, set()
+    for change in changes:
+        (what, said), = change.items()
+        field = said.get("field")
+        t = shape.table(said.get("table"))
+        if what in ("AddUnique", "CreateIndex", "SetEnds", "SetType", "DropChoice") or what == "SetOptional" and not said["optional"] \
+                or what == "AddField" and (field["kind"]["name"] == "references" or not field["optional"]):
+            found.add(t.number)
+        shape = shape.changed([change])
+    return {t.number for t in truth.shape.tables if t.number in found and truth.count(t)}
+
+
 def misfits(shape, rows, added, old):
     """Every row that doesn't fit what its table says now."""
     found, names = [], {t.number: shape.numbered(t.number).name for t in old.tables if shape.numbered(t.number)}

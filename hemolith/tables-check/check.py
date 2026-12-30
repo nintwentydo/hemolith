@@ -35,15 +35,22 @@ from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False},
-    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True},
+    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True},
+    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False},
 }
 
 
 # What has to come up at least once in every run, on top of what each story raises by itself.
 REQUIRED = {"answered by the reference too", "looks in the middle of a request", "a delete that cleared something", "opened again", "tidied",
             "the clock went back", "requests left open", *(f"refused: {code}" for code in (
-                "delete_blocked", "does_not_fit", "id_taken", "missing_row", "not_empty", "too_many_rows", "unique_clash"))}
+                "delete_blocked", "id_taken", "missing_row", "not_empty", "too_many_rows", "unique_clash")),
+            *(f"mixed: {what}" for what in (
+                "rows, then structure", "structure, then rows", "rows on both sides of a structure change", "two structure changes or more",
+                "ended with everything saved", "ended with unique_clash", "ended with delete_blocked", "ended with missing_row")),
+            *(f"structure changed {what}" for problem in ("unique_clash", "delete_blocked", "missing_row")
+              for what in (f"with {problem} waiting", f"so that {problem} went away"))}
+# What has to come up as well, if a layer can change the structure of a table with rows in it, or if it can't.
+SLOW = {True: {"refused: does_not_fit"}, False: {"refused: change_needs_every_row"}}
 
 
 def attempt(options, seed, events=None, requests=0, shrinking=False, blind=False):
@@ -64,12 +71,12 @@ def attempt(options, seed, events=None, requests=0, shrinking=False, blind=False
         runner = Runner(program, folder + "/db", LAYERS[options.layer] | dict.fromkeys(also, True) | {"shrinking": shrinking, "blind": blind}, seed,
                         Language())
         if events is None:
-            Histories(random.Random(seed), runner).run(requests)
+            Histories(random.Random(seed), runner, mixed=seed % 2 == 0 or options.mixed).run(requests)
             runner.check_files()
         else:
             for event in events:
-                built = not any(name.startswith("not built yet") for name in runner.counts)
-                if not runner.do(event) and not shrinking and built and (runner.request or event[0] not in INSIDE | {"kill"}):
+                could = not runner.counts["refused: change_needs_every_row"]
+                if not runner.do(event) and not shrinking and could and (runner.request or event[0] not in INSIDE | {"kill"}):
                     raise Wrong(f"this can't happen here, so the history is wrong: {event}")
         return runner.counts, runner.events, None
     except (Wrong, Crashed) as error:
@@ -164,7 +171,7 @@ def main():
     parser.add_argument("--first-seed", type=int, default=1)
     parser.add_argument("--requests", type=int, default=60, help="how many in each history")
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--allow-not-built", action="store_true", help="pass even if the layer says it can't do something yet")
+    parser.add_argument("--mixed", action="store_true", help="make every random history change rows and the structure together, not just half")
     parser.add_argument("--first", action="store_true", help="stop at the first difference, and don't cut it down")
     parser.add_argument("--shrink-seconds", type=int, default=30, help="how long to spend on cutting down each fault")
     parser.add_argument("--patience", type=int, default=120, help="how many seconds to wait for one answer")
@@ -176,7 +183,7 @@ def main():
         return replay(options)
     counts, faults = Counter(), 0
     layer = LAYERS[options.layer]
-    stories = [name for name, (_, needs, _, _) in STORIES.items() if needs is None or layer[needs]]
+    stories = [name for name, (_, needs, _, _) in STORIES.items() if needs is None or (not layer[needs[4:]] if needs.startswith("not ") else layer[needs])]
     if layer["files"]:
         stories += SCRIPTS
     if options.stories is not None:
@@ -197,13 +204,10 @@ def main():
     for name, n in sorted(counts.items()):
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
-    never = sorted(REQUIRED - {name for name, n in counts.items() if n}) if options.stories is None else []
+    never = sorted((REQUIRED | SLOW[layer["slow_changes"]]) - {name for name, n in counts.items() if n}) if options.stories is None else []
     if never:
         print("These never came up, so nothing was learned about them: " + ", ".join(never))
-    unbuilt = any(name.startswith("not built yet") for name in counts) and not options.allow_not_built
-    if unbuilt:
-        print("Some of the layer isn't built yet, so this doesn't pass.")
-    return bool(faults or never or unbuilt)
+    return bool(faults or never)
 
 
 if __name__ == "__main__":

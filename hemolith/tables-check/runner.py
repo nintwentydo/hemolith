@@ -17,9 +17,8 @@ import random
 import uuid
 from collections import Counter
 
-from reshape import broken_rules, key_length, reshape
+from reshape import broken_rules, key_length, reshape, tables_to_read
 from shape import Shape
-from talk import NOT_BUILT
 from truth import LONGEST_KEY, Truth, to_sql
 
 DAY = 86_400_000
@@ -119,7 +118,7 @@ class Runner:
         found = self.tell("Start")["structure"]
         self.check_structure(found)
         self.tell("Begin", structure=None, opened=None)
-        self.request = {"key": None, "steps": [], "changes": Counter(), "restructured": False}
+        self.request = {"key": None, "steps": [], "changes": Counter(), "restructured": False, "order": ""}
         if key is not None:
             id = self.keys.setdefault(key, id or make_id(self.clock + at, f"{self.seed} {key}"))
             self.request["key"] = {"id": id, "print": print}
@@ -283,12 +282,18 @@ class Runner:
         except (AttributeError, KeyError, ValueError):
             return False            # it names something that isn't there
         was_there = sum(len(r) for r in rows.values())
+        waiting = self.waiting()
         kind, found = self.ask("Restructure", changes=changes)
         if kind == "Refused" and found["why"]["code"] == "bad_line":
             if self.events[-1][0] == "restructure" and self.layer.get("shrinking"):
                 self.end(undo=True, truth=True)
                 return
             raise Wrong(f"the driver made a change that can't work: {found['why']['detail']}")
+        if kind == "Refused" and found["why"]["code"] == "change_needs_every_row" and not self.layer["slow_changes"]:
+            name = next((t.name for t in self.truth.shape.tables if t.number in tables_to_read(self.truth, changes)), None)
+            if name is None:
+                raise Wrong(f"{short(changes)} was refused because it needs every row, and it doesn't")
+            right = [{"code": "change_needs_every_row"}]
         if self.step(kind, found, right, ("restructure", changes)):
             return
         wrong = shape.learn(found["structure"])
@@ -296,6 +301,10 @@ class Runner:
             raise Wrong(wrong)
         self.truth.restructure(shape, {t.number: rows[t.name] for t in shape.tables})
         self.request["restructured"] = True
+        self.request["order"] += "s"
+        for problem in waiting:
+            self.counts[f"structure changed with {problem} waiting"] += 1
+            self.counts[f"structure changed so that {problem} went away"] += problem not in self.waiting()
         for change in changes:
             (what, said), = change.items()
             self.counts["structure: " + what] += 1
@@ -304,6 +313,23 @@ class Runner:
                 self.counts["a field added after rows were saved"] += 1
         self.counts["structure changed under rows"] += was_there > 0
 
+    def waiting(self):
+        """What would be refused if the request finished now."""
+        found = {"unique_clash": self.truth.clashes(), "delete_blocked": self.truth.blockers(), "missing_row": self.truth.missing()}
+        return [name for name, some in found.items() if some]
+
+    def note_mix(self, end):
+        """Counts requests that changed rows and the structure too, by the order they did it in."""
+        order = self.request["order"]
+        if "r" not in order or "s" not in order:
+            return
+        self.counts["mixed: requests"] += 1
+        self.counts["mixed: ended with " + end] += 1
+        self.counts["mixed: rows, then structure"] += "rs" in order
+        self.counts["mixed: structure, then rows"] += "sr" in order
+        self.counts["mixed: rows on both sides of a structure change"] += "r" in order[order.index("r"):].partition("s")[2]
+        self.counts["mixed: two structure changes or more"] += order.count("s") > 1
+
     def step(self, kind, found, right, what):
         """Compares how a step went with how it should have. True if it was rightly refused, and then the request is over."""
         self.request["steps"].append(what)
@@ -311,11 +337,10 @@ class Runner:
             right = [r for r in right if not r.get("can_wait")]
             if right:
                 raise Wrong(f"{self.said[0]} worked, and it should have been refused with {short(right)}: {short(self.said[1])}")
+            if what[0] != "restructure":
+                self.request["order"] += "r"
             return False
-        if found["why"]["code"] in NOT_BUILT:
-            self.counts["not built yet: " + found["why"]["code"]] += 1
-        else:
-            self.refuse(found["why"], right)
+        self.refuse(found["why"], right)
         self.end(undo=True, truth=True, refused=found["why"])
         return True
 
@@ -330,12 +355,14 @@ class Runner:
         kind, found = self.ask("Finish", key=key, reply=reply)
         if kind == "Refused":
             self.refuse(found["why"], right or [])
+            self.note_mix(found["why"]["code"])
             self.note_refusal(found["why"])
             self.end(undo=True, truth=True, refused=found["why"])
             return
         if right:
             raise Wrong(f"the request finished, and it should have been refused with {short(right)}")
         self.note_finish()
+        self.note_mix("everything saved")
         if key:
             self.replies[key["id"]] = key["print"], reply, self.counts["opened again"], self.clock
         self.ask_second(None)

@@ -1,11 +1,13 @@
 """One short history for each hard case, so that none of them hangs on luck. Each story names the counts it has to raise."""
 
+import json
+
 DAY = 86_400_000
 STORIES = {}
 
 
 def story(*raises, needs=None, also=()):
-    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`. `also` is what to expect on top."""
+    """Adds a story. `needs` is something only some layers have, from `LAYERS` in `check.py`, or `not` and one. `also` is what to expect on top."""
     def add(make):
         STORIES[make.__name__] = raises, needs, make, also
         return make
@@ -257,7 +259,7 @@ def longest_keys():
 
 # Structure
 
-@story("a field added after rows were saved", "structure: DropTable", "structure: DropField", "structure: SetType", "structure: DropChoice")
+@story("a field added after rows were saved", "structure: DropTable", "structure: DropField")
 def later_fields():
     add = lambda name, f: {"AddField": {"table": name, "field": f}}
     events = restructure(table("A", field("n", "int"), field("c", "enum", list=["red", "blue"]), ref("r", "A", delete="cascade")), index("A", "n"))
@@ -278,6 +280,92 @@ def later_fields():
     events += request(["restructure", {"changes": [table("B", ref("a", "A"))]}], put("b1", "B", a=to("r1", "A"))) + request(delete("r1"))
     events += restructure({"DropTable": {"table": "B"}}) + request(delete("r1")) + [["reopen"]]
     return events + restructure({"DropTable": {"table": "A"}}) + restructure(table("A", field("n"))) + [["reopen"]]
+
+
+@story("structure: SetType", "structure: DropChoice", "structure: AddUnique", "structure changed under rows", needs="slow_changes")
+def changes_that_read_every_row():
+    events = later_fields()
+    return events[:next(i for i, e in enumerate(events) if "DropField" in json.dumps(e))] + [["finish"]]
+
+
+@story("refused: change_needs_every_row", needs="not slow_changes")
+def nothing_changes_if_every_row_is_needed():
+    """Right for a layer that can't do these yet, as long as the request leaves nothing behind. Then it works once the rows are gone."""
+    two = {"AddUnique": {"table": "A", "fields": ["n"]}}
+    events = restructure(table("A", field("n", "int"), ref("r", "A", delete="cascade")), index("A", "n")) + request(put("a", "A", n="1", r=to("a", "A")))
+    for change_ in (two, index("A", "-n"), {"AddField": {"table": "A", "field": ref("s", "A")}}, {"SetOptional": {"table": "A", "field": "n", "optional": False}},
+                    {"SetType": {"table": "A", "field": "n", "kind": {"name": "decimal", "places": 2}}}):
+        events += request(put("b", "A", n="2", r=to("a", "A")), change("a", n="3"), ["restructure", {"changes": [table("B", ref("a", "A")), change_]}])
+        events += [["reopen"]]
+    return events + request(delete("a"), ["restructure", {"changes": [two]}], put("c", "A", n="1"), put("d", "A", n="1")) + request(
+        delete("a"), ["restructure", {"changes": [two]}], put("e", "A", n="1")) + request(put("f", "A", n="1"))
+
+
+def owner_and_owned(delete):
+    return restructure(table("A", field("n")), table("B", ref("a", "A", delete=delete), field("n", "int"), unique=[("n",)])) \
+        + request(put("a1", "A", n="1"), put("a2", "A", n="2"), put("b1", "B", a=to("a1", "A"), n="1"), put("b2", "B", n="2"))
+
+
+def rule(name, table="B", field="a"):
+    return ["restructure", {"changes": [{"SetOnDelete": {"table": table, "field": field, "rule": name}}]}]
+
+
+@story("structure changed with delete_blocked waiting", "structure changed so that delete_blocked went away", "refused: delete_blocked")
+def a_blocked_delete_and_then_the_structure():
+    """What still points at a deleted row is in the way, unless the field or the table that pointed is gone."""
+    drop_field, drop_table = {"DropField": {"table": "B", "field": "a"}}, {"DropTable": {"table": "B"}}
+    events = owner_and_owned("restrict")
+    for changes in ([drop_field], [drop_table], [drop_table, {"DropTable": {"table": "A"}}], [drop_field, {"AddField": {"table": "B", "field": field("a", "int")}}]):
+        events += request(delete("a1"), ["restructure", {"changes": changes}], ["look"], end="undo")
+    # Pointing at another row, or at none, or going too, is as good.
+    for step in (change("b1", a=to("a2", "A")), change("b1", a=None), delete("b1")):
+        events += request(delete("a1"), rule("cascade"), step, ["look"], end="undo")
+        events += request(delete("a1"), rule("cascade"), rule("restrict"), step, rule("set null"), end="undo")
+    events += request(delete("a1"), ["restructure", {"changes": [table("C", ref("b", "B"))]}], put("c1", "C", b=to("b1", "B")))
+    return events + request(delete("a1"), ["restructure", {"changes": [drop_field]}], put("b3", "B", n="3")) + [["reopen"]] + request(delete("a2"))
+
+
+@story("structure changed with missing_row waiting", "structure changed so that missing_row went away", "refused: missing_row")
+def a_waiting_reference_and_then_the_structure():
+    drop_field, drop_table = {"DropField": {"table": "B", "field": "a"}}, {"DropTable": {"table": "B"}}
+    events = owner_and_owned("restrict")
+    waits = put("b3", "B", a=to("a3", "A"), n="3")
+    for name in ("cascade", "set null"):
+        events += request(waits, rule(name)) + request(waits, rule(name), put("a3", "A"), delete("a3"), rule("restrict"), ["look"], end="undo")
+    # The row it waits for comes after the change, in a table that was renamed in between.
+    rename = lambda now, then: ["restructure", {"changes": [{"RenameTable": {"table": now, "to": then}}, {"RenameField": {"table": "B", "field": "a", "to": "z"}}]}]
+    events += request(waits, rename("A", "Z"), put("a3", "Z", n="3"), ["look"], end="undo")
+    for changes in ([drop_field], [drop_table]):
+        events += request(waits, ["restructure", {"changes": changes}], ["look"], end="undo")
+    return events + request(waits, ["restructure", {"changes": [table("C", ref("a", "A", delete="cascade"))]}], put("c1", "C", a=to("a3", "A")),
+                            put("a3", "A", n="3")) + [["reopen"]] + request(rule("cascade"), delete("a3")) + request(delete("b1"), rule("restrict"), delete("a1"))
+
+
+@story("structure changed with unique_clash waiting", "structure changed so that unique_clash went away", "refused: unique_clash")
+def a_clash_and_then_the_structure():
+    again = lambda name: {name: {"table": "B", "fields": ["n"]}}
+    events = owner_and_owned("cascade")
+    clash = put("b3", "B", n="1")
+    events += request(clash, ["restructure", {"changes": [table("C", field("x"))]}])
+    events += request(clash, ["restructure", {"changes": [again("DropUnique")]}], ["look"], end="undo")
+    events += request(clash, ["restructure", {"changes": [again("DropUnique"), again("AddUnique")]}])
+    # The table is empty when the new rule comes, and rows from before and after it clash all the same.
+    events += request(delete("b1", "b2"), ["restructure", {"changes": [{"AddUnique": {"table": "B", "fields": ["a"]}}]}], put("b4", "B", n="1", a=to("a1", "A")),
+                      put("b5", "B", n="7", a=to("a1", "A")))
+    return events + request(clash, ["restructure", {"changes": [again("DropUnique")]}]) + [["reopen"]] + request(put("b6", "B", n="1"))
+
+
+@story("mixed: two structure changes or more", "structure: SetEnds", "refused: unique_clash")
+def ends_that_come_and_go():
+    """The two ends are set, then rows, then they're gone again, and both ways round after that."""
+    fields = [ref("a", "A", delete="cascade", optional=False), ref("b", "A", optional=False)]
+    ends = lambda said: ["restructure", {"changes": [{"SetEnds": {"table": "L", "ends": said}}]}]
+    events = restructure(table("A", field("n")), table("L", *fields, unique=[("a", "b")])) + request(put("a1", "A"), put("a2", "A"))
+    events += request(ends(pair()), put("l1", "L", a=to("a1", "A"), b=to("a2", "A")), ["look"], delete("l1"), ends(pair(True)),
+                      put("l2", "L", a=to("a1", "A"), b=to("a2", "A")), put("l3", "L", a=to("a2", "A"), b=to("a1", "A")))
+    events += request(ends(pair(True)), put("l2", "L", a=to("a1", "A"), b=to("a2", "A")), delete("l2"), ends(None), put("l4", "L", a=to("a1", "A"), b=to("a2", "A")),
+                      put("l5", "L", a=to("a2", "A"), b=to("a1", "A")), ["look"])
+    return events + [["reopen"]] + request(delete("l4", "l5"), ends(pair(True)), put("l6", "L", a=to("a1", "A"), b=to("a2", "A")), delete("a1")) + [["reopen"]]
 
 
 @story("stopped dead", needs="files")

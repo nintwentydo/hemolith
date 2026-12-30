@@ -8,8 +8,6 @@ class Crashed(Exception):
     """The program stopped, or never answered. Both are always wrong: nothing that's sent can be allowed to do that."""
 
 
-# A layer can say it can't do something yet. That's honest, but `check.py` doesn't pass until it's gone, unless it's told to.
-NOT_BUILT = {"change_needs_every_row"}
 UNITS = {"Close", "Start", "End", "Tidy", "Check", "Undo", "Settle", "Structure"}
 
 
