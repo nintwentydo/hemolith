@@ -42,6 +42,9 @@ test "a request says how it will find its rows" {
             // Dividing can fail, so a row can't be skipped before it.
             ("select name from Customer where 1 / $$n > 0 and id = $$id", "Read Customer: every row.\n  Keep the ones where 1 / $$n > 0.\n  Keep the ones where id = $$id.\n"),
             ("select end.name from reachable(Follows) where start = $$id", "Read Follows: each pair of rows that a route joins.\n  Start from Customer: the row with ID $$id.\n    Keep the ones where start = $$id.\n  Keep the ones where start = $$id.\n"),
+            // Every route from another row would be dropped before the sum, so none of them has to be followed.
+            ("select hops from paths(Follows, 1) where start.name = 'a' and 1 / hops > 0", "Read Follows: every route of 1 step.\n  Start from Customer: every row.\n    Keep the ones where start.name = 'a'.\n  Keep the ones where start.name = 'a'.\n  Keep the ones where 1 / hops > 0.\n"),
+            ("select count(purchases) as n, count(purchases) + 1 as m from Customer", "Read Customer: every row.\n  For each, read Purchase: the rows whose customer points here.\n"),
             ("delete from Customer where email = 'a'", "Find rows to delete in Customer: the rows with email = 'a', from the unique rule on (email).\n  Keep the ones where email = 'a'.\n"),
             ("select state, count(*) from Purchase group by state", "Read Purchase: every row.\n  Gather the rows into groups.\n"),
         ] {
@@ -188,7 +191,8 @@ priv fn both_say(store: MemoryStore, text: str, params: Params) -> str needs { s
 test "a shortcut doesn't hide a row that has to refuse the request" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // The second row of T has no `c`, so nothing drops it before the sum that can't be worked out.
-        let store = store_with("create table T (c int optional, d int, x int);
+        let store = store_with("create table T (c int optional, d int, x int); create table Three (x int);
+            insert into Three set x = 2; insert into Three set x = 5; insert into Three set x = 0;
             create table Kid (of references T inverse kids, x int);
             create table Way (a references T, b references T, from a to b);
             create index on T (c); create index on T (d);
@@ -214,8 +218,25 @@ test "a shortcut doesn't hide a row that has to refuse the request" {
             // And with a route's other end.
             ("select start.d as d from paths(Way, 1) where 10 / end.x > 1 and start.d = 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start.d = 1 and 10 / end.x > 1", "changed 0 d | 1"),
+            ("select start.d as d from paths(Way, 1) where start.c = 1 and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where end.c > 0 and 10 / start.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where not (start.c = 1) and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start.c is null and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start.c is not null and 10 / end.x > 1", "changed 0 d | 1"),
+            // Nothing can equal a missing value, but nothing's ruled out by it either.
+            ("select start.d as d from paths(Way, 1) where start.d = $$nothing and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start = $$nothing and 10 / end.x > 1", "divide_by_zero"),
+            ("select x from T where id = $$nothing and 10 / x > 1", "divide_by_zero"),
+            ("select x from T where d = $$nothing and 10 / x > 1", "divide_by_zero"),
+            ("select x from Kid where of = $$nothing and 10 / x > 1", "divide_by_zero"),
+            // The first two rows are one too many already, but the third can't be worked out.
+            ("select one(Three where 10 / x > 1).x as x from T limit 1", "divide_by_zero"),
+            ("select one(Three where 10 / x > 1 and x > 0).x as x from T limit 1", "divide_by_zero"),
+            ("select one(Three where x > 0 and 10 / x > 1).x as x from T limit 1", "not_one"),
         ] {
-            let said = both_say(store, text, Params.new())
+            let params = Params.new()
+            params.set("nothing", .Missing)
+            let said = both_say(store, text, params)
             if !said.starts_with(wanted) { dbg("$text: $said") }
             assert said.starts_with(wanted)
         }
@@ -248,6 +269,56 @@ test "a row that has gone can still be pointed at until the request ends" {
             params.set("shop", .Text(uid(7).text()))
             assert say(store, "delete from Shop where name = 'North'; $second; select list(age from Person) as ages from Shop", params, anything) == "changed 3 ages | [3]"
         }
+    }
+}
+
+test "a route never goes through a row that has gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Three rows in a line, A to B to C, then forty links from A to rows that go, and one more to C.
+        let store = store_with("create table Spot (name text); create table Way (a references Spot, b references Spot, cost int check (cost >= 0), from a to b);
+            insert into Spot set name = 'A'; insert into Spot set name = 'B'; insert into Spot set name = 'C';
+            insert into Way set a = one(Spot where name = 'A'), b = one(Spot where name = 'B'), cost = 1; insert into Way set a = one(Spot where name = 'B'), b = one(Spot where name = 'C'), cost = 1")?
+        defer MemoryStore.release(move store)
+        let more: Vec<str> = []
+        for i in 0..40u64 { more.push("insert into Spot set name = 'x$i'; insert into Way set a = one(Spot where name = 'A'), b = one(Spot where name = 'x$i'), cost = 0") }
+        more.push("insert into Way set a = one(Spot where name = 'A'), b = one(Spot where name = 'C'), cost = 7")
+        assert say(store, std.text.join(more, "; "), Params.new(), anything).starts_with("changed 81")
+        let before = saved_rows(store, ["Spot", "Way"])?
+        for (source, filter) in [("paths(Way, 1)", "true"), ("paths(Way, 1)", "end.name = 'C'"), ("reachable(Way)", "start.name = 'A'"), ("shortest(Way)", "true"), ("cheapest(Way, cost)", "true"), ("cheapest(Way, cost)", "start.name = 'A' and end.name = 'C'")] {
+            let look = "delete from Spot where name != 'A' and name != 'C'; select 1 / (count(*) - 1) as n from $source where $filter"
+            // Only the link from A to C is left to follow, so this divides by zero if that's all it finds.
+            let said = both_say(store, look, Params.new())
+            if !said.starts_with("divide_by_zero") { dbg("$source where $filter: $said") }
+            assert said.starts_with("divide_by_zero")
+            // Without the sum the links are still in the way at the end, and the request says so.
+            assert both_say(store, "delete from Spot where name != 'A' and name != 'C'; select end.name as n from $source where $filter", Params.new()).starts_with("delete_blocked")
+            assert saved_rows(store, ["Spot", "Way"])? == before
+        }
+    }
+}
+
+test "the ID of a row that has gone is refused, whichever way a link to it is followed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text); create table Knows (a references Person, b references Person, between a and b inverse friends);
+            insert into Person set id = '${uid(7).text()}', name = 'Al'; insert into Person set name = 'Bo'; insert into Knows set a = one(Person where name = 'Bo'), b = one(Person where name = 'Al')")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("al", .Text(uid(7).text()))
+        for (columns, wanted) in [
+            ("list(id from friends)", "missing_row"),
+            ("exists(friends where id = $$al)", "missing_row"),
+            ("list(name from friends)", "missing_row"),
+            ("exists(friends where id = $$al limit 1)", "not read"),
+            // These need nothing from the row. The delete is only refused at the end, because of the link.
+            ("count(friends)", "delete_blocked"),
+            ("exists(friends as f where f = $$al)", "delete_blocked"),
+        ] {
+            let said = both_say(store, "delete one from Person where name = 'Al'; select $columns as x from Person", params)
+            if !said.starts_with(wanted) { dbg("$columns: $said") }
+            assert said.starts_with(wanted)
+        }
+        let whole = "delete one from Person where name = 'Al'; select count(friends) as n from Person; delete from Knows where true"
+        assert say(store, whole, params, anything) == "changed 2 "
     }
 }
 

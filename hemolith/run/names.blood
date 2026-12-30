@@ -94,6 +94,8 @@ priv fn lost(mut c: Checker, q: Asked, name: hemolith.query.Name) -> Stop {
     refuse(mut c, .UnknownField, name.span, "$here has no '${name.text}'. $hint")
 }
 
+priv fn may_be_gone(c: Checker, level: u32) -> bool { c.levels[level.to_u64()].may_be_gone }
+
 /// What follows a dot after `base`. `at` covers both.
 priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name, at: hemolith.query.Span) -> Named fails { Stop } {
     if base.is_route { return route_member(mut c, q, base, name, at)? }
@@ -110,7 +112,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
     if name.text == "id" {
         // A reference holds the ID itself, so this reads nothing from the table it points at.
         let node = match c.plan.nodes[base.node.to_u64()].op {
-            .Row(level) => add_over(mut c, .OwnId(level), at, base.node, false),
+            .Row(level) => add_over(mut c, .OwnId(level), at, base.node, may_be_gone(c, level)),
             _ => add_over(mut c, .ThroughId(base.node), at, base.node, gone),
         }
         return .Value(Found { node, kind: .Id([tables[0]]), is_route: false, soft: .No, at })
@@ -125,7 +127,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         }
         let field = plan_field(mut c, t.number, f)
         let node = match c.plan.nodes[base.node.to_u64()].op {
-            .Row(level) => add_over(mut c, .Own { level, field }, at, base.node, false),
+            .Row(level) => add_over(mut c, .Own { level, field }, at, base.node, may_be_gone(c, level)),
             _ => add_over(mut c, .Through { base: base.node, field }, at, base.node, gone),
         }
         return .Value(Found { node, kind: type_of(f.kind), is_route: false, soft: .No, at })

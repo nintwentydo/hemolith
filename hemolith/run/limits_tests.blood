@@ -101,6 +101,68 @@ test "a request stops when its time is up" {
     }
 }
 
+test "a walk stops when its time is up, even before it has found a route" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table Spot (n int); create table Step (a references Spot, b references Spot, from a to b); insert into Spot set n = 0")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 0..500u64 { fill.push("insert into Spot set n = ${i + 1}; insert into Step set a = one(Spot where n = $i), b = one(Spot where n = ${i + 1})") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 1000")
+        let limits = PLENTY
+        for (looks, wanted) in [(8u64, "time_limit"), (1_000_000, "changed 0 hops | 500")] {
+            limits.until = .Some(std.sys.Clock.now() + looks)
+            assert limited(store, "select hops from paths(Step, 500)", limits) == wanted
+        }
+    }
+}
+
+/// A clock that moves on by one each time someone looks at it.
+priv layer Ticking(ticks: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { ticks.fetch_add(1, .Relaxed) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn new_ticks() -> std.sync.Atomic<u64> { std.sync.Atomic.new(1u64) }
+
+test "the memory limit counts the best value of every group" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (g int, words text)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(10_000)))
+        for i in 0..50u64 { assert say(store, "insert into T set g = $i, words = $$words", params, anything).starts_with("changed 1") }
+        let limits = PLENTY
+        limits.memory = 400_000
+        assert limited(store, "select max(words) = '' as x from T", limits) == "changed 0 x | false"
+        assert limited(store, "select g, max(words) as m from T group by g having count(*) > 999", limits) == "memory_limit"
+        limits.memory = 1_000_000
+        assert limited(store, "select g, max(words) as m from T group by g having count(*) > 999", limits) == "changed 0 g, m"
+    }
+}
+
+test "a statement gives back the memory it used" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = limits_store()?
+        defer MemoryStore.release(move store)
+        for text in [
+            "select name, age from Person order by name", "select count(distinct name) as n from Person", "select max(name) as n from Person group by age",
+            "select distinct name from Person", "select list(name from staff order by age) as names from Shop", "select name from Person group by name",
+        ] {
+            // The least that's enough for one has to be enough for thirty in a row, give or take a little.
+            let limits = PLENTY
+            limits.memory = 1_000
+            while limited(store, text, limits) == "memory_limit" { limits.memory += 1_000 }
+            limits.memory += 2_000
+            let many: Vec<str> = [text.clone() for _ in 0..30u64]
+            let said = limited(store, std.text.join(many, "; "), limits)
+            if !said.starts_with("changed 0") { dbg("$text in ${limits.memory}: $said") }
+            assert said.starts_with("changed 0")
+        }
+    }
+}
+
 test "the memory limit counts every buffer of rows" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (n int); create table Kid (words text, of references T inverse kids); insert into T set n = 1")?

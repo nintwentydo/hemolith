@@ -304,24 +304,44 @@ priv fn pin_ends(mut c: Checker, q: Asked, move source: Source, filters: Vec<u32
     match move source {
         .Routes(found) => {
             let r = move found
-            r.starts = pin_one(mut c, q, .Start, r.start.table, filters)
-            r.ends = pin_one(mut c, q, .End, r.end.table, filters)
+            let all_safe = true
+            for i in 0..filters.len() { if !is_safe(c.plan, filters[i], c.changed) { all_safe = false } }
+            r.starts = pin_one(mut c, q, .Start, r.start.table, filters, all_safe)
+            r.ends = pin_one(mut c, q, .End, r.end.table, filters, all_safe)
             .Routes(move r)
         },
         other => move other,
     }
 }
 
-priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>) -> u32 {
+priv fn pin_one(mut c: Checker, q: Asked, part: RoutePart, table: u32, filters: Vec<u32>, all_safe: bool) -> u32 {
     let moved: Vec<u32> = []
     for i in 0..filters.len() {
         if !is_safe(c.plan, filters[i], c.changed) { break }
         if c.plan.nodes[filters[i].to_u64()].reads == NOTHING { continue }
+        // A route it can't answer for isn't kept, but the filters after it still see it.
+        if !all_safe && !is_known(c.plan, q, filters[i]) { continue }
         if move_to_row(mut c, filters[i], part) is .Some(node) { moved.push(node) }
     }
     if moved.is_empty() { return NOTHING }
     // The walk hasn't begun when this runs, so level 0 is free for the row at this end.
     add_loop(mut c, q, 0, .Table(table), move moved, any_order(), true)
+}
+
+/// Whether an expression always has a value, whatever row it's asked about.
+priv fn is_known(p: Plan, q: Asked, id: u32) -> bool {
+    match p.nodes[id.to_u64()].op {
+        .Constant(at) => return !(p.constants.items[at.to_u64()] is .Missing),
+        .Row(_) | .OwnId(_) | .IsNull { .. } => return true,
+        .Part { part, .. } => return part is .Start | .End,
+        .Own { field, .. } | .Through { field, .. } => if can_be_missing(p, q, field) { return false },
+        .ThroughId(_) | .Compare { .. } | .Not(_) | .Every { .. } | .Either { .. } => {},
+        _ => return false,
+    }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { if !is_known(p, q, inside[i]) { return false } }
+    true
 }
 
 /// Copies a condition on one end of a route as a condition on a row of its table. `.None` if it's about

@@ -44,7 +44,13 @@ priv struct Checker {
     priv effort_left: u64,
 }
 
-priv struct Level { priv row: LevelRow, priv alias: Option<str> }
+priv struct Level {
+    priv row: LevelRow,
+    priv alias: Option<str>,
+    /// Whether a step before this one could have deleted its row. Only a row at the other end of a two-way
+    /// link can be missing like that, because the loop finds it by its ID.
+    priv may_be_gone: bool = false,
+}
 
 priv enum LevelRow {
     /// An insert, which has no row to read from.

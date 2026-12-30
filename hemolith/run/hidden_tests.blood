@@ -283,6 +283,35 @@ priv fn compare_named(login: TestLogin, seed: u64, count: u64, cascades: bool, m
     compare_heard(one, two)
 }
 
+test "a delete only says that a hidden table is in the way if nothing else is wrong" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let lease = "create table Lease (shop references Shop on delete cascade, rent int);"
+        let secret = "create table Secret (trip references Trip on delete set null optional);"
+        let onward = "create table Onward (shop references Shop on delete cascade); create table Beyond (onward references Onward on delete cascade);"
+        let reads = "This request would delete rows of"
+        for (extra, trip, shop, text, wanted) in [
+            (lease.clone(), ALL, READS, "delete from Shop where true", "missing_permission at nowhere: $reads Shop, and"),
+            (lease.clone(), ALL, ALL, "delete from Shop where true; select bogus from Shop", "unknown_field at 36..41:"),
+            (secret.clone(), READS, ALL, "delete from Shop where true", "missing_permission at nowhere: $reads Trip, and"),
+            (lease.clone(), READS, ALL, "delete from Shop where true", "missing_permission at nowhere: $reads Trip, and"),
+            (lease.clone(), ALL, ALL, "delete from Shop where true", "missing_permission at nowhere: This delete also reaches rows in a table that this login can't use"),
+            (secret.clone(), ALL, ALL, "delete from Shop where true", "missing_permission at nowhere: This delete also reaches rows in a table that this login can't use"),
+            (onward, ALL, ALL, "delete from Shop where true", "missing_permission at nowhere: This delete also reaches rows in a table that this login can't use"),
+        ] {
+            let login = TestLogin { shop, person: ALL, trip }
+            let with = store_with("${seen_part("")}$extra")?
+            defer MemoryStore.release(move with)
+            let without = store_with(seen_part(""))?
+            defer MemoryStore.release(move without)
+            let tables = [number_of_table(with.schema(), "Shop"), number_of_table(with.schema(), "Person"), number_of_table(with.schema(), "Trip")]
+            let said = say(with, text, Params.new(), { need => may_do(login, tables, need) })
+            if !said.starts_with(wanted) { dbg("$extra $text: $said") }
+            assert said.starts_with(wanted)
+            if !wanted.contains("also reaches") { assert say(without, text, Params.new(), { need => may_do(login, tables, need) }) == said }
+        }
+    }
+}
+
 test "the random requests hear every kind of refusal" {
     let heard = Heard { fine: 0, unknown: 0, refused: 0, missing: 0, blocked: 0, clash: 0, not_read: 0, other: 0 }
     for seed in 1_000..1_012u64 { for i in 0..LOGINS.len() { compare_named(LOGINS[i], seed * 7 + i, 150, seed % 2 == 0, mut heard)? } }

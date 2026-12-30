@@ -82,6 +82,7 @@ priv fn count_buffers(mut r: Runner, n: u32) fails { Stop } {
     let size = s.batch.bytes.len() + s.batch.len() * ROW_EXTRA + s.numbers.len() * ROW_EXTRA
     let counted = s.counted
     if size <= counted { return }
+    if counted == 0 { r.counted.push(n) }
     r.states[n.to_u64()].counted = size
     hold_other(mut r, size - counted)?
 }
@@ -230,16 +231,16 @@ priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table:
         if cell is .Missing { return l.all_safe }
         let kind: view hemolith.value.FieldType = p.fields[w.equal[i].field.to_u64()].kind
         // A value that doesn't fit the field equals nothing in it.
-        // Nothing too long for a key is ever saved in a field that has an index.
-        let .Some(v) = field_value(p, r, cell, kind) else { return true }
-        hemolith.value.push_key(mut from, v, kind, w.equal[i].descending) catch { hemolith.value.Error { .. } => return true }
+        let .Some(v) = field_value(p, mut r, cell, kind)? else { return true }
+        // Without a key the index is no use, but looking at every row still is.
+        hemolith.value.push_key(mut from, v, kind, w.equal[i].descending) catch { hemolith.value.Error { .. } => return false }
     }
     let to: Option<Vec<u8>> = if from.is_empty() { .None } else { hemolith.value.after_prefix(from) }
     let prefix = from.len()
     if w.above is .Some(edge) {
         let cell = eval(p, mut r, edge.value)?
         if cell is .Missing { return l.all_safe }
-        let key = edge_key(p, r, cell, w, from[0..prefix])
+        let key = edge_key(p, mut r, cell, w, from[0..prefix])?
         if key is .Some(k) {
             // Going up, it's where the stretch starts. In a field that goes down, it's where it ends.
             if !w.next_descending {
@@ -252,7 +253,7 @@ priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table:
     if w.below is .Some(edge) {
         let cell = eval(p, mut r, edge.value)?
         if cell is .Missing { return l.all_safe }
-        let key = edge_key(p, r, cell, w, from[0..prefix])
+        let key = edge_key(p, mut r, cell, w, from[0..prefix])?
         if key is .Some(k) {
             if !w.next_descending {
                 to = if edge.included { hemolith.value.after_prefix(k) } else { .Some(k.clone()) }
@@ -276,23 +277,27 @@ priv fn set_range(mut s: LoopState, table: u32, w: IndexWay, move keys: KeyRange
 
 /// The key of an end of a range. `.None` if the value doesn't fit the field, and then the filter does
 /// all the work by itself.
-priv fn edge_key(p: Plan, r: Runner, cell: Cell, w: IndexWay, prefix: [u8]) -> Option<Vec<u8>> {
+priv fn edge_key(p: Plan, mut r: Runner, cell: Cell, w: IndexWay, prefix: [u8]) -> Option<Vec<u8>> fails { Stop } {
     let kind: view hemolith.value.FieldType = p.fields[w.next.to_u64()].kind
-    let v = field_value(p, r, cell, kind)?
+    let .Some(v) = field_value(p, mut r, cell, kind)? else { return .None }
     let key = prefix.to_vec()
     hemolith.value.push_key(mut key, v, kind, w.next_descending) catch { hemolith.value.Error { .. } => return .None }
     .Some(key)
 }
 
 /// A cell as a value of a field's type. `.None` if it doesn't fit exactly.
-priv fn field_value(p: Plan, r: Runner, cell: Cell, kind: hemolith.value.FieldType) -> Option<hemolith.value.Value> {
-    (try hemolith.value.fit(cell_value(p, r, cell, kind), kind)).ok()
+priv fn field_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.FieldType) -> Option<hemolith.value.Value> fails { Stop } {
+    let v = cell_value(p, mut r, cell, kind, NOWHERE)?
+    (try hemolith.value.fit(v, kind)).ok()
 }
 
 /// A cell as a value of its own. Two enum types can have the same choices, so an enum takes the field's.
-priv fn cell_value(p: Plan, r: Runner, cell: Cell, kind: hemolith.value.FieldType) -> hemolith.value.Value {
+///
+/// It's refused if it can't be one. Only something that really is missing comes out as missing.
+priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.FieldType, at: hemolith.query.Span) -> hemolith.value.Value fails { Stop } {
     match cell {
-        .Missing | .List(_) => .Missing,
+        .Missing => .Missing,
+        .List(_) => fail wrong_kind(mut r),
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
@@ -302,9 +307,12 @@ priv fn cell_value(p: Plan, r: Runner, cell: Cell, kind: hemolith.value.FieldTyp
         .Timestamp(x) => .Timestamp(x),
         .Enum(x) => .Enum(hemolith.value.EnumChoice { enum_type: if kind is .Enum(number) { number } else { x.enum_type }, choice: x.choice }),
         .Ref(x) => .Reference(x),
-        .Text(at) => .Text(std.text.from_utf8_lossy(stretch(p, r, at))),
-        .Bytes(at) => .Bytes(stretch(p, r, at).to_vec()),
-        .Json(at) => (try hemolith.value.read_json(std.text.from_utf8_lossy(stretch(p, r, at)))).ok() ?? .Missing,
+        .Text(place) => .Text(std.text.from_utf8_lossy(stretch(p, r, place))),
+        .Bytes(place) => .Bytes(stretch(p, r, place).to_vec()),
+        .Json(place) => {
+            let text = std.text.from_utf8_lossy(stretch(p, r, place))
+            hemolith.value.read_json(text) catch { e => fail stop(mut r, .BadValue, at, "This has some JSON that can't be saved. ${e.message()}") }
+        },
     }
 }
 

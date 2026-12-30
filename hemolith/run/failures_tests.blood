@@ -154,7 +154,7 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
         let torn = ChangeError.Failed(ReadError { code: "torn", at: 4 })
         let key = WriteKey { id: write_id(0, 1), fingerprint: [1; 32] }
         // A refusal first, then a write that works, then a repeat.
-        for (op, text) in [(TablesOp.KeepRefusal, "insert into Shop set name = 'North'"), (.Finish, "insert into Shop set name = 'East'"), (.Earlier, "insert into Shop set name = 'East'"), (.Insert, "insert into Shop set name = 'East'")] {
+        for (op, text) in [(TablesOp.KeepRefusal, "insert into Shop set name = 'North'"), (.Finish, "insert into Shop set name = 'East'"), (.Structure, "insert into Shop set name = 'East'"), (.Begin, "insert into Shop set name = 'East'"), (.Earlier, "insert into Shop set name = 'East'"), (.Insert, "insert into Shop set name = 'East'")] {
             let store = store_with(FAILING_SETUP)?
             defer MemoryStore.release(move store)
             let watch = new_watch()
@@ -162,6 +162,8 @@ test "a write with an ID says nothing if its reply couldn't be kept" {
             fail_change(watch, op, 1, torn)
             // Before `earlier` has answered, there could have been a copy that worked.
             assert say_once(store, watch, key, text, anything) == if op is .Finish | .Insert { "nothing changed: torn" } else { "nobody knows: torn" }
+            // Whatever it read has to be saved before anyone hears a thing.
+            if op is .Earlier | .Insert { assert order_of(watch)[order_of(watch).len() - 1] is .Settle }
             // It isn't on record, so a repeat really does run.
             let again = say_once(store, watch, key, text, anything)
             assert again == if op is .KeepRefusal { "unique_clash" } else { "changed 1" }

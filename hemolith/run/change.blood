@@ -13,7 +13,7 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
         match ready.steps[i] {
             .Read(s) => {
                 let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
-                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, move k, rows)?) }
+                if i + 1 == ready.steps.len() { answer = .Some(make_answer(mut r, s, schema, move k, rows)?) } else { let_go(mut r, keeper_weight(k)) }
             },
             .Insert(s) => {
                 run_insert(ready.plan, mut r, s, schema)?
@@ -23,6 +23,7 @@ priv fn run_steps(ready: Ready, mut r: Runner, limits: Limits) -> Done needs { R
             .Delete(s) => changed += run_delete(ready.plan, mut r, s, schema)?,
             .Structure(s) => run_structure(ready.plan, mut r, s, schema)?,
         }
+        end_step(mut r)
     }
     Done { answer: move answer, changed }
 }
@@ -66,9 +67,10 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
             continue
         }
         let slot = s.order[i].to_u64()
-        let .Some(kind) = s.table.slots[slot] else { continue }
+        let .Some(kind) = s.table.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
-        values[slot] = cell_value(p, r, cell, kind)
+        let v = cell_value(p, mut r, cell, kind, s.at)?
+        values[slot] = v
     }
     if id == Option.Some(std.Uuid.nil()) {
         fail stop(mut r, .NeedsValue, s.at, "The ID is missing. Leave it out, and Hemolith makes one.")
@@ -108,9 +110,11 @@ priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std
     for i in 0..t.checks.len() {
         let answer = try eval(p, mut r, t.checks[i].condition)
         if answer is .Err(_) { blame_rule(mut r, t.name, t.checks[i].text) }
-        // Only a definite "no" breaks a rule.
-        if answer? is .Bool(false) {
-            fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${t.checks[i].text}).")
+        match answer? {
+            // Only a definite "no" breaks a rule.
+            .Bool(true) | .Missing => {},
+            .Bool(false) => fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${t.checks[i].text})."),
+            _ => fail wrong_kind(mut r),
         }
     }
 }
@@ -188,9 +192,10 @@ priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, spot: Spot) needs { R
     }
     for i in 0..s.order.len() {
         let slot = s.order[i].to_u64()
-        let .Some(kind) = s.table.slots[slot] else { continue }
+        let .Some(kind) = s.table.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
-        values[slot] = cell_value(p, r, cell, kind)
+        let v = cell_value(p, mut r, cell, kind, s.at)?
+        values[slot] = v
     }
     write_row(mut r, s.table, values, s.at)?
 }

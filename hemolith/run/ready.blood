@@ -67,7 +67,11 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
     let may_restructure = may(Need { action: .Structure, table: 0 })
     if first is .Err(_) && hidden.is_empty() && (may_restructure || !restructures(request)) { return first? }
     let ready = check_seeing(request, text, known, params, now, shortcuts, hidden, may_restructure)?
-    if first_refused(ready.needs, may) is .Some(need) { fail not_allowed(need, ready.schema()) }
+    let seen: Vec<Need> = [n for n in ready.needs if !has_number(hidden, n.table)]
+    if first_refused(seen, may) is .Some(need) { fail not_allowed(need, ready.schema()) }
+    if seen.len() != ready.needs.len() {
+        fail refusal(.MissingPermission, .None, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
+    }
     allowed(move ready, may)
 }
 

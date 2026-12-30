@@ -110,6 +110,8 @@ priv fn run_reads(ready: Ready, mut r: Runner, limits: Limits) -> Answer needs {
         check_time(mut r, 1)?
         let (k, rows) = run_select(ready.plan, mut r, s, limits.rows)?
         if i + 1 == last { return make_answer(mut r, s, ready.known.schema, move k, rows)? }
+        let_go(mut r, keeper_weight(k))
+        end_step(mut r)
     }
     fail stop(mut r, .Unsupported, NOWHERE, "This isn't a request that only reads.")
 }
@@ -163,9 +165,12 @@ pub fn change_once(ready: Ready, limits: Limits, key: WriteKey, encode: Result<D
         .Ok((_, bytes)) => bytes,
         .Err(e) => {
             if e.maybe_done { fail nobody_knows(e, true) }
-            Changes.undo()
             // It isn't the write's fault if the storage failed, so that doesn't go on record.
-            if e.kind is .Storage(_) { fail e }
+            if e.kind is .Storage(_) {
+                give_up(true)?
+                fail e
+            }
+            Changes.undo()
             refuse_write(key, e, encode)?
         },
     }

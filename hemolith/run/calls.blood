@@ -46,6 +46,8 @@ priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Foun
             small(mut c, q, at, SmallAsk { work: .List, distinct, values: q.request.list(values) }, move table, from.rows.alias, from.rows.filter, .Some(from))?
         },
         .Total { of, repeats, value, from } => {
+            if repeats is .All && of is .Count | .Min | .Max { fail refuse(mut c, .Unsupported, at, "${total_word(of)} doesn't take all. Leave it out.") }
+            if repeats is .Distinct && of is .Min | .Max { fail refuse(mut c, .Unsupported, at, "${total_word(of)} doesn't take distinct, because repeats make no difference to it. Leave it out.") }
             if repeats is .Distinct && of is .Sum | .Avg {
                 fail refuse(mut c, .DistinctTotal, at, "${total_word(of)}(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or use ${total_word(of)}(all ...) if you want repeats.")
             }
@@ -253,7 +255,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     let level = c.levels.len().to_u32()
     let totals = c.totals
     c.totals = .InSmall
-    c.levels.push(Level { row: .Row(table.tables.clone()), alias: .None })
+    c.levels.push(Level { row: .Row(table.tables.clone()), alias: .None, may_be_gone: c.changed && table.source is .Pair { .. } })
     if alias is .Some(name) { add_alias(mut c, q, name)? }
     let filters: Vec<u32> = []
     if filter is .Some(where) {

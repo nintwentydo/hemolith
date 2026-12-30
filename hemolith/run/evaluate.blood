@@ -17,7 +17,10 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         .Either { first, count } => logic(p, mut r, first, count, false)?,
         .Row(level) | .OwnId(level) => {
             let spot = r.spots[level.to_u64()]
-            .Ref(hemolith.value.RowRef { table: spot.table, id: spot.id })
+            let found = hemolith.value.RowRef { table: spot.table, id: spot.id }
+            // Asking for the ID of a row that's gone is refused, the same as asking for a field.
+            if node.can_fail && spot.buffer == NOTHING { let _ = follow_row(mut r, found, node.at)? }
+            .Ref(found)
         },
         .Through { base, field } => {
             if node.depth > FEW_STEPS { return long_path(p, mut r, id)? }
@@ -38,7 +41,8 @@ priv fn eval(p: Plan, mut r: Runner, id: u32) -> Cell needs { Rows, std.sys.Cloc
         },
         .Not(value) => match eval(p, mut r, value)? {
             .Bool(x) => .Bool(!x),
-            _ => .Missing,
+            .Missing => .Missing,
+            _ => fail wrong_kind(mut r),
         },
         .Math { op, left, right, places } => {
             let a = eval(p, mut r, left)?
@@ -95,7 +99,8 @@ priv fn logic(p: Plan, mut r: Runner, first: u32, count: u32, wants: bool) -> Ce
     for i in first..first + count {
         match eval(p, mut r, p.lists[i.to_u64()])? {
             .Bool(x) => if x != wants { return .Bool(!wants) },
-            _ => out = .Missing,
+            .Missing => out = .Missing,
+            _ => fail wrong_kind(mut r),
         }
     }
     out
@@ -115,14 +120,14 @@ priv fn compare_cells(p: Plan, r: Runner, op: hemolith.query.CompareOp, a: Cell,
     })
 }
 
-/// A number as a [[hemolith.value.Value]], for the arithmetic in `hemolith.value`.
+/// A number as a [[hemolith.value.Value]], for the arithmetic in `hemolith.value`. It can't be missing.
 @inline
-priv fn number_value(c: Cell) -> hemolith.value.Value {
+priv fn number_value(mut r: Runner, c: Cell) -> hemolith.value.Value fails { Stop } {
     match c {
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
         .Float(x) => .Float(x),
-        _ => .Missing,
+        _ => fail wrong_kind(mut r),
     }
 }
 
@@ -137,7 +142,9 @@ priv fn math_cells(mut r: Runner, op: hemolith.value.Operator, a: Cell, b: Cell,
         }
         if whole is .Some(n) { return .Int(n) }
     }
-    let found = hemolith.value.calculate(op, number_value(a), number_value(b)) catch { e => fail sum_refused(mut r, e, places is .Fixed(_), at) }
+    let left = number_value(mut r, a)?
+    let right = number_value(mut r, b)?
+    let found = hemolith.value.calculate(op, left, right) catch { e => fail sum_refused(mut r, e, places is .Fixed(_), at) }
     settle_number(mut r, found, places, at)?
 }
 
@@ -153,17 +160,20 @@ priv fn settle_number(mut r: Runner, found: hemolith.value.Value, places: Places
             .AsNeeded | .NotDecimal => .Decimal(x.normalize()),
         },
         .Float(x) => .Float(x),
-        _ => .Missing,
+        // The average of nothing, for example.
+        .Missing => .Missing,
+        _ => fail wrong_kind(mut r),
     }
 }
 
 priv fn negate_cell(mut r: Runner, a: Cell, at: hemolith.query.Span) -> Cell fails { Stop } {
     if a is .Missing { return a }
-    match hemolith.value.negate(number_value(a)) catch { e => fail sum_refused(mut r, e, true, at) } {
+    let x = number_value(mut r, a)?
+    match hemolith.value.negate(x) catch { e => fail sum_refused(mut r, e, true, at) } {
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
         .Float(x) => .Float(x),
-        _ => .Missing,
+        _ => fail wrong_kind(mut r),
     }
 }
 
@@ -171,16 +181,18 @@ priv fn to_decimal_cell(mut r: Runner, a: Cell, places: u8, at: hemolith.query.S
     let x: decimal.Decimal = match a {
         .Decimal(d) => d,
         .Int(n) => decimal.Decimal.from_i64(n),
-        _ => return .Missing,
+        .Missing => return .Missing,
+        _ => fail wrong_kind(mut r),
     }
     .Decimal(hemolith.value.to_places(x, places) catch { _ => fail stop(mut r, .BadValue, at, "This doesn't fit a decimal($places). Hemolith doesn't round.") })
 }
 
 priv fn to_float_cell(mut r: Runner, a: Cell, at: hemolith.query.Span) -> Cell fails { Stop } {
     if a is .Missing { return a }
-    match hemolith.value.nearest_float(number_value(a)) catch { e => fail sum_refused(mut r, e, true, at) } {
+    let x = number_value(mut r, a)?
+    match hemolith.value.nearest_float(x) catch { e => fail sum_refused(mut r, e, true, at) } {
         .Float(x) => .Float(x),
-        _ => .Missing,
+        _ => fail wrong_kind(mut r),
     }
 }
 
@@ -200,10 +212,11 @@ priv fn passes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.sys.Cl
                 unknown = true
                 if l.all_safe { break }
             },
-            _ => {
+            .Bool(false) => {
                 unknown = true
                 break
             },
+            _ => fail wrong_kind(mut r),
         }
     }
     release(mut r, before)

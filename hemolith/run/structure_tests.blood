@@ -40,8 +40,15 @@ test "a starting value is a plain value of the field's type" {
             "alter table Person alter column size set default null",
             "alter table Person alter column day set default 'soon'",
             "create table T (j json default '{')",
+            // Written either way, this would look the same as a missing value.
+            "create table T (j json default 'null')",
+            "create table T (j json default ' null ')",
+            "alter table Person add column more json default 'null'",
+            "alter table Person alter column extra set default 'null'",
         ])?
-        for text in ["create table T (n int default -1)", "create table T (d date default '2026-01-01', t timestamp default now())", "alter table Person alter column day set default '2026-01-01'"] {
+        for text in ["create table T (n int default -1)", "create table T (d date default '2026-01-01', t timestamp default now())", "alter table Person alter column day set default '2026-01-01'",
+            "alter table Person rename column day to d, alter column d set default '2026-01-01'", "alter table Person rename to P; alter table P alter column day set default '2026-01-01'",
+            "alter table Person rename column day to d, rename column at to day, alter column day set default '2026-01-01T00:00:00Z', alter column d set default '2026-01-01'"] {
             let said = code_for(text)?
             if said != "fine" { dbg("$text: $said") }
             assert said == "fine"
@@ -56,9 +63,13 @@ test "dropping something has to name what's there" {
             ("bad_ends", "alter table Follow drop from whom to who"),
             ("bad_ends", "alter table Follow drop between who and whom"),
             ("bad_ends", "alter table Person drop between a and b"),
-            ("bad_ends", "alter table Follow drop inverse"),
+            ("not_both_ways", "alter table Follow drop inverse"),
             ("bad_ends", "alter table Follow drop from who to whom, drop from who to whom"),
             ("bad_rule", "alter table Chat drop named by name"),
+            ("bad_rule", "alter table Chat add column x int optional, drop named by name"),
+            ("bad_rule", "alter table Chat rename column title to label, drop named by title"),
+            ("bad_rule", "alter table Chat drop named by title, drop named by title"),
+            ("bad_ends", "alter table Follow rename column who to one, drop from who to whom"),
             ("bad_rule", "alter table Person drop named by name"),
             ("unknown_rule", "alter table Person drop check (size > 1)"),
             ("unknown_rule", "alter table Person drop unique (size)"),
@@ -70,6 +81,13 @@ test "dropping something has to name what's there" {
             "alter table Follow drop from who to whom, add between who and whom, drop between who and whom",
             "alter table Chat drop named by title",
             "alter table Chat rename column title to label, drop named by label",
+            "alter table Chat rename to Talk; alter table Talk drop named by title",
+            "alter table Chat drop named by title, add named by title, drop named by title",
+            "alter table Follow rename to Track, drop from who to whom",
+            "alter table Follow rename to Track; alter table Track rename column who to one, drop from one to whom",
+            "alter table Friend rename to Pal; alter table Pal drop inverse",
+            "alter table Friend rename to Pal; alter table Pal rename column a to c, drop between b and c",
+            "create table New (x references Person, y references Person, from x to y); alter table New rename to Newer; alter table Newer rename column x to z, drop from z to y",
             "alter table Person drop check (size > 0), drop unique (name)",
         ] {
             let said = code_for(text)?

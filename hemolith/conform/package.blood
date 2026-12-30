@@ -6,7 +6,7 @@ Package {
         Dep { name: "hemolith.value", caps: [] },
         Dep { name: "hemolith.schema", caps: [] },
         Dep { name: "hemolith.query", caps: [] },
-        Dep { name: "hemolith.run", caps: [] },
+        Dep { name: "hemolith.run", caps: [.Clock] },
         Dep { name: "decimal", source: .Blood, caps: [] },
     ]
 }
