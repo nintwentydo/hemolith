@@ -469,6 +469,67 @@ def dropped(server, ann):
     expect(server.longest_file_table() == room >= 512, f"room for {room} open files became {server.longest_file_table()}")
 
 
+def named_requests(server, ann):
+    """Every answer has the name its own request came with, and only a good name is ever repeated."""
+    get = lambda *lines: b"\r\n".join([b"GET /health HTTP/1.1", b"Host: localhost", *lines]) + b"\r\n\r\n"
+    asks = lambda query, **more: json.dumps({"database": "shop", "query": query, **more}).encode()
+    name = lambda n: b"Hemolith-Request: r-%d" % n
+    good = [
+        ("ok", lambda *h: post(ann, GOOD_BODY, *h)), ("ok", lambda *h: get(*h)), ("ok", lambda *h: post(ann, asks("rows 20000"), *h)),
+        ("bad_json", lambda *h: post(ann, b"{", *h)), ("made_to_fail", lambda *h: post(ann, asks("fail after 1"), *h)),
+        ("unknown_database", lambda *h: post(ann, b'{"database":"x","query":"who"}', *h)), ("out_of_time", lambda *h: post(ann, asks("wait 500", time_limit_ms=20), *h)),
+        ("disk_full", lambda *h: post(ann, asks("full"), *h)), ("saved_without_answer", lambda *h: post(ann, asks("open 0 late"), *h)),
+        ("write_id_too_old", lambda *h: post(ann, asks("old"), *h)),
+    ]
+    # These end the connection, so each comes last.
+    last = [
+        ("not_logged_in", lambda *h: post(None, GOOD_BODY, *h)), ("bad_login", lambda *h: post(basic("ann", "x").encode(), GOOD_BODY, *h)),
+        ("unknown_host", lambda *h: post(ann, GOOD_BODY, *h, host=b"evil.example")), ("web_page", lambda *h: post(ann, GOOD_BODY, *h, b"Origin: x")),
+        ("http_version", lambda *h: post(ann, GOOD_BODY, *h, line=b"POST /query HTTP/1.0")), ("unknown_path", lambda *h: post(ann, GOOD_BODY, *h, line=b"POST /x HTTP/1.1")),
+        ("wrong_method", lambda *h: post(ann, b"", *h, line=b"GET /query HTTP/1.1")), ("repeated_header", lambda *h: post(ann, GOOD_BODY, *h, b"Authorization: " + ann)),
+        ("wrong_content_type", lambda *h: post(ann, GOOD_BODY, *h, kind=b"text/plain")), ("body_too_big", lambda *h: post(ann, b"", *h, b"Content-Length: 8388609", length=False)),
+        ("bad_chunks", lambda *h: post(ann, b"x\r\n", *h, b"Transfer-Encoding: chunked", length=False)),
+        ("request_too_slow", lambda *h: post(ann, b"", *h, b"Content-Length: 5", length=False)),
+    ]
+    count = 0
+    for (code, ending), named in [(e, n) for e in last for n in (True, False)]:
+        # All of them on one connection, every other one without a name.
+        sent, want = b"", []
+        for i, (each, ask) in enumerate(good):
+            count += 1
+            has = i % 2 == (count // len(good)) % 2
+            sent += ask(*([name(count)] if has else []))
+            want.append((each, "r-%d" % count if has else None))
+        sent += ending(*([name(9999)] if named else []))
+        want.append((code, "r-9999" if named else None))
+        s = connect(server.port, 8)
+        send(s, sent)
+        got, _ = read_all(s)
+        s.close()
+        found = [(code_of(body), headers.get("hemolith-request")) for _, headers, body in answers_in(got)]
+        expect(found == want, f"wanted {want}, got {found}")
+        expect(got.lower().count(b"\nhemolith-request:") == len([w for w in want if w[1]]), "a name came twice")
+    for bad in (b"", b"a b", b"a_b", b"a" * 65, b"\xff", b"a;b", b"a,b", b"a\r\nHemolith-Request: a", b"a\r\nX: 1\r\nhemolith-request: b"):
+        for ask in (lambda *h: post(ann, GOOD_BODY, *h), get, lambda *h: post(None, GOOD_BODY, *h)):
+            s = connect(server.port)
+            # A name from the request before mustn't come back either.
+            send(s, post(ann, GOOD_BODY, name(1)) + ask(b"Hemolith-Request: " + bad))
+            got, _ = read_all(s)
+            s.close()
+            found = [(code_of(body), headers.get("hemolith-request")) for _, headers, body in answers_in(got)]
+            expect(found == [("ok", "r-1"), ("bad_request_id", None)], f"{bad!r} got {found}")
+    # A saved reply doesn't keep its name.
+    write = {"write_id": "%08x-%04x-7000-8000-000000000001" % divmod(int(time.time() * 1000), 65536)}
+    found = []
+    for n in (1, 2, None):
+        s = connect(server.port, 2)
+        send(s, post(ann, asks("add 1", **write), *([name(n)] if n else []), b"Connection: close"))
+        ((status, headers, body),) = answers_in(read_all(s)[0])
+        s.close()
+        found.append((status, headers.get("hemolith-request"), body))
+    expect([f[1] for f in found] == ["r-1", "r-2", None] and len({(f[0], f[2]) for f in found}) == 1, f"got {found}")
+
+
 def half_then_reset(server, ann):
     big = post(ann, b'{"database":"shop","query":"rows 200000"}')
     for data in (post(ann)[:100], post(ann)[:-5], big, post(ann) * 20):
@@ -887,6 +948,7 @@ SLOW_ATTACKS = [
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
+    ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),

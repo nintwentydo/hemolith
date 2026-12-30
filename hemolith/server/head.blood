@@ -13,6 +13,10 @@ priv enum Asked { Health { with_body: bool }, Query { kind: RequestKind, name: s
 
 /// The headers these checks look at, as pieces of the request. Each may be there once.
 priv struct Headers {
+    /// What the client calls this request. Every reply says it too.
+    priv request: Option<[u8]> = .None,
+    /// The first one that's there twice.
+    priv repeated: Option<[u8]> = .None,
     priv host: Option<[u8]> = .None,
     priv origin: Option<[u8]> = .None,
     priv site: Option<[u8]> = .None,
@@ -26,9 +30,33 @@ priv const MAX_PASSWORD_BYTES: u64 = 1_024
 
 priv const ONLY_QUERY: str = "This server answers POST /query, POST /structure and GET /health."
 
-priv fn check_head(rx: [u8], head: http.RequestHead, settings: Settings) -> Asked fails { Refusal } {
+/// The longest a client's own name for a request can be.
+priv const MAX_REQUEST_ID_BYTES: u64 = 64
+
+/// What the client calls this request, or nothing. It goes back in the reply, so it has to be something that's
+/// safe to put in a header. This comes before every other check, so that each refusal can have it.
+priv fn request_id(h: Headers) -> str fails { Refusal } {
+    let twice = match h.repeated { .Some(name) => is_same(name, REQUEST_HEADER), .None => false }
+    let .Some(id) = h.request else { return "" }
+    if twice || !is_request_id(id) {
+        fail refusal(400, .BadRequest, "bad_request_id", "Hemolith-Request can be there once, and has to be 1 to $MAX_REQUEST_ID_BYTES letters, digits or hyphens.")
+    }
+    std.text.from_utf8_lossy(id)
+}
+
+priv const REQUEST_HEADER: str = "Hemolith-Request"
+
+priv fn is_request_id(id: [u8]) -> bool {
+    if id.is_empty() || id.len() > MAX_REQUEST_ID_BYTES { return false }
+    for b in id { if !std.text.is_ascii_alnum(b) && b != '-' { return false } }
+    true
+}
+
+/// `h` is what [[read_headers]] made of this head.
+priv fn check_head(rx: [u8], head: http.RequestHead, h: Headers, settings: Settings) -> Asked fails { Refusal } {
     if head.minor != 1 { fail refusal(505, .BadRequest, "http_version", "This server speaks HTTP/1.1.") }
-    let h = read_headers(piece(rx, head.headers))?
+    // Someone in between could have looked at the other one.
+    if h.repeated is .Some(name) { fail refusal(400, .BadRequest, "repeated_header", "The header ${std.text.from_utf8_lossy(name)} is there twice.") }
     let host = h.host ?? b""
     if !host_allowed(host, settings.host_names) {
         fail refusal(403, .NotAllowed, "unknown_host",
@@ -102,7 +130,7 @@ priv fn trimmed(bytes: [u8]) -> [u8] from { bytes } {
 priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
 
 /// `lines` is every header line, each with its own line ending. The parser has already checked their form.
-priv fn read_headers(lines: [u8]) -> Headers from { lines } fails { Refusal } {
+priv fn read_headers(lines: [u8]) -> Headers from { lines } {
     let h = Headers {}
     let at: u64 = 0
     while at < lines.len() {
@@ -118,9 +146,9 @@ priv fn read_headers(lines: [u8]) -> Headers from { lines } fails { Refusal } {
             else if is_same(name, b"content-type") { let old = h.content_type; h.content_type = .Some(value); old }
             else if is_same(name, b"content-encoding") { let old = h.encoding; h.encoding = .Some(value); old }
             else if is_same(name, b"authorization") { let old = h.login; h.login = .Some(value); old }
+            else if is_same(name, REQUEST_HEADER) { let old = h.request; h.request = .Some(value); old }
             else { .None }
-        // Someone in between could have looked at the other one.
-        if before is .Some(_) { fail refusal(400, .BadRequest, "repeated_header", "The header ${std.text.from_utf8_lossy(name)} is there twice.") }
+        if before is .Some(_) && (h.repeated is .None || is_same(name, REQUEST_HEADER)) { h.repeated = .Some(name) }
     }
     h
 }

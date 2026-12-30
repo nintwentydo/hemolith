@@ -42,6 +42,7 @@ priv fn with_conn(move fd: std.os.Fd, body: |std.os.Fd, mut Conn| -> ()) needs {
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared) != .More { return false }
+    c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
     let room = Room {}
@@ -66,7 +67,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
         // Health.
         .Ok(.None) => {
             let body: str = "{\"status\":\"up\"}"
-            push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: whole }, std.sys.Clock.wall())
+            push_head(mut c.tx, Head { status: 200, length: .Some(body.len()), keep: whole }, c.id, std.sys.Clock.wall())
             outcome.status = 200
             if !head_only { c.tx.push_str(body); outcome.bytes = body.len() }
             finish_reply(fd, mut c, whole, shared)
@@ -100,7 +101,7 @@ priv fn finish_reply(fd: std.os.Fd, mut c: Conn, keep: bool, shared: Shared) -> 
 priv fn put_error(mut c: Conn, status: u16, e: hemolith.wire.Error, allow: str, keep: bool) -> u64 needs { std.sys.Clock } {
     let body = std.bytes.Bytes.with_capacity(256)
     hemolith.wire.push_error(mut body, e)
-    push_head(mut c.tx, Head { status, length: .Some(body.len()), keep, allow: allow.clone(), again: e.kind is .Busy }, std.sys.Clock.wall())
+    push_head(mut c.tx, Head { status, length: .Some(body.len()), keep, allow: allow.clone(), again: e.kind is .Busy }, c.id, std.sys.Clock.wall())
     c.tx.push_bytes(body.view_of())
     body.len()
 }
@@ -119,7 +120,10 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     let settings = shared.settings
     let (head, end) = read_head(fd, mut c, started + settings.head_time_ms * MS, shared)?
-    let checked = try check_head(c.rx.view_of(), head, settings)
+    let headers = read_headers(piece(c.rx.view_of(), head.headers))
+    let id = request_id(headers) catch { r => fail .Refused(r) }
+    let checked = try check_head(c.rx.view_of(), head, headers, settings)
+    c.id = move id
     let asked = match move checked { .Ok(asked) => asked, .Err(r) => fail .Refused(r) }
     let (kind, name, password) = match move asked {
         .Health { with_body } => {

@@ -33,10 +33,21 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Content-Type` | `application/json` |
 | `Authorization` | HTTP Basic. Every request needs it. |
 | `Content-Length`, or `Transfer-Encoding: chunked` | One of the two, as usual |
+| `Hemolith-Request` | Only if you like: a name for this request, of 1 to 64 letters, digits or hyphens. The answer has the same one. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
+
+### Naming a request
+
+Send `Hemolith-Request` with a new name each time, and you can be sure that an answer belongs to the request you're waiting on. Refusals and `/health` have it too. It isn't part of a saved answer, so a write that's sent again gets the name it was sent with this time.
+
+Three kinds of refusal can't have it:
+
+- **The headers couldn't be read:** `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation`, and sometimes `http_version`, `not_supported`, `body_too_big` and `stopping`.
+- **They were never read:** `too_many_connections`.
+- **The name itself was refused:** `bad_request_id`.
 
 ### Logging in
 
@@ -214,6 +225,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 400 | `bad_http` | It isn't valid HTTP. | fix it |
 | 400 | `bad_target` | The request line has a whole address in place of a path. | fix it |
 | 400 | `repeated_header` | A header that matters is there twice. | fix it |
+| 400 | `bad_request_id` | `Hemolith-Request` is there twice, or isn't 1 to 64 letters, digits or hyphens. | fix it |
 | 400 | `bad_chunks` | The body isn't valid chunked encoding. | fix it |
 | 400 | `bad_json` | It isn't valid JSON, or a `json` parameter isn't. | fix it |
 | 400 | `bad_utf8` | It isn't valid UTF-8. | fix it |

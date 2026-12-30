@@ -66,7 +66,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         // Without the last chunk, any HTTP library sees that an answer with an error is cut short.
         if worked { http.encode_final_chunk(mut c.tx) }
     } else {
-        push_head(mut c.tx, Head { status: outcome.status, length: .Some(length), keep, again }, std.sys.Clock.wall())
+        push_head(mut c.tx, Head { status: outcome.status, length: .Some(length), keep, again }, c.id, std.sys.Clock.wall())
         c.tx.push_bytes(answer.ready())
     }
     let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)
@@ -113,7 +113,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
     // The ending waits for `run` to return, because the work can still fail.
     if a.has_ended() { return .None }
     if a.ready_len() < (if s.begun { shared.settings.piece_bytes } else { shared.settings.first_piece_bytes }) { return .None }
-    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: true }, std.sys.Clock.wall()); s.begun = true }
+    if !s.begun { push_head(mut c.tx, Head { status: 200, length: .None, keep: true }, c.id, std.sys.Clock.wall()); s.begun = true }
     http.encode_chunk(mut c.tx, a.ready())
     s.bytes += a.ready_len()
     a.clear_ready()

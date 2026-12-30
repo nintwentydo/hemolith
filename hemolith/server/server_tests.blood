@@ -48,14 +48,14 @@ test "a 500 means that nobody knows what happened, and nothing else does" {
 test "the answer's head" {
     let tx = std.bytes.Bytes.new()
     let at = std.time.Timestamp { ns: 1_798_709_400_000_000_000 }
-    push_head(mut tx, Head { status: 401, length: .Some(5), keep: false }, at)
+    push_head(mut tx, Head { status: 401, length: .Some(5), keep: false }, "", at)
     assert std.text.from_utf8_lossy(tx.view_of()) == "HTTP/1.1 401 Unauthorized\r\nDate: Thu, 31 Dec 2026 09:30:00 GMT\r\nContent-Type: application/json\r\nContent-Length: 5\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nWWW-Authenticate: Basic realm=\"hemolith\", charset=\"UTF-8\"\r\nConnection: close\r\n\r\n"
     tx.clear()
-    push_head(mut tx, Head { status: 507, length: .Some(5), keep: true }, at)
+    push_head(mut tx, Head { status: 507, length: .Some(5), keep: true }, "", at)
     let full = std.text.from_utf8_lossy(tx.view_of())
     assert full.starts_with("HTTP/1.1 507 ") && !full.contains("Retry-After")
     tx.clear()
-    push_head(mut tx, Head { status: 503, length: .None, keep: true, again: true }, at)
+    push_head(mut tx, Head { status: 503, length: .None, keep: true, again: true }, "a-1", at)
     let busy = std.text.from_utf8_lossy(tx.view_of())
-    assert busy.contains("Transfer-Encoding: chunked\r\n") && busy.contains("Retry-After: 1\r\n") && !busy.contains("Connection:")
+    assert busy.contains("Transfer-Encoding: chunked\r\n") && busy.contains("Retry-After: 1\r\n") && busy.contains("Hemolith-Request: a-1\r\n") && !busy.contains("Connection:")
 }

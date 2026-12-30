@@ -8,9 +8,11 @@ import base64
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import signal
+import string
 import subprocess
 import tempfile
 import time
@@ -74,13 +76,19 @@ class Client:
         return self.post("/query", body, **headers)
 
     def post(self, path, body, **headers):
-        sent = {"Authorization": self.login, "Content-Type": "application/json"}
+        mine = "".join(random.choices(string.ascii_letters + string.digits + "-", k=random.randint(1, 64)))
+        sent = {"Authorization": self.login, "Content-Type": "application/json", "Hemolith-Request": mine}
         sent.update({k.replace("_", "-"): v for k, v in headers.items()})
         self.http.request("POST", path, body, sent)
         answer = self.http.getresponse()
         got = answer.read()
         check_marks(got, body)
         check_status(answer.status, answer.getheader("Retry-After"), got)
+        named = answer.headers.get_all("Hemolith-Request")
+        # These can come before the headers have been read.
+        early = answer.status in (408, 431) or answer.status == 503 and (b'"stopping"' in got or b'"too_many_connections"' in got)
+        if named != [mine] and not (named is None and early):
+            raise AssertionError(f"asked as {mine}, and answered as {named}: {answer.status} {got[:200]}")
         return answer.status, got
 
     def ask(self, query, parameters=None, **more):

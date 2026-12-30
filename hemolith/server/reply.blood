@@ -31,8 +31,8 @@ priv struct Head {
     priv again: bool = false,
 }
 
-/// The status line and headers.
-priv fn push_head(mut tx: std.bytes.Bytes, h: Head, at: std.time.Timestamp) {
+/// The status line and headers. `id` is what the client calls its request, or nothing.
+priv fn push_head(mut tx: std.bytes.Bytes, h: Head, id: str, at: std.time.Timestamp) {
     let date = http.date_header(at)
     let r = http.begin_response(mut tx, h.status, date)
     let _ = http.push_header(mut tx, r, "Content-Type", "application/json")
@@ -43,6 +43,7 @@ priv fn push_head(mut tx: std.bytes.Bytes, h: Head, at: std.time.Timestamp) {
     // Answers can hold private data, so nothing on the way should keep one or guess another type for it.
     let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
     let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    if !id.is_empty() { let _ = http.push_header(mut tx, r, REQUEST_HEADER, id) }
     if h.status == 401 { let _ = http.push_header(mut tx, r, "WWW-Authenticate", "Basic realm=\"hemolith\", charset=\"UTF-8\"") }
     if h.again { let _ = http.push_header(mut tx, r, "Retry-After", "1") }
     if !h.allow.is_empty() { let _ = http.push_header(mut tx, r, "Allow", h.allow) }
