@@ -42,37 +42,11 @@ priv fn unescape(text: str) -> str {
 /// this doesn't check that.
 priv fn holds_up(request: Request) -> bool {
     if real_depth(request) > MAX_DEPTH { return false }
-    let .Some(back) = reread(request) else { return false }
-    if back != request { return false }
-    // A column that's called by its own text prints as that text, so name those to print them tidily.
-    if !name_columns(mut back) { return true }
-    reread(back) is .Some(tidy) && tidy == back
-}
-
-priv fn reread(request: Request) -> Option<Request> {
     let report = Report { problem: .None }
     match try parse_text(print(request), false, mut report) {
-        .Ok(back) => .Some(back),
-        .Err(_) => .None,
+        .Ok(back) => back == request,
+        .Err(_) => false,
     }
-}
-
-/// Gives a name to every column that's called by its own text, and says whether there were any. No
-/// case has a name like these.
-priv fn name_columns(mut request: Request) -> bool {
-    let any = false
-    for i in 0..request.statements.len() {
-        let .Select(select) = request.statements[i] else { continue }
-        let named = select.clone()
-        for j in 0..named.columns.len() {
-            if named.columns[j].text.is_none() { continue }
-            named.columns[j].alias = .Some(Name { text: "own_text_$j", span: Span { start: 0, end: 0 } })
-            named.columns[j].text = .None
-            any = true
-        }
-        request.statements[i] = .Select(named)
-    }
-    any
 }
 
 /// How many levels a request's deepest expression has, worked out from the tree alone.
@@ -123,7 +97,7 @@ priv fn explained(code: Code) -> Option<str> {
         .NullComparison => .Some("= null is refused by the parser"),
         .BadFunctionUse => .Some("a function is used in a way that has no meaning"),
         .BadLimit => .Some("limit, offset and steps take a whole number or a parameter"),
-        .DuplicateHeading => .Some("two columns have the same heading"),
+        .DuplicateHeading => .Some("spacing and case don't make a new heading"),
         .SelectStar => .Some("* only works in count(*)"),
         .DotNotAllowed => .Some("a dot only follows a field or one(...)"),
         // The trial read `a = not b` as `a = (not b)`.
@@ -149,19 +123,6 @@ priv fn only_hemolith(tree: str) -> Option<str> {
     .None
 }
 
-/// Whether a request counts rows under another name in the short form, as in `count(a as b where c)`.
-/// The trial could only do that with `count(* from a as b where c)`.
-priv fn counts_renamed(request: Request, query: str) -> bool {
-    for i in 0..request.exprs.len() {
-        if !(request.exprs[i] is .CountRows { from, .. } && from.rows.alias.is_some()) { continue }
-        let span = request.spans[i]
-        let report = Report { problem: .None }
-        let tokens = try read_tokens(query[span.start.to_u64()..span.end.to_u64()], mut report)
-        if tokens is .Ok(found) && found[2].kind != .Star { return true }
-    }
-    false
-}
-
 priv fn add_one(mut counts: Map<str, u64>, key: str) {
     let before = counts.get(key) ?? 0
     counts.insert(key.clone(), before + 1)
@@ -184,8 +145,6 @@ test "compare: the trial's grammar" {
                     if want == "!" {
                         if only_hemolith(got) is .Some(reason) {
                             add_one(mut reasons, reason)
-                        } else if counts_renamed(request, query) {
-                            add_one(mut reasons, "the trial's short count had no other name for the rows")
                         } else {
                             wrong.push("\nOnly Hemolith reads: $query\n  as $got")
                         }
@@ -218,39 +177,6 @@ test "compare: the trial's grammar" {
         assert wrong.is_empty()
         // Without these, an empty file or a parser that refuses everything would pass.
         assert same > 500 && both_refuse > 100 && made > 300
-    }
-}
-
-test "compare: headings" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let same: u64 = 0
-        let clashes: u64 = 0
-        let counts: u64 = 0
-        let wrong: str = ""
-        for line in case_lines("headings.txt")? {
-            let query = unescape(line[0])
-            let want: Vec<str> = []
-            for i in 2..line.len() { want.push(unescape(line[i])) }
-            match try hemolith.query.parse(query) {
-                .Ok(request) => {
-                    let .Select(select) = request.statements[0] else { return }
-                    let got: Vec<str> = []
-                    for column in select.columns { got.push(request.heading(column)) }
-                    if got == want { same += 1 } else { wrong.push("\nDifferent headings for: $query\n  want ${std.text.join(want, " | ")}\n  got  ${std.text.join(got, " | ")}") }
-                    let tree = neutral(request)
-                    if tree != unescape(line[1]) { wrong.push("\nDifferent trees for: $query\n  want ${line[1]}\n  got  $tree") }
-                    if tree.contains(" * (from ") { counts += 1 }
-                    if !holds_up(request) { wrong.push("\nDoesn't hold up: $query") }
-                },
-                .Err(e) => {
-                    if line[1] == "!" && e.code == .DuplicateHeading { clashes += 1 } else { wrong.push("\nRefused a good query: $query\n  $e") }
-                },
-            }
-        }
-        let _ = dbg("same headings: $same, clashes: $clashes, counts of rows: $counts")
-        let _ = dbg(wrong.clone())
-        assert wrong.is_empty()
-        assert same > 500 && clashes > 50 && counts > 50
     }
 }
 

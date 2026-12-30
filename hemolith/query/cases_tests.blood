@@ -108,7 +108,7 @@ test "cases: every request cut short" {
                     .TrailingComma => last.kind == .Comma,
                     // These say what has to come next in words of their own.
                     .MissingWhere => true,
-                    .BadDecimalPlaces => last.word == .Decimal,
+                    .UnknownType => last.word == .Decimal,
                     .BadFieldOption => last.word == .Null,
                     _ => e.message.contains("stops after ") && e.end == last.end.to_u64() && e.start == last.start.to_u64(),
                 }

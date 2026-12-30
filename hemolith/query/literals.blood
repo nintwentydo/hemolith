@@ -262,17 +262,11 @@ priv fn bad_offset(mut p: Parser, at: Span, text: str) -> Stop {
 }
 
 priv fn bytes_literal(mut p: Parser, at: Span, text: str) -> Vec<u8> fails { Stop } {
-    std.text.from_hex(text) catch { _ => fail bad_bytes(mut p, at, text) }
-}
-
-@cold
-priv fn bad_bytes(mut p: Parser, at: Span, text: str) -> Stop {
-    // Postgres writes `\x` in front, and other languages write `0x`.
-    let lower = std.text.ascii_lower_str(text)
-    let digits: str = if lower.starts_with("\\x") || lower.starts_with("0x") { text[2..].clone() } else { text.clone() }
-    if !is_hex(digits) { return stop(mut p, .BadBytes, at, "Write bytes in hex, like bytes '00ff'.", .None) }
-    if digits.len() % 2 > 0 { return stop(mut p, .BadBytes, at, "Each byte is two hex digits, and this has an odd number of them.", .None) }
-    stop(mut p, .BadBytes, at, "Write only the hex digits, with no \\x or 0x.", .Some("'$digits'"))
+    let marked = text.starts_with("\\x")
+    let digits: view str = if marked { text[2..] } else { text[..] }
+    if !is_hex(digits) { fail stop(mut p, .BadBytes, at, "Write bytes in hex after \\x, like bytes '\\x00ff'.", .None) }
+    if !marked && digits.len() % 2 == 0 { fail stop(mut p, .BadBytes, at, "Start the hex with \\x.", .Some("'\\x$digits'")) }
+    std.text.from_hex(digits) catch { _ => fail stop(mut p, .BadBytes, at, "Each byte is two hex digits, and this has an odd number of them.", .None) }
 }
 
 priv fn is_hex(text: str) -> bool {

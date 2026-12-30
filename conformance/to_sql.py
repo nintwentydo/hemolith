@@ -145,8 +145,6 @@ class Translator:
 
     def number(self, digits):
         """A number written in the request, or one that travelled as text."""
-        if "e" in digits.lower():
-            return self.float(float(digits))
         digits = without_zeros(digits)
         whole, _, part = digits.partition(".")
         if not part:
@@ -303,12 +301,6 @@ class Translator:
                 return key
         match tree:
             case t.Literal():
-                if tree.kind in t.TYPED:
-                    if tree.kind == "json":
-                        return Sql(self.text(json.dumps(json.loads(tree.value))) + self.pick("", "::json"), "json")
-                    if tree.kind == "uuid":     # It takes the type of the ID or reference it meets, like plain text.
-                        return self.literal(tree.value, soft="quoted")
-                    return self.typed_text(tree.value, Sql("", tree.kind))
                 return self.number(tree.value) if tree.kind == "number" else self.literal(tree.value, soft="quoted")
             case t.Param():
                 return self.param(tree.name)

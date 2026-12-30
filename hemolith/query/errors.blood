@@ -32,7 +32,6 @@ impl std.Show for Error {
 pub enum Code {
     BadDate,
     BadBytes,
-    BadDecimalPlaces,
     BadFieldOption,
     BadFunctionUse,
     BadJson,
@@ -83,7 +82,6 @@ pub fn Code.name(code: Code) -> str {
     match code {
         .BadDate => "bad_date",
         .BadBytes => "bad_bytes",
-        .BadDecimalPlaces => "bad_decimal_places",
         .BadFieldOption => "bad_field_option",
         .BadFunctionUse => "bad_function_use",
         .BadJson => "bad_json",

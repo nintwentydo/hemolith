@@ -3,11 +3,10 @@
     python3 cases.py write                     rewrite the committed files
     python3 cases.py run --count 20000 --seed 7   check a bigger, fresh set and leave no files behind
 
-There are six files, and nothing in them comes from Hemolith:
+There are five files, and nothing in them comes from Hemolith:
 
 reads.txt     A query and the tree grammar.py reads from it, or ! if it refuses. See README.md.
 structure.txt A create, alter or drop and the tree it was made from. grammar.py has none of these.
-headings.txt  A query, its tree and what each of its columns is called, or ! if two are called the same.
 deep.txt      A request with an expression at a depth limit or just over, its tree or !, and its depth.
 values.txt    An expression and what SQLite makes of it for five rows, nulls included.
 literals.txt  A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it.
@@ -114,10 +113,8 @@ def k(words):
 class Maker:
     """Makes queries from the rules, along with the tree each one means. It never reads a query."""
 
-    def __init__(self, seed, wider=False):
+    def __init__(self, seed):
         self.r = Random(seed)
-        # Whether to use what Hemolith added after the trial, which grammar.py can't read.
-        self.wider = wider
 
     def name(self):
         return self.r.choice(NAMES)
@@ -130,13 +127,9 @@ class Maker:
         return re.findall(r'\w+|\.', path)
 
     def spell(self, tokens):
-        """Joins tokens with odd spacing, comments and case, which only change what a column is called."""
-        return self.place(tokens)[0]
-
-    def place(self, tokens):
-        """The same, with where each token starts and ends."""
+        """Joins tokens with odd spacing, comments and case, which never change the meaning."""
         plain = self.r.random() < .3
-        out, spans = '', []
+        out = ''
         for t in tokens:
             if isinstance(t, Keyword) and not plain:
                 t = self.r.choice([t, t, t.upper(), t.title()])
@@ -151,8 +144,7 @@ class Maker:
                 if (wordy or clash) and not gap:
                     gap = ' '
             out += gap + t
-            spans.append((len(out) - len(t), len(out)))
-        return out, spans
+        return out
 
     def slot(self, least, depth):
         """An expression for a place that needs one holding at least this tightly."""
@@ -225,9 +217,9 @@ class Maker:
         word = r.choice(['null', 'true', 'false'])
         return k(word), self.tree(word), WHOLE
 
-    def call(self, depth, fn=None):
+    def call(self, depth):
         r = self.r
-        fn = fn or r.choice(['exists', 'one', 'list', 'star', 'rows', 'total', 'total', 'total'])
+        fn = r.choice(['exists', 'one', 'list', 'star', 'rows', 'total', 'total', 'total'])
         if fn in ('exists', 'one'):
             tokens, tree = self.rows(depth, sort=False)
             out = [*k(fn), '(', *tokens, ')']
@@ -252,13 +244,10 @@ class Maker:
             return [*k('count'), '(', '*', *k('from'), *tokens, ')'], self.tree(f'(count * {tree})'), WHOLE
         if fn == 'rows':
             how = r.choice(['', '', 'distinct'])
-            if self.wider and r.random() < .5:
-                tokens, tree = self.rows(depth, alias=True)
-            else:
-                tokens, tree = self.rows(depth, alias=False, where=True)
+            tokens, tree = self.rows(depth, alias=False, where=True)
             return [*k('count'), '(', *k(how), *tokens, ')'], self.tree(f'(count {how + " " if how else ""}* {tree})'), WHOLE
         fn = r.choice(FUNCTIONS)
-        how = r.choice(['', '', 'all', 'distinct'] if fn not in ('sum', 'avg') else ['', '', 'all'])
+        how = r.choice(['', '', 'all', 'distinct'] if fn != 'sum' else ['', '', 'all'])
         tokens, node = self.slot(OR, depth - 1)
         out = [*k(fn), '(', *k(how), *tokens]
         tree = f'({fn} {how + " " if how else ""}{node[1]}'
@@ -273,7 +262,7 @@ class Maker:
         path = self.path()
         out = self.dotted(path)
         name, cond = '_', '_'
-        if alias or (alias is None and r.random() < .3):
+        if alias is None and r.random() < .3:
             name = self.name()
             out += [*k('as'), name]
         if where or r.random() < .5:
@@ -314,9 +303,9 @@ class Maker:
             tokens, node = self.slot(OR, depth)
             is_field = re.fullmatch(r'[A-Za-z_][\w.]*', node[1]) and node[1] not in ('null', 'true', 'false')
             head = node[1].split('.')[-1] if is_field else '_'
-            # one(...).name is headed name too, though the tree doesn't say so. Two columns with the same
-            # tree might also be spelled the same.
+            # one(...).name is headed name too, though the tree doesn't say so. -0 is the same int as 0.
             real = re.split(r'[ .]', node[1][:-1])[-1] if node[1].startswith('(get ') else node[1] if head == '_' else head
+            real = real.replace('(- 0)', '0')
             if r.random() < .3 or real in seen:
                 real = head = f'h{i}'
                 tokens = [*tokens, *k('as'), head]
@@ -463,19 +452,17 @@ class Maker:
         some = self.r.sample(fields, self.r.choice([1, min(2, len(fields))]))
         return [*start, *k('unique'), '(', *commas([f] for f in some), ')'], f'(unique {name} ({" ".join(some)}))'
 
-    def ends(self, fields, named=True):
-        r = self.r
-        a, b = r.sample(fields, 2)
+    def ends(self, fields):
+        a, b = self.r.sample(fields, 2)
         if self.r.random() < .5:
             return [*k('from'), a, *k('to'), b], f'(from {a} {b})'
-        own = r.choice(MORE_NAMES) if named and r.random() < .5 else ''
-        return [*k('between'), a, *k('and'), b, *(k('inverse') + [own] if own else [])], f'(between {a} {b}{" " + own if own else ""})'
+        return [*k('between'), a, *k('and'), b], f'(between {a} {b})'
 
     def change(self):
         r = self.r
         a, b = r.sample(MORE_NAMES, 2)
         column = [*k('alter column'), a]
-        how = r.randrange(25)
+        how = r.randrange(23)
         if how in (0, 1):
             tokens, tree = self.field(a)
             return [*k('add column'), *tokens], f'(add {tree})'
@@ -512,7 +499,7 @@ class Maker:
         if how == 14:
             return [*k('drop constraint'), a], f'(unrule {a})'
         if how in (15, 16):
-            tokens, tree = self.ends(MORE_NAMES, named=how == 15)
+            tokens, tree = self.ends(MORE_NAMES)
             return [*k('add' if how == 15 else 'drop'), *tokens], f'({"ends" if how == 15 else "unends"} {tree})'
         if how in (17, 18):
             tokens, tree = self.value_change()
@@ -523,10 +510,6 @@ class Maker:
         if how == 20:
             tokens, node = self.slot(OR, r.choice([1, 2]))
             return [*k('drop check'), '(', *tokens, ')'], f'(unrule (check {node[1]}))'
-        if how == 23:
-            return [*k('set inverse'), a], f'(pair_inverse {a})'
-        if how == 24:
-            return k('drop inverse'), '(pair_inverse)'
         return [*k('add named by' if how == 21 else 'drop named by'), a], f'({"named" if how == 21 else "unnamed"} {a})'
 
     def structure(self):
@@ -662,43 +645,6 @@ def reads(seed, count, room=None, corpus=True):
         if room and used > room:
             break
         lines.append(line)
-    return lines
-
-
-def headings(seed, count):
-    """Lines of query, tree and what each column is called, from where its first and last tokens landed.
-    Some count rows that have another name, as in count(a as b where b.c)."""
-    maker = Maker(seed, wider=True)
-    r, lines = maker.r, []
-    for _ in range(count):
-        tokens, columns, places, trees = k('select'), [], [], []
-        for i in range(r.choice([1, 2, 3, 4])):
-            # The same column again is only a clash if it's also spelled the same.
-            if columns and r.random() < .3:
-                column = r.choice(columns)
-            elif r.random() < .1:
-                column = maker.call(r.choice([1, 2]), 'rows')[:2]
-            else:
-                column = maker.slot(OR, r.choice([0, 0, 1, 2]))
-            columns.append(column)
-            tokens += [','] if i else []
-            first = len(tokens)
-            tokens += column[0]
-            last = len(tokens) - 1
-            is_field = re.fullmatch(r'[A-Za-z_][\w.]*', column[1][1]) and column[1][1] not in ('null', 'true', 'false')
-            if (is_field or column[1][1].startswith('(get ')) and tokens[last] != ')':
-                first = last
-            head = column[1][1].split('.')[-1] if is_field else '_'
-            if r.random() < .15:
-                head = maker.name()
-                tokens += [*k('as'), head]
-                first = last = len(tokens) - 1
-            places.append((first, last))
-            trees.append(f'({column[1][1]} {head})')
-        query, spans = maker.place([*tokens, *k('from'), 'T'])
-        names = [query[spans[first][0]:spans[last][1]] for first, last in places]
-        good = [f'(select ({" ".join(trees)}) T _ _ () _)', *names]
-        lines.append('\t'.join(escape(x) for x in [query, *(['!'] if len(set(names)) < len(names) else good)]))
     return lines
 
 
@@ -893,9 +839,9 @@ def one_json(r):
 
 
 def one_bytes(r):
-    body = r.choice(['', '', '', '\\x', 'x', '0x']) + ''.join(r.choice('0123456789abcdefABCDEF') for _ in range(r.randrange(9)))
+    body = r.choice(['\\x', '\\x', '\\x', '', 'x', '\\X']) + ''.join(r.choice('0123456789abcdefABCDEF') for _ in range(r.randrange(9)))
     body = spoil(r, body) if body else body
-    good = re.fullmatch(r'((?:[0-9a-fA-F]{2})*)', body)
+    good = re.fullmatch(r'\\x((?:[0-9a-fA-F]{2})*)', body)
     return body, 'x' + good[1].lower() if good else '!'
 
 
@@ -909,8 +855,7 @@ def one_uuid(r):
 def save(folder, seed, count, room=None):
     """Writes the files. Without a limit on room, the work is split between processes."""
     if room:
-        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5),
-                 'headings.txt': headings(seed, count // 5), 'deep.txt': deeps(seed, 2 * len(CLAUSES)),
+        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5), 'deep.txt': deeps(seed, 2 * len(CLAUSES)),
                  'values.txt': values(seed, count // 2), 'literals.txt': literals(seed, count)}
     else:
         pieces = 8
@@ -919,7 +864,6 @@ def save(folder, seed, count, room=None):
             many = {
                 'reads.txt': [pool.submit(reads, f'{seed}/{i}', each, corpus=i == 0) for i in range(pieces)],
                 'structure.txt': [pool.submit(structures, f'{seed}/{i}', each) for i in range(pieces)],
-                'headings.txt': [pool.submit(headings, f'{seed}/{i}', each) for i in range(pieces)],
                 'deep.txt': [pool.submit(deeps, f'{seed}/{i}', each // 20) for i in range(pieces)],
                 'values.txt': [pool.submit(values, f'{seed}/{i}', each // 2) for i in range(pieces)],
                 'literals.txt': [pool.submit(literals, f'{seed}/{i}', each) for i in range(pieces)],

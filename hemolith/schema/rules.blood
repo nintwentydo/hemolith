@@ -56,7 +56,12 @@ priv fn check_enums(s: Schema) fails { Error } {
 priv fn check_choice(text: str) fails { Error } {
     let bytes: [u8] = text
     if bytes.len() > MAX_CHOICE_BYTES { fail about(.BadChoice, "", "") }
-    for b in bytes { if b < 0x20 || b == 0x7f { fail about(.BadChoice, "", "") } }
+    let before: u8 = 0
+    for b in bytes {
+        // U+0080 to U+009F are control characters too. In UTF-8 they're the byte C2 and then 80 to 9F.
+        if b < 0x20 || b == 0x7f || before == 0xc2 && b < 0xa0 { fail about(.BadChoice, "", "") }
+        before = b
+    }
 }
 
 priv fn check_table(s: Schema, t: Table) fails { Error } {
@@ -71,7 +76,7 @@ priv fn check_table(s: Schema, t: Table) fails { Error } {
         if used[slot] { fail impossible("two fields in one slot") }
         used[slot] = true
         check_name(t.fields[i].name)?
-        if t.fields[i].name == ROW_ID || names.contains_str(t.fields[i].name) { fail about(.FieldTaken, t.name, t.fields[i].name) }
+        if names.contains_str(t.fields[i].name) { fail about(.FieldTaken, t.name, t.fields[i].name) }
         names.insert(t.fields[i].name.clone(), i)
         check_field(s, t, t.fields[i])?
     }
@@ -138,35 +143,32 @@ priv fn check_ends(t: Table, ends: Ends) fails { Error } {
     check_end(t, a)?
     check_end(t, b)?
     if ends is .Between { .. } {
-        if a.kind != b.kind { fail clash(.EndsDiffer, t.name, a.name, b.name) }
-        check_no_inverse(t, ends, a)?
-        check_no_inverse(t, ends, b)?
+        if !same_targets(a.kind, b.kind) { fail clash(.EndsDiffer, t.name, a.name, b.name) }
     }
-}
-
-/// On a link that goes both ways, an inverse of one field would leave out the links saved the other
-/// way round, and the answer would look complete.
-priv fn check_no_inverse(t: Table, ends: Ends, f: Field) fails { Error } {
-    let .Some(own) = f.inverse else { return }
-    let better = ends_text(t, ends)
-    if ends is .Between { inverse: .None, .. } {
-        better.push(" inverse ")
-        better.push(own)
-    }
-    fail clash(.EndInverse, t.name, f.name, better)
 }
 
 priv fn check_end(t: Table, f: Field) fails { Error } {
-    let .Reference(targets) = f.kind else { fail about(.EndNotReference, t.name, f.name) }
-    if targets.len() > 1 { fail about(.EndSeveralTables, t.name, f.name) }
+    if !(f.kind is .Reference(_)) { fail about(.EndNotReference, t.name, f.name) }
     if f.optional { fail about(.EndOptional, t.name, f.name) }
 }
 
 priv fn both_ends(ends: Ends) -> (u16, u16) {
     match ends {
         .From { start, end } => (start, end),
-        .Between { a, b, .. } => (a, b),
+        .Between { a, b } => (a, b),
     }
+}
+
+/// The same tables, in any order. Neither list has a table twice.
+priv fn same_targets(a: hemolith.value.FieldType, b: hemolith.value.FieldType) -> bool {
+    let .Reference(xs) = a else { return false }
+    let .Reference(ys) = b else { return false }
+    if xs.len() != ys.len() { return false }
+    let left = xs.clone()
+    let right = ys.clone()
+    left.sort()
+    right.sort()
+    left == right
 }
 
 priv fn check_table_rules(t: Table) fails { Error } {
@@ -198,7 +200,7 @@ priv fn check_table_rules(t: Table) fails { Error } {
 /// written. So "no two links have the same `a`" would depend on that, and give a different answer
 /// for the same links.
 priv fn check_one_end(t: Table, unique: Unique) fails { Error } {
-    let .Some(.Between { a, b, .. }) = t.ends else { return }
+    let .Some(.Between { a, b }) = t.ends else { return }
     let has_a = unique.fields.contains(a)
     if has_a == unique.fields.contains(b) { return }
     let .Some(f) = t.field(if has_a { a } else { b }) else { return }
@@ -260,27 +262,17 @@ priv fn check_inverses(s: Schema) fails { Error } {
         for j in 0..s.tables[i].fields.len() {
             let f = s.tables[i].fields[j]
             let .Some(own) = f.inverse else { continue }
-            claim_inverse(mut names, s, f.kind, own, "${s.tables[i].name}.${f.name}")?
+            let .Reference(targets) = f.kind else { continue }
+            check_name(own)?
+            for k in 0..targets.len() {
+                let key = "${targets[k]}.$own"
+                if names.contains_str(key) {
+                    let .Some(target) = s.table(targets[k]) else { fail impossible("a reference to no table") }
+                    fail clash(.InverseTaken, target.name, own, "${s.tables[i].name}.${f.name}")
+                }
+                names.insert(key, true)
+            }
         }
-        if s.tables[i].ends is .Some(.Between { a, inverse: .Some(own), .. }) {
-            // Both ends point to the same table, so this is once for the pair.
-            let .Some(f) = s.tables[i].field(a) else { continue }
-            claim_inverse(mut names, s, f.kind, own, s.tables[i].name)?
-        }
-    }
-}
-
-/// Takes a name on every table that a reference points to.
-priv fn claim_inverse(mut names: std.Map<str, bool>, s: Schema, kind: hemolith.value.FieldType, own: str, from: str) fails { Error } {
-    let .Reference(targets) = kind else { return }
-    check_name(own)?
-    for i in 0..targets.len() {
-        let key = "${targets[i]}.$own"
-        if own == ROW_ID || names.contains_str(key) {
-            let .Some(target) = s.table(targets[i]) else { fail impossible("a reference to no table") }
-            fail clash(.InverseTaken, target.name, own, from)
-        }
-        names.insert(key, true)
     }
 }
 

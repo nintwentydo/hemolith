@@ -47,7 +47,7 @@ priv const PIECES: [str; 144] = [
     "a", "b", "c", "T", "U", "name", "cost", "_x", "a", "b", "(", ")", "(", ")", "(", ")", ",", ",", ",", ".",
     ".", "*", "*", "+", "-", "-", "/", "=", "=", "!=", "<", "<=", ">", ">=", ";", "|", "$$p", "$$", "0", "1",
     "named by", "named", "value", "type", "drop", "asc", "desc", "unique (a, b)", "check (a > 0)", "enum ('a')", "add value 'x'", "Status", "optional", "key", "primary", "rename value",
-    "2.50", "1e3", "007", "'x'", "''", "'00'", "'2026-12-31'", "é",
+    "2.50", "1e3", "007", "'x'", "''", "'\\x00'", "'2026-12-31'", "é",
 ]
 
 priv fn random_pieces(mut rng: std.rand.Rng, most: u64) -> str {

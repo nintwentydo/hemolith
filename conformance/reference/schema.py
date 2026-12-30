@@ -37,13 +37,9 @@ class Table:
     uniques: list = field(default_factory=list)     # tuples of field names
     checks: list = field(default_factory=list)      # (checked condition, its text)
     ends: Ends | None = None
-    indexes: list = field(default_factory=list)     # (name or None, field names)
 
 
 NOW = object()      # a starting value of now()
-
-
-MOST_CHOICE = 255      # bytes in one choice of an enum
 
 
 class Schema:
@@ -51,8 +47,8 @@ class Schema:
         self.tables = {t.name: t for t in tables}
 
     def copy(self):
-        """A copy that can gain tables, ways back and indexes without touching this one."""
-        return Schema(replace(t, ways=dict(t.ways), indexes=list(t.indexes)) for t in self.tables.values())
+        """A copy that can gain tables and ways back without touching this one."""
+        return Schema(replace(t, ways=dict(t.ways)) for t in self.tables.values())
 
     def references(self):
         """Every reference in the database, as (table, field)."""
@@ -80,38 +76,25 @@ class Declarer:
         self.finish_waiting(table)
         for f in new.fields:
             if f.on_delete == "set null" and not f.optional:
-                raise Refused("bad_field_option", f"{f.name!r} is required, so a delete can't clear it. Mark it optional.",
+                raise Refused("bad_rule", f"{f.name!r} is required, so a delete can't clear it. Mark it optional.",
                               f.on_delete_at)
             if f.inverse:
                 for target in table.fields[f.name].type.tables:
                     self.way(target, f.inverse, Way(table.name, f.name), f.inverse_at)
-        self.ends(table, new)
+        self.ends(table, new.ends)
         for f in new.fields:
             if f.unique:
                 self.unique(table, (f.name,), f.at)
         for names, at in new.uniques:
             self.unique(table, names, at)
+        for names, at in new.indexes:
+            self.rule_fields(table, names, at, "An index")
         for value, at in [c for f in new.fields for c in f.checks] + list(new.checks):
-            rule = self.checker.rule(table, value, at)
-            if any(rule[0] == other for other, _ in table.checks):
-                raise Refused("bad_rule", f"{table.name} already has check ({rule[1]}).", at)
-            table.checks.append(rule)
+            table.checks.append(self.checker.rule(table, value, at))
         for f in new.fields:
             if f.default:
                 default = self.checker.starting_value(f, table.fields[f.name])
                 table.fields[f.name] = replace(table.fields[f.name], default=default)
-        return table
-
-    def index(self, new):
-        """An index only makes a query quicker, so nothing here reads one. It still has to make sense."""
-        table = self.checker.table(new.table, new.table_at)
-        self.rule_fields(table, new.fields, new.table_at, "An index")
-        others = [i for t in self.schema.tables.values() for i in t.indexes]
-        if new.name and any(name == new.name for name, _ in others):
-            raise Refused("duplicate_name", f"There's already an index called {new.name!r}.", new.name_at)
-        if any(fields == new.fields for _, fields in table.indexes):
-            raise Refused("bad_rule", f"{table.name} already has an index on {', '.join(new.fields)}.", new.table_at)
-        table.indexes.append((new.name, new.fields))
         return table
 
     def type(self, f):
@@ -129,9 +112,6 @@ class Declarer:
                 raise Refused("duplicate_name", f"{name!r} is here twice.", at)
             names.append(name)
         if f.type == "enum":
-            for name, at in f.details:
-                if len(name.encode()) > MOST_CHOICE or any(c < " " or c == "\x7f" for c in name):
-                    raise Refused("bad_rule", f"A choice can have {MOST_CHOICE} bytes, all on one line.", at)
             return Type("enum", choices=tuple(names))
         for name, at in f.details:
             if name not in self.schema.tables:
@@ -160,12 +140,12 @@ class Declarer:
         for target, at, _, _ in self.waiting:
             raise self.checker.no_table(target, at)
 
-    def ends(self, table, new):
-        if not new.ends:
+    def ends(self, table, found):
+        if not found:
             return
-        ends = new.ends[0]
-        if len(new.ends) > 1:
-            raise Refused("bad_ends", f"{table.name} names its ends twice. A table has one pair.", new.ends[1].at)
+        ends = found[0]
+        if len(found) > 1:
+            raise Refused("bad_ends", f"{table.name} names its ends twice. A table has one pair.", found[1].at)
         for name in (ends.a, ends.b):
             if name not in table.fields:
                 raise self.checker.no_field(table.name, name, table.fields, ends.at)
@@ -179,23 +159,15 @@ class Declarer:
         if ends.both_ways and a != b:
             raise Refused("bad_ends", f"A link that goes both ways joins two rows of one table. {ends.a!r} is a {a} "
                           f"and {ends.b!r} is a {b}.", ends.at)
-        for f in new.fields:
-            if ends.both_ways and f.inverse and f.name in (ends.a, ends.b):
-                raise Refused("end_inverse", f"{table.name} goes both ways, so a way back from {f.name!r} would miss the "
-                              f"links saved the other way round. Name the pair instead: between {ends.a} and {ends.b} "
-                              f"inverse {f.inverse}.", f.inverse_at)
         table.ends = Ends(ends.a, ends.b, ends.both_ways)
         if ends.inverse:
             self.way(a.tables[0], ends.inverse, Way(table.name, None), ends.inverse_at)
 
     def rule_fields(self, table, names, at, what):
         for name in names:
-            if name == "id":
-                raise Refused("bad_rule", f"{what} can't use 'id'. No two rows have the same one, and it's always quick "
-                              "to find.", at)
-            if name not in table.fields:
+            if name != "id" and name not in table.fields:
                 raise self.checker.no_field(table.name, name, table.fields, at)
-            type = table.fields[name].type
+            type = table.fields[name].type if name != "id" else Type("id")
             if type.name not in SORTABLE | {"row"}:
                 raise Refused("bad_rule", f"{what} can't use {name!r}, because {type} values can't be compared.", at)
         if len(set(names)) < len(names):
@@ -207,6 +179,4 @@ class Declarer:
         if ends and ends.both_ways and len({ends.a, ends.b} & set(names)) == 1:
             raise Refused("bad_rule", f"This link goes both ways, so a unique rule needs both {ends.a!r} and "
                           f"{ends.b!r}, or neither.", at)
-        if any(set(names) == set(other) for other in table.uniques):
-            raise Refused("bad_rule", f"{table.name} already has unique ({', '.join(names)}).", at)
         table.uniques.append(tuple(names))

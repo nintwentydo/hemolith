@@ -73,10 +73,9 @@ priv fn put_saved_table(mut out: Vec<u8>, t: Table) fails { Error } {
         .None => out.push(0),
         .Some(ends) => {
             let (first, second) = both_ends(ends)
-            out.push(match ends { .From { .. } => 1, .Between { inverse: .None, .. } => 2, .Between { .. } => 3 })
+            out.push(if ends is .Between { .. } { 2 } else { 1 })
             put_number(mut out, first.to_u32())
             put_number(mut out, second.to_u32())
-            if ends is .Between { inverse: .Some(own), .. } { put_text(mut out, own) }
         },
     }
     put_count(mut out, t.uniques.len())
@@ -228,13 +227,11 @@ priv fn take_table(mut r: Reader) -> Table fails { Damage } {
         fields.push(field)
     }
     let ends: Option<Ends> = .None
-    let way = take_byte(mut r, 3)?
+    let way = take_byte(mut r, 2)?
     if way > 0 {
         let first = take_small(mut r)?
         let second = take_small(mut r)?
-        let inverse: Option<str> = .None
-        if way == 3 { inverse = .Some(take_text(mut r)?) }
-        ends = .Some(if way == 1 { .From { start: first, end: second } } else { .Between { a: first, b: second, inverse } })
+        ends = .Some(if way == 1 { .From { start: first, end: second } } else { .Between { a: first, b: second } })
     }
     let uniques: Vec<Unique> = []
     let unique_count = take_count(mut r)?

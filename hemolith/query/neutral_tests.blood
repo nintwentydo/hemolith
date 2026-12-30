@@ -130,11 +130,7 @@ priv fn neutral_table(mut out: str, r: Request, table: CreateTable) {
 priv fn neutral_ends(mut out: str, ends: Ends) {
     match ends {
         .From { start, end } => out.push("(from ${start.text} ${end.text})"),
-        .Between { a, b, inverse } => {
-            out.push("(between ${a.text} ${b.text}")
-            if inverse is .Some(own) { out.push(" ${own.text}") }
-            out.push(")")
-        },
+        .Between { a, b } => out.push("(between ${a.text} ${b.text})"),
     }
 }
 
@@ -272,8 +268,6 @@ priv fn neutral_change(mut out: str, r: Request, change: Change) {
             out.push("(ends ")
             neutral_ends(mut out, ends)
         },
-        .SetPairInverse(name) => out.push("(pair_inverse ${name.text}"),
-        .DropPairInverse => out.push("(pair_inverse"),
         .DropEnds(ends) => {
             out.push("(unends ")
             neutral_ends(mut out, ends)

@@ -136,6 +136,21 @@ pub fn bench_sum_decimal(mut b: std.perf.Bencher) -> u64 {
 }
 pub fn bench_sum_float(mut b: std.perf.Bencher) -> u64 { time_sum(mut b, .Float(12.75f64), .Float) }
 
+/// The total of a few thousand prices, which is asked for its answer over and over.
+priv fn time_finish(mut b: std.perf.Bencher, what: Aggregate) -> u64 {
+    let seen: u64 = 0
+    if (try Total.new(what, .Float)) is .Ok(total) {
+        for i in 0..3001 { let _ = try total.add(.Float((i * 37 % 1009).to_f64() / 100.0f64)) }
+        while b.step() {
+            if (try total.finish()) is .Ok(.Float(x)) { seen = seen.wrapping_add(std.f64.to_bits(x).black_box()) }
+        }
+    }
+    seen
+}
+
+pub fn bench_finish_float_sum(mut b: std.perf.Bencher) -> u64 { time_finish(mut b, .Sum) }
+pub fn bench_finish_float_average(mut b: std.perf.Bencher) -> u64 { time_finish(mut b, .Average) }
+
 pub fn bench_multiply_decimal(mut b: std.perf.Bencher) -> u64 {
     let price = decimal.Decimal.from_i64_scale(1999, 2u8) ?? decimal.Decimal.ZERO
     let quantity = decimal.Decimal.from_i64_scale(3500, 3u8) ?? decimal.Decimal.ZERO
@@ -155,3 +170,57 @@ pub fn bench_divide_decimal(mut b: std.perf.Bencher) -> u64 {
     }
     seen
 }
+
+/// An order from a web shop, about 1 KB, the way an app would send it.
+priv const SAMPLE_JSON: str = r#"{"id":"0197f3c2-aaaa-7bbb-8ccc-0123456789ab","number":10482,"status":"paid","placed_at":"2026-12-30T09:30:15Z","customer":{"name":"Zoë Example","email":"zoe@example.com","phone":"+61 2 5550 1234","address":{"street":"12 Harbour Street","suburb":"Sydney","state":"NSW","postcode":"2000","country":"AU"}},"items":[{"sku":"MUG-BLU-350","name":"Blue mug","quantity":2,"price":14.95,"tax":2.72,"tags":["kitchen","gift"]},{"sku":"TEA-GRN-100","name":"Green tea, 100 g","quantity":1,"price":12.5,"tax":0,"tags":["food"]},{"sku":"POT-CST-900","name":"Cast iron teapot","quantity":1,"price":64.95,"tax":5.905,"tags":[]},{"sku":"SPN-SLV-004","name":"Teaspoons, set of 4","quantity":3,"price":8.25,"tax":2.25,"tags":["kitchen"]}],"delivery":{"method":"express","cost":9.5,"weight_kg":2.375,"tracking":null,"signature":true},"total":151.35,"currency":"AUD","gift":false,"notes":"Leave it at the side door, please.\nThe dog's name is \"Biscuit\"."}"#
+
+/// Reads the same JSON over and over.
+priv fn time_json(mut b: std.perf.Bencher, text: str) -> u64 {
+    let seen: u64 = 0
+    while b.step() {
+        if (try read_json(text)) is .Ok(.Json(kept)) { seen = seen.wrapping_add(kept.text().len().black_box()) }
+    }
+    seen
+}
+
+/// One object with this many names, all different and in no order. Each has 5 letters of its own.
+priv fn many_names(count: u64, start: str, end: str) -> str {
+    let text = "{"
+    for i in 0..count {
+        if i > 0 { text.push(",") }
+        // Multiplying by an odd number mixes the order up without repeating one.
+        let x = (i * 40_503) % 1_048_576
+        text.push("\"$start")
+        for shift in [16u64, 12, 8, 4, 0] { text.push_byte('a' + ((x >> shift) & 15).to_u8()) }
+        text.push("$end\":1")
+    }
+    text.push("}")
+    text
+}
+
+pub fn bench_json_1kb(mut b: std.perf.Bencher) -> u64 { time_json(mut b, SAMPLE_JSON) }
+
+pub fn bench_json_1mb(mut b: std.perf.Bencher) -> u64 {
+    let text = "[${SAMPLE_JSON.clone()}"
+    while text.len() < 1_000_000 { text.push(",${SAMPLE_JSON.clone()}") }
+    text.push("]")
+    time_json(mut b, text)
+}
+
+/// About as many names as fit in 1 MiB.
+pub fn bench_json_100000_names(mut b: std.perf.Bencher) -> u64 { time_json(mut b, many_names(100_000, "", "")) }
+
+/// The worst names: they look the same until all of their text is compared.
+pub fn bench_json_38000_names_alike(mut b: std.perf.Bencher) -> u64 { time_json(mut b, many_names(38_000, "customer", "_address")) }
+
+/// 1 MB of numbers with 17 digits, which all have to be read as a float and printed again.
+pub fn bench_json_1mb_long_numbers(mut b: std.perf.Bencher) -> u64 {
+    let r = std.rand.Rng { state: 7 }
+    let text = "[0.5"
+    while text.len() < 1_000_000 { text.push(",${std.f64.from_bits(0x3ff0_0000_0000_0000 | (r.next() >> 12))}") }
+    text.push("]")
+    time_json(mut b, text)
+}
+
+/// The worst numbers: as many as fit in 1 MB that are too close to the biggest float to skip.
+pub fn bench_json_1mb_edge_numbers(mut b: std.perf.Bencher) -> u64 { time_json(mut b, "[${"1e300,".repeat(166_000)}1]") }
