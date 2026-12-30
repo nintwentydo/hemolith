@@ -175,6 +175,25 @@ select cost > 600, count(*), sum(cost) from shipment group by cost > 600 order b
 select cost > 700 as dear, count(*) as n from Shipment group by cost > 600
 --- refuse not_fixed
 
+=== A longer sum can start with the group's expression
+why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.
+reading: group-expression
+--- ask
+select cost + cost + 1 as x, count(*) as n from Shipment group by cost + cost order by x
+--- answer
+{"x": "int", "n": "int"}
+[1, 1]
+[1001, 2]
+[1401, 1]
+[2201, 1]
+[2601, 1]
+[3401, 1]
+--- sql
+select 2 * cost + 1 as x, count(*) as n from shipment group by 2 * cost order by x
+--- ask
+select 1 + cost + cost as x, count(*) as n from Shipment group by cost + cost
+--- refuse not_fixed
+
 === Filter the groups
 why: Only A and B send two or more. The filter on rows runs first, so with 500s left out A has one and B has two.
 --- ask
@@ -265,6 +284,7 @@ select max(sum(cost)) from Shipment group by origin
 
 === A total through a reference is refused
 why: Inspections 10 and 11 share shipment 1, so its 500 would count twice. With all it does: 500 + 500 + 700 = 1,700. Counting each shipment once gives 1,200.
+reading: dotted-total
 --- ask
 select sum(shipment.cost) from Inspection
 --- refuse repeats
@@ -295,6 +315,17 @@ select max(shipment.cost) as most, min(shipment.cost) as least, count(distinct s
 {"most": "int", "least": "int", "prices": "int"}
 [700, 500, 2]
 
+=== A small table can find the same row more than once
+why: Each shipment adds up everything leaving its own origin. A sends 1,700 and has three shipments, so 5,100. B sends 1,100 and has two, so 2,200. C adds 1,300 and D 1,700. No dot reaches the cost, and the request says plainly what it adds.
+reading: dotted-total
+--- ask
+select sum(sum(cost from Shipment where origin = s.origin)) as total from Shipment as s
+--- answer
+{"total": "int"}
+[10300]
+--- sql
+select sum((select sum(x.cost) from shipment x where x.origin = s.origin)) as total from shipment s
+
 === Adding up different prices is refused
 why: Shipments 1 and 2 both cost 500, and one would vanish.
 --- ask
@@ -306,6 +337,7 @@ select avg(distinct cost) from Shipment
 
 === Counting
 why: 7 rows, 1 known weight, 4 different origins and 6 different costs, because 500 is there twice.
+reading: count-reference
 --- ask
 select count(*) as n, count(weight) as w, count(distinct origin) as places, count(distinct cost) as costs, count(distinct weight) as weights from Shipment
 --- answer

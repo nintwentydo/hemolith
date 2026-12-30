@@ -119,9 +119,22 @@ select Shipment.number from Shipment
 
 === An alias can't take a field's name
 why: "cost" would mean two things.
+reading: alias-names
 --- ask
 select number from Shipment as cost
 --- refuse duplicate_name
+
+=== An alias can't be used again further in
+why: Inside, w would mean two rows.
+reading: alias-names
+--- ask
+select name from Warehouse as w where exists(departures as w where cost = 0)
+--- refuse duplicate_name
+--- ask
+select name from Warehouse as w where exists(departures as s where s.cost = 0 and s.origin = w)
+--- answer
+{"name": "text"}
+["B"]
 
 === Two headings with one name
 why: Both would be called name. The design says to refuse and suggest an alias.

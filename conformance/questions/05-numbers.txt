@@ -454,6 +454,7 @@ select f / 0 as x from Reading
 
 === A float that gets too big
 why: 1e308 x 10 is past the largest float, and Hemolith has no infinity.
+reading: float-finite
 --- schema
 create table Reading (f float)
 --- rows
@@ -468,6 +469,7 @@ select f + f as x from Reading
 
 === A float is never minus zero
 why: Computers keep two zeros, and 0 x -1.5 gives the negative one. The two are equal, so showing them differently would be odd.
+reading: float-finite
 --- schema
 create table Reading (n int, f float)
 --- rows

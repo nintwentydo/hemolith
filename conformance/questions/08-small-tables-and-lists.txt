@@ -47,6 +47,15 @@ select list(number from departures order by number limit 0) as none from Warehou
 {"none": "list(int)"}
 [[]]
 
+=== A list with no repeats holds one missing value
+why: Shipments 1 and 3 leave A with no weight, and shipment 2 weighs 2. Missing values count as the same, and come last.
+reading: list-distinct, missing-group
+--- ask
+select list(distinct weight from departures order by weight) as weights from Warehouse where name = 'A'
+--- answer
+{"weights": "list(int)"}
+[[2, null]]
+
 === A missing value in a list stays there
 why: Shipments 1 and 3 have no weight and 2 weighs 2. In a list sorted by weight, missing comes last.
 --- ask

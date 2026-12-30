@@ -357,6 +357,32 @@ select hops from cheapest(Leg, some)
 select hops from cheapest(Leg, nothing)
 --- refuse unknown_field
 
+=== Other ways to keep a cost at zero or more
+why: For a whole number, more than -1 is the same as zero or more. More than -2 lets -1 in. Q is reached for 3 by all of them.
+reading: cost-rule
+--- schema
+create table Place (name text unique);
+create table Leg (a references Place, b references Place, x int check (x > -1), y int check (0 <= y), z int check (z > -2), from a to b)
+--- rows
+table Place name
+p ["P"]
+q ["Q"]
+table Leg a b x y z
+l ["@p", "@q", 3, 3, 3]
+--- ask
+select sum(x from edges) as total from cheapest(Leg, x)
+--- answer
+{"total": "int"}
+[3]
+--- ask
+select sum(y from edges) as total from cheapest(Leg, y)
+--- answer
+{"total": "int"}
+[3]
+--- ask
+select sum(z from edges) as total from cheapest(Leg, z)
+--- refuse bad_cost
+
 === A dear route that doesn't fit changes nothing
 why: P to Q to R would cost twice the largest int, but P to R costs 1. Every other pair has one link and one route.
 reading: cost-overflow

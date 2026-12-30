@@ -78,7 +78,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 | `count-reference` | `count(customer)` is refused. Say `count(distinct customer)` or `count(*)`. |
 | `count-table` | `count(orders where …)` counts a small table. So does `count(* from orders where …)`. `count(distinct friends)` counts each row once. `count(* where …)` is `syntax`. |
 | `missing-group` | Rows with a missing key make one group. `distinct` treats missing values as the same. |
-| `group-expression` | You can group by an expression, then select that same expression. |
+| `group-expression` | You can group by an expression, then select that same expression, or a longer one that starts with it. It has to have the same parts in the same order. Spacing and the names of inner aliases don't matter. |
 | `having-needs-group` | `having` needs a group or a total. |
 | `having-first` | Groups that `having` drops never have their columns worked out. |
 | `errors-before-limit` | A row that `limit` would cut can still fail the request, because columns are worked out first. |
@@ -93,7 +93,7 @@ The language design leaves some things open. Hemolith can't, because two impleme
 
 | Name | What the reference does |
 | --- | --- |
-| `cost-rule` | `cheapest` needs a required `int` field with a check that keeps it at zero or more, such as `check (cost >= 0)`. That can be seen before reading any rows. |
+| `cost-rule` | `cheapest` needs a required `int` field with a check that keeps it at zero or more, such as `check (cost >= 0)`, `check (0 <= cost)` or `check (cost > -1)`. That can be seen before reading any rows. |
 | `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair. A program that never looks at the pair can answer, and no question tests that. |
 | `steps-from-one` | `paths(Shipment, 0)` is refused. |
 | `two-way-loop` | A two-way link from a row to itself is one step, not two. |

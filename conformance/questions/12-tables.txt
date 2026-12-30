@@ -90,6 +90,7 @@ select n from Log where made < now()
 
 === A unique pair
 why: One like per person per post. (1, 1) is taken, but (1, 2) and (2, 1) are different pairs.
+reading: table-rules
 --- schema
 create table Like (person int, post int, unique (person, post))
 --- rows
@@ -280,6 +281,49 @@ select name, list(name from team order by name) as team from Person order by nam
 ["Bob", ["Dee"]]
 ["Cat", []]
 ["Dee", []]
+
+=== Two new tables can point at each other
+why: Whichever comes first has to name a table that isn't there yet.
+reading: later-tables
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table Team (name text, leader references Player optional);
+create table Player (name text, team references Team inverse players);
+insert into Team set name = 'Reds';
+insert into Player set name = 'Ann', team = one(Team);
+update one Team set leader = one(Player) where true;
+select leader.name as leader, count(players) as players from Team
+--- answer
+{"leader": "text", "players": "int"}
+["Ann", 1]
+--- changed 3
+--- after
++ table Team
++ table Player
++ Team t {"name": "Reds", "leader": "@a"}
++ Player a {"name": "Ann", "team": "@t"}
+
+=== A starting value can be negative, with or without a space
+why: - 5 is the same number as -5 everywhere else.
+reading: smallest-int, default-words
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table T (n int, a int default - 5, b decimal(2) default - 1.50, c int default -7);
+insert into T set n = 1;
+select a, b, c from T
+--- answer
+{"a": "int", "b": "decimal(2)", "c": "int"}
+[-5, "-1.50", -7]
+--- changed 1
+--- after
++ table T
++ T {"n": 1, "a": -5, "b": "-1.50", "c": -7}
 
 === Ends that can't make a link
 why: The design wants two different, required references.

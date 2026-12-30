@@ -83,6 +83,18 @@ select count(id) as n, count(distinct id) as different from Warehouse
 --- after
 + Warehouse {"name": "F"}
 
+=== A missing ID is refused, not replaced
+why: Leaving id out makes a new one. Sending a parameter that's empty by mistake shouldn't.
+reading: own-id
+--- ask
+insert into Warehouse set id = $id, name = 'F'
+--- params
+{"id": null}
+--- refuse needs_value
+--- ask
+insert into Warehouse set id = null, name = 'F'
+--- refuse needs_value
+
 === IDs that won't do
 why: The first is taken, the second is a random ID (version 4), and the third isn't an ID.
 reading: own-id
@@ -254,4 +266,69 @@ update Comment set on_what = one(Comment where n = 1) where true
 --- refuse type_mismatch
 --- ask
 select n from Comment as c where on_what = c
+--- refuse type_mismatch
+
+=== Delete rules on a reference to several tables
+why: Deleting post p1 takes comment 1, and clears the pin on row 1. Deleting photo h1 takes comment 2, and clears the pin on row 2. Post p2 has the third of each, which stays.
+reading: several-tables, count-changed
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo on delete cascade);
+create table Pin (n int, what references Post | Photo optional on delete set null)
+--- rows
+table Post title
+p1 ["first"]
+p2 ["second"]
+table Photo title
+h1 ["photo"]
+table Comment n on_what
+c1 [1, "@p1"]
+c2 [2, "@h1"]
+c3 [3, "@p2"]
+table Pin n what
+k1 [1, "@p1"]
+k2 [2, "@h1"]
+k3 [3, "@p2"]
+--- ask
+delete one from Post where title = 'first'
+--- changed 1
+--- after
+- p1
+- c1
+~ k1 {"what": null}
+--- ask
+delete one from Photo where title = 'photo'
+--- changed 1
+--- after
+- h1
+- c2
+~ k2 {"what": null}
+
+=== Set a reference to several tables from an ID
+why: An ID from a table the reference allows is fine. A comment isn't a post or a photo.
+reading: several-tables, set-by-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Comment n on_what
+c1 [1, null]
+--- ask
+update Comment set on_what = one(Post).id where true
+--- changed 1
+--- after
+~ c1 {"on_what": "@p1"}
+--- ask
+update Comment set on_what = one(Photo).id where true
+--- changed 1
+--- after
+~ c1 {"on_what": "@h1"}
+--- ask
+update Comment set on_what = one(Comment).id where true
 --- refuse type_mismatch
