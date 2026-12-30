@@ -1,0 +1,115 @@
+/// Reading through the cache with `hemolith.pages.read`, from a disk that goes wrong and then gets better.
+namespace hemolith.cache
+
+priv const DISK_PAGES: u32 = 12
+
+/// Reads a page through a handle, and checks every word of it.
+priv fn fetch<S: Steps + std.Shareable>(r: Reader<S>, a: hemolith.pages.PageRef) -> Seen needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    let seen = Seen.Nothing
+    hemolith.pages.read(r, a) { p => seen = check(p, a.page, 1) }?
+    seen
+}
+
+test "a failed read is an error that names the page, and leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        let image: Vec<u8> = []
+        let sums: Vec<u32> = []
+        for p in 0u32..DISK_PAGES {
+            let bytes = page_bytes(p, 1)
+            sums.push(hemolith.pages.checksum(bytes))
+            image.append_move(move bytes)
+        }
+        std.sys.Fs.write("/data", image)?
+        let good = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move good)
+        // A file that's only open for writing can't be read, which stands in for a disk that's failing.
+        let failing = std.sys.Fs.open("/other", .Truncate)?
+        defer std.sys.Fs.close_quiet(move failing)
+
+        // The disk fails on the first read, then on one in the middle, then on every read, then on none.
+        for (from, to) in [(0u32, 1u32), (5, 6), (0, DISK_PAGES), (0, 0)] {
+            for announces in [true, false] {
+                let c = Cache.with_steps(Jitter { broken: .None, announces, salt: std.sync.Atomic.new<u64>(1) }, small(16, 1))?
+                defer Cache.close(move c)
+                let seat = c.open_seat()?
+                defer Seat.close(move seat)
+                for p in 0u32..DISK_PAGES {
+                    let bad = p >= from && p < to
+                    let got = try fetch(if bad { seat.reader(failing) } else { seat.reader(good) }, at(p, sums[p.to_u64()]))
+                    if bad {
+                        assert got is .Err(.Disk { page, .. }) && page == p
+                    } else {
+                        assert got == .Ok(Seen.Whole { version: 1 })
+                    }
+                }
+                assert c.stats().pages == (DISK_PAGES - (to - from)).to_u64()
+                assert audit(c) == ""
+                // The disk is well again. Every page loads, through the same seat, and is kept.
+                for _ in 0u64..2 { for p in 0u32..DISK_PAGES { assert fetch(seat.reader(good), at(p, sums[p.to_u64()]))? == .Whole { version: 1 } } }
+                let s = c.stats()
+                assert s.pages == DISK_PAGES.to_u64() && s.kept == DISK_PAGES.to_u64()
+                assert s.misses == (DISK_PAGES + to - from).to_u64()
+                assert audit(c) == ""
+            }
+        }
+    }
+}
+
+test "a damaged page is never kept, and loads once it's mended" {
+    provide { std.sys.MemFs } {
+        let bytes = page_bytes(0, 1)
+        let sum = hemolith.pages.checksum(bytes)
+        let hurt = bytes.clone()
+        hurt[4000] = hurt[4000] ^ 1
+        std.sys.Fs.write("/data", hurt)?
+        let file = std.sys.Fs.open("/data", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(4, 1))?
+        defer Cache.close(move c)
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        let r = seat.reader(file)
+        for _ in 0u64..3 { assert (try fetch(r, at(0, sum))) == .Err(hemolith.pages.Error.Damaged { page: 0, what: .Checksum }) }
+        assert (try fetch(r, at(1, sum))) == .Err(hemolith.pages.Error.Damaged { page: 1, what: .Missing })
+        // The page number and checksum that an empty frame holds.
+        assert (try fetch(r, at(NO_PAGE, std.u32.MAX))) == .Err(hemolith.pages.Error.Damaged { page: NO_PAGE, what: .Missing })
+        assert c.stats().pages == 0
+        let _ = std.sys.Fs.write_at(file, 0, bytes)?
+        for _ in 0u64..3 { assert fetch(r, at(0, sum))? == .Whole { version: 1 } }
+        assert c.stats().hits == 2
+    }
+}
+
+test "after a failed read, a seat won't keep a page that changed since, and a new seat will" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(8, 2))?
+        defer Cache.close(move c)
+        let page = page_words(3, 1)?
+        let first = c.open_seat()?
+        defer Seat.close(move first)
+        let r = first.reader(file)
+        // This read never comes back to say it failed.
+        assert !r.look(at(9, 1)) { _ => {} }
+        c.forget(3)
+        assert !r.look(at(3, 1)) { _ => {} }
+        r.keep(at(3, 1), page.as_view())
+        assert c.stats().kept == 0
+        // A page that hasn't changed is still kept.
+        assert !r.look(at(4, 1)) { _ => {} }
+        r.keep(at(4, 1), page.as_view())
+        assert c.stats().kept == 1
+        let second = c.open_seat()?
+        defer Seat.close(move second)
+        let r2 = second.reader(file)
+        assert !r2.look(at(3, 1)) { _ => {} }
+        r2.keep(at(3, 1), page.as_view())
+        assert c.stats().kept == 2
+        // Nobody missed this one, so it isn't taken on trust.
+        r2.keep(at(5, 1), page.as_view())
+        assert c.stats().kept == 2
+        assert audit(c) == ""
+    }
+}

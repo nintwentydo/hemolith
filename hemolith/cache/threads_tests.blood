@@ -1,0 +1,278 @@
+/// Many real threads on a tiny cache, with random delays at every step.
+///
+/// The writer works in one of two ways. **By the rule**, it uses a page number again only once every reader has moved on,
+/// as the store promises to. **Too soon**, it doesn't wait, so a read can fail, but one that works must still give a
+/// whole page that's no older than the newest `put` that had finished when the read began.
+///
+/// Run with `--release`. The unoptimised build does the same checks with far fewer looks.
+namespace hemolith.cache
+
+priv const PEOPLE: u64 = 10
+priv const SHELVES: u64 = 40
+
+/// Holds a thread up now and then, wherever it's most likely to hurt.
+struct Jitter { broken: Rule, announces: bool, salt: std.sync.Atomic<u64> }
+
+impl Steps for Jitter {
+    @inline
+    fn at(s: Self, _step: Step) {
+        // Only a source of noise, so losing count doesn't matter.
+        let n = s.salt.load(.Relaxed).wrapping_add(1)
+        s.salt.store(n, .Relaxed)
+        let r = mix(n)
+        if r % 16 == 0 { for _ in 0u64..r / 16 % 400 { let _ = 0u8.black_box() } }
+    }
+    fn skips(s: Self, rule: Rule) -> bool { s.broken == rule }
+    fn announces(s: Self) -> bool { s.announces }
+}
+
+/// A store in miniature. The file holds the version of each page rather than its bytes, so that a write to it is never
+/// seen half done.
+struct Store {
+    twins: bool,
+    by_the_rule: bool,
+    /// Where each of `PEOPLE` lives now: a page number, and its version times 256. By the rule, this is how readers find
+    /// a page. Otherwise each lives at its own page for ever.
+    home: Vec<std.sync.Atomic<u64>>,
+    /// The version each is about to get, set before `put` begins.
+    coming: Vec<std.sync.Atomic<u64>>,
+    file: Vec<std.sync.Atomic<u64>>,
+    /// Goes up with every change, and what each reader started from plus 1, or 0.
+    epoch: std.sync.Atomic<u64>,
+    pins: Vec<std.sync.Atomic<u64>>,
+    stop: std.sync.Atomic<bool>,
+    looks: std.sync.Atomic<u64>,
+    failed: std.sync.Atomic<u64>,
+    writes: std.sync.Atomic<u64>,
+    faults: Vec<std.sync.Atomic<u64>>,
+}
+
+priv fn zeros(n: u64) -> Vec<std.sync.Atomic<u64>> { [std.sync.Atomic.new<u64>(0) for _ in 0u64..n] }
+
+priv fn Store.new(twins: bool, by_the_rule: bool, readers: u64) -> Store {
+    Store {
+        twins, by_the_rule, home: zeros(PEOPLE), coming: zeros(PEOPLE), file: zeros(SHELVES), epoch: std.sync.Atomic.new<u64>(0), pins: zeros(readers),
+        stop: std.sync.Atomic.new<bool>(false), looks: std.sync.Atomic.new<u64>(0), failed: std.sync.Atomic.new<u64>(0),
+        writes: std.sync.Atomic.new<u64>(0), faults: zeros(FAULTS),
+    }
+}
+
+fn Store.fault(s: Store, f: Fault) { let _ = s.faults[f.number()].fetch_add(1, .Relaxed) }
+
+fn Store.ref_of(s: Store, page: u64, version: u64) -> hemolith.pages.PageRef {
+    hemolith.pages.PageRef { page: page.to_u32(), sum: if s.twins { 5 } else { version.to_u32() } }
+}
+
+priv fn write_page(words: [std.sync.Atomic<u64>], page: u64, version: u64) {
+    for i in 0u64..hemolith.pages.WORDS { words[i].store(word_of(page.to_u32(), version, i), .Relaxed) }
+}
+
+/// Reads one page the way `hemolith.pages.read` does. Returns whether it worked.
+fn Store.read<S: Steps + std.Shareable>(s: Store, r: Reader<S>, who: u64, own: [std.sync.Atomic<u64>], inside: () -> () from {}) -> bool {
+    let home = s.home[who].load(.SeqCst)
+    let page = home % 256
+    let floor = home / 256
+    let at = s.ref_of(page, floor)
+    let seen = Seen.Nothing
+    let found = r.look(at) { p => inside(); seen = check(p, at.page, 1) }
+    if !found {
+        let version = s.file[page].load(.SeqCst)
+        if version == 0 || s.ref_of(page, version) != at {
+            // By the rule, nobody uses a page number again while we could still ask for it. So the page is lost. Too soon,
+            // it's only lost if nobody had begun to replace it.
+            if s.by_the_rule || s.coming[who].load(.SeqCst) <= floor { s.fault(.Lost) }
+            return false
+        }
+        write_page(own, page, version)
+        let .Some(view) = hemolith.pages.PageView.over(own) else { return false }
+        seen = .Whole { version }
+        r.keep(at, view)
+    }
+    match seen {
+        .Whole { version } => {
+            if version < floor { s.fault(.Old) }
+            if version != floor && (s.by_the_rule || !s.twins) { s.fault(.Other) }
+        },
+        .Mixed | .Nothing => s.fault(.Mixed),
+    }
+    true
+}
+
+/// Reads until the writer has finished. `seat` may be shared with another thread, and is only replaced if it isn't.
+fn Store.reader<S: Steps + std.Shareable>(s: Store, c: Cache<S>, me: u64, file: view std.os.Fd) fails { Error } {
+    let own = zeros(hemolith.pages.WORDS)
+    let inner = zeros(hemolith.pages.WORDS)
+    let looks: u64 = 0
+    let failed: u64 = 0
+    let n = mix(me + 1)
+    while !s.stop.load(.Relaxed) {
+        let seat = c.open_seat()?
+        let r = seat.reader(file)
+        // A read that failed leaves its seat a little less useful, so the store should open another.
+        let works = true
+        while works && !s.stop.load(.Relaxed) {
+            while true {
+                let e = s.epoch.load(.SeqCst)
+                s.pins[me].store(e + 1, .SeqCst)
+                if s.epoch.load(.SeqCst) == e { break }
+            }
+            n = mix(n)
+            // Half of the looks go to one page, the way every search starts at the root.
+            let who = if n % 2 == 0 { 0 } else { n / 2 % PEOPLE }
+            let other = n / 64 % PEOPLE
+            works = if n / 2048 % 8 == 0 { s.read(r, who, own.view_of()) { let _ = s.read(r, other, inner.view_of()) {} } }
+                else { s.read(r, who, own.view_of()) {} }
+            looks += 1
+            s.pins[me].store(0, .SeqCst)
+        }
+        if !works { failed += 1 }
+        Seat.close(move seat)
+    }
+    let _ = s.looks.fetch_add(looks, .Relaxed)
+    let _ = s.failed.fetch_add(failed, .Relaxed)
+}
+
+/// Replaces pages for `ms` milliseconds.
+fn Store.writer<S: Steps + std.Shareable>(s: Store, c: Cache<S>, ms: u64) {
+    let own = zeros(hemolith.pages.WORDS)
+    let .Some(view) = hemolith.pages.PageView.over(own.view_of()) else { return }
+    let free: std.VecDeque<u64> = std.VecDeque.new<u64>()
+    let leaving: std.VecDeque<(u64, u64)> = std.VecDeque.new<(u64, u64)>()
+    let unsaved: std.VecDeque<(Ticket, u64, u64)> = std.VecDeque.new<(Ticket, u64, u64)>()
+    for p in PEOPLE..SHELVES { free.push_back(p) }
+    let until = std.perf.now_ns() + ms * 1_000_000
+    let n: u64 = 77
+    let version: u64 = 1
+    while std.perf.now_ns() < until {
+        n = mix(n)
+        let who = n % PEOPLE
+        let home = s.home[who].load(.SeqCst)
+        let page = home % 256
+        if s.by_the_rule {
+            // A page number is free once every reader has moved past the change that replaced it.
+            let oldest = std.u64.MAX
+            for i in 0u64..s.pins.len() { let at = s.pins[i].load(.SeqCst); if at > 0 { oldest = std.num.min(oldest, at - 1) } }
+            while leaving.len() > 0 {
+                let (by, left) = leaving.pop_front() ?? (0u64, 0u64)
+                if by > oldest { leaving.push_front((by, left)); break }
+                if n / 128 % 2 == 0 { c.forget(left.to_u32()) }
+                free.push_back(left)
+            }
+            page = free.pop_front() ?? SHELVES
+        }
+        let wants = page < SHELVES
+        if wants {
+            version += 1
+            write_page(own.view_of(), page, version)
+            s.coming[who].store(version, .SeqCst)
+            match try c.put(s.ref_of(page, version), view) {
+                .Ok(ticket) => {
+                    s.home[who].store(version * 256 + page, .SeqCst)
+                    unsaved.push_back((ticket, page, version))
+                    let _ = s.writes.fetch_add(1, .Relaxed)
+                    if s.by_the_rule {
+                        // A reader that starts from the new epoch can't have seen the old home.
+                        let epoch = s.epoch.fetch_add(1, .SeqCst) + 1
+                        leaving.push_back((epoch, home % 256))
+                    }
+                },
+                .Err(_) => {
+                    s.coming[who].store(home / 256, .SeqCst)
+                    if s.by_the_rule { free.push_front(page) }
+                },
+            }
+        }
+        // Save the oldest pages now and then, and always when there's no more room.
+        while unsaved.len() > 0 && (n / 256 % 3 == 0 || c.stats().unwritten >= c.stats().frames / 2) {
+            let .Some((ticket, page, version)) = unsaved.pop_front() else { break }
+            // Pages saved out of order would put an old version back in the file, so a page that was replaced is skipped.
+            if s.file[page].load(.SeqCst) < version { s.file[page].store(version, .SeqCst) }
+            let _ = c.written(ticket)
+            n = mix(n)
+        }
+    }
+    s.stop.store(true, .SeqCst)
+}
+
+/// Runs readers and a writer together. Returns how many reads were wrong, and how many there were.
+priv fn crowd(frames: u64, readers: u64, broken: Rule, announces: bool, twins: bool, by_the_rule: bool, ms: u64) -> (u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    std.sys.Fs.write("/data", Vec.new<u8>())?
+    let file = std.sys.Fs.open("/data", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let s = Store.new(twins, by_the_rule, readers)
+    for i in 0u64..PEOPLE { s.home[i].store(256 + i, .Relaxed); s.file[i].store(1, .Relaxed) }
+    let c = Cache.with_steps(Jitter { broken, announces, salt: std.sync.Atomic.new<u64>(1) }, small(frames, readers))?
+    defer Cache.close(move c)
+    let ids = [i for i in 0u64..readers + 1]
+    std.tasks.par_for(ids.view_of()) { me =>
+        if me == readers { s.writer(c, ms) } else { try { s.reader(c, me, file)? } catch { e => { s.fault(.Stuck); let _ = try std.sys.Stdio.write_out("stopped: $e\n") } } }
+    }
+    let wrong = audit(c)
+    if wrong != "" { s.fault(.Lists) }
+    let bad: u64 = 0
+    for i in 0u64..FAULTS { bad += s.faults[i].load(.Relaxed) }
+    let looks = s.looks.load(.Relaxed)
+    let st = c.stats()
+    std.sys.Stdio.write_out("$broken, ${way(announces)}, $frames frames, $readers readers, ${if by_the_rule { "by the rule" } else { "too soon" }}, ${if twins { "same" } else { "real" }} checksums: $looks reads, ${s.failed.load(.Relaxed)} failed, ${s.writes.load(.Relaxed)} writes, ${st.dropped} dropped, ${st.twice} read twice, wrong ${[s.faults[i].load(.Relaxed) for i in 0u64..FAULTS]} $wrong\n")?
+    (bad, looks)
+}
+
+test "real threads never see a wrong page: 2 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    for announces in [true, false] { for twins in [true, false] { for by_the_rule in [true, false] {
+        let (bad, looks) = crowd(2, 7, .None, announces, twins, by_the_rule, 400)?
+        assert bad == 0 && looks > 100
+    } } }
+} }
+
+test "real threads never see a wrong page: 3 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    for announces in [true, false] { for twins in [true, false] { for by_the_rule in [true, false] {
+        let (bad, looks) = crowd(3, 7, .None, announces, twins, by_the_rule, 400)?
+        assert bad == 0 && looks > 100
+    } } }
+} }
+
+test "real threads never see a wrong page: 5 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    for announces in [true, false] { for twins in [true, false] { for by_the_rule in [true, false] {
+        let (bad, looks) = crowd(5, 7, .None, announces, twins, by_the_rule, 400)?
+        assert bad == 0 && looks > 100
+    } } }
+} }
+
+test "real threads never see a wrong page: 8 frames" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    for announces in [true, false] { for twins in [true, false] { for by_the_rule in [true, false] {
+        let (bad, looks) = crowd(8, 7, .None, announces, twins, by_the_rule, 400)?
+        assert bad == 0 && looks > 100
+    } } }
+} }
+
+/// Plants a mistake and runs it for up to `tries` rounds of half a second, until somebody notices.
+///
+/// `ConfirmNo` isn't here. It needs a chain to change under a reader at just the wrong moment, and 1.5 million reads never
+/// did it. `orders_tests.blood` finds it every time.
+priv fn noticed(broken: Rule, frames: u64, readers: u64, announces: bool, by_the_rule: bool, tries: u64) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    for _ in 0u64..tries {
+        let (bad, _) = crowd(frames, readers, broken, announces, true, by_the_rule, 500)?
+        if bad > 0 { return true }
+    }
+    false
+}
+
+test "real threads notice a planted mistake: CheckAfterLook" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.CheckAfterLook, 3, 7, false, true, 6)? } }
+
+test "real threads notice a planted mistake: CheckAfterAnnounce" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.CheckAfterAnnounce, 3, 7, true, true, 6)? } }
+
+test "real threads notice a planted mistake: AnnounceInOrder" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.AnnounceInOrder, 2, 7, true, true, 6)? } }
+
+test "real threads notice a planted mistake: AnnounceApart" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.AnnounceApart, 4, 7, true, true, 6)? } }
+
+test "real threads notice a planted mistake: ReadSeats" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.ReadSeats, 3, 7, true, true, 6)? } }
+
+test "real threads notice a planted mistake: TakeOutFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.TakeOutFirst, 3, 7, true, true, 6)? } }
+
+test "real threads notice a planted mistake: FillFirst" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.FillFirst, 3, 7, true, true, 6)? } }
+
+test "real threads notice a planted mistake: RefuseLateKeep" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.RefuseLateKeep, 3, 7, true, false, 6)? } }
+
+test "real threads notice a planted mistake: OneCopy" { provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.SystemStdio } { assert noticed(.OneCopy, 4, 7, true, false, 6)? } }

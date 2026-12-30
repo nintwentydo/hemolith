@@ -220,6 +220,8 @@ fn Cache.fill<S: Steps + std.Shareable>(c: Cache<S>, f: u32, holds: u64, page: h
 /// Lets everybody find a frame that has been filled. Needs the mutex.
 fn Cache.publish<S: Steps + std.Shareable>(c: Cache<S>, f: u32, holds: u64) {
     let head = c.frames.head(f)
+    // Only true for the mistake planted in `fill`.
+    if c.steps.skips(.FillFirst) && head.holds(.Relaxed) == holds { return }
     let _ = head.clear_used()
     if c.steps.announces() {
         // Pairs with the `SeqCst` load in `Cache.enter`: whoever sees this page number sees all of the words.
@@ -235,5 +237,8 @@ fn Cache.publish<S: Steps + std.Shareable>(c: Cache<S>, f: u32, holds: u64) {
 /// Leaves a frame that was filled for nothing empty. Needs the mutex.
 fn Cache.abandon<S: Steps + std.Shareable>(c: Cache<S>, f: u32) {
     let head = c.frames.head(f)
-    if !c.steps.announces() { head.set_version(head.version(.Relaxed).wrapping_add(1), .Release) }
+    if c.steps.skips(.FillFirst) {
+        c.frames.unlink(f, page_of(head.holds(.Relaxed)))
+        head.hold(EMPTY, .SeqCst)
+    } else if !c.steps.announces() { head.set_version(head.version(.Relaxed).wrapping_add(1), .Release) }
 }

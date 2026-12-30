@@ -1,0 +1,122 @@
+/// The corners: too many looks at once, no room, no seats, and pages full of nonsense.
+namespace hemolith.cache
+
+/// Looks at page 1, then inside that at page 2, and so on down to `depth`. Returns how many looks saw the right page.
+priv fn dive<S: Steps + std.Shareable>(r: Reader<S>, page: u32, depth: u32) -> u64 {
+    let below: u64 = 0
+    let seen = Seen.Nothing
+    let found = r.look(at(page, 1)) { p =>
+        below = if page < depth { dive(r, page + 1, depth) } else { 0 }
+        seen = check(p, page, 1)
+    }
+    if found && seen == (Seen.Whole { version: 1 }) { below + 1 } else { below }
+}
+
+test "more looks at once than a seat has words still find every page, saved or not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for announces in [true, false] {
+            let c = Cache.with_steps(Jitter { broken: .None, announces, salt: std.sync.Atomic.new<u64>(1) }, small(32, 1))?
+            defer Cache.close(move c)
+            let seat = c.open_seat()?
+            defer Seat.close(move seat)
+            let r = seat.reader(file)
+            for p in 1u32..21 { let _ = c.put(at(p, 1), page_words(p, 1)?.as_view())? }
+            assert dive(r, 1, 20) == 20
+            assert audit(c) == ""
+            assert c.stats().hits == 20 && c.stats().misses == 0
+        }
+    }
+}
+
+test "unwritten pages can't take every frame, and putting one again always works" {
+    provide { std.sys.MemFs } {
+        for frames in [2u64, 3, 4, 5, 8, 100] {
+            let c = Cache.new(small(frames, 1))?
+            defer Cache.close(move c)
+            let page = page_words(1, 1)?
+            let tickets: Vec<Ticket> = []
+            let full = false
+            for p in 1u32..200 {
+                match try c.put(at(p, 1), page.as_view()) { .Ok(t) => tickets.push(t), .Err(e) => { assert e == .Full; full = true; break } }
+            }
+            assert full && tickets.len() == frames - std.num.max(frames / 4, 1)
+            tickets[0] = c.put(at(1, 2), page.as_view())?
+            assert (try c.put(at(1000, 1), page.as_view())) == .Err(Error.Full)
+            assert audit(c) == ""
+            assert c.written(tickets[0])
+            let _ = c.put(at(1000, 1), page.as_view())?
+            c.forget(1000)
+            let _ = c.put(at(1001, 1), page.as_view())?
+            assert audit(c) == ""
+        }
+    }
+}
+
+test "seats run out with an error, and come back" {
+    let c = Cache.new(small(4, 2))?
+    defer Cache.close(move c)
+    let page = page_words(1, 1)?
+    assert (try c.put(at(NO_PAGE, 1), page.as_view())) == .Err(Error.NoSuchPage { page: NO_PAGE })
+    c.forget(NO_PAGE)
+    let one = c.open_seat()?
+    defer Seat.close(move one)
+    for _ in 0u64..3 {
+        let two = c.open_seat()?
+        let three = try c.open_seat()
+        match move three { .Ok(s) => { Seat.close(move s); assert false }, .Err(e) => assert e == .NoSeats }
+        Seat.close(move two)
+    }
+}
+
+/// Follows whatever numbers a page holds, the way code that trusts nothing would.
+priv fn wander(p: hemolith.pages.PageView, start: u64, mut out: Vec<u8>) -> u64 {
+    let at = start
+    let sum: u64 = 0
+    // What the last walk left behind would change this one's answer.
+    out.clear()
+    for _ in 0u64..50 {
+        let n = p.u64(at) ?? at.wrapping_add(1)
+        sum = sum ^ n ^ (p.u8(n) ?? 0).to_u64() ^ (p.u16(n) ?? 0).to_u64() ^ (p.u32(n % 9000) ?? 0).to_u64() ^ (p.u64_be(n % 9000) ?? 0) ^ (p.word(n) ?? 0)
+        if p.cmp(n % 9000, n >> 32, out) is .Some(.Less) { sum = sum.wrapping_add(1) }
+        out.clear()
+        if p.copy_out(n % 9000, n >> 50, mut out) { sum = sum ^ out.len() }
+        at = if n % 3 == 0 { n } else { n % hemolith.pages.PAGE }
+        sum = sum % 1_000_000_007
+    }
+    sum
+}
+
+test "any 8 KB at all can be put, looked at and followed without a trap" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(4, 1))?
+        defer Cache.close(move c)
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        let r = seat.reader(file)
+        let kind = t.pick(4)
+        let bytes = Vec.with_capacity<u8>(hemolith.pages.PAGE)
+        let salt = t.draw<u64>()
+        for i in 0u64..hemolith.pages.WORDS {
+            let w = match kind { 0 => std.u64.MAX, 1 => mix(salt.wrapping_add(i % 1000)), 2 => mix(salt ^ i) % 9000, _ => mix(salt ^ i) >> 32 }
+            bytes.push_u64_le(w)
+        }
+        let words = hemolith.pages.PageWords.from_bytes(bytes).get()?
+        let a = at(t.draw<u32>(), t.draw<u32>())
+        if a.page == NO_PAGE { return }
+        let _ = c.put(a, words.as_view())?
+        let out: Vec<u8> = []
+        let one: u64 = 0
+        let two: u64 = 0
+        for start in [0u64, 8191, std.u64.MAX, salt] {
+            let _ = r.look(a) { p => one = wander(p, start, mut out) }
+            two = wander(words.as_view(), start, mut out)
+            assert one == two
+        }
+    }
+}
