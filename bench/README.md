@@ -133,7 +133,8 @@ in the other two sizes to test anything, so `all` checks tiny first, and the ora
 - **Timed out** requests are failures and are always shown.
 - **Client was the limit** means the client used over 80% of its cores, so the database could have gone faster.
 - **Void** means don't use the number.
-- **Still speeding up** means the database hadn't finished warming up, so its real speed is higher.
+- **Still speeding up** means requests were still getting cheaper when timing began, so the real speed is probably higher. For writes, it can also
+  mean the disk got faster or slower.
 - **Other programs took** some of the timing cores means the number may be too low.
 - **One flush** is how long the disk took to flush one small write just before that workload: the middle of 100. The disk is shared, so compare it
   before you compare two write results.

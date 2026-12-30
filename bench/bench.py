@@ -1190,7 +1190,7 @@ def verdict(m, balance):
     if m.get("clients") == 32 and settled and statistics.median(r["per_second"] for r in m["repeats"]) < settled[-1]["per_second"] / 2:
         notes.append(f"under half the {rate(settled[-1]['per_second'])} a second it had settled at")
     if still_climbing(settled):
-        notes.append("still speeding up when timing began, so it's too slow here")
+        notes.append("still speeding up when timing began, so it may be too slow here")
     elif len(settled) <= 3:  # or it didn't settle at all
         notes.append("settled too briefly to say whether it was warm")
     if m.get("stopped_early"):
