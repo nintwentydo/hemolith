@@ -84,3 +84,48 @@ test "a link to nothing is damage, unless this request could have made it" {
         }
     }
 }
+
+/// Each of these was tried on the Python reference as well.
+test "two expressions are the same if they have the same parts in the same order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a int, c boolean, d boolean, e boolean, r float); create table S (o references T, cost int);
+            insert into T set a = 1, c = true, d = false, e = true, r = 1.0; insert into S set o = one(T), cost = 5")?
+        defer MemoryStore.release(move store)
+        for (text, wanted) in [
+            // Brackets inside a run of one word change nothing.
+            ("select c and (d and e) as x from T group by c and d and e", "x | false"),
+            ("select c or (d or e) as x from T group by c or d or e", "x | true"),
+            ("select not (c and (d and e)) as x from T group by not (c and d and e)", "x | true"),
+            ("select distinct c and (d and e) as x from T order by c and d and e", "x | false"),
+            ("select c and (d or e) as x from T group by c and d or e", "not_fixed"),
+            // A longer run can start with a key, and the longest one counts.
+            ("select c and d and e as x, count(*) as n from T group by c and d, e", "x, n | false, 1"),
+            ("select c or (d or e) as x, count(*) as n from T group by c or d, e", "x, n | true, 1"),
+            ("select c and d and e as x from T group by c and d", "not_fixed"),
+            ("select e and (c and d) as x from T group by c and d, e", "not_fixed"),
+            ("select c and d or e as x from T group by c or d, e", "not_fixed"),
+            ("select c and d and e and a = 1 as x from T group by c and d, c and d and e, a", "x | false"),
+            ("select c and d and count(*) = 1 as x from T group by c and d having (c or d) is null or c and d and count(*) > 5 or count(*) = 1", "not_fixed"),
+            ("select c and d and count(*) = 1 as x from T group by c and d having c and d and count(*) > 5 or count(*) = 1", "x | false"),
+            // 1.0 and 1.00 are the same number, but they give a sum different places.
+            ("select a = 1.00 as x from T group by a = 1.0", "x | true"),
+            ("select distinct a = 1.00 as x from T order by a = 1.0", "x | true"),
+            ("select a + 1.00 as x from T group by a + 1.0", "not_fixed"),
+            ("select distinct a + 1.00 as x from T order by a + 1.0", "distinct_order"),
+            ("select a = 1 as x from T group by a = 1.0", "not_fixed"),
+            // The order of a small table's conditions counts too, even if they can be tried in any order.
+            ("select exists(S where o.a = t.a and cost = 5) as x from T as t group by exists(S where cost = 5 and o.a = t.a)", "not_fixed"),
+            ("select exists(S where o.a = t.a and cost = 5) as x from T as t group by exists(S where o.a = t.a and cost = 5)", "x | true"),
+            ("select distinct exists(S where o.a = t.a and cost = 5) as x from T as t order by exists(S where cost = 5 and o.a = t.a)", "distinct_order"),
+            // A sum goes from the left, so brackets around its start change nothing either.
+            ("select (9007199254740993 - 9007199254740992) + r as x, 1 / 4 + r as y from T", "x, y | 1.0, 1.25"),
+            ("select (1 / 3) * r as x from T", "x | 0.3333333333333333"),
+            ("select 1 / 3 + r as x from T", "inexact"),
+            ("select r - (9007199254740993 - 9007199254740992) as x from T", "x | 0.0"),
+        ] {
+            let said = both_say(store, text, Params.new())
+            if !said.starts_with("changed 0 $wanted") && !said.starts_with("$wanted ") { dbg("$text: $said") }
+            assert said == "changed 0 $wanted" || said.starts_with("$wanted ")
+        }
+    }
+}

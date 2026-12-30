@@ -113,7 +113,7 @@ priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std
         match answer? {
             // Only a definite "no" breaks a rule.
             .Bool(true) | .Missing => {},
-            .Bool(false) => fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${t.checks[i].text})."),
+            .Bool(false) => fail stop(mut r, .CheckFailed, NOWHERE, "This breaks a rule of ${t.name}, which is check (${shorten(t.checks[i].text)})."),
             _ => fail wrong_kind(mut r),
         }
     }
@@ -124,7 +124,7 @@ priv fn check_new_row(p: Plan, mut r: Runner, t: TablePlan, number: u64, id: std
 priv fn blame_rule(mut r: Runner, table: str, rule: str) {
     let .Some(why) = std.mem.replace(mut r.problem, .None) else { return }
     let message: str = match why.kind {
-        .DivideByZero | .NumberOverflow | .Underflow | .Inexact => "There's no telling whether a row suits a rule of $table, which is check ($rule). ${why.message}",
+        .DivideByZero | .NumberOverflow | .Underflow | .Inexact => "There's no telling whether a row suits a rule of $table, which is check (${shorten(rule)}). ${why.message}",
         _ => why.message.clone(),
     }
     r.problem = .Some(refusal(why.kind, .None, message))
@@ -150,7 +150,10 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         let spot = r.spots[0]
         found.numbers.push(spot.number)
         found.ids.push(spot.id)
-        if why.is_some() { continue }
+        if why.is_some() {
+            hold_other(mut r, 24)?
+            continue
+        }
         let before = mark(r)
         let made = try changed_row(p, mut r, s, spot)
         release(mut r, before)

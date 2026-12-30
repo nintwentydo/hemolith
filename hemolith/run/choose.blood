@@ -48,13 +48,14 @@ priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move
     let all_safe = true
     for ok in safe { if !ok { all_safe = false } }
     let way: Way = .All
+    let written = filters.clone()
     if c.shortcuts {
         way = choose(c, q, level, source, filters, safe, all_safe, wanted)
         filters = cheap_first(c.plan, move filters, safe)
         // Moving them only happens among the safe ones, so this list still matches.
     }
     let number = c.plan.loops.len().to_u32()
-    c.plan.loops.push(Loop { level, source, filters, safe, all_safe, way, reads_rows })
+    c.plan.loops.push(Loop { level, source, filters, written, safe, all_safe, way, reads_rows })
     number
 }
 

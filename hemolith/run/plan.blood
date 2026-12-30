@@ -134,6 +134,8 @@ priv struct Loop {
     priv source: Source,
     /// What a row has to pass, in the order it's tried.
     priv filters: Vec<u32>,
+    /// The same ones in the order they were written, which is what says whether two small tables are the same.
+    priv written: Vec<u32>,
     /// Which filters can't be refused.
     priv safe: Vec<bool>,
     priv all_safe: bool,
@@ -323,7 +325,7 @@ priv fn same(p: Plan, a: u32, b: u32) -> bool {
         (.ThroughId(m), .ThroughId(n)) => same(p, m, n),
         (.Part { level: l, part: m }, .Part { level: k, part: n }) => l == k && m == n,
         (.Negate(m), .Negate(n)) => same(p, m, n),
-        (.Math { op: o, left: l, right: r, .. }, .Math { op: q, left: m, right: s, .. }) => o == q && same(p, l, m) && same(p, r, s),
+        (.Math { op: o, left: l, right: r, places: s }, .Math { op: q, left: m, right: t, places: u }) => o == q && s == u && same(p, l, m) && same(p, r, t),
         (.Compare { op: o, left: l, right: r }, .Compare { op: q, left: m, right: s }) => o == q && same(p, l, m) && same(p, r, s),
         (.IsNull { value: m, negated: s }, .IsNull { value: n, negated: t }) => s == t && same(p, m, n),
         (.Not(m), .Not(n)) => same(p, m, n),
@@ -370,7 +372,7 @@ priv fn same_small(p: Plan, a: Small, b: Small) -> bool {
     }
     let x: view Loop = p.loops[a.body.to_u64()]
     let y: view Loop = p.loops[b.body.to_u64()]
-    x.level == y.level && same_source(p, x.source, y.source) && same_all(p, x.filters, y.filters)
+    x.level == y.level && same_source(p, x.source, y.source) && same_all(p, x.written, y.written)
 }
 
 priv fn same_source(p: Plan, a: Source, b: Source) -> bool {

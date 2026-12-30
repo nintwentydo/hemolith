@@ -27,6 +27,7 @@ priv struct MemSource {
 
 priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: MemCutoff) fails { ChangeError } {
     mem_start(mut s)?
+    mem_check_cutoff(cutoff)?
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
         let .Some(t) = mem_table_at(s, steps[i].table) else { continue }

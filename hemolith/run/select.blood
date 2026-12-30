@@ -32,6 +32,7 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
             if turn >= groups { break }
             r.group = turn
             turn += 1
+            check_time(mut r, 1)?
             if s.having is .Some(wish) {
                 match eval(p, mut r, wish)? {
                     .Bool(true) => {},
@@ -63,7 +64,7 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
         }
         if is_wanted(k, p, r, s.order, row) {
             keep_row(mut k, p, mut r, s.order, row, .Out, Mark { items: 0, bytes: 0 })?
-            if s.limit is .None && k.count > most_rows.saturating_add(s.offset) { fail too_many_rows(mut r, most_rows) }
+            if k.most > most_rows.saturating_add(s.offset) && k.count > most_rows.saturating_add(s.offset) { fail too_many_rows(mut r, most_rows) }
         }
     }
     raise(mut r, move why)?

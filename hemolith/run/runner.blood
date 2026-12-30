@@ -80,7 +80,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         unseen: r.unseen.clone(),
         states,
         counted: [],
-        followed: new_followed(),
+        followed: new_followed(limits.memory),
         short: new_held(SHORT_LIVED),
         known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
         known_values: new_held(KNOWN),
@@ -430,6 +430,8 @@ priv struct Followed {
     /// it's always checked. Empty until there are enough rows to need it.
     priv by_id: Vec<u32>,
     priv by_number: Vec<u32>,
+    /// How many bytes to keep for later rows.
+    priv most_bytes: u64,
 }
 
 priv const PLACES: u64 = 1_024
@@ -438,7 +440,8 @@ priv const FEW_FOLLOWED: u64 = 8
 priv const MOST_FOLLOWED: u64 = 4_096
 priv const MOST_FOLLOWED_BYTES: u64 = 1_048_576
 
-priv fn new_followed() -> Followed { Followed { batch: RowBatch.new(), rows: [], by_id: [], by_number: [] } }
+/// Rows are only kept to save reading them again, so they can't take up most of what a request may use.
+priv fn new_followed(memory: u64) -> Followed { Followed { batch: RowBatch.new(), rows: [], by_id: [], by_number: [], most_bytes: std.num.min(memory / 8, MOST_FOLLOWED_BYTES) } }
 
 @inline
 priv fn id_place(to: hemolith.value.RowRef) -> u64 { (to.id.lo ^ (to.id.lo >> 32)) & (PLACES - 1) }
@@ -486,7 +489,7 @@ priv fn Followed.place(mut f: Followed, i: u64) {
 /// Drops the rows after the first `len`, if there are too many to keep.
 @inline
 priv fn trim_followed(mut f: Followed, len: u64) {
-    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > MOST_FOLLOWED_BYTES {
+    if f.rows.len() > MOST_FOLLOWED || f.batch.bytes.len() > f.most_bytes {
         f.rows.truncate(len)
         cut(mut f.batch, len)
     }
@@ -498,9 +501,10 @@ priv fn empty_followed(mut f: Followed) {
 }
 
 /// The row a reference points at, as an item of `followed`.
-priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.Span) -> u32 needs { Rows } fails { Stop } {
+priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.Span) -> u32 needs { Rows, std.sys.Clock } fails { Stop } {
     if find_followed(r.followed, to) is .Some(i) { return i }
     spend(mut r, 1)?
+    check_time(mut r, 1)?
     let before = r.followed.batch.len()
     make_room(mut r.followed.batch, 1)
     Rows.find(to.table, [to.id], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
@@ -509,13 +513,16 @@ priv fn follow_row(mut r: Runner, to: hemolith.value.RowRef, at: hemolith.query.
         cut(mut r.followed.batch, before)
         fail stop(mut r, .MissingRow, at, "This reads a row that isn't there. An earlier step may have deleted it, or a later one may still have to add it.")
     }
-    note_followed(mut r.followed, to.table)
+    let item = note_followed(mut r.followed, to.table)
+    check_memory(mut r)?
+    item
 }
 
 /// The row with a number, as an item of `followed`. `.None` if there isn't one.
-priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> needs { Rows } fails { Stop } {
+priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> needs { Rows, std.sys.Clock } fails { Stop } {
     if find_numbered(r.followed, table, number) is .Some(i) { return .Some(i) }
     spend(mut r, 1)?
+    check_time(mut r, 1)?
     let before = r.followed.batch.len()
     make_room(mut r.followed.batch, 1)
     Rows.get(table, [number], mut r.followed.batch) catch { e => fail read_failed(mut r, e) }
@@ -524,7 +531,9 @@ priv fn numbered_row(mut r: Runner, table: u32, number: u64) -> Option<u32> need
         cut(mut r.followed.batch, before)
         return .None
     }
-    .Some(note_followed(mut r.followed, table))
+    let item = note_followed(mut r.followed, table)
+    check_memory(mut r)?
+    .Some(item)
 }
 
 @cold
@@ -543,6 +552,8 @@ priv fn end_step(mut r: Runner) {
     for i in 0..r.known.len() { r.known[i] = .None }
     empty_held(mut r.known_values)
     empty_held(mut r.keys)
+    empty_held(mut r.out)
+    empty_followed(mut r.followed)
 }
 
 priv fn empty_held(mut h: Held) {

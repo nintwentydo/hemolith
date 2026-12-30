@@ -226,6 +226,9 @@ priv fn give_up(has_id: bool) needs { Changes } fails { Error } {
 /// Puts a refusal on record and gives what to send. Another copy of the write may have got there first.
 priv fn refuse_write(key: WriteKey, move e: Error, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Changes } fails { Error } {
     let reply = encode(.Err(move e))
+    if reply.len() > MAX_REPLY_BYTES {
+        reply = encode(.Err(refusal(.ReplyTooLong, .None, "This write was refused, and the reasons take more than 1 MiB. Nothing was changed. Send a smaller write with a new ID to see them.")))
+    }
     let kept = Changes.keep_refusal(SavedReply { write: key, reply: reply.clone() }) catch {
         ChangeError.BadWriteId => return encode(.Err(change_error(.BadWriteId, hemolith.schema.Schema.new(), [], NOWHERE))),
         // Another copy could have worked since, so there's no telling even if this one saved nothing.

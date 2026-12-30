@@ -45,8 +45,11 @@ test "a starting value is a plain value of the field's type" {
             "create table T (j json default ' null ')",
             "alter table Person add column more json default 'null'",
             "alter table Person alter column extra set default 'null'",
+            // The same as setting an int to one.
+            "create table T (n int default 1.0)",
+            "alter table Person alter column size set default 2.0",
         ])?
-        for text in ["create table T (n int default -1)", "create table T (d date default '2026-01-01', t timestamp default now())", "alter table Person alter column day set default '2026-01-01'",
+        for text in ["create table T (n int default -1)", "create table T (n float default 9007199254740993, m float default -9223372036854775807, k float default 1.5)", "create table T (d date default '2026-01-01', t timestamp default now())", "alter table Person alter column day set default '2026-01-01'",
             "alter table Person rename column day to d, alter column d set default '2026-01-01'", "alter table Person rename to P; alter table P alter column day set default '2026-01-01'",
             "alter table Person rename column day to d, rename column at to day, alter column day set default '2026-01-01T00:00:00Z', alter column d set default '2026-01-01'"] {
             let said = code_for(text)?
@@ -238,5 +241,27 @@ test "a row from before a field was added reads as if the field had always been 
         }
         // Changing something else in an old row keeps what the field reads as.
         assert say(store, "update Road set n = n + 10 where cost = 5; select n, cost, kind from Road order by n", Params.new(), anything) == "changed 2 n, cost, kind | 3, 11, new | 11, 5, old | 12, 5, old"
+    }
+}
+
+/// A check only counts if it's still there once every command has run, under whatever name its table has.
+test "a check that a later command drops or moves is read as it ends up" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, wanted) in [
+            ("create table A (x int check (x > 0)); alter table A rename to B; create table A (y text)", "fine"),
+            ("create table A (x int check (x > 0), y int); alter table A drop check (x > 0), drop column x", "fine"),
+            ("create table A (x int check (x > 0)); alter table A drop check (x > 0), rename column x to z", "fine"),
+            ("alter table Chat add check (size > 0), drop check (size > 0), drop column size with data", "fine"),
+            ("alter table Chat add check (size > 0), rename to B; create table Chat (y text)", "fine"),
+            ("create table A (s enum('a', 'b') check (s = 'a')); alter table A drop check (s = 'a'), alter column s drop value 'a'", "fine"),
+            // Wrong ones are still pointed at, whatever the table is called by then.
+            ("create table A (x int check (y > 0)); alter table A rename to B; create table A (y text)", "unknown_field at 29..30:"),
+            ("create table A (y int check (y > 0)); create table B (x int check (y > 0))", "unknown_field at 67..68:"),
+            ("create table A (x int); alter table A add check (x > 'a')", "type_mismatch at"),
+        ] {
+            let said = code_for(text)?
+            if !said.starts_with(wanted) { dbg("$text: $said") }
+            assert said.starts_with(wanted) && !said.contains("nowhere")
+        }
     }
 }

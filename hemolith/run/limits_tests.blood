@@ -179,3 +179,149 @@ test "the memory limit counts every buffer of rows" {
         }
     }
 }
+
+/// The least memory that a request can do with, give or take a hundred bytes.
+priv fn least_memory(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let (low, high) = (0u64, PLENTY.memory)
+    while high - low > 100 {
+        let limits = PLENTY
+        limits.memory = (low + high) / 2
+        if limited(store, text, limits) == "memory_limit" { low = limits.memory } else { high = limits.memory }
+    }
+    high
+}
+
+test "the memory limit counts rows that a reference leads to, one after the other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Node (n int, words text, up references Node optional); insert into Node set n = 0, words = ''")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(20_000)))
+        for i in 1..20u64 { assert say(store, "insert into Node set n = $i, words = $$words, up = one(Node where n = ${i - 1})", params, anything).starts_with("changed 1") }
+        let path = "up.".repeat(18)
+        let limits = PLENTY
+        limits.memory = 200_000
+        // Whether or not the row is wanted at the end.
+        for wanted in [1u64, 999] { assert limited(store, "select n from Node where n = 19 and ${path}n = $wanted", limits) == "memory_limit" }
+        assert limited(store, "select n from Node where n = 3 and up.up.n = 1", limits) == "changed 0 n | 3"
+        // What's kept for later rows never makes a request fail. All of them together are 380,000 bytes.
+        assert limited(store, "select count(up.words) as n from Node", limits) == "changed 0 n | 19"
+    }
+}
+
+test "the memory limit counts what an exact sum of floats takes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, r float)")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = [for_float(i) for i in 0..300u64]
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 300")
+        // Each group has a sum of its own, with room for every bit a float can have.
+        let counts = least_memory(store, "select n from T group by n having count(*) > 5")
+        let sums = least_memory(store, "select n from T group by n having sum(r) > 5000 and count(*) > 5")
+        if sums < counts + 300 * 550 { dbg("counts $counts sums $sums") }
+        assert sums >= counts + 300 * 550
+    }
+}
+
+priv fn for_float(i: u64) -> str { "insert into T set n = $i, r = $i.5" }
+
+test "a statement before the last gives back its answer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, words text)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(50_000)))
+        for i in 0..6u64 { assert say(store, "insert into T set n = $i, words = $$words", params, anything).starts_with("changed 1") }
+        let (read, write) = ("select words from T", "update T set n = n + 1 where true")
+        let most = std.num.max(least_memory(store, read), least_memory(store, write))
+        let both = least_memory(store, "$read; $write")
+        if both > most + 2_000 { dbg("$both for both, and $most for one") }
+        assert both <= most + 2_000
+    }
+}
+
+test "a walk's own memory counts together with the answer's" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Spot (n int); create table Step (a references Spot, b references Spot, from a to b); insert into Spot set n = 0")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 1..400u64 { fill.push("insert into Spot set n = $i; insert into Step set a = one(Spot where n = ${i - 1}), b = one(Spot where n = $i)") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 798")
+        let walk = least_memory(store, "select count(*) as n from reachable(Step)")
+        let kept = least_memory(store, "select n, n + 1 as m from Spot order by n")
+        let both = least_memory(store, "select end.n as n, end.n + 1 as m from reachable(Step) where start.n = 0 order by n")
+        // Some of what's kept is freed before the walk gets as big as it will, so it isn't quite the sum.
+        if both < kept + walk / 3 { dbg("walk $walk kept $kept both $both") }
+        assert both >= kept + walk / 3
+    }
+}
+
+test "the time limit also counts rows followed, groups and lookups" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table Node (n int, up references Node optional); create index on Node (n); insert into Node set n = 0")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 1..1_000u64 { fill.push("insert into Node set n = $i, up = one(Node where n = ${i - 1})") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 999")
+        let path = "up.".repeat(900)
+        for text in [
+            // Each has more than the 1,024 things that go by between two looks at the clock.
+            "select n from Node where n = 999 and ${path}n = 5; select n from Node where n = 998 and ${path}n = 5",
+            "select n, count(*) as c from Node group by n having count(*) > 5; select n, count(*) as c from Node group by n having count(*) > 5",
+            "select n from Node as node where n > 400 and exists(Node as m where m.id = node.up.id and m.n = 5)",
+        ] {
+            assert limited(store, text, PLENTY).starts_with("changed")
+            let limits = PLENTY
+            limits.until = .Some(std.sys.Clock.now() + 2)
+            let said = limited(store, text, limits)
+            if said != "time_limit" { dbg("$text: $said") }
+            assert said == "time_limit"
+        }
+    }
+}
+
+test "a row limit doesn't wait for a limit that's far away" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = limits_store()?
+        defer MemoryStore.release(move store)
+        // Ten rows fit in this much memory, and all sixty don't.
+        let read = "select name, ${std.text.join(["name as n$i" for i in 0..20u64], ", ")} from Person"
+        let limits = PLENTY
+        limits.rows = 10
+        limits.memory = least_memory(store, "$read limit 15")
+        assert limits.memory < least_memory(store, read)
+        for (paging, wanted) in [("", "row_limit"), (" limit 1000000", "row_limit"), (" limit 11", "row_limit"), (" limit 10", "changed 0 name, ")] {
+            let said = limited(store, "$read$paging", limits)
+            if !said.starts_with(wanted) { dbg("$paging: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
+test "the best few of many rows are the first of all of them sorted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, a int, words text optional); create table One (x int); insert into One set x = 1")?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 0..400u64 { fill.push("insert into T set n = $i, a = ${i * 7_919 % 23}${if i % 5 == 0 { "" } else { ", words = 'word ${i * 104_729 % 61}'" }}") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 400")
+        for order in ["a", "a desc", "words", "words desc, a", "a, words desc", "n desc"] {
+            let all = both_say(store, "select n, words, a from T order by $order", Params.new())
+            let rows = all.split(" | ")
+            for (limit, offset) in [(1u64, 0u64), (3, 0), (10, 5), (60, 20)] {
+                let some = both_say(store, "select n, words, a from T order by $order limit $limit offset $offset", Params.new())
+                let wanted: Vec<str> = [rows[0].clone()]
+                for i in 0..limit { wanted.push(rows[1 + offset + i].clone()) }
+                if some != std.text.join(wanted, " | ") { dbg("$order limit $limit offset $offset: $some") }
+                assert some == std.text.join(wanted, " | ")
+                let list = both_say(store, "select list(words, a from T order by $order limit $limit offset $offset) as x from One", Params.new())
+                let items: Vec<str> = []
+                for i in 0..limit {
+                    let parts = rows[1 + offset + i].split(", ")
+                    items.push("${parts[1]}/${parts[2]}")
+                }
+                assert list == "changed 0 x | [${std.text.join(items, ", ")}]"
+            }
+        }
+    }
+}

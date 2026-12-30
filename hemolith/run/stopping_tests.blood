@@ -176,3 +176,71 @@ priv fn cut_while_replying(store: MemoryStore, watch: TablesWatch, text: str, wh
         }
     }
 }
+
+/// Every spot has a way to every other, so there are far more routes than anyone could walk.
+priv fn tangle() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with("create table Spot (n int); create table Way (a references Spot, b references Spot, cost int check (cost >= 0), from a to b)")?
+    let fill: Vec<str> = []
+    for i in 0..40u64 { fill.push("insert into Spot set n = $i") }
+    for i in 0..40u64 { for j in 0..40u64 { if i != j { fill.push("insert into Way set a = one(Spot where n = $i), b = one(Spot where n = $j), cost = ${(i * 31 + j * 17) % 50}") } } }
+    assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 1600")
+    store
+}
+
+test "a long request ends soon after someone stops it, wherever it is" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let store = tangle()?
+        defer MemoryStore.release(move store)
+        for text in [
+            "select count(*) as n from paths(Way, 30)",
+            // This never finds a route, so nothing but its reads can stop it.
+            "select hops from paths(Way, 41)",
+            "select sum(count(Way as x where x.cost < w.cost and exists(Way as y where y.cost > x.cost and y.cost < 0))) as n from Way as w",
+            "update Spot set n = count(Way as x where exists(Way as y where y.cost > x.cost and y.cost < 0)) where true",
+        ] {
+            // The machine can be busy, so the best of a few tries counts. Without the flag, none of them would end.
+            let best: u64 = std.u64.MAX
+            for _ in 0..3 {
+                let (said, took) = stop_after(store, text, 30)
+                if said != "stopped" { dbg("$text: $said") }
+                assert said == "stopped"
+                best = std.num.min(best, took)
+                if best < 100_000_000 { break }
+            }
+            if best >= 100_000_000 { dbg("$text took ${best / 1_000_000} ms to stop") }
+            assert best < 100_000_000
+        }
+    }
+}
+
+/// Sends a request, stops it from another thread after some milliseconds, and says how it ended and how many
+/// nanoseconds that took.
+priv fn stop_after(store: MemoryStore, text: str, milliseconds: u64) -> (str, u64) needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let stopped_at = std.sync.Atomic.new(0u64)
+    let limits = Limits { work: std.u64.MAX, ..PLENTY }
+    let said = ""
+    scope {
+        let stopper = fork {
+            std.sys.Clock.sleep(std.time.Duration { ns: (milliseconds * 1_000_000).to_i64() })
+            stopped_at.store(std.sys.Clock.now(), .Release)
+            stop.store(true, .Release)
+        }
+        said = send_stoppable(store, text, limits, stop)
+        std.tasks.Task.join_ok(move stopper)
+    }
+    (said, std.sys.Clock.now() - stopped_at.load(.Acquire))
+}
+
+priv fn send_stoppable(store: MemoryStore, text: str, limits: Limits, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits, stop: .Some(stop) }
+    provide { Tables.InMemory(store) } {
+        if changes_anything(request) { return refused_code(try change_request(q, mut known, anything)) }
+        match (try read_request(q, mut known, anything)) {
+            .Ok(a) => answer_text(a),
+            .Err(e) => e.code(),
+        }
+    }
+}
