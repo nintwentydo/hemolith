@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plants one mistake at a time in hemolith.tables and checks that something notices.
 
-    python3 hemolith/tables-check/plant_mistakes.py [--only WORDS] [--jobs N] [--folder PATH]
+    python3 hemolith/tables-check/plant_mistakes.py [--only PATTERN] [--jobs N] [--folder PATH]
 
 The mistakes are in `mistakes.py`. Each one goes into a copy of the code, so nothing here changes your files. Three things look for it,
 until one notices: `check.py`, then `power_tests.blood`, then the rest of the tests in hemolith.tables. A mistake about saving starts
@@ -16,12 +16,14 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -48,13 +50,17 @@ class Workshop:
         return "" if done.returncode == 0 else (done.stdout + done.stderr)[:800]
 
     def check(self, seeds):
-        """What the driver noticed, or nothing."""
+        """What the driver noticed, or nothing. No answer in a minute only counts if it happens twice, because a busy disk can do that."""
         command = [sys.executable, str(HERE / "check.py"), "--program", str(self.folder / "program"), "--layer", self.layer, "--folder",
-                   str(self.folder), "--first", "--patience", "20", "--jobs", "4", "--seeds", str(seeds)]
-        done = subprocess.run(command, capture_output=True, text=True)
-        if done.returncode == 0:
-            return ""
-        return next((line for line in done.stdout.splitlines() if ": " in line and not line[0].isspace()), done.stderr[-600:])
+                   str(self.folder), "--first", "--patience", "60", "--jobs", "4", "--seeds", str(seeds)]
+        for _ in range(2):
+            done = subprocess.run(command, capture_output=True, text=True)
+            if done.returncode == 0:
+                return ""
+            said = next((line for line in done.stdout.splitlines() if ": " in line and not line[0].isspace()), done.stderr[-600:])
+            if "got no answer in" not in said:
+                break
+        return said
 
     def test(self, target):
         """Which tests failed and how, then what went wrong if they didn't run."""
@@ -86,7 +92,7 @@ def look(shop, kind, known, options):
             if problem:
                 return "", problem
             if failed := [f"{name} ({end})" for name, end in failed.items() if name not in known.result()]:
-                return ", ".join(failed), ""
+                return f"{'power_tests.blood' if step == POWER else 'other tests'}: {', '.join(failed)}", ""
     return "", "nothing noticed"
 
 
@@ -123,7 +129,7 @@ def module_folder(layer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", default="", help="only the mistakes with these words in their description")
+    parser.add_argument("--only", default="", help="only the mistakes whose description matches this")
     parser.add_argument("--jobs", type=int, default=4, help="how many mistakes to try at the same time")
     parser.add_argument("--seeds", type=int, default=60, help="how many random histories to try each one with")
     parser.add_argument("--folder", default=tempfile.gettempdir(), help="where to put the copies")
@@ -133,8 +139,8 @@ def main():
     spec = importlib.util.spec_from_file_location("mistakes", options.list)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    chosen = [m for m in module.MISTAKES if options.only in m[0]]
-    started, problems = time.monotonic(), 0
+    chosen = [m for m in module.MISTAKES if re.search(options.only, m[0])]
+    started, by = time.monotonic(), Counter()
     with tempfile.TemporaryDirectory(prefix="mistakes-", dir=options.folder) as base:
         clean = Workshop(base, "untouched", options.layer)
         if wrong := clean.build() or clean.check(options.seeds):
@@ -143,11 +149,14 @@ def main():
         for_tests = Workshop(base, "tests", options.layer, like=clean)
         with ThreadPoolExecutor(options.jobs) as pool, ThreadPoolExecutor(1) as aside:
             known = aside.submit(already_failing, for_tests)
-            for mistake, (noticed, problem) in zip(chosen, pool.map(lambda job: plant(base, clean, job, known, options), enumerate(chosen))):
-                problems += bool(problem)
-                print(f"{'PROBLEM' if problem else 'noticed'} {mistake[0]}\n        {(problem or noticed)[:400]}", flush=True)
-    print(f"\n{len(chosen) - problems} of {len(chosen)} mistakes noticed, in {time.monotonic() - started:.0f} seconds.")
-    return bool(problems or not chosen)
+            jobs = {pool.submit(plant, base, clean, job, known, options): job[1][0] for job in enumerate(chosen)}
+            for done in as_completed(jobs):
+                noticed, problem = done.result()
+                by[noticed.partition(":")[0] if noticed else "nobody"] += 1
+                print(f"{'PROBLEM' if problem else 'noticed'} {jobs[done]}\n        {(problem or noticed)[:400]}", flush=True)
+    who = ", ".join(f"{n} by {name}" for name, n in sorted(by.items()))
+    print(f"\n{len(chosen)} mistakes in {time.monotonic() - started:.0f} seconds, first noticed: {who}.")
+    return bool(by["nobody"] or not chosen)
 
 
 if __name__ == "__main__":

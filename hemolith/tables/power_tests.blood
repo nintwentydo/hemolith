@@ -878,6 +878,32 @@ test "power: a full disk saves nothing" (seed: u64) {
     }
 }
 
+/// The request's write is over by then, and the moment has nothing of what it did.
+test "power: nothing can be read between a save that failed and its undo" {
+    provide { std.sys.MemFs, DiskState, DiskFs, At(MORNING), Drawn(1) } {
+        make_it()?
+        let db = open("/db", small())?
+        defer db.close()
+        some_people(db)?
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        Disk.set_trouble(Trouble { room: Disk.used() })
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            let number = put_row(m.schema(), "Person", 50, [("name", .Text("person 50"))])?
+            assert number_here(m.schema(), "Person", 50)? == number
+            let full = try save_it()
+            assert full is .Err(.Failed(_))
+            assert (try number_here(m.schema(), "Person", 50)) is .Err(.Failed(hemolith.run.ReadError { code: "must_undo", .. }))
+            assert (try change_it(m.schema(), "Person", 1, [("name", .Text("x"))])) is .Err(.Failed(hemolith.run.ReadError { code: "must_undo", .. }))
+            hemolith.run.Changes.undo()
+            assert number_here(m.schema(), "Person", 50)? == 0
+        }
+    }
+}
+
 /// Nothing but asking the disk again can show that there's room now.
 test "power: a disk that was full works again once there's room, without opening it again" {
     provide { std.sys.MemFs, DiskState, DiskFs, Drawn(1) } {

@@ -315,6 +315,17 @@ def nothing_changes_if_every_row_is_needed():
         delete("a"), ["restructure", {"changes": [two]}], put("e", "A", n="1")) + request(put("f", "A", n="1"))
 
 
+@story("a field added after rows were saved", "a delete that cleared something")
+def older_rows_that_are_cleared():
+    """Clearing a reference writes the row again, and fields it was older than keep what they counted as."""
+    add = lambda f: {"AddField": {"table": "A", "field": f}}
+    events = restructure(table("T", field("n", "int")), table("A", ref("r", "T", delete="set null"), field("n", "int")))
+    events += request(*[put(f"t{i}", "T", n=str(i)) for i in range(3)], *[put(f"a{i}", "A", r=to(f"t{i % 3}", "T"), n=str(i)) for i in range(6)])
+    events += restructure(add(field("d", "int", optional=False, default="7")), add(field("e"))) + request(delete("t0"))
+    events += request(delete("t1"), restructure_with(add(field("f", "text", optional=False, default="new"))), delete("t2"), ["look"])
+    return events + [["reopen"], ["look"]] + request(change("a0", d="8"))
+
+
 @story("refused: delete_blocked", "refused: missing_row")
 def a_reference_that_older_rows_never_had():
     """The field is missing in every row there was, and one of them can point at something from then on."""
@@ -466,6 +477,8 @@ def a_delete_rule_that_changes_after_the_delete():
     events = restructure(table("Top", field("n", "int")), table("Mid", ref("top", "Top", delete="cascade")), table("Low", ref("mid", "Mid")))
     events += request(put("t", "Top", n="1"), put("m", "Mid", top=to("t", "Top")), put("w", "Low", mid=to("m", "Mid")))
     events += request(delete("t")) + request(delete("t"), rule("cascade")) + request(delete("t"), rule("set null"))
+    # Another reference is waiting when the rule changes, and what it waits for comes later.
+    events += request(delete("t"), put("v", "Low", mid=to("soon", "Mid")), rule("cascade"), put("soon", "Mid"))
     # Moving the reference away first is fine. So is changing the rule first.
     events += request(delete("t"), rule("cascade"), change("w", mid=None), end="undo") + request(rule("set null"), delete("t"))
     return events + [["kill"]]
