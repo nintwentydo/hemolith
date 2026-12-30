@@ -735,6 +735,7 @@ priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.s
     let stop = std.sync.Atomic.new(false)
     let raised = std.sync.Atomic.new<u64>(0)
     let heard = ("nothing", 0u64)
+    let has_answered = false
     scope {
         let waiter = fork { wait_on_a_real_clock(db, stop, raised, answered, if by_time { 120 } else { 0 }) ?? ("it didn't get as far as asking", 0u64) }
         if !by_time {
@@ -742,10 +743,11 @@ priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.s
             raised.store(std.sys.Clock.now(), .SeqCst)
             stop.store(true, .SeqCst)
         }
-        if !wait_for(answered) { hemolith.run.Changes.undo() }
+        has_answered = wait_for(answered)
+        if !has_answered { hemolith.run.Changes.undo() }
         heard = std.tasks.Task.join_ok(move waiter)
     }
-    heard
+    if has_answered { heard } else { ("nothing for half a minute", 0u64) }
 }
 
 test "stopping: whoever waits for a turn hears about it within 100 ms or so" {
@@ -767,6 +769,7 @@ priv fn wait_and_see() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.ta
             let quickest: u64 = 1_000_000
             for _ in 0..5u64 {
                 let (said, ms) = time_to_give_up(db, by_time)
+                if said is "nothing for half a minute" { let _ = dbg("by time: $by_time, it heard $said") }
                 assert said == (if by_time { "out of time" } else { "stopped" })
                 quickest = std.num.min(quickest, ms)
             }

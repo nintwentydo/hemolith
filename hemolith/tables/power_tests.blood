@@ -968,9 +968,9 @@ priv enum Second {
 
 priv const FIRST: u64 = 900
 
-/// Waits for a flag, for ten seconds at most.
+/// Waits for a flag, for half a minute at most. A crowded machine has kept a whole process still for twenty seconds.
 priv fn wait_for(flag: std.sync.Atomic<u64>) -> bool needs { std.tasks.Tasks } {
-    for _ in 0..10_000u64 {
+    for _ in 0..30_000u64 {
         if flag.load(.Acquire) != 0 { return true }
         std.tasks.sleep(std.time.millis(1)) ?? {}
     }
