@@ -233,7 +233,11 @@ test "an ID is always text, and a table and ID is always an object that says its
 /// What the only cell of an answer says about its table.
 priv fn reference_in(kind: str, cell: str) -> str {
     let body = r#"{"columns":[{"name":"a","type":"KIND"}],"rows":[[CELL]],"changed":0,"complete":true}"#
-    let a = read_answer(body.replace("KIND", kind).replace("CELL", cell)) catch { _ => return "refused" }
+    let a = read_answer(body.replace("KIND", kind).replace("CELL", cell)) catch {
+        AnswerError.NotValid { .. } => return "refused",
+        AnswerError.Incomplete => return "incomplete",
+        AnswerError.Refused(e) => return "the error ${e.code}",
+    }
     let .Some(t) = a.table else { return "no rows" }
     let .Some(cells) = t.row(0) else { return "no rows" }
     match cells[0] {
