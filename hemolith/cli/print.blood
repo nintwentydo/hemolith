@@ -11,12 +11,15 @@ priv struct Printer {
     priv format: Format,
     /// Whether standard output is a terminal, which could act on what's in a value.
     priv to_terminal: bool,
-    /// Whether it's the answer to a write. That has already happened, so a reader that's gone can't be
-    /// allowed to end the program before it's said so.
     priv is_write: bool,
+    /// Whether a reader that's gone may end the program. It may not after a write, which has already happened,
+    /// or in the shell, where one may have. That has to be said first.
+    priv may_be_ended: bool,
     priv out: std.bytes.Bytes,
     /// For JSON.
     priv json: hemolith.wire.AnswerWriter,
+    /// For the others: what writes the values of each column.
+    priv cells: Vec<hemolith.wire.AnswerWriter> = [],
     /// For a table.
     priv table: Table,
     priv begun: bool = false,
@@ -27,9 +30,9 @@ priv struct Printer {
     priv trouble: Option<str> = .None,
 }
 
-priv fn new_printer(format: Format, is_write: bool) -> Printer needs { std.sys.Stdio } {
+priv fn new_printer(format: Format, is_write: bool, source: Source) -> Printer needs { std.sys.Stdio } {
     Printer {
-        format, is_write, to_terminal: std.sys.Stdio.is_tty(1), out: std.bytes.Bytes.new(),
+        format, is_write, may_be_ended: !is_write && source is .Command, to_terminal: std.sys.Stdio.is_tty(1), out: std.bytes.Bytes.new(),
         json: hemolith.wire.AnswerWriter.new(), table: new_table(),
     }
 }
@@ -37,6 +40,7 @@ priv fn new_printer(format: Format, is_write: bool) -> Printer needs { std.sys.S
 priv fn begin(mut p: Printer, columns: [hemolith.wire.Column]) fails { hemolith.wire.Error } {
     if p.begun { return }
     p.begun = true
+    if !(p.format is .Json) { for column in columns { p.cells.push(cell_writer(column.kind)?) } }
     match p.format {
         .Table => set_columns(mut p.table, columns),
         .Json => p.json.columns(columns)?,
@@ -67,15 +71,15 @@ priv fn push_one(mut p: Printer, columns: [hemolith.wire.Column], cells: [hemoli
             take_json(mut p)
         },
         .Csv => {
-            for i in 0..std.num.min(columns.len(), cells.len()) {
+            for i in 0..std.num.min(p.cells.len(), cells.len()) {
                 if i > 0 { p.out.push_byte(',') }
-                push_field(mut p.out, cell_text(columns[i].kind, cells[i])?, p.to_terminal)
+                push_field(mut p.out, cell_text(mut p.cells[i], columns[i].kind, cells[i])?, p.to_terminal)
             }
             p.out.push_str("\r\n")
         },
         .Table => {
             let texts: Vec<str> = []
-            for i in 0..std.num.min(columns.len(), cells.len()) { texts.push(escaped(cell_text(columns[i].kind, cells[i])? ?? "null")) }
+            for i in 0..std.num.min(p.cells.len(), cells.len()) { texts.push(escaped(cell_text(mut p.cells[i], columns[i].kind, cells[i])? ?? "null")) }
             push_row(mut p.table, mut p.out, move texts)
         },
     }
@@ -119,7 +123,7 @@ priv fn push_end(mut p: Printer, columns: Option<[hemolith.wire.Column]>, change
 /// way it does for any other program.
 priv fn flush(mut p: Printer) needs { std.sys.Stdio } {
     if p.trouble is .Some(_) || p.out.is_empty() { return }
-    let wrote = if p.is_write { try std.sys.Stdio.write_out_no_sigpipe(p.out.view_of()) } else { try std.sys.Stdio.write_out(p.out.view_of()) }
+    let wrote = if p.may_be_ended { try std.sys.Stdio.write_out(p.out.view_of()) } else { try std.sys.Stdio.write_out_no_sigpipe(p.out.view_of()) }
     if wrote is .Err(e) { p.trouble = .Some(e.kind.message()) } else { p.shown = true }
     p.out.clear()
 }

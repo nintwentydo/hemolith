@@ -3,6 +3,8 @@ namespace hemolith.cli
 
 /// The longest password that can be typed.
 priv const MAX_PASSWORD_BYTES: u64 = 4096
+/// The same, with a line ending after it.
+priv const MAX_PASSWORD_FILE: u64 = MAX_PASSWORD_BYTES + 2
 /// Other people's permission to read a file, in its mode.
 priv const OTHERS_CAN_READ: u16 = 0o044
 
@@ -12,25 +14,36 @@ priv fn connect(c: Connection) -> hemolith.client.Client
     let .Some(user) = c.user else { fail usage("Say who you are, with --user NAME or HEMOLITH_USER.") }
     let .Some(database) = c.database else { fail usage("Say which database, with --database NAME or HEMOLITH_DATABASE.") }
     let (address, port) = read_server(c.server)?
-    let time_limit_ms = c.time_limit.checked_mul(1000) ?? 0
-    if time_limit_ms == 0 || time_limit_ms > 86_400_000 { fail usage("--time-limit has to be from 1 to 86400 seconds.") }
     let password = find_password(c, user)?
     let settings = hemolith.client.Settings {
         user: user.clone(), password: hemolith.client.Password.new(password), database: database.clone(),
-        address, port, allow_unprotected: c.allow_unprotected, time_limit_ms,
+        address, port, allow_unprotected: c.allow_unprotected,
     }
     hemolith.client.Client.new(settings) catch { e => fail refused_settings(e) }
 }
 
+/// How long the server may work on each request, in milliseconds. It goes with the request, because the library
+/// makes time for one that needs longer than its settings allow.
+priv fn read_time_limit(c: Connection) -> u64 fails { Usage } {
+    let ms = c.time_limit.checked_mul(1000) ?? 0
+    if ms == 0 || ms > 86_400_000 { fail usage("--time-limit has to be from 1 to 86400 seconds.") }
+    ms
+}
+
 priv fn refused_settings(e: hemolith.client.Error) -> Usage {
     if e.code != "unprotected_address" { return usage(e.message) }
-    usage("That server isn't this machine. Blood has no encryption that's ready to rely on, so your password and all the data would travel where anyone on the way can read them. On a private network that you trust, add --allow-unprotected. Otherwise, use an SSH tunnel and connect to this end of it.")
+    usage("That server isn't this machine. ${NO_ENCRYPTION}On a private network that you trust, add --allow-unprotected. Otherwise, use an SSH tunnel and connect to this end of it.")
 }
+
+priv const NO_ENCRYPTION: str = "Blood has no encryption that's ready to rely on, so your password and all the data would travel where anyone on the way can read them. "
 
 /// Splits `HOST:PORT`. An IPv6 address needs its brackets, as in `[::1]:7654`. It never repeats what was
 /// typed, because some people put a password in an address.
 priv fn read_server(text: str) -> (str, u16) fails { Usage } {
     let wrong = "--server has to be a host and a port, such as 127.0.0.1:7654. Leave out http://, names and passwords."
+    if std.text.ascii_lower_str(text).starts_with("https://") {
+        fail usage("This tool can't use https yet. ${NO_ENCRYPTION}Use an SSH tunnel, and give --server this end of it, such as 127.0.0.1:7654.")
+    }
     if text.contains("@") || text.contains("/") { fail usage(wrong) }
     let colon = std.text.rfind(text, ":") catch { _ => fail usage(wrong) }
     let host = text[0..colon]
@@ -57,16 +70,26 @@ priv fn find_password(c: Connection, user: str) -> str
 
 /// The path isn't in any message, in case it's a password that was put there by mistake.
 priv fn read_password_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
-    let found = std.sys.Fs.stat(path) catch { e => fail usage("The file in --password-file can't be read: ${e.kind.message()}.") }
-    if found.kind is .File && (found.mode & OTHERS_CAN_READ) != 0 {
-        say("Warning: other people on this machine can read your password file. To stop that, run chmod 600 on it.")
-    }
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, .. } => fail usage("The file in --password-file can't be read: ${kind.message()}."),
-        _ => fail usage("The file in --password-file isn't valid UTF-8."),
-    }
+    let bytes = read_own_file(path) catch { e => fail usage("The file in --password-file can't be read: ${e.kind.message()}.") }
+    if bytes.len() > MAX_PASSWORD_FILE { fail usage("The file in --password-file is too long to be a password.") }
+    let text = bytes.to_str() catch { _ => fail usage("The file in --password-file isn't valid UTF-8.") }
+    bytes.clear()
     // Only the line ending that an editor adds. A space at the end could be part of the password.
     let password = if text.ends_with("\r\n") { text[0..text.len() - 2] } else if text.ends_with("\n") { text[0..text.len() - 1] } else { text[0..text.len()] }
     if password.is_empty() { fail usage("The file in --password-file is empty.") }
     password.clone()
+}
+
+/// Reads a file, up to just past the longest one that could be right, and warns if other people can read it too. It looks at
+/// the file it has open, so a link can't hide what's at its other end.
+priv fn read_own_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let found = std.sys.Fs.stat_fd(fd)?
+    if found.kind is .File && (found.mode & OTHERS_CAN_READ) != 0 {
+        say("Warning: other people on this machine can read your password file. To stop that, run chmod 600 on it.")
+    }
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    while bytes.len() <= MAX_PASSWORD_FILE && std.sys.Fs.read_some(fd, mut bytes)? > 0 {}
+    bytes
 }

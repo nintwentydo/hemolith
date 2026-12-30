@@ -36,8 +36,10 @@ import hostile  # noqa: E402
 SECRET = "plover pie: 100% ü"
 # Everything that could act on a terminal, apart from the line endings that the tool writes itself.
 UNSAFE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+# Every one of them, and the line ending too. The last of these change the order that text shows in.
+EVERY_UNSAFE = "".join(chr(c) for c in (*range(0x20), *range(0x7F, 0xA0), 0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)))
 NASTY = ["", " ", "null", 'a"b', "a,b", "a\nb", "a\r\nb", "\x1b[2J\x1b]0;title\x07", "\x9b31m", "\x7f\x00\x08", "\u202eabc\u202c", "\u2066x\u2069\u200f\u061c",
-         "\\", "\\n", "'", "é", "日本語", "👩‍👩‍👧", "\u2028", " both ", "=1+1", "a\tb", "\ufeff"]
+         "\\", "\\n", "'", "é", "日本語", "👩‍👩‍👧", "\u2028", " both ", "=1+1", "a\tb", "\ufeff", EVERY_UNSAFE]
 MARKS = b',"settled":false,"maybe_done":false}}'
 ROW_ID = "019b7e00-0000-7000-8000-000000000001"
 
@@ -230,6 +232,12 @@ def a_terminal_is_safe(b):
         assert code == 0 and not UNSAFE.search(shown), f"{form} let this through: {shown!r}"
         assert "\\u001b[2J\\u009b\\u202e" in shown, f"{form} hid what was there: {shown!r}"
         assert "\\u001b[1m" in shown or "\\n" in shown
+    server = hostile.Server(hostile.reply(COLUMNS_WITH_ESCAPES + b'[[%s]],"changed":0,"complete":true}' % json.dumps(EVERY_UNSAFE).encode()))
+    for form in ("table", "csv", "json"):
+        code, shown = Terminal(b, "run", "select x", "--format", form, "--password-file", b.file, port=server.port).end()
+        assert code == 0 and not UNSAFE.search(shown), f"{form} let through {UNSAFE.findall(shown)}"
+        missing = [c for c in EVERY_UNSAFE if ord(c) >= 0x7F and f"\\u{ord(c):04x}" not in shown]
+        assert not missing, f"{form} hid {missing}"
     # A server's own words, and the name in a prompt.
     server = hostile.Server(hostile.reply(b'{"error":{"code":"\\u001b[31mx","message":"a\\u001b]0;t\\u0007b\\u202ec"' + MARKS, 400))
     code, out, said = ends(b.run("run", "select x", port=server.port), 1, "\\u001b]0;t\\u0007b\\u202ec")
@@ -244,6 +252,25 @@ def a_terminal_is_safe(b):
     t.end()
 
 
+@check
+def nobody_else_can_write_a_line_of_ours(b):
+    """Text from outside could hold a line break, and then something that looks like a line from the tool."""
+    fake = "hemolith-cli: 1 row changed."
+    body = json.dumps({"error": {"code": f"bad\n{fake}", "message": f"hi\n{fake}\r\n{fake}", "settled": False, "maybe_done": False}}).encode()
+    unsure = body.replace(b'"maybe_done": false', b'"maybe_done": true')
+    for reply, code in ((hostile.reply(body, 400), 1), (hostile.reply(unsure, 500), 4)):
+        server = hostile.Server(reply)
+        got = ends(b.run("run", "add 1", port=server.port), code, "hi\\nhemolith-cli", "Code: bad\\nhemolith-cli")
+        assert not re.search(f"^{re.escape(fake)}", got[2], re.M), f"it has a fake line: {got[2]!r}"
+        code, shown = Terminal(b, "run", "add 1", "--password-file", b.file, port=server.port).end()
+        assert "hi\\nhemolith-cli" in shown and not re.search(f"^{re.escape(fake)}", shown, re.M), f"it has a fake line: {shown!r}"
+    typed = f"x\n{fake}"
+    for args in (["run", "--file", typed], ["run", "select echo", "--param", f"{typed}=1", "--param", f"{typed}=2"], ["run", "select echo", "--param-json", f"{typed}=x"], ["run", "a", f"--{typed}"],
+                 ["run", "select echo", "--param-json", f"{typed}={{}}"], ["run", "a", "--server", typed], ["run", "a", "--format", typed], ["run", "a", "--password-file", typed]):
+        got = ends(b.run(*args), 2)
+        assert got[2].count("\n") == 1, f"{args} gave more than one line: {got[2]!r}"
+
+
 COLUMNS_WITH_ESCAPES = b'{"columns":[{"name":"\\u001b[1mbold\\n","type":"text"}],"rows":'
 
 
@@ -254,14 +281,13 @@ def a_big_answer_streams(b):
     def one(form):
         with open(b.folder / f"big.{form}", "wb") as out:
             process = subprocess.Popen([b.tool, "run", f"select rows {n}", "--format", form, "--password-file", b.file], env=b.env(), stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-            _, status, used = os.wait4(process.pid, 0)
-            process.returncode = os.waitstatus_to_exitcode(status)
+            megabytes = hostile.watch(process, 60)
             process.stderr.close()
         assert process.returncode == 0
         got = (b.folder / f"big.{form}").read_bytes()
         # A table has two lines above its rows and one below. JSON is all on one line.
         assert len(json.loads(got)["rows"]) == n if form == "json" else got.count(b"\n") == n + (3 if form == "table" else 1), f"the {form} has the wrong number of rows"
-        assert used.ru_maxrss < 60 * 1024, f"the {form} took {used.ru_maxrss // 1024} MB"
+        assert 0 < megabytes < 60, f"the {form} took {megabytes:.0f} MB"
 
     with ThreadPoolExecutor(3) as pool:
         list(pool.map(one, ("table", "json", "csv")))
@@ -277,6 +303,11 @@ def each_ending_has_its_code(b):
     ends(b.run("run", "select fail after 2"), 1, "Code: made_to_fail", "Where: line 1, column 1")
     ends(b.run("run", "select rows 1", password=False, env={"HEMOLITH_PASSWORD": "wrong"}), 1, "Code: bad_login")
     ends(b.run("run", "select wait 5000", "--time-limit", "1"), 1, "Code: out_of_time")
+    # Longer than the library gives a request by itself.
+    ends(b.run("run", "select rows 1", "--time-limit", "600"), 0)
+    server = shop()
+    ends(b.run("shell", "--time-limit", "600", stdin=b"select 1;\nadd 1;\n", port=server.port), 0)
+    assert [a["time_limit_ms"] for a in server.asked] == [600_000] * 2
     with hostile.socket.create_server(("127.0.0.1", 0)) as s:
         port = s.getsockname()[1]
     for query in ("select rows 1", "add 1"):
@@ -344,6 +375,11 @@ def an_answer_that_cannot_be_written(b):
     ends(b.run("run", "add 4096", stdout=closed), 5, "The write happened, once.")
     # A read ends the way any program does when nobody's reading, without a word.
     assert b.run("run", "select rows 100000", stdout=closed) == (-signal.SIGPIPE, "", "")
+    # In the shell a write may have happened before, and its exit code still has to come out.
+    server = shop()
+    ends(b.run("shell", stdin=b"add 1;\nselect 1;\nselect 2;\n", stdout=closed, port=server.port), 5, "The write happened, once.", "isn't the whole answer")
+    assert len(server.asked) == 3
+    ends(b.run("shell", stdin=b"select 1;\n", stdout=closed, port=server.port), 3, "couldn't be written out")
     os.close(closed)
     assert int(b.server.client().value("total")) == before + 4 * 4096
 
@@ -377,11 +413,24 @@ def the_password_comes_from_the_right_place(b):
     for text, code in ((b.password, 0), (b.password + "\r\n", 0), (b.password + "\n\n", 1), (b.password + " \n", 1), (" " + b.password, 1)):
         ends(right("--password-file", b.write("p" + str(len(text)) + str(code), text)), code)
     ends(right("--password-file", b.write("empty", "\n")), 2, "is empty")
+    ends(right("--password-file", b.write("longest", "x" * 4096 + "\r\n")), 1, "Code: password_too_long")
+    for path in (b.write("long", "x" * 5000), "/dev/zero"):
+        ends(right("--password-file", path), 2, "too long to be a password")
     ends(right("--password-file", str(b.folder / "nowhere")), 2, "can't be read")
     ends(right("--password-file", str(b.folder)), 2, "can't be read")
     # Other people can read this one.
     got = ends(right("--password-file", b.write("open", b.password, 0o644)), 0, "other people on this machine can read", "chmod 600")
     assert b.run("run", "select who")[2] == ""
+    # What counts is the file that's read, however many links there are to it.
+    for name, mode, warns in (("shared", 0o644, True), ("group", 0o640, True), ("own", 0o600, False)):
+        (b.folder / f"link-{name}").symlink_to(b.write(name, b.password, mode))
+        (b.folder / f"far-{name}").symlink_to(f"link-{name}")
+        for link in ("link", "far"):
+            got = ends(right("--password-file", str(b.folder / f"{link}-{name}")), 0)
+            assert ("other people on this machine can read" in got[2]) == warns, f"{link}-{name}: {got[2]!r}"
+    # A pipe is nobody else's to read.
+    done = subprocess.run(["bash", "-c", '"$0" run "select who" --format csv --password-file <(cat "$1")', b.tool, b.file], env=b.env(), capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "name\nann\n", ""), f"from a pipe: {done}"
     ends(right(), 2, "There's no password")
 
 
@@ -446,6 +495,9 @@ def other_machines_need_permission(b):
         assert time.monotonic() - started < 2
     for server in ("http://127.0.0.1:7654", "127.0.0.1", "127.0.0.1:", ":7654", "::1:7654", "127.0.0.1:0", "127.0.0.1:99999", "[::1]"):
         ends(b.run("run", "add 1", "--server", server), 2, "--server")
+    for server in ("https://127.0.0.1:7654", "HTTPS://db.example.test"):
+        got = ends(b.run("run", "add 1", "--server", server), 2, "can't use https", "no encryption")
+        assert "isn't this machine" not in got[2]
     ends(b.run("run", "select rows 1", "--server", f"localhost:{b.server.port}"), 0)
     ends(b.run("run", "select rows 1", "--allow-unprotected"), 0)
 
@@ -568,6 +620,10 @@ def the_shell_from_a_pipe(b):
     code, out, said = run("select 1;\nselect 2;\n", None)
     assert code == 0 and out.count("(1 row)") == 2 and said == "", f"there were prompts: {said!r}"
     assert run("select 1;")[0] == 0 and run("")[0] == 0 and run("exit\nbad;\n")[0] == 0
+    # `\\c` with nothing typed does nothing.
+    server = shop()
+    ends(run("\\c\nselect 1;\n\\c\n\\c\nselect\n\\c\nselect 2;\n", server.port), 0)
+    assert [(a["query"], "write_id" in a) for a in server.asked] == [("select 1;", False), ("select 2;", False)], f"it sent {server.asked}"
     # What went wrong shows at the end, and it goes on.
     server = shop()
     ends(run("bad;\nselect 1;\n", server.port), 1, "Code: bad")

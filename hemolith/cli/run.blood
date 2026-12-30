@@ -8,7 +8,7 @@ priv fn run_one(o: RunOptions) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Usage } {
     // Everything about the command itself is checked before it asks for a password.
     let query = find_request(o)?
-    let ask = hemolith.client.Ask { query, parameters: read_parameters(o)?, write_id: read_write_id(o.write_id)? }
+    let ask = hemolith.client.Ask { query, parameters: read_parameters(o)?, write_id: read_write_id(o.write_id)?, time_limit_ms: .Some(read_time_limit(o.connection)?) }
     if ask.write_id.is_some() && !o.structure && hemolith.client.only_reads(ask.query) { fail usage("--write-id is for a write, and this request only reads.") }
     let db = connect(o.connection)?
     defer hemolith.client.Client.close(move db)
@@ -25,7 +25,7 @@ priv enum Source { Command, Shell }
 priv fn send(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, format: Format, source: Source, mut lost: Option<std.Uuid>) -> u8
     needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     let is_write = structure || ask.write_id.is_some() || !hemolith.client.only_reads(ask.query)
-    let p = new_printer(format, is_write)
+    let p = new_printer(format, is_write, source)
     if is_write {
         let sent = if structure { try db.change_structure(ask) } else { try db.write(ask) }
         let done = match move sent { .Ok(done) => move done, .Err(e) => {

@@ -1,9 +1,17 @@
 // One value as text, and keeping control characters away from a terminal.
 namespace hemolith.cli
 
+/// What [[cell_text]] needs for a column of this type. Making one takes far longer than using it.
+priv fn cell_writer(kind: hemolith.wire.ColumnType) -> hemolith.wire.AnswerWriter fails { hemolith.wire.Error } {
+    let w = hemolith.wire.AnswerWriter.new()
+    w.columns([hemolith.wire.Column { name: "", kind: kind.clone() }])?
+    w.clear_ready()
+    w
+}
+
 /// The text of one cell, or `.None` if it's missing. Everything but text and choices looks just as it does in
-/// the server's JSON, without the quotes.
-priv fn cell_text(kind: hemolith.wire.ColumnType, cell: hemolith.wire.Cell) -> Option<str> fails { hemolith.wire.Error } {
+/// the server's JSON, without the quotes. `w` is the column's own.
+priv fn cell_text(mut w: hemolith.wire.AnswerWriter, kind: hemolith.wire.ColumnType, cell: hemolith.wire.Cell) -> Option<str> fails { hemolith.wire.Error } {
     match cell {
         .Value(.Missing) => return .None,
         .Value(.Text(s)) => return .Some(s.clone()),
@@ -12,15 +20,14 @@ priv fn cell_text(kind: hemolith.wire.ColumnType, cell: hemolith.wire.Cell) -> O
         _ => (),
     }
     // The same code that writes the server's answers, so a number can't look different here.
-    let w = hemolith.wire.AnswerWriter.new()
-    w.columns([hemolith.wire.Column { name: "", kind: kind.clone() }])?
-    w.clear_ready()
     w.begin_row()?
     hemolith.client.write_cell(mut w, kind, cell)?
     w.end_row()?
     let row = std.text.from_utf8_lossy(w.ready())
-    // It's `[…]`, and what was text there has quotes around it. None of those need escapes.
-    let inner = row[1..row.len() - 1]
+    w.clear_ready()
+    // It's `[…]`, with a comma before it after the first. What was text there has quotes around it, and none of
+    // those need escapes.
+    let inner = row[(if row.starts_with(",") { 2 } else { 1 })..row.len() - 1]
     .Some(if inner.starts_with("\"") { "${inner[1..inner.len() - 1]}" } else { "$inner" })
 }
 
