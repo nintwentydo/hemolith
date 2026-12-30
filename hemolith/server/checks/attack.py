@@ -543,14 +543,19 @@ def half_then_reset(server, ann):
 
 def slow_reader(server, ann):
     """A reader that takes almost nothing holds up its own query, and only until its time is up."""
+    before = server.log().count("code=out_of_time")
     s = connect(server.port, small_window=True)
-    s.sendall(post(ann, b'{"database":"shop","query":"rows 1000000","time_limit_ms":1000}'))
-    time.sleep(2)
-    got, end = read_all(s)
+    s.sendall(post(ann, b'{"database":"shop","query":"rows 1000000","time_limit_ms":3000}'))
+    # Nothing is read until it's over. The answer is far more than the connection can hold, so the server is stuck
+    # sending it, and only its look at the time there can end this.
+    started = time.monotonic()
+    while server.log().count("code=out_of_time") == before:
+        expect(took_since(started) < 10, "a query went on after its time was up, because nobody read its answer")
+        time.sleep(0.02)
+    got, _ = read_all(s)
     expect(b'"complete"' not in got, "a cut answer said it was complete")
     expect(not got.endswith(b"0\r\n\r\n"), "a cut answer had HTTP's ending")
     s.close()
-    wait_for_log(server, "code=out_of_time")
 
 
 def saved_too_late(server, ann):
@@ -1347,7 +1352,7 @@ SLOW_ATTACKS = [
     ("upkeep beside requests", upkeep, {"idle_time_ms": 60_000}, 0),
     ("upkeep once more at the end", stop_after_upkeep, {"idle_time_ms": 60_000}, 1),
     ("a log that nobody reads", log_nobody_reads, {}, 0),
-    ("a log with every request", log_has_everything, {}, 1),
+    ("a log with every request", log_has_everything, {"idle_time_ms": 60_000}, 1),
     ("named requests", named_requests, {"request_time_ms": 1000}, 0),
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
