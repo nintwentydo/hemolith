@@ -249,6 +249,8 @@ class Maker:
                 # Unique rules and checks sometimes don't suit the rows. Anything else is a mistake in here.
                 if error.code not in ("unique_clash", "check_failed", "duplicate_name") or tries == 499:
                     raise Different(f"The tables and rows follow every rule, and the reference refuses them with {error.code}.") from None
+            except Exception as error:
+                raise Different(f"The reference broke on some tables and rows: {error!r}") from None
 
     def tables(self):
         names = self.rng.sample(["Shop", "Trip", "Person", "Note", "Item"], self.rng.randint(1, 4))
@@ -738,7 +740,7 @@ class Checks:
         (self.engine or self.program or types.SimpleNamespace(close=lambda: None)).close()
 
     def ask(self, case, text=None, rows=None):
-        db = Database(most_work=200_000)
+        db = Database(most_work=30_000)
         db.open(case.schema, rows or case.rows)
         before = db.dump()
         try:
@@ -1049,7 +1051,7 @@ def read_back(case):
 STATIC = {"syntax", "too_deep", "unsupported", "unknown_table", "unknown_field", "unknown_function", "unknown_param", "duplicate_name",
           "reserved_name", "type_mismatch", "use_is_null", "many_rows", "whole_row", "misplaced_total", "not_fixed", "having_needs_group",
           "repeats", "distinct_total", "count_row", "distinct_order", "bad_sort", "same_both_sides", "needs_where", "bad_count", "bad_ends",
-          "bad_cost", "bad_rule", "id_fixed"}
+          "bad_cost", "bad_rule", "id_fixed", "work_limit"}     # These tables are far too small to reach the limit.
 
 
 def could_repeat(case):
