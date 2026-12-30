@@ -5,8 +5,8 @@ Build both programs first, from the workspace root:
     blood build hemolith.log_check.main --release -o ./log_check
 Run: python3 hemolith/store/checks/timing.py PART ./store_check ./log_check FOLDER...   (one folder on each disk to test)
 
-PART is saves, reads, opening or memory. Each takes a few minutes. Every row is 100 bytes. The ways take turns, so other work slows
-them all alike, and each number is the middle of the rounds.
+PART is saves, reads, opening or memory. Each takes a few minutes, and memory=64,16 only does 64 MB of memory with a 16 MB log. Every
+row is 100 bytes. The ways take turns, so other work slows them all alike, and each number is the middle of the rounds.
 """
 import os
 import shutil
@@ -14,6 +14,8 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 ROWS = 1_000_000
 
@@ -114,20 +116,50 @@ def opening(program, _log, parent):
                 print(f'| {used / 1e6:.0f} MB, {each} to a write | {changed:,} | {first / 1000:,.0f} | {again / 1000:,.0f} |', flush=True)
 
 
-def memory(program, _log, parent):
-    print('| Memory | Log limit | Rows a second | Pages written for each row | Tidy-ups | Slowest write, ms |\n| --- | --- | --- | --- | --- | --- |')
+class Plain(threading.Thread):
+    """Ten plain writes and flushes a second while something else runs, to tell a slow store from a slow disk."""
+
+    def __init__(self, folder):
+        super().__init__()
+        self.path, self.done, self.took = folder + '/plain', threading.Event(), []
+
+    def run(self):
+        fd = os.open(self.path, os.O_CREAT | os.O_WRONLY)
+        while not self.done.wait(0.1):
+            start = time.monotonic()
+            os.pwrite(fd, b'x' * 4096, 0)
+            os.fdatasync(fd)
+            self.took.append(time.monotonic() - start)
+        os.close(fd)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.done.set()
+        self.join()
+
+
+def memory(program, _log, parent, only=''):
+    """Rows all over a table of 4 million, until the log has filled up a few times. ONLY is one memory size and log limit, as in 64,16."""
+    print('| Memory | Log limit | Rows changed | Rows a second | Pages written for each row | Tidy-ups | Slowest write, ms | Slowest plain flush meanwhile, ms |\n' + '| --- ' * 8 + '|')
     for cache in (64, 256, 1024):
         for log in (16, 64, 256):
-            with Database(program, parent, rows=4_000_000) as db:
-                writes, changed, took, _, slowest, written, tidied, waiting = db.run('save', callers=8, each=100, cache=cache, log=log, millis=10_000)
-                print(f'| {cache} MB | {log} MB | {changed * 1e6 / took:,.0f} | {(written + waiting) / changed:.2f} | {tidied} | {slowest / 1000:,.0f} |', flush=True)
+            if only and only != f'{cache},{log}':
+                continue
+            with Database(program, parent, rows=4_000_000) as db, Plain(db.folder) as plain:
+                changes = log * 1_000_000 // 108 * (5 if log == 16 else 3)
+                writes, changed, took, _, slowest, written, tidied, waiting = db.run('save', callers=8, each=100, cache=cache, log=log, millis=200_000, changes=changes)
+                print(f'| {cache} MB | {log} MB | {changed:,} | {changed * 1e6 / took:,.0f} | {(written + waiting) / changed:.2f} | {tidied} | {slowest / 1000:,.0f} | {max(plain.took) * 1000:,.0f} |', flush=True)
 
 
 def main():
     part, program, log, *folders = sys.argv[1:]
+    part, _, only = part.partition('=')
     for i, folder in enumerate(folders):
         print(f'\nDisk {i + 1}', flush=True)
-        globals()[part](os.path.abspath(program), os.path.abspath(log), folder)
+        globals()[part](os.path.abspath(program), os.path.abspath(log), folder, *([only] if only else []))
 
 
 if __name__ == '__main__':

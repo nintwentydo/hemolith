@@ -17,7 +17,7 @@ It puts three packages together: [pages](../pages) has the trees, [cache](../cac
 1. `create(folder, options)` once.
 2. `open(folder, options, apply)`. After a crash, `apply` gets each saved record that isn't in the data file yet, oldest first, and has to make the same changes again. Only one program can have a database open.
 3. **Give each thread its own `Session`.** Close it when the thread is done. Every session has to be closed before the database can be, and Blood won't compile code that forgets.
-4. **Call `Session.upkeep` about ten times a second, from a thread and session of its own.** It does the tidy-ups, and leaves a note in the log that everything so far is safe. Without that note, damage to the last few saves looks just like a power cut. When there's nothing new to say, it writes nothing.
+4. **Call `Session.upkeep` about ten times a second, from a thread and session of its own.** It does the tidy-ups, and leaves a note in the log that everything so far is safe. Without that note, damage to the last few saves looks just like a power cut. About once a second it also lets writes try a disk that was full again. When there's nothing new to say, it writes nothing.
 5. To read, take a `Snapshot` with `read`, look at its trees, and close it. While it's open the data file keeps every page it might need, so the file can grow.
 6. To write, call `begin`, change what you like, then end it in one of three ways:
 
@@ -60,7 +60,7 @@ Locks are always taken in this order: the write's turn, the data file's turn, gr
 | Error | What to do |
 | --- | --- |
 | `database_stopped` | Close it and open it again. A write that got this may or may not be there |
-| `disk_full` | Free some space, or delete something. Reading still works |
+| `disk_full` | Free some space, or delete something. Reading still works. Saving works again about a second after there's room, or straight after `Session.tidy`. If nobody calls `upkeep`, it takes 100 refusals |
 | `write_too_large` | Split the write, or raise `write_bytes` |
 | `disk_keeps_failing` | Check the disk and restart the computer. Then open it once with `machine_restarted` |
 | `log_damaged` or `bad_root` | Restore a backup. Opening would mean losing saves without saying so |
@@ -85,7 +85,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | --- | --- |
 | `power:` | Cut the power at every write and flush of made-up days, keep any mix of the unflushed pieces, and cut it again while opening |
 | `errors:` | Fail each write, flush and read in turn, and fail the same flush again and again |
-| `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on |
+| `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room |
 | `damage:` | Damage every page and every block of the log, and cut the log's files short |
 | `threads:` | Many writers and readers on real threads, with power cuts and failed flushes, and with far less memory than data |
 | `model:` | Try every order of events in the design, with two writers sharing flushes |

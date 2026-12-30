@@ -59,7 +59,7 @@ priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line
 
 /// `name=number` arguments, for whichever timings want them. Memory and the log's limit are in megabytes.
 @derive(Copy)
-priv struct Wanted { rows: u64 = 100_000, callers: u64 = 1, millis: u64 = 1000, each: u64 = 1, cache: u64 = 64, log: u64 = 64, readers: u64 = 0, upkeep: u64 = 1 }
+priv struct Wanted { rows: u64 = 100_000, callers: u64 = 1, millis: u64 = 1000, each: u64 = 1, cache: u64 = 64, log: u64 = 64, readers: u64 = 0, upkeep: u64 = 1, changes: u64 = 0 }
 
 priv fn wanted(args: Vec<str>) -> Wanted fails { Broken } {
     let w = Wanted {}
@@ -70,7 +70,7 @@ priv fn wanted(args: Vec<str>) -> Wanted fails { Broken } {
         let n = std.num.parse_u64(pair[1]) ?? { fail Broken.BadCommand }
         match pair[0] {
             "rows" => w.rows = n, "callers" => w.callers = n, "millis" => w.millis = n, "each" => w.each = n,
-            "cache" => w.cache = n, "log" => w.log = n, "readers" => w.readers = n, "upkeep" => w.upkeep = n,
+            "cache" => w.cache = n, "log" => w.log = n, "readers" => w.readers = n, "upkeep" => w.upkeep = n, "changes" => w.changes = n,
             _ => fail Broken.BadCommand,
         }
     }

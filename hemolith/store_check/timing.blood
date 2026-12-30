@@ -27,13 +27,13 @@ priv fn no_counts() -> Counts {
     }
 }
 
-/// Saves until the time is up. An order changes 5 rows and adds 6, and anything else changes `each` rows anywhere.
+/// Saves until the time is up, or until everyone together has changed `changes` rows if that's not 0. An order changes 5 rows and adds 6, and anything else changes `each` rows anywhere.
 priv fn save_until(db: hemolith.store.Store, w: Wanted, who: u64, order: bool, until: u64, c: Counts) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.store.Error } {
     let s = db.open_session()?
     defer s.close()
     let x = who * 7919 + 3
     let mine: u64 = 0
-    while std.sys.Clock.now() < until {
+    while std.sys.Clock.now() < until && (w.changes == 0 || c.rows.load(.Relaxed) < w.changes) {
         let changes = if order { 5 } else { w.each }
         let rows = [{ x = stir(x + i); (x % w.rows, x) } for i in 0u64..changes]
         // New rows go at the end of each caller's own range, as they do for things like order lines.
