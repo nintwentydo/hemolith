@@ -327,8 +327,8 @@ def to_json(value, type):
         return clock_text(value)
     if kind == "timestamp":
         return f"{value.date().isoformat()}T{clock_text(value.time())}Z"
-    if kind == "row":
-        return value.id if len(type.tables) == 1 else {"table": value.table, "id": value.id}
+    if kind in ("row", "table_and_id"):
+        return value.id if kind == "row" and len(type.tables) == 1 else {"table": value.table, "id": value.id}
     return value
 
 

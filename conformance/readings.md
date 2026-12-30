@@ -54,7 +54,7 @@ Someone building an app would run into these before the rest. The tables further
 | `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. For the same reason, `a` and `b` can't have an `inverse` each (`end_inverse`). The pair can, as in `two-way`. |
 | `two-way-unique` | `unique (a, b)` treats both orders as one pair. A unique rule on only one of the two ends is refused. |
 | `check-own-row` | A check reads its own row and nothing else. It can't follow a reference. |
-| `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. A dot through it is `unsupported`. |
+| `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. `owner.id` gives its table and ID together, and it's missing if the reference is. You can do the same things with `owner.id` as with `owner`, and also show it, count it and use `select distinct`. Two are equal if the table and the ID both are. It can't be sorted (`type_mismatch`), because nothing says which table comes first. That goes for `<`, `min` and `max` too. It can't meet an ID on its own, such as `uuid '…'`, because that doesn't say which table it's from. Any other field after the dot is `unsupported`. |
 
 ## Values
 

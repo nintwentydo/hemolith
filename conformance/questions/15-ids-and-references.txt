@@ -296,6 +296,367 @@ delete one from Photo where title = 'first'
 --- refuse delete_blocked
 blocked by Comment.on_what 2
 
+=== The ID of a reference to several tables comes with its table
+why: Comment 1 is on post p1, comment 2 on photo h1 and comment 3 on nothing, so its whole value is missing. Reply 1 answers comment 2, reply 2 answers comment 3, and reply 3 answers nothing. The last two find no reference to read.
+reading: several-tables, heading-text
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional inverse comments);
+create table Reply (n int, answers references Comment optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["first"]
+table Comment n on_what
+c1 [1, "@p1"]
+c2 [2, "@h1"]
+c3 [3, null]
+table Reply n answers
+r1 [1, "@c2"]
+r2 [2, "@c3"]
+r3 [3, null]
+--- ask
+select n, on_what.id from Comment order by n
+--- answer
+{"n": "int", "id": "table_and_id"}
+[1, {"table": "Post", "id": "@p1"}]
+[2, {"table": "Photo", "id": "@h1"}]
+[3, null]
+--- ask
+select n, answers.on_what.id as what from Reply order by n
+--- answer
+{"n": "int", "what": "table_and_id"}
+[1, {"table": "Photo", "id": "@h1"}]
+[2, null]
+[3, null]
+--- ask
+select one(Comment where n = 1).on_what.id as what, list(on_what.id from Comment order by n desc) as l from Photo
+--- answer
+{"what": "table_and_id", "l": "list(table_and_id)"}
+[{"table": "Post", "id": "@p1"}, [null, {"table": "Photo", "id": "@h1"}, {"table": "Post", "id": "@p1"}]]
+--- ask
+select title, list(n, on_what.id from comments) as l from Post
+--- answer
+{"title": "text", "l": "list(int, table_and_id)"}
+["first", [[1, {"table": "Post", "id": "@p1"}]]]
+
+=== Only the ID can be read through a reference to several tables
+why: A dot can't say which table's field it means, even where every table has one called title. A name no table has is refused the same way. What comes back from .id is one value, so it has no fields of its own.
+reading: several-tables
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, on_what references Post | Photo optional inverse comments)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Comment n on_what
+c1 [1, "@p1"]
+--- ask
+select on_what.title from Comment
+--- refuse unsupported
+--- ask
+select n from Comment where on_what.nothing is null
+--- refuse unsupported
+--- ask
+select count(on_what.comments) as n from Comment
+--- refuse unsupported
+--- ask
+select on_what.id.table from Comment
+--- refuse unknown_field
+--- ask
+select on_what.id.id from Comment
+--- refuse unknown_field
+--- ask
+select on_what as what from Comment
+--- refuse whole_row
+--- ask
+create table Pin (what references Post | Photo optional, check (what.id is null))
+--- refuse bad_rule
+
+=== An ID with its table is equal only if both are
+why: The first post and the first photo have the same ID, ending in a. By row, what and also are: post a and post a; post a and photo a; photo a and photo a; nothing and nothing; post b and post a. So 1 and 3 match, 2 and 5 don't, and 4 is neither. The post field is post a, b, a, nothing and b, so only 1 and 5 match what. Row 3 has the same ID in the wrong table.
+reading: several-tables, own-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, also references Photo | Post optional, post references Post optional)
+--- rows
+table Post title
+table Photo title
+table Comment n what also post
+--- ask
+insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'post a';
+insert into Post set id = '019b0000-0000-7000-8000-00000000000b', title = 'post b';
+insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'photo a';
+insert into Comment set n = 1, what = one(Post where title = 'post a'), also = one(Post where title = 'post a'), post = one(Post where title = 'post a');
+insert into Comment set n = 2, what = one(Post where title = 'post a'), also = one(Photo), post = one(Post where title = 'post b');
+insert into Comment set n = 3, what = one(Photo), also = one(Photo), post = one(Post where title = 'post a');
+insert into Comment set n = 4;
+insert into Comment set n = 5, what = one(Post where title = 'post b'), also = one(Post where title = 'post a'), post = one(Post where title = 'post b')
+--- changed 8
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "post a"}
++ Post {"id": "019b0000-0000-7000-8000-00000000000b", "title": "post b"}
++ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "photo a"}
++ Comment {"n": 1, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "also": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000a"}
++ Comment {"n": 2, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "also": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000b"}
++ Comment {"n": 3, "what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, "also": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000a"}
++ Comment {"n": 4, "what": null, "also": null, "post": null}
++ Comment {"n": 5, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}, "also": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, "post": "019b0000-0000-7000-8000-00000000000b"}
+--- ask
+select n from Comment where what.id = also.id order by n
+--- answer
+{"n": "int"}
+[1]
+[3]
+--- ask
+select n from Comment where what.id != also.id order by n
+--- answer
+{"n": "int"}
+[2]
+[5]
+--- ask
+select n from Comment where not (what.id = also.id) order by n
+--- answer
+{"n": "int"}
+[2]
+[5]
+--- ask
+select n from Comment where what.id = post.id order by n
+--- answer
+{"n": "int"}
+[1]
+[5]
+--- ask
+select n from Comment where post.id != what.id order by n
+--- answer
+{"n": "int"}
+[2]
+[3]
+--- ask
+select n from Comment where what.id = one(Photo).id order by n
+--- answer
+{"n": "int"}
+[3]
+--- ask
+select n from Comment where one(Post where title = 'post a').id = what.id order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+--- ask
+select n from Comment where what.id is null
+--- answer
+{"n": "int"}
+[4]
+--- ask
+select n, exists(Comment as other where other.what.id = c.also.id and other.n != c.n) as elsewhere from Comment as c where what.id is not null order by n
+--- answer
+{"n": "int", "elsewhere": "boolean"}
+[1, true]
+[2, true]
+[3, false]
+[5, true]
+
+=== Count and group by an ID with its table
+why: The post and the photo have the same ID, ending in a. What points at post a twice, photo a once, post b once and nothing once. That's four values, three of them different. Grouping by the reference or by its ID gives the same four groups.
+reading: several-tables, missing-group, count-reference, list-distinct
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional)
+--- rows
+table Post title
+table Photo title
+table Comment n what
+--- ask
+insert into Post set id = '019b0000-0000-7000-8000-00000000000a', title = 'post a';
+insert into Post set id = '019b0000-0000-7000-8000-00000000000b', title = 'post b';
+insert into Photo set id = '019b0000-0000-7000-8000-00000000000a', title = 'photo a';
+insert into Comment set n = 1, what = one(Post where title = 'post a');
+insert into Comment set n = 2, what = one(Post where title = 'post a');
+insert into Comment set n = 3, what = one(Photo);
+insert into Comment set n = 4;
+insert into Comment set n = 5, what = one(Post where title = 'post b')
+--- changed 8
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "title": "post a"}
++ Post {"id": "019b0000-0000-7000-8000-00000000000b", "title": "post b"}
++ Photo {"id": "019b0000-0000-7000-8000-00000000000a", "title": "photo a"}
++ Comment {"n": 1, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}}
++ Comment {"n": 2, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}}
++ Comment {"n": 3, "what": {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}}
++ Comment {"n": 4, "what": null}
++ Comment {"n": 5, "what": {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}}
+--- ask
+select count(what.id) as n, count(distinct what.id) as things from Comment
+--- answer
+{"n": "int", "things": "int"}
+[4, 3]
+--- ask
+select distinct what.id from Comment
+--- answer any order
+{"id": "table_and_id"}
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}]
+[{"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}]
+[null]
+--- ask
+select what.id, sum(n) as total from Comment group by what
+--- answer any order
+{"id": "table_and_id", "total": "int"}
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, 3]
+[{"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}, 3]
+[{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}, 5]
+[null, 4]
+--- ask
+select sum(n) as total, what.id from Comment group by what.id having count(*) = 1 order by max(n)
+--- answer
+{"total": "int", "id": "table_and_id"}
+[3, {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]
+[4, null]
+[5, {"table": "Post", "id": "019b0000-0000-7000-8000-00000000000b"}]
+--- ask
+select list(distinct what.id from Comment where n < 4) as l from Photo
+--- answer
+{"l": "list(table_and_id)"}
+[{"any order": [{"table": "Post", "id": "019b0000-0000-7000-8000-00000000000a"}, {"table": "Photo", "id": "019b0000-0000-7000-8000-00000000000a"}]}]
+--- ask
+select n from Comment group by what.id
+--- refuse not_fixed
+
+=== An ID with its table can't be sorted
+why: Nothing says whether a post comes before a photo. There's one comment, so there'd be nothing to put in order anyway.
+reading: several-tables, sortable
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, also references Post | Photo optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Comment n what also
+c1 [1, "@p1", null]
+--- ask
+select n from Comment order by what.id
+--- refuse type_mismatch
+--- ask
+select what.id as shown from Comment order by shown desc
+--- refuse type_mismatch
+--- ask
+select list(n from Comment order by what.id) as l from Post
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id < also.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id >= one(Post).id
+--- refuse type_mismatch
+--- ask
+select min(what.id) as least from Comment
+--- refuse type_mismatch
+--- ask
+select max(what.id) as most from Comment
+--- refuse type_mismatch
+
+=== What an ID with its table can't be compared with
+why: It has to meet a value that also says which table it's from, and that table has to be one of its own. A row isn't an ID, with one table or several.
+reading: several-tables, row-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Comment (n int, what references Post | Photo optional, post references Post optional)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+table Comment n what post
+c1 [1, "@p1", "@p1"]
+--- ask
+select n from Comment where what.id = uuid '019b0000-0000-7000-8000-000000000001'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = '019b0000-0000-7000-8000-000000000001'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = $id
+--- params
+{"id": "@p1"}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = $id
+--- params
+{"id": {"table": "Post", "id": "@p1"}}
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = one(Comment).id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = what
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = what.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what = post.id
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = 'Post'
+--- refuse type_mismatch
+--- ask
+select n from Comment where what.id = null
+--- refuse use_is_null
+--- ask
+select n from Comment where what.id = what.id
+--- refuse same_both_sides
+
+=== Set a reference from an ID with its table
+why: What allows both tables, so it can take what another field like it has, whichever table that is. Copying a missing one clears it. The post field allows only posts, and what could be a photo, so that's refused even in a row where it's a post.
+reading: several-tables, set-by-id
+--- schema
+create table Post (title text);
+create table Photo (title text);
+create table Video (title text);
+create table Comment (n int, what references Post | Photo optional, also references Photo | Post | Video optional, post references Post optional);
+create table Pin (what references Post | Photo)
+--- rows
+table Post title
+p1 ["first"]
+table Photo title
+h1 ["photo"]
+table Video title
+table Comment n what also post
+c1 [1, "@p1", null, null]
+c2 [2, "@h1", null, null]
+c3 [3, null, "@p1", null]
+table Pin what
+--- ask
+update Comment set also = what.id where true
+--- changed 3
+--- after
+~ c1 {"also": {"table": "Post", "id": "@p1"}}
+~ c2 {"also": {"table": "Photo", "id": "@h1"}}
+~ c3 {"also": null}
+--- ask
+insert into Pin set what = one(Comment where n = 2).what.id
+--- changed 1
+--- after
++ Pin {"what": "@h1"}
+--- ask
+insert into Pin set what = one(Comment where n = 3).what.id
+--- refuse needs_value
+--- ask
+update Comment set post = what.id where n = 1
+--- refuse type_mismatch
+--- ask
+update Comment set what = also.id where n = 1
+--- refuse type_mismatch
+
 === The wrong table for a reference to several
 why: A comment can be on a post or a photo, and not on another comment. An ID on its own doesn't say which of the two tables it's from, with uuid in front or without. The ID of a post does say.
 reading: several-tables, typed-literals

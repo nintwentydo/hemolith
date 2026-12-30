@@ -171,7 +171,8 @@ class Evaluator:
                 base = self.value(node.base, frame)
                 if base is None:
                     return None
-                return base.values[node.name] if isinstance(base, Route) else self.stored(base, node.at)[node.name]
+                found = base.values if isinstance(base, Route) else self.stored(base, node.at)
+                return base if node.type.name == "table_and_id" else found[node.name]
             case Heading():
                 return frame.out[node.index]
             case Sum():
@@ -218,7 +219,7 @@ class Evaluator:
             return None
         if node.type == FLOAT:
             return to_float(Fraction(value), node.at)
-        if node.type.name == "row":
+        if node.type.name in ("row", "table_and_id"):
             return Ref(node.value.type.tables[0], value)     # The ID's own table. The field might allow several.
         if not fits_decimal(value, node.type.places):
             raise Refused("bad_value", f"The value of {node.said!r} doesn't fit a {node.type}. Hemolith doesn't round.",
