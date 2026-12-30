@@ -86,6 +86,79 @@ test "a table that knows its highest row matches a plain list" (seed: u64) {
     assert arrays > 5_000 && fallbacks == 3
 }
 
+/// Asks the table and the plain list for the place of `key`, and adds it if it's new.
+priv fn check_key(mut table: RowTable, mut p: Plain, key: u64, mut meter: Meter) fails { Stop } {
+    let wanted = plain_place(p, key)
+    assert find_place(table, key, mut meter)? == wanted
+    let place = find_or_add(mut table, key, p.keys, 0, mut meter)?
+    assert place == if wanted == NO_PLACE { p.keys.len().to_u32() } else { wanted }
+    if wanted == NO_PLACE { p.keys.push(key) }
+}
+
+test "a row past the highest one keeps the table off the array for good" {
+    // The table would switch to the array at 32 keys. The high row comes before that, or after.
+    // The last two stop soon after it, before the table grows and finds the high row again.
+    for (high_at, count) in [(0u64, 200u64), (10, 200), (31, 200), (32, 200), (33, 200), (60, 200), (33, 34), (60, 61)] {
+        let table = new_row_table()
+        set_highest(mut table, 300)
+        let meter = plenty()
+        clear_table(mut table)
+        let p = Plain { keys: [] }
+        let used_array = false
+        for i in 0..count {
+            if i == high_at { check_key(mut table, mut p, 5_000_000_000, mut meter)? }
+            check_key(mut table, mut p, i, mut meter)?
+            if i < high_at { used_array = used_array || table.is_direct } else { assert !table.is_direct }
+        }
+        assert used_array == (high_at > 32)
+        // The next anchor's rows are all low, but the source has been wrong once already.
+        clear_table(mut table)
+        p.keys.clear()
+        for i in 0..200u64 {
+            check_key(mut table, mut p, i, mut meter)?
+            assert !table.is_direct
+        }
+    }
+}
+
+test "a table counts exactly the memory it holds" {
+    for highest in [100u64, 5_000, 70_000, std.u64.MAX] {
+        let table = new_row_table()
+        set_highest(mut table, highest)
+        let meter = plenty()
+        for count in [50u64, 9_000, 300, 20_000] {
+            clear_table(mut table)
+            let keys: Vec<u64> = []
+            for i in 0..count {
+                // Rows past the highest one, for the lower two.
+                let key = i * 3
+                if find_or_add(mut table, key, keys, 0, mut meter)?.to_u64() == keys.len() { keys.push(key) }
+                let held = table.slots.cap() * std.mem.size_of<Slot>() + table.places.cap() * std.mem.size_of<u32>()
+                assert PLENTY.memory - meter.memory_left == held
+            }
+        }
+        assert highest == std.u64.MAX || table.places.cap() > 0
+    }
+}
+
+test "every kind of walk uses the array when rows are numbered closely" {
+    // Rows 0 to 199, in a ring with shortcuts.
+    let links = [Link { link: i, start: i, end: (i + 1) % 200, cost: 1 } for i in 0..200u64]
+    for i in 0..200u64 { links.push(Link { link: 200 + i, start: i, end: (i * 7) % 200, cost: 2 }) }
+    let source = SortedLinks.new(links, false)
+    for (ask, is_pair) in [(Ask.Paths { steps: 3 }, true), (.Reachable, false), (.Reachable, true), (.Shortest, false), (.Shortest, true), (.Cheapest, false), (.Cheapest, true)] {
+        let walk = Walk.new(ask, only(0), if is_pair { only(93) } else { .Any }, PLENTY)?
+        provide { Links.Sorted(source) } { while walk.next()? {} }
+        let tables = match ask {
+            .Paths { .. } => (walk.exact.near.table.is_direct, walk.exact.far.table.is_direct),
+            .Reachable => if is_pair { (walk.reach.near.table.is_direct, walk.reach.far.table.is_direct) } else { (walk.reach.table.is_direct, true) },
+            .Shortest => (walk.steps.near.table.is_direct, !is_pair || walk.steps.far.table.is_direct),
+            .Cheapest => (walk.costs.near.table.is_direct, !is_pair || walk.costs.far.table.is_direct),
+        }
+        assert tables == (true, true)
+    }
+}
+
 test "a table that runs out of turns starts clean" {
     let table = new_row_table()
     let meter = plenty()

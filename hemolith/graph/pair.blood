@@ -6,12 +6,13 @@ priv fn search_pair<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan
     start_search(mut b.far, plan.other, reversed(plan.way), false, mut kit.meter)?
     b.near.is_paired = true
     b.far.is_paired = true
+    let ends = new_ends(plan)
     let best: Option<D> = .None
     while true {
         let .Some(near) = nearest(mut b.near) else { break }
         let .Some(far) = nearest(mut b.far) else { break }
         if best is .Some(total) && Distance.is_settled<D>(near, far, total) { break }
-        if waiting(b.near) <= waiting(b.far) {
+        if is_near_next(mut ends, mut kit, waiting(b.near), waiting(b.far))? {
             let met = b.near.distances.len()
             let _ = follow_nearest(mut b.near, mut kit)?
             best = best_meeting(b.near, b.far, met, best, mut kit.meter)?
@@ -50,8 +51,8 @@ priv fn best_meeting<D: Distance + Copy>(moved: Search<D>, still: Search<D>, met
 /// Makes one set of links back that covers every best route, and returns the far row's node.
 ///
 /// Distances never fall along a best route, so the rows the near side has followed come first.
-/// Every route crosses over once, to a row the near side has met but not followed. From there on,
-/// the far side has followed every row.
+/// Every route crosses over once, to a row the near side has met but not followed. That's the
+/// anchor, if the near side followed nothing. From there on, the far side has followed every row.
 priv fn join_sides<D: Distance + Copy>(mut b: Best<D>, plan: Plan, total: D, mut meter: Meter) -> u32 fails { Stop } {
     let edge: Option<D> = nearest(mut b.near)
     let place = find_place(b.near.table, plan.other, mut meter)?

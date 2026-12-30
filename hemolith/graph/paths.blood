@@ -30,7 +30,7 @@ priv fn new_paths(steps: u64) -> Paths {
 priv fn start_paths(mut p: Paths, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
     p.frames.clear()
     p.answered = false
-    if p.steps > FEW_STEPS && !has_enough_links(mut p.counted, mut kit, plan, p.steps)? { return }
+    if p.steps > FEW_STEPS && !has_enough_links(mut p.counted, mut kit, new_first_row(plan.anchor, plan.way, true), plan.both_ways, p.steps)? { return }
     keep_links(mut kit.batch, 0)
     clear_used(mut kit.used)
     start_route(mut kit.route, plan.anchor, plan.from_end, mut kit.meter)?
