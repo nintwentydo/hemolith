@@ -29,12 +29,33 @@ priv const BUILT_IN_TYPES: [str; 11] = [
     "text", "boolean", "bytes", "json", "enum", "int", "decimal", "float", "date", "time", "timestamp",
 ]
 
+/// The other words `create table` never reads as the name of an enum type, in any mix of capitals.
+/// The first few mean something else after a field's name, and the rest are types in other databases.
+/// They have to match `can_name_type` in the query package, or a structure could be printed that
+/// can't be loaded.
+priv const NOT_TYPE_NAMES: [str; 69] = [
+    "optional", "default", "inverse", "on", "by", "key", "integer", "bigint", "smallint", "tinyint", "mediumint", "int2", "int4", "int8",
+    "number", "serial", "bigserial", "smallserial", "varchar", "varchar2", "char", "character", "nvarchar", "nchar", "string", "str",
+    "clob", "tinytext", "mediumtext", "longtext", "citext", "numeric", "dec", "money", "real", "double", "float4", "float8", "bool", "bit",
+    "bytea", "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary", "image", "jsonb", "object", "timestamptz", "datetime",
+    "datetime2", "datetimeoffset", "smalldatetime", "timetz", "uuid", "uniqueidentifier", "interval", "array", "set", "vector", "tsvector",
+    "xml", "inet", "cidr", "point", "year", "reference",
+]
+
 /// Whether an enum type can be called this. If one were called `text`, its fields would print as
 /// `a text`, and that would load back as plain text.
 priv fn check_type_name(name: str) fails { Error } {
     check_name(name)?
     let lower = std.text.ascii_lower_str(name)
     for word in BUILT_IN_TYPES { if word == lower { fail about(.BuiltInType, "", name) } }
+    for word in NOT_TYPE_NAMES { if word == lower { fail clash(.ReservedName, "", name, "an enum type") } }
+}
+
+/// Whether an index can be called this. The query language refuses `create index concurrently on T`,
+/// because in other databases that isn't a name.
+priv fn check_index_name(name: str) fails { Error } {
+    check_name(name)?
+    if std.text.ascii_lower_str(name) == "concurrently" { fail clash(.ReservedName, "", name, "an index") }
 }
 
 @inline

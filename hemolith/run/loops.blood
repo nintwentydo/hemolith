@@ -82,7 +82,8 @@ priv fn count_buffers(mut r: Runner, n: u32) fails { Stop } {
     if size <= counted { return }
     if counted == 0 { r.counted.push(n) }
     r.states[n.to_u64()].counted = size
-    hold_other(mut r, size - counted)?
+    r.loop_bytes += size - counted
+    check_memory(mut r)?
 }
 
 /// What a batch holds for each row besides its bytes: its number, its ID and where it ends.
@@ -115,20 +116,30 @@ priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fail
                 reset(mut r, n, table, .PairScan { rows, a, b })
             }
         },
-        .Edges { table, .. } => {
-            reset(mut r, n, table, .InHand)
-            fill_from_route(mut r, n, false)
-        },
-        .Nodes { table, .. } => {
-            reset(mut r, n, table, .InHand)
-            fill_from_route(mut r, n, true)
-        },
+        .Edges { table, .. } => start_on_route(mut r, n, l, table, false)?,
+        .Nodes { table, .. } => start_on_route(mut r, n, l, table, true)?,
         .Routes(found) => {
             start_routes(p, mut r, found)?
             r.route_loop = n
             reset(mut r, n, found.table, .Routes)
         },
     }
+}
+
+/// Points a loop at the links or the rows of the route in hand.
+priv fn start_on_route(mut r: Runner, n: u32, l: Loop, table: u32, nodes: bool) needs { std.sys.Clock } fails { Stop } {
+    reset(mut r, n, table, .InHand)
+    fill_from_route(mut r, n, nodes)
+    // Fetching the rows counts them. If nothing reads them, going past them has to count.
+    if !l.reads_rows { pay_for(mut r, r.states[n.to_u64()].numbers.len())? }
+}
+
+/// Counts rows that came, or were gone past, and sees whether the request has to give up. Asking for some costs
+/// one even if none came. Otherwise a request could look for nothing for as long as it liked.
+priv fn pay_for(mut r: Runner, rows: u64) needs { std.sys.Clock } fails { Stop } {
+    let units = std.num.max(rows, 1)
+    check_time(mut r, units)?
+    spend(mut r, units)?
 }
 
 /// Says how many rows ought to be enough, once a loop has started, so that the first batch is no bigger
@@ -170,24 +181,31 @@ priv fn still_there(p: Plan, mut r: Runner, target: u32, to: hemolith.value.RowR
     if r.changed && !(p.nodes[target.to_u64()].op is .Row(_)) { let _ = follow_row(mut r, to, p.nodes[target.to_u64()].at)? }
 }
 
-priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> needs { Rows } fails { Stop } {
+priv fn row_number(mut r: Runner, to: hemolith.value.RowRef) -> Option<u64> needs { Rows, std.sys.Clock } fails { Stop } {
     if find_followed(r.followed, to) is .Some(i) { return .Some(r.followed.batch.number(i.to_u64())) }
     for i in 0..r.spots.len() {
         let spot = r.spots[i]
         if spot.buffer != NOTHING && spot.table == to.table && spot.id == to.id { return .Some(spot.number) }
     }
-    spend(mut r, 1)?
+    pay_for(mut r, 1)?
     Rows.number_of(to.table, to.id) catch { e => fail read_failed(mut r, e) }
 }
 
 /// The rows that point at one row. Without shortcuts, or if that row has gone, it looks at all of them.
-priv fn start_links(mut r: Runner, n: u32, to: hemolith.value.RowRef, index: u32, table: u32, instead: Coming) needs { Rows } fails { Stop } {
-    let number: Option<u64> = if r.shortcuts { row_number(mut r, to)? } else { .None }
+///
+/// If this login can't read that row's table, it mustn't learn whether the row is there from how much work this
+/// takes. So the work is the same either way.
+priv fn start_links(mut r: Runner, n: u32, to: hemolith.value.RowRef, index: u32, table: u32, instead: Coming) needs { Rows, std.sys.Clock } fails { Stop } {
+    let look = r.shortcuts && !(r.changed && has_number(r.unseen, to.table))
+    let number: Option<u64> = if look { row_number(mut r, to)? } else { .None }
     if number is .Some(row) {
         aim(mut r.states[n.to_u64()], .Links, index, RowAt { table: to.table, number: row })
     } else if !r.shortcuts || r.changed {
         // A row that's gone can only have anything pointing at it part way through a request.
         reset(mut r, n, table, instead)
+    } else {
+        // What it costs to find that nothing points at a row that's there.
+        pay_for(mut r, 1)?
     }
 }
 
@@ -200,8 +218,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32) needs {
             match found {
                 .Ref(to) => {
                     if to.table != table { return }
-                    spend(mut r, 1)?
-                    check_time(mut r, 1)?
+                    pay_for(mut r, 1)?
                     r.states[n.to_u64()].batch.reset(1, BATCH_BYTES)
                     Rows.find(table, [to.id], mut r.states[n.to_u64()].batch) catch { e => fail read_failed(mut r, e) }
                     if r.states[n.to_u64()].batch.len() != 1 { fail broken_storage(mut r) }
@@ -412,16 +429,15 @@ priv fn refill(p: Plan, mut r: Runner, n: u32, l: Loop) -> bool needs { Rows, st
         let got = r.states[n.to_u64()].batch.len()
         if got == 0 { fail broken_storage(mut r) }
         count_buffers(mut r, n)?
-        check_time(mut r, got)?
-        spend(mut r, got)?
+        pay_for(mut r, got)?
         return true
     }
     if !r.states[n.to_u64()].more { return false }
     let got = read_more(mut r.states[n.to_u64()]) catch { e => fail read_failed(mut r, e) }
     if got == 0 && r.states[n.to_u64()].more { fail broken_storage(mut r) }
+    if coming is .PairLinks && r.states[n.to_u64()].numbers.others().len() != got { fail broken_storage(mut r) }
     count_buffers(mut r, n)?
-    check_time(mut r, got)?
-    spend(mut r, got)?
+    pay_for(mut r, got)?
     got > 0
 }
 

@@ -34,7 +34,7 @@ priv fn select_columns(mut p: Parser) -> Vec<Column> fails { Stop } {
         columns.push(Column { value, alias, text })
         if !eat(mut p, .Comma) { break }
     }
-    columns
+    snug(move columns)
 }
 
 priv fn group_by(mut p: Parser) -> ExprList fails { Stop } {

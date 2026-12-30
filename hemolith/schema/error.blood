@@ -104,7 +104,7 @@ pub fn Error.message(e: Error) -> str {
     let main: str = match e.kind {
         .BadName => "A name is letters, digits and _, and doesn't start with a digit. \"$name\" isn't.",
         .LongName => "A name can have at most $MAX_NAME_BYTES characters, and \"$name\" is longer.",
-        .ReservedName => "The query language uses the word $name, so nothing can be called that.",
+        .ReservedName => if other.is_empty() { "The query language uses the word $name, so nothing can be called that." } else { "The query language reads $name as something else there, so $other can't be called that." },
         .BuiltInType => "$name is a built-in type, so an enum type can't be called that.",
         .UnknownTable => "There's no table called $name.",
         .UnknownField => "$owner has no field called $name.",

@@ -105,8 +105,8 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
             if !inserting {
                 fail refuse(mut c, .IdFixed, name.span, "A row keeps its ID for good. Insert a new row if you need another one.")
             }
-            let found = expression(mut c, q, sets[i].value)?
-            id = .Some(fit(mut c, q, move found, .Id([t.number]), "${t.name}.id")?)
+            let found = loose_expression(mut c, q, sets[i].value)?
+            id =.Some(fit(mut c, q, move found, .Id([t.number]), "${t.name}.id")?)
             order.push(NOTHING)
             continue
         }
@@ -118,7 +118,7 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
             for k in 0..t.fields.len() { names.push(t.fields[k].name.clone()) }
             fail refuse(mut c, .UnknownField, name.span, "${t.name} has no '${name.text}'. ${suggest(name.text, names)}")
         }
-        let found = expression(mut c, q, sets[i].value)?
+        let found = loose_expression(mut c, q, sets[i].value)?
         values[f.slot.to_u64()] = fit(mut c, q, move found, type_of(f.kind), "${t.name}.${f.name}")?
         order.push(f.slot.to_u32())
     }
@@ -133,7 +133,7 @@ priv fn is_param(q: Asked, at: hemolith.query.Span) -> bool {
 /// Makes a value fit the field it's going into, or refuses it.
 priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -> u32 fails { Stop } {
     if f.kind is .Null && !f.is_route { return f.node }
-    if wanted is .Json && !(f.soft is .No) { return fit_json(mut c, q, move f, place)? }
+    if wanted is .Json && !(f.soft is .No | .Choice | .Named) { return fit_json(mut c, q, move f, place)? }
     let found = meet(mut c, q, move f, wanted)?
     if found.is_route { plain(mut c, q, found, place)? }
     match wanted {
@@ -148,7 +148,8 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
             if found.kind == wanted { return found.node }
             return add_over(mut c, .ToDecimal { value: found.node, places }, found.at, found.node, true)
         },
-        .Int if found.kind is .Decimal(_) && is_param(q, found.at) => {
+        // It was sent as text. One that was sent as a decimal is refused below, as a written one is.
+        .Int if found.kind is .Decimal(_) && found.soft is .No && is_param(q, found.at) => {
             fail refuse(mut c, .BadValue, found.at, "${said(q, found.at)} doesn't fit $place, which is an int.")
         },
         .Row(targets) => {
@@ -194,6 +195,7 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fai
             match cell {
                 .Bool(x) => out.push_str(if x { "true" } else { "false" }),
                 .Int(x) => out.push_str("$x"),
+                .Decimal(x) => hemolith.value.push_decimal(mut out, x),
                 .Float(x) => hemolith.value.push_float(mut out, x) catch { e => fail refuse(mut c, .BadValue, f.at, e.message()) },
                 _ => {},
             }

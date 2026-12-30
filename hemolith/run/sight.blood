@@ -88,13 +88,13 @@ priv fn out_of_sight(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop 
 /// The tables that a login can't use at all. Someone who can change the structure can see all of it.
 priv fn hidden_tables(s: hemolith.schema.Schema, may: Need -> bool) -> Vec<u32> {
     let hidden: Vec<u32> = []
-    if may(Need { action: .Structure, table: 0 }) { return hidden }
-    for t in s.tables() {
-        let sees = false
-        for action in [Action.Read, .Add, .Change, .Delete] { if may(Need { action, table: t.number }) { sees = true } }
-        if !sees { hidden.push(t.number) }
-    }
+    for t in s.tables() { if !sees(t.number, may) { hidden.push(t.number) } }
     hidden
+}
+
+priv fn sees(table: u32, may: Need -> bool) -> bool {
+    for action in [Action.Read, .Add, .Change, .Delete] { if may(Need { action, table }) { return true } }
+    may(Need { action: .Structure, table: 0 })
 }
 
 priv fn first_refused(needs: Vec<Need>, may: Need -> bool) -> Option<Need> {

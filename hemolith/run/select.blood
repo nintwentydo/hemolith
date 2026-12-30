@@ -43,8 +43,9 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
         } else if !next(p, mut r, s.body)? { break }
         if refused is .Values { continue }
         row.clear()
+        let from = mark(r)
         if (try eval_all(p, mut r, s.columns, mut row)) is .Err(_) {
-            why = .Some(hold_back(mut r)?)
+            why = .Some(hold_back(mut r, from)?)
             refused = .Values
             continue
         }
@@ -56,8 +57,9 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
         if !s.order.is_empty() {
             r.columns.clear()
             for i in 0..row.len() { r.columns.push(row[i]) }
+            let from = mark(r)
             if (try eval_keys(p, mut r, s.order, mut row)) is .Err(_) {
-                why = .Some(hold_back(mut r)?)
+                why = .Some(hold_back(mut r, from)?)
                 refused = .Order
                 continue
             }
@@ -155,7 +157,7 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
             let before = mark(r)
             row.clear()
             if (try eval_all(p, mut r, s.group, mut row)) is .Err(_) {
-                why = .Some(hold_back(mut r)?)
+                why = .Some(hold_back(mut r, before)?)
                 continue
             }
             let (number, is_new) = place_cells(p, mut r, mut seen, row)?

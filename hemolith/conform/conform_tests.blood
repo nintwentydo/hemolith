@@ -103,7 +103,7 @@ test "parameters keep their type and every digit, or say why they can't" {
         ("1.0", .Float(1.0)), ("1e2", .Float(100.0)), ("1E+2", .Float(100.0)), ("0.1", .Float(0.1)), ("0.10", .Float(0.1)), ("-2.50e-1", .Float(-0.25)), ("1e300", .Float(1e300)),
         ("0.0", .Float(0.0)), ("0e5", .Float(0.0)), ("5e-324", .Float(5e-324)),
     ]
-    for i in 0..bare.len() { assert read_number(bare[i].0) == bare[i].1 }
+    for i in 0..bare.len() { assert "${read_number(bare[i].0)}" == "${bare[i].1}" }
     // The two zeros are equal as floats, so this looks at the text.
     let zeros: Vec<(str, str)> = [("-0.0", "-0.0"), ("-0e5", "-0.0"), ("-0.00", "-0.0"), ("0.0", "0.0"), ("0e5", "0.0")]
     for i in 0..zeros.len() { assert read_number(zeros[i].0) is .Float(x) && "$x" == zeros[i].1 }
@@ -115,6 +115,28 @@ test "parameters keep their type and every digit, or say why they can't" {
     let left = array(c)?
     let got: Vec<hemolith.run.Param> = []
     while next_item(mut left)? is .Some(item) { got.push(read_param(item)?) }
-    assert got[..5] == [hemolith.run.Param.Missing, .Bool(true), .Text("5"), .Json("{\"a\": [1.10]}"), .Json("[ 1 ]")]
-    assert got[5] is .Unusable(_) && got[6] == .Text("😀")
+    let wanted: Vec<hemolith.run.Param> = [.Missing, .Bool(true), .Text("5"), .Json("{\"a\": [1.10]}"), .Json("[ 1 ]")]
+    for i in 0..wanted.len() { assert "${got[i]}" == "${wanted[i]}" }
+    assert got[5] is .Unusable(_) && got[6] is .Text("😀")
+}
+
+test "only an object with a table, an ID and nothing else is a row" {
+    let id = "019b0000-0000-7000-8000-000000000001"
+    let cases: Vec<(str, str)> = [
+        ("{\"table\": \"Post\", \"id\": \"$id\"}", "row"), ("{\"id\":\"$id\",\"table\":\"Post\"}", "row"),
+        ("{\"table\": \"Post\", \"id\": \"not one\"}", "unusable"),
+        ("{\"table\": null, \"id\": \"$id\"}", "json"), ("{\"table\": 5, \"id\": \"$id\"}", "json"), ("{\"id\": \"$id\"}", "json"), ("{\"table\": \"Post\"}", "json"),
+        ("{\"table\": \"Post\", \"id\": \"$id\", \"x\": 1}", "json"), ("{\"table\": \"Post\", \"table\": \"Post\", \"id\": \"$id\"}", "json"),
+        ("{\"table\": \"Post\", \"table\": \"Post\"}", "json"), ("{\"table\": \"\\ud800\", \"id\": \"$id\"}", "json"), ("{}", "json"), ("{\"\\ud800\": \"a\"}", "json"),
+    ]
+    for i in 0..cases.len() {
+        let read: str = match read_param(std.json.Cursor.new(cases[i].0))? {
+            .Row { .. } => "row",
+            .Unusable(_) => "unusable",
+            .Json(_) => "json",
+            _ => "something else",
+        }
+        if read != cases[i].1 { dbg("${cases[i].0}: $read") }
+        assert read == cases[i].1
+    }
 }

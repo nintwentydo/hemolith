@@ -316,6 +316,7 @@ priv fn check_numbers(s: Schema) fails { Error } {
         for j in 0..t.uniques.len() { use_number(mut seen, s, t.uniques[j].number)? }
         for j in 0..t.indexes.len() {
             use_number(mut seen, s, t.indexes[j].number)?
+            if t.indexes[j].name is .Some(own) { check_index_name(own)? }
             claim(mut names, t.indexes[j].name, .IndexTaken, "")?
         }
     }

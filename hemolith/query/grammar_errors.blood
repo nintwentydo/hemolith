@@ -92,6 +92,26 @@ priv fn not_closed(mut p: Parser, expected: str) -> Stop {
     unexpected(mut p, expected, [.And, .Or, .Is, .From, .Where, .Order, .Limit, .Offset, .As, .Asc, .Desc])
 }
 
+/// Whether the next token is in a list of names or lines in a `create`, `alter` or `drop`. An
+/// expression in one, such as `sum(a from b where c)`, still has clauses.
+@cold
+priv fn takes_names(p: Parser) -> bool {
+    if current_clause(p) != .Name { return false }
+    let depth: u64 = 0
+    let i = p.at
+    while i > 0 && p.tokens[i - 1].kind != .Semicolon {
+        i -= 1
+        if p.tokens[i].kind == .Close { depth += 1 }
+        if p.tokens[i].kind != .Open { continue }
+        if depth > 0 {
+            depth -= 1
+        } else if i > 0 && p.tokens[i - 1].word is .Count | .Sum | .Min | .Max | .Avg | .List | .Exists | .One {
+            return false
+        }
+    }
+    p.tokens[i].word is .Create | .Alter | .Drop
+}
+
 /// What's wrong if the last thing read is a comma with nothing after it, or with another one after it.
 @cold
 priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
@@ -100,7 +120,9 @@ priv fn trailing_comma(mut p: Parser) -> Option<Stop> {
     let more: u64 = 0
     while look(p, more).kind == .Comma { more += 1 }
     let next = look(p, more)
-    let closes = next.kind is .Close | .End | .Semicolon || next.word is .From | .Where | .Having
+    // In `create table T (a int, where int)`, somebody wants a field with that name.
+    let starts_clause = next.word is .From | .Where | .Having && !takes_names(p)
+    let closes = next.kind is .Close | .End | .Semicolon || starts_clause
         || (next.word is .Order | .Group | .Limit | .Offset && fits_after(p, next.word, look(p, more + 1)))
     if !closes && more == 0 { return .None }
     // In `a,, b` one of them has to stay.
@@ -191,9 +213,10 @@ priv fn chained(mut p: Parser, first: Parsed) -> Stop {
         // In mathematics this means both, and in most databases it compares the first answer with `c`.
         return stop(mut p, .ComparisonChain, span_of(token), "Comparisons can't be chained. Compare twice and join them with and, as in a < b and b < c.", .None)
     }
-    // `a = b is null` and `a < b = c` ask about the first answer. `a = b = c` could mean that too, or
-    // that all three are equal, so only the writer knows.
-    let asks_first = token.word == .Is || (!is_order && (first_is_order || p.request.exprs[first.id.at.to_u64()] is .IsNull { .. }))
+    // `a = b is null` and `a < b = true` ask about the first answer. `a < b = c` could mean that too,
+    // or that `b` and `c` are equal, so only the writer knows.
+    let before_truth = first_is_order && look(p, 1).word is .True | .False && !is_math(look(p, 2))
+    let asks_first = token.word == .Is || (!is_order && (before_truth || p.request.exprs[first.id.at.to_u64()] is .IsNull { .. }))
     let whole = written(p, first.span)
     let fix: Option<str> = if whole is .Some(text) { if asks_first { .Some("($text)") } else { .None } } else { .None }
     stop(mut p, .ComparisonChain, first.span, "Comparisons can't be chained. Put brackets around one, or join two with and.", move fix)
@@ -207,7 +230,8 @@ priv fn compared_with_null(mut p: Parser, op: CompareOp, sign: Token, left: Pars
     }
     let ask = if op == .NotEqual { "is not null" } else { "is null" }
     let message = "A missing value isn't equal to anything, or different from it, so this never matches. Use $ask."
-    if is_null(p, right) { return stop(mut p, .NullComparison, span, message, .Some(ask)) }
+    // `null = null` never matches, and `null is null` always does.
+    if is_null(p, right) { return stop(mut p, .NullComparison, span, message, if is_null(p, left) { .None } else { .Some(ask) }) }
     let fix: Option<str> = if written(p, right.span) is .Some(text) { .Some("$text $ask") } else { .None }
     stop(mut p, .NullComparison, span, message, move fix)
 }
@@ -246,7 +270,8 @@ priv fn bad_is(mut p: Parser, value: Parsed, is: Token, negated: bool) -> Stop {
 /// is missing.
 @cold
 priv fn is_truth(mut p: Parser, value: Parsed, whole: Span, word: str, negated: bool) -> Stop {
-    let left = written(p, value.span)
+    // `a is true + 1` would become `a = (true + 1)`.
+    let left: Option<str> = if is_math(look(p, 1)) { .None } else { written(p, value.span) }
     if negated {
         let other = if word == "true" { "false" } else { "true" }
         let fix: Option<str> = if left is .Some(text) { .Some("($text = $other or $text is null)") } else { .None }
@@ -256,6 +281,9 @@ priv fn is_truth(mut p: Parser, value: Parsed, whole: Span, word: str, negated: 
     let fix: Option<str> = if left is .Some(text) { .Some(if only_finds_true(p) { "$text = $word" } else { "($text = $word and $text is not null)" }) } else { .None }
     stop(mut p, .NotSupported, whole, "is only works with null. Compare with = $word.", move fix)
 }
+
+@cold
+priv fn is_math(token: Token) -> bool { token.kind is .Plus | .Minus | .Star | .Slash }
 
 /// Whether the next token is in a filter with no `not` before it. There, an answer that's missing
 /// does the same as one that's false.
@@ -339,9 +367,7 @@ priv fn unknown_function(mut p: Parser) -> Stop {
     for word in known {
         let name = word_text(word)
         if typing_slips(text, name) is .Some(_) {
-            // One other letter in a short name often makes another function, such as `sub` or `map`.
-            let is_sure = name.len() > 3 || (uses_letters_of(text, name) && uses_letters_of(name, text))
-            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean $name?", if is_sure { .Some(name) } else { .None })
+            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean $name?", if is_swapped(text, name) { .Some(name) } else { .None })
         }
     }
     if text == "average" || text == "mean" { return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean avg?", .Some("avg")) }
@@ -378,7 +404,7 @@ priv fn sum_distinct(mut p: Parser, mark: Token, of: TotalKind) -> Stop {
     } else {
         "avg(distinct ...) would count two equal values once. Start from the table whose rows this is about, or write avg(all ...) if you want repeats."
     }
-    stop(mut p, .BadFunctionUse, span_of(mark), message, .None)
+    stop(mut p, .DistinctTotal, span_of(mark), message, .None)
 }
 
 @cold
@@ -467,12 +493,10 @@ priv fn implicit_alias(mut p: Parser) -> Stop {
         p.at += 1
         return after_select(mut p)
     }
+    // Nothing shows what's missing. In `select a b from T` and `from A b where c` it could be a comma, in
+    // `sum(a b where c)` a from, and in `from T b` a where. In `from only T`, the table is the second word.
     let token = peek(p)
-    let text = shown(p, token)
-    // In `select a b from T` the comma could be what's missing, in `sum(a b where c)` the from, and in
-    // `from T b` the where. In `from T b where c`, it can only be a name.
-    let is_sure = next.word == .Where && p.brackets.is_empty() && current_clause(p) == .From
-    stop(mut p, .ImplicitAlias, span_of(token), "To give this another name, put as before $text.", if is_sure { .Some("as $text") } else { .None })
+    stop(mut p, .ImplicitAlias, span_of(token), "To give this another name, put as before ${shown(p, token)}.", .None)
 }
 
 /// A word and then text, as in `interval '1 day'` or `e'...'`. The word can't be a field, because
@@ -501,7 +525,8 @@ priv fn bad_typed_literal(mut p: Parser) -> Stop {
     }
     if text == "timestamptz" || text == "datetime" { return stop(mut p, .UnknownType, span_of(token), "Write a timestamp as timestamp '2026-12-31T09:30:00+11:00'.", .Some("timestamp")) }
     if text == "jsonb" { return stop(mut p, .UnknownType, span_of(token), "Write JSON as json '...'.", .Some("json")) }
-    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '00ff'.", .Some("bytes")) }
+    // `bytea 'cafe'` is the four letters, and `bytes 'cafe'` is two bytes.
+    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes in hex, as in bytes '00ff'.", .None) }
     // `name like '...'` has the operator where a type would be.
     if foreign(mut p) is .Some(found) { return found }
     let word = shown(p, token)
@@ -613,7 +638,8 @@ priv fn unknown_source(mut p: Parser) -> Stop {
     let known: [Word; 4] = [.Paths, .Reachable, .Shortest, .Cheapest]
     for word in known {
         if typing_slips(lower(p, token), word_text(word)) is .Some(_) {
-            return stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+            let fix: Option<str> = if is_swapped(lower(p, token), word_text(word)) { .Some(word_text(word)) } else { .None }
+            return stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Did you mean ${word_text(word)}?", move fix)
         }
     }
     stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Use a table, or paths, reachable, shortest or cheapest.", .None)
@@ -837,6 +863,10 @@ priv fn missing_where(mut p: Parser, action: Word) -> Stop {
         if recognised(mut p, [.Where, .And, .Or, .Is]) is .Some(found) { return found }
         let token = peek(p)
         if is_plain_name(token) && look(p, 1).kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual {
+            // In `update T set a = 1 b = 2`, a comma could be missing as well as a where.
+            if action == .Update && look(p, 1).kind == .Equal {
+                return stop(mut p, .Expected, span_of(token), "Write where before a condition, or a comma before another field.", .None)
+            }
             let text = shown(p, token)
             return stop(mut p, .Expected, span_of(token), "Write where before the condition.", .Some("where $text"))
         }

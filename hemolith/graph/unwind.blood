@@ -38,20 +38,21 @@ priv fn new_unwind() -> Unwind {
 
 /// Gets ready to list the routes from `node`. A route has at least one step, even if `node` is
 /// the anchor.
-priv fn start_unwind(mut u: Unwind, mut nodes: Nodes, node: u32, shape: Shape, goals: u32, backwards: bool, mut kit: Kit) fails { Stop } {
+priv fn start_unwind(mut u: Unwind, mut nodes: Nodes, node: u32, shape: Shape, goals: u32, backwards: bool, mut kit: Kit) needs { Links } fails { Stop } {
     u.shape = shape
     u.goals = goals
     clear_used(mut kit.used)
     start_route(mut kit.route, nodes.rows[node.to_u64()], backwards, mut kit.meter)?
     u.frames.clear()
     make_room(mut kit.meter, mut u.frames, 1)?
-    let first = first_back(mut nodes, node, mut u.scratch, mut kit.meter)?
+    let first = first_back(mut nodes, node, mut u.scratch, mut kit)?
     u.frames.push(first)
 }
 
 /// Moves `kit.route` to the next route. Returns false when there are no more.
-priv fn next_route(mut u: Unwind, mut nodes: Nodes, mut kit: Kit) -> bool fails { Stop } {
+priv fn next_route(mut u: Unwind, mut nodes: Nodes, mut kit: Kit) -> bool needs { Links } fails { Stop } {
     while u.frames.len() > 0 {
+        keep_going(mut kit)?
         let depth = u.frames.len()
         let frame = u.frames[depth - 1]
         if (frame & NONE) == NONE {
@@ -85,7 +86,7 @@ priv fn next_route(mut u: Unwind, mut nodes: Nodes, mut kit: Kit) -> bool fails 
         if done && u.shape == .Round {
             u.frames.push(NONE | checked)
         } else {
-            let first = first_back(mut nodes, toward, mut u.scratch, mut kit.meter)?
+            let first = first_back(mut nodes, toward, mut u.scratch, mut kit)?
             u.frames.push(first | checked)
         }
         if done { return true }
@@ -104,7 +105,7 @@ priv fn can_end(nodes: Nodes, back: Back, began: u64) -> bool {
 ///
 /// Rows joined by free links can form rings, so links already used can cut off the only way out.
 /// Without this check, a walk could try every way round a tangle that leads nowhere.
-priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> bool fails { Stop } {
+priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> bool needs { Links } fails { Stop } {
     start_marks(mut u, nodes.rows.len(), mut kit.meter)?
     u.queue.clear()
     make_room(mut kit.meter, mut u.queue, 1)?
@@ -115,6 +116,7 @@ priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> boo
         let at = nodes.heads[u.queue[next].to_u64()] & NONE
         next = next + 1
         while at != NONE {
+            keep_going(mut kit)?
             spend(mut kit.meter, 1)?
             let back = nodes.backs[at.to_u64()]
             at = back.next

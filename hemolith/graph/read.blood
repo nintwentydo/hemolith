@@ -13,6 +13,8 @@ priv struct Kit {
     priv found: Found,
     /// What the source said when it failed.
     priv source_error: Option<SourceError>,
+    /// Steps since the source was last called.
+    priv idle: u64,
 }
 
 /// The answer the walk last found, seen from the anchor.
@@ -23,6 +25,28 @@ priv struct Found {
     priv hops: u64,
     priv cost: Option<Cost>,
     priv has_route: bool,
+}
+
+/// How many steps a walk takes before it calls its source, even if it has nothing to read.
+priv const MOST_IDLE: u64 = 1_024
+
+/// Counts a step that reads nothing. Every loop that can go through a lot of what a walk holds calls this,
+/// because a source may have been told to give up.
+@inline
+priv fn keep_going(mut kit: Kit) needs { Links } fails { Stop } {
+    kit.idle = kit.idle + 1
+    if kit.idle >= MOST_IDLE { call_source(mut kit)? }
+}
+
+@cold
+priv fn call_source(mut kit: Kit) needs { Links } fails { Stop } {
+    kit.idle = 0
+    Links.keep_going() catch {
+        error => {
+            kit.source_error = .Some(error)
+            fail .SourceFailed
+        },
+    }
 }
 
 priv const FIRST_ROOM: u64 = 16
@@ -39,6 +63,7 @@ priv fn read_links(mut kit: Kit, row: u64, way: Way, after: Option<u64>, room: u
     if kit.batch.weighted { make_room(mut kit.meter, mut kit.batch.costs, asked)? }
     kit.batch.full = from + asked
     kit.batch.least = least_after(after)?
+    kit.idle = 0
     let more = Links.links(row, way, after, mut kit.batch) catch {
         error => {
             kit.source_error = .Some(error)
@@ -59,6 +84,7 @@ priv fn read_rows(mut kit: Kit, mut batch: RowBatch, way: Way, after: Option<u64
     make_room(mut kit.meter, mut batch.rows, asked)?
     batch.full = asked
     batch.least = least_after(after)?
+    kit.idle = 0
     let more = Links.rows(way, after, mut batch) catch {
         error => {
             kit.source_error = .Some(error)
