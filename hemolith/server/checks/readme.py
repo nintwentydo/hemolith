@@ -25,7 +25,8 @@ STATUS = {"BadRequest": 400, "NotAllowed": 403, "NotFound": 404, "Conflict": 409
 # Only the log has this one, because the client has gone.
 NEVER_SENT = {"client_left"}
 # What reading a parameter can say, out of the codes in hemolith.value.
-FROM_VALUES = {"wrong_type", "bad_text", "overflow", "underflow", "inexact", "out_of_range", "no_time_zone", "too_long", "json_too_deep", "bad_json", "bad_utf8"}
+FROM_VALUES = {"wrong_type", "bad_text", "overflow", "underflow", "inexact", "out_of_range", "no_time_zone", "too_long", "json_too_deep", "bad_json", "bad_utf8",
+               "json_name_twice", "json_int_too_big", "json_too_many_digits"}
 
 problems = 0
 

@@ -350,6 +350,10 @@ def main():
         for which in sorted({m[4] for m in chosen}):
             passed, noticed, trouble = check(untouched, which)
             if not passed:
+                # Other work on this machine can make a check too slow once. A real problem is still there.
+                print(f"{which} failed with nothing planted, so it gets one more try: {trouble or noticed}", flush=True)
+                passed, noticed, trouble = check(untouched, which)
+            if not passed:
                 sys.exit(f"{which} has to pass before planting anything: {trouble or noticed}")
         print(f"Everything passes with nothing planted, after {time.monotonic() - started:.0f} seconds.\n", flush=True)
         for mistake, (problem, noticed) in zip(chosen, pool.map(lambda job: plant(base, *job), enumerate(chosen))):

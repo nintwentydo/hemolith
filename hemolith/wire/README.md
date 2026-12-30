@@ -111,6 +111,7 @@ A field that's unknown, or there twice, is refused.
 - **Text on its own takes the type of whatever it meets in the query.** `"2026-12-31"` works as a date, an exact number, an enum's choice or an ID. To say a type, use an object with one key.
 - A number with a point or an exponent is a `decimal`, read exactly as it's written. If your JSON library only writes floats, send `{"decimal": "12.50"}`.
 - A list or any other object is refused. To send JSON, use `{"json": …}`.
+- **JSON comes back exactly as you sent it, or it's refused.** It's refused if most programs would lose part of it: a name that's there twice in one object, or a number with more digits than an `int` or a `float` can keep. Put such a number in quotes.
 
 **In an answer:**
 
@@ -232,6 +233,9 @@ These come from the server itself and from reading the request, and a few are sh
 | 400 | `bad_json` | It isn't valid JSON, or a `json` parameter isn't. | fix it |
 | 400 | `bad_utf8` | It isn't valid UTF-8. | fix it |
 | 400 | `json_too_deep` | The JSON has more than 128 levels. | fix it |
+| 400 | `json_name_twice` | A `json` parameter has the same name twice in one object. | fix it |
+| 400 | `json_int_too_big` | A `json` parameter has a whole number that doesn't fit an `int`. Put it in quotes. | fix it |
+| 400 | `json_too_many_digits` | A `json` parameter has a number that a `float` can't keep exactly. Put it in quotes. | fix it |
 | 400 | `missing_request_field` | There's no `database` or no `query`. | fix it |
 | 400 | `unknown_request_field` | It has a field that requests don't have. | fix it |
 | 400 | `repeated_request_field` | It has a field twice. | fix it |

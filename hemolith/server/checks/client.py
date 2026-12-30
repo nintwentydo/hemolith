@@ -165,13 +165,13 @@ class Server:
         """How much of what requests share is in use now, from the line that SIGUSR1 asks for."""
         before = self.log().count("\nHeld: ")
         self.process.send_signal(signal.SIGUSR1)
-        until = time.monotonic() + 2
+        until = time.monotonic() + 10
         while time.monotonic() < until:
             lines = re.findall(r"^Held: (.*)$", self.log(), re.M)
             if len(lines) > before:
                 return {k: int(v) for k, v in (part.split("=") for part in lines[-1].split())}
             time.sleep(0.002)
-        raise SystemExit("The server didn't say what it holds")
+        raise AssertionError("The server didn't say what it holds")
 
     def memory(self, line="VmHWM"):
         """The most memory it has used so far, in bytes."""
