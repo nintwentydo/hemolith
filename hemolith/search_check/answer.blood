@@ -6,6 +6,16 @@
 /// - 2, results to collect: 1 if the largest is best, limit, count, then a value and a row for each
 /// - 3, a search: measure, limit, query length, its `f64`s, count and row numbers, count and row
 ///   numbers that pass, count and the stored `f32`s
+/// - 4, a text to split: count, then its bytes. The answer is each word with a zero byte after it.
+///
+/// The rest share one text index, which starts empty:
+/// - 5, start again with an empty index
+/// - 6, rows to change: count, then for each a row number, 1 if it has a text now, and the text
+/// - 7, print every entry
+/// - 8, set the filter: count and the row numbers that pass
+/// - 9, find the best rows: 1 for every word, 1 to use the filter, limit, text
+/// - 10, find every row: 1 for every word, 1 to use the filter, text
+/// - 11, score rows: 1 for every word, text, count and row numbers
 namespace hemolith.search_check
 
 priv struct Only { rows: Set<u64> }
@@ -17,6 +27,7 @@ impl hemolith.search.Filter for Only {
 priv fn answer(input: [u8]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let r = std.bytes.Reader.new(input)
     let out = std.bytes.Bytes.new()
+    let index = Index.new()
     while !r.is_empty() {
         match whole(mut r)? {
             0 => {
@@ -41,6 +52,34 @@ priv fn answer(input: [u8]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std
                 show_hits(mut out, try collect(hits, limit, best))
             },
             3 => search(mut r, mut out)?,
+            4 => {
+                for word in hemolith.search.words(text(mut r)?) {
+                    out.push_str(word)
+                    out.push_byte(0)
+                }
+                out.push_str("\n")
+            },
+            5 => index = Index.new(),
+            6 => index.change(mut r, mut out)?,
+            7 => for e in index.entries.entries() { out.push_str("${std.enc.hex_str(e.key)} ${std.enc.hex_str(e.value)}\n") },
+            8 => index.passing = only(mut r)?,
+            9 => {
+                let kind = match_kind(mut r)?
+                let filtered = whole(mut r)? == 1
+                let limit = whole(mut r)?
+                let typed = text(mut r)?
+                show_hits(mut out, try index.best(typed, kind, filtered, limit))
+            },
+            10 => {
+                let kind = match_kind(mut r)?
+                let filtered = whole(mut r)? == 1
+                show_rows(mut out, try index.rows(text(mut r)?, kind, filtered))
+            },
+            11 => {
+                let kind = match_kind(mut r)?
+                let typed = text(mut r)?
+                show_scores(mut out, try index.scores(typed, kind, wholes(mut r)?))
+            },
             _ => fail std.Malformed { at: r.pos() },
         }
     }
@@ -64,9 +103,7 @@ priv fn search(mut r: std.bytes.Reader, mut out: std.bytes.Bytes) needs { std.ta
     let limit = whole(mut r)?
     let query = f64s(mut r)?
     let rows = wholes(mut r)?
-    let passing: Set<u64> = Set.new()
-    for row in wholes(mut r)? { let _ = passing.insert(row) }
-    let filter = Only { rows: move passing }
+    let filter = only(mut r)?
     let count = whole(mut r)?
     let stored: Vec<f32> = Vec.with_capacity(count)
     for _ in 0..count { stored.push(std.f32.from_bits(r.u32_le() ?? fail std.Malformed { at: r.pos() })) }
@@ -95,6 +132,82 @@ priv fn one_at_a_time(q: hemolith.search.Query, length: u64, stored: [f32], rows
         if filter.passes(rows[i]) { nearest.offer(rows[i], stored[i * length..(i + 1) * length])? }
     }
     nearest.finish()
+}
+
+/// A text index, and the counted words each row was last given.
+priv struct Index {
+    entries: hemolith.search.MemoryIndex
+    texts: Map<u64, hemolith.search.CountedWords>
+    passing: Only
+}
+
+priv fn Index.new() -> Index {
+    Index { entries: hemolith.search.MemoryIndex.new(), texts: Map.new(), passing: Only { rows: Set.new() } }
+}
+
+/// Makes all the changes at once, and prints how many entries each row changed.
+priv fn Index.change(mut x: Index, mut r: std.bytes.Reader, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let changes: Vec<hemolith.search.Change> = []
+    out.push_str("changes")
+    for _ in 0..whole(mut r)? {
+        let row = whole(mut r)?
+        let old = x.texts.remove(row)
+        let new: Option<hemolith.search.CountedWords> = if whole(mut r)? == 1 { .Some(hemolith.search.count_words(text(mut r)?)) } else { .None }
+        let before: Option<view hemolith.search.CountedWords> = if old is .Some(o) { .Some(o) } else { .None }
+        let after: Option<view hemolith.search.CountedWords> = if new is .Some(n) { .Some(n) } else { .None }
+        let some = hemolith.search.index_changes(row, before, after)
+        out.push_str(" ${some.len()}")
+        for c in move some { changes.push(move c) }
+        if move new is .Some(n) { let _ = x.texts.insert(row, move n) }
+    }
+    out.push_str("\n")
+    if (try x.entries.apply(move changes)) is .Err(e) { show_error(mut out, e) }
+}
+
+priv fn Index.best(x: Index, typed: str, kind: hemolith.search.Match, filtered: bool, limit: u64) -> Vec<hemolith.search.Hit> fails { hemolith.search.Error } {
+    let search = hemolith.search.read_search(typed)?
+    if filtered { hemolith.search.find_best(x.entries, search, kind, limit, x.passing)? } else { hemolith.search.find_best(x.entries, search, kind, limit, hemolith.search.AllRows {})? }
+}
+
+priv fn Index.rows(x: Index, typed: str, kind: hemolith.search.Match, filtered: bool) -> Vec<u64> fails { hemolith.search.Error } {
+    let search = hemolith.search.read_search(typed)?
+    if filtered { hemolith.search.find_rows(x.entries, search, kind, x.passing)? } else { hemolith.search.find_rows(x.entries, search, kind, hemolith.search.AllRows {})? }
+}
+
+priv fn Index.scores(x: Index, typed: str, kind: hemolith.search.Match, rows: [u64]) -> Vec<Option<f64>> fails { hemolith.search.Error } {
+    hemolith.search.score_rows(x.entries, hemolith.search.read_search(typed)?, kind, rows)?
+}
+
+priv fn match_kind(mut r: std.bytes.Reader) -> hemolith.search.Match fails { std.Malformed } {
+    if whole(mut r)? == 1 { .EveryWord } else { .AnyWord }
+}
+
+priv fn only(mut r: std.bytes.Reader) -> Only fails { std.Malformed } {
+    let rows: Set<u64> = Set.new()
+    for row in wholes(mut r)? { let _ = rows.insert(row) }
+    Only { rows: move rows }
+}
+
+priv fn show_rows(mut out: std.bytes.Bytes, found: Result<Vec<u64>, hemolith.search.Error>) {
+    match found {
+        .Ok(rows) => {
+            out.push_str("rows")
+            for row in rows { out.push_str(" $row") }
+            out.push_str("\n")
+        },
+        .Err(e) => show_error(mut out, e),
+    }
+}
+
+priv fn show_scores(mut out: std.bytes.Bytes, found: Result<Vec<Option<f64>>, hemolith.search.Error>) {
+    match found {
+        .Ok(scores) => {
+            out.push_str("scores")
+            for s in scores { out.push_str(if s is .Some(v) { " ${v.to_bits()}" } else { " -" }) }
+            out.push_str("\n")
+        },
+        .Err(e) => show_error(mut out, e),
+    }
 }
 
 priv fn show_vector(mut out: std.bytes.Bytes, made: Result<hemolith.search.Vector, hemolith.search.Error>) {
@@ -137,6 +250,11 @@ priv fn wholes(mut r: std.bytes.Reader) -> Vec<u64> fails { std.Malformed } {
     let out: Vec<u64> = []
     for _ in 0..count { out.push(whole(mut r)?) }
     out
+}
+
+priv fn text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let count = whole(mut r)?
+    std.text.from_utf8_slice(taken(mut r, count)?)?
 }
 
 priv fn f64s(mut r: std.bytes.Reader) -> Vec<f64> fails { std.Malformed } {

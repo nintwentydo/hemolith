@@ -1,0 +1,146 @@
+/// Times building a text index in memory, and searching it.
+namespace hemolith.search_check
+
+/// The first line of `input` says how many of the lines after it are texts. The rest are searches.
+priv fn bench_text(input: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error } {
+    let lines = input.lines()
+    let count = std.num.parse_u64(lines[0])?
+    let start = std.perf.now_ns()
+    let counted = [hemolith.search.count_words(lines[1 + n]) for n in 0..count]
+    let split = std.perf.now_ns()
+    let changes: Vec<hemolith.search.Change> = []
+    let per_row: Vec<u64> = []
+    for n in 0..count {
+        let some = hemolith.search.index_changes(n, .None, .Some(counted[n]))
+        per_row.push(some.len())
+        for c in move some { changes.push(move c) }
+    }
+    let changed = std.perf.now_ns()
+    let index = hemolith.search.MemoryIndex.new()
+    index.apply(move changes)?
+    let applied = std.perf.now_ns()
+
+    let words: u64 = 0
+    for c in counted { words += c.total() }
+    let bytes: u64 = 0
+    for e in index.entries() { bytes += e.key.len() + e.value.len() }
+    let entries = index.entries().len()
+    std.sys.Stdio.write_out("$count rows, $words words\n")?
+    std.sys.Stdio.write_out("  split and count ${ms(split - start)} ms (${words * 1_000 / (split - start)} million words a second), list the changes ${ms(changed - split)} ms, make them ${ms(applied - changed)} ms\n")?
+    std.sys.Stdio.write_out("  $entries entries, ${entries * 10 / count} tenths a row, $bytes bytes, ${bytes / count} a row\n")?
+    per_row.sort()
+    std.sys.Stdio.write_out("  entries changed by one new row: median ${per_row[count / 2]}, most ${per_row[count - 1]}\n")?
+
+    let plain = Plain.new(counted)
+    let searches = [hemolith.search.read_search(line)? for line in lines[1 + count..lines.len()]]
+    for (kind, name) in [(hemolith.search.Match.AnyWord, "any word"), (.EveryWord, "every word")] {
+        for limit in [1u64, 10, 100, std.u64.MAX] {
+            let best = if limit == std.u64.MAX { "all" } else { "$limit" }
+            time_searches(index, searches, kind, limit, "$name, best $best")?
+            time_searches(plain, searches, kind, limit, "$name, best $best, from plain arrays")?
+        }
+    }
+}
+
+priv fn time_searches<I: hemolith.search.TextIndex>(index: view I, searches: [hemolith.search.Search], kind: hemolith.search.Match, limit: u64, name: str) needs { std.sys.Stdio } fails { std.sys.IoError, hemolith.search.Error } {
+    let times: Vec<u64> = []
+    let found: u64 = 0
+    for round in 0u64..4 {
+        for s in searches {
+            let start = std.perf.now_ns()
+            found += hemolith.search.find_best(index, s, kind, limit, hemolith.search.AllRows {})?.len()
+            // The first round only warms up.
+            if round > 0 { times.push(std.perf.now_ns() - start) }
+        }
+    }
+    times.sort()
+    let sum: u64 = 0
+    for t in times { sum += t }
+
+    // Reading is counted apart from the timing.
+    let counting = Counting { index, listed: std.sync.Atomic.new(0), looked_up: std.sync.Atomic.new(0) }
+    let all: u64 = 0
+    for s in searches {
+        let _ = hemolith.search.find_best(counting, s, kind, limit, hemolith.search.AllRows {})?
+        for w in s.words() { all += index.rows_with(w)? }
+    }
+    let listed = counting.listed.load(.Relaxed)
+    let looked_up = counting.looked_up.load(.Relaxed)
+    std.sys.Stdio.write_out("  $name: median ${times[times.len() / 2] / 1_000} us, mean ${sum / times.len() / 1_000}, 99th in 100 ${times[times.len() * 99 / 100] / 1_000}, ${found / 4} found; read $listed in lists and looked up $looked_up, of $all\n")?
+}
+
+/// An index that costs next to nothing to read, to see what the searching itself costs.
+priv struct Plain {
+    totals: hemolith.search.Totals
+    lists: Map<str, hemolith.search.RowTimes>
+    lengths: Vec<u64>
+}
+
+priv fn Plain.new(counted: [hemolith.search.CountedWords]) -> Plain {
+    let x = Plain { totals: hemolith.search.Totals { rows: counted.len(), words: 0 }, lists: Map.new(), lengths: [c.total() for c in counted] }
+    for n in x.lengths { x.totals.words += n }
+    for row in 0..counted.len() {
+        for w in counted[row].words() {
+            let list = x.lists.remove(w.word) ?? hemolith.search.RowTimes { rows: [], times: [] }
+            list.rows.push(row)
+            list.times.push(w.times)
+            let _ = x.lists.insert(w.word.clone(), move list)
+        }
+    }
+    x
+}
+
+impl hemolith.search.TextIndex for Plain {
+    fn settings(_t: Self) -> Option<Vec<u8>> fails { hemolith.search.Error } { .Some(hemolith.search.settings_value()) }
+    fn totals(t: Self) -> hemolith.search.Totals fails { hemolith.search.Error } { t.totals }
+    fn rows_with(t: Self, word: str) -> u64 fails { hemolith.search.Error } { if t.lists.get_view(word) is .Some(list) { list.rows.len() } else { 0 } }
+    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error } {
+        let .Some(list) = t.lists.get_view(word) else { return }
+        let from = if after is .Some(row) { first_from(list.rows, row + 1) } else { 0 }
+        let to = std.num.min(from + most, list.rows.len())
+        out.rows.append_copy(list.rows[from..to].to_vec())
+        out.times.append_copy(list.times[from..to].to_vec())
+    }
+    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } {
+        let .Some(list) = t.lists.get_view(word) else { return }
+        for row in rows {
+            let at = first_from(list.rows, row)
+            out.push(if at < list.rows.len() && list.rows[at] == row { list.times[at] } else { 0 })
+        }
+    }
+    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } { for row in rows { out.push(t.lengths[row]) } }
+}
+
+/// The position of the first row that isn't below `row`.
+priv fn first_from(rows: [u64], row: u64) -> u64 {
+    let low: u64 = 0
+    let high = rows.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if rows[middle] < row { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Counts the rows read.
+priv struct Counting<I> {
+    index: view I
+    listed: std.sync.Atomic<u64>
+    looked_up: std.sync.Atomic<u64>
+}
+
+impl<I: hemolith.search.TextIndex> hemolith.search.TextIndex for Counting<I> {
+    fn settings(t: Self) -> Option<Vec<u8>> fails { hemolith.search.Error } { t.index.settings()? }
+    fn totals(t: Self) -> hemolith.search.Totals fails { hemolith.search.Error } { t.index.totals()? }
+    fn rows_with(t: Self, word: str) -> u64 fails { hemolith.search.Error } { t.index.rows_with(word)? }
+    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: hemolith.search.RowTimes) fails { hemolith.search.Error } {
+        let before = out.rows.len()
+        t.index.read_rows(word, after, most, mut out)?
+        let _ = t.listed.fetch_add(out.rows.len() - before, .Relaxed)
+    }
+    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } {
+        let _ = t.looked_up.fetch_add(rows.len(), .Relaxed)
+        t.index.times(word, rows, mut out)?
+    }
+    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { hemolith.search.Error } { t.index.row_words(rows, mut out)? }
+}
