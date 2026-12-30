@@ -79,6 +79,8 @@ def write(tree):
         case t.Not():
             return f"not {inside(tree.value, 3)}"
         case t.Arithmetic():
+            if len({sign in "+-" for sign, _ in tree.rest}) > 1:        # Only a mistake in the parser mixes the two levels.
+                return f"({write(replace(tree, rest=tree.rest[:-1]))}) {tree.rest[-1][0]} {write(tree.rest[-1][1])}"
             level = binding(tree) + 1
             return inside(tree.first, level) + "".join(f" {sign} {inside(x, level)}" for sign, x in tree.rest)
         case t.Compare():
@@ -192,7 +194,7 @@ VALUES = {
     "timestamp": ["2026-01-31T09:30:00Z", "2026-01-31T09:30:00.25Z", "2025-12-31T23:59:59Z", "9999-12-31T23:59:59.999999Z"],
     "json": [{"a": 1}, [], [1, None, "x"], "text", 5, False, {"b": {"c": [1.5]}}],
 }
-RARE = {"int": ["9223372036854775807", "-9223372036854775808", 9007199254740991, "9007199254740993"],
+RARE = {"int": ["9223372036854775807", "-9223372036854775808", 9007199254740991, "9007199254740992", "-9007199254740992"],
         "float": [0.1, 0.2, 0.7, 1e300, -1e300, 5e-324]}
 NUMBERS, ORDERED = ("int", "decimal"), ("int", "decimal", "float", "text", "boolean", "enum", "date", "time", "timestamp",
                                         "bytes", "id")
@@ -390,6 +392,7 @@ class Maker:
         else:
             rows = self.rows.get(details[0], ())
             value = self.pick(rows)["id"] if rows else row_id(999)
+            value = value.upper() if self.chance(0.1) else value
         if value is None:
             return lit("text", row_id(999))
         written = word in ("int", "decimal", "boolean", "float") and (word != "float" or value == round(value, 3) and abs(value) < 1e6)
@@ -422,7 +425,7 @@ class Maker:
             return t.Negative(0, 0, self.number(place, depth - 1))
         return self.little_total(place, depth)
 
-    def little_total(self, place, depth, kinds=NUMBERS):
+    def little_total(self, place, depth, floats=False):
         """count, sum, min or max over a small table."""
         source, table = self.small(place)
         inner = Place(table, self.alias(table, place), place)
@@ -437,7 +440,8 @@ class Maker:
             elif roll < 0.6 and not where and not inner.alias:
                 return t.Call(0, 0, "count", "", (source,), None)
         else:
-            arg = self.number(inner, depth - 1)
+            found = [x for x, k in self.paths(inner) if k[0] == "float"] if floats else []
+            arg = self.pick(found) if found else self.number(inner, depth - 1)
             args, how = (arg,), self.how(fn, arg)
         alias = inner.alias
         return t.Call(0, 0, fn, how, args, t.Small(0, 0, source, alias, where))
@@ -532,7 +536,9 @@ class Maker:
             floats = [x for x, k in paths if k[0] == "float"]
             if floats:
                 return t.Arithmetic(0, 0, self.pick(floats), ((self.pick("+-*/"), self.pick([*floats, lit("number", "2"), lit("number", "0.5")])),)), ("float", ())
-        if depth > 0 and roll < 0.58:
+        if depth > 0 and roll < 0.6:
+            return self.little_total(place, depth, floats=True), None
+        if depth > 0 and roll < 0.64:
             table = self.pick(self.model)
             w, kind = self.pick([x for x in self.fields(table) if x[0] not in self.hidden(table) and x[1][0] != "row"])
             return dot(self.only_one(table, place), w), kind
@@ -624,7 +630,7 @@ class Maker:
             return t.Call(0, 0, fn, "", (self.pick([x for x, k in paths if k[0] in ORDERED]),), None)
         arg = self.number(place, 1)
         floats = [x for x, k in paths if k[0] == "float"]
-        if floats and self.chance(0.2):
+        if floats and self.chance(0.4):
             arg = self.pick(floats)
         return t.Call(0, 0, fn, self.how(fn, arg), (arg,), None)
 
@@ -723,8 +729,8 @@ class Asked:
 
 
 class Checks:
-    def __init__(self, against, keep=False, timeout=20):
-        self.against, self.loaded = against, None
+    def __init__(self, against, keep=False, timeout=20, codes=None):
+        self.against, self.loaded, self.codes = against, None, codes or {}
         self.engine = SQLite() if against == "sqlite" else Postgres(keep) if against == "postgres" else None
         self.program = Program(against, timeout) if against and not self.engine else None
 
@@ -796,9 +802,11 @@ class Checks:
             raise Different(str(error).splitlines()[0]) from None      # It starts again for the next case.
         said = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
-        if error.get("code") == "not_built":
+        code = str(error.get("code")) if "error" in got else None
+        code = self.codes.get(code, code)
+        if code == "not_built":
             return "skipped because the program hasn't built it"
-        if error.get("code") != asked.code or (asked.code is None) != ("error" not in got):
+        if code != asked.code:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
         if sorted(map(str, error.get("blockers") or [])) != sorted(map(str, asked.blockers or [])):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
@@ -1083,13 +1091,14 @@ def main(args=None):
     parser.add_argument("--against", metavar="WHAT", help="sqlite, postgres, or a command that runs a program. "
                         "Without it, only the checks on the reference itself run.")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="leave the Postgres container running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")
     parser.add_argument("--reference", metavar="FOLDER", help="use the copy of the reference in here")
     options = parser.parse_args(args)
     maker = Maker(options.seed, writes=options.against not in ("sqlite", "postgres"), nul=options.against != "postgres")
-    checks = Checks(options.against, options.keep, options.timeout)
+    checks = Checks(options.against, options.keep, options.timeout, json.loads(Path(options.codes).read_text()) if options.codes else {})
     outcomes, codes, used, empty, answers, found = Counter(), Counter(), Counter(), 0, 0, 0
     if options.reference:
         cap_memory()        # A mistake in it could try routes that never end.

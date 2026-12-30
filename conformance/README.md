@@ -16,7 +16,7 @@ Run them from the top of the repo.
 | `python3 conformance/mutants.py` | Plants one mistake at a time in a copy of the reference, and fails if no question notices. |
 | `python3 -m unittest discover -s conformance/tests -t .` | Tests the tools themselves. |
 
-Each has `--help`. To run several seeds of `generate.py` at once against Postgres, start each with `--keep` so they share the container, then remove it with `docker rm -f -v slice10-postgres`.
+The first four have `--help`. `generate.py` makes the same cases every time, so give it another `--seed` for new ones. To run several seeds at once against Postgres, use `--keep` so they share the container, then remove it with `docker rm -f -v slice10-postgres`.
 
 ## Checking a Blood program
 
@@ -27,7 +27,7 @@ python3 conformance/run.py --target "path/to/program" --allow-not-built
 python3 conformance/generate.py --against "path/to/program" --count 2000
 ```
 
-The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing.
+The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that translates them.
 
 If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` finds a difference, it cuts the case down and prints it as a question.
 

@@ -259,6 +259,14 @@ class Noticing(unittest.TestCase):
         except Different as error:
             return str(error)
 
+    def test_a_program_can_use_other_names_for_errors(self):
+        broken = case("select nothing from Shop")
+        program = f"{sys.executable} {Path(__file__).with_name('liar.py')} wrong-code"
+        for codes, wrong in [({}, True), ({"syntax": "unknown_field"}, False)]:
+            checks = Checks(program, codes=codes)
+            self.addCleanup(checks.close)
+            self.assertEqual(bool(self.differs(checks, broken)), wrong)
+
     def test_a_crash_is_made_smaller(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
