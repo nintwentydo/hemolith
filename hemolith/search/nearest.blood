@@ -1,0 +1,177 @@
+/// Finds the stored vectors nearest to a query, by comparing every one that passes the filter.
+namespace hemolith.search
+
+/// How far apart two vectors are. A smaller distance is always nearer.
+@derive(Copy, Eq, Show)
+pub enum Measure {
+    /// One minus the cosine of the angle between them: 0 for the same direction, 2 for opposite.
+    Cosine
+    /// The ordinary straight-line distance.
+    Euclidean
+    /// Minus the dot product, so it can be below zero.
+    Dot
+}
+
+/// Refuses a vector this measure can't use. Only cosine refuses any: a vector of zeros has no
+/// direction.
+pub fn Measure.check(m: Measure, v: Vector) fails { Error } {
+    let all_zero = v.numbers().all { x => x == 0.0 }
+    if m == .Cosine && all_zero { fail Error { kind: .AllZero } }
+}
+
+/// A vector to search for, ready to compare.
+pub struct Query {
+    priv measure: Measure
+    /// Widened once here, so each comparison widens only the stored vector.
+    priv wide: Vec<f64>
+    /// The sum of its squares.
+    priv square: f64
+}
+
+pub fn Query.new(v: Vector, measure: Measure) -> Query fails { Error } {
+    measure.check(v)?
+    let wide = [x.to_f64() for x in v.numbers()]
+    let square = sum_products(wide, v.numbers())
+    Query { measure, wide: move wide, square }
+}
+
+/// The distance to a stored vector. Never NaN and never negative zero. A stored vector of the wrong
+/// length, or with a bad number in it, is an error.
+pub fn Query.distance(q: Query, stored: [f32]) -> f64 fails { Error } {
+    let declared = q.wide.len()
+    if stored.len() != declared {
+        fail Error { kind: .WrongLength { declared, found: stored.len() } }
+    }
+    // One NaN or infinity among the stored numbers makes these sums NaN or infinite, and nothing
+    // else can. So one look at the sum checks every number.
+    match q.measure {
+        .Cosine => {
+            let (product, square) = sum_products_and_squares(q.wide, stored)
+            if !square.is_finite() || square == 0.0 { fail stored_error(stored) }
+            // One square root of both together, because it gives exactly 0 for equal vectors.
+            let distance = 1.0 - product / (q.square * square).sqrt()
+            if distance < 0.0 { 0.0 } else if distance > 2.0 { 2.0 } else { distance }
+        },
+        .Euclidean => {
+            let sum = sum_squared_gaps(q.wide, stored)
+            if !sum.is_finite() { fail stored_error(stored) }
+            sum.sqrt()
+        },
+        .Dot => {
+            let product = sum_products(q.wide, stored)
+            if !product.is_finite() { fail stored_error(stored) }
+            0.0 - product
+        },
+    }
+}
+
+@cold
+priv fn stored_error(stored: [f32]) -> Error {
+    for at in 0..stored.len() {
+        if !stored[at].is_finite() { return Error { kind: .NotFinite { at } } }
+    }
+    Error { kind: .AllZero }
+}
+
+/// The nearest `limit` rows of those offered so far. Filter rows before you offer them.
+pub struct Nearest { priv query: Query, priv top: Top }
+
+pub fn Nearest.new(move query: Query, limit: u64) -> Nearest {
+    Nearest { query: move query, top: Top.new(limit, .Smallest) }
+}
+
+/// An error here means the search has no right answer, so give the error instead of finishing.
+pub fn Nearest.offer(mut n: Nearest, row: u64, stored: [f32]) fails { Error } {
+    offer_row(n.query, mut n.top, row, stored)?
+}
+
+/// The nearest rows, nearest first. Equal distances go by the lowest row number.
+pub fn Nearest.finish(move n: Nearest) -> Vec<Hit> {
+    let Nearest { top, .. } = move n
+    top.finish()
+}
+
+priv fn offer_row(q: Query, mut top: Top, row: u64, stored: [f32]) fails { Error } {
+    let distance = q.distance(stored) catch { Error { kind, .. } => fail Error { kind, row: .Some(row) } }
+    top.offer(distance, row)?
+}
+
+/// Decides which rows a scan may look at. It's a trait because Blood 0.0.27 won't hand a closure
+/// that the caller passed in on to other threads.
+pub trait Filter {
+    fn passes(f: Self, row: u64) -> bool
+}
+
+/// Lets every row through.
+@derive(Copy)
+pub struct AllRows {}
+
+impl Filter for AllRows {
+    fn passes(_f: Self, _row: u64) -> bool { true }
+}
+
+/// The nearest `limit` rows that pass the filter, nearest first.
+///
+/// `vectors` holds the rows' vectors end to end, and `rows` holds their row numbers in the same
+/// order. The filter decides first, and only rows that pass are compared.
+///
+/// A bad number in any row that passes is an error for the whole search. With several bad rows, the
+/// error is for the first one in `vectors`.
+pub fn scan<F: Filter>(q: Query, vectors: [f32], rows: [u64], limit: u64, filter: F) -> Vec<Hit> fails { Error } {
+    check_block(q, vectors, rows)?
+    let top = Top.new(limit, .Smallest)
+    scan_rows(q, vectors, rows, 0, rows.len(), mut top, filter)?
+    top.finish()
+}
+
+/// The same answer as [[scan]], or the same error, using every core the caller's `Tasks` offers.
+pub fn scan_parallel<F: Filter + std.Shareable>(q: Query, vectors: [f32], rows: [u64], limit: u64, filter: F) -> Vec<Hit> needs { std.tasks.Tasks } fails { Error } {
+    let chunk = std.num.max(CHUNK_NUMBERS / q.wide.len(), 1)
+    scan_chunks(q, vectors, rows, limit, chunk, std.tasks.Tasks.width(), filter)?
+}
+
+/// About 1 MB of vectors for each piece of work. That takes far longer to read than to hand out.
+priv const CHUNK_NUMBERS: u64 = 262_144
+
+/// `chunk` rows at a time on up to `workers` cores. Both are at least 1.
+priv fn scan_chunks<F: Filter + std.Shareable>(q: Query, vectors: [f32], rows: [u64], limit: u64, chunk: u64, workers: u64, filter: F) -> Vec<Hit> needs { std.tasks.Tasks } fails { Error } {
+    check_block(q, vectors, rows)?
+    let chunks = rows.len() / chunk + (if rows.len() % chunk == 0 { 0 } else { 1 })
+    let parts = std.tasks.for_n_bounded(chunks, workers) { i =>
+        let start = i * chunk
+        let end = start + std.num.min(chunk, rows.len() - start)
+        scan_part(q, vectors, rows, start, end, limit, filter)
+    }
+    let top = Top.new(limit, .Smallest)
+    for part in move parts {
+        match move part {
+            .Ok(found) => absorb(mut top, move found),
+            .Err(e) => fail e,
+        }
+    }
+    top.finish()
+}
+
+priv fn scan_part<F: Filter>(q: Query, vectors: [f32], rows: [u64], start: u64, end: u64, limit: u64, filter: F) -> Result<Top, Error> {
+    let top = Top.new(limit, .Smallest)
+    try { scan_rows(q, vectors, rows, start, end, mut top, filter)? } catch { e => return .Err(e) }
+    .Ok(move top)
+}
+
+/// Rows `start` up to `end`. Call [[check_block]] first.
+priv fn scan_rows<F: Filter>(q: Query, vectors: [f32], rows: [u64], start: u64, end: u64, mut top: Top, filter: F) fails { Error } {
+    let length = q.wide.len()
+    for i in start..end {
+        let row = rows[i]
+        if filter.passes(row) { offer_row(q, mut top, row, vectors[i * length..(i + 1) * length])? }
+    }
+}
+
+/// Divides instead of multiplying, so no length can overflow.
+priv fn check_block(q: Query, vectors: [f32], rows: [u64]) fails { Error } {
+    let length = q.wide.len()
+    let found = vectors.len()
+    if found % length != 0 || found / length != rows.len() {
+        fail Error { kind: .WrongBlock { length, rows: rows.len(), found } }
+    }
+}

@@ -1,0 +1,98 @@
+namespace hemolith.search
+
+priv fn refused(r: Result<Vector, Error>) -> Option<Error.Kind> {
+    if r is .Err(e) { .Some(e.kind) } else { .None }
+}
+
+priv const NAN: f32 = std.f32.from_bits(0x7fc0_0000)
+priv const INFINITE: f32 = std.f32.from_bits(0x7f80_0000)
+
+test "a vector has to be the declared length" {
+    assert refused(try Vector.from_f32s([1.0, 2.0], 3)) == .Some(.WrongLength { declared: 3, found: 2 })
+    assert refused(try Vector.from_f64s([1.0, 2.0], 1)) == .Some(.WrongLength { declared: 1, found: 2 })
+    assert refused(try Vector.from_bytes([0, 0, 0, 0], 2)) == .Some(.WrongByteCount { declared: 2, found: 4 })
+    assert refused(try Vector.from_f32s([], 1)) == .Some(.WrongLength { declared: 1, found: 0 })
+}
+
+test "a declared length is 1 to 16,000" {
+    for declared in [0u64, 16_001, 1 << 62, std.u64.MAX] {
+        assert refused(try Vector.from_f32s([], declared)) == .Some(.DeclaredLength { declared })
+        assert refused(try Vector.from_f64s([], declared)) == .Some(.DeclaredLength { declared })
+        assert refused(try Vector.from_bytes([], declared)) == .Some(.DeclaredLength { declared })
+    }
+    let longest = Vec.filled(16_000, 1.0f32)
+    assert Vector.from_f32s(longest, 16_000)?.numbers().len() == 16_000
+}
+
+test "NaN and infinity are refused, with their position" {
+    for bad in [NAN, INFINITE, 0.0 - INFINITE] {
+        for at in 0u64..20 {
+            let xs = Vec.filled(20, 1.0f32)
+            xs[at] = bad
+            let wide = [x.to_f64() for x in xs]
+            let bytes = std.bytes.Bytes.new()
+            for x in xs { bytes.push_u32_le(x.to_bits()) }
+            assert refused(try Vector.from_f32s(xs, 20)) == .Some(.NotFinite { at })
+            assert refused(try Vector.from_f64s(wide, 20)) == .Some(.NotFinite { at })
+            assert refused(try Vector.from_bytes(bytes.into_vec(), 20)) == .Some(.NotFinite { at })
+        }
+    }
+}
+
+test "an f64 too big for an f32 is refused" {
+    let most = 340282346638528859811704183484516925440.0f64
+    assert Vector.from_f64s([most, 0.0 - most], 2)?.numbers()[0].to_f64() == most
+    // Halfway to the next step up is where rounding reaches infinity.
+    let halfway = 340282356779733661637539395458142568448.0f64
+    assert refused(try Vector.from_f64s([1.0, halfway], 2)) == .Some(.OutOfRange { at: 1 })
+    assert refused(try Vector.from_f64s([-1e39, 1.0], 2)) == .Some(.OutOfRange { at: 0 })
+}
+
+test "cosine refuses a vector of zeros and the others don't" {
+    let zeros = Vector.from_f32s([0.0, -0.0, 0.0], 3)?
+    // Too small for an f32, so these become zeros as well.
+    let vanished = Vector.from_f64s([1e-60, -1e-60], 2)?
+    for v in [move zeros, move vanished] {
+        let refusal = try Measure.Cosine.check(v)
+        assert refusal is .Err(e) && e.kind == .AllZero
+        Measure.Euclidean.check(v)?
+        Measure.Dot.check(v)?
+    }
+    Measure.Cosine.check(Vector.from_f32s([0.0, std.f32.from_bits(1)], 2)?)?
+}
+
+test "the byte form is little-endian f32 and nothing else" {
+    let v = Vector.from_f32s([1.0, -2.5], 2)?
+    assert v.to_bytes() == [0u8, 0, 0x80, 0x3f, 0, 0, 0x20, 0xc0]
+    let negative_zero = Vector.from_f32s([-0.0], 1)?
+    assert negative_zero.to_bytes() == [0u8, 0, 0, 0]
+}
+
+test "the byte form gives the same numbers back" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for length in 1u64..40 {
+        let v = Vector.from_f32s(random_numbers(mut r, .AnySize, length), length)?
+        let again = Vector.from_bytes(v.to_bytes(), length)?
+        assert again.numbers() == v.numbers()
+        assert again.to_bytes() == v.to_bytes()
+    }
+}
+
+test "reading any bytes gives a vector or an error, never a trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let read: u64 = 0
+    for size in 0u64..80 {
+        // Mostly high bytes, so NaN and infinity turn up often.
+        let bytes = [if r.below(3) == 0 { 0xffu8 } else { r.next().to_u8() } for _ in 0..size]
+        for declared in 0u64..22 {
+            match try Vector.from_bytes(bytes, declared) {
+                .Ok(v) => {
+                    read += 1
+                    assert v.numbers().len() * 4 == size
+                },
+                .Err(e) => assert declared == 0 || size != declared * 4 || e.kind is .NotFinite { .. },
+            }
+        }
+    }
+    assert read > 0
+}

@@ -1,0 +1,44 @@
+/// Why a vector or a search was refused.
+namespace hemolith.search
+
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    /// The stored row that has the problem. `.None` means the problem is in what the caller sent.
+    /// Row numbers are Hemolith's own, so turn this into a row ID before a user sees it.
+    pub row: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// The declared length isn't 1 to [[MAX_LENGTH]].
+    DeclaredLength { declared: u64 }
+    /// The vector has a different count of numbers from the declared length.
+    WrongLength { declared: u64, found: u64 }
+    /// The byte form isn't four bytes for each number.
+    WrongByteCount { declared: u64, found: u64 }
+    /// The number at this position (from 0) is NaN or infinite.
+    NotFinite { at: u64 }
+    /// The number at this position (from 0) is too big for an `f32`.
+    OutOfRange { at: u64 }
+    /// Every number is zero, so the vector has no direction and cosine means nothing.
+    AllZero
+    /// A block of vectors doesn't hold exactly one vector for each row number.
+    WrongBlock { length: u64, rows: u64, found: u64 }
+    /// A value offered to a [[Top]] is NaN, which has no place in any order.
+    NotANumber
+}
+
+/// A short code that stays the same between releases.
+pub fn Error.code(e: Error) -> str {
+    match e.kind {
+        .DeclaredLength { .. } => "vector_declared_length",
+        .WrongLength { .. } => "vector_length",
+        .WrongByteCount { .. } => "vector_byte_count",
+        .NotFinite { .. } => "vector_not_finite",
+        .OutOfRange { .. } => "vector_out_of_range",
+        .AllZero => "vector_zero",
+        .WrongBlock { .. } => "vector_block",
+        .NotANumber => "value_not_a_number",
+    }
+}
