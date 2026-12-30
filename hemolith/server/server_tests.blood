@@ -4,9 +4,10 @@ test "settings that make no sense are refused by name" {
     assert (try check_settings(Settings {})).is_ok()
     let cases = [
         (Settings { connections: 0 }, "connections"),
-        // Each of these has to have room for the biggest request, copies included.
-        (Settings { max_bodies_bytes: 3 * 16_777_216 - 1 }, "max_bodies_bytes"),
-        (Settings { max_reading_bytes: 251_658_239 }, "max_reading_bytes"),
+        // Each of these has to have room for the biggest request, copies included. In chunks, a body takes as much
+        // again as what's read with it.
+        (Settings { max_bodies_bytes: 3 * (16_777_216 + 131_072) + 1_600_000 - 1 }, "max_bodies_bytes"),
+        (Settings { max_reading_bytes: 314_572_799 }, "max_reading_bytes"),
         (Settings { max_reading_bytes: 1000, structure_reading_bytes: 1000 }, "max_reading_bytes"),
         (Settings { max_body_bytes: std.u64.MAX }, "max_body_bytes"),
         (Settings { structures_running: 0 }, "structures_running"),
@@ -18,12 +19,20 @@ test "settings that make no sense are refused by name" {
         (Settings { host_names: ["db.example.com:80"] }, "host_names"),
         (Settings { unprotected_address: .Some("everywhere") }, "everywhere"),
     ]
+    assert (try check_settings(Settings { max_bodies_bytes: 3 * (16_777_216 + 131_072) + 1_600_000 })).is_ok()
     for (s, name) in cases { assert (try check_settings(s)) is .Err(e) && e.message.contains(name) }
 }
 
 test "only this machine can reach a server with no settings" {
     assert check_settings(Settings {})?.text() == "127.0.0.1:7654"
     assert check_settings(Settings { unprotected_address: .Some("0.0.0.0"), port: 80 })?.text() == "0.0.0.0:80"
+}
+
+test "only a refusal that surely changed nothing says to send it again" {
+    let busy = hemolith.wire.Error.new(.Busy, "too_busy", "Busy.")
+    assert may_send_again(busy.refusal())
+    assert !may_send_again(busy.clone().with_maybe_done().refusal())
+    assert !may_send_again(hemolith.wire.Error.new(.Broken, "damaged", "Damaged.").refusal())
 }
 
 test "a log line has everything on one line" {
@@ -58,4 +67,35 @@ test "the answer's head" {
     push_head(mut tx, Head { status: 503, length: .None, keep: true, again: true }, "a-1", at)
     let busy = std.text.from_utf8_lossy(tx.view_of())
     assert busy.contains("Transfer-Encoding: chunked\r\n") && busy.contains("Retry-After: 1\r\n") && busy.contains("Hemolith-Request: a-1\r\n") && !busy.contains("Connection:")
+}
+
+test "a connection doesn't keep the buffers of a big request or answer" {
+    provide { std.sys.Poll.Live } {
+        let c = Conn { poll: std.sys.Poll.open()?, rx: std.bytes.Bytes.with_capacity(10_000_000), tx: std.bytes.Bytes.with_capacity(10_000_000) }
+        // The start of the next request stays, and so does an answer that hasn't gone out yet.
+        c.rx.push_str("GET")
+        c.tx.push_str("HTTP")
+        shrink(mut c)
+        assert c.rx.view_of() == b"GET" && c.rx.cap() <= 2 * READ_BYTES
+        assert c.tx.view_of() == b"HTTP"
+        c.tx.clear()
+        shrink(mut c)
+        assert c.tx.is_empty() && c.tx.cap() <= 2 * READ_BYTES
+        let Conn { poll, .. } = c
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "the server isn't ready until every thread has started, and gives up if one doesn't" {
+    // This clock only moves when something sleeps.
+    provide { std.sys.Clock.Test } {
+        let shared = shared_for(Settings {}, SERVING)
+        shared.started.store(9, .Release)
+        assert wait_for_threads(shared, 9)
+        assert std.sys.Clock.TestControl.reading() == 0
+        assert !wait_for_threads(shared, 10)
+        let waited = std.sys.Clock.TestControl.reading()
+        end_shared(move shared)
+        assert waited == START_MS * MS
+    }
 }

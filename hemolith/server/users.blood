@@ -55,7 +55,7 @@ priv fn look_at<R>(u: Users, body: |hemolith.access.State| -> R) -> R {
 /// Runs `body` while no other change to users, roles or databases can. It waits for that until `until`, on the
 /// clock of [[std.sys.Clock.now]].
 priv fn with_turn<R>(u: Users, until: u64, body: || -> Result<R, Refusal>) -> Result<R, Refusal> needs { std.sys.Clock } {
-    if !take(u.turn, 1, until) { return .Err(other_changes()) }
+    if !u.turn.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { return .Err(other_changes()) }
     defer u.turn.release(1)
     body()
 }

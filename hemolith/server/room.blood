@@ -113,36 +113,55 @@ priv fn reading_cost(kind: RequestKind, text: str, s: Settings) -> u64 {
     std.num.min(text.len() * s.reading_bytes_per_byte, match kind { .Query => s.query_reading_bytes, .Structure => s.structure_reading_bytes })
 }
 
-/// Waits for room to run, up to `turn_wait_ms` in all. If there isn't any it says what ran out.
+/// Waits for room to run, up to `turn_wait_ms` in all, and never past `deadline`, when the request's own time is up.
+/// If it can't run it says why. Whatever it took by then is still in `room`.
+///
+/// **Nothing runs that wasn't running when the server began to stop,** or whose time is up. So both are looked at once
+/// more after the last wait.
 ///
 /// **They're always taken in this order.** Something that waits for a lot of memory then doesn't hold a
 /// turn that a small request could use, and two requests can't each wait for what the other has.
-priv fn take_room(mut room: Room, kind: RequestKind, text: str, shared: Shared) -> Option<hemolith.wire.Error> needs { std.sys.Clock } {
+priv fn take_room(mut room: Room, kind: RequestKind, text: str, deadline: u64, shared: Shared) -> Option<hemolith.wire.Error>
+    needs { std.sys.Clock } {
     let s = shared.settings
-    let until = std.sys.Clock.now() + s.turn_wait_ms * MS
+    let until = std.num.min(std.sys.Clock.now() + s.turn_wait_ms * MS, deadline)
     if kind == .Structure {
-        if !take(shared.free.structures, 1, until) {
-            return .Some(busy("structure_busy", "This server reads ${s.structures_running} structure requests at once, and there's one already."))
+        if !take(shared.free.structures, 1, until, shared) {
+            return .Some(too_late(deadline, shared) ?? busy("structure_busy", "This server reads ${s.structures_running} structure requests at once, and there's one already."))
         }
         room.structure = true
     }
     let cost = reading_cost(kind, text, s)
     // Small ones are covered by how many can run at once, so nothing big can keep them waiting.
     if cost > s.small_reading_bytes {
-        if !take(shared.free.reading, cost, until) {
-            return .Some(busy("memory_busy", "Reading this could take $cost bytes of memory, and other requests are using too much of it."))
+        if !take(shared.free.reading, cost, until, shared) {
+            return .Some(too_late(deadline, shared) ?? busy("memory_busy", "Reading this could take $cost bytes of memory, and other requests are using too much of it."))
         }
         room.reading = cost
     }
-    if !take(shared.free.turns, 1, until) {
-        return .Some(busy("too_busy", "This server runs ${s.running} requests at once, and none finished in time for this one."))
+    if !take(shared.free.turns, 1, until, shared) {
+        return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, and none finished in time for this one."))
     }
     room.place = .Some(take_place(shared.free.places))
-    .None
+    too_late(deadline, shared)
 }
 
-priv fn take(free: std.sync.Semaphore, n: u64, until: u64) -> bool needs { std.sys.Clock } {
-    free.acquire_timeout(n, std.time.nanos(until.saturating_sub(std.sys.Clock.now())))
+/// Why a request that isn't running yet never will, if there's a reason.
+priv fn too_late(deadline: u64, shared: Shared) -> Option<hemolith.wire.Error> needs { std.sys.Clock } {
+    if phase(shared) >= FINISHING { return .Some(server_stopping()) }
+    if std.sys.Clock.now() >= deadline { .Some(out_of_time()) } else { .None }
+}
+
+/// Waits for `n` until then, or until the server is stopping.
+///
+/// Waiting a piece at a time costs a request nothing. Blood's semaphore has no queue to lose a place in: each time
+/// something is given back, everyone who's waiting tries, and the first that fits gets it.
+priv fn take(free: std.sync.Semaphore, n: u64, until: u64, shared: Shared) -> bool needs { std.sys.Clock } {
+    loop {
+        let left = until.saturating_sub(std.sys.Clock.now())
+        if free.acquire_timeout(n, std.time.nanos(std.num.min(left, LOOK_NS))) { return true }
+        if left <= LOOK_NS || phase(shared) >= FINISHING { return false }
+    }
 }
 
 priv fn busy(code: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, code, "$why This request did nothing. Try again soon.") }

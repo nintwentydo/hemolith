@@ -170,8 +170,11 @@ def times(server):
         back = datetime.fromisoformat(got["s"][1])
         expect(got["s"][0] == "timestamp" and back == when, f"{local} came back as {got['s']}")
         expect(got["s"][1].endswith("Z"), f"a timestamp came back as {got['s'][1]}")
-    for bad in ({"date": "2025-02-29"}, {"date": "2026-13-01"}, {"time": "24:00"}, {"timestamp": "2026-12-31T09:30:00"}, {"timestamp": "yesterday"}):
+    for bad in ({"date": "2025-02-29"}, {"date": "2026-13-01"}, {"time": "24:00:00"}, {"timestamp": "2026-12-31T09:30:00"}, {"timestamp": "yesterday"}):
         refused(c, json.dumps({"a": bad}), "bad_text", "no_time_zone", "bad_parameter", "out_of_range")
+    # Python reads all of these, and Hemolith only takes the full form.
+    for bad in ({"time": "09:30"}, {"timestamp": "2026-12-31T09:30Z"}, {"timestamp": "2026-12-31 09:30:00Z"}, {"timestamp": "2026-12-31T19:30:00+10"}):
+        refused(c, json.dumps({"a": bad}), "bad_text")
 
 
 def other_types(server):
@@ -205,6 +208,40 @@ def other_types(server):
     refused(c, f'{{"a":{{"table":null,"id":"{some_id}"}}}}', "bad_parameter")
     changed = c.ask("change 7")
     expect(changed == {"changed": 7, "complete": True}, f"got {changed}")
+
+
+def broken_text(server):
+    """A character that's cut short means that there's more to come. Bytes that no character has don't. Python's own
+    decoder says which is which."""
+    c = server.client()
+    ends = [bytes([a]) for a in range(0x80, 0x100)]
+    ends += [bytes([a, b]) for a in (0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5) for b in (0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0)]
+    ends += [bytes([a, b, z]) for a in (0xE0, 0xED, 0xF0, 0xF1, 0xF4, 0xF8) for b in (0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF) for z in (0x7F, 0x80, 0xBF, 0xC0)]
+    for end in ends:
+        try:
+            end.decode()
+            continue
+        except UnicodeDecodeError as e:
+            want = "bad_json" if e.reason == "unexpected end of data" else "bad_utf8"
+        status, body = c.send(b'{"database":"shop","query":"' + end)
+        code = json.loads(body)["error"]["code"]
+        expect((status, code) == (400, want), f"text that ends in {end.hex(' ')} is {status} {code}, not {want}")
+
+
+def not_an_object(server):
+    """A body that's JSON but not an object is `bad_request_field`, and one that isn't JSON is `bad_json`. Python's own
+    reader says which is which."""
+    c = server.client()
+    for whole in ('[1, [2, {"a": null}]]', '"a\\u00e9\\n"', "true", "false", "null", "-12.50e+3", "0", " 123 ", "nope", "[" * 100 + "]" * 100):
+        for body in {whole[:n] + more for n in range(len(whole) + 1) for more in ("", "x", " ]", ",", " 1")}:
+            try:
+                json.loads(body)
+                want = "bad_request_field"
+            except json.JSONDecodeError:
+                want = "bad_json"
+            status, got = c.send(body)
+            code = json.loads(got)["error"]["code"]
+            expect((status, code) == (400, want), f"{body!r} is {status} {code}, not {want}")
 
 
 def order(i):
@@ -354,14 +391,14 @@ def failures(server):
         pass
     # Every status that a kind of error has, and whether nobody knows what happened.
     for query, more, status, code, maybe_done in [("old", {}, 409, "write_id_too_old", True), ("new", {}, 400, "write_id_too_new", False),
-                                                  ("moved", {}, 503, "structure_changed", False), ("rows 5", {"row_limit": 4}, 422, "too_many_rows", False)]:
+                                                  ("moved", {}, 503, "structure_changed", False), ("unsure", {}, 500, "unsure", True), ("rows 5", {"row_limit": 4}, 422, "too_many_rows", False)]:
         try:
             c.ask(query, **more)
             raise Wrong(f"{query} worked")
         except Refused as e:
             expect((e.status, e.code, e.settled, e.maybe_done) == (status, code, False, maybe_done), f"{query} got {e}, with {e.settled} and {e.maybe_done}")
-    # Trying again soon only helps with some of them.
-    for query, want in [("moved", "1"), ("open 1 early", None), ("open 1 late", None), ("full", None), ("nonsense", None)]:
+    # Trying again soon only helps with some of them, and never when nobody knows whether it happened.
+    for query, want in [("unsure", None), ("moved", "1"), ("open 1 early", None), ("open 1 late", None), ("full", None), ("nonsense", None)]:
         c.http.request("POST", "/query", json.dumps({"database": "shop", "query": query}), {"Authorization": c.login, "Content-Type": "application/json"})
         answer = c.http.getresponse()
         expect(answer.getheader("Retry-After") == want, f"{query} has Retry-After: {answer.getheader('Retry-After')}")
@@ -526,7 +563,7 @@ def bad_write_ids(server):
 
 
 CHECKS = [
-    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
+    (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
     (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),

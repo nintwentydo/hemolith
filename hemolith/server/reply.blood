@@ -19,6 +19,10 @@ priv fn status_of(r: hemolith.wire.Refusal) -> u16 {
     }
 }
 
+/// Whether to tell the client that the same request may work in a moment. That's never so when nobody knows whether
+/// this one changed anything, because sending it again could do it twice.
+priv fn may_send_again(r: hemolith.wire.Refusal) -> bool { r.kind is .Busy && !r.maybe_done }
+
 /// What goes above a body.
 priv struct Head {
     priv status: u16,
@@ -27,7 +31,7 @@ priv struct Head {
     priv keep: bool,
     /// The methods for a path that was asked with another one.
     priv allow: str = "",
-    /// Whether the same request may work in a moment.
+    /// Whether the same request may work in a moment. See [[may_send_again]].
     priv again: bool = false,
 }
 
