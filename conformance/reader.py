@@ -180,13 +180,14 @@ class Data:
 
     def stored(self, value, type, where, labels=None, pending=()):
         """The exact form a dump gives this value in. A label that's still to come stays a Label."""
-        labels = self.labels if labels is None else labels
+        loading = labels is None        # A row to load can say -0.0, which is saved as 0.0. No program may give it back.
+        labels = self.labels if loading else labels
         plain = self.unlabel(value, labels, pending)
         if isinstance(plain, Label):
             return {"table": pending[plain.name], "id": plain} if len(type.tables) > 1 else plain
         if type.name == "row" and len(type.tables) > 1 and isinstance(value, str):
             plain = {"table": labels[value[1:]][0], "id": plain} if value[1:] in labels else plain
-        if type.name == "float" and (wrong := problem("float", plain)):
+        if type.name == "float" and not (loading and repr(plain) == "-0.0") and (wrong := problem("float", plain)):
             raise BadQuestion(f"{where} has a value that doesn't fit: {wrong}")
         try:
             return to_json(from_json(plain, type), type)
@@ -267,7 +268,7 @@ class Reader:
             try:
                 found.append(self.question(path.name, start + 1, lines[start:stop], head))
             except BadQuestion as error:
-                found.append(f"{path.name}:{start + 1} {lines[start][4:]}\n    {error}")
+                found.append(f"{path.name}:{start + 1} {lines[start][4:].strip()}\n    {error}")
         return found
 
     def head(self, lines):
@@ -276,7 +277,7 @@ class Reader:
         for line in lines:
             if not line.strip() or line.startswith("#"):
                 continue
-            match = re.match(r"(data|why|reading):\s*(.*)", line)
+            match = re.match(r"(data|why|reading):\s*(.*)", line.rstrip())
             if match:
                 last = match[1]
                 if last in found:
@@ -297,7 +298,9 @@ class Reader:
             if lines[i].startswith("--- "):
                 parts.append((lines[i][4:].strip(), line + i, []))
             elif not lines[i].startswith("#") or parts[-1][0] in ("ask", "schema"):
-                parts[-1][2].append(lines[i])
+                # A file from Windows has a carriage return before each line feed. A request can mean to hold one.
+                kept = parts[-1][0] in ("ask", "schema", "params")
+                parts[-1][2].append(lines[i] if kept else lines[i].rstrip("\r"))
         question = Question(lines[0][4:].strip(), file, line, head.get("why", "").strip())
         if not question.why:
             raise BadQuestion("It has no why: line, so nobody can tell whether the answer is right.")
@@ -320,6 +323,7 @@ class Reader:
             raise BadQuestion("It doesn't ask anything.")
         for step in question.steps:
             self.finish(step)
+        self.check_blockers(question)
         return question
 
     def part(self, question, name, at, body, labels):
@@ -437,6 +441,28 @@ class Reader:
                 raise BadQuestion(f"After --- refuse, use mentions or blocked by. It says {line[:80]!r}")
         if code == "delete_blocked" and not step.blockers:
             raise BadQuestion("A blocked delete needs a line for each field in the way, such as blocked by Trip.place 2.")
+        if step.blockers and code != "delete_blocked":
+            raise BadQuestion(f"Only --- refuse delete_blocked can have blocked by, and this is {code}.")
+
+    def check_blockers(self, question):
+        """Each one has to be a reference in the tables there are by then, with a row in the way."""
+        schema = question.data.schema.copy()
+        for step in question.steps:
+            if any(sign == "table" for sign, *_ in step.after or ()):
+                add_tables(schema, step.ask)
+            if not step.blockers:
+                continue
+            there = schema.copy()
+            add_tables(there, step.ask)
+            references = {(table.name, f.name) for table, f in there.references()}
+            named = [(b["table"], b["field"]) for b in step.blockers]
+            for (table, name), b in zip(named, step.blockers):
+                if (table, name) not in references:
+                    raise BadQuestion(f"{table}.{name} can't block a delete, because the tables have no such reference.")
+                if named.count((table, name)) > 1:
+                    raise BadQuestion(f"blocked by names {table}.{name} twice.")
+                if not b["count"]:
+                    raise BadQuestion(f"{table}.{name} is only in the way if it has one row or more.")
 
     def after(self, body, labels):
         """Gives (sign, table or None, label or None, values or None) for each line."""

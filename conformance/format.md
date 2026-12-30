@@ -133,6 +133,8 @@ select sum(cost) from shipment s join warehouse w on w.id = s.origin
 where w.name = 'A' and exists (select 1 from inspection i where i.shipment = s.id)
 ```
 
+Windows line ends are fine too. In a request, a schema or a parameter they stay as they're written, because text there can hold a carriage return.
+
 The lines before the first `---`:
 
 | Line | Means |

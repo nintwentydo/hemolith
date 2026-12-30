@@ -46,6 +46,18 @@ class Honest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("14 passed", out)
 
+    def test_windows_line_ends_change_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for path in filter(Path.is_file, SAMPLE.rglob("*")):
+                copy = Path(folder) / path.relative_to(SAMPLE)
+                copy.parent.mkdir(exist_ok=True)
+                copy.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+            self.assertEqual(runner(folder=folder), runner())
+            for lie, question in [("backwards", "Parcels in number order"), ("wrong-blockers", "Scans block a delete")]:
+                code, out = liar(lie, "--only", question, folder=folder)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("\r", out)
+
     def test_order_of_stored_rows_does_not_matter(self):
         for seed in "123":
             code, out = runner("--shuffle", seed)

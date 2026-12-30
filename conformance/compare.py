@@ -235,7 +235,7 @@ FORMS = {
     "text": r"(?s).*", "enum": r"(?s).*", "bytes": r"([0-9a-f]{2})*", "date": r"\d{4}-\d\d-\d\d",
     "time": r"\d\d:\d\d:\d\d(\.\d{0,5}[1-9])?", "timestamp": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{0,5}[1-9])?Z",
     "id": r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
-    "decimal": r"-?(0|[1-9]\d*)(\.\d*[1-9])?",
+    "decimal": r"(?!-0\Z)-?(0|[1-9]\d*)(\.\d*[1-9])?",       # -0 is written 0.
 }
 
 
@@ -259,7 +259,7 @@ def problem(type, value):
         return None if isinstance(value, bool) else said
     if name == "float":
         fits = isinstance(value, (int, float)) and not isinstance(value, bool) and shortest(repr(value)) is not None
-        return None if fits else said
+        return None if fits and repr(value) != "-0.0" else said
     if name == "int":
         if isinstance(value, str) and re.fullmatch(r"-?[1-9]\d{15,18}", value, re.ASCII):
             return None if abs(int(value)) > 2**53 - 1 else said
@@ -267,7 +267,7 @@ def problem(type, value):
     places = re.fullmatch(r"decimal\((\d+)\)", name)
     form = FORMS.get(name)
     if places:
-        form = r"-?(0|[1-9]\d*)" + (r"\.\d{%s}" % places[1] if int(places[1]) else "")
+        form = r"(?!-[0.]+\Z)-?(0|[1-9]\d*)" + (r"\.\d{%s}" % places[1] if int(places[1]) else "")
     if form is None:
         return f"There's no type called {type}" if name != "null" else said
     return None if isinstance(value, str) and re.fullmatch(form, value, re.ASCII) else said
