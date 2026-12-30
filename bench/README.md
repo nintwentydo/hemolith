@@ -73,10 +73,10 @@ The winner of each is in bold. Times are for the whole set of questions, and the
 | --- | --- | --- |
 | Postgres | `friends_of_friends`, 2,000 questions | **`NOT IN` 1.8 s**, counting first 2.7 s, `NOT EXISTS` 2.9 s |
 | Postgres | `reachable_3`, 400 questions | **`UNION ALL` then `count(DISTINCT …)` 7.8 s**, a recursive query 8.6 s, `UNION` 9.4 s, following only the last link 12.3 s |
-| Postgres | `reachable_3` on the large data | About 10 s a question with the usual statistics, because the planner thought people had 864 friends and not 56. **Finer statistics brought it to about 0.75 s** |
+| Postgres | Row estimates on the large data | It thought people had 864 friends and not 56, so `reachable_3` took about 10 s. A sample of 5,000 fixed the guess, but then planning one join took 260 ms. **Telling it how many different values there are** fixed both |
+| Postgres | When to plan, `friends_of_friends` on the large data | 2,000 questions with that bigger sample: planning each time 48 s, letting Postgres choose 24 s, **planning once 4 s**. Left to choose, some connections planned every request and others didn't. The plan was the same good one each time |
 | Postgres | `place_order` | One statement for all the lines deadlocked. **Taking the lines in product order** didn't |
 | Postgres | `place_order` sent as one batch | Slower than **a statement at a time in one function call**: 1,277 a second against 2,386 with 32 clients. One run each, side by side on two cores |
-| Postgres | Route functions | Forcing one general plan made no difference, so **the default stayed** |
 | Neo4j | `friends_of_friends`, 2,000 questions | **A `CALL` subquery 2.9 s**, no labels 3.3 s, the plain pattern 4.2 s, `NOT EXISTS` 6.6 s |
 | Neo4j | `reachable_3` | The versions we tried were too close to separate |
 | SQLite | `reachable_3`, 400 questions | **Many small queries 3.1 s**. One big query for each question hadn't finished after 50 s |

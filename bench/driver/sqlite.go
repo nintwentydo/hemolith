@@ -408,14 +408,21 @@ func (c *liteConn) loadFriendships(csvDir string) error {
 	return nil
 }
 
+type liteCount struct{ names, sql string }
+
+func (d *liteDB) Changes(context.Context) (map[string]int64, error) {
+	return d.count([]liteCount{
+		{"orders", "SELECT count(*) FROM orders"},
+		{"order_lines", "SELECT count(*) FROM order_lines"},
+		{"stock", "SELECT sum(stock) FROM products"},
+		{"new_orders new_order_total", fmt.Sprintf("SELECT count(*), coalesce(sum(total), 0) FROM orders WHERE id >= %d", newOrderBase)},
+		{"new_order_lines new_line_quantity new_line_value", fmt.Sprintf(
+			"SELECT count(*), coalesce(sum(quantity), 0), coalesce(sum(quantity * price), 0) FROM order_lines WHERE order_id >= %d", newOrderBase)},
+	})
+}
+
 func (d *liteDB) Totals(context.Context) (map[string]int64, error) {
-	c, err := d.open(d.pragmas)
-	if err != nil {
-		return nil, err
-	}
-	defer c.close()
-	out := map[string]int64{}
-	for i, q := range []struct{ names, sql string }{
+	return d.count([]liteCount{
 		{"customers", "SELECT count(*) FROM customers"},
 		{"products stock", "SELECT count(*), sum(stock) FROM products"},
 		{"orders order_total", "SELECT count(*), sum(total) FROM orders"},
@@ -424,7 +431,17 @@ func (d *liteDB) Totals(context.Context) (map[string]int64, error) {
 		{"friendships friend_since_seconds", "SELECT count(*), sum(since / 1000) FROM friendships WHERE person < friend"},
 		{"posts", "SELECT count(*) FROM posts"},
 		{"likes", "SELECT count(*) FROM likes"},
-	} {
+	})
+}
+
+func (d *liteDB) count(questions []liteCount) (map[string]int64, error) {
+	c, err := d.open(d.pragmas)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	out := map[string]int64{}
+	for i, q := range questions {
 		name := strconv.Itoa(i)
 		if err := c.prepare(name, q.sql); err != nil {
 			return nil, err

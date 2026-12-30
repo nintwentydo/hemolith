@@ -1,11 +1,13 @@
 package main
 
 import (
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestSameSeedSameBytes(t *testing.T) {
@@ -129,17 +131,28 @@ func TestItemsAreSortedAndDifferent(t *testing.T) {
 
 func TestChecksNoticeWrongAnswers(t *testing.T) {
 	o := Order{ID: 1, Customer: 2, PlacedAt: 3, Status: "new", Total: 4, Note: "x"}
-	q := PoolRow[Order]{N1: 1, Found: true, Answer: o}
-	changed := o
-	changed.Total++
-	if checkRow(q, o, true) != "" || checkRow(q, changed, true) == "" || checkRow(q, o, false) == "" {
+	q := Point[int64]{1, sumOrder(o)}
+	for _, change := range []func(*Order){func(o *Order) { o.ID++ }, func(o *Order) { o.Customer++ }, func(o *Order) { o.PlacedAt++ },
+		func(o *Order) { o.Status = "sent" }, func(o *Order) { o.Total++ }, func(o *Order) { o.Note += " " }} {
+		changed := o
+		change(&changed)
+		if checkPoint(q, changed, true, sumOrder) == "" {
+			t.Errorf("order_by_id let %+v through", changed)
+		}
+	}
+	if checkPoint(q, o, true, sumOrder) != "" || checkPoint(q, o, false, sumOrder) == "" || checkPoint(Point[int64]{Q: 1}, o, true, sumOrder) == "" {
 		t.Error("order_by_id")
 	}
-	co := PoolRow[CustomerOrders]{Found: true, Answer: CustomerOrders{"Ada", []OrderBrief{{ID: 9}, {ID: 8}}}}
-	if checkCustomerOrders(co, CustomerOrders{"Ada", []OrderBrief{{ID: 9}, {ID: 8}}}, true) != "" ||
-		checkCustomerOrders(co, CustomerOrders{"Ada", []OrderBrief{{ID: 8}, {ID: 9}}}, true) == "" ||
-		checkCustomerOrders(co, CustomerOrders{"Ada", []OrderBrief{{ID: 9}}}, true) == "" {
-		t.Error("customer_orders")
+	right := CustomerOrders{"Ada", []OrderBrief{{ID: 9}, {ID: 8}}}
+	co := Point[int64]{1, sumCustomerOrders(right)}
+	if checkPoint(co, CustomerOrders{"Ada", []OrderBrief{{ID: 9}, {ID: 8}}}, true, sumCustomerOrders) != "" {
+		t.Error("customer_orders refused a right answer")
+	}
+	for _, bad := range []CustomerOrders{{"Ada", []OrderBrief{{ID: 8}, {ID: 9}}}, {"Ada", []OrderBrief{{ID: 9}}}, {"Bea", right.Orders}, {Name: "Ada"},
+		{"Ada", []OrderBrief{{ID: 9}, {ID: 8}, {}}}} {
+		if checkPoint(co, bad, true, sumCustomerOrders) == "" {
+			t.Errorf("customer_orders let %+v through", bad)
+		}
 	}
 	route := PoolRow[int64]{N1: 5, N2: 7, Found: true, Answer: 2}
 	for _, c := range []struct {
@@ -153,5 +166,46 @@ func TestChecksNoticeWrongAnswers(t *testing.T) {
 	none := PoolRow[int64]{N1: 5, N2: 7}
 	if checkRoute(none, nil) != "" || checkRoute(none, []int64{5, 7}) == "" {
 		t.Error("no route")
+	}
+}
+
+func TestTimesAreWithinOnePercent(t *testing.T) {
+	r := rand.New(rand.NewPCG(4, 4))
+	var a, b times
+	var all []time.Duration
+	for i := range 200_000 {
+		d := time.Duration(math.Exp(r.Float64() * 23)) // from 1 ns to 10 s
+		all = append(all, d)
+		if i%2 == 0 {
+			a.add(d)
+		} else {
+			b.add(d)
+		}
+	}
+	a.merge(&b)
+	slices.Sort(all)
+	for _, share := range []float64{0, 0.5, 0.95, 0.99, 0.9999} {
+		want := float64(all[int(share*float64(len(all)))]) / 1000
+		if got := a.at(share); math.Abs(got-want) > 0.01*want {
+			t.Errorf("%v of them: got %v us, expected %v", share, got, want)
+		}
+	}
+	if a.total != 200_000 || a.slowest != all[len(all)-1] {
+		t.Errorf("total %d, slowest %v", a.total, a.slowest)
+	}
+}
+
+func TestLevel(t *testing.T) {
+	climbing := []float64{}
+	for i := range 40 {
+		climbing = append(climbing, 1000*(1-math.Exp(-float64(i)/12)))
+	}
+	for k, want := range map[int]bool{14: false, 20: false, 25: false, 40: true} {
+		if level(climbing[:k]) != want {
+			t.Errorf("after %d seconds, level is %v", k, !want)
+		}
+	}
+	if !level([]float64{100, 101, 99, 100, 10, 100, 102, 98, 100, 101, 5, 100, 99, 101, 100}) {
+		t.Error("two bad seconds stopped it from being level")
 	}
 }

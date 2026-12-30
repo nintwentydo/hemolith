@@ -49,9 +49,6 @@ type Work struct {
 	prices               []int64
 	customers, orders    int64
 	mixedOrders          []int64 // loaded orders that belong to writing customers, shuffled
-	readOrders           []PoolRow[Order]
-	readCustomers        []PoolRow[Customer]
-	readCustOrders       []PoolRow[CustomerOrders]
 	nextOrder            atomic.Int64
 	nextDelete, nextGone atomic.Int64
 	lastStatus           []uint8 // by order ID: 0 is the loaded status, and n is newStatuses[n-1]
@@ -83,21 +80,6 @@ func loadWork(poolDir string) (*Work, error) {
 	}
 	w.customers, w.orders = t["customers"], t["orders"]
 	w.lastStatus = make([]uint8, w.orders+1)
-	for _, r := range p.Orders {
-		if r.Answer.Customer%writerEvery != 0 || !r.Found {
-			w.readOrders = append(w.readOrders, r)
-		}
-	}
-	for _, r := range p.Customers {
-		if r.Answer.ID%writerEvery != 0 || !r.Found {
-			w.readCustomers = append(w.readCustomers, r)
-		}
-	}
-	for _, r := range p.CustOrders {
-		if r.N1%writerEvery != 0 {
-			w.readCustOrders = append(w.readCustOrders, r)
-		}
-	}
 	return w, nil
 }
 
@@ -168,6 +150,13 @@ var errNoneLeft = errors.New("there are no more orders to delete")
 
 func one[A any](w *Worker, rows []PoolRow[A]) PoolRow[A] { return rows[w.r.IntN(len(rows))] }
 
+func (p *Points[Q]) pick(w *Worker, mixed bool) Point[Q] {
+	if mixed {
+		return p.Rows[p.ReadOnly[w.r.IntN(len(p.ReadOnly))]]
+	}
+	return p.Rows[w.r.IntN(len(p.Rows))]
+}
+
 // do runs one request. wrong is a description of a wrong answer, or "".
 func (w *Worker) do(ctx context.Context, workload string) (wrong string, err error) {
 	return w.ask(ctx, workload, false)
@@ -176,38 +165,26 @@ func (w *Worker) do(ctx context.Context, workload string) (wrong string, err err
 func (w *Worker) ask(ctx context.Context, workload string, mixed bool) (wrong string, err error) {
 	switch workload {
 	case "order_by_id":
-		rows := w.pool.Orders
-		if mixed {
-			rows = w.readOrders
-		}
-		q := one(w, rows)
-		got, ok, err := w.c.OrderByID(ctx, q.N1)
+		q := w.pool.Orders.pick(w, mixed)
+		got, ok, err := w.c.OrderByID(ctx, q.Q)
 		if err != nil {
 			return "", err
 		}
-		return checkRow(q, got, ok), nil
+		return checkPoint(q, got, ok, sumOrder), nil
 	case "customer_by_email":
-		rows := w.pool.Customers
-		if mixed {
-			rows = w.readCustomers
-		}
-		q := one(w, rows)
-		got, ok, err := w.c.CustomerByEmail(ctx, q.S)
+		q := w.pool.Customers.pick(w, mixed)
+		got, ok, err := w.c.CustomerByEmail(ctx, q.Q)
 		if err != nil {
 			return "", err
 		}
-		return checkRow(q, got, ok), nil
+		return checkPoint(q, got, ok, sumCustomer), nil
 	case "customer_orders":
-		rows := w.pool.CustOrders
-		if mixed {
-			rows = w.readCustOrders
-		}
-		q := one(w, rows)
-		got, ok, err := w.c.CustomerOrders(ctx, q.N1)
+		q := w.pool.CustOrders.pick(w, mixed)
+		got, ok, err := w.c.CustomerOrders(ctx, q.Q)
 		if err != nil {
 			return "", err
 		}
-		return checkCustomerOrders(q, got, ok), nil
+		return checkPoint(q, got, ok, sumCustomerOrders), nil
 	case "products_by_category":
 		got, err := w.c.ProductsByCategory(ctx)
 		if err != nil {
@@ -286,7 +263,7 @@ func (w *Worker) newOrder(mixed bool) Order {
 	if mixed {
 		customer = writerEvery * (1 + w.r.Int64N(w.customers/writerEvery))
 	}
-	w.note = sentence(w.r, w.note[:0], 10, 110)
+	w.note = sentence(w.r, w.note[:0], shortestNote, longestNote)
 	return Order{ID: newOrderBase + n, Customer: customer, PlacedAt: shopEnd + n*1000, Status: "new", Note: string(w.note)}
 }
 

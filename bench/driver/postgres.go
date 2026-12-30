@@ -73,6 +73,9 @@ func (d *pgDB) connect(ctx context.Context) (*pgx.Conn, error) {
 	if level := d.cfg.Options["isolation"]; level != "" {
 		cfg.RuntimeParams["default_transaction_isolation"] = level
 	}
+	if mode := d.cfg.Options["plan"]; mode != "" { // to compare: auto, force_custom_plan or force_generic_plan
+		cfg.RuntimeParams["plan_cache_mode"] = mode
+	}
 	return pgx.ConnectConfig(ctx, cfg)
 }
 
@@ -205,17 +208,24 @@ func (d *pgDB) runGroup(ctx context.Context, statements []string) error {
 	return errors.Join(all...)
 }
 
+type pgCount struct {
+	sql   string
+	names []string
+}
+
+func (d *pgDB) Changes(ctx context.Context) (map[string]int64, error) {
+	return d.count(ctx, []pgCount{
+		{"SELECT count(*) FROM orders", []string{"orders"}},
+		{"SELECT count(*) FROM order_lines", []string{"order_lines"}},
+		{"SELECT sum(stock)::bigint FROM products", []string{"stock"}},
+		{fmt.Sprintf("SELECT count(*), coalesce(sum(total), 0)::bigint FROM orders WHERE id >= %d", newOrderBase), []string{"new_orders", "new_order_total"}},
+		{fmt.Sprintf("SELECT count(*), coalesce(sum(quantity), 0)::bigint, coalesce(sum(quantity * price), 0)::bigint FROM order_lines WHERE order_id >= %d", newOrderBase),
+			[]string{"new_order_lines", "new_line_quantity", "new_line_value"}},
+	})
+}
+
 func (d *pgDB) Totals(ctx context.Context) (map[string]int64, error) {
-	conn, err := d.connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close(ctx)
-	out := map[string]int64{}
-	for _, q := range []struct {
-		sql   string
-		names []string
-	}{
+	return d.count(ctx, []pgCount{
 		{"SELECT count(*) FROM customers", []string{"customers"}},
 		{"SELECT count(*), sum(stock)::bigint FROM products", []string{"products", "stock"}},
 		{"SELECT count(*), sum(total)::bigint FROM orders", []string{"orders", "order_total"}},
@@ -224,7 +234,17 @@ func (d *pgDB) Totals(ctx context.Context) (map[string]int64, error) {
 		{"SELECT count(*), sum(since / 1000)::bigint FROM friendships WHERE person < friend", []string{"friendships", "friend_since_seconds"}},
 		{"SELECT count(*) FROM posts", []string{"posts"}},
 		{"SELECT count(*) FROM likes", []string{"likes"}},
-	} {
+	})
+}
+
+func (d *pgDB) count(ctx context.Context, questions []pgCount) (map[string]int64, error) {
+	conn, err := d.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	out := map[string]int64{}
+	for _, q := range questions {
 		vals := make([]int64, len(q.names))
 		into := make([]any, len(vals))
 		for i := range vals {

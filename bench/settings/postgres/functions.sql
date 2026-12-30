@@ -31,7 +31,7 @@ END $$;
 CREATE TYPE ring AS (people bigint[]);
 
 CREATE FUNCTION route(from_person bigint, to_person bigint, since_min bigint) RETURNS bigint[]
-LANGUAGE plpgsql STABLE SET plan_cache_mode = force_generic_plan AS $$
+LANGUAGE plpgsql STABLE AS $$
 DECLARE
     a_rings ring[] := ARRAY[ROW(ARRAY[from_person])::ring];
     b_rings ring[] := ARRAY[ROW(ARRAY[to_person])::ring];

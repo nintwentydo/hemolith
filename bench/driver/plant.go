@@ -5,21 +5,24 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync/atomic"
+	"time"
 )
 
 func plantMistake(d DB, name string) (DB, error) {
 	switch name {
-	case "wrong-answer", "lost-write", "half-order", "busy-client", "oversell":
-		return &plantedDB{DB: d, name: name}, nil
+	case "wrong-answer", "lost-write", "half-order", "busy-client", "oversell", "slow-start":
+		return &plantedDB{DB: d, name: name, start: time.Now()}, nil
 	}
 	return nil, fmt.Errorf("unknown mistake %q", name)
 }
 
 type plantedDB struct {
 	DB
-	name string
-	n    atomic.Int64
+	name  string
+	n     atomic.Int64
+	start time.Time
 }
 
 func (p *plantedDB) Client(ctx context.Context) (Client, error) {
@@ -38,6 +41,9 @@ func (c *plantedClient) now(name string, every int64) bool {
 }
 
 func (c *plantedClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {
+	if c.p.name == "slow-start" { // halves its delay every three seconds, as a server that's still warming up might
+		time.Sleep(time.Duration(20e6 * math.Exp2(-time.Since(c.p.start).Seconds()/3)))
+	}
 	o, ok, err := c.Client.OrderByID(ctx, id)
 	if c.now("wrong-answer", 90) {
 		o.Total++

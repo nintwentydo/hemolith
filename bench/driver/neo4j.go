@@ -83,11 +83,37 @@ func (d *neoDB) Load(ctx context.Context, _ string) error {
 	return err
 }
 
-func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
+type neoCount struct{ names, cypher string }
+
+func (d *neoDB) Changes(ctx context.Context) (map[string]int64, error) {
+	return d.count(ctx, []neoCount{
+		{"orders", "MATCH (n:Order) RETURN count(n)"},
+		{"order_lines", "MATCH ()-[l:CONTAINS]->() RETURN count(l)"},
+		{"stock", "MATCH (n:Product) RETURN sum(n.stock)"},
+		{"new_orders new_order_total", fmt.Sprintf("MATCH (n:Order) WHERE n.id >= %d RETURN count(n), sum(n.total)", newOrderBase)},
+		{"new_order_lines new_line_quantity new_line_value", fmt.Sprintf(
+			"MATCH (n:Order)-[l:CONTAINS]->() WHERE n.id >= %d RETURN count(l), sum(l.quantity), sum(l.quantity * l.price)", newOrderBase)},
+	})
+}
+
+func (d *neoDB) count(ctx context.Context, questions []neoCount) (map[string]int64, error) {
 	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
 	defer c.Close()
 	out := map[string]int64{}
-	for _, q := range []struct{ names, cypher string }{
+	for _, q := range questions {
+		rows, err := c.run(ctx, q.cypher, nil)
+		if err != nil {
+			return nil, err
+		}
+		for i, n := range strings.Fields(q.names) {
+			out[n] = rows[0].Values[i].(int64)
+		}
+	}
+	return out, nil
+}
+
+func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
+	out, err := d.count(ctx, []neoCount{
 		{"customers", "MATCH (n:Customer) RETURN count(n)"},
 		{"products stock", "MATCH (n:Product) RETURN count(n), sum(n.stock)"},
 		{"orders order_total", "MATCH (n:Order) RETURN count(n), sum(n.total)"},
@@ -96,14 +122,9 @@ func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
 		{"friendships", "MATCH ()-[f:FRIEND]->() RETURN count(f)"},
 		{"posts", "MATCH (n:Post) RETURN count(n)"},
 		{"likes", "MATCH ()-[l:LIKES]->() RETURN count(l)"},
-	} {
-		rows, err := c.run(ctx, q.cypher, nil)
-		if err != nil {
-			return nil, err
-		}
-		for i, n := range strings.Fields(q.names) {
-			out[n] = rows[0].Values[i].(int64)
-		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	for _, p := range []struct{ label, link, names, sums string }{
 		{"Order", "CONTAINS", "order_lines line_quantity line_value", "sum(l.quantity), sum(l.quantity * l.price)"},
@@ -177,15 +198,20 @@ func (d *neoDB) Settings(ctx context.Context) (map[string]string, error) {
 	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
 	defer c.Close()
 	out := map[string]string{}
-	rows, err := c.run(ctx, `SHOW SETTINGS YIELD name, value WHERE name IN ['server.memory.heap.max_size', 'server.memory.pagecache.size',
-		'dbms.usage_report.enabled', 'db.format', 'db.checkpoint', 'db.tx_log.preallocate', 'db.transaction.concurrent.maximum',
-		'db.logs.query.enabled'] RETURN name, value`, nil)
+	// Everything that isn't Neo4j's own default, whether we set it or the image did, and a few that matter whoever set them.
+	rows, err := c.run(ctx, `SHOW SETTINGS YIELD name, value, isExplicitlySet WHERE isExplicitlySet OR name IN ['db.format', 'db.checkpoint',
+		'db.tx_log.preallocate', 'db.transaction.concurrent.maximum'] RETURN name, value`, nil)
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range rows {
 		out[r.Values[0].(string)] = fmt.Sprint(r.Values[1])
 	}
+	// What Java itself says it was started with.
+	if rows, err = c.run(ctx, "CALL dbms.queryJmx('java.lang:type=Runtime') YIELD attributes RETURN attributes.InputArguments.value", nil); err != nil {
+		return nil, fmt.Errorf("reading the Java options: %w", err)
+	}
+	out["java options"] = fmt.Sprint(rows[0].Values[0])
 	if rows, err = c.run(ctx, "CALL dbms.components() YIELD name, versions, edition RETURN versions[0] + ' ' + edition", nil); err == nil {
 		out["version"] = fmt.Sprint(rows[0].Values[0])
 	}

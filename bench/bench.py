@@ -13,6 +13,7 @@ import contextlib
 import datetime
 import fcntl
 import glob
+import hashlib
 import itertools
 import json
 import os
@@ -33,11 +34,13 @@ TOOLS = "baselines-tools"
 MEMORY = 3 << 30
 PRESETS = {
     # The warm-up here comes after settling, so it only has to wake things up on the timing cores.
-    "first": {"repeats": 3, "seconds": 3.0, "warm": 1.0, "settle": 12.0},
-    "final": {"repeats": 5, "seconds": 10.0, "warm": 5.0, "settle": 40.0},
+    "first": {"repeats": 3, "seconds": 3.0, "warm": 1.0, "settle": 60.0},
+    "final": {"repeats": 5, "seconds": 10.0, "warm": 5.0, "settle": 90.0},
 }
 CLIENTS = [1, 8, 32]
 FRIEND_WORKLOADS = {"friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed"}
+STAND_INS_ASK = ["order_by_id", "customer_orders", "friends_of_friends", "friend_feed"]  # enough to show what the harness and HTTP cost
+SIZES = ["tiny", "small", "large"]
 NUMBERS = itertools.count()  # so that containers started side by side never share a name
 LONGEST_TURN = 290  # seconds. The lock may be held for five minutes at most
 
@@ -78,6 +81,7 @@ class Bench:
         self.home = os.path.join(args.work, args.size)
         self.bin = os.path.join(args.work, "bin")
         self.driver = os.path.join(self.bin, "driver")
+        self.settle_most = None  # for planting a server that isn't warm
         self.results = args.results or os.path.join(HERE, "results", f"{args.preset}-{args.name}")
         self.raw = os.path.join(self.results, args.size)
         st = os.stat(self.work)
@@ -100,9 +104,16 @@ class Bench:
             raise SystemExit(f"unknown database {missing}; there are {sorted(known)}")
         return [known[c] for c in chosen if known[c]["is_database"] or not only_real]
 
-    def workloads(self, writes=None):
+    def workloads(self, writes=None, db=None):
         names = self.args.workloads.split(",") if self.args.workloads else self.spec["workloads"]
+        if db and not db["is_database"] and not self.args.workloads:
+            names = STAND_INS_ASK
         return [w for w in names if writes is None or (w in self.spec["writes"]) == writes]
+
+    def data_id(self):
+        """Names the exact data. Results from two different data sets must never share a table."""
+        with open(os.path.join(self.csv, "manifest.json"), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:12]
 
     def base(self, db):
         return os.path.join(self.home, db["name"], "loaded")
@@ -496,7 +507,8 @@ class Bench:
         jobs += [rest[i:i + share] for i in range(0, len(rest), share)]
         waiting = {}
         for db in dbs:
-            left = [[w for w in job if not self.timed(db, w)] for job in jobs]
+            mine = self.workloads(db=db)
+            left = [[w for w in job if w in mine and not self.timed(db, w)] for job in jobs]
             waiting[db["name"]] = [job for job in left if job]
         out = []
         while any(waiting.values()):
@@ -574,9 +586,11 @@ class Bench:
     def balance(self, db, data, out):
         """After writing: do the counts and sums match the ledger, and can we read the rows back?"""
         ledger = os.path.join(out, "ledger.json")
-        got = json.loads(self.drive(db, "totals", data=data, cores="0-23"))
+        # Adding up every loaded row again takes Neo4j a quarter of an hour on the large data. There, count everything and add up what's new.
+        quick = self.size == "large"
+        got = json.loads(self.drive(db, "changes" if quick else "totals", data=data, cores="0-23"))
         want = json.loads(capture(["taskset", "-c", "0-23", "python3", os.path.join(HERE, "oracle.py"), "after", "--csv", self.csv,
-                                   "--pool", self.pool, "--ledger", ledger]))
+                                   "--pool", self.pool, "--ledger", ledger, *(["--changes"] if quick else [])]))
         back = json.loads(self.drive(db, "readback", "-ledger", self.inside(db, ledger), data=data))
         unknown = read_json(ledger)["unknown"]
         off = {k: got.get(k, 0) - want[k] for k in want if got.get(k) != want[k]}
@@ -613,6 +627,10 @@ class Bench:
             note("a write reported but never sent", n, "counts after the run", not b["ok"], b["off_by"])
             _, b = self.time_chunk(db, ["place_order"], plant="half-order", save=False)
             note("an order that lost its lines", n, "counts after the run", not b["ok"], b["off_by"])
+            self.settle_most = 8
+            r, _ = self.time_chunk(db, ["order_by_id"], plant="slow-start", save=False)
+            self.settle_most = None
+            note("a server timed before it was warm", n, "speeds while settling", "still speeding up" in r[0]["notes"], r[0]["notes"])
             r, _ = self.time_chunk(db, ["place_order"], plant="oversell", save=False)
             note("an order accepted without enough stock", n, "comparing every timed answer", r[0]["wrong"], r[0]["notes"])
             if db.get("unsafe_args"):
@@ -655,15 +673,60 @@ class Bench:
             f.write(text)
         say(f"wrote {os.path.relpath(path)}")
 
-    def all(self):
-        self.build()
-        self.gen()
-        self.answers()
-        self.load()
-        self.check()
-        self.safety()
-        self.time()
-        self.report()
+
+
+def do(args, step, size):
+    """Run one step for one size, and keep how long it took."""
+    bench = Bench(argparse.Namespace(**vars(args) | {"size": size}))
+    began = time.time()
+    getattr(bench, step.replace("-", "_"))()
+    path = os.path.join(bench.results, "steps.json")
+    steps = read_json(path) if os.path.exists(path) else {}
+    if time.time() - began > 0.5 or step not in steps.get(size, {}):  # a step that was already done takes no time
+        steps.setdefault(size, {})[step] = round(time.time() - began, 1)
+        write_json(path, steps)
+
+
+def do_all(args, sizes):
+    """Everything, from an empty folder to a results page. Steps that are already done are skipped."""
+    do(args, "build", sizes[0])
+    say(estimate(args, sizes))
+    for size in sizes:
+        for step in ("gen", "answers", "load", "check", "safety"):
+            do(args, step, size)
+    for step in ("gen", "answers", "load", "plant"):  # mistakes are planted on the tiny data
+        do(args, step, "tiny")
+    for size in sizes:
+        real = args.db or ",".join(d["name"] for d in Bench(args).databases(only_real=True))
+        # The stand-ins answer from memory, so the size makes no difference to them.
+        do(argparse.Namespace(**vars(args) | {"db": args.db if size == sizes[0] else real}), "time", size)
+    do(args, "report", sizes[0])
+
+
+# Seconds each step took on the machine in results, with other work running. `start` and `finish` are for one turn of timing.
+STEP_SECONDS = {
+    "tiny": {"gen": 1, "answers": 1, "load": 60, "check": 60, "safety": 60, "plant": 600, "start": 30, "finish": 10},
+    "small": {"gen": 2, "answers": 7, "load": 160, "check": 180, "safety": 120, "start": 45, "finish": 30},
+    "large": {"gen": 190, "answers": 180, "load": 2400, "check": 1200, "safety": 240, "start": 90, "finish": 240},
+}
+
+
+def estimate(args, sizes):
+    """About how long `all` takes, from what each step really took."""
+    preset, total, parts = PRESETS[args.preset], 0, []
+    for size in dict.fromkeys(["tiny", *sizes]):
+        s = STEP_SECONDS[size]
+        steps = sum(s.get(k, 0) for k in ("gen", "answers", "load", "check", "safety", "plant") if size in sizes or k not in ("check", "safety"))
+        timing = 0
+        if size in sizes:
+            b = Bench(argparse.Namespace(**vars(args) | {"size": size, "again": True}))
+            for turn in b.turns():
+                timing += s["start"] + s["finish"] + max(len(ws) for _, ws in turn) * preset["settle"]
+                timing += sum(len(ws) for _, ws in turn) * b.workload_seconds()
+        parts.append(f"{size} {steps / 60:.0f} min of preparing and checking" + (f" and {timing / 60:.0f} min of timing" if timing else ""))
+        total += steps + timing
+    return (f"about {total / 3600:.1f} hours if every step has to run: " + ", ".join(parts)
+            + ("" if args.no_lock else ". Waiting for the timing lock comes on top"))
 
 
 def clean_up():
@@ -687,7 +750,7 @@ class Run:
         spare = bench.args.quiet_sets.split("/")  # so that databases settling together don't share cores
         self.quiet_cores, self.quiet_client = spare[number % len(spare)].split(":")
         self.results, self.balance, self.proc, self.data, self.server, self.context = [], None, None, None, None, None
-        self.settings, self.memory, self.lines, self.out = {}, None, [], None
+        self.settings, self.memory, self.lines, self.out, self.flush = {}, None, [], None, None
 
     def start(self):
         b, db = self.bench, self.db
@@ -699,7 +762,7 @@ class Run:
         self.out = ensure(os.path.join(b.home, db["name"], f"out-{self.tag}"))
         self.settings = json.loads(b.drive(db, "settings", data=self.data, options=self.options))
         args = ["-workloads", ",".join(self.workloads), "-clients", b.args.clients, "-repeats", str(p["repeats"]),
-                "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(p["settle"]),
+                "-seconds", str(p["seconds"]), "-warm", str(p["warm"]), "-settle", str(b.settle_most or p["settle"]),
                 "-limit", str(b.args.limit), "-out", b.inside(db, self.out), "-disk", b.disk]
         timing = core_list(b.args.server_cores) + ([] if self.embedded else core_list(b.args.client_cores))
         args += ["-cores", ",".join(map(str, sorted(set(timing))))]
@@ -730,6 +793,8 @@ class Run:
                 if self.server:
                     move_container(self.server.name, a.server_cores)
                 move_process(self.proc.pid, a.client_cores)
+            if self.write:
+                self.flush = flush_time(self.bench.work)
             self.proc.stdin.write(f"GO {spare:.0f}\n")
             self.proc.stdin.flush()
             self.lines = expect(self.proc, "DONE")
@@ -760,7 +825,8 @@ class Run:
                 "is_database": db["is_database"], "embedded": self.embedded, "isolation": db["isolation"], "workload": w, "size": b.size,
                 "preset": a.preset, "options": self.options, "server_cores": a.server_cores,
                 "client_cores": a.server_cores if self.embedded else a.client_cores, "memory": self.memory, "settings": self.settings,
-                "balance": self.balance if w in b.spec["writes"] else None,
+                "balance": self.balance if w in b.spec["writes"] else None, "flush_us": self.flush if w in b.spec["writes"] else None,
+                "data": b.data_id(),
                 "measurements": [m for m in self.results if m["workload"] == w]})
 
     def close(self):
@@ -893,6 +959,14 @@ def spread(m):
     return (max(speeds) - min(speeds)) / mid if mid else 0.0
 
 
+def still_climbing(settling):
+    """Had a workload stopped getting faster by the end of its settling? Compares the last five seconds with the five before."""
+    if len(settling) < 2:
+        return False
+    k = min(5, len(settling) // 2)
+    return statistics.median(settling[-k:]) > 1.05 * statistics.median(settling[-2 * k : -k])
+
+
 def verdict(m, balance):
     """What a reader must know about a measurement before trusting it."""
     notes = []
@@ -924,6 +998,8 @@ def verdict(m, balance):
     settled = m.get("settling") or []
     if m.get("clients") == 8 and settled and statistics.median(r["per_second"] for r in m["repeats"]) < statistics.median(settled[-3:]) / 2:
         notes.append(f"under half the {rate(statistics.median(settled[-3:]))} a second it had settled at")
+    if still_climbing(settled):
+        notes.append("still speeding up when timing began, so it's too slow here")
     if m.get("stopped_early"):
         notes.append("ran out of orders to delete")
     return "; ".join(notes)
@@ -934,19 +1010,19 @@ def machine(bench):
     memory = int(re.search(r"MemTotal:\s+(\d+)", open("/proc/meminfo").read())[1]) * 1024
     kind = capture(["findmnt", "-no", "FSTYPE", "-T", bench.work]).strip()
     return {"processor": cpu, "cores": os.cpu_count(), "memory_gb": round(memory / 1e9), "kernel": platform.release(), "file_system": kind,
-            "server_cores": bench.args.server_cores, "client_cores": bench.args.client_cores, "memory_cap_bytes": MEMORY,
-            "flush_us": flush_time(bench.work)}
+            "server_cores": bench.args.server_cores, "client_cores": bench.args.client_cores, "memory_cap_bytes": MEMORY}
 
 
 def flush_time(folder):
-    """How long one 4 KB write and flush takes on this disk. A floor for every commit."""
+    """How long one 4 KB write and flush takes on this disk. Taken just before each write workload, because the disk is shared
+    and its speed changes from one minute to the next."""
     path = os.path.join(folder, "flush.tmp")
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         os.write(fd, bytes(1 << 22))
         os.fsync(fd)
         times = []
-        for i in range(300):
+        for i in range(100):
             began = time.perf_counter()
             os.pwrite(fd, b"x" * 4096, i * 4096)
             os.fdatasync(fd)
@@ -955,7 +1031,7 @@ def flush_time(folder):
         os.close(fd)
         os.unlink(path)
     times.sort()
-    return {"p50": round(times[150]), "p95": round(times[285])}
+    return {"p50": round(times[50]), "p95": round(times[95])}
 
 
 def rate(v):
@@ -973,14 +1049,36 @@ def cell_time(m, which, needed):
     return ms(m[which]) if m["requests"] >= needed else "–"
 
 
+def summary(files, spec):
+    """One row for each workload. `~` marks an unsteady result, and a void one shows no number."""
+    names = [d for d in spec["databases"] if d["is_database"]]
+    found = {(f["database"], f["workload"]): f["measurements"] for f in files if not f.get("options")}
+    out = ["Requests a second at 1 / 8 / 32 clients, then the median time with 1 client. `~` means the repeats differed by more than a fifth.",
+           "", "| | " + " | ".join(f"{d['label']} | ms" for d in names) + " |", "| --- |" + " ---: | ---: |" * len(names)]
+    for w in spec["workloads"]:
+        row, any_here = f"| {w} |", False
+        for d in names:
+            cells = found.get((d["name"], w), [])
+            speeds = []
+            for x in cells:
+                mark = "~" if spread(x) > 0.2 or still_climbing(x.get("settling") or []) else ""
+                speeds.append("void" if "void" in x["notes"] else rate(statistics.median(r["per_second"] for r in x["repeats"])) + mark)
+            speeds = ["void"] if speeds and set(speeds) == {"void"} else speeds
+            first = next((ms(x["p50_us"]) for x in cells if x["clients"] == 1 and "void" not in x["notes"]), "–")
+            row += f" {' / '.join(speeds) or '–'} | {first} |"
+            any_here = any_here or bool(cells)
+        if any_here:
+            out.append(row)
+    return [*out, ""]
+
+
 def render(folder, spec):
     m = read_json(os.path.join(folder, "machine.json"))
     out = ["# Results", "",
            "Generated by `bench.py report` from the JSON files and `notes.md` beside it. Don't edit it by hand.", "",
            f"- **Machine:** {m['processor']}, {m['cores']} cores, {m['memory_gb']} GB, Linux {m['kernel']}, {m['file_system']}",
            f"- **Cores:** servers on {m['server_cores']}, the client on {m['client_cores']}. SQLite and its client share {m['server_cores']}",
-           f"- **Memory cap:** {m['memory_cap_bytes'] / 2**30:.0f} GB each, page cache included, no swap",
-           f"- **One 4 KB write and flush, alone:** {m['flush_us']['p50']} µs in the middle, {m['flush_us']['p95']} µs at the 95th percentile", "",
+           f"- **Memory cap:** {m['memory_cap_bytes'] / 2**30:.0f} GB each, page cache included, no swap", "",
            "Each client sends its next request as soon as it has the last answer. Speeds are requests per second, the median of the repeats. "
            "Spread is the highest repeat minus the lowest, over the median. Times are in milliseconds. "
            "A dash means there were too few requests to say.", "",
@@ -991,16 +1089,20 @@ def render(folder, spec):
     if os.path.exists(notes):
         with open(notes) as f:
             out += [f.read().strip(), ""]
-    for size in ("small", "large"):
+    for size in ("tiny", "small", "large"):
         raw = os.path.join(folder, size)
+        if size == "tiny" and not glob.glob(os.path.join(raw, "time-*.json")):
+            continue  # it's only for planting mistakes
         files = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "time-*.json")))]
+        if len({f.get("data") for f in files}) > 1:
+            raise SystemExit(f"{raw} has results from different data. Delete the old ones")
         for f in files:
             for x in f["measurements"]:
                 x["notes"] = verdict(x, f.get("balance"))  # so a new check also marks older results
         loads = {os.path.basename(p)[5:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "load-*.json")))}
         if not files and not loads:
             continue
-        out += [f"## {size.capitalize()} data", ""]
+        out += [f"## {size.capitalize()} data", "", *summary(files, spec)]
         if loads:
             out += ["| Loaded size | GB | of which log | Load time |", "| --- | ---: | ---: | ---: |"]
             out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s |" for n, v in loads.items()] + [""]
@@ -1027,8 +1129,12 @@ def render(folder, spec):
             rows = [(f, x) for f in files if f["workload"] == w for x in f["measurements"]]
             if not rows:
                 continue
-            out += [f"### {w}", "",
-                    "| | Clients | Per second | Spread | 50th | 95th | 99th | Requests | Server cores | Client cores | Read/req | Written/req | Notes |",
+            flushes = {f["label"]: f["flush_us"]["p50"] for f, _ in rows if f.get("flush_us")}
+            out += [f"### {w}", ""]
+            if flushes:
+                out += ["One 4 KB write and flush on this disk, just before each was timed: "
+                        + ", ".join(f"{ms(v)} ms for {k}" for k, v in flushes.items()) + ".", ""]
+            out += ["| | Clients | Per second | Spread | 50th | 95th | 99th | Requests | Server cores | Client cores | Read/req | Written/req | Notes |",
                     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
             rows.sort(key=lambda r: (r[1]["clients"], not r[0]["is_database"], r[0]["database"]))
             for f, x in rows:
@@ -1096,7 +1202,7 @@ def main():
     steps = ["all", "build", "gen", "answers", "load", "check", "safety", "clone-test", "plant", "time", "report", "compare"]
     p.add_argument("step", choices=steps)
     p.add_argument("folders", nargs="*", help="for compare: two results folders")
-    p.add_argument("--size", default="small", choices=["tiny", "small", "large"])
+    p.add_argument("--size", help="tiny, small or large, or several with commas. The usual is small, and small,large for all")
     p.add_argument("--preset", default="first", choices=sorted(PRESETS))
     p.add_argument("--name", default="2026-12-31", help="results go in results/PRESET-NAME")
     p.add_argument("--results", help="or name the results folder yourself")
@@ -1129,12 +1235,20 @@ def main():
         return
     if a.folders:
         p.error("only compare takes folders")
-    if a.size == "large" and a.step == "plant":
+    sizes = (a.size or ("small,large" if a.step == "all" else "small")).split(",")
+    a.size = sizes[0]
+    if not set(sizes) <= set(SIZES):
+        p.error(f"--size takes {', '.join(SIZES)}")
+    if "large" in sizes and a.step == "plant":
         p.error("plant mistakes on tiny or small data")
     os.environ["PORT_SHIFT"] = str(a.port_shift)  # for the driver
     os.makedirs(a.work, exist_ok=True)
     atexit.register(clean_up)
-    getattr(Bench(a), a.step.replace("-", "_"))()
+    if a.step == "all":
+        do_all(a, sizes)
+    else:
+        for size in sizes[:1] if a.step in ("build", "report") else sizes:
+            do(a, a.step, size)
 
 
 if __name__ == "__main__":

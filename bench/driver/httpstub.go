@@ -12,14 +12,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"time"
 )
 
-const stubAddress = "127.0.0.1:48080"
+var stubAddress = "127.0.0.1:" + port(48080)
 
 func init() {
 	register(Spec{
 		Name: "httpstub", Label: "HTTP and JSON only (not a database)", Image: "self", NeedsPool: true,
+		Env:        map[string]string{"PORT_SHIFT": os.Getenv("PORT_SHIFT")},
 		Entrypoint: "/driver", Args: []string{"stub", "-pool", "/pool"},
 		Isolation: "none", Notes: []string{"Answers come from the server's memory. Nothing is saved."},
 	}, func(context.Context, Config) (DB, error) { return stubDB{}, nil })
@@ -104,10 +106,11 @@ func (stubDB) Client(context.Context) (Client, error) {
 		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
 	return &stubClient{http: &http.Client{Transport: t}}, nil
 }
-func (stubDB) Load(context.Context, string) error               { return nil }
-func (stubDB) Totals(context.Context) (map[string]int64, error) { return nil, nil }
-func (stubDB) Retries() int64                                   { return 0 }
-func (stubDB) Close() error                                     { return nil }
+func (stubDB) Load(context.Context, string) error                { return nil }
+func (stubDB) Totals(context.Context) (map[string]int64, error)  { return nil, nil }
+func (stubDB) Changes(context.Context) (map[string]int64, error) { return nil, nil }
+func (stubDB) Retries() int64                                    { return 0 }
+func (stubDB) Close() error                                      { return nil }
 func (d stubDB) Settings(ctx context.Context) (map[string]string, error) {
 	c, _ := d.Client(ctx)
 	_, err := c.UpdateOrder(ctx, 1, "new")

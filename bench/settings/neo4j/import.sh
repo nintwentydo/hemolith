@@ -1,9 +1,7 @@
 #!/bin/sh
 # Builds the database from the CSV files. The header of each file is in /settings/neo4j/import.
 set -e
-rm -rf /data/conf
-cp -r /var/lib/neo4j/conf /data/conf
-cp /settings/neo4j/neo4j.conf /data/conf/neo4j.conf
+. /settings/neo4j/conf.sh
 export NEO4J_CONF=/data/conf HEAP_SIZE=1600m
 h=/settings/neo4j/import
 exec /var/lib/neo4j/bin/neo4j-admin database import full neo4j \

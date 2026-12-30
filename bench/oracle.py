@@ -149,6 +149,8 @@ def counts_for(orders, people):
     points = 300 if tiny else 100_000
     links = 100 if tiny else 2_000
     return {
+        # The pages these touch have to add up to much more than the 3 GB each database gets, or nothing reaches the disk.
+        "orders": 1_000_000 if big else points,
         "points": points,
         "links": links,
         "reach": 50 if tiny else 300 if big else 2_000,
@@ -162,7 +164,7 @@ def choose(csv_dir):
     r = random.Random(SEED)
     q = {}
     # Order 0 and one past the end don't exist.
-    q["orders"] = [r.randint(1, n["orders"]) for _ in range(want["points"] - 2)] + [0, n["orders"] + 1]
+    q["orders"] = [r.randint(1, n["orders"]) for _ in range(want["orders"] - 2)] + [0, n["orders"] + 1]
     q["emails"] = [r.randint(1, n["customers"]) for _ in range(want["points"])]
     q["customers"] = [r.randint(1, n["customers"]) for _ in range(want["points"])]
     q["suggest"] = [r.randint(1, n["people"]) for _ in range(want["links"])]
@@ -205,7 +207,7 @@ def job_shop_orders(csv_dir, out_dir, n, q):
         if c % WRITER_EVERY == 0:
             writers.append(i)
         if i in ids:
-            by_id[i] = [i, c, int(row[2]), text(row[3]), int(row[4]), text(row[5])]
+            by_id[i] = b",".join(row)  # a million of these are much smaller as they are than as lists
         if c in wanted:
             entry = (int(row[2]), i, text(row[3]), int(row[4]))
             heap = newest[c]
@@ -221,7 +223,13 @@ def job_shop_orders(csv_dir, out_dir, n, q):
         i = int(row[0])
         if i in wanted:
             names[i] = text(row[2])
-    write(out_dir, "order_by_id", (([i], by_id.get(i)) for i in q["orders"]))
+    def order(line):
+        if line is None:
+            return None
+        i, c, at, status, total, note = line.split(b",")
+        return [int(i), int(c), int(at), text(status), int(total), text(note)]
+
+    write(out_dir, "order_by_id", (([i], order(by_id.get(i))) for i in q["orders"]))
 
     def orders_of(c):
         return [[i, at, status, total] for at, i, status, total in sorted(newest[c], reverse=True)]
@@ -384,8 +392,11 @@ def totals(csv_dir):
     return dict(sorted(out.items()))
 
 
-def after(csv_dir, pool_dir, ledger_path):
-    """What the totals must be once every write in the ledger has happened, and no other."""
+def after(csv_dir, pool_dir, ledger_path, changes=False):
+    """What the totals must be once every write in the ledger has happened, and no other.
+
+    With changes, the answer is what the driver's quicker `changes` command reports.
+    """
     with open(os.path.join(pool_dir, "totals.json")) as f:
         t = json.load(f)
     with open(ledger_path) as f:
@@ -406,6 +417,9 @@ def after(csv_dir, pool_dir, ledger_path):
                 t["order_lines"] -= 1
                 t["line_quantity"] -= int(q)
                 t["line_value"] -= int(q) * int(p)
+    if changes:
+        t = {k: t[k] for k in ("orders", "order_lines", "stock")}
+        t |= {"new_" + k: ledger[k] for k in ("orders", "order_total", "order_lines", "line_quantity", "line_value")}
     return dict(sorted(t.items()))
 
 
@@ -504,6 +518,7 @@ def main():
     p.add_argument("--pool")
     p.add_argument("--got")
     p.add_argument("--ledger")
+    p.add_argument("--changes", action="store_true", help="for after: only what `driver changes` reports")
     p.add_argument("--only", default="", help="for compare: just these workloads, comma-separated")
     p.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
@@ -512,7 +527,7 @@ def main():
     elif a.command == "totals":
         print(json.dumps(totals(a.csv), indent=2))
     elif a.command == "after":
-        print(json.dumps(after(a.csv, a.pool, a.ledger), indent=2))
+        print(json.dumps(after(a.csv, a.pool, a.ledger, a.changes), indent=2))
     else:
         checked, problems = compare(a.csv, a.pool, a.got, a.only.split(",") if a.only else ())
         for w, n in checked.items():

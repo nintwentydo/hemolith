@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -65,6 +67,7 @@ type Measurement struct {
 	Examples     []string `json:"examples,omitempty"`
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
 	ClientLimit  int      `json:"client_cores_allowed"`
+	PoolBytes    int64    `json:"client_pool_bytes"` // the client's own memory, before it asked anything
 	// Requests per second in each second of warming up, before the lock was taken.
 	Settling []float64 `json:"settling,omitempty"`
 }
@@ -227,7 +230,7 @@ func (b *Bench) connect(ctx context.Context, n int) ([]Client, error) {
 }
 
 type tally struct {
-	latency                 []float32
+	took                    *times
 	errors, timeouts, wrong int64
 	examples                []string
 	last                    time.Time
@@ -262,7 +265,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		wg.Go(func() {
 			w := newWorker(b.work, clients[i], i, n, b.seed)
 			t := &tallies[i]
-			t.latency = make([]float32, 0, 1<<14)
+			t.took = &times{}
 			before := time.Now()
 			for before.Before(end) {
 				rctx, cancel := ctx, context.CancelFunc(nil)
@@ -279,7 +282,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 				}
 				switch {
 				case err == nil:
-					t.latency = append(t.latency, float32(after.Sub(before)))
+					t.took.add(after.Sub(before))
 					if wrong != "" {
 						t.wrong++
 						t.example("wrong: " + wrong)
@@ -316,7 +319,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	return tallies, start, nil
 }
 
-// settle runs a workload a second at a time until its speed stops changing, or until most.
+// settle runs a workload a second at a time until its speed is level, or until most.
 func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) ([]float64, error) {
 	var speeds []float64
 	for began := time.Now(); time.Since(began) < most; {
@@ -326,7 +329,7 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 		}
 		done, last := 0, start
 		for _, t := range ts {
-			done += len(t.latency)
+			done += int(t.took.total)
 			if t.last.After(last) {
 				last = t.last
 			}
@@ -341,14 +344,28 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 			}
 		}
 		speeds = append(speeds, float64(done)/max(last.Sub(start).Seconds(), 1e-9))
-		if k := len(speeds); k >= 5 {
-			tail := speeds[k-4:]
-			if lo, hi := slices.Min(tail), slices.Max(tail); hi-lo < 0.08*hi {
-				break
-			}
+		if level(speeds) || workload == "delete_order" && b.work.nextDelete.Load() > b.work.orders/4 { // leave enough to time
+			break
 		}
 	}
 	return speeds, nil
+}
+
+// level says whether the speed has stopped changing: three stretches of five seconds in a row, each within 5% of the one before.
+// The middle second of each stretch stands for it, so one bad second doesn't matter.
+func level(speeds []float64) bool {
+	const stretch = 5
+	k := len(speeds)
+	if k < 3*stretch {
+		return false
+	}
+	middle := func(back int) float64 {
+		s := slices.Clone(speeds[k-back*stretch : k-(back-1)*stretch])
+		slices.Sort(s)
+		return s[stretch/2]
+	}
+	a, b, c := middle(3), middle(2), middle(1)
+	return math.Abs(b-a) < 0.05*a && math.Abs(c-b) < 0.05*b
 }
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
@@ -366,7 +383,7 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 			}
 		}
 	}
-	var all []float32
+	all := &times{}
 	for len(m.Repeats) < repeats {
 		before := b.meter.now()
 		watch := watchForFreezes()
@@ -379,7 +396,7 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		last := start
 		r := Repeat{Load1: load1(), FrozenSeconds: frozen}
 		for _, t := range ts {
-			r.Requests += int64(len(t.latency))
+			r.Requests += t.took.total
 			if t.last.After(last) {
 				last = t.last
 			}
@@ -419,7 +436,7 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 			continue
 		}
 		for _, t := range ts {
-			all = append(all, t.latency...)
+			all.merge(t.took)
 		}
 		m.Repeats = append(m.Repeats, r)
 		m.Requests += r.Requests
@@ -427,15 +444,54 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 			break
 		}
 	}
-	slices.Sort(all)
-	at := func(p float64) float64 {
-		if len(all) == 0 {
-			return 0
-		}
-		i := min(len(all)-1, int(p*float64(len(all))))
-		return float64(all[i]) / 1000
-	}
-	m.P50, m.P95, m.P99, m.Slowest = at(0.50), at(0.95), at(0.99), at(1)
+	m.P50, m.P95, m.P99, m.Slowest = all.at(0.50), all.at(0.95), all.at(0.99), float64(all.slowest)/1000
 	m.Retries, m.Refused = b.db.Retries()-retries, b.ledger.Refused-refused
 	return m, nil
+}
+
+// times counts how long requests took, in slots less than 1% wide. It's a fixed 32 KB, however many requests there are.
+// Keeping every time would take memory that an embedded database needs.
+type times struct {
+	slots   [64 << timeBits]uint32
+	total   int64
+	slowest time.Duration
+}
+
+const timeBits = 7
+
+func timeSlot(ns uint64) int {
+	if ns < 1<<timeBits {
+		return int(ns)
+	}
+	shift := bits.Len64(ns) - 1 - timeBits
+	return (shift+1)<<timeBits + int(ns>>shift) - 1<<timeBits
+}
+
+func (t *times) add(d time.Duration) {
+	t.slots[timeSlot(uint64(max(d, 0)))]++
+	t.total++
+	t.slowest = max(t.slowest, d)
+}
+
+func (t *times) merge(o *times) {
+	for i, n := range o.slots {
+		t.slots[i] += n
+	}
+	t.total += o.total
+	t.slowest = max(t.slowest, o.slowest)
+}
+
+// at returns the time, in microseconds, that this share of requests finished within.
+func (t *times) at(share float64) float64 {
+	rank, seen := min(t.total-1, int64(share*float64(t.total))), int64(0)
+	for i, n := range t.slots {
+		if seen += int64(n); n > 0 && seen > rank {
+			if i < 1<<timeBits {
+				return float64(i) / 1000
+			}
+			shift := i>>timeBits - 1
+			return (float64((i&(1<<timeBits-1)+1<<timeBits)<<shift) + float64(uint64(1)<<shift)/2) / 1000 // the middle of the slot
+		}
+	}
+	return 0
 }

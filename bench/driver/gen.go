@@ -71,6 +71,9 @@ func stream(seed uint64, name string) *rand.Rand {
 
 func pick(r *rand.Rand, list []string) string { return list[r.IntN(len(list))] }
 
+// An order's note, in bytes. They're long so that the large set's orders don't fit in the 3 GB each database gets.
+const shortestNote, longestNote = 200, 600
+
 // sentence appends words until the text is between lo and hi bytes.
 // Words are plain ASCII, so bytes and characters are the same.
 func sentence(r *rand.Rand, out []byte, lo, hi int) []byte {
@@ -287,7 +290,7 @@ func genProductsAndOrders(dir string, size Size, seed uint64, add func(*csvFile)
 		orders.num(at)
 		orders.str(statuses[1+r.IntN(len(statuses)-1)])
 		orders.num(total)
-		buf = sentence(r, buf[:0], 10, 110)
+		buf = sentence(r, buf[:0], shortestNote, longestNote)
 		orders.text(buf)
 		if err := orders.end(); err != nil {
 			return err

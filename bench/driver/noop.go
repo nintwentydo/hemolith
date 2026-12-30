@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -43,22 +44,28 @@ func newAnswerBook(dir string) (*answerBook, error) {
 	if err != nil {
 		return nil, err
 	}
+	orders, err1 := readPool(dir, "order_by_id", parseOrder)
+	customers, err2 := readPool(dir, "customer_by_email", parseCustomer)
+	custOrders, err3 := readPool(dir, "customer_orders", parseCustomerOrders)
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return nil, err
+	}
 	b := &answerBook{
 		orders: map[int64]Order{}, customers: map[string]Customer{}, custOrders: map[int64]CustomerOrders{},
 		categories: p.Categories[0].Answer, suggest: map[int64][]Suggestion{}, reach: map[int64]int64{},
 		route: map[[3]int64]int64{}, feed: map[int64][]FeedItem{},
 	}
-	for _, r := range p.Orders {
+	for _, r := range orders {
 		if r.Found {
 			b.orders[r.N1] = r.Answer
 		}
 	}
-	for _, r := range p.Customers {
+	for _, r := range customers {
 		if r.Found {
 			b.customers[r.S] = r.Answer
 		}
 	}
-	for _, r := range p.CustOrders {
+	for _, r := range custOrders {
 		if r.Found {
 			b.custOrders[r.N1] = r.Answer
 		}
@@ -122,9 +129,10 @@ func (b *answerBook) place(items []Item) (int64, bool) {
 
 type noopDB struct{ b *answerBook }
 
-func (d noopDB) Client(context.Context) (Client, error)         { return noopClient{d.b}, nil }
-func (noopDB) Load(context.Context, string) error               { return nil }
-func (noopDB) Totals(context.Context) (map[string]int64, error) { return nil, nil }
+func (d noopDB) Client(context.Context) (Client, error)          { return noopClient{d.b}, nil }
+func (noopDB) Load(context.Context, string) error                { return nil }
+func (noopDB) Totals(context.Context) (map[string]int64, error)  { return nil, nil }
+func (noopDB) Changes(context.Context) (map[string]int64, error) { return nil, nil }
 func (noopDB) Settings(context.Context) (map[string]string, error) {
 	return map[string]string{"saves writes": "no"}, nil
 }

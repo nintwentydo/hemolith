@@ -25,6 +25,13 @@ ALTER TABLE friendships ADD FOREIGN KEY (friend) REFERENCES people
 ALTER TABLE order_lines ADD CHECK (quantity > 0), ADD FOREIGN KEY (product) REFERENCES products
 ALTER TABLE likes ADD FOREIGN KEY (person) REFERENCES people
 
+-- These tables are stored in order of the column named here, and Postgres's usual sample of 30,000 rows then sees far too few
+-- different values. On the large data it guessed 864 friends for each person instead of 56, and read a whole index for one question.
+-- So tell it how many there are. A bigger sample also fixes the guess, but it made planning one join take 260 ms.
+DO $$ BEGIN EXECUTE format('ALTER TABLE friendships ALTER COLUMN person SET (n_distinct = %1$s), ALTER COLUMN friend SET (n_distinct = %1$s)', (SELECT count(*) FROM people)); END $$
+DO $$ BEGIN EXECUTE format('ALTER TABLE likes ALTER COLUMN post SET (n_distinct = %s)', (SELECT count(*) FROM posts)); END $$
+DO $$ BEGIN EXECUTE format('ALTER TABLE order_lines ALTER COLUMN order_id SET (n_distinct = %s)', (SELECT count(*) FROM orders)); END $$
+
 VACUUM (ANALYZE) customers
 VACUUM (ANALYZE) products
 VACUUM (ANALYZE) orders

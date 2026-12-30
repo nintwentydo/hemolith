@@ -175,9 +175,15 @@ class Runner(unittest.TestCase):
         self.assertIn("client was the limit", bench.verdict(crowded, good))
 
     def test_notices_when_a_workload_lost_what_it_had_warmed_up(self):
-        m = measurement([100, 100], clients=8, settling=[50, 900, 1000, 1000])
+        m = measurement([100, 100], clients=8, settling=[50, 900] + [1000] * 10)
         self.assertIn("under half the 1,000 a second", bench.verdict(m, None))
-        self.assertEqual(bench.verdict(measurement([900, 900], clients=8, settling=[50, 900, 1000, 1000]), None), "")
+        self.assertEqual(bench.verdict(measurement([900, 900], clients=8, settling=[50, 900] + [1000] * 10), None), "")
+
+    def test_notices_a_server_that_was_still_warming_up(self):
+        climbing = [900, 1500, 1800, 1900, 2000, 2050, 2100, 2234, 2466, 2449, 2459]
+        self.assertIn("still speeding up", bench.verdict(measurement([9000, 9000], clients=8, settling=climbing), None))
+        self.assertFalse(bench.still_climbing([900, 1800] + [2000, 2010, 1990, 2005, 1500] * 3))
+        self.assertTrue(bench.still_climbing([100, 200, 400]))
 
     def test_compare_marks_real_changes_and_skips_void_ones(self):
         def folder(d, speed, notes="", options=()):

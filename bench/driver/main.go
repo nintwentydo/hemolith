@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -126,8 +128,12 @@ func run(command string, args []string) error {
 		return fmt.Errorf("not ready: %w", err)
 	case "load":
 		return d.Load(ctx, *csv)
-	case "totals":
-		t, err := d.Totals(ctx)
+	case "totals", "changes":
+		count := d.Totals
+		if command == "changes" {
+			count = d.Changes
+		}
+		t, err := count(ctx)
 		if err != nil {
 			return err
 		}
@@ -210,8 +216,11 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 		}
 	}
 	settling := map[string][]float64{}
+	var mem runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&mem) // the questions and answers are nearly all of this
 	for _, w := range workloads {
-		s, err := b.settle(ctx, w, 8, secs(settleFor))
+		s, err := b.settle(ctx, w, slices.Max(counts), secs(settleFor)) // the most clients warm it up the fastest
 		if err != nil {
 			return fmt.Errorf("settling %s: %w", w, err)
 		}
@@ -243,7 +252,7 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 			if err != nil {
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
-			m.Settling = settling[w]
+			m.Settling, m.PoolBytes = settling[w], int64(mem.HeapAlloc)
 			results = append(results, m)
 			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
 			if m.StoppedEarly {
@@ -377,25 +386,25 @@ func askEverything(ctx context.Context, d DB, pool, out, only string, clients in
 	}
 	steps := []step{
 		{"order_by_id", func() (int, int, string, time.Duration, error) {
-			return askPool(cs, p.Orders, out, "order_by_id", func(c Client, q PoolRow[Order]) (any, string, error) {
-				a, ok, err := c.OrderByID(ctx, q.N1)
-				return maybe(ok, []any{a.ID, a.Customer, a.PlacedAt, a.Status, a.Total, a.Note}), checkRow(q, a, ok), err
+			return askPool(cs, p.Orders.Rows, out, "order_by_id", func(c Client, q Point[int64]) (any, string, error) {
+				a, ok, err := c.OrderByID(ctx, q.Q)
+				return maybe(ok, []any{a.ID, a.Customer, a.PlacedAt, a.Status, a.Total, a.Note}), checkPoint(q, a, ok, sumOrder), err
 			})
 		}},
 		{"customer_by_email", func() (int, int, string, time.Duration, error) {
-			return askPool(cs, p.Customers, out, "customer_by_email", func(c Client, q PoolRow[Customer]) (any, string, error) {
-				a, ok, err := c.CustomerByEmail(ctx, q.S)
-				return maybe(ok, []any{a.ID, a.Email, a.Name, a.City, a.Joined, a.Note}), checkRow(q, a, ok), err
+			return askPool(cs, p.Customers.Rows, out, "customer_by_email", func(c Client, q Point[string]) (any, string, error) {
+				a, ok, err := c.CustomerByEmail(ctx, q.Q)
+				return maybe(ok, []any{a.ID, a.Email, a.Name, a.City, a.Joined, a.Note}), checkPoint(q, a, ok, sumCustomer), err
 			})
 		}},
 		{"customer_orders", func() (int, int, string, time.Duration, error) {
-			return askPool(cs, p.CustOrders, out, "customer_orders", func(c Client, q PoolRow[CustomerOrders]) (any, string, error) {
-				a, ok, err := c.CustomerOrders(ctx, q.N1)
+			return askPool(cs, p.CustOrders.Rows, out, "customer_orders", func(c Client, q Point[int64]) (any, string, error) {
+				a, ok, err := c.CustomerOrders(ctx, q.Q)
 				rows := make([][]any, 0, 10)
 				for _, o := range a.Orders {
 					rows = append(rows, []any{o.ID, o.PlacedAt, o.Status, o.Total})
 				}
-				return maybe(ok, []any{a.Name, rows}), checkCustomerOrders(q, a, ok), err
+				return maybe(ok, []any{a.Name, rows}), checkPoint(q, a, ok, sumCustomerOrders), err
 			})
 		}},
 		{"products_by_category", func() (int, int, string, time.Duration, error) {
@@ -469,54 +478,63 @@ func maybe(ok bool, v any) any {
 	return v
 }
 
-func askPool[A any](cs []Client, rows []PoolRow[A], out, name string, ask func(Client, PoolRow[A]) (any, string, error)) (int, int, string, time.Duration, error) {
+func askPool[R interface{ question(string) []any }](cs []Client, rows []R, out, name string, ask func(Client, R) (any, string, error)) (int, int, string, time.Duration, error) {
+	fail := func(err error) (int, int, string, time.Duration, error) { return 0, 0, "", 0, err }
 	start := time.Now()
-	lines := make([][]byte, len(rows))
+	f, err := os.Create(filepath.Join(out, name+".jsonl"))
+	if err != nil {
+		return fail(err)
+	}
+	defer f.Close()
+	file := bufio.NewWriterSize(f, 1<<20)
 	var mu sync.Mutex
 	var firstErr error
 	wrong, first := 0, ""
-	var wg sync.WaitGroup
-	for i, c := range cs {
-		wg.Go(func() {
-			for j := i; j < len(rows); j += len(cs) {
-				a, bad, err := ask(c, rows[j])
-				if err != nil || bad != "" {
-					mu.Lock()
-					if err != nil && firstErr == nil {
-						firstErr = fmt.Errorf("question %d: %w", j+1, err)
-					}
-					if bad != "" {
-						if wrong++; first == "" {
-							first = bad
+	// A block at a time, so a million answers are never all in memory.
+	for from := 0; from < len(rows); from += askBlock {
+		block := rows[from:min(from+askBlock, len(rows))]
+		lines := make([][]byte, len(block))
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for _, c := range cs {
+			wg.Go(func() {
+				for j := int(next.Add(1)) - 1; j < len(block); j = int(next.Add(1)) - 1 {
+					a, bad, err := ask(c, block[j])
+					if err != nil || bad != "" {
+						mu.Lock()
+						if err != nil && firstErr == nil {
+							firstErr = fmt.Errorf("question %d: %w", from+j+1, err)
+						}
+						if bad != "" {
+							if wrong++; first == "" {
+								first = bad
+							}
+						}
+						stop := firstErr != nil
+						mu.Unlock()
+						if stop {
+							return
 						}
 					}
-					stop := firstErr != nil
-					mu.Unlock()
-					if stop {
-						return
-					}
+					lines[j] = answerLine(block[j].question(name), a)
 				}
-				lines[j] = answerLine(rows[j].question(name), a)
-			}
-		})
+			})
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return fail(firstErr)
+		}
+		for _, l := range lines {
+			file.Write(l) // Flush reports any error
+		}
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return 0, 0, "", 0, firstErr
+	if err := file.Flush(); err != nil {
+		return fail(err)
 	}
-	f, err := os.Create(filepath.Join(out, name+".jsonl"))
-	if err != nil {
-		return 0, 0, "", 0, err
-	}
-	w := bufio.NewWriterSize(f, 1<<20)
-	for _, l := range lines {
-		w.Write(l)
-	}
-	if err := w.Flush(); err != nil {
-		return 0, 0, "", 0, err
-	}
-	return len(rows), wrong, first, time.Since(start), f.Close()
+	return len(rows), wrong, first, time.Since(start), nil
 }
+
+const askBlock = 20_000
 
 func (r PoolRow[A]) question(name string) []any {
 	switch name {

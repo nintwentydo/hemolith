@@ -16,9 +16,3 @@ CREATE TABLE people (id bigint NOT NULL, name text NOT NULL, city text NOT NULL,
 CREATE TABLE friendships (person bigint NOT NULL, friend bigint NOT NULL, since bigint NOT NULL);
 CREATE TABLE posts (id bigint NOT NULL, author bigint NOT NULL, created_at bigint NOT NULL, text text NOT NULL);
 CREATE TABLE likes (person bigint NOT NULL, post bigint NOT NULL, at bigint NOT NULL);
-
--- These tables are stored in order of the column named here, and Postgres's usual sample of 30,000 rows then sees far too few
--- different values. On the large data it guessed 864 friends for each person instead of 56, and read a whole index for one question.
-ALTER TABLE friendships ALTER COLUMN person SET STATISTICS 5000, ALTER COLUMN friend SET STATISTICS 5000;
-ALTER TABLE likes ALTER COLUMN post SET STATISTICS 5000;
-ALTER TABLE order_lines ALTER COLUMN order_id SET STATISTICS 5000;

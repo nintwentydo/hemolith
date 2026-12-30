@@ -88,8 +88,11 @@ type DB interface {
 	Client(ctx context.Context) (Client, error)
 	// Load fills an empty database from the CSV files. It runs after Spec.Prepare.
 	Load(ctx context.Context, csvDir string) error
-	// Totals counts and sums what is stored, using the names in WORKLOADS.md.
+	// Totals counts and sums everything stored, using the names in WORKLOADS.md. It must read the rows, not its own statistics.
 	Totals(ctx context.Context) (map[string]int64, error)
+	// Changes is quicker, for after writing to the large data: how many orders and order lines there are, how much stock is left,
+	// and new_orders, new_order_total, new_order_lines, new_line_quantity and new_line_value for orders from newOrderBase up.
+	Changes(ctx context.Context) (map[string]int64, error)
 	// Settings reads settings back from the running database, durability first.
 	Settings(ctx context.Context) (map[string]string, error)
 	// Retries is how many times any client has had to run a write again.
