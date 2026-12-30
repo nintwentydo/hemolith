@@ -131,8 +131,10 @@ struct Desk {
     /// How many pages of the data file have room on the disk.
     room: u64,
     /// The disk had no room for the file to be this many pages. Trying takes the last free space from everyone else, so nothing
-    /// tries that again until the next tidy-up.
+    /// tries that again until `look_for_room`.
     no_room_for: u64,
+    /// How many writes have heard that the disk is full since then.
+    refusals: u64,
     unwritten: Map<u32, Unwritten>,
     /// Where the next write starts from.
     newest: State,
@@ -157,8 +159,8 @@ struct Readers { number: u64, count: u64 }
 struct Shown {
     state: State,
     stopped: bool,
-    /// Whether anyone has called `Session.upkeep`.
-    looked_after: bool,
+    /// How many times anyone has called `Session.upkeep`.
+    looks: u64,
     readers: Vec<Readers>,
     /// States that nobody reads any more. Writers let go of them when they next publish.
     gone: Vec<u64>,

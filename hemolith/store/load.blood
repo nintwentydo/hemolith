@@ -68,7 +68,7 @@ priv fn write_loaded(s: Session, mut out: Vec<hemolith.pages.NewPage>) needs { s
     let store = s.store
     let top: u64 = 0
     for p in out { top = std.num.max(top, p.at.page.to_u64() + 1) }
-    store.make_room(top, store.spare_after(.Ordinary))?
+    if (try store.make_room(top, store.spare_after(.Ordinary))) is .Err(e) { s.count_refusal(e); fail e }
     store.file_turn.acquire(1)
     defer store.file_turn.release(1)
     store.with_desk { mut d => for p in out { hide_page(store, mut d, p.at.page) } }

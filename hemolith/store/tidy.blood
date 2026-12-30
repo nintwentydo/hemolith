@@ -7,6 +7,11 @@ namespace hemolith.store
 /// How many pages to write in one go.
 priv const JOINED: u64 = 128
 
+/// Trying to use a disk that was full takes the last free space from everyone else for a moment. So it only happens once in this many
+/// calls to `upkeep`, which is about once a second, and once in this many refusals.
+priv const LOOK_EVERY: u64 = 10
+priv const TRY_EVERY: u64 = 100
+
 /// Flushes the data file, and its length. A lighter flush needn't save the length, and the file may have grown since the last one.
 priv fn flush(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync(data, .Stable)? }
 
@@ -23,6 +28,18 @@ fn Session.room_for(s: Session, count: u64, room: Room) needs { std.sys.Fs } fai
         if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }
         s.store.make_room(0, count + s.store.spare_after(room))?
     }
+}
+
+/// Lets the next write that needs more of the disk try again, after it was full. Nothing in here can tell that somebody else has made
+/// room. A new root does this too, but if there's nothing new to save there won't be one.
+fn Session.look_for_room(s: Session) {
+    s.store.with_desk { mut d => d.no_room_for = std.u64.MAX; d.refusals = 0 }
+    if s.log is .Some(log) { log.try_again() }
+}
+
+/// For a write that failed. If nobody calls `upkeep`, this is how the store finds out that the disk isn't full any more.
+fn Session.count_refusal(s: Session, why: Error) {
+    if why == Error.DiskFull && s.store.with_desk({ mut d => d.refusals += 1; d.refusals >= TRY_EVERY }) { s.look_for_room() }
 }
 
 /// How many pages have to stay free after a write. A tidy-up can't work without some, and only a tidy-up gives any back.
@@ -112,13 +129,15 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
 /// apart from one flush at the start.
 ///
 /// The store does this by itself when it's due, so nobody has to call it. If it fails, the database stops.
+///
+/// If the disk was full and isn't any more, writes can use it again after this.
 pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { fail Error.Stopped }
     s.store.turn.acquire(1)
     let started = try start_tidy(s, log)
     s.store.turn.release(1)
     let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
-    let .Some(t) = move begun else { return }
+    let .Some(t) = move begun else { s.look_for_room(); return }
     finish_tidy(s, log, move t)?
 }
 
@@ -189,6 +208,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
         d.log_sizes = log_sizes
         d.tidied += 1
         d.no_room_for = std.u64.MAX
+        d.refusals = 0
     }
 }
 
@@ -215,10 +235,14 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
 /// If not, it leaves a note in the log that everything so far is safe. **Without that note, damage to the last few saves looks just
 /// like a power cut, and they'd vanish without an error.** `close` leaves one too, and so does each tidy-up.
 ///
+/// Once a second it also lets writes try a disk that was full again.
+///
 /// If it's never called, writes do the tidy-ups themselves, but nothing leaves notes in between.
 pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
-    if s.store.shown.with({ mut v => v.looked_after = true; v.stopped }) { fail Error.Stopped }
+    let (stopped, looks) = s.store.shown.with { mut v => v.looks = v.looks.wrapping_add(1); (v.stopped, v.looks) }
+    if stopped { fail Error.Stopped }
+    if looks % LOOK_EVERY == 0 { s.look_for_room() }
     if log.used() >= s.store.options.log_limit { s.tidy()?; return }
     log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }
 }
@@ -228,7 +252,7 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
 fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
     let limit = s.store.options.log_limit
-    if log.used() >= (if s.store.shown.with({ mut v => v.looked_after }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
+    if log.used() >= (if s.store.shown.with({ mut v => v.looks > 0 }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
 }
 
 /// Puts a second copy of the newest root in another slot.

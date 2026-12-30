@@ -70,10 +70,10 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
-            space, room, no_room_for: std.u64.MAX, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
+            space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
             saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, log_sizes, log_file: mark.generation % 2, tidied: 0, written: 0,
         }),
-        shown: std.sync.Mutex.new(Shown { state, stopped: false, looked_after: false, readers: [], gone: [] }),
+        shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),
     }
     let log = {
         errdefer core.close()

@@ -121,10 +121,17 @@ MISTAKES = [
     ("the full check doesn't hold what it reads", 'threads: many', '', [
         ('hemolith/store/check.blood', '        let _ = d.space.hold(d.saved.number)\n', ''), ('hemolith/store/check.blood', '    store.with_desk { mut d => let _ = d.space.release(root.number) }\n', '')]),
     ("a tidy-up doesn't give the file's turn back", 'ordinary:', '', [(TIDY, '    let store = s.store\n    defer store.file_turn.release(1)\n    let Tidy', '    let store = s.store\n    let Tidy')]),
+    ("never tries a disk that was full again", 'full: a disk', '', [(TIDY, '    s.store.with_desk { mut d => d.no_room_for = std.u64.MAX; d.refusals = 0 }\n    if s.log is .Some(log) { log.try_again() }\n', '')]),
+    ("only tries again for the data file, and not for the log", 'full: a disk', '', [(TIDY, '    if s.log is .Some(log) { log.try_again() }\n', '')]),
+    ("only tries again for the log, and not for the data file", 'full: a disk', '', [(TIDY, 'd.no_room_for = std.u64.MAX; d.refusals = 0 }\n    if s.log', 'd.refusals = 0 }\n    if s.log')]),
+    ("tries a full disk again for every write", 'full: a disk', '', [(TIDY, 'd.refusals += 1; d.refusals >= TRY_EVERY', 'd.refusals += 1; d.refusals >= 1')]),
+    ("tries a full disk again at every upkeep", 'full: a disk', '', [(TIDY, 'if looks % LOOK_EVERY == 0 {', 'if looks > 0 {')]),
+    ("a tidy-up with nothing to save forgets that the disk may have room", 'full: a disk', '', [(TIDY, 'else { s.look_for_room(); return }', 'else { return }')]),
+    ("a tidy-up can't finish while a write waits for it", 'threads: a write that runs', '', [(TIDY, '    // Only helps to notice damage later, so', '    store.turn.acquire(1)\n    store.turn.release(1)\n    // Only helps to notice damage later, so')]),
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.
-WAITS = {"a tidy-up doesn't give the file's turn back"}
+WAITS = {"a tidy-up doesn't give the file's turn back", "a tidy-up can't finish while a write waits for it"}
 
 
 def copy_workspace(root, to):

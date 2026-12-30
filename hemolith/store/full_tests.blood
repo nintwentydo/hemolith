@@ -97,3 +97,110 @@ test "full: writes are refused, and reads and deletes still work" (seed: u64) {
         }
     }
 }
+
+/// How much the files take up.
+priv fn used() -> u64 needs { Drive } { Drive.size(1) + Drive.size(2) + Drive.size(3) }
+
+/// How somebody finds out that there's room again.
+@derive(Eq, Copy)
+priv enum Way { Upkeep, Tidy, Refusals }
+
+/// Gives the store the chance to notice that there's room again. Says whether a save works after that.
+priv fn notices(s: Session, way: Way, key: str, value: str) -> bool needs { std.sys.Fs } fails { Error } {
+    match way {
+        .Upkeep => { for _ in 0u64..LOOK_EVERY { s.upkeep()? } },
+        .Tidy => s.tidy()?,
+        .Refusals => {
+            for _ in 0u64..TRY_EVERY { let r = try save(s, 1, key, value); if r is .Err(e) { if e != Error.DiskFull { fail e } } else { return true } }
+        },
+    }
+    let r = try save(s, 1, key, value)
+    if r is .Err(e) && e != Error.DiskFull { fail e }
+    r.is_ok()
+}
+
+/// A write that only the data file has no room for, or only the log. There's nothing to tidy up either time, so no new root comes
+/// along to say that it's worth another try.
+test "full: a disk that was full is tried again, but not for every write" {
+    for in_log in [false, true] {
+        for way in [Way.Upkeep, .Tidy, .Refusals] {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                create("/db", small())?
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                save(s, 1, "k", "v")?
+                // With plenty of free pages in the data file, a big record only has to fit in the log.
+                if in_log { for i in 0u64..40 { save(s, 1, "f$i", "f".repeat(8000))? }; for i in 0u64..40 { save(s, 1, "f$i", "")? } }
+                s.tidy()?
+                s.tidy()?
+                let value = "big".repeat(if in_log { 25_000 } else { 60_000 })
+                let room = used()
+                let free = db.stats().free
+                Drive.set_faults(Faults { room })
+                assert (try save(s, 1, "big", value)) == .Err(Error.DiskFull)
+                assert db.stats().free == free
+                // Each try takes the last free space from everyone else for a moment, so these don't.
+                Drive.set_faults(Faults { room })
+                for _ in 0u64..TRY_EVERY / 2 { assert (try save(s, 1, "big", value)) == .Err(Error.DiskFull) }
+                for _ in 0u64..LOOK_EVERY / 2 { s.upkeep()? }
+                assert (try save(s, 1, "big", value)) == .Err(Error.DiskFull)
+                assert Drive.counts().writes == 0
+                // Still full, so it says so again.
+                assert !(notices(s, way, "big", value)?)
+                assert Drive.counts().writes > 0
+                Drive.set_faults(Faults {})
+                assert notices(s, way, "big", value)?
+                assert value_of(s, 1, "big")? == .Some(value)
+                assert used() > room
+            }
+        }
+    }
+}
+
+/// Other programs fill the disk and make room again, over and over, while this one saves, deletes and tidies up.
+test "full: a disk that fills up and empties many times" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let there: Map<u64, u64> = Map.new<u64, u64>()
+        let x = stir(seed * 31 + 7)
+        let next: u64 = 0
+        let refusals: u64 = 0
+        let huge = false
+        for part in 0u64..3 {
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for round in 0u64..8 {
+                    x = stir(x + round)
+                    Drive.set_faults(Faults { room: used() + x % 200_000, quota: x % 2 == 0 })
+                    // Fill it, sometimes with a record that's too big for the log's file as it is.
+                    for step in 0u64..400 {
+                        x = stir(x + step)
+                        let r = try save(s, 1, "k$next", long_value(next))
+                        if r is .Err(e) { if e != Error.DiskFull { fail e }; refusals += 1; break }
+                        let _ = there.insert(next, next)
+                        next += 1
+                    }
+                    match (try save(s, 1, "huge", "huge".repeat(10_000 + x % 20_000))) { .Ok(_) => { huge = true }, .Err(e) => { if e != Error.DiskFull { fail e }; refusals += 1 } }
+                    // Some of it goes again, which always works.
+                    for i in 0u64..x % 60 { let k = stir(x + i) % std.num.max(next, 1); if there.remove(k).is_some() { save(s, 1, "k$k", "")? } }
+                    if x % 3 == 0 { s.tidy()? }
+                    if huge && x % 5 < 3 { save(s, 1, "huge", "")?; huge = false }
+                    // Somebody else frees some space, and then this has to work.
+                    Drive.set_faults(Faults {})
+                    let way = match stir(x + 5) % 3 { 0 => Way.Upkeep, 1 => Way.Tidy, _ => Way.Refusals }
+                    if !(notices(s, way, "roomy$round", "r".repeat(150_000))?) { let _ = dbg("part $part, round $round: still full"); assert false }
+                    save(s, 1, "roomy$round", "")?
+                }
+                for i in 0u64..next { if has(s, i)? != there.contains(i) { let _ = dbg("key $i"); assert false } }
+                is_healthy(s)?
+            }
+            if part == 1 { Drive.cut(x) }
+        }
+        assert refusals > 8
+    }
+}

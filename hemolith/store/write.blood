@@ -187,6 +187,7 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
     if store != s.store.id { fail Error.OtherDatabase }
     if time == NO_TIME { s.store.turn.release(1); fail Error.NotATime }
     let done = try hand_in(s, move inner, base, time, record, room)
+    if done is .Err(e) { s.count_refusal(e) }
     s.wait_for(done?)?
     if s.log is .Some(log) && s.store.has_grown(log.used()) { s.save_sizes()? }
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
@@ -202,10 +203,10 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
     let Write { store: id, inner, base, .. } = move w
     if id != s.store.id { fail Error.OtherDatabase }
     defer s.store.turn.release(1)
-    s.room_for(inner.pages() + FEW, .Ordinary)?
+    if (try s.room_for(inner.pages() + FEW, .Ordinary)) is .Err(e) { s.count_refusal(e); fail e }
     let sealed = seal(s.store, s.reader(), move inner)?
     let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed)? }
-    if placed is .Err(e) { undo(s.store, sealed); fail e }
+    if placed is .Err(e) { undo(s.store, sealed); s.count_refusal(e); fail e }
     s.save_now(base, move sealed)?
 }
 
