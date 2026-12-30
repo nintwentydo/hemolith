@@ -1,0 +1,89 @@
+/// Finds the smallest distance between two different rows by searching from both.
+namespace hemolith.graph
+
+priv fn search_pair<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
+    start_search(mut b.near, plan.anchor, plan.way, false, mut kit.meter)?
+    start_search(mut b.far, plan.other, reversed(plan.way), false, mut kit.meter)?
+    b.near.is_paired = true
+    b.far.is_paired = true
+    let best: Option<D> = .None
+    while true {
+        let .Some(near) = nearest(mut b.near) else { break }
+        let .Some(far) = nearest(mut b.far) else { break }
+        if best is .Some(total) && Distance.is_settled<D>(near, far, total) { break }
+        if waiting(b.near) <= waiting(b.far) {
+            let met = b.near.distances.len()
+            let _ = follow_nearest(mut b.near, mut kit)?
+            best = best_meeting(b.near, b.far, met, best, mut kit.meter)?
+        } else {
+            let met = b.far.distances.len()
+            let _ = follow_nearest(mut b.far, mut kit)?
+            best = best_meeting(b.far, b.near, met, best, mut kit.meter)?
+        }
+    }
+    let .Some(total) = best else {
+        start_home(mut b, plan, mut kit.meter)?
+        return
+    }
+    if Distance.is_too_big<D>(total) { fail .CostOverflow }
+    let node = join_sides(mut b, plan, total, mut kit.meter)?
+    hand_out(mut b, mut kit, plan, node, total, .Best)?
+    b.phase = if !plan.home { .Done } else if plan.both_ways { .Round } else { .HomeAgain }
+}
+
+/// The best total so far, after one side found smaller distances. `met` is how many nodes it had
+/// before.
+priv fn best_meeting<D: Distance + Copy>(moved: Search<D>, still: Search<D>, met: u64, best: Option<D>, mut meter: Meter) -> Option<D> fails { Stop } {
+    let least = best.clone()
+    let count = if Distance.by_steps<D>() { moved.distances.len() - met } else { moved.improved.len() }
+    for i in 0..count {
+        let node = if Distance.by_steps<D>() { met + i } else { moved.improved[i].to_u64() }
+        let place = find_place(still.table, moved.nodes.rows[node], mut meter)?
+        if place == NO_PLACE { continue }
+        let total = Distance.plus<D>(moved.distances[node], still.distances[place.to_u64()])
+        let is_better = if least is .Some(old) { Distance.less<D>(total, old) } else { true }
+        if is_better { least = .Some(total) }
+    }
+    least
+}
+
+/// Makes one set of links back that covers every best route, and returns the far row's node.
+///
+/// Distances never fall along a best route, so the rows the near side has followed come first.
+/// Every route crosses over once, to a row the near side has met but not followed. From there on,
+/// the far side has followed every row.
+priv fn join_sides<D: Distance + Copy>(mut b: Best<D>, plan: Plan, total: D, mut meter: Meter) -> u32 fails { Stop } {
+    let edge: Option<D> = nearest(mut b.near)
+    let place = find_place(b.near.table, plan.other, mut meter)?
+    if place != NO_PLACE {
+        let is_followed = if edge is .Some(next) { Distance.less<D>(b.near.distances[place.to_u64()], next) } else { true }
+        if is_followed { return place }
+    }
+    clear_places(mut b.places, b.far.nodes.rows.len(), mut meter)?
+    b.queue.clear()
+    if Distance.by_steps<D>() {
+        for node in b.near.next..b.near.distances.len() { add_meeting(mut b, node.to_u32(), total, mut meter)? }
+    } else {
+        for i in 0..b.near.heap.items.len() {
+            let node = b.near.heap.items[i].node
+            let is_current = Distance.same<D>(b.near.heap.items[i].distance, b.near.distances[node.to_u64()])
+            if is_current { add_meeting(mut b, node, total, mut meter)? }
+        }
+    }
+    turn_round(mut b.near.nodes, b.far.nodes, mut b.places, mut b.queue, mut meter)?
+    // A source that changes its answers part way through could leave the two sides unjoined.
+    if b.places[0] == NONE { fail .BrokenSource }
+    b.places[0]
+}
+
+/// Notes a row where a best route crosses from the near side to the far side.
+priv fn add_meeting<D: Distance + Copy>(mut b: Best<D>, node: u32, total: D, mut meter: Meter) fails { Stop } {
+    spend(mut meter, 1)?
+    let place = find_place(b.far.table, b.near.nodes.rows[node.to_u64()], mut meter)?
+    if place == NO_PLACE { return }
+    let through = Distance.plus<D>(b.near.distances[node.to_u64()], b.far.distances[place.to_u64()])
+    if !Distance.same<D>(through, total) { return }
+    b.places[place.to_u64()] = node
+    make_room(mut meter, mut b.queue, 1)?
+    b.queue.push(place)
+}
