@@ -84,9 +84,9 @@ def permission(text):
 class Client:
     """One connection. It opens again by itself after the server closes it."""
 
-    def __init__(self, port, name, password, timeout=15):
-        self.http = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        self.login = basic(name, password)
+    def __init__(self, port, name, password, timeout=15, host="127.0.0.1"):
+        self.http = http.client.HTTPConnection(host, port, timeout=timeout)
+        self.name, self.login = name, basic(name, password)
 
     def send(self, body, **headers):
         """The status and the body, as they came."""
@@ -147,6 +147,10 @@ class Client:
 class Server:
     """The stand-in, running with its own users in its own folder. Use it in a `with`."""
 
+    is_stand_in = True
+    # Three queries that `Given` has too, in Hemolith's own language.
+    write, drop_old, make_old = "add 1", "drop Old", "table Old"
+
     def __init__(self, program, users=("ann",), before=(), **settings):
         self.program, self.names, self.before = Path(program).resolve(), list(users), list(before)
         self.settings = settings
@@ -161,19 +165,29 @@ class Server:
                 if made.returncode:
                     raise SystemExit(f"setup failed: {made.stderr}")
                 self.passwords[name] = made.stdout.strip()
-            self.log_path = self.folder / "log"
-            command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
-            command += [f"{k}={v}" for k, v in self.settings.items()]
-            with open(self.log_path, "wb") as log:
-                self.process = subprocess.Popen(command, stdout=log, stderr=log)
-            self.port = self.wait_for_port()
+            self.start()
         except BaseException:
             self.__exit__()
             raise
         return self
 
+    def start(self):
+        self.log_path = self.folder / "log"
+        command = [*self.before, str(self.program), "serve", str(self.folder / "users"), "port=0"]
+        command += [f"{k}={v}" for k, v in self.settings.items()]
+        with open(self.log_path, "wb") as log:
+            self.process = subprocess.Popen(command, stdout=log, stderr=log)
+        self.port = self.wait_for_port()
+        self.address = ("127.0.0.1", self.port)
+
+    def crash(self):
+        """Kills it with no warning, and starts it again with whatever it had saved."""
+        self.process.kill()
+        self.process.wait()
+        self.start()
+
     def wait_for_port(self):
-        until = time.monotonic() + 10
+        until = time.monotonic() + 30
         while time.monotonic() < until and self.process.poll() is None:
             found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
             if found:
@@ -187,6 +201,9 @@ class Server:
     def client(self, name=None, timeout=15):
         name = name or self.names[0]
         return Client(self.port, name, self.passwords[name], timeout)
+
+    def log_in(self, name, password):
+        return Client(self.port, name, password)
 
     def held(self):
         """How much of what requests share is in use now, from the line that SIGUSR1 asks for."""

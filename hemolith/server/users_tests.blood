@@ -3,14 +3,29 @@ namespace hemolith.server
 /// How the pretend disk takes the next saves, one letter for each. After the last one everything works.
 ///
 /// `n` fails and keeps what was there. `o` and `w` fail without knowing: the old state is there, or the new one.
-priv struct PretendDisk { priv users: Vec<u8>, priv next: str = "", priv saves: u64 = 0 }
+///
+/// Each save also looks around, as other requests could at that moment.
+priv struct PretendDisk {
+    priv users: Vec<u8>,
+    priv next: str = "",
+    priv saves: u64 = 0,
+    /// The roles that were in use during the last save.
+    priv seen: str = "",
+    /// How many saves went on while another change could get its turn.
+    priv crowded: u64 = 0,
+}
 
 priv struct Held { priv users: Users, priv disk: std.sync.Mutex<PretendDisk> }
 
-priv layer Kept(held: std.sync.Shared<Held>): Management {
+priv layer Kept(held: std.sync.Shared<Held>): Management needs { std.sys.Clock } {
     fn with_users(look: |Users| -> ()) { held.with() { h => look(h.users) } }
     fn save_users(state: [u8]) fails { hemolith.wire.Error } {
-        let how = held.with() { h => h.disk.with() { mut d => take_save(mut d, state) } }
+        let (seen, alone) = held.with() { h => (roles_in_use(h.users), with_turn(h.users, 0) { .Ok(()) }.is_err()) }
+        let how = held.with() { h => h.disk.with() { mut d =>
+            d.seen = seen.clone()
+            if !alone { d.crowded += 1 }
+            take_save(mut d, state)
+        } }
         let e = hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed.")
         if how == 'n' { fail e }
         if how == 'o' || how == 'w' { fail e.with_maybe_done() }
@@ -28,6 +43,20 @@ priv fn take_save(mut d: PretendDisk, state: [u8]) -> u8 {
     if how == 'y' || how == 'w' { d.users = state.to_vec() }
     how
 }
+
+priv fn roles_of(s: hemolith.access.State) -> str {
+    let root = s.log_in("root", ROOT) catch { _ => return "nobody can log in" }
+    let roles = s.list_roles(root) catch { _ => return "refused" }
+    std.text.join([r.name.clone() for r in roles], " ")
+}
+
+/// What a server that starts now would find.
+priv fn roles_saved(disk: [u8]) -> str needs { std.sys.Random } {
+    let s = hemolith.access.State.from_bytes(disk) catch { _ => return "damaged" }
+    roles_of(s)
+}
+
+priv fn roles_in_use(u: Users) -> str { look_at(u) { s => roles_of(s) } }
 
 priv const ROOT: str = "root password, long enough"
 
@@ -48,20 +77,66 @@ priv fn let_go(move held: std.sync.Shared<Held>) {
     }
 }
 
-test "a change goes through the service, and is saved once" {
+/// Makes a role, the way a request does. "ok", or how it was refused.
+priv fn add_role(users: Users, name: str) -> str needs { Management, std.sys.Clock } {
+    let went = with_turn(users, 0) { change_users(users) { mut s =>
+        let root = s.log_in("root", ROOT) catch { _ => return .Err(other_changes()) }
+        (try s.create_role(root, name)).map_err({ move _ => other_changes() })
+    } }
+    match move went { .Ok(_) => "ok", .Err(r) => "${r.status} ${r.error.code}${if r.error.maybe_done() { " maybe" } else { "" }}" }
+}
+
+/// Three changes, each with a disk that can fail in every way, both when it saves and when the old state goes back.
+@timeout(ms: 60000)
+test "however the disk fails, what's in use was saved, and every answer is true" {
+    let fates = ["y", "n", "o", "w"]
+    let unsure = 0u64
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        for word in 0u64..4096 {
+            let letters = ""
+            for i in 0u64..6 { letters.push(fates[(word >> (2 * i)) % 4]) }
+            let held = held()?
+            held.with() { h => h.disk.with() { mut d => d.next = letters.clone() } }
+            let confirmed: Vec<str> = []
+            let unknown: Vec<str> = []
+            provide { Kept(held) } {
+                for i in 0u64..3 {
+                    let was = std.text.join(confirmed, " ")
+                    let left = held.with() { h => h.disk.with() { mut d => d.next.clone() } }
+                    let told = ""
+                    Management.with_users() { users => told = add_role(users, "r$i") }
+                    // What the answer has to be, from the letters alone.
+                    let one = if left.is_empty() { "y" } else { left[0..1] }
+                    let two = if left.len() < 2 { "y" } else { left[1..2] }
+                    let want = if one == "y" { "ok" } else if one == "n" { "503 not_saved" } else if two == "y" { "503 not_saved" } else { "500 not_saved maybe" }
+                    if told != want { std.test.fail_msg("$letters: change $i got $told, not $want") }
+                    if told == "ok" { confirmed.push("r$i") }
+                    if want.ends_with("maybe") { unknown.push("r$i"); unsure += 1 }
+                    let (live, seen, crowded, disk) = held.with() { h => h.disk.with() { mut d => (roles_in_use(h.users), d.seen.clone(), d.crowded, d.users.clone()) } }
+                    // Nobody saw the change while it was being saved, and no other could begin.
+                    if seen != was || crowded > 0 { std.test.fail_msg("$letters: during change $i there was '$seen', not '$was', and $crowded others") }
+                    if live != std.text.join(confirmed, " ") { std.test.fail_msg("$letters: after change $i there's '$live', not '${std.text.join(confirmed, " ")}'") }
+                    // What a crash at this moment would leave.
+                    let after = roles_saved(disk)
+                    if told == "ok" || (one != "n" && two == "y") { if after != live { std.test.fail_msg("$letters: after change $i '$after' is saved, and '$live' is in use") } }
+                    for r in confirmed { if !" $after ".contains(" $r ") { std.test.fail_msg("$letters: $r was confirmed, and only '$after' is saved") } }
+                    for r in after.split(" ") { if r != "" && !confirmed.contains(r) && !unknown.contains(r) { std.test.fail_msg("$letters: $r is saved, and its client heard that it did nothing") } }
+                }
+            }
+            let_go(move held)
+        }
+    }
+    assert unsure > 1000
+}
+
+test "a change that's refused isn't saved at all" {
     provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let held = held()?
-        provide { Kept(held) } {
-            let done: Option<bool> = .None
-            Management.with_users() { users =>
-                let made = with_turn(users, 0) { change_users(users) { mut s =>
-                    let root = s.log_in("root", ROOT) catch { _ => return .Err(other_changes()) }
-                    (try s.create_role(root, "reads")).map_err({ move _ => other_changes() })
-                } }
-                done = .Some(made.is_ok())
-            }
-            assert done == .Some(true)
-        }
+        provide { Kept(held) } { Management.with_users() { users =>
+            assert add_role(users, "r") == "ok"
+            assert add_role(users, "r") == "503 management_busy"
+            assert roles_in_use(users) == "r"
+        } }
         assert held.with() { h => h.disk.with() { mut d => d.saves } } == 1
         let_go(move held)
     }

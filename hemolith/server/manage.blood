@@ -114,6 +114,11 @@ priv fn user_entry(u: hemolith.access.UserInfo) -> hemolith.wire.UserEntry {
 /// Makes one change to a copy of the users and roles. [[hemolith.access]] has the rules on who may do what.
 priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management, std.sys.Random } fails { Refusal } {
     let by = log_in_now(s, ready)?
+    if s.kind(by) == .Some(.Ordinary) { fail say(.NotAllowed) }
+    // Logging in with a longer one is refused, so it would never work.
+    if password_length(ready.wanted) > MAX_PASSWORD_BYTES {
+        fail refusal(400, .BadRequest, "password_too_long", "A password can have up to $MAX_PASSWORD_BYTES bytes.")
+    }
     if ready.wanted is .Grant { role, permissions } {
         require_admin(s, by)?
         for p in numbered(permissions)? { s.grant(by, role, p) catch { e => fail say(e) } }
@@ -135,6 +140,11 @@ priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wir
         hemolith.access.Error.NameTaken { name } => fail name_taken(ready.wanted, name),
         e => fail say(e),
     }
+}
+
+/// How long the password in this request is. It's 0 if there's none.
+priv fn password_length(wanted: hemolith.wire.Manage) -> u64 {
+    match wanted { .CreateUser { password: .Some(p), .. } | .ReplacePassword { password: .Some(p), .. } => p.len(), _ => 0 }
 }
 
 priv fn edit_users(mut s: hemolith.access.State, by: hemolith.access.Login, wanted: hemolith.wire.Manage) -> hemolith.wire.Managed

@@ -21,9 +21,9 @@ pub shareable service Management {
     /// **Returning means they're safe,** even if the power goes at that moment.
     ///
     /// **Failing means that what was there before still is, unless the error has `maybe_done`.** Give that whenever
-    /// it's not certain, such as when a flush failed. The server then saves the old ones again, and takes no other
-    /// change until that has worked. `hemolith.wire.disk_full` is for a full disk. Anything else is of the kind
-    /// `Broken`, with the code `not_saved`.
+    /// it's not certain, such as when a flush failed. The server then saves the old ones again straight away.
+    /// `hemolith.wire.disk_full` is for a full disk. Anything else is of the kind `Broken`, with the code
+    /// `not_saved`.
     ///
     /// Don't change what [[Management.with_users]] lends. The server does that once this has returned.
     fn save_users(state: [u8]) fails { hemolith.wire.Error }
