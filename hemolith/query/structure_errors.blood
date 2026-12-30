@@ -5,7 +5,7 @@ namespace hemolith.query
 /// `create` followed by something Hemolith doesn't create that way.
 @cold
 priv fn bad_create(mut p: Parser) -> Stop {
-    if at_end(p) { return stopped_early(mut p, "Write table or index next.") }
+    if at_end(p) { return stopped_early(mut p, "Write table, index or type next.") }
     let token = peek(p)
     let span = span_of(token)
     let next = look(p, 1)
@@ -18,17 +18,14 @@ priv fn bad_create(mut p: Parser) -> Stop {
         return stop(mut p, .NotSupported, span, "Users and permissions aren't part of the query language.", .None)
     }
     if text == "or" || text == "view" || text == "materialized" || text == "trigger" || text == "function" || text == "procedure"
-        || text == "type" || text == "schema" || text == "database" || text == "sequence" || text == "extension" || text == "temporary" || text == "temp" {
-        return stop(mut p, .NotSupported, span, "Hemolith can only create a table or an index here.", .None)
+        || text == "schema" || text == "database" || text == "sequence" || text == "extension" || text == "temporary" || text == "temp" {
+        return stop(mut p, .NotSupported, span, "Hemolith can only create a table, an index or a type here.", .None)
     }
-    unexpected(mut p, "table or index", [.Table, .Index])
+    unexpected(mut p, "table, index or type", [.Table, .Index, .Type])
 }
 
 @cold
-priv fn bad_drop(mut p: Parser) -> Stop {
-    if at_end(p) { return stopped_early(mut p, "Write table or index next.") }
-    unexpected(mut p, "table or index", [.Table, .Index])
-}
+priv fn bad_drop(mut p: Parser) -> Stop { unexpected(mut p, "table, index or type", [.Table, .Index, .Type]) }
 
 /// Whether `if exists` or `if not exists` comes next. A table or field can still be called `if`,
 /// because nothing that starts with `exists` or `not` can come after its name.
@@ -67,8 +64,14 @@ priv fn second_ends(mut p: Parser) -> Stop {
     stop(mut p, .DuplicateName, span_of(token), "This table already has its two ends. A table can only be one kind of link.", .None)
 }
 
+@cold
+priv fn second_named_by(mut p: Parser) -> Stop {
+    let span = joined(span_of(peek(p)), span_of(look(p, 1)))
+    stop(mut p, .DuplicateName, span, "This table already says which field its rows are named by. Keep one of them.", .None)
+}
+
 /// Whether `primary key` or `foreign key` comes next. A field can still be called `primary`, because
-/// `key` isn't a type.
+/// no type can be called `key`.
 priv fn starts_key(p: Parser) -> bool {
     let next = look(p, 1)
     if next.end - next.start != 3 || next.kind != .Word { return false }
@@ -82,7 +85,10 @@ priv fn no_key(mut p: Parser) -> Stop {
     let text = lower(p, peek(p))
     let span = joined(span_of(peek(p)), span_of(look(p, 1)))
     if text == "primary" {
-        return stop(mut p, .NotSupported, span, "Hemolith gives every row its own ID, so there's no primary key. Use unique for a field that must not repeat.", .Some("unique"))
+        // On a line of its own, it only becomes `unique (a)` if it says which fields.
+        let starts_line = previous(p).kind is .Open | .Comma || previous(p).word is .Add | .Column
+        let fix: Option<str> = if starts_line && look(p, 2).kind != .Open { .None } else { .Some("unique") }
+        return stop(mut p, .NotSupported, span, "Hemolith gives every row its own ID, so there's no primary key. Use unique for a field that must not repeat.", move fix)
     }
     stop(mut p, .NotSupported, span, "Hemolith has no foreign key. Make the field a reference, as in customer references Customer.", .None)
 }
@@ -161,7 +167,14 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
     if token.word == .References {
         return stop(mut p, .BadFieldOption, span, "A reference has no other type. Write references straight after the field's name, as in customer references Customer.", .None)
     }
-    if token.word == .From || token.word == .Between {
+    // `a primary key` and `if exists a int`, where one of the words was taken for the name of a type.
+    let back = p.at
+    p.at -= 1
+    if starts_key(p) { return no_key(mut p) }
+    p.at -= std.num.min(p.at, 1)
+    if starts_if_exists(p) { return no_if_exists(mut p) }
+    p.at = back
+    if token.word is .From | .Between || (token.word == .Named && look(p, 1).word == .By) {
         return stop(mut p, .Expected, span, "Put a comma before this line.", .Some(", ${lower(p, token)}"))
     }
     let text = lower(p, token)
@@ -230,46 +243,59 @@ priv fn no_key_column(mut p: Parser) -> Stop {
     stop(mut p, .NotSupported, span_of(token), "A reference points at a whole row, so it doesn't name a field. Take the brackets out.", .None)
 }
 
-/// What a type from another database is called here, or an empty text if there's no such type, and
-/// what to say about it.
+/// Types from other databases. Each has its name, what it's called here, or an empty text if there's no
+/// such type, and what to say about it, if that isn't simply its name here.
+priv const OTHER_TYPES: [(str, str, str); 63] = [
+    ("integer", "int", ""), ("bigint", "int", ""), ("smallint", "int", ""), ("tinyint", "int", ""), ("mediumint", "int", ""), ("int2", "int", ""),
+    ("int4", "int", ""), ("int8", "int", ""),
+    ("number", "", "Use int for whole numbers, decimal(2) for exact ones with two places, or float for approximate ones."),
+    ("serial", "", "Hemolith doesn't number rows for you yet. Every row already has an ID of its own, so you may not need this field."),
+    ("bigserial", "", "Hemolith doesn't number rows for you yet. Every row already has an ID of its own, so you may not need this field."),
+    ("smallserial", "", "Hemolith doesn't number rows for you yet. Every row already has an ID of its own, so you may not need this field."),
+    ("varchar", "text", ""), ("varchar2", "text", ""), ("char", "text", ""), ("character", "text", ""), ("nvarchar", "text", ""), ("nchar", "text", ""),
+    ("string", "text", ""), ("str", "text", ""), ("clob", "text", ""), ("tinytext", "text", ""), ("mediumtext", "text", ""), ("longtext", "text", ""),
+    ("citext", "", "Hemolith can't ignore case when it compares text yet. Use text if that's all right."),
+    ("numeric", "decimal(...)", "Hemolith calls this decimal, and it only needs the number of places, as in decimal(2)."),
+    ("dec", "decimal(...)", "Hemolith calls this decimal, and it only needs the number of places, as in decimal(2)."),
+    ("money", "decimal(...)", "Hemolith has no money type. Use a decimal, and an enum for the currency if there's more than one."),
+    ("real", "float", ""), ("double", "float", ""), ("float4", "float", ""), ("float8", "float", ""), ("bool", "boolean", ""), ("bit", "boolean", ""),
+    ("bytea", "bytes", ""), ("blob", "bytes", ""), ("tinyblob", "bytes", ""), ("mediumblob", "bytes", ""), ("longblob", "bytes", ""),
+    ("binary", "bytes", ""), ("varbinary", "bytes", ""), ("image", "bytes", ""), ("jsonb", "json", ""), ("object", "json", ""),
+    ("timestamptz", "timestamp", ""),
+    ("datetime", "timestamp", "Hemolith calls this timestamp, and it always has a time zone."),
+    ("datetime2", "timestamp", "Hemolith calls this timestamp, and it always has a time zone."),
+    ("datetimeoffset", "timestamp", ""),
+    ("smalldatetime", "timestamp", "Hemolith calls this timestamp, and it always has a time zone."),
+    ("timetz", "", "Hemolith has no time with a time zone. Use time, and keep the zone's name in a field of its own."),
+    ("uuid", "references ...", "Every row already has an ID of its own. To point at a row, use references."),
+    ("uniqueidentifier", "references ...", "Every row already has an ID of its own. To point at a row, use references."),
+    ("interval", "", "Hemolith has no lengths of time yet. Use an int, and put the unit in the field's name."),
+    ("array", "", "A field holds one value. Make a table for the list, with a reference back to this one."),
+    ("set", "", "A field holds one value. Make a table for the list, with a reference back to this one."),
+    ("vector", "", "Hemolith has no vectors yet."),
+    ("tsvector", "", "Hemolith has no text search yet."),
+    ("xml", "", "Hemolith has no XML type. Use text."),
+    ("inet", "", "Hemolith has no type for network addresses. Use text."),
+    ("cidr", "", "Hemolith has no type for network addresses. Use text."),
+    ("point", "", "Hemolith has no types for shapes yet. Use a float for each number."),
+    ("year", "int", "Hemolith has no type for a year. Use int."),
+    ("reference", "references", ""),
+]
+
+/// Whether it's a type in another database, or the `key` of `primary key`. Nobody can give a type one
+/// of these names, so that `a uuid` can always say what to write here instead.
+priv fn is_other_type(text: str) -> bool {
+    for i in 0..OTHER_TYPES.len() {
+        if std.text.eq_ignore_ascii_case(OTHER_TYPES[i].0, text) { return true }
+    }
+    std.text.eq_ignore_ascii_case("key", text)
+}
+
+/// What a type from another database is called here, and what to say about it.
 @cold
 priv fn type_named(text: str) -> Option<(str, str)> {
-    let numbers = "Hemolith doesn't number rows for you yet. Every row already has an ID of its own, so you may not need this field."
-    let places = "Hemolith calls this decimal, and it only needs the number of places, as in decimal(2)."
-    let known: [(str, str, str); 63] = [
-        ("integer", "int", ""), ("bigint", "int", ""), ("smallint", "int", ""), ("tinyint", "int", ""), ("mediumint", "int", ""), ("int2", "int", ""),
-        ("int4", "int", ""), ("int8", "int", ""),
-        ("number", "", "Use int for whole numbers, decimal(2) for exact ones with two places, or float for approximate ones."),
-        ("serial", "", numbers.clone()), ("bigserial", "", numbers.clone()), ("smallserial", "", numbers.clone()),
-        ("varchar", "text", ""), ("varchar2", "text", ""), ("char", "text", ""), ("character", "text", ""), ("nvarchar", "text", ""), ("nchar", "text", ""),
-        ("string", "text", ""), ("str", "text", ""), ("clob", "text", ""), ("tinytext", "text", ""), ("mediumtext", "text", ""), ("longtext", "text", ""),
-        ("citext", "", "Hemolith can't ignore case when it compares text yet. Use text if that's all right."),
-        ("numeric", "decimal(...)", places.clone()), ("dec", "decimal(...)", places.clone()),
-        ("money", "decimal(...)", "Hemolith has no money type. Use a decimal, and an enum for the currency if there's more than one."),
-        ("real", "float", ""), ("double", "float", ""), ("float4", "float", ""), ("float8", "float", ""),
-        ("bool", "boolean", ""), ("bit", "boolean", ""),
-        ("bytea", "bytes", ""), ("blob", "bytes", ""), ("tinyblob", "bytes", ""), ("mediumblob", "bytes", ""), ("longblob", "bytes", ""),
-        ("binary", "bytes", ""), ("varbinary", "bytes", ""), ("image", "bytes", ""),
-        ("jsonb", "json", ""), ("object", "json", ""),
-        ("timestamptz", "timestamp", ""), ("datetime", "timestamp", "Hemolith calls this timestamp, and it always has a time zone."),
-        ("datetime2", "timestamp", "Hemolith calls this timestamp, and it always has a time zone."), ("datetimeoffset", "timestamp", ""),
-        ("smalldatetime", "timestamp", "Hemolith calls this timestamp, and it always has a time zone."),
-        ("timetz", "", "Hemolith has no time with a time zone. Use time, and keep the zone's name in a field of its own."),
-        ("uuid", "references ...", "Every row already has an ID of its own. To point at a row, use references."),
-        ("uniqueidentifier", "references ...", "Every row already has an ID of its own. To point at a row, use references."),
-        ("interval", "", "Hemolith has no lengths of time yet. Use an int, and put the unit in the field's name."),
-        ("array", "", "A field holds one value. Make a table for the list, with a reference back to this one."),
-        ("set", "", "A field holds one value. Make a table for the list, with a reference back to this one."),
-        ("vector", "", "Hemolith has no vectors yet."),
-        ("tsvector", "", "Hemolith has no text search yet."),
-        ("xml", "", "Hemolith has no XML type. Use text."),
-        ("inet", "", "Hemolith has no type for network addresses. Use text."), ("cidr", "", "Hemolith has no type for network addresses. Use text."),
-        ("point", "", "Hemolith has no types for shapes yet. Use a float for each number."),
-        ("year", "int", "Hemolith has no type for a year. Use int."),
-        ("reference", "references", ""),
-    ]
-    for i in 0..known.len() {
-        let (from, to, message) = known[i]
+    for i in 0..OTHER_TYPES.len() {
+        let (from, to, message) = OTHER_TYPES[i]
         if text == from {
             let reason = if message.is_empty() { "Hemolith calls this $to." } else { message.clone() }
             return .Some((to.clone(), reason))
@@ -278,45 +304,82 @@ priv fn type_named(text: str) -> Option<(str, str)> {
     .None
 }
 
+/// Something that can't be a type where one has to be.
 @cold
 priv fn bad_type(mut p: Parser) -> Stop {
     if at_end(p) { return if p.brackets.is_empty() { stopped_early(mut p, "Write the field's type next.") } else { unclosed_bracket(mut p) } }
     let token = peek(p)
-    let span = span_of(token)
     let before = lower(p, previous(p))
-    let text = lower(p, token)
-    let is_other = type_named(text)
-    if (before == "index" || before == "key") && (token.kind == .Open || (is_other.is_none() && look(p, 1).kind == .Open)) {
-        // `index (a)` and `index by_a (a)`.
-        return stop(mut p, .NotSupported, span_of(previous(p)), "An index is made on its own. Write create index on the table, after this command.", .None)
+    if (before == "index" || before == "key") && token.kind == .Open { return index_apart(mut p, previous(p)) }
+    if before == "primary" || before == "foreign" {
+        p.at -= 1
+        if starts_key(p) { return no_key(mut p) }
+        p.at += 1
     }
-    if token.kind is .Comma | .Close {
-        let field = previous(p)
-        let name = shown(p, field)
-        return stop(mut p, .UnknownType, span_of(field), "$name needs a type, as in $name text.", .Some("$name ..."))
-    }
-    if is_other is .Some(found) {
+    let is_option = token.word is .Optional | .Unique | .Default | .Check | .Constraint | .Inverse | .On | .By | .Not | .Null
+    if token.kind is .Comma | .Close || is_option { return no_type(mut p) }
+    if type_named(lower(p, token)) is .Some(found) {
         let (to, reason) = found
-        return other_type(mut p, text, to, reason)
+        return other_type(mut p, lower(p, token), to, reason)
     }
+    if token.kind == .Quoted { return wrong_quotes(mut p, .Name) }
     if recognised(mut p, []) is .Some(found) { return found }
-    let known: [Word; 12] = [.Text, .Boolean, .Bytes, .Json, .Enum, .Int, .Decimal, .Float, .Date, .Time, .Timestamp, .References]
-    for word in known {
+    let name = shown(p, token)
+    stop(mut p, .UnknownType, span_of(token), "Write a type here, not $name. It can be text, boolean, bytes, json, enum, int, decimal, float, date, time, timestamp, references, or the name of a type you made.", .None)
+}
+
+/// Nothing where a type should be, as in `create table T (a, b int)`.
+@cold
+priv fn no_type(mut p: Parser) -> Stop {
+    let last = previous(p)
+    let name = shown(p, last)
+    // In `alter column a type`, the word before is the keyword. In a field it's the field's name.
+    if last.word == .Type && p.at >= 3 && p.tokens[p.at - 2].kind == .Word && p.tokens[p.at - 3].word == .Column {
+        let field = shown(p, p.tokens[p.at - 2])
+        return stop(mut p, .UnknownType, span_of(last), "Write the new type for $field, as in type text.", .Some("type ..."))
+    }
+    stop(mut p, .UnknownType, span_of(last), "$name needs a type, as in $name text.", .Some("$name ..."))
+}
+
+/// `index (a)` or `index by_a (a)` in `create table`, from another database. `word` is the first word.
+@cold
+priv fn index_apart(mut p: Parser, word: Token) -> Stop {
+    stop(mut p, .NotSupported, span_of(word), "An index is made on its own. Write create index on the table, after this command.", .None)
+}
+
+/// A bracket after a word that would have been the name of a type.
+@cold
+priv fn named_type_takes_nothing(mut p: Parser) -> Stop {
+    let named = previous(p)
+    let text = lower(p, named)
+    // There's always a token before it, because a statement starts with a keyword.
+    let field = p.tokens[p.at - std.num.min(p.at, 2)]
+    let before = lower(p, field)
+    if before == "index" || before == "key" { return index_apart(mut p, field) }
+    let sized: [Word; 2] = [.Decimal, .Enum]
+    for word in sized {
         if typing_slips(text, word_text(word)) is .Some(_) {
-            // These two need something in brackets after them.
-            let needs_more = word is .Decimal | .Enum && look(p, 1).kind != .Open
-            let fix = if needs_more { "${word_text(word)}(...)" } else { word_text(word) }
-            return stop(mut p, .UnknownType, span, "There's no type called $text. Did you mean ${word_text(word)}?", .Some(fix))
+            return stop(mut p, .UnknownType, span_of(named), "There's no type called $text. Did you mean ${word_text(word)}?", .Some(word_text(word)))
         }
     }
-    let name = shown(p, token)
-    if is_plain_name(token) {
-        // Tables usually have a capital, and types from other databases don't.
-        let is_table = name.byte(0) >= 'A' && name.byte(0) <= 'Z' && name != name.ascii_upper_str()
-        let fix: Option<str> = if is_table { .Some("references $name") } else { .None }
-        return stop(mut p, .UnknownType, span, "There's no type called $name. To point at a row in a table, write references $name.", move fix)
+    let open = peek(p)
+    let last = if closing_bracket(p, p.at) is .Some(close) { p.tokens[close] } else { open }
+    stop(mut p, .UnknownType, joined(span_of(open), span_of(last)), "The name of a type has nothing in brackets after it. Only decimal and enum do.", .None)
+}
+
+/// A name that a new type can't have.
+@cold
+priv fn bad_type_name(mut p: Parser) -> Stop {
+    let token = peek(p)
+    let text = lower(p, token)
+    let message = if token.word is .Optional | .Default | .Inverse | .On | .By || text == "key" {
+        "A type can't be called $text, because of what that means in create table. Give this one another name."
+    } else if is_type_word(token.word) {
+        "Hemolith already has a type called $text. Give this one another name."
+    } else {
+        "A type can't be called $text, because other databases have a type called that and people would mix them up. Give this one another name."
     }
-    stop(mut p, .UnknownType, span, "Write a type here, not $name. The types are text, boolean, bytes, json, enum, int, decimal, float, date, time, timestamp and references.", .None)
+    stop(mut p, .ReservedWord, span_of(token), message, .None)
 }
 
 /// A type from another database, along with the rest of its name and any size, as in
@@ -415,11 +478,11 @@ priv fn empty_enum(mut p: Parser, open: Token) -> Stop {
 @cold
 priv fn bad_enum_value(mut p: Parser) -> Stop {
     if trailing_comma(mut p) is .Some(found) { return found }
-    if at_end(p) { return unclosed_bracket(mut p) }
+    if at_end(p) { return stopped_early(mut p, "Write the value next, in single quotes.") }
     let token = peek(p)
     if token.kind == .Quoted { return wrong_quotes(mut p, .Text) }
     let text = shown(p, token)
-    let fix: Option<str> = if is_plain_name(token) { .Some("'$text'") } else { .None }
+    let fix: Option<str> = if is_plain_name(token) && token.word != .To { .Some("'$text'") } else { .None }
     stop(mut p, .Expected, span_of(token), "Each value of an enum is text in single quotes.", move fix)
 }
 
@@ -456,11 +519,7 @@ priv fn no_using(mut p: Parser) -> Stop {
 /// Something after a field of an index that isn't a comma or `)`.
 @cold
 priv fn bad_index_field(mut p: Parser) -> Stop {
-    let token = peek(p)
-    let span = span_of(token)
-    if token.word == .Asc { return stop(mut p, .NotSupported, span, "An index has no asc or desc. Leave this out.", .Some("")) }
-    if token.word == .Desc { return stop(mut p, .NotSupported, span, "Hemolith can't choose which way an index runs yet. Leave desc out.", .None) }
-    if token.kind == .Open { return stop(mut p, .NotSupported, span_of(previous(p)), "An index is on fields. Hemolith can't index anything worked out from them yet.", .None) }
+    if at_kind(p, .Open) { return stop(mut p, .NotSupported, span_of(previous(p)), "An index is on fields. Hemolith can't index anything worked out from them yet.", .None) }
     not_closed(mut p, "a comma or )")
 }
 
@@ -477,6 +536,11 @@ priv fn after_index(mut p: Parser) -> Stop {
 priv fn after_drop(mut p: Parser) -> Stop {
     if drop_reach(mut p) is .Some(found) { return found }
     if at_kind(p, .Comma) { return stop(mut p, .NotSupported, span_of(peek(p)), "Drop one thing at a time, with ; between them.", .None) }
+    if at_word(p, .On) && is_plain_name(look(p, 1)) {
+        // MySQL's `drop index x on T`.
+        let span = joined(span_of(peek(p)), span_of(look(p, 1)))
+        return stop(mut p, .NotSupported, span, "An index with a name is dropped by its name alone. Leave the table out.", .Some(""))
+    }
     unexpected(mut p, "; or the end of the request", [.With])
 }
 
@@ -489,9 +553,36 @@ priv fn drop_reach(mut p: Parser) -> Option<Stop> {
     .None
 }
 
+/// `before 'b'` or `after 'b'`, after `add value 'c'`.
+@cold
+priv fn value_place(mut p: Parser) -> Option<Stop> {
+    let text = lower(p, peek(p))
+    if (text != "before" && text != "after") || look(p, 1).kind != .Text { return .None }
+    let span = joined(span_of(peek(p)), span_of(look(p, 1)))
+    .Some(stop(mut p, .NotSupported, span, "Hemolith can't put a new value between others yet. It always goes at the end, and sorts there too.", .None))
+}
+
+/// Something after the change in `alter type`.
+@cold
+priv fn after_type_change(mut p: Parser) -> Stop {
+    if value_place(mut p) is .Some(found) { return found }
+    if at_kind(p, .Comma) { return stop(mut p, .NotSupported, span_of(peek(p)), "Make one change to a type at a time. Write alter type again for the next one, with ; between them.", .None) }
+    unexpected(mut p, "; or the end of the request", [])
+}
+
+/// `alter column a rename to b`, from the `rename`. The `alter column a` has been read.
+@cold
+priv fn not_a_rename(mut p: Parser) -> Stop {
+    let field = shown(p, previous(p))
+    let start = p.tokens[p.at - std.num.min(p.at, 3)]
+    let span = joined(span_of(start), span_of(look(p, 1)))
+    stop(mut p, .Expected, span, "To rename a field, write rename column, its name, to and the new name.", .Some("rename column $field to"))
+}
+
 /// Something after a change in `alter table`.
 @cold
 priv fn after_change(mut p: Parser) -> Stop {
+    if value_place(mut p) is .Some(found) { return found }
     if drop_reach(mut p) is .Some(found) { return found }
     if zone_words(mut p) is .Some(found) { return found }
     unexpected(mut p, "a comma or ;", [])
@@ -515,15 +606,15 @@ priv fn bad_change(mut p: Parser) -> Stop {
 
 @cold
 priv fn bad_add(mut p: Parser) -> Stop {
-    if at_end(p) { return stopped_early(mut p, "Write column, unique, check, constraint, from or between next.") }
+    if at_end(p) { return stopped_early(mut p, "Write column, unique, check, constraint, from, between or named by next.") }
     if starts_if_exists(p) { return no_if_exists(mut p) }
-    if recognised(mut p, [.Column, .Unique, .Check, .Constraint, .Between]) is .Some(found) { return found }
+    if recognised(mut p, [.Column, .Unique, .Check, .Constraint, .Between, .Named]) is .Some(found) { return found }
     let token = peek(p)
     if is_plain_name(token) {
         let text = shown(p, token)
         return stop(mut p, .Expected, span_of(token), "To add a field, write column before its name.", .Some("column $text"))
     }
-    unexpected(mut p, "column, unique, check, constraint, from or between", [])
+    unexpected(mut p, "column, unique, check, constraint, from, between or named by", [])
 }
 
 @cold
@@ -553,5 +644,5 @@ priv fn bad_column_drop(mut p: Parser) -> Stop {
         return stop(mut p, .NotSupported, span, "To let a field be missing, write set optional.", .Some("set optional"))
     }
     if token.word == .On { return stop(mut p, .NotSupported, span_of(token), "Every reference has a delete rule. For the usual one, write set on delete restrict.", .None) }
-    unexpected(mut p, "default, optional or inverse", [.Default, .Optional, .Inverse])
+    unexpected(mut p, "default, optional, inverse or value", [.Default, .Optional, .Inverse, .Value])
 }

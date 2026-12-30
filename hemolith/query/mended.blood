@@ -95,7 +95,7 @@ priv fn zone_near(text: str, from: u64) -> Option<str> {
 
 @cold
 priv fn reads_as_timestamp(text: str) -> bool {
-    let p = Parser { source: "", tokens: [], at: 0, request: request_with_room(0), report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0, written: [] }
+    let p = Parser { source: "", structure_only: false, tokens: [], at: 0, request: request_with_room(0), report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0, written: [] }
     let read = try timestamp_literal(mut p, Span { start: 0, end: 0 }, text)
     read is .Ok(_)
 }

@@ -39,7 +39,12 @@ NAMES = ('a b c cost name origin weight Shipment Order x1 _y order group limit o
          'text desc asc data type sum exists now table json').split()
 FUNCTIONS = 'count sum min max avg'.split()
 # More keywords that aren't reserved, from the structure commands.
-MORE_NAMES = NAMES + 'column to optional inverse default index add drop alter rename restrict cascade with enum int decimal create'.split()
+MORE_NAMES = NAMES + ('column to optional inverse default index add drop alter rename restrict cascade with enum int decimal create '
+                      'named value').split()
+# A type can't have some of those names, because they mean something else after a field's name.
+TYPE_NAMES = [n for n in MORE_NAMES if n not in 'text date json enum int decimal optional default inverse on by set'.split()] + ['Status', 'txt']
+# What a value of an enum looks like in a request, and in the tree.
+TEXTS = [("'a'", "'a'"), ("'A'", "'A'"), ("''", "''"), ("'it''s'", r"'it\'s'"), ("'é ☃'", "'é ☃'")]
 
 
 # Hemolith's limit on levels, and on how many brackets, calls, nots and minus signs are around something.
@@ -92,6 +97,7 @@ CLAUSES = [
     ('create table T (a int, check (@))', '(table T ((a int)) ((check _ @)) _)'),
     ('alter table T add column a int default @', '(alter T (add (a int (default @))))'),
     ('alter table T add constraint c check (@)', '(alter T (rule (check c @)))'),
+    ('alter table T drop check (@), add named by a', '(alter T (unrule (check @)) (named a))'),
     ('alter table T alter column a set default @', '(alter T (default a @))'),
 ]
 
@@ -399,14 +405,36 @@ class Maker:
 
     def type(self):
         r = self.r
-        kind = r.choice('text boolean bytes json int float date time timestamp decimal decimal enum enum'.split())
+        kind = r.choice('text boolean bytes json int float date time timestamp decimal decimal enum enum named named named'.split())
         if kind == 'decimal':
             places = r.choice([0, 2, 9, 28])
             return [*k(kind), '(', str(places), ')'], f'(decimal {places})'
         if kind == 'enum':
-            many = r.sample([("'a'", "'a'"), ("'A'", "'A'"), ("''", "''"), ("'it''s'", r"'it\'s'"), ("'é ☃'", "'é ☃'")], r.choice([1, 2, 3]))
-            return [*k(kind), '(', *commas([x] for x, _ in many), ')'], f'(enum {" ".join(t for _, t in many)})'
+            return self.enum()
+        if kind == 'named':
+            name = r.choice(TYPE_NAMES)
+            return [name], f'(type {name})'
         return k(kind), kind
+
+    def enum(self):
+        many = self.r.sample(TEXTS, self.r.choice([1, 2, 3]))
+        return [*k('enum'), '(', *commas([x] for x, _ in many), ')'], f'(enum {" ".join(t for _, t in many)})'
+
+    def value_change(self):
+        (a, a_tree), (b, b_tree) = self.r.sample(TEXTS, 2)
+        verb = self.r.choice(['add', 'rename', 'drop'])
+        if verb == 'rename':
+            return [*k('rename value'), a, *k('to'), b], f'(renamevalue {a_tree} {b_tree})'
+        return [*k(verb + ' value'), a], f'({verb}value {a_tree})'
+
+    def indexed(self):
+        """Some fields of an index. asc is the same as leaving it out."""
+        out, trees = [], []
+        for name in self.r.sample(MORE_NAMES, self.r.choice([1, 1, 2, 3])):
+            way = self.r.choice(['', 'asc', 'desc'])
+            out.append([name, *k(way)])
+            trees.append(f'(desc {name})' if way == 'desc' else name)
+        return ['(', *commas(out), ')'], f'({" ".join(trees)})'
 
     def constraint(self):
         name = self.r.choice(['_', self.r.choice(MORE_NAMES)])
@@ -434,7 +462,7 @@ class Maker:
         r = self.r
         a, b = r.sample(MORE_NAMES, 2)
         column = [*k('alter column'), a]
-        how = r.randrange(17)
+        how = r.randrange(23)
         if how in (0, 1):
             tokens, tree = self.field(a)
             return [*k('add column'), *tokens], f'(add {tree})'
@@ -470,33 +498,61 @@ class Maker:
             return [*k('add'), *tokens], f'(rule {tree})'
         if how == 14:
             return [*k('drop constraint'), a], f'(unrule {a})'
-        tokens, tree = self.ends(MORE_NAMES)
-        return [*k('add' if how == 15 else 'drop'), *tokens], f'({"ends" if how == 15 else "unends"} {tree})'
+        if how in (15, 16):
+            tokens, tree = self.ends(MORE_NAMES)
+            return [*k('add' if how == 15 else 'drop'), *tokens], f'({"ends" if how == 15 else "unends"} {tree})'
+        if how in (17, 18):
+            tokens, tree = self.value_change()
+            return [*column, *tokens], f'(value {a} {tree})'
+        if how == 19:
+            some = r.sample(MORE_NAMES, r.choice([1, 2, 3]))
+            return [*k('drop unique'), '(', *commas([f] for f in some), ')'], f'(unrule (unique ({" ".join(some)})))'
+        if how == 20:
+            tokens, node = self.slot(OR, r.choice([1, 2]))
+            return [*k('drop check'), '(', *tokens, ')'], f'(unrule (check {node[1]}))'
+        return [*k('add named by' if how == 21 else 'drop named by'), a], f'({"named" if how == 21 else "unnamed"} {a})'
 
     def structure(self):
         r = self.r
-        kind, table = r.choice('create create create alter alter alter index drop drop'.split()), r.choice(MORE_NAMES)
+        kind = r.choice('create create create create alter alter alter alter index index type type drop drop drop'.split())
+        table = r.choice(MORE_NAMES)
         if kind == 'create':
             names = r.sample(MORE_NAMES, r.choice([1, 2, 3, 5]))
             fields = [self.field(n) for n in names]
             rules = [self.rule(names) for _ in range(r.choice([0, 0, 1, 2]))]
             ends = [self.ends(names)] if len(names) > 1 and r.random() < .3 else []
+            by = [([*k('named by'), n], f' (named {n})') for n in r.sample(names, 1) if r.random() < .3]
             # Lines can be mixed as long as fields stay in order, and rules do too.
-            order = [0] * len(fields) + [1] * len(rules) + [2] * len(ends)
+            order = [0] * len(fields) + [1] * len(rules) + [2] * len(ends) + [3] * len(by)
             r.shuffle(order)
-            left = [iter(fields), iter(rules), iter(ends)]
+            left = [iter(fields), iter(rules), iter(ends), iter(by)]
             lines = [next(left[i])[0] for i in order]
+            # The tree has the unique rules before the checks.
+            rules.sort(key=lambda rule: rule[1].startswith('(check'))
             return ([*k('create table'), table, '(', *commas(lines), ')'],
-                    f'(table {table} ({" ".join(t for _, t in fields)}) ({" ".join(t for _, t in rules)}) {ends[0][1] if ends else "_"})')
+                    f'(table {table} ({" ".join(t for _, t in fields)}) ({" ".join(t for _, t in rules)}) '
+                    f'{ends[0][1] if ends else "_"}{by[0][1] if by else ""})')
         if kind == 'alter':
             many = [self.change() for _ in range(r.choice([1, 1, 2, 3]))]
             return [*k('alter table'), table, *commas(t for t, _ in many)], f'(alter {table} {" ".join(t for _, t in many)})'
         if kind == 'index':
-            name, some = r.choice(['_', r.choice(MORE_NAMES)]), r.sample(MORE_NAMES, r.choice([1, 2]))
-            return ([*k('create index'), *([] if name == '_' else [name]), *k('on'), table, '(', *commas([f] for f in some), ')'],
-                    f'(index {name} {table} ({" ".join(some)}))')
+            name, (tokens, tree) = r.choice(['_', r.choice(MORE_NAMES)]), self.indexed()
+            if r.random() < .3:
+                return [*k('drop index on'), table, *tokens], f'(dropindex (on {table} {tree}))'
+            return [*k('create index'), *([] if name == '_' else [name]), *k('on'), table, *tokens], f'(index {name} {table} {tree})'
+        if kind == 'type':
+            how, name = r.choice(['create', 'create', 'value', 'value', 'rename']), r.choice(TYPE_NAMES)
+            if how == 'create':
+                tokens, tree = self.enum()
+                return [*k('create type'), name, *k('as'), *tokens], tree.replace('(enum', f'(createtype {name}', 1)
+            # Only a new name has to be one a type can have.
+            if how == 'rename':
+                return [*k('alter type'), table, *k('rename to'), name], f'(altertype {table} (rename {name}))'
+            tokens, tree = self.value_change()
+            return [*k('alter type'), table, *tokens], f'(altertype {table} {tree})'
         if r.random() < .5:
-            return [*k('drop index'), table], f'(dropindex {table})'
+            what = r.choice(['index', 'type'])
+            return [*k('drop ' + what), table], f'(drop{what} {table})'
         data = r.random() < .5
         return [*k('drop table'), table, *k('with data' if data else '')], f'(droptable {table} {"data" if data else "_"})'
 
