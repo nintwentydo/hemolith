@@ -24,7 +24,7 @@ test "one row's entries, byte for byte" {
     let index = MemoryIndex.new()
     index.apply(index_changes(258, .None, .Some(count_words("Cat, cat é"))))?
     let version: [u8] = std.text.unicode_version()
-    let settings: Vec<u8> = [1, 1]
+    let settings: Vec<u8> = [1, 2]
     settings.append_copy(version.to_vec())
     assert index.entries() == [
         Entry { key: [0], value: move settings },

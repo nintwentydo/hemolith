@@ -38,6 +38,10 @@ AWKWARD = [
     "かがはばぱウヴカガヽゞーｶﾊｳ々〆〇〡㋐㌀ㇰ",
     "東京都台灣湾北\u3400\u4dbf\u9fff\uf900\ufa0e\U00020000\U0002f800",
     "กขฉันภาษาລາວខ្មែរမြန်မာ",
+    "\ua9b2\ua98f\ua9b1\ua9ba\ua9c0\ua9b3\u1b13\u1b33\u1b35\u1b44\u1bc2\u1bc7\u1bf2\uaa00\uaa1d\uaa29\uaa43",  # Javanese, Balinese, Batak, Cham
+    "\ua188\ua320\ua259\ua015\u3105\u311a\u31a0\u02ca\U00017000\U00018d00\U00016fe0\U0001b170\U00031350",  # Yi, Bopomofo, Tangut, Nushu
+    "\U00011013\U00011038\U00011046\U00011315\U0001133c\U0001133e\U00011347\U00011357\U00011700\U0001171d\U00011900\U00011930\U00011ee0\U00011f04\U00011f34",
+    "\u1b83\u1bab\u1c00\u0f40\u0f72\ua840\U00018b00\U00011480\U00011680",  # spaced ones with neighbouring numbers
     "ßẞæÆœøØłŁđĐðþħŧıİĳĲǆǅŉǰſﬀﬁﬂﬃﬄﬅﬆ",
     "ΣσςΐΰὈᾈῼΌКйЙёЁїъ",
     "àÁéëñöÜçşģÅ\u212b\u212a\u2126ǭặ",

@@ -105,6 +105,52 @@ test "joined parts and unspaced letters give the words the rules say" {
     for (text, expected) in cases { assert std.text.join(words(text), " ") == expected }
 }
 
+test "part of a run is found in scripts written without spaces" {
+    let runs = [
+        ("Javanese", "\u{a98f}\u{a9a4}\u{a995}"),
+        ("Yi", "\u{a188}\u{a320}\u{a259}"),
+        ("Han past U+323AF", "\u{323b0}\u{323b1}\u{323b2}"),
+        ("Balinese", "\u{1b13}\u{1b26}\u{1b2d}"),
+        ("Batak", "\u{1bc2}\u{1bc7}\u{1bd1}"),
+        ("Bopomofo", "\u{3105}\u{311a}\u{3128}"),
+        ("more Bopomofo", "\u{31a0}\u{31a1}\u{31a2}"),
+        ("Cham", "\u{aa00}\u{aa01}\u{aa02}"),
+        ("Brahmi", "\u{11013}\u{11014}\u{11015}"),
+        ("Grantha", "\u{11315}\u{11316}\u{11317}"),
+        ("Ahom", "\u{11700}\u{11701}\u{11702}"),
+        ("Dives Akuru", "\u{11900}\u{11901}\u{11902}"),
+        ("Makasar", "\u{11ee0}\u{11ee1}\u{11ee2}"),
+        ("Kawi", "\u{11f04}\u{11f05}\u{11f06}"),
+        ("Tangut", "\u{17000}\u{17001}\u{17002}"),
+        ("Nushu", "\u{1b170}\u{1b171}\u{1b172}"),
+        // Python's tables are too old to check these.
+        ("Tulu-Tigalari", "\u{11392}\u{11393}\u{11394}"),
+        ("more Burmese numbers", "\u{116d0}\u{116d1}\u{116d2}"),
+        ("Gurung Khema", "\u{16100}\u{16101}\u{16102}"),
+        ("Jurchen", "\u{18e00}\u{18e01}\u{18e02}"),
+        ("Seal", "\u{3d000}\u{3d001}\u{3d002}"),
+    ]
+    let wrong: Vec<str> = []
+    for (name, run) in runs {
+        let letters: Vec<str> = []
+        for c in run.chars() {
+            letters.push("")
+            letters[letters.len() - 1].push_char(c)
+        }
+        let pairs = ["${letters[0]}${letters[1]}", "${letters[1]}${letters[2]}"]
+        let all = letters.clone()
+        for p in pairs { all.push(p.clone()) }
+        if words(run) != all || !finds(letters[1], run)? || !finds(pairs[1], run)? { wrong.push(name.clone()) }
+    }
+    assert wrong == []
+    // These have spaces, though their numbers are close to the ones above: Sundanese, Lepcha, Tibetan,
+    // Phags-pa, Khitan small script, Tirhuta and Takri.
+    for run in [
+        "\u{1b8a}\u{1b8b}\u{1b8c}", "\u{1c00}\u{1c01}\u{1c02}", "\u{f40}\u{f41}\u{f42}", "\u{a840}\u{a841}\u{a842}",
+        "\u{18b00}\u{18b01}\u{18b02}", "\u{1148f}\u{11490}\u{11491}", "\u{11680}\u{11681}\u{11682}",
+    ] { assert words(run) == [run.clone()] }
+}
+
 test "invisible characters change nothing, wherever they are" {
     for text in ["SKU-1042", "東京都", "a.b.c", "cafe\u{301}", "कि", "か\u{3099}"] {
         let expected = words(text)

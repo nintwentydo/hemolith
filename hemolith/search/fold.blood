@@ -23,7 +23,7 @@ priv fn is_mark(c: std.text.Char) -> bool { std.text.mark_kind(c) is .Some(_) }
 
 /// Scripts written without spaces between words. Each letter and each neighbouring pair is a word.
 priv fn is_unspaced(c: u32) -> bool {
-    if c < 0xE00 || c > 0x323AF { return false }
+    if c < 0xE00 || c > 0x3FFFF { return false }
     // The common ones first: Han, kana and Hangul.
     if c >= 0x3400 && c <= 0x9FFF { return c <= 0x4DBF || c >= 0x4E00 }
     if c >= 0xAC00 && c <= 0xD7FF { return true }
@@ -31,25 +31,37 @@ priv fn is_unspaced(c: u32) -> bool {
     false
 }
 
-priv const UNSPACED: [(u32, u32); 19] = [
-    (0x3038, 0x30FF), // Han numbers and kana
+/// A script is here if Unicode's line-breaking rules let a line end between its letters.
+priv const UNSPACED: [(u32, u32); 30] = [
+    (0x3038, 0x318F), // Han numbers, kana, Bopomofo and Hangul letter parts
     (0xE00, 0xEFF), // Thai and Lao
     (0x1000, 0x109F), // Burmese
-    (0x1100, 0x11FF), // Hangul letter parts
+    (0x1100, 0x11FF), // more Hangul letter parts
     (0x1780, 0x17FF), // Khmer
     (0x1950, 0x19DF), // Tai Le and New Tai Lue
     (0x1A20, 0x1AAF), // Tai Tham
+    (0x1B00, 0x1B7F), // Balinese
+    (0x1BC0, 0x1BFF), // Batak
     (0x3005, 0x3007), // Han repeat mark and zero
     (0x3021, 0x3029), // Hangzhou numbers
     (0x3031, 0x3035), // kana repeat marks
-    (0x3130, 0x318F), // Hangul letter parts, for old systems
+    (0x31A0, 0x31BF), // more Bopomofo
     (0x31F0, 0x31FF), // small kana
-    (0xA960, 0xA97F), // more Hangul letter parts
-    (0xA9E0, 0xA9FF), // more Burmese
-    (0xAA60, 0xAADF), // more Burmese, and Tai Viet
+    (0xA000, 0xA4CF), // Yi
+    (0xA960, 0xA9FF), // more Hangul letter parts, Javanese, and more Burmese
+    (0xAA00, 0xAADF), // Cham, more Burmese, and Tai Viet
     (0xF900, 0xFAFF), // Han, for old systems
-    (0x1AFF0, 0x1B16F), // more kana
-    (0x20000, 0x323AF), // rare Han
+    (0x11000, 0x1107F), // Brahmi
+    (0x11300, 0x113FF), // Grantha and Tulu-Tigalari
+    (0x116D0, 0x116FF), // more Burmese numbers
+    (0x11700, 0x1174F), // Ahom
+    (0x11900, 0x1195F), // Dives Akuru
+    (0x11EE0, 0x11F5F), // Makasar and Kawi
+    (0x16100, 0x1613F), // Gurung Khema
+    (0x16FE0, 0x18AFF), // Tangut, and marks used with Han
+    (0x18D00, 0x191FF), // more Tangut, and Jurchen
+    (0x1AFF0, 0x1B2FF), // more kana, and Nushu
+    (0x20000, 0x3FFFF), // rare Han, and Seal
     (0xAC00, 0xD7FF), // Hangul
 ]
 

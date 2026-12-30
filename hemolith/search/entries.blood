@@ -20,7 +20,7 @@ namespace hemolith.search
 /// Goes up when the table above changes.
 priv const LAYOUT: u8 = 1
 /// Goes up when [[words]] would split any text differently.
-priv const RULES: u8 = 1
+priv const RULES: u8 = 2
 
 /// The longest key an index can have, in bytes: a word of 200 bytes and a row.
 pub const LONGEST_KEY: u64 = 1 + LONGEST + 1 + 8

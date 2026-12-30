@@ -210,7 +210,7 @@ def settings_of(program):
     """The first entry says how the index was made. Python can't know Blood's Unicode version."""
     line = subprocess.run([program, "answer"], input=whole(7), stdout=subprocess.PIPE, check=True).stdout.decode()
     key, value = (bytes.fromhex(x) for x in line.split())
-    assert key == b"\0" and value[:2] == b"\1\1" and value[2:].decode().count(".") == 2, line
+    assert key == b"\0" and value[:2] == b"\1\2" and value[2:].decode().count(".") == 2, line
     return key, value
 
 
