@@ -3,10 +3,11 @@
     python3 cases.py write                     rewrite the committed files
     python3 cases.py run --count 20000 --seed 7   check a bigger, fresh set and leave no files behind
 
-There are four files, and nothing in them comes from Hemolith:
+There are five files, and nothing in them comes from Hemolith:
 
 reads.txt     A query and the tree grammar.py reads from it, or ! if it refuses. See README.md.
 structure.txt A create, alter or drop and the tree it was made from. grammar.py has none of these.
+deep.txt      A request with an expression at a depth limit or just over, its tree or !, and its depth.
 values.txt    An expression and what SQLite makes of it for five rows, nulls included.
 literals.txt  A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it.
 """
@@ -30,6 +31,8 @@ sys.path.insert(0, str(HERE))
 from neutral import neutral  # noqa: E402
 
 ROOT = HERE.parents[2]
+# grammar.py takes several calls of its own for each level.
+sys.setrecursionlimit(10_000)
 OR, AND, NOT, COMPARE, ADD, MULTIPLY, NEGATE, WHOLE = range(1, 9)
 # Many of these are keywords somewhere else in the language. None is reserved, so all are names.
 NAMES = ('a b c cost name origin weight Shipment Order x1 _y order group limit offset count date end first one set list on by '
@@ -37,6 +40,60 @@ NAMES = ('a b c cost name origin weight Shipment Order x1 _y order group limit o
 FUNCTIONS = 'count sum min max avg'.split()
 # More keywords that aren't reserved, from the structure commands.
 MORE_NAMES = NAMES + 'column to optional inverse default index add drop alter rename restrict cascade with enum int decimal create'.split()
+
+
+# Hemolith's limit on levels, and on how many brackets, calls, nots and minus signs are around something.
+MOST = 128
+
+
+def places():
+    """Every place in an expression that can hold another one, marked @. With each comes the tree, how
+    tightly the inside has to hold, how tightly the whole holds, and how many brackets it adds."""
+    out = [('not @', '(not @)', NOT, NOT, 1), ('- @', '(- @)', NEGATE, NEGATE, 1),
+           ('@ is null', '(null @)', ADD, COMPARE, 0), ('@ is not null', '(notnull @)', ADD, COMPARE, 0)]
+    for signs, level in (('+ -', ADD), ('* /', MULTIPLY)):
+        for s in signs.split():
+            out += [(f'@ {s} a', f'({s} @ a)', level, level, 0), (f'a {s} @', f'({s} a @)', level + 1, level, 0)]
+    for s in '= != < <= > >='.split():
+        out += [(f'@ {s} a', f'({s} @ a)', ADD, COMPARE, 0), (f'a {s} @', f'({s} a @)', ADD, COMPARE, 0)]
+    for s, level in (('and', AND), ('or', OR)):
+        out += [(f'{x} {s} {y}', f'({s} {x} {y})', level + 1, level, 0) for x, y in ('@a', 'a@')]
+        out.append((f'a {s} @ {s} b', f'({s} a @ b)', level + 1, level, 0))
+    calls = [('exists(t where @)', '(exists (from t _ @))'), ('one(t where @)', '(one (from t _ @))'),
+             ('one(t where @).z', '(get (one (from t _ @)) z)'), ('count(* from t where @)', '(count * (from t _ @))'),
+             ('count(* from t order by @)', '(count * (from t _ _ ((@ asc)) _ _))'), ('count(t where @)', '(count * (from t _ @))'),
+             ('count(distinct t where @)', '(count distinct * (from t _ @))'), ('sum(a from t where @)', '(sum a (from t _ @))'),
+             ('min(a from t order by b, @ desc)', '(min a (from t _ _ ((b asc) (@ desc)) _ _))'),
+             ('max(distinct a from t as s where @ limit 1)', '(max distinct a (from t s @ () 1 _))'),
+             ('list(@ from t)', '(list (@) (from t _ _))'), ('list(a, @, b from t)', '(list (a @ b) (from t _ _))'),
+             ('list(a from t where @ order by b)', '(list (a) (from t _ @ ((b asc)) _ _))'),
+             ('list(distinct a from t order by @, b)', '(list distinct (a) (from t _ _ ((@ asc) (b asc)) _ _))')]
+    for fn in FUNCTIONS:
+        calls += [(f'{fn}(@)', f'({fn} @)'), (f'{fn}(all @)', f'({fn} all @)'), (f'{fn}(@ from t where a)', f'({fn} @ (from t _ a))')]
+    return out + [(text, tree, OR, WHOLE, 1) for text, tree in calls]
+
+
+PLACES = places()
+# Every place outside an expression that can hold one.
+CLAUSES = [
+    ('select @ from T', '(select ((@ _)) T _ _ () _)'),
+    ('select b, @ from T', '(select ((b b) (@ _)) T _ _ () _)'),
+    ('select b from T where @', '(select ((b b)) T _ @ () _)'),
+    ('select b from T group by b, @', '(select ((b b)) T _ _ (b @) _)'),
+    ('select b from T having @', '(select ((b b)) T _ _ () @)'),
+    ('select b from T order by @ desc, b', '(select ((b b)) T _ _ () _ ((@ desc) (b asc)) _ _)'),
+    ('insert into T set a = @, b = 1', '(insert T ((a @) (b 1)))'),
+    ('update T set b = 1, a = @ where b', '(update T ((b 1) (a @)) b)'),
+    ('update one T set a = 1 where @', '(update one T ((a 1)) @)'),
+    ('delete from T where @', '(delete T @)'),
+    ('delete from T where b; delete one from T where @', '(delete T b) (delete one T @)'),
+    ('create table T (a int default @)', '(table T ((a int (default @))) () _)'),
+    ('create table T (a int check (@))', '(table T ((a int (check _ @))) () _)'),
+    ('create table T (a int, check (@))', '(table T ((a int)) ((check _ @)) _)'),
+    ('alter table T add column a int default @', '(alter T (add (a int (default @))))'),
+    ('alter table T add constraint c check (@)', '(alter T (rule (check c @)))'),
+    ('alter table T alter column a set default @', '(alter T (default a @))'),
+]
 
 
 class Keyword(str):
@@ -443,6 +500,25 @@ class Maker:
         data = r.random() < .5
         return [*k('drop table'), table, *k('with data' if data else '')], f'(droptable {table} {"data" if data else "_"})'
 
+    def deep(self, most, brackets):
+        """An expression with `most` levels, or that many brackets, calls, nots and minus signs around
+        something. Gives its text, its tree, its levels and those brackets. It's made from the inside out."""
+        r = self.r
+        text, tree, around = r.choice([('a', 'a', 0), ('$p', '$p', 0), ("'x'", "'x'", 0), ('count(*)', '(count *)', 1)])
+        levels, holds = 1, WHOLE
+        while max(levels, around) < most:
+            form, shape, least, level, more = r.choice(PLACES)
+            for _ in range((holds < least) + (brackets and r.random() < .4)):
+                text, around = f'({text})', around + 1
+            word = form.split()[1] if form.startswith('@ ') else ''
+            if word in ('and', 'or') and tree.startswith(f'({word} '):
+                # A run at the front joins this one, so there's no new level.
+                tree = f'{tree[:-1]} a)'
+            else:
+                tree, levels = shape.replace('@', tree), levels + 1
+            text, holds, around = form.replace('@', text), level, around + more
+        return text, tree, levels, around
+
     def request(self):
         many = [self.select(self.r.choice([1, 1, 2, 3])) if self.r.random() < .7 else self.write(self.r.choice([1, 2]))
                 for _ in range(self.r.choice([1, 1, 1, 1, 2]))]
@@ -523,6 +599,21 @@ def structures(seed, count):
     for _ in range(count):
         many = [maker.structure() for _ in range(maker.r.choice([1, 1, 1, 2]))]
         lines.append(f'{escape(maker.spell(commas((t for t, _ in many), ";")))}\t{" ".join(t for _, t in many)}')
+    return lines
+
+
+def deeps(seed, count):
+    """Lines of request, tree or ! if it's over a limit, and how many levels its deepest expression has."""
+    maker = Maker(seed)
+    lines = []
+    for i in range(count):
+        clause, shape = CLAUSES[i % len(CLAUSES)]
+        over = (i + i // len(CLAUSES)) % 2
+        text, tree, levels, around = maker.deep(MOST + over, brackets=i % 3 == 0)
+        query, tree = clause.replace('@', text), shape.replace('@', tree)
+        if ' table ' not in clause and neutral(query) != tree:
+            raise SystemExit(f'The rules and grammar.py disagree about\n{query}\n{tree}\n{neutral(query)}')
+        lines.append(f'{query}\t{tree if max(levels, around) <= MOST else "!"}\t{levels}')
     return lines
 
 
@@ -708,7 +799,7 @@ def one_uuid(r):
 def save(folder, seed, count, room=None):
     """Writes the files. Without a limit on room, the work is split between processes."""
     if room:
-        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5),
+        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5), 'deep.txt': deeps(seed, 2 * len(CLAUSES)),
                  'values.txt': values(seed, count // 2), 'literals.txt': literals(seed, count)}
     else:
         pieces = 8
@@ -717,6 +808,7 @@ def save(folder, seed, count, room=None):
             many = {
                 'reads.txt': [pool.submit(reads, f'{seed}/{i}', each, corpus=i == 0) for i in range(pieces)],
                 'structure.txt': [pool.submit(structures, f'{seed}/{i}', each) for i in range(pieces)],
+                'deep.txt': [pool.submit(deeps, f'{seed}/{i}', each // 20) for i in range(pieces)],
                 'values.txt': [pool.submit(values, f'{seed}/{i}', each // 2) for i in range(pieces)],
                 'literals.txt': [pool.submit(literals, f'{seed}/{i}', each) for i in range(pieces)],
             }

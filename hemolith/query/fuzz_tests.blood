@@ -9,7 +9,7 @@ namespace hemolith.query
 priv fn probe(source: [u8]) -> bool {
     match try hemolith.query.parse(source) {
         .Ok(request) => {
-            if !round_trips(request) {
+            if !holds_up(request) {
                 let _ = dbg(source.to_str() ?? "not text")
                 let _ = dbg(print(request))
                 assert false
@@ -154,9 +154,11 @@ test "fuzz: damaged requests" (seed: u64) {
         for line in written_lines("trees.txt")? {
             if line[0].starts_with("!") { good.push(line[0][1..].clone()) } else { good.push("select ${line[0]} from T") }
         }
+        let deep = case_lines("deep.txt")?
         let accepted: u64 = 0
-        for _ in 0..15_000 {
-            let text: view str = good[rng.below(good.len())]
+        for round in 0..15_000 {
+            // Now and then it's one that's right at the depth limit, or just over.
+            let text: view str = if round % 20 == 0 { deep[rng.below(deep.len())][0] } else { good[rng.below(good.len())] }
             let other: view str = good[rng.below(good.len())]
             let source = damaged(mut rng, text, other)
             if probe(source) { accepted += 1 }

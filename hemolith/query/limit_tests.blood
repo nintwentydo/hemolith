@@ -11,7 +11,7 @@ priv fn times(text: str, count: u64) -> str {
 /// The code of what's wrong with a request, or `ok` if it reads and round-trips.
 priv fn verdict(text: str) -> str {
     match try hemolith.query.parse(text) {
-        .Ok(request) => if round_trips(request) { "ok" } else { "doesn't round trip" },
+        .Ok(request) => if holds_up(request) { "ok" } else { "doesn't hold up" },
         .Err(e) => e.code.name(),
     }
 }
@@ -86,6 +86,10 @@ test "limits: numbers" {
     // Zeros at the front don't count as digits, but the places still count.
     assert column("0.${times("0", MAX_DECIMAL_PLACES - 1)}1") == "ok"
     assert column("0.${times("0", MAX_DECIMAL_PLACES)}1") == "number_out_of_range"
+    // The same goes when there's nothing but zeros.
+    assert column("0.${times("0", MAX_DECIMAL_PLACES)}") == "ok"
+    assert column("0.${times("0", MAX_DECIMAL_PLACES + 1)}") == "number_out_of_range"
+    assert column("-0.${times("0", MAX_DECIMAL_PLACES + 1)}") == "number_out_of_range"
     assert column("${times("1", MAX_FLOAT_BYTES - 2)}e1") == "ok"
     assert column("${times("1", MAX_FLOAT_BYTES - 1)}e1") == "bad_number"
     assert verdict("create table T (a decimal($MAX_DECIMAL_PLACES))") == "ok"

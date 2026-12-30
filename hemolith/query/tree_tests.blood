@@ -91,3 +91,35 @@ test "tree: printing" {
     let table = "create table T (check (a > 0), a int check (a < 9) optional default 1 constraint u unique, from a to b, b references X | Y on delete cascade inverse ts)"
     assert print(read(table)) == "create table T (\n  a int optional constraint u unique default 1 check (a < 9),\n  b references X | Y inverse ts on delete cascade,\n  check (a > 0),\n  from a to b\n)"
 }
+
+test "tree: printing one statement or one expression" {
+    let r = read("SELECT a+1, (b or c) and d FROM T; DELETE FROM U where not (x); drop table V with data")
+    assert print_statement(r, r.statements[0]) == "select a + 1, (b or c) and d from T"
+    assert print_statement(r, r.statements[1]) == "delete from U where not x"
+    assert print_statement(r, r.statements[2]) == "drop table V with data"
+    let .Select(select) = r.statements[0] else { return }
+    assert print_expr(r, select.columns[0].value) == "a + 1"
+    assert print_expr(r, select.columns[1].value) == "(b or c) and d"
+    // A part has no brackets of its own.
+    let .And(parts) = r.expr(select.columns[1].value) else { return }
+    assert print_expr(r, r.list(parts)[0]) == "b or c"
+    assert print_expr(r, r.list(parts)[1]) == "d"
+}
+
+test "tree: a decimal's text and places" {
+    let cases: [(str, u64); 6] = [("1.5", 1), ("1.50", 2), ("-0.001", 3), ("0.0", 1), ("123456789.0", 1), ("0.${times("0", 28)}", 28)]
+    for i in 0..cases.len() {
+        let (text, places) = cases[i]
+        let r = read("select $text from T")
+        let .Literal(.Decimal(d)) = r.expr(first_column(r)) else {
+            assert false
+            return
+        }
+        assert d.places() == places
+        // A zero has no sign.
+        assert d.text() == text
+    }
+    let r = read("select -0.00 from T")
+    let .Literal(.Decimal(zero)) = r.expr(first_column(r)) else { return }
+    assert zero.text() == "0.00" && zero.places() == 2
+}

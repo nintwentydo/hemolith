@@ -80,7 +80,7 @@ priv fn read_as_names(request: str, want: str) -> str {
     match try hemolith.query.parse(request) {
         .Ok(found) => {
             if neutral(found) != want { return "\nAnother meaning: $request" }
-            if !round_trips(found) { return "\nDoesn't round trip: $request" }
+            if !holds_up(found) { return "\nDoesn't hold up: $request" }
             ""
         },
         // An index can't have this one name.

@@ -37,14 +37,55 @@ priv fn unescape(text: str) -> str {
     out.to_str() ?? "not text"
 }
 
-/// Whether printing a request and reading that back gives the same request. Printing can take a very
-/// long one over the limit, so this doesn't check the length.
-priv fn round_trips(request: Request) -> bool {
+/// Whether an accepted request is what the docs promise: no deeper than the limit, and the same after
+/// printing it and reading that back. Printing can take a very long one over the limit on length, so
+/// this doesn't check that.
+priv fn holds_up(request: Request) -> bool {
+    if real_depth(request) > MAX_DEPTH { return false }
     let report = Report { problem: .None }
     match try parse_text(print(request), mut report) {
         .Ok(back) => back == request,
         .Err(_) => false,
     }
+}
+
+/// How many levels a request's deepest expression has, worked out from the tree alone.
+priv fn real_depth(r: Request) -> u64 {
+    let depths: Vec<u64> = Vec.with_capacity(r.exprs.len())
+    let most: u64 = 0
+    // An expression's parts always come before it. If they didn't, this would trap.
+    for i in 0..r.exprs.len() {
+        let depth = 1 + match r.exprs[i] {
+            .Literal(_) | .Parameter(_) | .Field(_) | .Now | .CountAll => 0,
+            .Negate(value) | .Not(value) => depths[value.at.to_u64()],
+            .IsNull { value, .. } => depths[value.at.to_u64()],
+            .Math { left, right, .. } => std.num.max(depths[left.at.to_u64()], depths[right.at.to_u64()]),
+            .Compare { left, right, .. } => std.num.max(depths[left.at.to_u64()], depths[right.at.to_u64()]),
+            .And(parts) | .Or(parts) => deepest_of(depths, r.list(parts)),
+            .Exists(rows) => rows_depth(depths, rows),
+            .One { rows, .. } => rows_depth(depths, rows),
+            .CountRows { from, .. } => sorted_depth(r, depths, from),
+            .Total { value, from, .. } => std.num.max(depths[value.at.to_u64()], if from is .Some(rows) { sorted_depth(r, depths, rows) } else { 0 }),
+            .List { values, from, .. } => std.num.max(deepest_of(depths, r.list(values)), sorted_depth(r, depths, from)),
+        }
+        depths.push(depth)
+        most = std.num.max(most, depth)
+    }
+    most
+}
+
+priv fn deepest_of(depths: Vec<u64>, parts: [ExprId]) -> u64 {
+    let most: u64 = 0
+    for part in parts { most = std.num.max(most, depths[part.at.to_u64()]) }
+    most
+}
+
+priv fn rows_depth(depths: Vec<u64>, rows: Rows) -> u64 { if rows.filter is .Some(filter) { depths[filter.at.to_u64()] } else { 0 } }
+
+priv fn sorted_depth(r: Request, depths: Vec<u64>, from: SortedRows) -> u64 {
+    let most = rows_depth(depths, from.rows)
+    for key in r.order(from.order) { most = std.num.max(most, depths[key.value.at.to_u64()]) }
+    most
 }
 
 /// Why Hemolith refuses some queries that the trial's grammar reads. Any other reason is a mistake.
@@ -100,7 +141,7 @@ test "compare: the trial's grammar" {
             match try hemolith.query.parse(query) {
                 .Ok(request) => {
                     let got = neutral(request)
-                    if !round_trips(request) { wrong.push("\nDoesn't round trip: $query") }
+                    if !holds_up(request) { wrong.push("\nDoesn't hold up: $query") }
                     if want == "!" {
                         if only_hemolith(got) is .Some(reason) {
                             add_one(mut reasons, reason)
@@ -149,7 +190,7 @@ test "compare: structure commands" {
                 .Ok(request) => {
                     let got = neutral(request)
                     if got == line[1] { same += 1 } else { wrong.push("\nDifferent trees for: $command\n  want ${line[1]}\n  got  $got") }
-                    if !round_trips(request) { wrong.push("\nDoesn't round trip: $command") }
+                    if !holds_up(request) { wrong.push("\nDoesn't hold up: $command") }
                 },
                 .Err(e) => wrong.push("\nRefused a good command: $command\n  $e"),
             }
@@ -158,6 +199,35 @@ test "compare: structure commands" {
         let _ = dbg(wrong.clone())
         assert wrong.is_empty()
         assert same > 500
+    }
+}
+
+test "compare: as deep as it goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let full: u64 = 0
+        let too_deep: u64 = 0
+        let too_nested: u64 = 0
+        let wrong: str = ""
+        for line in case_lines("deep.txt")? {
+            let levels = std.num.parse_u64(line[2]) catch { std.Malformed { .. } | std.Overflow => 0 }
+            match try hemolith.query.parse(line[0]) {
+                .Ok(request) => {
+                    let got = neutral(request)
+                    if got != line[1] { wrong.push("\nDifferent trees for: ${line[0]}\n  want ${line[1]}\n  got  $got") }
+                    if real_depth(request) != levels { wrong.push("\nMade with $levels levels, and has ${real_depth(request)}: ${line[0]}") }
+                    if !holds_up(request) { wrong.push("\nDoesn't hold up: ${line[0]}") }
+                    if levels == MAX_DEPTH { full += 1 }
+                },
+                .Err(e) => {
+                    if line[1] != "!" || e.code != .TooDeep { wrong.push("\nRefused with $levels levels: ${line[0]}\n  $e") }
+                    if levels > MAX_DEPTH { too_deep += 1 } else { too_nested += 1 }
+                },
+            }
+        }
+        let _ = dbg("at the limit: $full, too deep: $too_deep, too many brackets: $too_nested")
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        assert full >= 10 && too_deep >= 10 && too_nested >= 1
     }
 }
 
@@ -261,7 +331,7 @@ test "compare: SQLite's values" {
             }
             if got != line[1] { let _ = dbg("$query\nwant ${line[1]}\ngot  $got") }
             assert got == line[1]
-            assert round_trips(request)
+            assert holds_up(request)
             count += 1
         }
         assert count >= 1000
@@ -301,7 +371,7 @@ test "compare: Python's literals" {
                 if request.statements[0] is .Select(select) {
                     if request.expr(select.columns[0].value) is .Literal(literal) { got = plain(literal) }
                 }
-                assert round_trips(request)
+                assert holds_up(request)
             }
             if got != want { let _ = dbg("$written\nwant $want\ngot  $got") }
             assert got == want

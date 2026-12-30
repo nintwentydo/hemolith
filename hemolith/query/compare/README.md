@@ -18,9 +18,10 @@ That takes a few seconds and leaves nothing behind. To remake the committed file
 | `corpus.txt` | The queries people and models wrote in that trial, one on each line. |
 | `reads.txt` | A query on each line, with the tree it should give, or `!` if it should be refused. |
 | `structure.txt` | A `create`, `alter` or `drop`, and the tree it was made from. `grammar.py` has none of these, so they come from the rules alone. |
+| `deep.txt` | A request with an expression that's as deep as Hemolith allows, or just over. It has the tree or `!`, and how many levels the expression has. The deep part goes through every place that can hold an expression. |
 | `values.txt` | An expression, and what SQLite makes of it for five rows. Some values are missing. |
 | `literals.txt` | A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it. |
-| `cases.py` | Makes the four files above. |
+| `cases.py` | Makes the five files above. |
 | `neutral.py` | Writes `grammar.py`'s tree in the same plain form as `neutral_tests.blood`. |
 
 `reads.txt` has three kinds of line:

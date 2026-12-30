@@ -41,7 +41,7 @@ test "limits: the deepest request fits in a small stack" {
             let read: u64 = 0
             for text in texts {
                 if (try hemolith.query.parse(text)) is .Ok(request) {
-                    if round_trips(request) && request.heading_length() > 0 { read += 1 }
+                    if holds_up(request) && request.heading_length() > 0 { read += 1 }
                 }
             }
             read
