@@ -421,6 +421,7 @@ class Runner:
 
     def on_tidy(self):
         self.tell("Tidy")
+        self.check_files()
         self.counts["tidied"] += 1
         self.look_around(False)
 
@@ -501,6 +502,11 @@ class Runner:
         if problems:
             raise Wrong(f"the full check found {short(problems)}")
         self.tell("End")
+
+    def check_files(self):
+        """The check of the files themselves. It tidies first, so it only runs now and then."""
+        if self.layer["files"] and (problems := self.tell("Check")["all"]):
+            raise Wrong(f"the check of the files found {short(problems)}")
 
     def look(self, when):
         rng, truth, shape = random.Random(f"{self.seed} {len(self.events)}"), self.truth, self.truth.shape

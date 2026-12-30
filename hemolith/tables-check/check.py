@@ -28,6 +28,7 @@ from pathlib import Path
 
 from histories import Histories
 from language import Language
+from overlaps import SCRIPTS, Script
 from runner import INSIDE, Runner, Wrong
 from stories import STORIES
 from talk import Crashed, Program
@@ -53,10 +54,18 @@ def attempt(options, seed, events=None, requests=0, shrinking=False):
     program = Program(options.program, options.layer, zlib.crc32(str(seed).encode()), patience=options.patience)
     runner = None
     try:
+        if seed in SCRIPTS:
+            script = Script(program, folder + "/db", seed)
+            SCRIPTS[seed](script)
+            script.start()
+            if problems := script.ask("Check")["all"]:
+                raise Wrong(f"the full check found {problems}")
+            return Counter({"scripts about requests that overlap": 1}), [], None
         runner = Runner(program, folder + "/db", LAYERS[options.layer] | dict.fromkeys(also, True) | {"shrinking": shrinking}, seed,
                         Language())
         if events is None:
             Histories(random.Random(seed), runner).run(requests)
+            runner.check_files()
         else:
             for event in events:
                 built = not any(name.startswith("not built yet") for name in runner.counts)
@@ -103,7 +112,7 @@ def shrink(options, seed, events, problem):
 
 
 def one(job):
-    """A random history if the job is a number, or a story if it's a name."""
+    """A random history if the job is a number, or a story or a script if it's a name."""
     options, seed = job
     events = STORIES[seed][2]() if seed in STORIES else None
     counts, events, problem = attempt(options, seed, events, options.requests)
@@ -111,7 +120,7 @@ def one(job):
         never = [name for name in STORIES[seed][0] if not counts[name]]
         if never:
             return seed, counts, events, f"the story was fine, and {' and '.join(never)} never came up in it"
-    if problem and not options.first:
+    if problem and events and not options.first:
         save(options, seed, events, problem)
         events, problem = shrink(options, seed, events, problem)
         save(options, seed, events, problem)
@@ -157,6 +166,8 @@ def main():
     counts, faults = Counter(), 0
     layer = LAYERS[options.layer]
     stories = [name for name, (_, needs, _, _) in STORIES.items() if needs is None or layer[needs]]
+    if layer["files"]:
+        stories += SCRIPTS
     if options.stories is not None:
         stories = options.stories
     seeds = [*stories, *range(options.first_seed, options.first_seed + options.seeds)]
@@ -169,7 +180,9 @@ def main():
                 return True
             if problem:
                 faults += 1
-                print(f"seed {seed}: {problem}\n  {len(events)} events, saved in {fault_path(options, seed)}", flush=True)
+                print(f"{seed}: {problem}", flush=True)
+                if events:
+                    print(f"    {len(events)} events, saved in {fault_path(options, seed)}", flush=True)
     for name, n in sorted(counts.items()):
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
