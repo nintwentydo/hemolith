@@ -9,8 +9,15 @@ priv struct Plain {
     schema: hemolith.schema.Schema,
     /// Every row there ever was, in every table, in the order they came. That's also number order.
     rows: Vec<PlainRow>,
-    replies: Vec<SavedReply>,
+    replies: Vec<PlainReply>,
+    /// The hours since the store was made. Everything about replies is in whole hours here, so that the
+    /// edges come up often.
+    hour: u64,
+    /// The newest write ID whose reply has gone.
+    newest_gone: Option<std.Uuid>,
 }
+
+priv struct PlainReply { saved: SavedReply, hour: u64 }
 
 priv struct PlainRow { table: u32, number: u64, id: std.Uuid, here: bool, is_deleted_now: bool, cells: Vec<PlainCell> }
 
@@ -243,6 +250,43 @@ priv fn plain_has_clash(m: Plain, x: PlainIndex) -> bool fails { hemolith.value.
     let rows = plain_rows(m, x.table)
     for i in 0..rows.len() { for j in 0..i { if plain_clash(x, m.rows[rows[j]], m.rows[rows[i]])? { return true } } }
     false
+}
+
+/// A write's ID from its hour. A UUIDv7 starts with its time in milliseconds.
+priv fn write_id(hour: u64, n: u64) -> std.Uuid { std.Uuid { hi: (hour * 3_600_000) << 16 | 0x7000, lo: 0x8000_0000_0000_0000 | n } }
+
+/// Lets time pass, and forgets replies that are more than a day old.
+priv fn plain_wait(mut m: Plain, hours: u64) {
+    m.hour += hours
+    let kept: Vec<PlainReply> = []
+    for r in m.replies {
+        if r.hour + 24 >= m.hour {
+            kept.push(r.clone())
+        } else if m.newest_gone is .Some(last) {
+            if r.saved.write.id.cmp(last) is .Greater { m.newest_gone = .Some(r.saved.write.id) }
+        } else {
+            m.newest_gone = .Some(r.saved.write.id)
+        }
+    }
+    m.replies = kept
+}
+
+/// What [[Changes.earlier]] has to say about a write.
+priv fn plain_earlier(m: Plain, write: WriteKey) -> Result<Earlier, ChangeError> {
+    if write.id.hi & 0xf000 != 0x7000 || (write.id.hi >> 16) / 3_600_000 > m.hour + 24 { return .Err(.BadWriteId) }
+    for r in m.replies { if r.saved.write.id == write.id { return .Ok(if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different }) } }
+    if m.newest_gone is .Some(last) { if !(write.id.cmp(last) is .Greater) { return .Ok(.Expired) } }
+    .Ok(.New)
+}
+
+/// A write from up to 30 hours either side of now. Half the time it repeats an ID that has a reply.
+priv fn any_write(m: Plain, mut d: PlainDice) -> WriteKey {
+    let fingerprint = [pick(mut d, 2).to_u8(); 32]
+    if !m.replies.is_empty() && chance(mut d, 50) { return WriteKey { id: m.replies[pick(mut d, m.replies.len())].saved.write.id, fingerprint } }
+    let id = write_id((m.hour + pick(mut d, 61)).saturating_sub(30), pick(mut d, 2))
+    // Version 4, which has no time in it.
+    if chance(mut d, 5) { id.hi = id.hi ^ 0x3000 }
+    WriteKey { id, fingerprint }
 }
 
 /// Pseudo-random numbers that are the same on every run.

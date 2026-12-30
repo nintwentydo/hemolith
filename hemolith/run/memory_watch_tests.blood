@@ -14,7 +14,7 @@ namespace hemolith.run
 /// Every op of [[Rows]] and [[Changes]].
 @derive(Copy, Eq, Show)
 priv enum TablesOp {
-    Scan, Get, Find, NumberOf, Range, Links, Targets, Highest,
+    Structure, Scan, Get, Find, NumberOf, Range, Links, Targets, Highest,
     Begin, Earlier, Insert, Update, Delete, Restructure, Finish, KeepRefusal, Undo, Settle,
 }
 
@@ -107,6 +107,10 @@ priv fn rows_here(batch: RowBatch, from: u64) -> u64 {
 }
 
 priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Changes } {
+    fn structure(mut known: Structure) fails { ReadError } {
+        note_read(watch, .Structure)?
+        Rows.structure(mut known)?
+    }
     fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError } {
         note_read(watch, .Scan)?
         let had = batch.len()
@@ -157,9 +161,9 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         let _ = note_call(watch, .Highest)
         Rows.highest(table)
     }
-    fn begin() fails { ChangeError } {
+    fn begin(structure: StructureId) fails { ChangeError } {
         note_change(watch, .Begin)?
-        Changes.begin()?
+        Changes.begin(structure)?
     }
     fn earlier(write: WriteKey) -> Earlier fails { ChangeError } {
         note_change(watch, .Earlier)?
@@ -185,7 +189,7 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_change(watch, .Finish)?
         Changes.finish(reply)?
     }
-    fn keep_refusal(reply: SavedReply) fails { ChangeError } {
+    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
         note_change(watch, .KeepRefusal)?
         Changes.keep_refusal(reply)?
     }

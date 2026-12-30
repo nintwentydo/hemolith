@@ -21,7 +21,7 @@ priv fn bench_fill(store: MemoryStore) fails { ChangeError, hemolith.value.Error
     let .Some(table) = s.table_named("T") else { return }
     let row: Vec<u8> = []
     provide { Tables.InMemory(store) } {
-        Changes.begin()?
+        begin_now()?
         for i in 0..BENCH_ROWS {
             row.clear()
             // Not in order, so the index can't just add to its end.

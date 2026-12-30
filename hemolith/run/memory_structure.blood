@@ -7,6 +7,7 @@ namespace hemolith.run
 /// What there was before the structure changed.
 priv struct MemBefore {
     schema: hemolith.schema.Schema,
+    id: StructureId,
     /// Tables and indexes that the new schema doesn't have.
     tables: Vec<MemTable>,
     indexes: Vec<MemIndex>,
@@ -37,7 +38,9 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
         let .Some(now) = next.table(t.number) else { continue }
         if mem_new_bytes(t, was, now, next, steps)? is .Some(rows) { rewritten.push(MemRewritten { table: t.number, rows }) }
     }
-    let before = MemBefore { schema: std.mem.replace(mut s.schema, next.clone()), tables: [], indexes: [], rewritten: mem_swap_rows(mut s, move rewritten) }
+    let before = MemBefore { schema: std.mem.replace(mut s.schema, next.clone()), id: s.structure, tables: [], indexes: [], rewritten: mem_swap_rows(mut s, move rewritten) }
+    s.last_structure += 1
+    s.structure.number = s.last_structure
     let kept: Vec<MemTable> = []
     for t in move std.mem.take(mut s.tables) {
         if next.table(t.number).is_some() { kept.push(move t) } else { before.tables.push(move t) }
@@ -58,8 +61,9 @@ priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [h
 
 /// Puts back what [[mem_restructure]] took away. Changes to rows since then have been undone already.
 priv fn mem_restore(mut s: MemState, move before: MemBefore) -> bool {
-    let MemBefore { schema, tables, indexes, rewritten } = move before
+    let MemBefore { schema, id, tables, indexes, rewritten } = move before
     s.schema = schema
+    s.structure = id
     s.tables.append_move(move tables)
     let settled = s.schema.clone()
     s.tables.retain { t => settled.table(t.number).is_some() }

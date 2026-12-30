@@ -34,8 +34,7 @@ priv fn mem_insert(mut s: MemState, table: u32, id: Option<std.Uuid>, row: [u8])
     NewRow { id: own, number }
 }
 
-/// The time a store was made. Its IDs don't need a better one, and a real clock would make every caller
-/// hand one over.
+/// The store's own time.
 priv layer MemClock(ns: i64): std.sys.Clock {
     fn now() -> u64 { 0 }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
@@ -53,7 +52,7 @@ priv fn mem_new_id(mut s: MemState, t: u64) -> std.Uuid fails { ChangeError } {
     loop {
         s.ids_made += 1
         let seed = s.key.hash13_le(s.ids_made, 8)
-        let id = provide { MemClock(s.made), MemRandom(seed) } { s.ids.next() catch { e => fail .Failed(mem_fault(e.code(), 0)) } }
+        let id = provide { MemClock(s.now), MemRandom(seed) } { s.ids.next() catch { e => fail .Failed(mem_fault(e.code(), 0)) } }
         if !s.tables[t].numbers.contains(MemId { id }) { return id }
     }
 }

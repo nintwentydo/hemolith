@@ -2,9 +2,9 @@
 namespace hemolith.run
 
 /// How often each thing happened, so that a test can tell it wasn't about nothing.
-priv struct PlainTally { finished: u64, clash: u64, blocked: u64, missing: u64, taken: u64, too_many: u64, undone: u64, left: u64, structures: u64, refused: u64, cleared: u64, cascaded: u64, moving: u64 }
+priv struct PlainTally { finished: u64, clash: u64, blocked: u64, missing: u64, taken: u64, too_many: u64, undone: u64, left: u64, structures: u64, refused: u64, cleared: u64, cascaded: u64, moving: u64, same: u64, expired: u64, bad_id: u64, stale: u64 }
 
-priv fn no_tally() -> PlainTally { PlainTally { finished: 0, clash: 0, blocked: 0, missing: 0, taken: 0, too_many: 0, undone: 0, left: 0, structures: 0, refused: 0, cleared: 0, cascaded: 0, moving: 0 } }
+priv fn no_tally() -> PlainTally { PlainTally { finished: 0, clash: 0, blocked: 0, missing: 0, taken: 0, too_many: 0, undone: 0, left: 0, structures: 0, refused: 0, cleared: 0, cascaded: 0, moving: 0, same: 0, expired: 0, bad_id: 0, stale: 0 } }
 
 /// A batch has to give something if there's more, and can't go over its size unless it's one item.
 priv fn check_batch(len: u64, room: u64, more: bool) {
@@ -335,7 +335,7 @@ priv fn change_rows(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bo
             // Some that are gone, and one twice.
             if chance(mut d, 30) { numbers.push(pick(mut d, plain_last(m, t.number) + 1)) }
             if !numbers.is_empty() && chance(mut d, 20) { numbers.push(numbers[0]) }
-            let most = if chance(mut d, 10) { pick(mut d, 6) } else { 1_000 }
+            let most = if chance(mut d, 20) { pick(mut d, 6) } else { 1_000 }
             let there: u64 = 0
             for r in m.rows { if r.here { there += 1 } }
             let cleared: Vec<RowAt> = []
@@ -387,18 +387,27 @@ priv fn change_structure(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) 
     }
 }
 
+priv fn count_standing(mut tally: PlainTally, seen: Result<Earlier, ChangeError>) {
+    match seen {
+        .Ok(.Same(_)) => tally.same += 1,
+        .Ok(.Expired) => tally.expired += 1,
+        .Err(_) => tally.bad_id += 1,
+        _ => {},
+    }
+}
+
 /// Ends a request by finishing it. The reply is a random one, sometimes for an ID that's been used.
 priv fn finish_request(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) -> bool needs { Changes } fails { hemolith.value.Error } {
-    let write = WriteKey { id: std.Uuid { hi: 1, lo: pick(mut d, 40) }, fingerprint: [pick(mut d, 2).to_u8(); 32] }
-    let seen: Earlier = .New
-    for r in m.replies { if r.write.id == write.id { seen = if r.write == write { .Same(r.reply.clone()) } else { .Different } } }
-    assert (try Changes.earlier(write)) == Result<Earlier, ChangeError>.Ok(seen.clone())
-    let reply: Option<SavedReply> = if seen is .New && chance(mut d, 50) { .Some(SavedReply { write, reply: [pick(mut d, 256).to_u8()] }) } else { .None }
+    let write = any_write(m, mut d)
+    let seen = plain_earlier(m, write)
+    assert (try Changes.earlier(write)) == seen
+    count_standing(mut tally, seen)
+    let reply: Option<SavedReply> = if seen is .Ok(.New) && chance(mut d, 50) { .Some(SavedReply { write, reply: [pick(mut d, 256).to_u8()] }) } else { .None }
     let got = try Changes.finish(reply)
     match plain_end(m)? {
         .Fine => {
             assert got == Result<(), ChangeError>.Ok(())
-            if reply is .Some(r) { m.replies.push(r.clone()) }
+            if reply is .Some(r) { m.replies.push(PlainReply { saved: r.clone(), hour: m.hour }) }
             tally.finished += 1
             true
         },
@@ -431,14 +440,30 @@ priv fn finish_request(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) ->
     }
 }
 
+/// Brings a structure up to date, and makes sure that it's the right one.
+priv fn see_structure(m: Plain, mut known: Structure) needs { Rows } fails { ReadError, hemolith.schema.Error } {
+    Rows.structure(mut known)?
+    assert hemolith.schema.print(known.schema)? == hemolith.schema.print(m.schema)?
+    assert [t.number for t in known.schema.tables()] == [t.number for t in m.schema.tables()]
+}
+
 /// One whole request. The plain database comes back the way the store should be left.
-priv fn one_request(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) needs { Rows, Changes } fails { ReadError, hemolith.value.Error } {
+///
+/// `known` is what the last few requests left the caller with. That can be a structure that was undone.
+priv fn one_request(mut m: Plain, mut known: Structure, mut d: PlainDice, mut tally: PlainTally) needs { Rows, Changes } fails { ReadError, hemolith.schema.Error, hemolith.value.Error } {
     let before = m.clone()
-    assert (try Changes.begin()) == Result<(), ChangeError>.Ok(())
+    let old = known.id
+    see_structure(m, mut known)?
+    if old != known.id {
+        tally.stale += 1
+        assert (try Changes.begin(old)) == Result<(), ChangeError>.Err(.StructureChanged)
+    }
+    assert (try Changes.begin(known.id)) == Result<(), ChangeError>.Ok(())
     let going = true
     for _ in 0..1 + pick(mut d, 6) {
         if chance(mut d, 12) {
             going = change_structure(mut m, mut d, mut tally)?
+            if going && chance(mut d, 70) { see_structure(m, mut known)? }
         } else if chance(mut d, 15) {
             let indexes = plain_indexes(m.schema)
             if !indexes.is_empty() { going = check_range(mut m, indexes[pick(mut d, indexes.len())].clone(), mut d, true, mut tally)? }
@@ -468,18 +493,22 @@ priv fn one_request(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) needs
     Changes.undo()
     if chance(mut d, 30) { Changes.undo() }
     if chance(mut d, 30) {
-        let write = WriteKey { id: std.Uuid { hi: 1, lo: pick(mut d, 40) }, fingerprint: [pick(mut d, 2).to_u8(); 32] }
+        let write = any_write(m, mut d)
         let reply = SavedReply { write, reply: [pick(mut d, 256).to_u8()] }
-        assert (try Changes.keep_refusal(reply)) == Result<(), ChangeError>.Ok(())
-        let is_new = true
-        for r in m.replies { if r.write.id == write.id { is_new = false } }
-        if is_new { m.replies.push(reply) }
+        let seen = plain_earlier(m, write)
+        assert (try Changes.keep_refusal(reply)) == seen
+        count_standing(mut tally, seen)
+        if seen is .Ok(.New) { m.replies.push(PlainReply { saved: reply, hour: m.hour }) }
     }
 }
 
 /// Sets up a layer for one request, and another to look at what it left.
-priv fn request_and_look(store: MemoryStore, mut m: Plain, mut d: PlainDice, mut tally: PlainTally) fails { ReadError, hemolith.value.Error } {
-    provide { Tables.InMemory(store) } { one_request(mut m, mut d, mut tally)? }
+priv fn request_and_look(store: MemoryStore, mut m: Plain, mut known: Structure, mut d: PlainDice, mut tally: PlainTally) fails { ReadError, hemolith.schema.Error, hemolith.value.Error } {
+    if chance(mut d, 40) {
+        plain_wait(mut m, pick(mut d, 9))
+        provide { MemClock(m.hour.to_i64() * 3_600_000_000_000) } { store.read_clock() }
+    }
+    provide { Tables.InMemory(store) } { one_request(mut m, mut known, mut d, mut tally)? }
     if chance(mut d, 30) { provide { Tables.InMemory(store) } { check_all(mut m, mut d, mut tally)? } }
 }
 
@@ -490,13 +519,14 @@ priv fn random_run(seed: u64, requests: u64, mut tally: PlainTally) needs { std.
     let changes = shape(seed % SHAPES, mut d)
     let applied = hemolith.schema.apply(store.schema(), changes, 0)?
     set_up(store, applied)?
-    let m = Plain { schema: applied.schema.clone(), rows: [], replies: [] }
-    for _ in 0..requests { request_and_look(store, mut m, mut d, mut tally)? }
+    let m = Plain { schema: applied.schema.clone(), rows: [], replies: [], hour: 0, newest_gone: .None }
+    let known = Structure.unknown()
+    for _ in 0..requests { request_and_look(store, mut m, mut known, mut d, mut tally)? }
 }
 
 priv fn set_up(store: MemoryStore, applied: hemolith.schema.Applied) fails { ChangeError } {
     provide { Tables.InMemory(store) } {
-        Changes.begin()?
+        begin_now()?
         Changes.restructure(applied.schema, applied.steps)?
         Changes.finish(.None)?
     }
@@ -512,8 +542,9 @@ test "random requests give the same answers as plain lists" (seed: u64) {
 test "the random requests reach everything they're meant to" {
     let tally = no_tally()
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { for seed in 100..120u64 { random_run(seed, 60, mut tally)? } }
-    dbg("finished ${tally.finished} clash ${tally.clash} blocked ${tally.blocked} missing ${tally.missing} taken ${tally.taken} too_many ${tally.too_many} undone ${tally.undone} left ${tally.left} structures ${tally.structures} refused ${tally.refused} cleared ${tally.cleared} cascaded ${tally.cascaded} moving ${tally.moving}")
+    dbg("finished ${tally.finished} clash ${tally.clash} blocked ${tally.blocked} missing ${tally.missing} taken ${tally.taken} too_many ${tally.too_many} undone ${tally.undone} left ${tally.left} structures ${tally.structures} refused ${tally.refused} cleared ${tally.cleared} cascaded ${tally.cascaded} moving ${tally.moving} same ${tally.same} expired ${tally.expired} bad_id ${tally.bad_id} stale ${tally.stale}")
     assert tally.finished > 200 && tally.clash > 20 && tally.blocked > 20 && tally.missing > 5
     assert tally.taken > 3 && tally.too_many > 5 && tally.undone > 50 && tally.left > 20
     assert tally.structures > 50 && tally.refused > 10 && tally.cleared > 20 && tally.cascaded > 20 && tally.moving > 50
+    assert tally.same > 20 && tally.expired > 20 && tally.bad_id > 20 && tally.stale > 50
 }
