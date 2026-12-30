@@ -12,7 +12,7 @@ turned into what Hemolith promises or left out.
 import subprocess
 import sys
 
-from make_cases import DAY, Dec, Picker, dec_text, date_text, hexed, text_near, time_text, tok, ts_text
+from make_cases import DAY, Dec, Picker, dec_text, date_text, hexed, text_near, time_near, time_text, tok, ts_text
 
 SETUP = """
 set timezone = 'UTC'; set datestyle = 'ISO, YMD'; set extra_float_digits = 1;
@@ -172,14 +172,15 @@ def main():
         out.append("%s = %s" % (question, said))
 
     # Dates, times and timestamps that Postgres reads and Hemolith should too. Postgres rounds a
-    # seventh digit, takes `24:00`, `:60` and a missing time zone, and reads many other spellings. We
-    # refuse all of those, so only the ones we accept are compared, and a count of the rest is shown.
+    # seventh digit, takes `24:00`, `:60`, a time with no seconds and a missing time zone, and reads many
+    # other spellings. We refuse all of those, so only the ones we accept are compared, and a count of the
+    # rest is shown.
     from make_cases import read, Refused
 
     asked, pairs, stricter = [], [], 0
     for _ in range(500 * size):
         t = r.choice(["date", "time", "ts", "ts"])
-        text = text_near(p, t)
+        text = r.choice([text_near, time_near])(p, t)
         try:
             read(t, text)
             ours = True

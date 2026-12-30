@@ -67,122 +67,121 @@ priv fn date_from_days(days: i32) -> (i32, i32, i32) {
     (year, month, day)
 }
 
-/// Reads `2026-12-30`.
+// Each of these can be written one way, which is also how it's printed. The query language and values
+// on the wire follow the same rule, because they all come through here. Saved rows hold numbers.
+
+/// Reads a year, a month and a day, such as `2026-12-30`.
 pub fn read_date(s: [u8]) -> i32 fails { Error } {
     let at: u64 = 0
-    let days = take_date(s, mut at)?
-    if at != s.len() { fail bad_at(.BadText, at) }
+    let days = take_date(s, mut at, .BadDate)?
+    if at != s.len() { fail bad_at(.BadDate, at) }
     days
 }
 
-/// Reads `09:30`, `09:30:15` or `09:30:15.25`.
+/// Reads hours, minutes and seconds, such as `09:30:00`. The seconds can have up to 6 digits after a
+/// point, as in `09:30:15.25`.
 pub fn read_time(s: [u8]) -> i64 fails { Error } {
     let at: u64 = 0
-    let micros = take_time(s, mut at)?
-    if at != s.len() { fail bad_at(.BadText, at) }
+    let micros = take_time(s, mut at, .BadTime)?
+    if at != s.len() { fail bad_at(.BadTime, at) }
     micros
 }
 
-/// Reads a date, `T` or a space, a time, and a time zone: `Z`, `+10:00`, `+1000` or `+10`. One with
-/// no zone could mean many different moments, so it's refused with its own code.
+/// Reads a date, a `T`, a time and a time zone, such as `2026-12-30T09:30:00Z`. A zone is `Z`, or hours
+/// and minutes such as `+10:00`. Text with no zone could mean many different moments, so it's refused
+/// with its own code.
 pub fn read_timestamp(s: [u8]) -> i64 fails { Error } {
     let at: u64 = 0
-    let days = take_date(s, mut at)?
+    let days = take_date(s, mut at, .BadTimestamp)?
     if at == s.len() { fail bad_at(.NoTimeZone, at) }
-    if s[at] != 'T' && s[at] != ' ' { fail bad_at(.BadText, at) }
-    at += 1
-    let micros = take_time(s, mut at)?
+    take_byte(s, mut at, 'T', .BadTimestamp)?
+    let micros = take_time(s, mut at, .BadTimestamp)?
     if at == s.len() { fail bad_at(.NoTimeZone, at) }
     let offset = take_offset(s, mut at)?
-    if at != s.len() { fail bad_at(.BadText, at) }
+    if at != s.len() { fail bad_at(.BadTimestamp, at) }
     let moment = days.to_i64() * DAY_MICROS + micros - offset
     if moment < MIN_TIMESTAMP || moment > MAX_TIMESTAMP { fail bad_at(.OutOfRange, 0) }
     moment
 }
 
-priv fn take_date(s: [u8], mut at: u64) -> i32 fails { Error } {
+// These read one part and move `at` past it. `wrong` is what to say if it isn't written right.
+
+priv fn take_date(s: [u8], mut at: u64, wrong: Error.Kind) -> i32 fails { Error } {
     let start = at
-    let year = take_digits(s, mut at, 4)?
-    take_byte(s, mut at, '-')?
-    let month = take_digits(s, mut at, 2)?
-    take_byte(s, mut at, '-')?
-    let day = take_digits(s, mut at, 2)?
+    let year = take_digits(s, mut at, 4, wrong)?
+    take_byte(s, mut at, '-', wrong)?
+    let month = take_digits(s, mut at, 2, wrong)?
+    take_byte(s, mut at, '-', wrong)?
+    let day = take_digits(s, mut at, 2, wrong)?
     if year < 1 || month < 1 || month > 12 || day < 1 { fail bad_at(.OutOfRange, start) }
     if day > days_in_month(year, month) { fail bad_at(.OutOfRange, start) }
     days_from_date(year, month, day)
 }
 
-priv fn take_time(s: [u8], mut at: u64) -> i64 fails { Error } {
+priv fn take_time(s: [u8], mut at: u64, wrong: Error.Kind) -> i64 fails { Error } {
     let start = at
-    let hour = take_digits(s, mut at, 2)?
-    take_byte(s, mut at, ':')?
-    let minute = take_digits(s, mut at, 2)?
-    let second: i32 = 0
+    let hour = take_digits(s, mut at, 2, wrong)?
+    take_byte(s, mut at, ':', wrong)?
+    let minute = take_digits(s, mut at, 2, wrong)?
+    take_byte(s, mut at, ':', wrong)?
+    let second = take_digits(s, mut at, 2, wrong)?
     let micros: i64 = 0
-    if at < s.len() && s[at] == ':' {
+    if at < s.len() && s[at] == '.' {
         at += 1
-        second = take_digits(s, mut at, 2)?
-        if at < s.len() && s[at] == '.' {
-            at += 1
-            micros = take_fraction(s, mut at)?
-        }
+        micros = take_fraction(s, mut at, wrong)?
     }
     if hour > 23 || minute > 59 || second > 59 { fail bad_at(.OutOfRange, start) }
     (hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()) * 1_000_000 + micros
 }
 
-/// The digits after the point, as microseconds. Digits past the sixth have to be zeros, because
-/// anything else would be lost.
-priv fn take_fraction(s: [u8], mut at: u64) -> i64 fails { Error } {
-    let first = at
-    let micros: i64 = 0
-    let worth: i64 = 100_000
+/// The digits after the point, as microseconds. There can be 1 to 6. A seventh is refused even if it's a
+/// zero, so nobody has to know when a longer one would fit.
+priv fn take_fraction(s: [u8], mut at: u64, wrong: Error.Kind) -> i64 fails { Error } {
+    let micros: i64 = take_digits(s, mut at, 1, wrong)?.to_i64()
+    let count: u64 = 1
     while at < s.len() && is_digit(s[at]) {
-        let digit = (s[at] - '0').to_i64()
-        if worth == 0 && digit != 0 { fail bad_at(.Inexact, at) }
-        micros += digit * worth
-        worth = worth / 10
+        if count == 6 { fail bad_at(wrong, at) }
+        micros = micros * 10 + (s[at] - '0').to_i64()
+        count += 1
         at += 1
     }
-    if at == first { fail bad_at(.BadText, at) }
+    for _ in count..6 { micros *= 10 }
     micros
 }
 
 /// How far ahead of UTC a zone is, in microseconds. Up to 15:59 either way, as in Postgres.
 priv fn take_offset(s: [u8], mut at: u64) -> i64 fails { Error } {
-    if at >= s.len() { fail bad_at(.NoTimeZone, at) }
     let start = at
-    let sign = s[at]
-    if sign != 'Z' && sign != '+' && sign != '-' { fail bad_at(.BadText, at) }
-    at += 1
-    if sign == 'Z' { return 0 }
-    let hours = take_digits(s, mut at, 2)?
-    let minutes: i32 = 0
-    if at < s.len() {
-        if s[at] == ':' { at += 1 }
-        minutes = take_digits(s, mut at, 2)?
+    if at < s.len() && s[at] == 'Z' {
+        at += 1
+        return 0
     }
+    let behind = at < s.len() && s[at] == '-'
+    if !behind { take_byte(s, mut at, '+', .BadTimestamp)? } else { at += 1 }
+    let hours = take_digits(s, mut at, 2, .BadTimestamp)?
+    take_byte(s, mut at, ':', .BadTimestamp)?
+    let minutes = take_digits(s, mut at, 2, .BadTimestamp)?
     if hours > 15 || minutes > 59 { fail bad_at(.OutOfRange, start) }
     let ahead = (hours.to_i64() * 60 + minutes.to_i64()) * 60_000_000
-    if sign == '-' { -ahead } else { ahead }
+    if behind { -ahead } else { ahead }
 }
 
 @inline
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
 /// Exactly `count` digits as a number. `count` is at most 4, so it can't overflow.
-priv fn take_digits(s: [u8], mut at: u64, count: u64) -> i32 fails { Error } {
+priv fn take_digits(s: [u8], mut at: u64, count: u64, wrong: Error.Kind) -> i32 fails { Error } {
     let n: i32 = 0
     for _ in 0..count {
-        if at >= s.len() || !is_digit(s[at]) { fail bad_at(.BadText, at) }
+        if at >= s.len() || !is_digit(s[at]) { fail bad_at(wrong, at) }
         n = n * 10 + (s[at] - '0').to_i32()
         at += 1
     }
     n
 }
 
-priv fn take_byte(s: [u8], mut at: u64, want: u8) fails { Error } {
-    if at >= s.len() || s[at] != want { fail bad_at(.BadText, at) }
+priv fn take_byte(s: [u8], mut at: u64, want: u8, wrong: Error.Kind) fails { Error } {
+    if at >= s.len() || s[at] != want { fail bad_at(wrong, at) }
     at += 1
 }
 
