@@ -1,0 +1,97 @@
+namespace hemolith.value
+
+/// Why this package refused something. `at` is where in the text or bytes the problem is, counted
+/// in bytes from 0. It's 0 when there's nothing to point at.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub at: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Overflow,
+    Underflow,
+    DivideByZero,
+    Inexact,
+    WrongType,
+    WrongTable,
+    NotComparable,
+    NotFinite,
+    NoKey,
+    BadPlaces,
+    BadText,
+    BadUtf8,
+    OutOfRange,
+    NoTimeZone,
+    BadJson,
+    JsonTooDeep,
+    TooLong,
+    TooManyFields,
+    NeedsNames,
+    Damaged,
+    IdsExhausted,
+    NoRandomness,
+}
+
+/// A short code that never changes, for programs to act on.
+pub fn Error.code(e: Error) -> str {
+    match e.kind {
+        .Overflow => "overflow",
+        .Underflow => "underflow",
+        .DivideByZero => "divide_by_zero",
+        .Inexact => "inexact",
+        .WrongType => "wrong_type",
+        .WrongTable => "wrong_table",
+        .NotComparable => "not_comparable",
+        .NotFinite => "not_finite",
+        .NoKey => "no_key",
+        .BadPlaces => "bad_places",
+        .BadText => "bad_text",
+        .BadUtf8 => "bad_utf8",
+        .OutOfRange => "out_of_range",
+        .NoTimeZone => "no_time_zone",
+        .BadJson => "bad_json",
+        .JsonTooDeep => "json_too_deep",
+        .TooLong => "too_long",
+        .TooManyFields => "too_many_fields",
+        .NeedsNames => "needs_names",
+        .Damaged => "damaged",
+        .IdsExhausted => "ids_exhausted",
+        .NoRandomness => "no_randomness",
+    }
+}
+
+/// What went wrong, in a sentence a person can use. The wording can change. The code can't.
+pub fn Error.message(e: Error) -> str {
+    match e.kind {
+        .Overflow => "The number is too big.",
+        .Underflow => "The result is too small for a float to hold, and would have become 0.",
+        .DivideByZero => "Can't divide by zero.",
+        .Inexact => "The exact result needs more digits than there's room for. Ask for a number of places to round it.",
+        .WrongType => "That type of value doesn't work here.",
+        .WrongTable => "That row is in a table this reference can't point to.",
+        .NotComparable => "These two types can't be compared.",
+        .NotFinite => "A float can't be infinite or \"not a number\".",
+        .NoKey => "JSON can't be used in a unique rule, an index or a sort.",
+        .BadPlaces => "A decimal can have 0 to 28 places.",
+        .BadText => "This isn't written the way its type has to be.",
+        .BadUtf8 => "This isn't valid UTF-8 text.",
+        .OutOfRange => "There's no such date or time, or it's outside the years 1 to 9999.",
+        .NoTimeZone => "A timestamp needs a time zone, such as Z or +10:00.",
+        .BadJson => "This isn't valid JSON.",
+        .JsonTooDeep => "This JSON is nested more than 128 levels deep.",
+        .TooLong => "This is longer than Hemolith can store.",
+        .TooManyFields => "The table has had more fields than a row can hold.",
+        .NeedsNames => "Reading or printing this needs the names in the schema.",
+        .Damaged => "These bytes are damaged, or weren't written by Hemolith.",
+        .IdsExhausted => "There are no row IDs left after the last one.",
+        .NoRandomness => "The system didn't give any randomness for a new row ID.",
+    }
+}
+
+@inline
+priv fn bad(kind: Error.Kind) -> Error { Error { kind, at: 0u64 } }
+
+@inline
+priv fn bad_at(kind: Error.Kind, at: u64) -> Error { Error { kind, at } }

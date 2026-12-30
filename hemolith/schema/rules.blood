@@ -1,0 +1,323 @@
+// Every rule a finished schema has to keep.
+//
+// `apply` ends with this and so does `load`, so bytes from outside can't hold anything that a list
+// of changes couldn't have made. `Impossible` marks the rules that only damaged bytes can break.
+namespace hemolith.schema
+
+/// The longest text one choice of an enum can have, in bytes.
+pub const MAX_CHOICE_BYTES: u64 = 255
+
+/// The most digits a decimal can have in a command.
+priv const MAX_WRITTEN_DIGITS: u64 = 28
+
+priv fn check_schema(s: Schema) fails { Error } {
+    // With a 0 here, nothing could ever be added. The checks below only notice if a number is in use.
+    if s.next_number == 0 || s.next_enum == 0 { fail impossible("the next number to give out") }
+    check_enums(s)?
+    let names: std.Map<str, u64> = std.Map.new()
+    for i in 0..s.enums.len() {
+        if s.enums[i].name is .Some(own) {
+            if names.contains_str(own) { fail about(.TableTaken, "", own) }
+            names.insert(own.clone(), i)
+        }
+    }
+    for i in 0..s.tables.len() {
+        if i > 0 && s.tables[i - 1].number >= s.tables[i].number { fail impossible("tables out of order") }
+        check_name(s.tables[i].name)?
+        if names.contains_str(s.tables[i].name) { fail about(.TableTaken, "", s.tables[i].name) }
+        names.insert(s.tables[i].name.clone(), i)
+    }
+    for i in 0..s.tables.len() { check_table(s, s.tables[i])? }
+    check_inverses(s)?
+    check_numbers(s)?
+    check_enum_owners(s)?
+}
+
+priv fn impossible(what: str) -> Error { about(.Impossible, "", what) }
+
+priv fn check_enums(s: Schema) fails { Error } {
+    for i in 0..s.enums.len() {
+        if i > 0 && s.enums[i - 1].number >= s.enums[i].number { fail impossible("enum types out of order") }
+        if s.enums[i].number == 0 || s.enums[i].number >= s.next_enum { fail impossible("an enum type's number") }
+        if s.enums[i].name is .Some(own) { check_name(own)? }
+        if s.enums[i].choices.is_empty() { fail about(.NoChoices, enum_label(s, s.enums[i]), "") }
+        let seen: std.Map<str, u64> = std.Map.new()
+        for j in 0..s.enums[i].choices.len() {
+            let choice = s.enums[i].choices[j]
+            if j > 0 && s.enums[i].choices[j - 1].number >= choice.number { fail impossible("choices out of order") }
+            if choice.number >= s.enums[i].next_choice { fail impossible("a choice's number") }
+            check_choice(choice.text)?
+            if seen.contains_str(choice.text) { fail about(.ChoiceTaken, enum_label(s, s.enums[i]), choice.text) }
+            seen.insert(choice.text.clone(), j)
+        }
+    }
+}
+
+priv fn check_choice(text: str) fails { Error } {
+    let bytes: [u8] = text
+    if bytes.len() > MAX_CHOICE_BYTES { fail about(.BadChoice, "", "") }
+    for b in bytes { if b < 0x20 || b == 0x7f { fail about(.BadChoice, "", "") } }
+}
+
+priv fn check_table(s: Schema, t: Table) fails { Error } {
+    if t.version == 0 { fail impossible("a table's version") }
+    if t.fields.is_empty() { fail about(.NoFields, t.name, "") }
+    if t.next_slot.to_u64() > MAX_SLOTS { fail about(.SlotsRanOut, t.name, "") }
+    let names: std.Map<str, u64> = std.Map.new()
+    let used: Vec<bool> = Vec.filled(t.next_slot.to_u64(), false)
+    for i in 0..t.fields.len() {
+        let slot = t.fields[i].slot.to_u64()
+        if slot >= used.len() { fail impossible("a field's slot") }
+        if used[slot] { fail impossible("two fields in one slot") }
+        used[slot] = true
+        check_name(t.fields[i].name)?
+        if names.contains_str(t.fields[i].name) { fail about(.FieldTaken, t.name, t.fields[i].name) }
+        names.insert(t.fields[i].name.clone(), i)
+        check_field(s, t, t.fields[i])?
+    }
+    if t.ends is .Some(ends) { check_ends(t, ends)? }
+    check_table_rules(t)?
+    check_indexes(t)?
+    if t.named_by is .Some(slot) { if t.field(slot).is_none() { fail impossible("the field a row goes by") } }
+}
+
+priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
+    match f.kind {
+        .Decimal(places) => if places > hemolith.value.MAX_PLACES { fail about(.BadPlaces, t.name, f.name) },
+        .Enum(number) => if s.enum_type(number).is_none() { fail impossible("a field with no enum type") },
+        .Reference(targets) => {
+            if targets.is_empty() { fail about(.NoTargets, t.name, f.name) }
+            let seen: std.Map<u32, bool> = std.Map.new()
+            for i in 0..targets.len() {
+                let .Some(target) = s.table(targets[i]) else { fail impossible("a reference to no table") }
+                if seen.contains(targets[i]) { fail clash(.TargetTwice, t.name, f.name, target.name) }
+                seen.insert(targets[i], true)
+            }
+        },
+        _ => {},
+    }
+    if f.kind is .Reference(_) {
+        if f.index.is_none() { fail impossible("a reference with no index") }
+        if f.on_delete == .SetNull && !f.optional { fail about(.NullNeedsOptional, t.name, f.name) }
+    } else {
+        if f.index.is_some() { fail impossible("an index on something that isn't a reference") }
+        if f.inverse.is_some() || f.on_delete != .Restrict { fail about(.NotReference, t.name, f.name) }
+    }
+    match f.default {
+        .None => {},
+        .Some(.Now) => if !(f.kind is .Timestamp) { fail about(.NowNeedsTimestamp, t.name, f.name) },
+        .Some(.Value(v)) => {
+            if v.is_missing() || f.kind is .Reference(_) { fail about(.DefaultNotAllowed, t.name, f.name) }
+            check_constant(s, t, f, v)?
+            if v is .Enum(choice) { if s.choice_text(choice).is_none() { fail impossible("a choice that isn't there") } }
+            if v is .Decimal(d) { if written_digits(d)? > MAX_WRITTEN_DIGITS { fail about(.BadDefault(.Overflow), t.name, f.name) } }
+        },
+    }
+    if !f.before.is_missing() {
+        if f.kind is .Reference(_) { fail impossible("what a reference was before it was added") }
+        check_constant(s, t, f, f.before)?
+        // The choice can have been dropped since, but it has to be one that was there.
+        if f.before is .Enum(choice) {
+            let .Some(e) = s.enum_type(choice.enum_type) else { fail impossible("a choice that isn't there") }
+            if choice.choice >= e.next_choice { fail impossible("a choice that isn't there") }
+        }
+    }
+}
+
+/// Whether a constant is already exactly in the field's type.
+priv fn check_constant(s: Schema, t: Table, f: Field, v: hemolith.value.Value) fails { Error } {
+    let fitted = hemolith.value.fit(v, f.kind) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) }
+    if !fitted.is_same(v) { fail impossible("a constant that isn't in its field's type") }
+}
+
+priv fn check_ends(t: Table, ends: Ends) fails { Error } {
+    let (first, second) = both_ends(ends)
+    let .Some(a) = t.field(first) else { fail impossible("an end with no field") }
+    let .Some(b) = t.field(second) else { fail impossible("an end with no field") }
+    if first == second { fail about(.SameEnds, t.name, a.name) }
+    check_end(t, a)?
+    check_end(t, b)?
+    if ends is .Between { .. } {
+        if !same_targets(a.kind, b.kind) { fail clash(.EndsDiffer, t.name, a.name, b.name) }
+    }
+}
+
+priv fn check_end(t: Table, f: Field) fails { Error } {
+    if !(f.kind is .Reference(_)) { fail about(.EndNotReference, t.name, f.name) }
+    if f.optional { fail about(.EndOptional, t.name, f.name) }
+}
+
+priv fn both_ends(ends: Ends) -> (u16, u16) {
+    match ends {
+        .From { start, end } => (start, end),
+        .Between { a, b } => (a, b),
+    }
+}
+
+/// The same tables, in any order. Neither list has a table twice.
+priv fn same_targets(a: hemolith.value.FieldType, b: hemolith.value.FieldType) -> bool {
+    let .Reference(xs) = a else { return false }
+    let .Reference(ys) = b else { return false }
+    if xs.len() != ys.len() { return false }
+    let left = xs.clone()
+    let right = ys.clone()
+    left.sort()
+    right.sort()
+    left == right
+}
+
+priv fn check_table_rules(t: Table) fails { Error } {
+    let names: std.Map<str, bool> = std.Map.new()
+    let seen: std.Map<str, bool> = std.Map.new()
+    for i in 0..t.uniques.len() {
+        let unique = t.uniques[i]
+        claim(mut names, unique.name, .RuleTaken, t.name)?
+        check_key_fields(t, unique.fields)?
+        // The order of the fields doesn't change what the rule means.
+        let slots = unique.fields.clone()
+        slots.sort()
+        let same = slots_text(slots)
+        if seen.contains_str(same) { fail about(.RuleTwice, t.name, unique_text(t, unique)) }
+        seen.insert(same, true)
+        check_one_end(t, unique)?
+    }
+    for i in 0..t.checks.len() {
+        claim(mut names, t.checks[i].name, .RuleTaken, t.name)?
+        if !is_safe_condition(t.checks[i].text) { fail about(.BadCheck, t.name, "") }
+        // A condition can't look like the numbers above, because this starts with a bracket.
+        let same = "(${t.checks[i].text})"
+        if seen.contains_str(same) { fail about(.RuleTwice, t.name, "check $same") }
+        seen.insert(same, true)
+    }
+}
+
+/// On a link that goes both ways, which row is `a` and which is `b` is only how it happened to be
+/// written. So "no two links have the same `a`" would depend on that, and give a different answer
+/// for the same links.
+priv fn check_one_end(t: Table, unique: Unique) fails { Error } {
+    let .Some(.Between { a, b }) = t.ends else { return }
+    let has_a = unique.fields.contains(a)
+    if has_a == unique.fields.contains(b) { return }
+    let .Some(f) = t.field(if has_a { a } else { b }) else { return }
+    fail about(.OneEndUnique, t.name, f.name)
+}
+
+priv fn check_indexes(t: Table) fails { Error } {
+    let seen: std.Map<str, bool> = std.Map.new()
+    for i in 0..t.indexes.len() {
+        let index = t.indexes[i]
+        let slots: Vec<u16> = []
+        let same: str = ""
+        for j in 0..index.fields.len() {
+            slots.push(index.fields[j].slot)
+            std.text.push_u64(mut same, index.fields[j].slot.to_u64())
+            same.push(if index.fields[j].descending { "v" } else { "^" })
+        }
+        check_key_fields(t, slots)?
+        if seen.contains_str(same) { fail about(.IndexTwice, t.name, index_text(t, index)) }
+        seen.insert(same, true)
+    }
+}
+
+priv fn check_key_fields(t: Table, slots: Vec<u16>) fails { Error } {
+    if slots.is_empty() { fail about(.NoFields, "A rule or an index on ${t.name}", "") }
+    let seen: std.Map<u32, bool> = std.Map.new()
+    for i in 0..slots.len() {
+        let .Some(f) = t.field(slots[i]) else { fail impossible("a rule on no field") }
+        if seen.contains(slots[i].to_u32()) { fail about(.FieldTwice, t.name, f.name) }
+        seen.insert(slots[i].to_u32(), true)
+        if f.kind is .Json { fail about(.NotComparable, t.name, f.name) }
+    }
+}
+
+priv fn slots_text(slots: Vec<u16>) -> str {
+    let out: str = ""
+    for i in 0..slots.len() {
+        std.text.push_u64(mut out, slots[i].to_u64())
+        out.push(" ")
+    }
+    out
+}
+
+/// Takes a name, if there is one, and refuses one that's taken.
+priv fn claim(mut names: std.Map<str, bool>, name: Option<str>, kind: Error.Kind, owner: str) fails { Error } {
+    let .Some(own) = name else { return }
+    check_name(own)?
+    if names.contains_str(own) { fail about(kind, owner, own) }
+    names.insert(own.clone(), true)
+}
+
+/// No table has a field and a way back with the same name, or two ways back with the same name.
+priv fn check_inverses(s: Schema) fails { Error } {
+    let names: std.Map<str, bool> = std.Map.new()
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() { names.insert("${s.tables[i].number}.${s.tables[i].fields[j].name}", true) }
+    }
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() {
+            let f = s.tables[i].fields[j]
+            let .Some(own) = f.inverse else { continue }
+            let .Reference(targets) = f.kind else { continue }
+            check_name(own)?
+            for k in 0..targets.len() {
+                let key = "${targets[k]}.$own"
+                if names.contains_str(key) {
+                    let .Some(target) = s.table(targets[k]) else { fail impossible("a reference to no table") }
+                    fail clash(.InverseTaken, target.name, own, "${s.tables[i].name}.${f.name}")
+                }
+                names.insert(key, true)
+            }
+        }
+    }
+}
+
+/// Every table and index has its own number, and it's one that has been given out. Index names are
+/// checked here too, because they're shared by the whole database.
+priv fn check_numbers(s: Schema) fails { Error } {
+    let seen: std.Map<u32, bool> = std.Map.new()
+    let names: std.Map<str, bool> = std.Map.new()
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        use_number(mut seen, s, t.number)?
+        for j in 0..t.fields.len() { if t.fields[j].index is .Some(number) { use_number(mut seen, s, number)? } }
+        for j in 0..t.uniques.len() { use_number(mut seen, s, t.uniques[j].number)? }
+        for j in 0..t.indexes.len() {
+            use_number(mut seen, s, t.indexes[j].number)?
+            claim(mut names, t.indexes[j].name, .IndexTaken, "")?
+        }
+    }
+}
+
+priv fn use_number(mut seen: std.Map<u32, bool>, s: Schema, number: u32) fails { Error } {
+    if number == 0 || number >= s.next_number || seen.contains(number) { fail impossible("a table or index number") }
+    seen.insert(number, true)
+}
+
+/// An enum type without a name belongs to exactly one field.
+priv fn check_enum_owners(s: Schema) fails { Error } {
+    let uses: std.Map<u32, u64> = std.Map.new()
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() {
+            if s.tables[i].fields[j].kind is .Enum(number) {
+                let before = uses.lookup(number) ?? 0
+                uses.insert(number, before + 1)
+            }
+        }
+    }
+    for i in 0..s.enums.len() {
+        if s.enums[i].name.is_none() && (uses.lookup(s.enums[i].number) ?? 0) != 1 { fail impossible("an enum type without a field") }
+    }
+}
+
+/// What messages call an enum type: its name, or the field it was written on.
+priv fn enum_label(s: Schema, e: EnumType) -> str {
+    if e.name is .Some(own) { return own.clone() }
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].fields.len() {
+            if s.tables[i].fields[j].kind is .Enum(number) {
+                if number == e.number { return "${s.tables[i].name}.${s.tables[i].fields[j].name}" }
+            }
+        }
+    }
+    "an enum type"
+}
