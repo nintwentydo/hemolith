@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])
@@ -270,6 +273,20 @@ class Mutants(unittest.TestCase):
         names = [name for name, *_ in mutants.MISTAKES]
         self.assertGreaterEqual(len(names), 60)
         self.assertEqual(len(names), len(set(names)))
+
+    def test_only_a_real_difference_counts_as_noticing(self):
+        options = SimpleNamespace(timeout=10, with_generator=True, against="sqlite", count=40)
+        harmless = ("nothing is wrong", "database.py", "class Database:", "class Database:  # The same.")
+        self.assertEqual(mutants.try_mistake(harmless, [], options), (None, []))
+        wrong = next(m for m in mutants.MISTAKES if m[0] == "where keeps rows that aren't certain")
+        broken, caught = mutants.try_mistake(wrong, [], options)
+        self.assertIsNone(broken)
+        self.assertIn("generate.py: ", caught[0])
+        with mock.patch.dict(os.environ, {"PATH": "/nowhere"}):     # No Docker, so the generator can't start.
+            options.against = "postgres"
+            broken, caught = mutants.try_mistake(harmless, [], options)
+        self.assertIn("generate.py broke", broken)
+        self.assertEqual(caught, [])
 
     def test_every_mistake_can_still_be_planted(self):
         reference = Path(mutants.__file__).with_name("reference")

@@ -223,8 +223,9 @@ def try_mistake(mistake, questions, options):
         if not caught and options.with_generator:
             found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
                                     "--count", str(options.count), "--quiet"], capture_output=True, text=True)
-            if found.returncode == 1:
-                caught = ["generate.py"]
+            # Python also ends with 1 when it crashes, so only a difference that's spelled out counts.
+            if found.returncode == 1 and found.stdout.startswith("Found: "):
+                caught = [f"generate.py: {found.stdout[7:].splitlines()[0][:150]}"]
             elif found.returncode:
                 return f"generate.py broke with exit code {found.returncode}: {found.stderr[-500:]}", []
     return None, caught

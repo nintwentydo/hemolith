@@ -10,6 +10,7 @@ import argparse
 import dataclasses
 import json
 import random
+import resource
 import sys
 import time
 import types
@@ -232,7 +233,7 @@ class Maker:
 
     def data(self):
         """Some tables that can hold these rows, and the rows."""
-        while True:
+        for tries in range(500):
             self.next_id, self.rare = 1, self.pick([0.02, 0.02, 0.02, 0.02, 0.4])
             creates = self.tables()
             self.model = tables_from(";\n".join(map(write, creates)))
@@ -244,8 +245,8 @@ class Maker:
                 return creates, self.rows
             except Refused as error:
                 # Unique rules and checks sometimes don't suit the rows. Anything else is a mistake in here.
-                if error.code not in ("unique_clash", "check_failed", "duplicate_name"):
-                    raise
+                if error.code not in ("unique_clash", "check_failed", "duplicate_name") or tries == 499:
+                    raise Different(f"The tables and rows follow every rule, and the reference refuses them with {error.code}.") from None
 
     def tables(self):
         names = self.rng.sample(["Shop", "Trip", "Person", "Note", "Item"], self.rng.randint(1, 4))
@@ -740,6 +741,8 @@ class Checks:
             if db.dump() != before:
                 raise Different(f"It was refused with {error.code}, and the data still changed.") from None
             return Asked(error.code, dump=before, blockers=error.blockers)
+        except Exception as error:      # Nothing a request says should ever get this far.
+            raise Different(f"The reference broke: {error!r}") from None
         return Asked(None, answer, changed, db.dump())
 
     def check(self, case):
@@ -1082,14 +1085,14 @@ def main(args=None):
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="leave the Postgres container running")
-    parser.add_argument("--quiet", action="store_true", help="only say whether there's a difference")
+    parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")
     parser.add_argument("--reference", metavar="FOLDER", help="use the copy of the reference in here")
     options = parser.parse_args(args)
-    if options.reference:
-        cap_memory()        # A mistake in here could try routes that never end.
     maker = Maker(options.seed, writes=options.against not in ("sqlite", "postgres"), nul=options.against != "postgres")
     checks = Checks(options.against, options.keep, options.timeout)
     outcomes, codes, used, empty, answers, found = Counter(), Counter(), Counter(), 0, 0, 0
+    if options.reference:
+        cap_memory()        # A mistake in it could try routes that never end.
     try:
         for n in range(options.count):
             if n % 8 == 0:
@@ -1114,13 +1117,18 @@ def main(args=None):
             except (Different, Trouble) as error:
                 found += 1
                 if options.quiet:
+                    print(f"Found: {error}")
                     return 1
                 outcomes["differed"] += 1
                 case, why = shrink(case, checks)
                 print(as_question(case, why or str(error), options.seed) + "\n")
                 if found >= options.stop_after:
                     break
+    except Different as error:      # The tables and rows themselves, so there's no question to print.
+        print(f"Found: {error}")
+        return 1
     finally:
+        cap_memory(resource.RLIM_INFINITY)      # Docker needs more than the cap to tidy up.
         checks.close()
     if options.quiet:
         return 0
