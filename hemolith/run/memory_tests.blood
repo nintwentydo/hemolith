@@ -86,6 +86,53 @@ test "a link that goes both ways is found from both ends, and one from a row to 
     }
 }
 
+test "a batch that's full already gets one more item each time, and that's enough to get through" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_of(friends(.Restrict, .Restrict))?
+        defer MemoryStore.release(move store)
+        let s = store.schema()
+        let (person, knows) = (number_of_table(s, "Person"), number_of_table(s, "Knows"))
+        let link = plain_links(s)[0].index
+        let me = RowAt { table: person, number: 1 }
+        provide { Tables.InMemory(store) } {
+            Changes.begin()?
+            for i in 1..=3u64 { let _ = Changes.insert(person, .Some(uid(i)), row_of(s, "Person", [("n", .Int(i.to_i64()))])?)? }
+            for i in 1..=3u64 { let _ = Changes.insert(knows, .None, row_of(s, "Knows", [("a", ref_to(person, 1)), ("b", ref_to(person, i))])?)? }
+            // Nothing empties these between calls, so after the first item they never have room.
+            let rows = RowBatch.new()
+            let numbers = NumberBatch.new()
+            let place = Place {}
+            rows.reset(1, 1)
+            for i in 1..=3u64 {
+                assert Rows.scan(person, if i == 1 { .None } else { .Some(i - 1) }, mut rows)? == (i < 3)
+                assert rows.len() == i && rows.number(i - 1) == i
+            }
+            numbers.reset(1)
+            for i in 1..=3u64 {
+                assert Rows.range(plain_indexes(s)[0].number, everything(), false, mut place, mut numbers)? == (i < 3)
+                assert numbers.numbers().len() == i && numbers.numbers()[i - 1] == i
+            }
+            for i in 1..=3u64 {
+                numbers.reset(1)
+                numbers.add_link(9, 9)
+                assert Rows.links(link, me, if i == 1 { .None } else { .Some(i - 1) }, mut numbers)? == (i < 3)
+                assert numbers.numbers() == [9u64, i]
+                numbers.reset(1)
+                numbers.add(9)
+                assert Rows.targets(link, person, if i == 1 { .None } else { .Some(i - 1) }, mut numbers)? == (i < 3)
+                assert numbers.numbers() == [9u64, i]
+            }
+            rows.reset(1, 1)
+            for i in 1..=3u64 {
+                Rows.get(person, [i, 1], mut rows)?
+                assert rows.len() == i * 2 - 1 && rows.number(i * 2 - 2) == i
+                Rows.find(person, [uid(i), uid(1)], mut rows)?
+                assert rows.len() == i * 2 && rows.number(i * 2 - 1) == i
+            }
+        }
+    }
+}
+
 test "two rows can clash in the middle of a request, and a range gives both" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_of([new_table("T", [int_field("n")], [["n"]], .None)])?
