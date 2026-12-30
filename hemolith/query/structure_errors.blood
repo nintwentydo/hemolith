@@ -128,6 +128,8 @@ priv fn same_ends(mut p: Parser, second: Name) -> Stop {
 @cold
 priv fn option_twice(mut p: Parser) -> Stop {
     let token = peek(p)
+    // Two checks both make sense, and one check can say both.
+    if token.word == .Check { return stop(mut p, .BadFieldOption, span_of(token), "This field already has a check. Join the two conditions with and.", .None) }
     let text = if token.word == .On { "on delete" } else { lower(p, token) }
     stop(mut p, .BadFieldOption, span_of(token), "This field already has $text. Keep one of them.", .None)
 }

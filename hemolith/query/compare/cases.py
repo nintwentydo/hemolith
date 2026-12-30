@@ -3,10 +3,11 @@
     python3 cases.py write                     rewrite the committed files
     python3 cases.py run --count 20000 --seed 7   check a bigger, fresh set and leave no files behind
 
-There are five files, and nothing in them comes from Hemolith:
+There are six files, and nothing in them comes from Hemolith:
 
 reads.txt     A query and the tree grammar.py reads from it, or ! if it refuses. See README.md.
 structure.txt A create, alter or drop and the tree it was made from. grammar.py has none of these.
+headings.txt  A query and what each of its columns is called, or ! if two are called the same.
 deep.txt      A request with an expression at a depth limit or just over, its tree or !, and its depth.
 values.txt    An expression and what SQLite makes of it for five rows, nulls included.
 literals.txt  A number, date, time, timestamp, JSON, bytes or row ID, and what Python makes of it.
@@ -127,9 +128,13 @@ class Maker:
         return re.findall(r'\w+|\.', path)
 
     def spell(self, tokens):
-        """Joins tokens with odd spacing, comments and case, which never change the meaning."""
+        """Joins tokens with odd spacing, comments and case, which only change what a column is called."""
+        return self.place(tokens)[0]
+
+    def place(self, tokens):
+        """The same, with where each token starts and ends."""
         plain = self.r.random() < .3
-        out = ''
+        out, spans = '', []
         for t in tokens:
             if isinstance(t, Keyword) and not plain:
                 t = self.r.choice([t, t, t.upper(), t.title()])
@@ -144,7 +149,8 @@ class Maker:
                 if (wordy or clash) and not gap:
                     gap = ' '
             out += gap + t
-        return out
+            spans.append((len(out) - len(t), len(out)))
+        return out, spans
 
     def slot(self, least, depth):
         """An expression for a place that needs one holding at least this tightly."""
@@ -303,9 +309,9 @@ class Maker:
             tokens, node = self.slot(OR, depth)
             is_field = re.fullmatch(r'[A-Za-z_][\w.]*', node[1]) and node[1] not in ('null', 'true', 'false')
             head = node[1].split('.')[-1] if is_field else '_'
-            # one(...).name is headed name too, though the tree doesn't say so. -0 is the same int as 0.
+            # one(...).name is headed name too, though the tree doesn't say so. Two columns with the same
+            # tree might also be spelled the same.
             real = re.split(r'[ .]', node[1][:-1])[-1] if node[1].startswith('(get ') else node[1] if head == '_' else head
-            real = real.replace('(- 0)', '0')
             if r.random() < .3 or real in seen:
                 real = head = f'h{i}'
                 tokens = [*tokens, *k('as'), head]
@@ -654,6 +660,33 @@ def reads(seed, count, room=None, corpus=True):
     return lines
 
 
+def headings(seed, count):
+    """Lines of query and what each column is called, from where its first and last tokens landed."""
+    maker = Maker(seed)
+    r, lines = maker.r, []
+    for _ in range(count):
+        tokens, columns, places = k('select'), [], []
+        for i in range(r.choice([1, 2, 3, 4])):
+            # The same column again is only a clash if it's also spelled the same.
+            column = r.choice(columns) if columns and r.random() < .3 else maker.slot(OR, r.choice([0, 0, 1, 2]))
+            columns.append(column)
+            tokens += [','] if i else []
+            first = len(tokens)
+            tokens += column[0]
+            last = len(tokens) - 1
+            is_field = re.fullmatch(r'[A-Za-z_][\w.]*', column[1][1]) and column[1][1] not in ('null', 'true', 'false')
+            if (is_field or column[1][1].startswith('(get ')) and tokens[last] != ')':
+                first = last
+            if r.random() < .15:
+                tokens += [*k('as'), maker.name()]
+                first = last = len(tokens) - 1
+            places.append((first, last))
+        query, spans = maker.place([*tokens, *k('from'), 'T'])
+        names = [query[spans[first][0]:spans[last][1]] for first, last in places]
+        lines.append('\t'.join(escape(x) for x in [query, *(['!'] if len(set(names)) < len(names) else names)]))
+    return lines
+
+
 def structures(seed, count):
     """Lines of command and the tree it was made from."""
     maker = Maker(seed)
@@ -861,7 +894,8 @@ def one_uuid(r):
 def save(folder, seed, count, room=None):
     """Writes the files. Without a limit on room, the work is split between processes."""
     if room:
-        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5), 'deep.txt': deeps(seed, 2 * len(CLAUSES)),
+        parts = {'reads.txt': reads(seed, count, room), 'structure.txt': structures(seed, count // 5),
+                 'headings.txt': headings(seed, count // 5), 'deep.txt': deeps(seed, 2 * len(CLAUSES)),
                  'values.txt': values(seed, count // 2), 'literals.txt': literals(seed, count)}
     else:
         pieces = 8
@@ -870,6 +904,7 @@ def save(folder, seed, count, room=None):
             many = {
                 'reads.txt': [pool.submit(reads, f'{seed}/{i}', each, corpus=i == 0) for i in range(pieces)],
                 'structure.txt': [pool.submit(structures, f'{seed}/{i}', each) for i in range(pieces)],
+                'headings.txt': [pool.submit(headings, f'{seed}/{i}', each) for i in range(pieces)],
                 'deep.txt': [pool.submit(deeps, f'{seed}/{i}', each // 20) for i in range(pieces)],
                 'values.txt': [pool.submit(values, f'{seed}/{i}', each // 2) for i in range(pieces)],
                 'literals.txt': [pool.submit(literals, f'{seed}/{i}', each) for i in range(pieces)],
