@@ -53,6 +53,13 @@ priv fn cast() -> Cast needs { std.sys.Random } fails { Error } {
     Cast { state: s, root, max, mia, una, sam }
 }
 
+/// Whether names lead to the right IDs, with none missing or left over. Saved bytes don't show this.
+priv fn names_match(s: State) -> bool {
+    for u in s.users { if s.user_ids.get_cloned_str(u.name) != .Some(u.id) { return false } }
+    for r in s.roles { if s.role_ids.get_cloned_str(r.name) != .Some(r.id) { return false } }
+    s.user_ids.len() == s.users.len() && s.role_ids.len() == s.roles.len()
+}
+
 /// Runs every operation as `by`, naming `user` and `role`, and answers with the error each one gave.
 /// Each starts from the same state, and has to leave it alone when it fails.
 priv fn try_everything(s: State, by: Login, user: str, role: str) -> Vec<str> needs { std.sys.Random } {
@@ -79,6 +86,7 @@ priv fn try_everything(s: State, by: Login, user: str, role: str) -> Vec<str> ne
             "ok"
         } catch { e => error_word(e) }
         if reply != "ok" { assert c.to_bytes() == before }
+        assert names_match(c)
         replies.push(reply)
     }
     replies
@@ -310,6 +318,34 @@ test "running out of IDs is an error, and nothing changes" {
     }
 }
 
+test "the ID of a removed user or role is never given out again" {
+    provide { std.sys.Random.Fixed } {
+        let c = cast()?
+        let used_users: Set<u64> = Set.new()
+        let used_roles: Set<u64> = Set.new()
+        for u in c.state.users { let _ = used_users.insert(u.id) }
+        for r in c.state.roles { let _ = used_roles.insert(r.id) }
+        for i in 0u64..20 {
+            // Take away the newest, the oldest or both, then use the names again.
+            if i % 3 != 1 { let _ = c.state.remove_user(c.root, "sam")?; c.state.remove_role(c.root, "writer")? }
+            if i % 3 != 0 { let _ = c.state.remove_user(c.root, "max")?; c.state.remove_role(c.root, "reader")? }
+            // Saving and reading back doesn't forget where the IDs were up to.
+            if i % 2 == 0 { c.state = State.from_bytes(c.state.to_bytes())? }
+            for name in ["max", "sam"] {
+                if c.state.user_ids.contains_str(name) { continue }
+                let _ = taken(c.state.create_user(c.root, name, .Manager, [], .Some(a_password(name)))?)
+                assert used_users.insert(c.state.users[c.state.users.len() - 1].id)
+            }
+            for name in ["reader", "writer"] {
+                if c.state.role_ids.contains_str(name) { continue }
+                c.state.create_role(c.root, name)?
+                assert used_roles.insert(c.state.roles[c.state.roles.len() - 1].id)
+            }
+        }
+        assert used_users.len() > 25 && used_roles.len() > 25
+    }
+}
+
 test "each error has its own short code" {
     let need: Need = .Structure { database: 1 }
     let codes = [e.code() for e in [
@@ -358,6 +394,7 @@ test "a password needs 20 characters, and they count as characters rather than b
             ]
             for reply in replies { assert reply == (if fine { "ok" } else { "password_too_short" }) }
             assert (c.state.to_bytes() == before) == !fine
+            assert names_match(c.state)
         }
     }
 }
@@ -445,7 +482,7 @@ priv fn all_fail(c: Cast) -> bool needs { std.sys.Random } {
         try { let _ = taken(s.replace_password(c.max, "una", .None)?); "ok" } catch { e => e.code() },
         try { let _ = taken(s.add_admin_without_login("new admin", .None)?); "ok" } catch { e => e.code() },
     ]
-    codes == ["random_failed", "random_failed", "random_failed"] && s.to_bytes() == before
+    codes == ["random_failed", "random_failed", "random_failed"] && s.to_bytes() == before && names_match(s)
 }
 
 test "nothing changes when the machine has no random bytes to give" {

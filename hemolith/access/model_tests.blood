@@ -40,9 +40,10 @@ priv struct World { priv people: Vec<Person>, priv roles: u8 }
 /// login they had.
 @derive(Copy, Eq)
 priv enum Act {
-    Create { by: u8, who: u8, rank: Rank, roles: u8 },
+    /// `short` is for a password that's too short.
+    Create { by: u8, who: u8, rank: Rank, roles: u8, short: bool },
     Remove { by: u8, who: u8 },
-    Password { by: u8, who: u8 },
+    Password { by: u8, who: u8, short: bool },
     Give { by: u8, who: u8, role: u8 },
     Take { by: u8, who: u8, role: u8 },
     Hand { by: u8, who: u8, role: u8 },
@@ -102,12 +103,13 @@ priv fn change(mut w: World, a: Act, slip: Slip) -> str {
     let admin = boss.rank == .Admin
     if !admin && boss.rank != .Manager { return "not_allowed" }
     match a {
-        .Create { who, rank, roles, .. } => {
+        .Create { who, rank, roles, short, .. } => {
             if !admin && rank != .Ordinary { return "not_allowed" }
             if w.people[who.to_u64()].rank != .Absent { return "name_taken ${PEOPLE[who.to_u64()]}" }
             for r in 0u8..4 {
                 if has(roles, r) && !knows_role(w, boss, r, slip) { return "unknown_role ${ROLES[r.to_u64()]}" }
             }
+            if short { return "password_too_short" }
             let maker = if admin { NOBODY } else { by }
             let seen_by = if admin { 0 } else { person_bit(by) }
             w.people[who.to_u64()] = Person { rank, maker, roles, seen_by }
@@ -133,10 +135,11 @@ priv fn change(mut w: World, a: Act, slip: Slip) -> str {
             }
             "ok ${sorted_names(gone)}"
         },
-        .Password { who, .. } => {
+        .Password { who, short, .. } => {
             let target = w.people[who.to_u64()]
             let anyone = slip == .ManagerResetsAnyone && target.rank != .Absent
             if !manages(boss, by, target) && !anyone { return "unknown_user ${PEOPLE[who.to_u64()]}" }
+            if short { return "password_too_short" }
             w.people[who.to_u64()].seen_by = if admin { 0 } else { person_bit(by) }
             "ok"
         },
@@ -280,15 +283,17 @@ priv fn requests(m: Rules, by: u8, admin: bool, mut out: Vec<Act>) {
         let rank = m.cast[who.to_u64()]
         if rank == .Absent { continue }
         if rank == .Ordinary {
-            for roles in 0u8..4 { out.push(.Create { by, who, rank, roles }) }
+            for roles in 0u8..4 { out.push(.Create { by, who, rank, roles, short: false }) }
             // Only an admin could, and that would only add more of the same to the model.
             if !admin {
-                out.push(.Create { by, who, rank: .Manager, roles: 0 })
-                out.push(.Create { by, who, rank: .Admin, roles: 0 })
+                out.push(.Create { by, who, rank: .Manager, roles: 0, short: false })
+                out.push(.Create { by, who, rank: .Admin, roles: 0, short: false })
             }
-        } else { out.push(.Create { by, who, rank, roles: 0 }) }
+        } else { out.push(.Create { by, who, rank, roles: 0, short: false }) }
+        out.push(.Create { by, who, rank, roles: 0, short: true })
         out.push(.Remove { by, who })
-        out.push(.Password { by, who })
+        out.push(.Password { by, who, short: false })
+        out.push(.Password { by, who, short: true })
         for role in 0u8..MODEL_ROLES {
             let own = rank == .Admin || (rank == .Manager && !m.own_roles)
             if !(admin && own) { out.push(.Give { by, who, role }) }
@@ -306,9 +311,10 @@ priv fn requests(m: Rules, by: u8, admin: bool, mut out: Vec<Act>) {
 /// One of each request, from someone with no right to any. The answer doesn't depend on the rest.
 priv fn one_of_each(m: Rules, by: u8, mut out: Vec<Act>) {
     let who = m.cast.len().to_u8() - 1
-    out.push(.Create { by, who, rank: .Ordinary, roles: 1 })
+    out.push(.Create { by, who, rank: .Ordinary, roles: 1, short: false })
+    out.push(.Create { by, who, rank: .Ordinary, roles: 0, short: true })
     out.push(.Remove { by, who })
-    out.push(.Password { by, who })
+    out.push(.Password { by, who, short: false })
     out.push(.Give { by, who, role: 0 })
     out.push(.Take { by, who, role: 0 })
     out.push(.Hand { by, who: 1, role: 0 })
@@ -404,10 +410,10 @@ priv fn Real.send(mut r: Real, login: Login, a: Act) -> str {
     let seer: Option<(u8, Login)> = if manager { .Some((by, login)) } else { .None }
     try {
         match a {
-            .Create { who, rank, roles, .. } => {
+            .Create { who, rank, roles, short, .. } => {
                 let kind: Kind = match rank { .Admin => .Admin, .Manager => .Manager, _ => .Ordinary }
                 let names = [ROLES[i.to_u64()].clone() for i in 0u8..4 if has(roles, i)]
-                let text = r.next_password(who.to_u64(), seer)
+                let text = if short { std.text.repeat("é", 19) } else { r.next_password(who.to_u64(), seer) }
                 provide { std.sys.Random.Fixed } {
                     let _ = taken(r.state.create_user(login, PEOPLE[who.to_u64()], kind, names, .Some(text.clone()))?)
                 }
@@ -415,8 +421,8 @@ priv fn Real.send(mut r: Real, login: Login, a: Act) -> str {
                 "ok"
             },
             .Remove { who, .. } => "ok ${sorted_names(r.state.remove_user(login, PEOPLE[who.to_u64()])?)}",
-            .Password { who, .. } => {
-                let text = r.next_password(who.to_u64(), seer)
+            .Password { who, short, .. } => {
+                let text = if short { std.text.repeat("é", 19) } else { r.next_password(who.to_u64(), seer) }
                 provide { std.sys.Random.Fixed } {
                     let _ = taken(r.state.replace_password(login, PEOPLE[who.to_u64()], .Some(text))?)
                 }
@@ -490,6 +496,8 @@ priv fn Real.look(r: Real) -> World {
             }
         }
     }
+    // A name left behind by someone who isn't there, or one that leads to the wrong user.
+    if !names_match(r.state) { people[0].working = 100 }
     World { people, roles }
 }
 
@@ -545,14 +553,20 @@ priv fn prove(name: str, m: Rules, states: u64) needs { std.test.Asserts } {
     ).assert_proved()
 }
 
+@tag("slow")
+@timeout(ms: 300_000)
 test "in every order, a manager login reaches no further than its list: two managers and two users" {
     prove("two managers, two users", Rules { cast: [.Admin, .Absent, .Manager, .Manager, .Ordinary, .Ordinary] }, 4073)
 }
 
+@tag("slow")
+@timeout(ms: 300_000)
 test "in every order, a manager login reaches no further than its list: managers with roles of their own" {
     prove("own roles", Rules { cast: [.Admin, .Absent, .Manager, .Manager, .Ordinary], own_roles: true }, 3893)
 }
 
+@tag("slow")
+@timeout(ms: 300_000)
 test "in every order, a manager login reaches no further than its list: admins and roles that come and go" {
     prove("coming and going", Rules { cast: [.Admin, .Admin, .Manager, .Ordinary, .Ordinary], roles_move: true }, 1773)
 }
@@ -601,10 +615,10 @@ priv fn some_act(mut t: std.Tape, w: World) -> Act {
     let kind = t.pick(24)
     if kind < 7 {
         let rank: Rank = if t.pick(8) == 0 { .Admin } else if t.pick(3) == 0 { .Manager } else { .Ordinary }
-        return .Create { by, who, rank, roles: if t.pick(2) == 0 { 0 } else { 1u8 << role } }
+        return .Create { by, who, rank, roles: if t.pick(2) == 0 { 0 } else { 1u8 << role }, short: t.pick(12) == 0 }
     }
     if kind < 9 { return .Remove { by, who } }
-    if kind < 11 { return .Password { by, who } }
+    if kind < 11 { return .Password { by, who, short: t.pick(6) == 0 } }
     // Half of the requests about roles go to a manager's user, or to its manager.
     let theirs = [i for i in 0u8..8 if w.people[i.to_u64()].maker != NOBODY]
     let user = if theirs.is_empty() || t.pick(2) == 0 { who } else { theirs[t.pick(theirs.len())] }
