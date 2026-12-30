@@ -171,12 +171,12 @@ class Maker:
         if kind in ('and', 'or'):
             least = NOT if kind == 'and' else AND
             tokens, first = self.slot(least, depth - 1)
-            # A bracketed run at the front joins this one.
+            # A run in brackets joins this one.
             parts = list(first[2]) if first[0] == kind else [first[1]]
             for _ in range(r.choice([1, 1, 2, 3])):
                 more, node = self.slot(least, depth - 1)
                 tokens += [Keyword(kind), *more]
-                parts.append(node[1])
+                parts += node[2] if node[0] == kind else [node[1]]
             return tokens, (kind, f'({kind} {" ".join(parts)})', parts), AND if kind == 'and' else OR
         if kind == 'not':
             tokens, node = self.slot(NOT, depth - 1)
@@ -584,10 +584,10 @@ class Maker:
             form, shape, least, level, more = r.choice(PLACES)
             for _ in range((holds < least) + (brackets and r.random() < .4)):
                 text, around = f'({text})', around + 1
-            word = form.split()[1] if form.startswith('@ ') else ''
+            word = shape[1:].split()[0]
             if word in ('and', 'or') and tree.startswith(f'({word} '):
-                # A run at the front joins this one, so there's no new level.
-                tree = f'{tree[:-1]} a)'
+                # A run inside another joins it, so there's no new level.
+                tree = shape.replace('@', tree[len(word) + 2:-1])
             else:
                 tree, levels = shape.replace('@', tree), levels + 1
             text, holds, around = form.replace('@', text), level, around + more

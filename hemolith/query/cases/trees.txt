@@ -48,13 +48,20 @@ a <= b	(<= a b)
 null is null	(null null)
 true and false	(and true false)
 
--- A run of and or or is one flat list. Brackets at the front change nothing, and brackets later do.
+-- A run of and or or is one flat list, and brackets inside it change nothing. In a sum they do.
 a and b and c	(and a b c)
 (a and b) and c	(and a b c)
 ((a and b) and c) and d	(and a b c d)
-a and (b and c)	(and a (and b c))
+a and (b and c)	(and a b c)
+a and (b and (c and d) and e) and f	(and a b c d e f)
+a and (b or (c or d) and e)	(and a (or b (and (or c d) e)))
+(a and b) and (c and d)	(and a b c d)
+a and not (b and c)	(and a (not (and b c)))
+a and (b and c) = d	(and a (= (and b c) d))
+a + (b + c)	(+ a (+ b c))
+a * (b * c)	(* a (* b c))
 (a or b) or c	(or a b c)
-a or (b or c)	(or a (or b c))
+a or (b or c)	(or a b c)
 (a or b) and c	(and (or a b) c)
 ((a))	a
 

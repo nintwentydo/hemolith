@@ -165,8 +165,19 @@ test "limits: depth" {
         assert column("${times(start, most - 1)}a") == "ok"
         assert column("${times(start, most)}a") == "too_deep"
     }
-    assert column("${times("a and (", most - 1)}a${times(")", most - 1)}") == "ok"
-    assert column("${times("a and (", most)}a${times(")", most)}") == "too_deep"
+    // Brackets inside a run of `and` join it, so it's one level, but only so many can be open at once.
+    assert column("${times("a and (", most)}a${times(")", most)}") == "ok"
+    assert column("${times("a and (", most + 1)}a${times(")", most + 1)}") == "too_deep"
+    assert column("a and (b and (a${times("+a", most - 2)}))") == "ok"
+    assert column("a and (b and (a${times("+a", most - 1)}))") == "too_deep"
+    assert column("a and (a and ${times("not ", most - 2)}a)") == "ok"
+    assert column("a and (a and ${times("not ", most - 1)}a)") == "too_deep"
+    assert column("a or (a and ${times("not ", most - 2)}a)") == "too_deep"
+    // `and` inside `or` inside `and` is a level each. `a and a` is two levels, and each pair around it adds two.
+    let mixed = "${times("a and (a or (", most / 2 - 1)}a and a${times("))", most / 2 - 1)}"
+    assert column(mixed) == "ok"
+    assert column("a and ($mixed)") == "ok"
+    assert column("a or ($mixed)") == "too_deep"
     assert column("${times("(", most)}a${times(")", most)}") == "ok"
     assert column("${times("(", most + 1)}a${times(")", most + 1)}") == "too_deep"
     assert column("${times("min(", most - 1)}a${times(")", most - 1)}") == "ok"

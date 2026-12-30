@@ -89,11 +89,16 @@ test "hostile: one thing over and over" {
     // Each of these has as many levels as it's allowed.
     let right = "${times("a + (", MAX_DEPTH - 1)}a${times(")", MAX_DEPTH - 1)}, "
     let runs = "${times("(a and b or ", MAX_DEPTH / 2 - 1)}a${times(")", MAX_DEPTH / 2 - 1)}, "
+    // Each bracket joins the run around it, so what's inside moves every time.
+    let inner = "a and (${times("a and (", MAX_DEPTH - 2)}"
+    let ends = "a${times(")", MAX_DEPTH - 1)}"
     let calls = "${times("list(a, b, ", MAX_DEPTH - 1)}a${times(" from T)", MAX_DEPTH - 1)}, "
-    let cases: [(str, str, str, str); 49] = [
+    let cases: [(str, str, str, str); 51] = [
         ("select a from T order by ", right, "a", "ok"),
         ("select a from T order by ", runs, "a", "ok"),
         ("select a from T order by ", calls, "a", "ok"),
+        ("select a from T where $inner", "a and ", ends, "ok"),
+        ("select a from T where ${times("(", MAX_DEPTH - 1)}", "a and ", "a${times(") and a", MAX_DEPTH - 1)}", "ok"),
         ("select ", "(", "", "too_deep"),
         ("select ", "not ", "", "too_deep"),
         ("select ", "- ", "", "too_deep"),

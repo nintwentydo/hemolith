@@ -186,9 +186,10 @@ pub enum Expr {
     Compare { op: CompareOp, left: ExprId, right: ExprId },
     IsNull { value: ExprId, negated: bool },
     Not(ExprId),
-    /// Two or more conditions joined by `and`. The first is never another `And`.
+    /// Two or more conditions joined by `and`. None of them is another `And`, because brackets there
+    /// change nothing.
     And(ExprList),
-    /// Two or more conditions joined by `or`. The first is never another `Or`.
+    /// Two or more conditions joined by `or`. None of them is another `Or`.
     Or(ExprList),
     /// `now()`.
     Now,
