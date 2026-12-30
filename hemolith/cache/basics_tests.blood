@@ -1,0 +1,64 @@
+/// One thread, one step at a time.
+namespace hemolith.cache
+
+priv fn small(frames: u64, seats: u64) -> Config { Config { bytes: size_with(frames, seats), seats } }
+
+priv fn at(page: u32, sum: u32) -> hemolith.pages.PageRef { hemolith.pages.PageRef { page, sum } }
+
+priv fn see<S: Steps + std.Shareable>(r: Reader<S>, a: hemolith.pages.PageRef) -> Seen {
+    let seen = Seen.Nothing
+    let found = r.look(a) { p => seen = check(p, a.page, 1) }
+    if found { seen } else { .Nothing }
+}
+
+test "a page is found once it's put, and gone once it's forgotten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(4, 2))?
+        defer Cache.close(move c)
+        let s = c.open_seat()?
+        defer Seat.close(move s)
+        let r = s.reader(file)
+        assert c.stats().frames == 4
+        assert see(r, at(7, 1)) == .Nothing
+        let one = page_words(7, 1)?
+        let two = page_words(7, 2)?
+        let t1 = c.put(at(7, 1), one.as_view())?
+        assert see(r, at(7, 1)) == .Whole { version: 1 }
+        assert see(r, at(7, 2)) == .Nothing
+        // The same number and the same checksum, with other contents.
+        let t2 = c.put(at(7, 1), two.as_view())?
+        assert see(r, at(7, 1)) == .Whole { version: 2 }
+        assert !c.written(t1)
+        assert c.written(t2)
+        assert !c.written(t2)
+        assert see(r, at(7, 1)) == .Whole { version: 2 }
+        c.forget(7)
+        assert see(r, at(7, 1)) == .Nothing
+        assert audit(c) == ""
+    }
+}
+
+/// Puts a page in each of two caches, and hands the first one the other's ticket. Returns whether it was taken, and how
+/// many pages the first still has to save.
+priv fn mix_up(broken: Rule) -> (bool, u64) fails { Error, std.NotFound } {
+    let one = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move one)
+    let two = Cache.with_steps(Broken { rule: broken }, small(4, 1))?
+    defer Cache.close(move two)
+    let page = page_words(7, 1)?
+    // The same page and the same count of puts, so only the cache is different.
+    let own = one.put(at(7, 1), page.as_view())?
+    let other = two.put(at(7, 1), page.as_view())?
+    let taken = one.written(other)
+    let left = one.stats().unwritten
+    let _ = one.written(own)
+    (taken, left)
+}
+
+test "a ticket from another cache does nothing" {
+    assert mix_up(.None)? == (false, 1u64)
+    assert mix_up(.MatchCache)? == (true, 0u64)
+}
