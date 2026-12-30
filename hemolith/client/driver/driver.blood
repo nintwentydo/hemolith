@@ -11,7 +11,7 @@
 /// {"id":7,"tries":1,"outcome":"worked","write_id":"019b…","answer":{…}}
 /// ```
 ///
-/// `do` is `read`, `read_each`, `write` or `structure`, and `request` is one as in `format.md`. The settings are
+/// `do` is `read`, `read_each`, `write` or `structure`, and `request` is one as in `hemolith/wire/README.md`. The settings are
 /// the whole numbers in `hemolith.client.Settings`, and `threads`. With more than one thread, lines can come
 /// back in any order.
 namespace client_driver

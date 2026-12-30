@@ -112,11 +112,9 @@ priv fn explain(u: cli.Usage, args: Vec<str>) -> str {
     if !args.is_empty() && args[0].starts_with("-") { return "Say run or shell first, and put the options after it. $more" }
     let what = match u.kind {
         .Error { err: .UnknownFlag { flag, suggestion, .. } } => {
-            // Everything from the `=` on is a value.
-            let name = flag[0..flag.find("=") ?? flag.len()]
             if flag.contains(" ") || flag.contains("\n") { return "A request that starts with a comment looks like an option. Use --file or standard input for it, or put -- by itself before it. $more" }
             let hint = if suggestion is .Some(s) { " Did you mean $s?" } else { "" }
-            "There's no option called $name.$hint"
+            "There's no option called $flag.$hint"
         },
         .Error { err: .UnexpectedArgument { .. } } => "There's more here than one request. Put quotes around the whole request.",
         .Error { err: .UnknownSubcommand { .. } | .MissingSubcommand { .. } } => "The first word has to be run or shell.",

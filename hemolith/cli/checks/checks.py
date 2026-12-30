@@ -150,6 +150,7 @@ def json_is_what_the_server_sent(b):
         assert status == 200
         code, out, said = b.run("run", f"select {query}", "--format", "json", *[a for k, v in parameters.items() for a in ("--param-json", f"{k}={json.dumps(v)}")])
         assert (code, said) == (0, "") and out == body.decode() + "\n", f"{query} came out differently"
+    assert json.loads(b.run("run", "change 3", "--format", "json")[1]) == {"changed": 3, "complete": True}
     code, out, _ = b.run("run", "select echo", *nasty_parameters(), "--format", "json")
     assert code == 0 and not UNSAFE.search(out) and out.count("\n") == 1
     assert json.loads(out)["rows"] == [NASTY], "text changed on the way"
@@ -240,15 +241,21 @@ COLUMNS_WITH_ESCAPES = b'{"columns":[{"name":"\\u001b[1mbold\\n","type":"text"}]
 @check
 def a_big_answer_streams(b):
     n = 300_000
-    with open(b.folder / "big.csv", "wb") as out:
-        process = subprocess.Popen([b.tool, "run", f"select rows {n}", "--format", "csv", "--password-file", b.file], env=b.env(), stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-        _, status, used = os.wait4(process.pid, 0)
-        process.returncode = os.waitstatus_to_exitcode(status)
-        process.stderr.close()
-    assert process.returncode == 0
-    with open(b.folder / "big.csv", "rb") as f:
-        assert sum(1 for _ in f) == n + 1
-    assert used.ru_maxrss < 60 * 1024, f"it took {used.ru_maxrss // 1024} MB"
+
+    def one(form):
+        with open(b.folder / f"big.{form}", "wb") as out:
+            process = subprocess.Popen([b.tool, "run", f"select rows {n}", "--format", form, "--password-file", b.file], env=b.env(), stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            _, status, used = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            process.stderr.close()
+        assert process.returncode == 0
+        got = (b.folder / f"big.{form}").read_bytes()
+        # A table has two lines above its rows and one below. JSON is all on one line.
+        assert len(json.loads(got)["rows"]) == n if form == "json" else got.count(b"\n") == n + (3 if form == "table" else 1), f"the {form} has the wrong number of rows"
+        assert used.ru_maxrss < 60 * 1024, f"the {form} took {used.ru_maxrss // 1024} MB"
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(one, ("table", "json", "csv")))
 
 
 # --- How it ends ----------------------------------------------------------------------------------------

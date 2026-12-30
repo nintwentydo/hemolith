@@ -254,7 +254,7 @@ CASES = [
     ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "answer_too_big")),
     ("an error that never ends", Server(endless(CHUNKED.replace(b"200", b"400"), b"10000\r\n" + b" " * 65536 + b"\r\n")), [write()], [ONE], ends("unknown", "bad_answer")),
     ("bytes left after a reply", Server(reply(DONE + b"HTTP/1.1 200 OK\r\n", length=len(DONE))), [write(), write()], [ONE], both(ends("worked"), connections(2))),
-    ("a late reply that nobody asked for", Server(then_nameless(200, NINE, 0.05), OK), [write(), 0.3, write()], [], both(ends("worked"), changed(1), connections(2))),
+    ("a late reply that nobody asked for", Server(then_nameless(200, NINE, 0.05), OK), [write(), 2, write()], [ONE], both(ends("worked"), changed(1), connections(2))),
     # These come in place of the reply to the second write, which has happened.
     ("a reply with no name", Server(OK, raw(nameless(200, NINE)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
     ("a refusal with no name on a used connection", Server(OK, raw(nameless(400, SETTLED)), OK), [write(), write()], [], both(ends("worked"), changed(1), connections(2))),
