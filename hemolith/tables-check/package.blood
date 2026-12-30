@@ -1,0 +1,10 @@
+Package {
+    name: "hemolith.tables_check"
+    entry: "hemolith.tables_check.main"
+    caps: [.Fs, .Clock, .Random, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "hemolith.value", caps: [] },
+        Dep { name: "hemolith.schema", caps: [] },
+        Dep { name: "hemolith.run", caps: [] },
+    ]
+}

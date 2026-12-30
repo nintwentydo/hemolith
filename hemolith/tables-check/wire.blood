@@ -1,0 +1,178 @@
+// What the driver says and what it hears, one JSON object a line.
+//
+// Every value is text, or null if it's missing. That keeps JSON's own numbers out of it:
+//
+//   text, JSON                     as it is
+//   boolean                        true or false
+//   bytes                          hex
+//   int, date, time, timestamp     the whole number that Hemolith keeps
+//   decimal                        its digits, such as 1.50
+//   float                          its 64 bits as a whole number
+//   enum                           the choice
+//   reference                      the table's number, a slash, and the row's ID
+namespace hemolith.tables_check
+
+@derive(std.Json)
+priv enum Ask {
+    /// Opens the database in a folder, making it first if `make` says so.
+    Open { folder: str, make: bool, log_limit: Option<u64> },
+    Close,
+    /// Sets the clock, in milliseconds since 1970. It stands still until the next one.
+    Clock { ms: i64 },
+    /// Starts one moment with a layer over it. Everything down to `Settle` goes to the newest moment that hasn't ended. Starting
+    /// another one first makes two requests that overlap.
+    Start,
+    /// Ends the newest moment, whatever state its request is in.
+    End,
+    /// Moves what's in the log into the data file.
+    Tidy,
+    /// The layer's own full check of this moment.
+    Check,
+    Look { look: Look },
+    /// `structure` is the number to begin with, if it isn't the one this moment has.
+    Begin { structure: Option<u64> },
+    Earlier { key: Key },
+    Insert { table: u32, id: Option<str>, values: Vec<Option<str>> },
+    Update { table: u32, number: u64, values: Vec<Option<str>> },
+    Delete { table: u32, numbers: Vec<u64>, most: u64 },
+    Restructure { changes: Vec<Change> },
+    Finish { key: Option<Key>, reply: str },
+    KeepRefusal { key: Key, reply: str },
+    Undo,
+    Settle,
+}
+
+/// `print` becomes the fingerprint.
+@derive(std.Json)
+priv struct Key { id: str, print: u64 }
+
+@derive(std.Json)
+priv enum Change {
+    CreateTable { name: str, fields: Vec<Field>, uniques: Vec<Vec<str>>, ends: Option<Ends> },
+    DropTable { table: str },
+    RenameTable { table: str, to: str },
+    AddField { table: str, field: Field },
+    DropField { table: str, field: str },
+    RenameField { table: str, field: str, to: str },
+    SetType { table: str, field: str, kind: Kind },
+    SetOptional { table: str, field: str, optional: bool },
+    SetOnDelete { table: str, field: str, rule: str },
+    AddUnique { table: str, fields: Vec<str> },
+    DropUnique { table: str, fields: Vec<str> },
+    SetEnds { table: str, ends: Option<Ends> },
+    CreateIndex { table: str, fields: Vec<IndexField> },
+    DropIndex { table: str, fields: Vec<IndexField> },
+    DropChoice { table: str, field: str, choice: str },
+}
+
+@derive(std.Json)
+priv struct Field { name: str, kind: Kind, optional: bool, default: Option<str>, on_delete: Option<str> }
+
+/// `name` is the type's own name. `list` has the choices of an enum, or the tables of a reference.
+@derive(std.Json)
+priv struct Kind { name: str, places: u8 = 0, list: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct Ends { first: str, second: str, both_ways: bool }
+
+@derive(std.Json)
+priv struct IndexField { name: str, descending: bool }
+
+/// What to read, in batches of these sizes.
+@derive(std.Json)
+priv struct Look {
+    rows: u64,
+    bytes: u64,
+    numbers: u64,
+    tables: Vec<LookTable>,
+    ranges: Vec<LookRange>,
+    links: Vec<LookLinks>,
+    targets: Vec<LookTargets>,
+}
+
+@derive(std.Json)
+priv struct LookTable { table: u32, get: Vec<u64>, find: Vec<str> }
+
+@derive(std.Json)
+priv struct LookRange { index: u32, backwards: bool, from: Option<Edge>, to: Option<Edge> }
+
+/// The values of the first few fields of an index. The edge is just before every key that starts with them, or just after.
+@derive(std.Json)
+priv struct Edge { values: Vec<Option<str>>, after: bool }
+
+@derive(std.Json)
+priv struct LookLinks { index: u32, table: u32, numbers: Vec<u64> }
+
+@derive(std.Json)
+priv struct LookTargets { index: u32, table: u32 }
+
+@derive(std.Json)
+priv enum Answer {
+    Fine,
+    Refused { why: Refusal },
+    /// What `Start` and `Restructure` say. The number is 0 if it isn't known yet.
+    Structure { structure: StructureSays },
+    Inserted { id: str, number: u64 },
+    /// What a delete cleared.
+    Cleared { rows: Vec<Spot> },
+    /// new, same, different or expired. `reply` came with `same`.
+    Earlier { word: str, reply: Option<str> },
+    Seen { seen: Seen },
+    Problems { all: Vec<str> },
+}
+
+@derive(std.Json, Copy)
+priv struct Spot { table: u32, number: u64 }
+
+@derive(std.Json)
+priv struct Refusal {
+    code: str,
+    table: Option<u32> = .None,
+    index: Option<u32> = .None,
+    slot: Option<u16> = .None,
+    /// Which step of a structure change, and the change and the table that the step is for.
+    step: Option<u64> = .None,
+    change: Option<u64> = .None,
+    ids: Vec<str> = [],
+    target: Option<str> = .None,
+    blockers: Vec<BlockerSays> = [],
+    detail: str = "",
+}
+
+@derive(std.Json)
+priv struct BlockerSays { table: u32, slot: u16, count: u64, first: Vec<str> }
+
+@derive(std.Json)
+priv struct StructureSays { number: u64, tables: Vec<TableSays> }
+
+@derive(std.Json)
+priv struct TableSays { number: u32, name: str, fields: Vec<FieldSays>, uniques: Vec<UniqueSays>, indexes: Vec<IndexSays> }
+
+@derive(std.Json)
+priv struct FieldSays { slot: u16, name: str, index: Option<u32> }
+
+@derive(std.Json)
+priv struct UniqueSays { number: u32, slots: Vec<u16> }
+
+@derive(std.Json)
+priv struct IndexSays { number: u32, slots: Vec<u16>, descending: Vec<bool> }
+
+/// What came back, in the order it was asked for.
+@derive(std.Json)
+priv struct Seen {
+    tables: Vec<SeenTable> = [],
+    ranges: Vec<Vec<u64>> = [],
+    links: Vec<Vec<Vec<SeenLink>>> = [],
+    targets: Vec<Vec<u64>> = [],
+    /// Promises about batches and bytes that the layer broke.
+    faults: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct SeenTable { rows: Vec<SeenRow>, get: Vec<Option<SeenRow>>, find: Vec<Option<SeenRow>>, numbers: Vec<Option<u64>>, highest: Option<u64> }
+
+@derive(std.Json)
+priv struct SeenRow { n: u64, id: str, v: Vec<Option<str>> }
+
+@derive(std.Json)
+priv struct SeenLink { n: u64, other: Option<u64> }

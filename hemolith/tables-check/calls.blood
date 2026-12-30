@@ -1,0 +1,135 @@
+// One call to `Changes` or `Rows` for each line, and what it said.
+namespace hemolith.tables_check
+
+/// What one moment's caller has to remember.
+priv struct Caller {
+    /// The structure that this moment has, and the one its request has made since.
+    known: hemolith.run.Structure,
+    schema: hemolith.schema.Schema,
+}
+
+/// Starts a caller at a new moment. `known` is what the last one knew, as a server would keep it.
+priv fn new_caller(known: hemolith.run.Structure) -> Caller needs { hemolith.run.Rows } fails { hemolith.run.ReadError } {
+    let own = hemolith.run.Structure { number: known.number, schema: known.schema.clone() }
+    hemolith.run.Rows.structure(mut own)?
+    Caller { schema: own.schema.clone(), known: own }
+}
+
+/// Answers any line that goes to a layer.
+priv fn answer_call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemolith.run.Changes } {
+    try { call(ask, mut c)? } catch {
+        BadLine { why } => refused("bad_line", why),
+        hemolith.run.ReadError { code, at, detail } => refused(code, "at $at: $detail"),
+    }
+}
+
+priv fn call(ask: Ask, mut c: Caller) -> Answer needs { hemolith.run.Rows, hemolith.run.Changes } fails { BadLine, hemolith.run.ReadError } {
+    match ask {
+        .Look { look } => .Seen { seen: look_at(c.schema, look)? },
+        .Begin { structure } => say(try hemolith.run.Changes.begin(structure ?? c.known.number)),
+        .Earlier { key } => say_earlier(try hemolith.run.Changes.earlier(make_key(key)?)),
+        .Insert { table, id, values } => {
+            let row = make_row(c.schema, table, values)?
+            let own: Option<std.Uuid> = .None
+            if id is .Some(text) { own = .Some(read_id(text)?) }
+            match (try hemolith.run.Changes.insert(table, own, row)) {
+                .Ok(new) => .Inserted { id: new.id.text(), number: new.number },
+                .Err(e) => .Refused { why: say_refusal(e) },
+            }
+        },
+        .Update { table, number, values } => {
+            let row = make_row(c.schema, table, values)?
+            say(try hemolith.run.Changes.update(table, number, row))
+        },
+        .Delete { table, numbers, most } => {
+            let cleared: Vec<hemolith.run.RowAt> = []
+            match (try hemolith.run.Changes.delete(table, numbers, most, mut cleared)) {
+                .Ok(_) => .Cleared { rows: [Spot { table: r.table, number: r.number } for r in cleared] },
+                .Err(e) => .Refused { why: say_refusal(e) },
+            }
+        },
+        .Restructure { changes } => restructure(changes, mut c)?,
+        .Finish { key, reply } => {
+            let saved: Option<hemolith.run.SavedReply> = .None
+            if key is .Some(k) { saved = .Some(hemolith.run.SavedReply { write: make_key(k)?, reply: std.bytes.of_str(reply) }) }
+            say(try hemolith.run.Changes.finish(saved))
+        },
+        .KeepRefusal { key, reply } => {
+            let write = make_key(key)?
+            say_earlier(try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write, reply: std.bytes.of_str(reply) }))
+        },
+        .Undo => {
+            hemolith.run.Changes.undo()
+            c.schema = c.known.schema.clone()
+            .Fine
+        },
+        .Settle => say(try hemolith.run.Changes.settle()),
+        .Open { .. } | .Close | .Clock { .. } | .Start | .End | .Tidy | .Check => fail bad_line("this doesn't go to a layer"),
+    }
+}
+
+priv fn restructure(changes: Vec<Change>, mut c: Caller) -> Answer needs { hemolith.run.Changes } fails { BadLine } {
+    let made: Vec<hemolith.schema.Change> = []
+    for change in changes {
+        let own = make_change(change)?
+        made.push(move own)
+    }
+    let applied = hemolith.schema.apply(c.schema, made, 0) catch { e => fail bad_line("a structure change that can't work: ${e.message()}") }
+    match (try hemolith.run.Changes.restructure(applied.schema, applied.steps)) {
+        .Ok(_) => {
+            c.schema = applied.schema.clone()
+            .Structure { structure: say_structure(0, c.schema) }
+        },
+        .Err(e) => {
+            let why = say_refusal(e)
+            if why.step is .Some(i) {
+                if applied.steps.get_view(i) is .Some(step) {
+                    why.change = .Some(step.change)
+                    why.table = .Some(step.table)
+                }
+            }
+            .Refused { why }
+        },
+    }
+}
+
+priv fn say(done: Result<(), hemolith.run.ChangeError>) -> Answer {
+    match done { .Ok(_) => .Fine, .Err(e) => .Refused { why: say_refusal(e) } }
+}
+
+priv fn make_key(k: Key) -> hemolith.run.WriteKey fails { BadLine } {
+    let id = read_id(k.id)?
+    hemolith.run.WriteKey { id, fingerprint: make_print(k.print) }
+}
+
+priv fn make_print(n: u64) -> [u8; 32] {
+    let print: [u8; 32] = [7u8; 32]
+    for i in 0..8u64 { print[i] = (n >> (i * 8) & 0xff).to_u8() }
+    print
+}
+
+priv fn say_earlier(found: Result<hemolith.run.Earlier, hemolith.run.ChangeError>) -> Answer {
+    match found {
+        .Ok(.New) => .Earlier { word: "new", reply: .None },
+        .Ok(.Same(reply)) => .Earlier { word: "same", reply: .Some(reply.to_str() ?? "a reply that isn't text") },
+        .Ok(.Different) => .Earlier { word: "different", reply: .None },
+        .Ok(.Expired) => .Earlier { word: "expired", reply: .None },
+        .Err(e) => .Refused { why: say_refusal(e) },
+    }
+}
+
+priv fn say_refusal(e: hemolith.run.ChangeError) -> Refusal {
+    match e {
+        .StructureChanged => Refusal { code: "structure_changed" },
+        .BadWriteId => Refusal { code: "bad_write_id" },
+        .IdTaken { table, id } => Refusal { code: "id_taken", table: .Some(table), ids: [id.text()] },
+        .UniqueClash { table, index, ids } => Refusal { code: "unique_clash", table: .Some(table), index: .Some(index), ids: [ids.0.text(), ids.1.text()] },
+        .MissingRow { table, slot, id, target } => Refusal { code: "missing_row", table: .Some(table), slot: .Some(slot), ids: [id.text()], target: .Some(say_reference(target)) },
+        .DeleteBlocked(blockers) => Refusal { code: "delete_blocked", blockers: [BlockerSays { table: b.table, slot: b.slot, count: b.count, first: [id.text() for id in b.first] } for b in blockers] },
+        .TooManyRows => Refusal { code: "too_many_rows" },
+        .KeyTooLong { table, index, id } => Refusal { code: "key_too_long", table: .Some(table), index: .Some(index), ids: [id.text()] },
+        .NotEmpty { step: work } => Refusal { code: "not_empty", step: .Some(work) },
+        .DoesNotFit { step: work, slot, id } => Refusal { code: "does_not_fit", step: .Some(work), slot, ids: [id.text()] },
+        .Failed(why) => Refusal { code: why.code.clone(), detail: "at ${why.at}: ${why.detail}" },
+    }
+}
