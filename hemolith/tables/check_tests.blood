@@ -38,12 +38,13 @@ test "check: it names every kind of damage" {
             new_table("P", [int_field("n")], [["n"]], .None),
             new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" })),
             new_table("M", [ref_field("to", ["P", "M"], .Restrict)], [], .None),
+            new_table("K", [hemolith.schema.NewField { name: "state", kind: .Choices(["open", "paid"]) }], [], .None),
         ])?
         defer db.close()
         let s = db.open_session()?
         defer s.close()
         let ours = std.Uuid.nil()
-        let (p, l, t) = {
+        let (p, l, t, k) = {
             let m = s.start()?
             defer m.close()
             let schema = m.schema()
@@ -55,11 +56,12 @@ test "check: it names every kind of damage" {
                 ours = hemolith.run.Changes.insert(p, .None, row_of(schema, "P", [])?)?.id
                 let _ = put_row(schema, "L", 11, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])?
                 let _ = put_row(schema, "M", 21, [("to", ref_to(p, 1))])?
+                let _ = put_row(schema, "K", 31, [("state", .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 1 }))])?
                 let _ = put_row(schema, "P", 5, [])?
                 let _ = remove(schema, "P", [5], 1)?
                 hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 0), reply: [] }), hemolith.run.Cutoff {})?
             }
-            (p, number_of_table(schema, "L"), number_of_table(schema, "M"))
+            (p, number_of_table(schema, "L"), number_of_table(schema, "M"), number_of_table(schema, "K"))
         }
         assert said(mut s)? == Vec.new<str>()
         let (unique, link, any) = {
@@ -74,6 +76,19 @@ test "check: it names every kind of damage" {
         // The same link, but its tail says that both ends are row 1.
         let astray = row[..row.len() - 22].to_vec()
         push_tail(mut astray, [Pointer { slot: 0, number: 1 }, Pointer { slot: 1, number: 1 }], uid(11))
+        // Rows that are fine as bytes and break a promise: no value in a field that needs one, a choice that isn't one of them, a
+        // reference to a row that isn't there, and an ID that isn't one.
+        let (stateless, unknown, lonely, nameless) = {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let rows: Vec<Vec<u8>> = [row_of(schema, "K", [])?, row_of(schema, "K", [("state", .Enum(hemolith.value.EnumChoice { enum_type: 1, choice: 99 }))])?, row_of(schema, "M", [("to", ref_to(p, 999))])?, row_of(schema, "P", [])?]
+            push_tail(mut rows[0], [], uid(31))
+            push_tail(mut rows[1], [], uid(31))
+            push_tail(mut rows[2], [], uid(21))
+            push_tail(mut rows[3], [], std.Uuid.nil())
+            (rows[0].clone(), rows[1].clone(), rows[2].clone(), rows[3].clone())
+        }
         let two = both(key_of_two, number_key(2))
         let clash = saved_at(s, rows_tree(p), number_key(2))?
         let damage: Vec<(u64, Vec<u8>, Option<Vec<u8>>, Vec<str>)> = [
@@ -100,6 +115,10 @@ test "check: it names every kind of damage" {
             (rows_tree(l), one.to_vec(), .Some([1, 2, 3]), ["damaged_row $l 0 1", "extra_entry $l $link 1", "extra_entry $l 0 1"]),
             (rows_tree(p), number_key(3).to_vec(), .Some(clash), ["wrong_entry $p 0 3"]),
             (rows_tree(p), [1], .Some([]), ["bad_row_number $p 0 0"]),
+            (rows_tree(k), one.to_vec(), .Some(stateless), ["missing_value $k 0 1"]),
+            (rows_tree(k), one.to_vec(), .Some(unknown), ["unknown_choice $k 0 1"]),
+            (rows_tree(t), one.to_vec(), .Some(lonely), ["points_at_nothing $t 0 1"]),
+            (rows_tree(p), number_key(3).to_vec(), .Some(nameless), ["bad_row_id $p 0 3"]),
             // The settings.
             (META, next_key(p).to_vec(), .Some(number_key(3).to_vec()), ["number_not_set_aside $p 0 3", "number_not_set_aside $p 0 4"]),
             (META, next_key(99).to_vec(), .Some(one.to_vec()), ["extra_setting 0 0 0"]),
@@ -124,6 +143,38 @@ test "check: it names every kind of damage" {
             assert said(mut s)? == Vec.new<str>()
         }
         assert db.open_session_and_check()? == 0
+    }
+}
+
+test "check: a row that's found by an ID has to have that ID" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let p: u32 = 0
+        {
+            let m = s.start()?
+            defer m.close()
+            p = number_of_table(m.schema(), "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1..=2u64 { let _ = put_row(m.schema(), "P", i, [("n", .Int(i.to_i64()))])? }
+                save_it()?
+            }
+        }
+        // The ID of row 1 leads to row 2.
+        meddle(s, ids_tree(p), id_key(uid(1)), .Some(number_key(2).to_vec()))?
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            let batch = hemolith.run.RowBatch.new()
+            batch.reset(5, 1000)
+            assert (try hemolith.run.Rows.find(p, [uid(1)], mut batch)) == Result<(), hemolith.run.ReadError>.Err(fault("damaged_row", 2))
+            batch.reset(5, 1000)
+            hemolith.run.Rows.find(p, [uid(2)], mut batch)?
+            assert batch.len() == 1 && batch.id(0) == uid(2)
+        }
     }
 }
 

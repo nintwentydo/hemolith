@@ -140,19 +140,27 @@ priv fn InTheWay.add(mut w: InTheWay, number: u64) {
 
 priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if d.work.gone.is_empty() && d.work.pending.is_empty() { return }
+    // The tables that lost a row. There can be hundreds of references and millions of rows, and most references can't point at any of them.
+    let lost: Vec<u32> = []
+    for row in d.work.gone.keys_view() {
+        cutoff.check()?
+        if !lost.contains(row.table) { lost.push(row.table) }
+    }
     // One for each index, though only references get any.
     let in_the_way: Vec<InTheWay> = [InTheWay { count: 0, lowest: [] } for _ in plan.indexes]
     for i in 0..plan.indexes.len() {
+        cutoff.check()?
         let .Points(points) = plan.indexes[i].job else { continue }
+        if !lost.any({ t => can_point_at(plan.indexes[i], t) }) { continue }
         // Rows with any other rule were dealt with when the row they point at went. One that points at it since is waiting. But if the
         // structure has changed, this may not have been the rule then.
         if points.on_delete != .Restrict && !d.work.is_restructured { continue }
         let entries = d.trees.entries(m, plan.indexes[i].tree, plan.index_spot(i)) catch { e => fail .Failed(e) }
         if entries == 0 { continue }
         for at in 0..d.work.gone.len() {
+            cutoff.check()?
             let row = d.work.gone.keys_view()[at]
             if !can_point_at(plan.indexes[i], row.table) { continue }
-            cutoff.check()?
             let _ = find_users(m, plan, mut d, i, row, cutoff) { x => in_the_way[i].add(x.number); true }?
         }
     }

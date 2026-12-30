@@ -126,7 +126,8 @@ test "replies: a floor that's damaged is never compared with" {
         defer s.close()
         keep_now(mut s, write_key(100, 1, 1), 1)?
         let bad = refused("damaged_settings", 7)
-        for floor in [Vec.new<u8>(), [1, 2, 3], Vec.filled<u8>(17, 0)] {
+        // The last two are as long as an ID and aren't one. Every write ID there is would be at or below the second.
+        for floor in [Vec.new<u8>(), [1, 2, 3], Vec.filled<u8>(17, 0), Vec.filled<u8>(16, 0), Vec.filled<u8>(16, 0xff)] {
             meddle(s, META, text_key("floor"), .Some(floor.clone()))?
             let m = s.start()?
             defer m.close()

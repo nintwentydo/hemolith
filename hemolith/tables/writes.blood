@@ -134,7 +134,7 @@ fn insert_row(m: Here, plan: Plan, mut d: Desk, table: u32, id: Option<std.Uuid>
     d.new.clear()
     d.new.push_bytes(row)
     push_tail(mut d.new, d.pointers, own)
-    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused("row_too_long", d.new.len()) }
+    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused("row_too_long", number) }
     change_row(plan, t, number, [], d.new, mut d.trees.write[0], m.s.inner, mut d.kit)?
     d.work.note(RowKey { table, number }, d.new, .Here)
     d.work.has_inserts = true
@@ -284,7 +284,7 @@ priv fn replace_row(m: Here, plan: Plan, mut d: Desk, row: RowKey, bytes: Option
     d.new.clear()
     d.new.push_bytes(bytes ?? saved.row)
     push_tail(mut d.new, d.pointers, id)
-    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused("row_too_long", d.new.len()) }
+    if d.new.len() > hemolith.pages.MAX_VALUE { fail refused("row_too_long", row.number) }
     if d.new == d.old { return }
     change_row(plan, t, row.number, d.old, d.new, mut d.trees.write[0], m.s.inner, mut d.kit)?
     d.work.note(row, d.new, .Here)
@@ -423,7 +423,8 @@ priv fn clear_references(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap
     }
 }
 
-/// A row's bytes with some of its fields cleared, in the table's current version.
+/// A row's bytes with some of its fields cleared, in the table's current version. A field that's newer than the row gets its default,
+/// so it can end up longer than it was.
 priv fn without(t: TablePlan, schema: hemolith.schema.Schema, old: [u8], number: u64, slots: [u16]) -> Vec<u8> fails { hemolith.run.ReadError } {
     let .Some(saved) = open_saved(old) else { fail damaged_row(number) }
     let .Some(row) = hemolith.value.Row.open(saved.row) else { fail damaged_row(number) }
@@ -435,6 +436,6 @@ priv fn without(t: TablePlan, schema: hemolith.schema.Schema, old: [u8], number:
         values[f.slot.to_u64()] = v
     }
     let out: Vec<u8> = []
-    hemolith.value.push_row(mut out, table.version, t.slots, values) catch { hemolith.value.Error { .. } => fail damaged_row(number) }
+    hemolith.value.push_row(mut out, table.version, t.slots, values) catch { e => fail if e.kind is .TooLong { fault("row_too_long", number) } else { damaged_row(number) } }
     out
 }

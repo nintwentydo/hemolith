@@ -48,3 +48,65 @@ test "ordinary: rows are there after opening again" {
         }
     }
 }
+
+/// Everything that would go if someone made a new database over this one.
+@derive(Eq, Show)
+priv struct Belongings { id: std.Uuid, tables: Vec<str>, rows: Vec<str>, reply: hemolith.run.Earlier, is_id_used: bool, problems: u64 }
+
+priv fn belongings(db: Database) -> Belongings needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError } {
+    let s = db.open_session()?
+    defer s.close()
+    let in_files = s.check_files()?.len()
+    let m = s.start()?
+    defer m.close()
+    let problems = in_files + check(m, 5)?.len()
+    let schema = m.schema()
+    provide { Tables.Stored(m) } {
+        let rows = rows_text(schema, "Person")?
+        begin_now()?
+        let reply = hemolith.run.Changes.earlier(write_key(0, 1, 5))?
+        // Row 2 had this ID, and it's gone.
+        let again = try put_row(schema, "Person", 2, [])
+        hemolith.run.Changes.undo()
+        Belongings { id: db.id(), tables: [t.name.clone() for t in schema.tables()], rows, reply, is_id_used: again is .Err(.IdTaken { .. }), problems }
+    }
+}
+
+test "ordinary: making a database where there is one leaves everything in it alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for is_tidied in [false, true] {
+            let folder = "/db$is_tidied"
+            create(folder, small())?
+            let before = {
+                let db = open(folder, small())?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [new_table("Person", [text_field("name")], [["name"]], .None), new_table("Pet", [ref_field("owner", ["Person"], .Cascade)], [], .None)])?
+                {
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        for i in 1u64..=3 { let _ = put_row(m.schema(), "Person", i, [("name", .Text("person $i"))])? }
+                        let _ = remove(m.schema(), "Person", [2], 1)?
+                        hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(0, 1, 5), reply: [7, 8] }), hemolith.run.Cutoff {})?
+                    }
+                }
+                // Then it's all in the data file, and not only in the log.
+                if is_tidied { s.tidy()? }
+                belongings(db)?
+            }
+            assert before.rows == ["1 name=person 1", "3 name=person 3"] && before.tables == ["Person", "Pet"]
+            assert before.reply == .Same([7, 8]) && before.is_id_used && before.problems == 0
+            let made = try create(folder, small())
+            // What's there comes first. A refusal would be no use if it had already done the damage.
+            let db = open(folder, small())?
+            defer db.close()
+            let after = belongings(db)?
+            if after != before { let _ = dbg("there was $before, and now there's $after") }
+            assert after == before
+            assert made is .Err(e) && e.code() == "database_exists"
+        }
+    }
+}

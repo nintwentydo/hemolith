@@ -22,8 +22,7 @@ namespace hemolith.tables
 
 fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: hemolith.run.Cutoff) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     cutoff.check()?
-    // The schema's own message can name tables, and this goes to whoever sent the request.
-    let bytes = hemolith.schema.save(next) catch { hemolith.schema.Error { .. } => fail refused("bad_schema", 0) }
+    let bytes = hemolith.schema.save(next) catch { e => fail schema_refusal(e) }
     if d.common.is_empty() { fail refused("not_begun", 1) }
     d.common[0].structures = std.num.max(d.common[0].structures, plan.number) + 1
     let new = Plan.of(d.common[0].structures, next.clone())
@@ -38,6 +37,9 @@ fn change_structure(m: Here, plan: Plan, mut d: Desk, next: hemolith.schema.Sche
     push_structure(mut d.work.record, new.number, bytes, steps)
     new
 }
+
+/// The schema's own message can name tables, and this goes to whoever sent the request. So it doesn't say more than the code.
+fn schema_refusal(_e: hemolith.schema.Error) -> hemolith.run.ChangeError { refused("bad_schema", 0) }
 
 /// Moves the changed rows into the record, and starts a new list.
 priv fn close_rows(mut w: Work, cutoff: hemolith.run.Cutoff) needs { std.sys.Clock } fails { hemolith.run.ChangeError } {

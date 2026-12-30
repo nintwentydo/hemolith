@@ -224,3 +224,72 @@ test "structure: the same changes work once a table is empty, even if its rows w
         }
     }
 }
+
+/// Room for a request that saves more than a megabyte.
+priv fn roomy() -> Options {
+    let options = small()
+    options.store.write_bytes = 8_388_608
+    options.store.log_limit = 8_388_608
+    options.store.log.pending_limit = 4_194_304
+    options
+}
+
+test "structure: one that's saved in pieces leaves none behind when it gets smaller" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", roomy())?
+        let before: Vec<(u64, u64, u64)> = []
+        {
+            let db = open("/db", roomy())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let fields = [hemolith.schema.NewField { default: .Some(.Value(.Text("d".repeat(60_000)))), ..text_field("f$i") } for i in 0u64..20]
+            restructure_now(mut s, [new_table("Wide", fields, [], .None), new_table("T", [int_field("n")], [], .None)])?
+            {
+                let m = s.start()?
+                defer m.close()
+                // That's three pieces.
+                assert hemolith.schema.save(m.schema())?.len() > PIECE * 2
+            }
+            check_all_is_well(mut s)?
+            restructure_now(mut s, [.DropTable("Wide")])?
+            // The check looks for settings that shouldn't be there.
+            check_all_is_well(mut s)?
+            before = fingerprint(mut s)?
+        }
+        // The same once the log has been played again.
+        let db = open("/db", roomy())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        check_all_is_well(mut s)?
+        assert fingerprint(mut s)? == before
+        let m = s.start()?
+        defer m.close()
+        assert [t.name.clone() for t in m.schema().tables()] == ["T"]
+    }
+}
+
+/// Whoever hears these might not be allowed to know that the table is there.
+test "structure: an error about a bad one doesn't name what's in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("Secret1", [int_field("n")], [], .None), new_table("Secret2", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let good = saved_at(s, META, piece_key(0))?
+        // Two tables with one name, which the schema refuses in words.
+        let bad = good.clone()
+        for i in 7..=bad.len() { if good.view_of()[i - 7..i] == b"Secret2" { bad[i - 1] = b"1"[0] } }
+        let .Err(.Refused(why)) = (try hemolith.schema.load(bad)) else { assert false; return }
+        assert why.message().contains("Secret1")
+        assert schema_refusal(why) == refused("bad_schema", 0)
+        meddle(s, META, piece_key(0), .Some(bad))?
+        let other = db.open_session()?
+        defer other.close()
+        match move (try other.start()) {
+            .Ok(m) => { m.close(); assert false },
+            .Err(e) => { assert e == read_error(fault("damaged_schema", 0)) },
+        }
+    }
+}
