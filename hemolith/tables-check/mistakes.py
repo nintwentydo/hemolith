@@ -31,6 +31,19 @@ CLOSED = """    w.earlier.append_copy(w.changed.keys())
 """
 
 MISTAKES = [
+    # Waiting until it's safe
+    ("nothing waits", SAVING, (LAYER, "    while !d.unsure.is_empty_linear() {\n", "    while !d.unsure.is_empty_linear() && !d.is_used {\n")),
+    ("whoever waited isn't told that it failed", SAVING, (LAYER, "    if why is .Some(e) { fail maybe_saved(e) }\n", "")),
+    ("whoever waited is told that nothing was saved", SAVING, (LAYER, "    if why is .Some(e) { fail maybe_saved(e) }\n", "    if why is .Some(e) { fail store_refusal(e) }\n")),
+    ("a request with nothing to save doesn't wait", SAVING, (FINISH, END_EARLY_AND_WAIT, "        end_early(m, mut d)\n")),
+    ("a kept refusal's earlier copy doesn't wait", SAVING, (REPLIES, KEPT_OR_WAITING, KEPT_OR_WAITING.replace("    settle_all(m, mut d)?\n", ""))),
+    ("settle doesn't wait", SAVING, (LAYER, "fail refused(\"must_undo\", 0) }; settle_all(here, mut d[0])? }", "fail refused(\"must_undo\", 0) } }")),
+    ("a changed structure is reported before it's safe", SAVING, (LAYER, BEGIN_WAITS, "            d.unsure.push_linear(w.give_up(m.s.inner, ()))\n            fail why\n")),
+    ("a changed structure is reported even if it's lost", SAVING, (LAYER, BEGIN_WAITS, "            wait_quietly(m.s.inner, w.give_up(m.s.inner, ()))\n            fail why\n")),
+    ("a save that worked is reported as an error if something it waited for failed", SAVING, (FINISH, "    forget_waits(m, mut d)\n}", "    d.is_unsettled = true\n    settle_all(m, mut d)?\n}")),
+    ("what writes share comes back after the next one has begun", SAVING,
+     (FINISH, "    give_common(m, mut d)\n    let done = try w.finish(m.s.inner, now, record, room)\n", "    let done = try w.finish(m.s.inner, now, record, room)\n    give_common(m, mut d)\n")),
+
     # The four faults that these checks found, with the code as it was
     ("after a structure change, only the references that restrict now are looked at", ROWS,
      (FINISH, "if points.on_delete != .Restrict && !d.work.is_restructured { continue }", "if points.on_delete != .Restrict { continue }")),
@@ -138,17 +151,4 @@ MISTAKES = [
     ("a request that failed can carry on", ROWS, (LAYER, "        .Failed => fail refused(\"must_undo\", 0),\n", "        .Failed => {},\n")),
     ("reads after a save come from before it", ROWS, (LAYER, "    if d.is_over { fail fault(\"request_over\", 0) }\n", "")),
     ("reads after a save that failed come from before it", SAVING, (LAYER, FOR_READING, FOR_READING.replace("    if !(d.phase is .Idle) { fail fault(\"must_undo\", 0) }\n", ""))),
-
-    # Waiting until it's safe
-    ("nothing waits", SAVING, (LAYER, "    while !d.unsure.is_empty_linear() {\n", "    while !d.unsure.is_empty_linear() && !d.is_used {\n")),
-    ("whoever waited isn't told that it failed", SAVING, (LAYER, "    if why is .Some(e) { fail maybe_saved(e) }\n", "")),
-    ("whoever waited is told that nothing was saved", SAVING, (LAYER, "    if why is .Some(e) { fail maybe_saved(e) }\n", "    if why is .Some(e) { fail store_refusal(e) }\n")),
-    ("a request with nothing to save doesn't wait", SAVING, (FINISH, END_EARLY_AND_WAIT, "        end_early(m, mut d)\n")),
-    ("a kept refusal's earlier copy doesn't wait", SAVING, (REPLIES, KEPT_OR_WAITING, KEPT_OR_WAITING.replace("    settle_all(m, mut d)?\n", ""))),
-    ("settle doesn't wait", SAVING, (LAYER, "fail refused(\"must_undo\", 0) }; settle_all(here, mut d[0])? }", "fail refused(\"must_undo\", 0) } }")),
-    ("a changed structure is reported before it's safe", SAVING, (LAYER, BEGIN_WAITS, "            d.unsure.push_linear(w.give_up(m.s.inner, ()))\n            fail why\n")),
-    ("a changed structure is reported even if it's lost", SAVING, (LAYER, BEGIN_WAITS, "            wait_quietly(m.s.inner, w.give_up(m.s.inner, ()))\n            fail why\n")),
-    ("a save that worked is reported as an error if something it waited for failed", SAVING, (FINISH, "    forget_waits(m, mut d)\n}", "    d.is_unsettled = true\n    settle_all(m, mut d)?\n}")),
-    ("what writes share comes back after the next one has begun", SAVING,
-     (FINISH, "    give_common(m, mut d)\n    let done = try w.finish(m.s.inner, now, record, room)\n", "    let done = try w.finish(m.s.inner, now, record, room)\n    give_common(m, mut d)\n")),
 ]
