@@ -39,7 +39,7 @@ priv fn send_cut(store: MemoryStore, watch: TablesWatch, text: str, key: Option<
                 .Err(e) => .Err(e),
             }
         } else if changes_anything(request) {
-            match (try change_request(q, mut known, anything)) {
+            match (try change_request(q, mut known, anything) { move done => .Some(move done) }) {
                 .Ok(done) => .Ok("changed ${done.changed}"),
                 .Err(e) => .Err(e),
             }
@@ -237,10 +237,67 @@ priv fn send_stoppable(store: MemoryStore, text: str, limits: Limits, stop: std.
     let known = Structure.unknown()
     let q = Question { request, text, params: Params.new(), now: 0, limits, stop: .Some(stop) }
     provide { Tables.InMemory(store) } {
-        if changes_anything(request) { return refused_code(try change_request(q, mut known, anything)) }
+        if changes_anything(request) { return refused_code(try change_request(q, mut known, anything) { move done => .Some(move done) }) }
         match (try read_request(q, mut known, anything)) {
             .Ok(a) => answer_text(a),
             .Err(e) => e.code(),
         }
+    }
+}
+
+/// Sends a change whose answer is made by `encode`.
+priv fn send_encoded(store: MemoryStore, watch: TablesWatch, text: str, encode: (move Done) -> Option<str>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: until_late(), stop: .Some(watch.stop) }
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        match (try change_request(q, mut known, anything, encode)) {
+            .Ok(words) => words,
+            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+        }
+    }
+}
+
+priv fn done_text(done: Done) -> str { "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}" }
+
+test "an answer is made before its changes are saved, and without one nothing is saved" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        encode_everywhere(watch)?
+    }
+}
+
+priv fn encode_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { ReadError } {
+    provide { WatchClock(watch) } {
+        let store = store_with(STOPPING_SETUP)?
+        defer MemoryStore.release(move store)
+        let tables: Vec<str> = ["Spot", "Way", "Note"]
+        let before = saved_rows(store, tables)?
+        let text = "update Spot set size = 5 where name = 'a'; select name, size from Spot where size = 5"
+        // It can't be made.
+        assert send_encoded(store, watch, text) { move _done => .None } == "nothing changed: stopped"
+        assert calls_of(watch, .Finish) == 0 && calls_of(watch, .Undo) == 1 && calls_of(watch, .Settle) == 1
+        assert saved_rows(store, tables)? == before
+        // The request is stopped, or its time runs out, while the answer is being made.
+        for (what, code) in [(CutShort.Stopped, "stopped"), (CutShort.OutOfTime, "time_limit")] {
+            reset_watch(watch)
+            let said = send_encoded(store, watch, text) { move done => {
+                cut_now(watch, what)
+                .Some(done_text(done))
+            } }
+            assert said == "nothing changed: $code"
+            assert calls_of(watch, .Finish) == 0 && saved_rows(store, tables)? == before
+        }
+        // The answer was made, and then the save failed.
+        reset_watch(watch)
+        fail_change(watch, .Finish, 1, .Failed(ReadError { code: "torn", at: 4 }))
+        assert send_encoded(store, watch, text) { move done => .Some(done_text(done)) } == "nothing changed: torn"
+        assert saved_rows(store, tables)? == before
+        // It works, and nothing was saved yet when the answer was made.
+        reset_watch(watch)
+        let said = send_encoded(store, watch, text) { move done => .Some("${done_text(done)}, saves so far: ${calls_of(watch, .Finish)}") }
+        assert said == "changed 1 name, size | 'a', 5, saves so far: 0"
+        assert calls_of(watch, .Finish) == 1 && saved_rows(store, tables)? != before
     }
 }

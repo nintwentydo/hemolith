@@ -165,7 +165,7 @@ priv fn say_plainly(store: MemoryStore, request: hemolith.query.Request, text: s
         Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
         let ready = check_plainly(request, text, known, params, 1_798_675_200_000_000, anything) catch { e => return error_text(e) }
         if ready.changes() {
-            match (try change(ready, PLENTY)) {
+            match (try change(ready, PLENTY) { move done => .Some(move done) }) {
                 .Ok(done) => "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}",
                 .Err(e) => error_text(e),
             }

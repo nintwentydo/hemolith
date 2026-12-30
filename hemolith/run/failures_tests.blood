@@ -22,7 +22,7 @@ priv fn send_watched(store: MemoryStore, watch: TablesWatch, text: str, limits: 
     let known = Structure.unknown()
     let q = Question { request, text, params: Params.new(), now: 0, limits }
     provide { Tables.InMemory(store), WatchedTables(watch) } {
-        if changes_anything(request) { change_request(q, mut known, may)? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
+        if changes_anything(request) { change_request(q, mut known, may) { move done => .Some(move done) }? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
     }
 }
 
@@ -197,7 +197,7 @@ test "a request that starts after a change to the structure always sees it" {
         // Each has a structure of its own, from before the change.
         let (once, plain, reads) = (Structure.unknown(), Structure.unknown(), Structure.unknown())
         let first = provide { Tables.InMemory(store) } {
-            assert refused_code(try change_request(write, mut plain, anything)) == "unknown_table"
+            assert refused_code(try change_request(write, mut plain, anything) { move done => .Some(move done) }) == "unknown_table"
             match (try read_request(ask, mut reads, anything)) { .Ok(_) => assert false, .Err(e) => assert e.code() == "unknown_table" }
             change_request_once(write, test_key(1, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
         }
@@ -206,7 +206,7 @@ test "a request that starts after a change to the structure always sees it" {
         provide { Tables.InMemory(store) } {
             let second = change_request_once(write, test_key(2, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
             assert std.text.from_utf8_lossy(second) == "changed 1"
-            assert refused_code(try change_request(write, mut plain, anything)) == "changed 1"
+            assert refused_code(try change_request(write, mut plain, anything) { move done => .Some(move done) }) == "changed 1"
             assert read_request(ask, mut reads, anything)?.row_count() == 1
             // The first write was told no, and every copy of it still is.
             let again = change_request_once(write, test_key(1, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?

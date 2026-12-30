@@ -25,7 +25,7 @@ priv fn send(store: MemoryStore, request: hemolith.query.Request, text: str, par
     let known = Structure.unknown()
     let q = Question { request, text, params, now: 1_798_675_200_000_000, limits }
     provide { Tables.InMemory(store) } {
-        if changes_anything(request) { change_request(q, mut known, may)? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
+        if changes_anything(request) { change_request(q, mut known, may) { move done => .Some(move done) }? } else { Done { answer: .Some(read_request(q, mut known, may)?), changed: 0 } }
     }
 }
 

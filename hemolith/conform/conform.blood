@@ -175,8 +175,7 @@ priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, 
     let question = hemolith.run.Question { request, text, params, now: now(), limits: LIMITS }
     provide { hemolith.run.Tables.InMemory(store) } {
         if hemolith.run.changes_anything(request) {
-            let done = hemolith.run.change_request(question, mut known, hemolith.run.anything) catch { e => fail refused(e) }
-            answer_json(done.answer, done.changed)?
+            hemolith.run.change_request(question, mut known, hemolith.run.anything) { move done => (try answer_json(done.answer, done.changed)).ok() } catch { e => fail refused(e) }
         } else {
             let answer = hemolith.run.read_request(question, mut known, hemolith.run.anything) catch { e => fail refused(e) }
             answer_json(.Some(answer), 0)?
@@ -188,8 +187,7 @@ priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, 
 priv fn ask_plainly(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     provide { hemolith.run.Tables.InMemory(store) } {
         if ready.changes() {
-            let done = hemolith.run.change(ready, LIMITS) catch { e => fail refused(e) }
-            answer_json(done.answer, done.changed)?
+            hemolith.run.change(ready, LIMITS) { move done => (try answer_json(done.answer, done.changed)).ok() } catch { e => fail refused(e) }
         } else {
             let answer = hemolith.run.read(ready, LIMITS) catch { e => fail refused(e) }
             answer_json(.Some(answer), 0)?
