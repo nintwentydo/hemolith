@@ -87,7 +87,7 @@ def ask_values(work, table, owing):
     wrong = []
     for f in table.fields.values():
         rows = work.state.rows[table.name].items()
-        unfit = [id for id, row in rows if isinstance(row[f.name], Unfit)]
+        unfit = [id for id, row in rows if row[f.name] is UNFIT]
         missing = [id for id, row in rows if row[f.name] is None and not f.optional]
         if unfit:
             wrong.append((owing.converted[f.made], f.made, unfit, f"{len(unfit)} rows of {table.name} have a {f.name!r} that wouldn't fit."))
@@ -109,26 +109,27 @@ def refuse_rows(why, table, found):
     raise why
 
 
-@dataclass(frozen=True)
 class Unfit:
-    """Stands for a value its field can't hold any more, until the list ends. A choice keeps its text, because a later change can
-    list it again."""
-    text: str | None = None
+    """Stands for a value its field can't hold any more, until the list ends. A choice that's gone doesn't come back, even if the
+    same list adds one with the same text."""
+
+
+UNFIT = Unfit()
 
 
 def convert(value, old, new):
     """A saved value in another type. Nothing is ever rounded, and a missing value stays missing."""
-    if value is None or new == old:
+    if value is None or value is UNFIT or new == old:
         return value
     if new.name == "enum":
-        return Choice(new.choices.index(value.text), value.text) if value.text in new.choices else Unfit(value.text)
+        return Choice(new.choices.index(value.text), value.text) if value.text in new.choices else UNFIT
     if new.name == "row":
-        return value if value.table in new.tables else Unfit()
+        return value if value.table in new.tables else UNFIT
     if new.name == "float":
-        return float(value) if int(float(value)) == value else Unfit()
+        return float(value) if int(float(value)) == value else UNFIT
     if new.name == "decimal":
-        return Fraction(value) if fits_decimal(value, new.places) else Unfit()
-    return int(value) if value.denominator == 1 and INT_LEAST <= value <= INT_MOST else Unfit()
+        return Fraction(value) if fits_decimal(value, new.places) else UNFIT
+    return int(value) if value.denominator == 1 and INT_LEAST <= value <= INT_MOST else UNFIT
 
 
 class Changer:
@@ -354,7 +355,7 @@ class Changer:
                           "should end up with straight away.", e.at)
         self.fresh.add((table.name, name))
         default = f.default if f.default is NOW else convert(f.default, old, new)
-        if isinstance(default, Unfit):
+        if default is UNFIT:
             raise Refused("does_not_fit", f"The starting value of {name!r} doesn't fit {self.checker.a(new)}. Change or drop it "
                           "first.", e.at)
         back = self.back_name(table.name, name)
@@ -586,12 +587,7 @@ class Changer:
             table.fields[f.name] = replace(f, type=replace(f.type, choices=new), default=f.default and places[now(f.default.text)])
 
         def moved(value):
-            if value is None:
-                return None
-            text = now(value.text) if isinstance(value, Choice) else value.text
-            if isinstance(value, Unfit) and e.what == "rename value" and text == e.to:
-                text = None         # Another choice has its text now, and the two mustn't become one.
-            return places.get(text, Unfit(text))
+            return places.get(now(value.text), UNFIT) if isinstance(value, Choice) else value
 
         def act(work, table, f):
             for row in work.state.rows[table.name].values():

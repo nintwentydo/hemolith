@@ -3355,7 +3355,7 @@ insert into Item set n = 3, c = 1
 + Item {"n": 3, "c": 1, "e": 6}
 
 === A choice that's dropped and added again
-why: x has a, and the list ends with a on it, so x fits. It was added last, so it sorts after b. But if b goes and a takes its name, y's old b isn't the new one. Letting it through would make x and y the same without a word, so y doesn't fit.
+why: A choice that's gone doesn't come back. If b goes and a takes its name, y's old b isn't the new one, and letting it through would make x and y the same without a word. It's the same for a choice that's added again under its old name, whichever way it went. No row has c, so c can go and come back, and it's last again.
 reading: dropped-choice, new-choice-last
 --- schema
 create table Item (n int, s enum('a', 'b', 'c'))
@@ -3368,24 +3368,27 @@ alter table Item alter column s drop value 'b', alter column s rename value 'a' 
 --- refuse does_not_fit
 misfits Item 1 @y
 --- ask
-alter table Item alter column s type enum('b'), alter column s add value 'a';
-select n, s from Item order by s
---- answer
-{"n": "int", "s": "enum"}
-[2, "b"]
-[1, "a"]
---- changed 0
---- after
-~ table Item (n int, s enum('b', 'a'))
+alter table Item alter column s type enum('b'), alter column s add value 'a'
+--- refuse does_not_fit
+misfits Item 1 @x
 --- ask
-alter table Item alter column s drop value 'b', alter column s add value 'b';
-select n, s from Item order by s
+alter table Item alter column s drop value 'b', alter column s add value 'b'
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s drop value 'b', alter column s type enum('a', 'b')
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s drop value 'c', alter column s add value 'c';
+insert into Item set n = 3, s = 'c';
+select n from Item where s >= 'c'
 --- answer
-{"n": "int", "s": "enum"}
-[1, "a"]
-[2, "b"]
---- changed 0
+{"n": "int"}
+[3]
+--- changed 1
 --- after
++ Item {"n": 3, "s": "c"}
 
 === Losing data comes before every other problem
 why: Each request has another problem as well, and it's written first: a new field with nothing to put in it, a missing b, a clash and a broken check. Nobody should hear about those while their data is about to go.

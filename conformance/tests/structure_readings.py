@@ -207,7 +207,9 @@ class StructureReadings:
             self.assertEqual(self.misfits(self.refusal(*asks), *asks)["table"], "Thing")
 
     def test_dropped_choice(self):
-        self.item(None, "alter column s drop value 'a', alter column s add value 'a'")
-        self.item(None, "alter column s type enum('b'), alter column s add value 'a'")
+        self.item(None, "alter column s drop value 'b', alter column s add value 'b'")
+        self.item("does_not_fit", "alter column s drop value 'a', alter column s add value 'a'")
+        self.item("does_not_fit", "alter column s type enum('b'), alter column s add value 'a'")
+        self.item("does_not_fit", "alter column s drop value 'a', alter column s type enum('b', 'a')")
         self.item("does_not_fit", "alter column s drop value 'a', alter column s rename value 'b' to 'a'")
         self.item("does_not_fit", "alter column s drop value 'a', alter column s rename value 'b' to 'a', alter column s type enum('a', 'c')")
