@@ -293,17 +293,32 @@ def nothing_changes_if_every_row_is_needed():
     """Right for a layer that can't do these yet, as long as the request leaves nothing behind. Then it works once the rows are gone."""
     two = {"AddUnique": {"table": "A", "fields": ["n"]}}
     events = restructure(table("A", field("n", "int"), ref("r", "A", delete="cascade")), index("A", "n")) + request(put("a", "A", n="1", r=to("a", "A")))
-    for change_ in (two, index("A", "-n"), {"AddField": {"table": "A", "field": ref("s", "A")}}, {"SetOptional": {"table": "A", "field": "n", "optional": False}},
-                    {"SetType": {"table": "A", "field": "n", "kind": {"name": "decimal", "places": 2}}}):
-        events += request(put("b", "A", n="2", r=to("a", "A")), change("a", n="3"), ["restructure", {"changes": [table("B", ref("a", "A")), change_]}])
+    for i, change_ in enumerate((two, index("A", "-n"), {"AddField": {"table": "A", "field": ref("s", "A")}}, {"SetOptional": {"table": "A", "field": "n", "optional": False}},
+                    {"SetType": {"table": "A", "field": "n", "kind": {"name": "decimal", "places": 2}}})):
+        # A layer that manages one of these without reading the rows keeps it, so each table has its own name.
+        events += request(put(f"b{i}", "A", n=str(i + 5), r=to("a", "A")), change("a", n="3"), ["restructure", {"changes": [table(f"B{i}", ref("a", "A")), change_]}])
         events += [["reopen"]]
     return events + request(delete("a"), ["restructure", {"changes": [two]}], put("c", "A", n="1"), put("d", "A", n="1")) + request(
         delete("a"), ["restructure", {"changes": [two]}], put("e", "A", n="1")) + request(put("f", "A", n="1"))
 
 
+@story("refused: delete_blocked", "refused: missing_row")
+def a_reference_that_older_rows_never_had():
+    """The field is missing in every row there was, and one of them can point at something from then on."""
+    events = restructure(table("A", field("n", "int"))) + request(put("a1", "A", n="1"), put("a2", "A", n="2"), put("a3", "A", n="3"))
+    events += request(delete("a3"), restructure_with({"AddField": {"table": "A", "field": ref("r", "A", delete="restrict")}}), ["look"], change("a1", r=to("a2", "A")))
+    events += [["reopen"], ["look"]] + request(delete("a2")) + request(change("a2", r=to("a3", "A"))) + request(change("a2", n="4", r=to("a2", "A")))
+    events += request(delete("a1")) + request(rule("set null", "A", "r"), put("a4", "A", r=to("a2", "A"), n="5"), delete("a2")) + [["reopen"], ["look"]]
+    return events
+
+
 def owner_and_owned(delete):
     return restructure(table("A", field("n")), table("B", ref("a", "A", delete=delete), field("n", "int"), unique=[("n",)])) \
         + request(put("a1", "A", n="1"), put("a2", "A", n="2"), put("b1", "B", a=to("a1", "A"), n="1"), put("b2", "B", n="2"))
+
+
+def restructure_with(*changes):
+    return ["restructure", {"changes": list(changes)}]
 
 
 def rule(name, table="B", field="a"):
