@@ -642,7 +642,7 @@ class Changer:
     def drop_table(self, tree):
         table = self.checker.table(tree.table, tree.table_at)
         name = table.name
-        self.owed[name] = {other.name for other, f in self.schema.references() if name in f.type.tables and other.name != name}
+        self.owed[name] = {other.name for other, f in self.schema.references() if name in f.type.tables}
         for gone in self.owed:
             self.owed[gone].discard(name)
         for field in (*self.schema.tables[name].fields, None):

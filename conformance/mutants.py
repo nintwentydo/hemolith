@@ -1,7 +1,7 @@
 """Plants one mistake at a time in a copy of the reference, and shows which questions notice.
 
 python3 conformance/mutants.py                    fails if a mistake gets past every question
-python3 conformance/mutants.py --with-generator   gives those mistakes to generate.py as well
+python3 conformance/mutants.py --with-generator   gives those mistakes to generate.py or changes.py as well
 """
 import argparse
 import os
@@ -18,6 +18,7 @@ if __package__ in (None, ""):
 
 from conformance.reader import Reader  # noqa: E402
 from conformance.run import HERE, ask_all  # noqa: E402
+from conformance.structure_mutants import MISTAKES as STRUCTURE  # noqa: E402
 from conformance.targets import Program  # noqa: E402
 
 # (what the mistake is, the file, the exact text, what replaces it)
@@ -490,6 +491,7 @@ MISTAKES = [
      '        said = node.value\n        if isinstance(said, dict) and set(said) == {"table", "id"} and said["id"] is None:\n            return replace(node, type=NULL, kind="null", value=None)\n'),
     ("a parameter keeps its capitals", "check.py", 'value=Ref(table, read_text_as(said["id"], ID, node.at))', 'value=Ref(table, said["id"] if read_text_as(said["id"], ID, node.at) else "")'),
     ("an ID can be read before one of its tables is made", "check.py", "                for table in type.tables:\n                    self.table(table, tree.at)\n", ""),
+    *STRUCTURE,
 ]
 
 
@@ -525,13 +527,16 @@ def try_mistake(mistake, questions, options):
         results = ask_all(questions, Program(command, options.timeout), patience=3)
         caught = [q.title if q else "after the last question" for q, outcome, _ in results if outcome != "passed"]
         if not caught and options.with_generator:
-            found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
-                                    "--count", str(options.count), "--quiet"], capture_output=True, text=True)
+            # SQLite can't change a table's structure, so there the broken copy is compared with the real one.
+            tool, against = ("changes.py" if mistake in STRUCTURE else "generate.py"), ["--reference", folder, "--against", options.against, "--keep"]
+            if mistake in STRUCTURE and options.against == "sqlite":
+                against = ["--against", command]
+            found = subprocess.run([sys.executable, HERE / tool, *against, "--count", str(options.count), "--quiet"], capture_output=True, text=True)
             # Python also ends with 1 when it crashes, so only a difference that's spelled out counts.
             if found.returncode == 1 and found.stdout.startswith("Found: "):
-                caught = [f"generate.py: {found.stdout[7:].splitlines()[0][:150]}"]
+                caught = [f"{tool}: {found.stdout[7:].splitlines()[0][:150]}"]
             elif found.returncode:
-                return f"generate.py broke with exit code {found.returncode}: {found.stderr[-500:]}", []
+                return f"{tool} broke with exit code {found.returncode}: {found.stderr[-500:]}", []
     return None, caught
 
 
@@ -539,7 +544,7 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="Plant mistakes in the reference and see which questions notice.")
     parser.add_argument("--only", metavar="TEXT", help="only mistakes with this in their name")
     parser.add_argument("--folder", default=HERE, help="where questions/ and data/ are")
-    parser.add_argument("--with-generator", action="store_true", help="also try generate.py on what the questions miss")
+    parser.add_argument("--with-generator", action="store_true", help="also try generate.py on what the questions miss, or changes.py if it's about changing a structure")
     parser.add_argument("--against", default="sqlite", choices=["sqlite", "postgres"], help="what generate.py compares with")
     parser.add_argument("--count", type=int, default=500, help="how many cases generate.py makes for each mistake")
     parser.add_argument("--timeout", type=float, default=10, help="seconds to wait for each reply")

@@ -492,6 +492,66 @@ alter table Shop rename to Store
 ~ table Note (n int, about references Store | Item)
 ~ y {"about": "@s"}
 
+=== A way back follows the table it comes from
+why: comments and friends lead from Post and Person to rows of the two renamed tables. They go on finding the same rows.
+reading: rename-follows
+--- schema
+create table Person (name text);
+create table Post (title text);
+create table Comment (post references Post inverse comments, body text);
+create table Knows (a references Person, b references Person, between a and b inverse friends)
+--- rows
+table Person name
+ana ["Ana"]
+ben ["Ben"]
+table Post title
+p ["First"]
+table Comment post body
+c ["@p", "Hello"]
+table Knows a b
+k ["@ana", "@ben"]
+--- ask
+alter table Comment rename to Reply;
+alter table Knows rename to Meets;
+select title, count(comments) as n from Post
+--- answer
+{"title": "text", "n": "int"}
+["First", 1]
+--- changed 0
+--- after
+~ table Comment to Reply
+~ table Knows to Meets
+--- ask
+select name, count(friends) as n from Person order by name
+--- answer
+{"name": "text", "n": "int"}
+["Ana", 1]
+["Ben", 1]
+
+=== A renamed table remembers the IDs it has used
+why: The deleted row's ID stays used up, before and after the table gets its new name. It's still the same table.
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+i1 [1]
+i2 [2]
+--- ask
+delete from Item where n = 1;
+alter table Item rename to Thing;
+insert into Thing set id = '019b0000-0000-7000-8000-000000000001', n = 3
+--- refuse id_taken
+--- ask
+delete from Item where n = 1
+--- changed 1
+--- after
+- i1
+--- ask
+alter table Item rename to Thing;
+insert into Thing set id = '019b0000-0000-7000-8000-000000000001', n = 3
+--- refuse id_taken
+
+
 === Two tables swap names
 why: a's row was in A and is in B now. The two new inserts go by the new names: 10 joins 2, and 20 joins 1.
 --- schema
@@ -2299,6 +2359,28 @@ alter table Item add constraint unique unique (b)
 
 # Checks
 
+=== A named rule follows its field's new name
+why: pair is about a and b, and then about c and b. Dropping it by its name takes the right rule away, so a repeat is allowed.
+reading: rename-follows, rule-names
+--- schema
+create table Item (a int, b int)
+--- rows
+table Item a b
+x [1, 2]
+--- ask
+alter table Item add constraint pair unique (a, b), rename column a to c;
+insert into Item set c = 1, b = 2
+--- refuse unique_clash
+--- ask
+alter table Item add constraint pair unique (a, b), rename column a to c, drop constraint pair;
+insert into Item set c = 1, b = 2
+--- changed 1
+--- after
+~ table Item (c int, b int)
+~ x {"c": 1}
++ Item {"c": 1, "b": 2}
+
+
 === A new check looks at the saved rows
 why: 5 and 0 are the two sides. 0 > 0 is false, so z breaks the rule. y is missing, which is unknown, and only a definite false fails.
 --- schema
@@ -2646,6 +2728,25 @@ alter table Likes add from a to b
 --- changed 0
 --- after
 
+=== Dropping the ends has to say which way they go
+why: A pair that goes both ways is the same in either order. A link from a to b doesn't go both ways, and a link that does isn't from one to the other.
+reading: rule-names
+--- schema
+create table Person (name text);
+create table Knows (a references Person, b references Person, between a and b);
+create table Follows (a references Person, b references Person, from a to b)
+--- ask
+alter table Knows drop from a to b
+--- refuse bad_ends
+--- ask
+alter table Follows drop between a and b
+--- refuse bad_ends
+--- ask
+alter table Knows drop between b and a, add from a to b
+--- changed 0
+--- after
+
+
 === The name of a two-way link's pair
 why: The pair has no name at first. Then it's friends, then pals. Ana and Ben know each other, so each has one. A way back from one end alone is refused.
 --- schema
@@ -2700,7 +2801,7 @@ alter table Knows alter column a drop inverse, add between a and b inverse out
 --- after
 
 === The field a table is named by
-why: It only changes messages, so all a question can see is that the field is in use. Dropping it frees the field.
+why: It only changes messages, so all a question can see is that the field is in use. A table has one at most. Dropping it frees the field, and has to name the right one.
 reading: named-by-words
 --- schema
 create table Shop (name text, code int, extra json optional)
@@ -2711,6 +2812,12 @@ alter table Shop add named by nope
 alter table Shop add named by name;
 alter table Shop drop column name
 --- refuse field_in_use
+--- ask
+alter table Shop add named by name, add named by code
+--- refuse bad_rule
+--- ask
+alter table Shop add named by name, drop named by code
+--- refuse unknown_rule
 --- ask
 alter table Shop add named by name, rename column name to title, drop named by title, drop column title
 --- changed 0
@@ -2755,6 +2862,29 @@ insert into New set n = 1;
 drop table New with data
 --- changed 1
 --- after
+
+=== A delete is still blocked after the structure changes
+why: c points at the deleted post. That's a blocked delete, and not a row that was never there, even if the table is renamed or another one is dropped before the request ends.
+--- schema
+create table Post (n int);
+create table Comment (post references Post);
+create table Other (n int)
+--- rows
+table Post n
+p [1]
+table Comment post
+c ["@p"]
+--- ask
+delete from Post where n = 1;
+alter table Post rename to Page
+--- refuse delete_blocked
+blocked by Comment.post 1
+--- ask
+delete from Post where n = 1;
+drop table Other
+--- refuse delete_blocked
+blocked by Comment.post 1
+
 
 === A table that another one points at
 why: Item.at can point at Shop, even though no row does. With data is about rows, so it doesn't help. A table that only points at itself is free to go.
@@ -2908,6 +3038,9 @@ create index both on Item (b)
 drop index on Item (a desc, b)
 --- refuse unknown_index
 --- ask
+drop index on Item (b, a)
+--- refuse unknown_index
+--- ask
 drop index on Item (a, b desc);
 drop index both;
 select b from Item where a = 1 order by b
@@ -3046,6 +3179,61 @@ insert into Item set n = 100, key = 5
 insert into Item set n = 3, key = 10
 --- refuse unique_clash
 
+=== Making a table, type or index doesn't end a list
+why: Each of the three leaves the list going, so n still can't change type twice in it, and the check that breaks for a while is only asked at the end. A read does end it, so n can change again after one.
+reading: structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item alter column n type decimal(2);
+create table New (n int);
+alter table Item alter column n type int
+--- refuse converted_twice
+--- ask
+alter table Item alter column n type decimal(2);
+create type Status as enum ('open');
+alter table Item alter column n type int
+--- refuse converted_twice
+--- ask
+alter table Item alter column n type decimal(2);
+create index on Item (n);
+alter table Item alter column n type int
+--- refuse converted_twice
+--- ask
+alter table Item add constraint big check (n > 5);
+create table New (n int);
+create type Status as enum ('open');
+create index on Item (n);
+alter table Item drop constraint big
+--- changed 0
+--- after
++ table New (n int)
+--- ask
+alter table Item alter column n type decimal(2);
+select n from Item;
+alter table Item alter column n type int
+--- changed 0
+--- after
+
+=== A new table name doesn't let a field change type again
+why: It's the same field of the same table, so n would still change type twice in one list.
+reading: structure-list, rename-follows
+--- schema
+create table Item (n int)
+--- ask
+alter table Item alter column n type decimal(2), rename to Thing, alter column n type decimal(3)
+--- refuse converted_twice
+--- ask
+alter table Item rename to Thing, alter column n type decimal(3)
+--- changed 0
+--- after
+- table Item
++ table Thing (n decimal(3))
+
+
 === A slip in the last statement beats everything before it
 why: Every name and type in a request is checked before anything runs. The first two statements would work, and nothing they did is left.
 reading: whole-request-first
@@ -3116,6 +3304,25 @@ misfits Shop 1 @p
 alter table Shop add unique (a), alter column b drop optional
 --- refuse does_not_fit
 misfits Shop 1 @p
+
+=== The earliest change goes before the oldest field
+why: a was made before b, but b changes first. So the refusal is about b, which doesn't fit in y. Written the other way round, it's about a, which is missing in x.
+reading: first-problem
+--- schema
+create table Item (n int, a int optional, b decimal(2))
+--- rows
+table Item n a b
+x [1, null, "1.00"]
+y [2, 5, "1.50"]
+--- ask
+alter table Item alter column b type int, alter column a drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column a drop optional, alter column b type int
+--- refuse does_not_fit
+misfits Item 1 @x
+
 
 === The kind of problem decides which one a refusal is about
 why: In each request, both changes fail. A table that isn't empty comes first, then a value that doesn't fit, then a clash, then a check. That holds even if the other change is written first, or is about a table that was made first.
