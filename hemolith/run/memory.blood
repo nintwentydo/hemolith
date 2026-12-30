@@ -27,8 +27,7 @@ namespace hemolith.run
 /// the store to itself for as long as it's set up, and a second one waits a few seconds for it to go.
 /// Then each of its calls fails with the code `busy`.
 ///
-/// Its time stands still until [[MemoryStore.read_clock]]. The layer can't look at a clock by itself,
-/// because then only a package that's allowed one could set it up, and `hemolith.run` isn't.
+/// Its time stands still until [[MemoryStore.read_clock]], so a test decides when a day has gone by.
 pub struct MemoryStore {
     priv state: std.sync.Shared<std.sync.Mutex<MemState>>,
     priv turn: std.sync.Shared<std.sync.Semaphore>,

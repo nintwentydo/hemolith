@@ -49,7 +49,7 @@ pub fn change_request(q: Question, mut known: Structure, may: Need -> bool) -> D
         tries += 1
         Rows.structure(mut known) catch { e => fail storage_error(e) }
         let ready = check(q.request, q.text, known, q.params, q.now, may)?
-            match (try change(ready, q.limits)) {
+        match (try change(ready, q.limits)) {
             .Ok(done) => return done,
             .Err(e) => if !(e.kind is .SchemaChanged) || tries >= MOST_TRIES { fail e },
         }

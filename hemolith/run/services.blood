@@ -12,6 +12,9 @@ pub struct RowAt { pub table: u32, pub number: u64 }
 /// How a query reads. Every answer comes from one moment, plus whatever this request has changed so
 /// far through [[Changes]].
 ///
+/// **Outside a request that has begun, that moment has to be safely saved already.** A read has nothing to
+/// wait with, so what it sees goes straight into an answer or a refusal.
+///
 /// **Who owns the bytes.** The caller does. It hands over a batch, and the layer copies each row into
 /// it once. Nothing is lent out of a layer, so a shared page is only looked at while the call runs.
 /// The caller then reads single fields straight out of the batch with `value.Row`, without another
@@ -58,8 +61,9 @@ pub service Rows {
     /// with the first one above `after`.
     ///
     /// If the field is one of its table's two ends, each comes with the number of the row at the other
-    /// end, through `add_link`. That number is 0 if an earlier step of the request deleted the row. If the table's link goes both ways, the index of either end gives the
-    /// links on both sides, and a link from a row to itself comes once.
+    /// end, through `add_link`. That number is 0 if an earlier step of the request deleted the row. If the
+    /// table's link goes both ways, the index of either end gives the links on both sides, and a link from
+    /// a row to itself comes once.
     fn links(index: u32, target: RowAt, after: Option<u64>, mut batch: NumberBatch) -> bool fails { ReadError }
 
     /// The rows of `table` that something points at through this reference field, each one once, in

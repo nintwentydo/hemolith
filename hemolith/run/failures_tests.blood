@@ -184,6 +184,37 @@ priv fn other_copy(text: str) -> str needs { Rows, Changes, std.sys.Clock, std.s
     "changed 1"
 }
 
+/// A refusal can be about a structure that has just changed, because the two overlapped and either could have
+/// come first. Once the change is confirmed, though, nothing that starts later can miss it.
+test "a request that starts after a change to the structure always sees it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(FAILING_SETUP)?
+        defer MemoryStore.release(move store)
+        let (add, count) = ("insert into Late set n = 1", "select count(*) from Late")
+        let (adding, counting) = (hemolith.query.parse(add)?, hemolith.query.parse(count)?)
+        let write = Question { request: adding, text: add, params: Params.new(), now: 0, limits: PLENTY }
+        let ask = Question { request: counting, text: count, params: Params.new(), now: 0, limits: PLENTY }
+        // Each has a structure of its own, from before the change.
+        let (once, plain, reads) = (Structure.unknown(), Structure.unknown(), Structure.unknown())
+        let first = provide { Tables.InMemory(store) } {
+            assert refused_code(try change_request(write, mut plain, anything)) == "unknown_table"
+            match (try read_request(ask, mut reads, anything)) { .Ok(_) => assert false, .Err(e) => assert e.code() == "unknown_table" }
+            change_request_once(write, test_key(1, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
+        }
+        assert std.text.from_utf8_lossy(first) == "unknown_table"
+        assert say(store, "create table Late (n int)", Params.new(), anything).starts_with("changed 0")
+        provide { Tables.InMemory(store) } {
+            let second = change_request_once(write, test_key(2, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
+            assert std.text.from_utf8_lossy(second) == "changed 1"
+            assert refused_code(try change_request(write, mut plain, anything)) == "changed 1"
+            assert read_request(ask, mut reads, anything)?.row_count() == 1
+            // The first write was told no, and every copy of it still is.
+            let again = change_request_once(write, test_key(1, 1), mut once, anything) { result => std.bytes.of_str(refused_code(result)) }?
+            assert std.text.from_utf8_lossy(again) == "unknown_table"
+        }
+    }
+}
+
 test "a refusal gives way to another copy of the write that got there first" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with(FAILING_SETUP)?
