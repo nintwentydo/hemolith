@@ -1,0 +1,312 @@
+// The schema as commands.
+//
+// **Load the whole of it as one list of changes.** Tables come in the order they were created, and
+// one can point to another that's further down.
+//
+// Options come in the same order as the query package prints them, and what goes without saying is
+// left out: a field is required, and a reference refuses a delete.
+namespace hemolith.schema
+
+/// The whole structure as commands, one after the other, that make the same structure in an empty
+/// database. The same structure always prints the same way.
+///
+/// Numbers, versions and what old rows show aren't in it, because they only mean something next to
+/// the rows. [[save]] keeps those.
+///
+/// It can only fail if there's a bug here, because every constant in a schema has been checked.
+/// Then it says so, because a file with a gap in it would look like a good one.
+pub fn print(s: Schema) -> str fails { Error } {
+    let out: str = ""
+    for i in 0..s.enums.len() {
+        if s.enums[i].name is .Some(name) {
+            out.push("create type ")
+            out.push(name)
+            out.push(" as ")
+            put_choices(mut out, s.enums[i])
+            out.push(";\n")
+        }
+    }
+    for i in 0..s.tables.len() { put_table(mut out, s, s.tables[i])? }
+    for i in 0..s.tables.len() {
+        for j in 0..s.tables[i].indexes.len() {
+            out.push("create index ")
+            if s.tables[i].indexes[j].name is .Some(name) {
+                out.push(name)
+                out.push(" ")
+            }
+            out.push("on ")
+            out.push(s.tables[i].name)
+            out.push(" ")
+            put_index_fields(mut out, s.tables[i], s.tables[i].indexes[j])
+            out.push(";\n")
+        }
+    }
+    out
+}
+
+/// One `create table`, with its rules but not its indexes.
+priv fn put_table(mut out: str, s: Schema, t: Table) fails { Error } {
+    out.push("create table ")
+    out.push(t.name)
+    out.push(" (")
+    let homes = check_homes(t)
+    for i in 0..t.fields.len() {
+        out.push(if i > 0 { ",\n  " } else { "\n  " })
+        put_field(mut out, s, t, i, homes)?
+    }
+    for i in 0..t.uniques.len() {
+        if t.uniques[i].fields.len() == 1 { continue }
+        out.push(",\n  ")
+        put_rule_name(mut out, t.uniques[i].name)
+        out.push(unique_text(t, t.uniques[i]))
+    }
+    for i in 0..t.checks.len() {
+        if homes[i] < t.fields.len() { continue }
+        out.push(",\n  ")
+        put_rule_name(mut out, t.checks[i].name)
+        out.push(check_text(t.checks[i]))
+    }
+    if t.ends is .Some(ends) {
+        out.push(",\n  ")
+        out.push(ends_text(t, ends))
+    }
+    if t.named_by is .Some(slot) {
+        out.push(",\n  named by ")
+        put_field_name(mut out, t, slot)
+    }
+    out.push("\n);\n")
+}
+
+/// Which field's line each check goes on, or one past the last field for a line of its own.
+///
+/// A check that seems to use one field goes with that field, the way people write it. The language
+/// allows one check on each field's line, so any more get their own.
+priv fn check_homes(t: Table) -> Vec<u64> {
+    let homes: Vec<u64> = []
+    let taken: Vec<bool> = Vec.filled(t.fields.len(), false)
+    for i in 0..t.checks.len() {
+        let home = t.fields.len()
+        let count: u64 = 0
+        for j in 0..t.fields.len() {
+            if !mentions(t.checks[i].text, t.fields[j].name) { continue }
+            home = j
+            count += 1
+        }
+        if count != 1 || taken[home] { home = t.fields.len() } else { taken[home] = true }
+        homes.push(home)
+    }
+    homes
+}
+
+priv fn put_field(mut out: str, s: Schema, t: Table, at: u64, homes: Vec<u64>) fails { Error } {
+    let f = t.fields[at]
+    out.push(f.name)
+    out.push(" ")
+    put_kind(mut out, s, f.kind)
+    if f.inverse is .Some(name) {
+        out.push(" inverse ")
+        out.push(name)
+    }
+    if f.optional { out.push(" optional") }
+    for i in 0..t.uniques.len() {
+        if t.uniques[i].fields.len() != 1 || t.uniques[i].fields[0] != f.slot { continue }
+        out.push(" ")
+        put_rule_name(mut out, t.uniques[i].name)
+        out.push("unique")
+    }
+    match f.default {
+        .Some(.Now) => out.push(" default now()"),
+        .Some(.Value(v)) => {
+            out.push(" default ")
+            put_constant(mut out, s, v)?
+        },
+        .None => {},
+    }
+    for i in 0..homes.len() {
+        if homes[i] != at { continue }
+        out.push(" ")
+        put_rule_name(mut out, t.checks[i].name)
+        out.push(check_text(t.checks[i]))
+    }
+    match f.on_delete {
+        .Restrict => {},
+        .Cascade => out.push(" on delete cascade"),
+        .SetNull => out.push(" on delete set null"),
+    }
+}
+
+priv fn put_kind(mut out: str, s: Schema, kind: hemolith.value.FieldType) {
+    match kind {
+        .Text => out.push("text"),
+        .Bool => out.push("boolean"),
+        .Bytes => out.push("bytes"),
+        .Json => out.push("json"),
+        .Enum(number) => {
+            let .Some(e) = s.enum_type(number) else { return }
+            match e.name {
+                .Some(name) => out.push(name),
+                .None => put_choices(mut out, e),
+            }
+        },
+        .Int => out.push("int"),
+        .Decimal(places) => {
+            out.push("decimal(")
+            std.text.push_u64(mut out, places.to_u64())
+            out.push(")")
+        },
+        .Float => out.push("float"),
+        .Date => out.push("date"),
+        .Time => out.push("time"),
+        .Timestamp => out.push("timestamp"),
+        .Reference(targets) => {
+            out.push("references ")
+            for i in 0..targets.len() {
+                if i > 0 { out.push(" | ") }
+                if s.table(targets[i]) is .Some(target) { out.push(target.name) }
+            }
+        },
+    }
+}
+
+priv fn put_choices(mut out: str, e: EnumType) {
+    out.push("enum (")
+    for i in 0..e.choices.len() {
+        if i > 0 { out.push(", ") }
+        put_quoted(mut out, e.choices[i].text)
+    }
+    out.push(")")
+}
+
+/// Text in single quotes, with each quote inside it doubled.
+priv fn put_quoted(mut out: str, text: str) {
+    out.push("'")
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len() {
+        let quote = bytes.find_byte(from, bytes.len(), '\'')
+        out.push(text[from..quote])
+        if quote < bytes.len() { out.push("''") }
+        from = quote + 1
+    }
+    out.push("'")
+}
+
+/// A constant the way the query language writes one.
+priv fn put_constant(mut out: str, s: Schema, v: hemolith.value.Value) fails { Error } {
+    match v {
+        .Missing | .Reference(_) => fail impossible("a default that can't be written"),
+        .Text(x) => put_quoted(mut out, x),
+        .Json(x) => {
+            out.push("json ")
+            put_quoted(mut out, x.text())
+        },
+        .Bytes(x) => {
+            out.push("bytes '\\x")
+            out.push(std.enc.hex_str(x))
+            out.push("'")
+        },
+        .Enum(choice) => {
+            let .Some(text) = s.choice_text(choice) else { fail impossible("a choice that isn't there") }
+            put_quoted(mut out, text)
+        },
+        .Decimal(d) => out.push(written_decimal(d)?),
+        .Float(x) => {
+            // Without an exponent, reading it back would give a decimal.
+            let text: str = ""
+            std.text.push_f64_shortest_compact(mut text, x)
+            out.push(text)
+            if !text.contains("e") { out.push("e0") }
+        },
+        .Bool(_) | .Int(_) => out.push(plain(v)?),
+        .Date(_) => put_typed(mut out, "date", v)?,
+        .Time(_) => put_typed(mut out, "time", v)?,
+        .Timestamp(_) => put_typed(mut out, "timestamp", v)?,
+    }
+}
+
+priv fn put_typed(mut out: str, kind: str, v: hemolith.value.Value) fails { Error } {
+    out.push(kind)
+    out.push(" ")
+    put_quoted(mut out, plain(v)?)
+}
+
+priv fn plain(v: hemolith.value.Value) -> str fails { Error } {
+    hemolith.value.to_text(v) catch { e => fail about(.BadValue(e.kind), "", "") }
+}
+
+/// A decimal with no more digits than it needs. The query language reads at most 28 digits, and
+/// `5` in a `decimal(28)` would have 29 with every place written out. A whole number too big for an
+/// int needs a point, or it would be read as one.
+priv fn written_decimal(d: decimal.Decimal) -> str fails { Error } {
+    let text = plain(.Decimal(d))?
+    let bytes: [u8] = text
+    let end = bytes.len()
+    if text.contains(".") {
+        while end > 0 && bytes[end - 1] == '0' { end -= 1 }
+        if end > 0 && bytes[end - 1] == '.' { end -= 1 }
+    }
+    let short = text[..end].clone()
+    if short.contains(".") { return short }
+    let whole = try hemolith.value.read_int(short)
+    if whole is .Ok(_) { short } else { "$short.0" }
+}
+
+/// How many digits [[written_decimal]] has, not counting zeros at the front.
+priv fn written_digits(d: decimal.Decimal) -> u64 fails { Error } {
+    let text = written_decimal(d)?
+    let bytes: [u8] = text
+    let digits: u64 = 0
+    for b in bytes { if is_digit(b) && (digits > 0 || b != '0') { digits += 1 } }
+    digits
+}
+
+// Rules in words. Error messages use these too.
+
+priv fn put_rule_name(mut out: str, name: Option<str>) {
+    if name is .Some(own) {
+        out.push("constraint ")
+        out.push(own)
+        out.push(" ")
+    }
+}
+
+priv fn put_field_name(mut out: str, t: Table, slot: u16) { if t.field(slot) is .Some(f) { out.push(f.name) } }
+
+priv fn unique_text(t: Table, unique: Unique) -> str {
+    let out: str = "unique ("
+    for i in 0..unique.fields.len() {
+        if i > 0 { out.push(", ") }
+        put_field_name(mut out, t, unique.fields[i])
+    }
+    out.push(")")
+    out
+}
+
+priv fn check_text(check: Check) -> str { "check (${check.text})" }
+
+priv fn index_text(t: Table, index: Index) -> str {
+    let out: str = "index on "
+    out.push(t.name)
+    out.push(" ")
+    put_index_fields(mut out, t, index)
+    out
+}
+
+priv fn put_index_fields(mut out: str, t: Table, index: Index) {
+    out.push("(")
+    for i in 0..index.fields.len() {
+        if i > 0 { out.push(", ") }
+        put_field_name(mut out, t, index.fields[i].slot)
+        if index.fields[i].descending { out.push(" desc") }
+    }
+    out.push(")")
+}
+
+priv fn ends_text(t: Table, ends: Ends) -> str {
+    let (first, second) = both_ends(ends)
+    let out: str = if ends is .Between { .. } { "between " } else { "from " }
+    put_field_name(mut out, t, first)
+    out.push(if ends is .Between { .. } { " and " } else { " to " })
+    put_field_name(mut out, t, second)
+    out
+}
