@@ -1,0 +1,307 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
+	"github.com/neo4j/neo4j-go-driver/v6/neo4j/config"
+)
+
+func init() {
+	register(Spec{
+		Name: "neo4j", Label: "Neo4j Community 2026.11", IsDatabase: true,
+		Image:      "neo4j@sha256:cc4a557fe6ca37e102b27f2955cacc761d5eb7429d1c7d44da85f3cf28f80fea",
+		Entrypoint: "/settings/neo4j/start.sh", Args: []string{"console"},
+		Prepare:   []Step{{Entrypoint: "/settings/neo4j/import.sh"}},
+		PlainCSV:  true,
+		LogDirs:   []string{"neo4j/transactions"},
+		Isolation: "read committed (its default)",
+		Notes: []string{
+			"Community Edition doesn't include Enterprise's faster parallel and pipelined query runtimes.",
+			"It can't enforce a rule such as stock staying above zero, so place_order checks that itself.",
+		},
+	}, openNeo4j)
+}
+
+type neoDB struct {
+	driver  neo4j.Driver
+	queries map[string]string
+	dir     string
+	retries atomic.Int64
+}
+
+func openNeo4j(ctx context.Context, c Config) (DB, error) {
+	dir := filepath.Join(c.Settings, "neo4j")
+	q, err := readQueries(filepath.Join(dir, "queries.cypher"), "// name: ")
+	if err != nil {
+		return nil, err
+	}
+	d, err := neo4j.NewDriver("bolt://127.0.0.1:47687", neo4j.NoAuth(), func(k *config.Config) {
+		k.MaxConnectionPoolSize = 200
+		k.TelemetryDisabled = true
+		k.ConnectionLivenessCheckTimeout = time.Hour
+	})
+	return &neoDB{driver: d, queries: q, dir: dir}, err
+}
+
+func (d *neoDB) Retries() int64 { return d.retries.Load() }
+func (d *neoDB) Close() error   { return d.driver.Close(context.Background()) }
+
+func (d *neoDB) session(ctx context.Context, mode neo4j.AccessMode) neo4j.Session {
+	// Bookmarks make one session wait to see another's writes, which only matters in a cluster.
+	return d.driver.NewSession(ctx, neo4j.SessionConfig{DatabaseName: "neo4j", AccessMode: mode, FetchSize: neo4j.FetchAll})
+}
+
+func (d *neoDB) Load(ctx context.Context, _ string) error {
+	raw, err := os.ReadFile(filepath.Join(d.dir, "constraints.cypher"))
+	if err != nil {
+		return err
+	}
+	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeWrite)}
+	defer c.Close()
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if _, err := c.run(ctx, strings.TrimSuffix(line, ";"), nil); err != nil {
+			return fmt.Errorf("%s: %w", line, err)
+		}
+	}
+	if _, err = c.run(ctx, "CALL db.awaitIndexes(3600)", nil); err != nil {
+		return err
+	}
+	_, err = c.run(ctx, "CALL db.checkpoint()", nil)
+	return err
+}
+
+func (d *neoDB) Totals(ctx context.Context) (map[string]int64, error) {
+	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
+	defer c.Close()
+	out := map[string]int64{}
+	for _, q := range []struct{ names, cypher string }{
+		{"customers", "MATCH (n:Customer) RETURN count(n)"},
+		{"products stock", "MATCH (n:Product) RETURN count(n), sum(n.stock)"},
+		{"orders order_total", "MATCH (n:Order) RETURN count(n), sum(n.total)"},
+		{"order_lines line_quantity line_value", "MATCH ()-[l:CONTAINS]->() RETURN count(l), sum(l.quantity), sum(l.quantity * l.price)"},
+		{"people", "MATCH (n:Person) RETURN count(n)"},
+		{"friendships friend_since_seconds", "MATCH ()-[f:FRIEND]->() RETURN count(f), sum(f.since / 1000)"},
+		{"posts", "MATCH (n:Post) RETURN count(n)"},
+		{"likes", "MATCH ()-[l:LIKES]->() RETURN count(l)"},
+	} {
+		rows, err := c.run(ctx, q.cypher, nil)
+		if err != nil {
+			return nil, err
+		}
+		for i, n := range strings.Fields(q.names) {
+			out[n] = rows[0].Values[i].(int64)
+		}
+	}
+	return out, nil
+}
+
+func (d *neoDB) Settings(ctx context.Context) (map[string]string, error) {
+	c := &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeRead)}
+	defer c.Close()
+	out := map[string]string{}
+	rows, err := c.run(ctx, `SHOW SETTINGS YIELD name, value WHERE name IN ['server.memory.heap.max_size', 'server.memory.pagecache.size',
+		'dbms.usage_report.enabled', 'db.format', 'db.checkpoint', 'db.tx_log.preallocate', 'db.transaction.concurrent.maximum',
+		'db.logs.query.enabled'] RETURN name, value`, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.Values[0].(string)] = fmt.Sprint(r.Values[1])
+	}
+	if rows, err = c.run(ctx, "CALL dbms.components() YIELD name, versions, edition RETURN versions[0] + ' ' + edition", nil); err == nil {
+		out["version"] = fmt.Sprint(rows[0].Values[0])
+	}
+	out["flush at commit"] = "always; Neo4j has no setting to turn it off"
+	return out, err
+}
+
+type neoClient struct {
+	d       *neoDB
+	s, r    neo4j.Session
+	timeout []func(*neo4j.TransactionConfig)
+}
+
+func (d *neoDB) Client(ctx context.Context) (Client, error) {
+	return &neoClient{d: d, s: d.session(ctx, neo4j.AccessModeWrite), r: d.session(ctx, neo4j.AccessModeRead)}, nil
+}
+
+func (c *neoClient) Close() error {
+	err := c.s.Close(context.Background())
+	if c.r != nil {
+		err = errors.Join(err, c.r.Close(context.Background()))
+	}
+	return err
+}
+
+// run sends one query as its own transaction, which takes a single round trip.
+func (c *neoClient) run(ctx context.Context, cypher string, params map[string]any) ([]*neo4j.Record, error) {
+	return collect(ctx, c.s, cypher, params)
+}
+
+func collect(ctx context.Context, s neo4j.Session, cypher string, params map[string]any) ([]*neo4j.Record, error) {
+	var opts []func(*neo4j.TransactionConfig)
+	if end, ok := ctx.Deadline(); ok {
+		opts = append(opts, neo4j.WithTxTimeout(time.Until(end))) // so the server stops working on it too
+	}
+	res, err := s.Run(ctx, cypher, params, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return res.Collect(ctx)
+}
+
+func (c *neoClient) read(ctx context.Context, name string, params map[string]any) ([]*neo4j.Record, error) {
+	return collect(ctx, c.r, c.d.queries[name], params)
+}
+
+func (c *neoClient) write(ctx context.Context, name string, params map[string]any) ([]*neo4j.Record, error) {
+	for {
+		rows, err := c.run(ctx, c.d.queries[name], params)
+		if err == nil {
+			return rows, nil
+		}
+		var ne *neo4j.Neo4jError
+		if !errors.As(err, &ne) {
+			return nil, fmt.Errorf("%w: %w", errUnknown, err)
+		}
+		if !strings.HasPrefix(ne.Code, "Neo.TransientError.") {
+			return nil, err
+		}
+		c.d.retries.Add(1) // usually a deadlock, and Neo4j undid everything
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (c *neoClient) OrderByID(ctx context.Context, id int64) (o Order, ok bool, err error) {
+	rows, err := c.read(ctx, "order_by_id", map[string]any{"id": id})
+	if err != nil || len(rows) == 0 {
+		return o, false, err
+	}
+	v := rows[0].Values
+	return Order{v[0].(int64), v[1].(int64), v[2].(int64), v[3].(string), v[4].(int64), v[5].(string)}, true, nil
+}
+
+func (c *neoClient) CustomerByEmail(ctx context.Context, email string) (u Customer, ok bool, err error) {
+	rows, err := c.read(ctx, "customer_by_email", map[string]any{"email": email})
+	if err != nil || len(rows) == 0 {
+		return u, false, err
+	}
+	v := rows[0].Values
+	return Customer{v[0].(int64), v[1].(string), v[2].(string), v[3].(string), v[4].(int64), v[5].(string)}, true, nil
+}
+
+func (c *neoClient) CustomerOrders(ctx context.Context, id int64) (out CustomerOrders, ok bool, err error) {
+	rows, err := c.read(ctx, "customer_orders", map[string]any{"id": id})
+	if err != nil || len(rows) == 0 {
+		return out, false, err
+	}
+	out.Name = rows[0].Values[0].(string)
+	for _, r := range rows {
+		if v := r.Values; v[1] != nil {
+			out.Orders = append(out.Orders, OrderBrief{v[1].(int64), v[2].(int64), v[3].(string), v[4].(int64)})
+		}
+	}
+	return out, true, nil
+}
+
+func (c *neoClient) ProductsByCategory(ctx context.Context) (out []Category, err error) {
+	rows, err := c.read(ctx, "products_by_category", nil)
+	for _, r := range rows {
+		v := r.Values
+		out = append(out, Category{v[0].(string), v[1].(int64), v[2].(int64), v[3].(int64), v[4].(int64)})
+	}
+	return out, err
+}
+
+func (c *neoClient) InsertOrder(ctx context.Context, o Order) error {
+	rows, err := c.write(ctx, "insert_order", map[string]any{"id": o.ID, "customer": o.Customer, "placed_at": o.PlacedAt,
+		"status": o.Status, "total": o.Total, "note": o.Note})
+	if err == nil && len(rows) == 0 {
+		return errNoCustomer
+	}
+	return err
+}
+
+func (c *neoClient) PlaceOrder(ctx context.Context, o Order, items []Item) (int64, bool, error) {
+	list := make([]any, len(items))
+	for i, it := range items {
+		list[i] = []any{int64(i + 1), it.Product, it.Quantity}
+	}
+	rows, err := c.write(ctx, "place_order", map[string]any{"id": o.ID, "customer": o.Customer, "placed_at": o.PlacedAt,
+		"status": o.Status, "note": o.Note, "items": list})
+	if err != nil {
+		return 0, false, err
+	}
+	if len(rows) == 0 {
+		return 0, false, errNoCustomer
+	}
+	return rows[0].Values[1].(int64), rows[0].Values[0].(bool), nil
+}
+
+func (c *neoClient) UpdateOrder(ctx context.Context, id int64, status string) (bool, error) {
+	rows, err := c.write(ctx, "update_order", map[string]any{"id": id, "status": status})
+	return len(rows) == 1, err
+}
+
+func (c *neoClient) DeleteOrder(ctx context.Context, id int64) (bool, error) {
+	rows, err := c.write(ctx, "delete_order", map[string]any{"id": id})
+	return len(rows) == 1, err
+}
+
+func (c *neoClient) FriendsOfFriends(ctx context.Context, person int64) (out []Suggestion, err error) {
+	rows, err := c.read(ctx, "friends_of_friends", map[string]any{"id": person})
+	for _, r := range rows {
+		out = append(out, Suggestion{r.Values[0].(int64), r.Values[1].(int64)})
+	}
+	return out, err
+}
+
+func (c *neoClient) Reachable3(ctx context.Context, person int64) (int64, error) {
+	rows, err := c.read(ctx, "reachable_3", map[string]any{"id": person})
+	if err != nil {
+		return 0, err
+	}
+	return rows[0].Values[0].(int64), nil
+}
+
+func route(rows []*neo4j.Record, err error) ([]int64, error) {
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	ids := rows[0].Values[0].([]any)
+	out := make([]int64, len(ids))
+	for i, v := range ids {
+		out[i] = v.(int64)
+	}
+	return out, nil
+}
+
+func (c *neoClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {
+	return route(c.read(ctx, "shortest_route", map[string]any{"from": from, "to": to}))
+}
+
+func (c *neoClient) FilteredRoute(ctx context.Context, from, to, since int64) ([]int64, error) {
+	return route(c.read(ctx, "filtered_route", map[string]any{"from": from, "to": to, "since": since}))
+}
+
+func (c *neoClient) FriendFeed(ctx context.Context, person int64) (out []FeedItem, err error) {
+	rows, err := c.read(ctx, "friend_feed", map[string]any{"id": person})
+	for _, r := range rows {
+		v := r.Values
+		out = append(out, FeedItem{v[0].(int64), v[1].(int64), v[2].(int64), v[3].(string), v[4].(string), v[5].(int64)})
+	}
+	return out, err
+}

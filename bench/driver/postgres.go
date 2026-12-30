@@ -1,0 +1,406 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+const pgAddress = "postgres://bench@127.0.0.1:45432/postgres?sslmode=disable"
+
+func init() {
+	register(Spec{
+		Name: "postgres", Label: "PostgreSQL 18", IsDatabase: true,
+		Image: "postgres@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5",
+		Prepare: []Step{{Entrypoint: "initdb", Args: []string{"-D", "/data/pg", "-U", "bench", "--auth=trust", "--encoding=UTF8",
+			"--locale-provider=builtin", "--locale=C.UTF-8"}}},
+		Entrypoint: "postgres", Args: []string{"-c", "config_file=/settings/postgres/postgresql.conf"},
+		Env: map[string]string{"PGDATA": "/data/pg"},
+		UnsafeArgs: []string{"-c", "fsync=off"},
+		LogDirs:    []string{"pg/pg_wal"},
+		Isolation:  "read committed (its default)",
+	}, openPostgres)
+}
+
+type pgDB struct {
+	cfg     Config
+	queries map[string]string
+	retries atomic.Int64
+}
+
+func openPostgres(_ context.Context, c Config) (DB, error) {
+	q, err := readQueries(filepath.Join(c.Settings, "postgres", "queries.sql"), "-- name: ")
+	return &pgDB{cfg: c, queries: q}, err
+}
+
+// readQueries splits a file of named queries. A line starting with mark names the query that follows it.
+func readQueries(path, mark string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	comment := strings.Fields(mark)[0]
+	name := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		if n, ok := strings.CutPrefix(line, mark); ok {
+			name = strings.TrimSpace(n)
+			continue
+		}
+		if name != "" && !strings.HasPrefix(line, comment) {
+			out[name] += line + "\n"
+		}
+	}
+	for n := range out {
+		out[n] = strings.TrimSuffix(strings.TrimSpace(out[n]), ";")
+	}
+	return out, nil
+}
+
+func (d *pgDB) connect(ctx context.Context) (*pgx.Conn, error) {
+	cfg, err := pgx.ParseConfig(pgAddress)
+	if err != nil {
+		return nil, err
+	}
+	if level := d.cfg.Options["isolation"]; level != "" {
+		cfg.RuntimeParams["default_transaction_isolation"] = level
+	}
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
+func (d *pgDB) Client(ctx context.Context) (Client, error) {
+	conn, err := d.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for name, sql := range d.queries {
+		if _, err := conn.Prepare(ctx, name, sql); err != nil {
+			return nil, fmt.Errorf("preparing %s: %w", name, err)
+		}
+	}
+	return &pgClient{db: d, conn: conn, batch: d.cfg.Options["place_order"] == "batch"}, nil
+}
+
+func (d *pgDB) Retries() int64 { return d.retries.Load() }
+func (d *pgDB) Close() error   { return nil }
+
+func (d *pgDB) Load(ctx context.Context, csvDir string) error {
+	conn, err := d.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	read := func(name string) (string, error) {
+		b, err := os.ReadFile(filepath.Join(d.cfg.Settings, "postgres", name))
+		return string(b), err
+	}
+	schema, err := read("schema.sql")
+	if err != nil {
+		return err
+	}
+	functions, err := read("functions.sql")
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, schema); err != nil {
+		return fmt.Errorf("schema: %w", err)
+	}
+	if _, err := conn.Exec(ctx, functions); err != nil {
+		return fmt.Errorf("functions: %w", err)
+	}
+	copyIn := func(table, file string) string {
+		return fmt.Sprintf("COPY %s FROM '/csv/%s.csv' (FORMAT csv, HEADER true)", table, file)
+	}
+	first := []string{
+		copyIn("customers", "customers"), copyIn("products", "products"), copyIn("orders", "orders"),
+		copyIn("order_lines", "order_lines"), copyIn("people", "people"), copyIn("posts", "posts"), copyIn("likes", "likes"),
+		// Rows sit next to the other friendships of the same person.
+		"CREATE UNLOGGED TABLE loading (a bigint, b bigint, since bigint); " + copyIn("loading", "friendships") +
+			"; INSERT INTO friendships SELECT * FROM (SELECT a, b, since FROM loading UNION ALL SELECT b, a, since FROM loading) x ORDER BY 1, 2; DROP TABLE loading",
+	}
+	if err := d.runGroup(ctx, first); err != nil {
+		return err
+	}
+	indexes, err := read("indexes.sql")
+	if err != nil {
+		return err
+	}
+	for _, group := range strings.Split(indexes, "\n\n") {
+		var statements []string
+		for _, line := range strings.Split(group, "\n") {
+			if line != "" && !strings.HasPrefix(line, "--") {
+				statements = append(statements, line)
+			}
+		}
+		if err := d.runGroup(ctx, statements); err != nil {
+			return err
+		}
+	}
+	_, err = conn.Exec(ctx, "CHECKPOINT")
+	return err
+}
+
+// runGroup runs statements four at a time.
+func (d *pgDB) runGroup(ctx context.Context, statements []string) error {
+	jobs := make(chan string)
+	errs := make(chan error, len(statements)+4)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			conn, err := d.connect(ctx)
+			if err != nil {
+				errs <- err
+				for range jobs {
+				}
+				return
+			}
+			defer conn.Close(ctx)
+			for sql := range jobs {
+				if _, err := conn.Exec(ctx, sql); err != nil {
+					errs <- fmt.Errorf("%s: %w", sql, err)
+				}
+			}
+		})
+	}
+	for _, s := range statements {
+		jobs <- s
+	}
+	close(jobs)
+	wg.Wait()
+	close(errs)
+	var all []error
+	for e := range errs {
+		all = append(all, e)
+	}
+	return errors.Join(all...)
+}
+
+func (d *pgDB) Totals(ctx context.Context) (map[string]int64, error) {
+	conn, err := d.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	out := map[string]int64{}
+	for _, q := range []struct {
+		sql   string
+		names []string
+	}{
+		{"SELECT count(*) FROM customers", []string{"customers"}},
+		{"SELECT count(*), sum(stock)::bigint FROM products", []string{"products", "stock"}},
+		{"SELECT count(*), sum(total)::bigint FROM orders", []string{"orders", "order_total"}},
+		{"SELECT count(*), sum(quantity)::bigint, sum(quantity * price)::bigint FROM order_lines", []string{"order_lines", "line_quantity", "line_value"}},
+		{"SELECT count(*) FROM people", []string{"people"}},
+		{"SELECT count(*), sum(since / 1000)::bigint FROM friendships WHERE person < friend", []string{"friendships", "friend_since_seconds"}},
+		{"SELECT count(*) FROM posts", []string{"posts"}},
+		{"SELECT count(*) FROM likes", []string{"likes"}},
+	} {
+		vals := make([]int64, len(q.names))
+		into := make([]any, len(vals))
+		for i := range vals {
+			into[i] = &vals[i]
+		}
+		if err := conn.QueryRow(ctx, q.sql).Scan(into...); err != nil {
+			return nil, err
+		}
+		for i, n := range q.names {
+			out[n] = vals[i]
+		}
+	}
+	return out, nil
+}
+
+func (d *pgDB) Settings(ctx context.Context) (map[string]string, error) {
+	conn, err := d.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT name, current_setting(name) FROM pg_settings WHERE name IN (
+		'server_version', 'fsync', 'synchronous_commit', 'full_page_writes', 'wal_sync_method', 'data_checksums',
+		'default_transaction_isolation', 'shared_buffers', 'effective_cache_size', 'work_mem', 'random_page_cost',
+		'jit', 'max_wal_size', 'io_method')`)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	var k, v string
+	_, err = pgx.ForEachRow(rows, []any{&k, &v}, func() error { out[k] = v; return nil })
+	return out, err
+}
+
+type pgClient struct {
+	db    *pgDB
+	conn  *pgx.Conn
+	batch bool
+}
+
+func (c *pgClient) Close() error { return c.conn.Close(context.Background()) }
+
+func found(err error) (bool, error) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (c *pgClient) OrderByID(ctx context.Context, id int64) (o Order, ok bool, err error) {
+	ok, err = found(c.conn.QueryRow(ctx, "order_by_id", id).Scan(&o.ID, &o.Customer, &o.PlacedAt, &o.Status, &o.Total, &o.Note))
+	return
+}
+
+func (c *pgClient) CustomerByEmail(ctx context.Context, email string) (u Customer, ok bool, err error) {
+	ok, err = found(c.conn.QueryRow(ctx, "customer_by_email", email).Scan(&u.ID, &u.Email, &u.Name, &u.City, &u.Joined, &u.Note))
+	return
+}
+
+func (c *pgClient) CustomerOrders(ctx context.Context, id int64) (out CustomerOrders, ok bool, err error) {
+	rows, err := c.conn.Query(ctx, "customer_orders", id)
+	if err != nil {
+		return
+	}
+	var order, at, total *int64
+	var status *string
+	_, err = pgx.ForEachRow(rows, []any{&out.Name, &order, &at, &status, &total}, func() error {
+		ok = true
+		if order != nil {
+			out.Orders = append(out.Orders, OrderBrief{*order, *at, *status, *total})
+		}
+		return nil
+	})
+	return
+}
+
+func (c *pgClient) ProductsByCategory(ctx context.Context) (out []Category, err error) {
+	rows, err := c.conn.Query(ctx, "products_by_category")
+	if err != nil {
+		return nil, err
+	}
+	var g Category
+	_, err = pgx.ForEachRow(rows, []any{&g.Name, &g.Products, &g.Stock, &g.Lowest, &g.Highest}, func() error {
+		out = append(out, g)
+		return nil
+	})
+	return
+}
+
+func sqlState(err error) string {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
+}
+
+// write runs f again when Postgres says the transaction should be retried, and sorts out what an error means.
+func (c *pgClient) write(ctx context.Context, f func() error) error {
+	for {
+		err := f()
+		switch code := sqlState(err); {
+		case err == nil:
+			return nil
+		case code == "40001" || code == "40P01": // couldn't serialise, or a deadlock
+			c.db.retries.Add(1)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		case code == "23503":
+			return errNoCustomer
+		case code != "":
+			return err // the server refused it, so nothing was saved
+		default:
+			return fmt.Errorf("%w: %w", errUnknown, err)
+		}
+	}
+}
+
+func (c *pgClient) InsertOrder(ctx context.Context, o Order) error {
+	return c.write(ctx, func() error {
+		_, err := c.conn.Exec(ctx, "insert_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Total, o.Note)
+		return err
+	})
+}
+
+func (c *pgClient) PlaceOrder(ctx context.Context, o Order, items []Item) (total int64, ok bool, err error) {
+	products, quantities := make([]int64, len(items)), make([]int64, len(items))
+	for i, it := range items {
+		products[i], quantities[i] = it.Product, it.Quantity
+	}
+	err = c.write(ctx, func() error {
+		if !c.batch {
+			return c.conn.QueryRow(ctx, "place_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).Scan(&total)
+		}
+		b := &pgx.Batch{} // sent in one go, and one transaction because nothing in it says otherwise
+		b.Queue("batch_take_stock", products, quantities)
+		b.Queue("batch_order", o.ID, o.Customer, o.PlacedAt, o.Status, o.Note, products, quantities).QueryRow(func(r pgx.Row) error { return r.Scan(&total) })
+		b.Queue("batch_lines", o.ID, products, quantities)
+		return c.conn.SendBatch(ctx, b).Close()
+	})
+	if s := sqlState(err); s == "HM001" || s == "23514" {
+		return 0, false, nil
+	}
+	return total, err == nil, err
+}
+
+func (c *pgClient) UpdateOrder(ctx context.Context, id int64, status string) (ok bool, err error) {
+	err = c.write(ctx, func() error {
+		tag, err := c.conn.Exec(ctx, "update_order", id, status)
+		ok = tag.RowsAffected() == 1
+		return err
+	})
+	return
+}
+
+func (c *pgClient) DeleteOrder(ctx context.Context, id int64) (ok bool, err error) {
+	err = c.write(ctx, func() error {
+		tag, err := c.conn.Exec(ctx, "delete_order", id)
+		ok = tag.RowsAffected() == 1
+		return err
+	})
+	return
+}
+
+func (c *pgClient) FriendsOfFriends(ctx context.Context, person int64) (out []Suggestion, err error) {
+	rows, err := c.conn.Query(ctx, "friends_of_friends", person)
+	if err != nil {
+		return nil, err
+	}
+	var s Suggestion
+	_, err = pgx.ForEachRow(rows, []any{&s.Person, &s.Shared}, func() error { out = append(out, s); return nil })
+	return
+}
+
+func (c *pgClient) Reachable3(ctx context.Context, person int64) (n int64, err error) {
+	err = c.conn.QueryRow(ctx, "reachable_3", person).Scan(&n)
+	return
+}
+
+func (c *pgClient) ShortestRoute(ctx context.Context, from, to int64) ([]int64, error) {
+	return c.FilteredRoute(ctx, from, to, 0)
+}
+
+func (c *pgClient) FilteredRoute(ctx context.Context, from, to, since int64) (route []int64, err error) {
+	err = c.conn.QueryRow(ctx, "route", from, to, since).Scan(&route)
+	return
+}
+
+func (c *pgClient) FriendFeed(ctx context.Context, person int64) (out []FeedItem, err error) {
+	rows, err := c.conn.Query(ctx, "friend_feed", person)
+	if err != nil {
+		return nil, err
+	}
+	var f FeedItem
+	_, err = pgx.ForEachRow(rows, []any{&f.Post, &f.CreatedAt, &f.Author, &f.AuthorName, &f.Text, &f.Likes}, func() error {
+		out = append(out, f)
+		return nil
+	})
+	return
+}

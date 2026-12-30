@@ -1,0 +1,519 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: driver spec|gen|wait|load|totals|settings|ask|commits|time|readback|stub [flags]")
+		os.Exit(2)
+	}
+	debug.SetGCPercent(400)
+	if err := run(os.Args[1], os.Args[2:]); err != nil {
+		fmt.Fprintln(os.Stderr, "driver "+os.Args[1]+": "+err.Error())
+		os.Exit(1)
+	}
+}
+
+type options map[string]string
+
+func (o options) String() string { return "" }
+func (o options) Set(s string) error {
+	k, v, ok := strings.Cut(s, "=")
+	if !ok {
+		return fmt.Errorf("expected name=value")
+	}
+	o[k] = v
+	return nil
+}
+
+func printJSON(v any) error {
+	e := json.NewEncoder(os.Stdout)
+	e.SetIndent("", "  ")
+	return e.Encode(v)
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+func run(command string, args []string) error {
+	fs := flag.NewFlagSet(command, flag.ExitOnError)
+	opts := options{}
+	var (
+		db        = fs.String("db", "", "which database")
+		data      = fs.String("data", "", "the database's folder")
+		csv       = fs.String("csv", "", "folder of CSV files")
+		pool      = fs.String("pool", "", "folder of questions and expected answers")
+		settings  = fs.String("settings", "", "bench/settings")
+		out       = fs.String("out", "", "where to write")
+		size      = fs.String("size", "small", "tiny, small or large")
+		seed      = fs.Uint64("seed", 20261230, "random seed")
+		workloads = fs.String("workloads", "", "comma-separated workloads")
+		clients   = fs.String("clients", "1,8,32", "comma-separated client counts")
+		repeats   = fs.Int("repeats", 3, "repeats")
+		seconds   = fs.Float64("seconds", 3, "length of each repeat")
+		warm      = fs.Float64("warm", 1.5, "seconds to warm up before each set of repeats")
+		settleFor = fs.Float64("settle", 10, "most seconds to spend settling each workload before the lock")
+		limit     = fs.Float64("limit", 10, "seconds before a slow request counts as failed")
+		cgroup    = fs.String("cgroup", "", "the database container's cgroup folder")
+		disk      = fs.String("disk", "", "major:minor of the disk")
+		count     = fs.Int("n", 200, "how many writes")
+		ledger    = fs.String("ledger", "", "ledger file")
+		plant     = fs.String("plant", "", "a mistake to make on purpose")
+	)
+	fs.Var(opts, "opt", "name=value for the adapter; can repeat")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx := context.Background()
+
+	switch command {
+	case "spec":
+		var specs []Spec
+		for _, n := range adapterNames() {
+			specs = append(specs, adapters[n].spec)
+		}
+		return printJSON(map[string]any{"databases": specs, "workloads": workloadNames, "writes": filter(workloadNames, isWrite)})
+	case "gen":
+		return generate(*out, *size, *seed)
+	case "stub":
+		return serveStub(*pool)
+	}
+
+	counts, err := numbers(*clients)
+	if err != nil {
+		return err
+	}
+	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1]})
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if *plant != "" {
+		if d, err = plantMistake(d, *plant); err != nil {
+			return err
+		}
+	}
+
+	switch command {
+	case "wait":
+		var err error
+		for end := time.Now().Add(time.Duration(*seconds) * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+			if _, err = d.Settings(ctx); err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("not ready: %w", err)
+	case "load":
+		return d.Load(ctx, *csv)
+	case "totals":
+		t, err := d.Totals(ctx)
+		if err != nil {
+			return err
+		}
+		return printJSON(t)
+	case "settings":
+		s, err := d.Settings(ctx)
+		if err != nil {
+			return err
+		}
+		return printJSON(s)
+	case "ask":
+		return askEverything(ctx, d, *pool, *out, *workloads, counts[0])
+	case "commits":
+		return commits(ctx, d, *pool, *count)
+	case "readback":
+		raw, err := os.ReadFile(*ledger)
+		if err != nil {
+			return err
+		}
+		var l Ledger
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return err
+		}
+		c, err := d.Client(ctx)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		checked, problems, err := readBack(ctx, c, &l)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"checked": checked, "wrong": len(problems), "examples": problems[:min(5, len(problems))]})
+	case "time":
+		work, err := loadWork(*pool)
+		if err != nil {
+			return err
+		}
+		b := &Bench{name: *db, db: d, work: work, meter: meter{*cgroup, *disk}, seed: *seed, clients: map[int][]Client{},
+			limit: time.Duration(*limit * float64(time.Second))}
+		return timeAll(ctx, b, strings.Split(*workloads, ","), counts, *repeats, *warm, *seconds, *settleFor, *out, *plant)
+	}
+	return fmt.Errorf("unknown command")
+}
+
+func filter(in []string, keep func(string) bool) (out []string) {
+	for _, s := range in {
+		if keep(s) {
+			out = append(out, s)
+		}
+	}
+	return
+}
+
+func numbers(s string) (out []int, err error) {
+	for _, p := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("bad number %q", p)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// timeAll settles, says READY, waits for GO, times everything, and says DONE.
+// bench.py holds the timing lock and moves the containers between GO and DONE.
+func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, repeats int, warm, seconds, settleFor float64, out, plant string) error {
+	secs := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
+	for _, n := range counts {
+		if _, err := b.connect(ctx, n); err != nil {
+			return err
+		}
+	}
+	settling := map[string][]float64{}
+	for _, w := range workloads {
+		s, err := b.settle(ctx, w, 8, secs(settleFor))
+		if err != nil {
+			return fmt.Errorf("settling %s: %w", w, err)
+		}
+		settling[w] = s
+	}
+	runtime.GC()
+	stdin := bufio.NewReader(os.Stdin)
+	fmt.Println("READY")
+	if line, err := stdin.ReadString('\n'); err != nil || strings.TrimSpace(line) != "GO" {
+		return fmt.Errorf("told to stop: %q %v", line, err)
+	}
+	if plant == "busy-client" {
+		stop := burn(runtime.GOMAXPROCS(0))
+		defer stop()
+	}
+	var results []*Measurement
+	for _, w := range workloads {
+		for _, n := range counts {
+			m, err := b.measure(ctx, w, n, repeats, secs(warm), secs(seconds), runtime.GOMAXPROCS(0))
+			if err != nil {
+				return fmt.Errorf("%s with %d clients: %w", w, n, err)
+			}
+			m.Settling = settling[w]
+			results = append(results, m)
+			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
+			if m.StoppedEarly {
+				break
+			}
+		}
+	}
+	fmt.Println("DONE")
+	if err := writeJSON(filepath.Join(out, "measurements.json"), results); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(out, "ledger.json"), b.ledger)
+}
+
+func median(rs []Repeat) float64 {
+	v := make([]float64, 0, len(rs))
+	for _, r := range rs {
+		v = append(v, r.PerSecond)
+	}
+	if len(v) == 0 {
+		return 0
+	}
+	sortFloats(v)
+	if n := len(v); n%2 == 0 {
+		return (v[n/2-1] + v[n/2]) / 2
+	}
+	return v[len(v)/2]
+}
+
+func sortFloats(v []float64) {
+	for i := range v {
+		for j := i; j > 0 && v[j] < v[j-1]; j-- {
+			v[j], v[j-1] = v[j-1], v[j]
+		}
+	}
+}
+
+func burn(cores int) (stop func()) {
+	done := make(chan struct{})
+	for range cores {
+		go func() {
+			for x := uint64(1); ; x = x*6364136223846793005 + 1 {
+				if x&0xfffff == 0 {
+					select {
+					case <-done:
+						return
+					default:
+					}
+				}
+			}
+		}()
+	}
+	return func() { close(done) }
+}
+
+// commits makes n single-row writes with one client, one after another, and reports how many the database said it saved.
+// It prints BEGIN and END so the flush counter knows which system calls to count.
+func commits(ctx context.Context, d DB, pool string, n int) error {
+	work, err := loadWork(pool)
+	if err != nil {
+		return err
+	}
+	c, err := d.Client(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	w := newWorker(work, c, 0, 1, 7)
+	kinds := []string{"insert_order", "place_order", "update_order", "delete_order"}
+	for _, k := range kinds { // so nothing is being prepared or compiled while we count
+		for range 20 {
+			if _, err := w.do(ctx, k); err != nil {
+				return err
+			}
+		}
+	}
+	stdin := bufio.NewReader(os.Stdin)
+	fmt.Println("BEGIN")
+	if _, err := stdin.ReadString('\n'); err != nil {
+		return err
+	}
+	saved := map[string]int64{}
+	for _, k := range kinds {
+		refused := w.ledger.Refused
+		for range n {
+			wrong, err := w.do(ctx, k)
+			if err != nil || wrong != "" {
+				return fmt.Errorf("%s: %s %w", k, wrong, err)
+			}
+			saved[k]++
+		}
+		saved[k] -= w.ledger.Refused - refused // a refused order saves nothing
+	}
+	fmt.Println("END")
+	return json.NewEncoder(os.Stdout).Encode(saved)
+}
+
+// askEverything asks every question in the pool once and writes the answers for oracle.py to check.
+func askEverything(ctx context.Context, d DB, pool, out, only string, clients int) error {
+	p, err := loadPool(pool)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		return err
+	}
+	cs := make([]Client, clients)
+	for i := range cs {
+		if cs[i], err = d.Client(ctx); err != nil {
+			return err
+		}
+		defer cs[i].Close()
+	}
+	wrongTotal := 0
+	want := func(w string) bool { return only == "" || strings.Contains(","+only+",", ","+w+",") }
+	report := func(w string, n, wrong int, first string, took time.Duration, err error) error {
+		if err != nil {
+			return fmt.Errorf("%s: %w", w, err)
+		}
+		fmt.Printf("  %-22s %6d asked, %d wrong, %.1f s %s\n", w, n, wrong, took.Seconds(), first)
+		wrongTotal += wrong
+		return nil
+	}
+	type step struct {
+		name string
+		do   func() (int, int, string, time.Duration, error)
+	}
+	steps := []step{
+		{"order_by_id", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Orders, out, "order_by_id", func(c Client, q PoolRow[Order]) (any, string, error) {
+				a, ok, err := c.OrderByID(ctx, q.N1)
+				return maybe(ok, []any{a.ID, a.Customer, a.PlacedAt, a.Status, a.Total, a.Note}), checkRow(q, a, ok), err
+			})
+		}},
+		{"customer_by_email", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Customers, out, "customer_by_email", func(c Client, q PoolRow[Customer]) (any, string, error) {
+				a, ok, err := c.CustomerByEmail(ctx, q.S)
+				return maybe(ok, []any{a.ID, a.Email, a.Name, a.City, a.Joined, a.Note}), checkRow(q, a, ok), err
+			})
+		}},
+		{"customer_orders", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.CustOrders, out, "customer_orders", func(c Client, q PoolRow[CustomerOrders]) (any, string, error) {
+				a, ok, err := c.CustomerOrders(ctx, q.N1)
+				rows := make([][]any, 0, 10)
+				for _, o := range a.Orders {
+					rows = append(rows, []any{o.ID, o.PlacedAt, o.Status, o.Total})
+				}
+				return maybe(ok, []any{a.Name, rows}), checkCustomerOrders(q, a, ok), err
+			})
+		}},
+		{"products_by_category", func() (int, int, string, time.Duration, error) {
+			return askPool(cs[:1], p.Categories, out, "products_by_category", func(c Client, q PoolRow[[]Category]) (any, string, error) {
+				a, err := c.ProductsByCategory(ctx)
+				rows := make([][]any, 0, len(a))
+				for _, g := range a {
+					rows = append(rows, []any{g.Name, g.Products, g.Stock, g.Lowest, g.Highest})
+				}
+				return rows, checkList(q, a), err
+			})
+		}},
+		{"friends_of_friends", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Suggest, out, "friends_of_friends", func(c Client, q PoolRow[[]Suggestion]) (any, string, error) {
+				a, err := c.FriendsOfFriends(ctx, q.N1)
+				rows := make([][]any, 0, len(a))
+				for _, s := range a {
+					rows = append(rows, []any{s.Person, s.Shared})
+				}
+				return rows, checkList(q, a), err
+			})
+		}},
+		{"reachable_3", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Reach, out, "reachable_3", func(c Client, q PoolRow[int64]) (any, string, error) {
+				a, err := c.Reachable3(ctx, q.N1)
+				return a, checkRow(q, a, true), err
+			})
+		}},
+		{"shortest_route", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Route, out, "shortest_route", func(c Client, q PoolRow[int64]) (any, string, error) {
+				a, err := c.ShortestRoute(ctx, q.N1, q.N2)
+				return maybe(a != nil, a), checkRoute(q, a), err
+			})
+		}},
+		{"filtered_route", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Filtered, out, "filtered_route", func(c Client, q PoolRow[int64]) (any, string, error) {
+				a, err := c.FilteredRoute(ctx, q.N1, q.N2, q.N3)
+				return maybe(a != nil, a), checkRoute(q, a), err
+			})
+		}},
+		{"friend_feed", func() (int, int, string, time.Duration, error) {
+			return askPool(cs, p.Feed, out, "friend_feed", func(c Client, q PoolRow[[]FeedItem]) (any, string, error) {
+				a, err := c.FriendFeed(ctx, q.N1)
+				rows := make([][]any, 0, len(a))
+				for _, f := range a {
+					rows = append(rows, []any{f.Post, f.CreatedAt, f.Author, f.AuthorName, f.Text, f.Likes})
+				}
+				return rows, checkList(q, a), err
+			})
+		}},
+	}
+	for _, s := range steps {
+		if !want(s.name) {
+			continue
+		}
+		n, wrong, first, took, err := s.do()
+		if err := report(s.name, n, wrong, first, took, err); err != nil {
+			return err
+		}
+	}
+	if wrongTotal > 0 {
+		return fmt.Errorf("%d wrong answers", wrongTotal)
+	}
+	return nil
+}
+
+func maybe(ok bool, v any) any {
+	if !ok {
+		return nil
+	}
+	return v
+}
+
+func askPool[A any](cs []Client, rows []PoolRow[A], out, name string, ask func(Client, PoolRow[A]) (any, string, error)) (int, int, string, time.Duration, error) {
+	start := time.Now()
+	lines := make([][]byte, len(rows))
+	var mu sync.Mutex
+	var firstErr error
+	wrong, first := 0, ""
+	var wg sync.WaitGroup
+	for i, c := range cs {
+		wg.Go(func() {
+			for j := i; j < len(rows); j += len(cs) {
+				a, bad, err := ask(c, rows[j])
+				if err != nil || bad != "" {
+					mu.Lock()
+					if err != nil && firstErr == nil {
+						firstErr = fmt.Errorf("question %d: %w", j+1, err)
+					}
+					if bad != "" {
+						if wrong++; first == "" {
+							first = bad
+						}
+					}
+					stop := firstErr != nil
+					mu.Unlock()
+					if stop {
+						return
+					}
+				}
+				lines[j] = answerLine(rows[j].question(name), a)
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return 0, 0, "", 0, firstErr
+	}
+	f, err := os.Create(filepath.Join(out, name+".jsonl"))
+	if err != nil {
+		return 0, 0, "", 0, err
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	for _, l := range lines {
+		w.Write(l)
+	}
+	if err := w.Flush(); err != nil {
+		return 0, 0, "", 0, err
+	}
+	return len(rows), wrong, first, time.Since(start), f.Close()
+}
+
+func (r PoolRow[A]) question(name string) []any {
+	switch name {
+	case "customer_by_email":
+		return []any{r.S}
+	case "products_by_category":
+		return []any{}
+	case "shortest_route":
+		return []any{r.N1, r.N2}
+	case "filtered_route":
+		return []any{r.N1, r.N2, r.N3}
+	}
+	return []any{r.N1}
+}
+
+func answerLine(q []any, a any) []byte {
+	b, err := json.Marshal(map[string]any{"q": q, "a": a})
+	if err != nil {
+		panic(err)
+	}
+	return append(b, '\n')
+}
