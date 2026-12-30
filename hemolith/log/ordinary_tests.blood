@@ -216,3 +216,130 @@ test "ordinary: making a log never goes over one that's there" {
         assert !made
     }
 }
+
+test "ordinary: how much is used" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        // Opening's note, then one block with a record that's still pending, then with exactly what fits, then one more byte.
+        let seen: Vec<u64> = [log.used()]
+        app_adds(mut a, log, 300, false)?
+        seen.push(log.used())
+        app_adds(mut a, log, ROOM - 2 * PREFIX - 300, false)?
+        seen.push(log.used())
+        app_adds(mut a, log, 1, false)?
+        seen.push(log.used())
+        app_waits(mut a, log, 3)?
+        log.note()?
+        seen.push(log.used())
+        app_switches(mut a, log, 0)?
+        seen.push(log.used())
+        assert seen == [BLOCK, 2 * BLOCK, 2 * BLOCK, 3 * BLOCK, 4 * BLOCK, 0]
+    }
+}
+
+test "ordinary: an append flushes what's waiting when there's too much of it" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        // Exactly the limit, then one more.
+        for _ in 0u64..2 { app_adds(mut a, log, 5 * BLOCK / 2 - PREFIX, false)? }
+        let before = (Drive.counts().flushes, log.state.with { mut s => s.safe })
+        app_adds(mut a, log, 1, false)?
+        let after = (Drive.counts().flushes, log.state.with { mut s => s.safe })
+        // One that's over the limit by itself still goes in, once nothing else is waiting.
+        app_adds(mut a, log, 9 * BLOCK, false)?
+        let alone = (Drive.counts().flushes, log.state.with { mut s => s.safe })
+        assert before == (0, 0) && after == (1, 2) && alone == (2, 3)
+        app_waits(mut a, log, 4)?
+        assert Drive.counts().flushes == 3
+    }
+}
+
+/// What opening says about the newest root, without starting.
+priv fn proven(mut a: App) -> bool needs { std.sys.Fs } fails { Wrong } {
+    let o = come_back(mut a, small())?
+    defer o.close()
+    o.root_proven()
+}
+
+test "ordinary: opening knows whether the log shows that the newest root is safe" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        new_folder(small())?
+        // The first root was written after the files, so nothing in them shows it.
+        assert !proven(mut a)?
+        let log = reopen(mut a, small())?
+        defer log.close()
+        app_adds(mut a, log, 300, false)?
+        app_waits(mut a, log, 1)?
+        assert proven(mut a)?
+        app_switches(mut a, log, 0)?
+        assert !proven(mut a)?
+        // Any block shows it, and a note will do.
+        log.note()?
+        assert proven(mut a)?
+    }
+}
+
+/// A log with one record in it, partway through a switch.
+priv linear struct Halfway { priv log: Log, priv switched: Switch }
+
+priv fn halfway(mut a: App) -> Halfway needs { std.sys.Fs } fails { std.sys.IoError, Wrong, Error } {
+    let log = fresh(mut a, small())?
+    errdefer log.close()
+    app_adds(mut a, log, 300, false)?
+    let switched = log.switch()?
+    Halfway { log: move log, switched: move switched }
+}
+
+/// What finishing says, and whether it asked for a new root.
+priv fn finished(log: Log, move s: Switch) -> str {
+    let asked = false
+    let went = try { log.finish(move s) { _ => asked = true }?; "finished" } catch { e => e.code() }
+    "$went, ${if asked { "asked" } else { "didn't ask" }}"
+}
+
+/// Gives a second log the first one's switch, then its own. Says how each went, then how many records it still has.
+priv fn mixed_up(move other: Switch) -> str needs { std.sys.Fs } {
+    let b = new_app(1)
+    let made: Option<Halfway> = try halfway(mut b)
+    match move made {
+        .None => { let Switch { .. } = move other; "couldn't make the second log" },
+        .Some(h) => {
+            let Halfway { log: two, switched } = move h
+            // Only the log itself tells them apart.
+            let same = other.mark == switched.mark
+            let first = finished(two, move other)
+            let refused = all_refused(two)
+            let own = finished(two, move switched)
+            two.close()
+            let back: Option<()> = try comes_back(mut b)
+            "$same, $first, $refused, $own, ${if back.is_some() { b.tried.len() } else { 0 }}"
+        },
+    }
+}
+
+test "ordinary: a switch from another log stops this one, and the other can still save" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let Halfway { log: one, switched } = halfway(mut a)?
+        defer one.close()
+        let two = provide { std.sys.MemFs, DriveState, DiskFs } { mixed_up(move switched) }
+        assert two == "true, log_stopped, didn't ask, true, log_stopped, didn't ask, 1"
+        app_adds(mut a, one, 300, false)?
+        app_waits(mut a, one, 2)?
+        let again = try { one.finish(one.switch()?) { _ => {} }?; "switched" } catch { e => e.code() }
+        assert again == "log_still_switching"
+        comes_back(mut a)?
+        assert a.tried.len() == 2
+    }
+}
+
+test "ordinary: only Linux can flush without the file's size" {
+    // On macOS, `.Ordered` keeps writes in order and can still lose them.
+    assert save_mode(true) is .Ordered && save_mode(false) is .Stable
+}

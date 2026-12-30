@@ -84,8 +84,6 @@ priv struct State {
     /// The disk had no room for the current file to be this many blocks. Trying takes the last free space from everyone else, so
     /// nothing tries that size again until a switch.
     priv no_room_for: u64,
-    /// The size of this file changed without a flush after it, so the next flush has to cover that too.
-    priv resized: bool,
 
     /// Records that no turn has taken yet.
     priv pending: std.bytes.Bytes,
@@ -105,16 +103,22 @@ priv struct State {
     priv next: std.sync.Shared<std.sync.Latch>,
 }
 
-pub struct Log { priv files: Files, priv options: Options, priv state: std.sync.Mutex<State> }
+pub struct Log {
+    /// Different for every open log in the program.
+    priv id: u64,
+    priv files: Files,
+    priv options: Options,
+    priv state: std.sync.Mutex<State>,
+}
 
-/// New records already go to the other file. `Log.finish` has to be next.
-pub linear struct Switch { priv mark: Mark }
+/// New records already go to the other file. `Log.finish` has to be next, on the same log.
+pub linear struct Switch { priv log: u64, priv mark: Mark }
 
 /// Everything up to this record is flushed, and has to be in the new root.
 pub fn Switch.covers(s: Switch) -> u64 { s.mark.number }
 
 /// One turn's blocks: a batch of records, or a note.
-priv struct Turn { priv header: Header, priv records: std.bytes.Bytes, priv last: u64, priv resized: bool, priv switched: bool }
+priv struct Turn { priv header: Header, priv records: std.bytes.Bytes, priv last: u64, priv switched: bool }
 
 priv enum Step {
     Done { number: u64 },
@@ -159,9 +163,10 @@ priv fn write_zeros(fd: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fail
 }
 
 /// `.Ordered` is `fdatasync` on Linux. Elsewhere it may only keep writes in order, which isn't enough.
-priv fn flush(fd: std.os.Fd, resized: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.sync(fd, if std.os.linux() && !resized { .Ordered } else { .Stable })?
-}
+priv fn save_mode(linux: bool) -> std.os.SyncMode { if linux { .Ordered } else { .Stable } }
+
+/// Makes a turn's blocks safe. A file's size only changes in `create` and `run_grow`, and they always flush with `.Stable`.
+priv fn flush(fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }
 
 /// Linux's code for a disk quota that has run out, or macOS's. Blood has no name for it.
 priv const EDQUOT: i32 = if std.os.linux() { 122 } else { 69 }
@@ -223,8 +228,7 @@ priv fn begin_flush(mut s: State) -> Turn {
     if s.pending.is_empty() { s.said = said; s.said_root = said_root }
     s.next_block += blocks_for(s.pending.len())
     s.taken = s.last
-    let resized = std.mem.replace(mut s.resized, false)
-    Turn { header, records: std.mem.take(mut s.pending), last: s.last, resized, switched: false }
+    Turn { header, records: std.mem.take(mut s.pending), last: s.last, switched: false }
 }
 
 /// Lets the next caller have a turn, and wakes everyone this one served.
@@ -249,7 +253,7 @@ priv fn run_turn(log: Log, move t: Turn) needs { std.sys.Fs } {
     let failed = try {
         let fd = file_of(log.files, t.header.generation)
         if note || !t.records.is_empty() { put(fd, t.header.index * BLOCK, build_blocks(t.header, t.records.view_of()).view_of())? }
-        if !t.records.is_empty() { flush(fd, t.resized)? }
+        if !t.records.is_empty() { flush(fd)? }
         Option<std.sys.IoError>.None
     } catch { e => .Some(e) }
     // Never flush again after a failure. Linux forgets the blocks it couldn't write, so a second try looks fine and isn't.
@@ -271,20 +275,14 @@ priv fn run_grow(log: Log, generation: u64, size: u64, want: u64) -> bool needs 
     let failed = try {
         let wrote = try write_zeros(fd, size, want)
         full = wrote is .Err(e) && is_full(e)
-        if full {
-            // Gives back what it took, so the rest of the database can have it.
-            std.sys.Fs.truncate(fd, size * BLOCK)?
-        } else {
-            wrote?
-            std.sys.Fs.sync(fd, .Stable)?
-        }
+        // A full disk gets back what this took, so the rest of the database can have it.
+        if full { std.sys.Fs.truncate(fd, size * BLOCK)? } else { wrote? }
+        std.sys.Fs.sync(fd, .Stable)?
         Option<std.sys.IoError>.None
     } catch { e => .Some(e) }
     if failed.is_some() { stop(log, failed) }
     log.state.with { mut s =>
-        if full { s.resized = true; s.no_room_for = std.num.min(s.no_room_for, want) }
-        else if !s.stopped && generation % 2 == 0 { s.size0 = want }
-        else if !s.stopped { s.size1 = want }
+        if full { s.no_room_for = want } else if generation % 2 == 0 { s.size0 = want } else { s.size1 = want }
     }
     end_turn(log)
     // If it stopped, the caller hears that when it looks again.
@@ -371,7 +369,7 @@ pub fn Log.note(log: Log) needs { std.sys.Fs } fails { Error } {
             let header = next_header(mut s, .Note)
             // `safe_blocks` doesn't count it until a flush covers it.
             s.next_block += 1
-            .Write { turn: Turn { header, records: std.bytes.Bytes.new(), last: s.safe, resized: false, switched: false } }
+            .Write { turn: Turn { header, records: std.bytes.Bytes.new(), last: s.safe, switched: false } }
         }
     }?
 }
@@ -400,16 +398,18 @@ pub fn Log.switch(log: Log) -> Switch needs { std.sys.Fs } fails { Error } {
     }?
     // `take_turns` only returns once the mark is set.
     let .Some(m) = mark else { fail Error.Stopped }
-    Switch { mark: m }
+    Switch { log: log.id, mark: m }
 }
 
 /// Ends a switch. `make_safe` has to write a root that holds `mark` and everything `mark` covers, and flush it. Only if that works
 /// can the old file be used again. If it fails, the log stops. Appends and flushes carry on while it runs.
+///
+/// If the switch came from a different log, this log stops and `make_safe` isn't called. The other one still saves records, but it
+/// can't switch again until it has been opened again.
 pub fn Log.finish(log: Log, move switched: Switch, make_safe: Mark -> () from { make_safe } fails E) fails { Error, E } {
-    let Switch { mark } = move switched
-    // A switch from some other log would let go of the wrong file.
-    let ours = log.state.with { mut s => s.switching && s.generation == mark.generation && s.base == mark.number }
-    if !ours { stop(log, .None) }
+    let Switch { log: from, mark } = move switched
+    // It would let go of the wrong file.
+    if from != log.id { stop(log, .None) }
     if is_stopped(log) { fail Error.Stopped }
     make_or_stop(log, mark, make_safe)?
     let stopped = log.state.with { mut s =>

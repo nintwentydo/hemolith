@@ -270,6 +270,32 @@ test "threads: an append that's first in line and then needs no turn wakes whoev
     }
 }
 
+/// Too much is waiting, and somebody has the turn. So this append has to line up, then flush what's there before it goes in.
+test "threads: an append waits its turn when too much is pending" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, pending_limit: 2 * BLOCK, ..small() })?
+        defer log.close()
+        Drive.set_faults(Faults { hold: 1 })
+        let first = log.append(0, "first")?
+        let number = ""
+        let flushes: u64 = 0
+        scope {
+            let flusher = fork { log.wait(first) ?? {} }
+            Drive.wait_for_hold()
+            let _ = log.append(0, Vec.filled<u8>(2 * BLOCK - PREFIX, 7).view_of()) ?? 0
+            let over = fork { answer(try log.append(0, "over")) }
+            wait_for_a_leader(log)
+            Drive.let_go()
+            std.tasks.Task.join_ok(move flusher)
+            number = std.tasks.Task.join_ok(move over)
+            flushes = Drive.counts().flushes
+        }
+        let (safe, pending) = log.state.with { mut s => (s.safe, s.pending.len()) }
+        assert number == "3" && flushes == 2 && safe == 2 && pending == PREFIX + 4
+    }
+}
+
 /// Two callers can wait for the same file to grow. If the first one's try fails, the second is refused without a turn.
 test "threads: a caller who's first in line and then refused wakes whoever is behind it" {
     provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {

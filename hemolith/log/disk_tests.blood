@@ -1,8 +1,8 @@
 /// A pretend disk for the other tests, and a pretend app that saves through the log.
 ///
 /// Blood's own simulator can only cut a write short. A real disk can also land a later piece without an earlier one, so this one
-/// keeps every write since the last flush in 512-byte pieces, and a power cut keeps any mix of them. It can also fail any one
-/// write, flush or read, and fill up at any size.
+/// keeps every write since the last flush in 512-byte pieces, and a power cut keeps any mix of them. A file can also go back to a size
+/// it had before, unless a `.Stable` flush came after. It can fail any one write, flush or read, and fill up at any size.
 namespace hemolith.log
 
 priv const PIECE: u64 = 512
@@ -18,6 +18,10 @@ priv struct Faults {
     priv short: u64 = 0,
     priv flush: u64 = 0,
     priv read: u64 = 0,
+    /// The read that goes wrong only stops halfway, without an error, as it does when a file has got shorter.
+    priv read_stops: bool = false,
+    /// Making a file shorter fails.
+    priv truncate: bool = false,
     /// The most bytes all the files can have together. 0 is no limit.
     priv room: u64 = 0,
     /// After a flush of the log fails, reads still show what it didn't save, as Linux does. Otherwise they show the old bytes.
@@ -38,8 +42,9 @@ priv struct Counts { priv edges: u64 = 0, priv writes: u64 = 0, priv flushes: u6
 
 priv struct Going { priv at: u64, priv bytes: Vec<u8> }
 
-/// `now` is what reads show and `safe` is what's flushed. `going` is every write in between, oldest first.
-priv struct DiskFile { priv there: bool, priv now: Vec<u8>, priv safe: Vec<u8>, priv going: Vec<Going> }
+/// `now` is what reads show and `safe` is what's flushed. `going` is every write in between, oldest first. `sizes` is every size the
+/// file has had since the last `.Stable` flush, and what it was then.
+priv struct DiskFile { priv there: bool, priv now: Vec<u8>, priv safe: Vec<u8>, priv going: Vec<Going>, priv sizes: Vec<u64> }
 
 priv struct DiskState { priv files: Vec<DiskFile>, priv faults: Faults, priv counts: Counts }
 
@@ -49,13 +54,13 @@ priv shareable service Drive {
     fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError }
     fn truncate(file: u64, len: u64) fails { std.sys.IoError }
-    fn flush(file: u64) fails { std.sys.IoError }
+    fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError }
     /// Starts counting again from 0.
     fn set_faults(f: Faults)
     fn counts() -> Counts
     /// The power goes, then comes back. The seed picks which unflushed pieces landed.
     fn cut(seed: u64)
-    /// What reads show, or only what's flushed.
+    /// What reads show, or only what's flushed, at the shortest the file could be.
     fn bytes(file: u64, flushed: bool) -> Vec<u8>
     /// What's flushed in every file at the same moment.
     fn flushed() -> Vec<Vec<u8>>
@@ -88,6 +93,18 @@ priv fn lands(seed: u64, n: u64, pieces: u64) -> bool {
     }
 }
 
+/// What's sure to be there after a power cut.
+priv fn sure(f: DiskFile) -> Vec<u8> {
+    let least = f.safe.len()
+    for size in f.sizes { least = std.num.min(least, size) }
+    f.safe.slice(0, least)
+}
+
+/// The size a file has after a power cut.
+priv fn size_after(sizes: [u64], seed: u64) -> u64 {
+    match seed % 8 { 0 => sizes[0], 1 => sizes[sizes.len - 1], _ => sizes[stir(seed * 17) % sizes.len] }
+}
+
 priv fn cut_file(mut f: DiskFile, seed: u64) {
     let pieces: u64 = 0
     for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
@@ -102,9 +119,13 @@ priv fn cut_file(mut f: DiskFile, seed: u64) {
             n += 1
         }
     }
+    let size = size_after(f.sizes.view_of(), seed)
+    landed.truncate(size)
+    if landed.len() < size { landed.append_move(Vec.filled<u8>(size - landed.len(), 0)) }
     f.now = landed.clone()
     f.safe = landed
     f.going.clear()
+    f.sizes = [size]
 }
 
 priv fn broken(why: str) -> std.sys.IoError { std.sys.io(.Other { code: 5 }, why) }
@@ -116,7 +137,7 @@ priv fn out_of_room(quota: bool, why: str) -> std.sys.IoError { std.sys.io(.Othe
 priv fn chosen(f: Faults, why: str) -> std.sys.IoError { if f.says_full { out_of_room(f.quota, why) } else { broken(why) } }
 
 priv fn blank_disk() -> DiskState {
-    DiskState { files: [DiskFile { there: false, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>() } for _ in 0u64..3], faults: Faults {}, counts: Counts {} }
+    DiskState { files: [DiskFile { there: false, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>(), sizes: [0] } for _ in 0u64..3], faults: Faults {}, counts: Counts {} }
 }
 
 priv layer DriveState(): Drive {
@@ -139,9 +160,11 @@ priv layer DriveState(): Drive {
         let part: Option<Vec<u8>> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.reads += 1
             let size = d.files[file].now.len()
-            if d.counts.reads == d.faults.read { .None }
+            let hit = d.counts.reads == d.faults.read
+            let most = if hit { len / 2 } else { len }
+            if hit && !d.faults.read_stops { .None }
             else if at >= size { .Some(Vec.new<u8>()) }
-            else { .Some(d.files[file].now.view_of()[at..std.num.min(size, at + len)].to_vec()) }
+            else { .Some(d.files[file].now.view_of()[at..std.num.min(size, at + most)].to_vec()) }
         }
         let .Some(p) = part else { fail broken("read") }
         into.push_bytes(p.view_of())
@@ -162,6 +185,7 @@ priv layer DriveState(): Drive {
             if take > 0 {
                 paste(mut d.files[file].now, at, bytes[0..take])
                 d.files[file].going.push(Going { at, bytes: bytes[0..take].to_vec() })
+                note_size(mut d.files[file])
             }
             if dead || d.counts.edges == f.power { .Err(broken("write")) }
             else if d.counts.writes == f.write { .Err(chosen(f, "write")) }
@@ -171,13 +195,16 @@ priv layer DriveState(): Drive {
         match move wrote { .Ok(n) => n, .Err(e) => fail e }
     }
     fn truncate(file: u64, len: u64) fails { std.sys.IoError } {
+        let refused = std.sync.Shared.with_mutex(disk) { mut d => d.faults.truncate }
+        if refused { fail broken("truncate") }
         std.sync.Shared.with_mutex(disk) { mut d =>
             // Nothing beyond `len` was ever flushed, so the shorter file can't lose anything that was.
             d.files[file].now.truncate(len)
+            note_size(mut d.files[file])
             for g in mut d.files[file].going { if g.at + g.bytes.len() > len { g.bytes.truncate(if len > g.at { len - g.at } else { 0 }) } }
         }
     }
-    fn flush(file: u64) fails { std.sys.IoError } {
+    fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
         let f = std.sync.Shared.with_mutex(disk) { mut d => (d.counts.flushes + 1 == d.faults.hold, d.faults.slow) }
         if f.0 { begun.count_down(); gone.wait() }
         if f.1 { for i in 0u64..40_000 { let _ = i.black_box() } }
@@ -188,7 +215,7 @@ priv layer DriveState(): Drive {
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush {
                 // None of it is ever saved, whatever reads show.
-                if !f.shows_lost || file == 2 { d.files[file].now = d.files[file].safe.clone() }
+                if !f.shows_lost || file == 2 { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))
             } else {
@@ -196,6 +223,7 @@ priv layer DriveState(): Drive {
                 for g in d.files[file].going { paste(mut landed, g.at, g.bytes.view_of()) }
                 d.files[file].safe = landed
                 d.files[file].going.clear()
+                if how is .Stable { d.files[file].sizes = [d.files[file].now.len()] }
                 .None
             }
         }
@@ -210,13 +238,18 @@ priv layer DriveState(): Drive {
             d.counts = Counts {}
         }
     }
-    fn bytes(file: u64, flushed: bool) -> Vec<u8> { std.sync.Shared.with_mutex(disk) { mut d => if flushed { d.files[file].safe.clone() } else { d.files[file].now.clone() } } }
-    fn flushed() -> Vec<Vec<u8>> { std.sync.Shared.with_mutex(disk) { mut d => [f.safe.clone() for f in d.files] } }
+    fn bytes(file: u64, flushed: bool) -> Vec<u8> { std.sync.Shared.with_mutex(disk) { mut d => if flushed { sure(d.files[file]) } else { d.files[file].now.clone() } } }
+    fn flushed() -> Vec<Vec<u8>> { std.sync.Shared.with_mutex(disk) { mut d => [sure(f) for f in d.files] } }
     fn wait_for_hold() { begun.wait() }
     fn let_go() { gone.count_down() }
     fn replace(file: u64, bytes: [u8]) {
-        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { there: true, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>() } }
+        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { there: true, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>(), sizes: [bytes.len] } }
     }
+}
+
+priv fn note_size(mut f: DiskFile) {
+    let size = f.now.len()
+    if f.sizes[f.sizes.len() - 1] != size { f.sizes.push(size) }
 }
 
 priv fn slot_of(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
@@ -228,7 +261,7 @@ priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { Drive.read_at(slot_of(fd), at, len, mut into)? }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { Drive.write_at(slot_of(fd), at, bytes)? }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { Drive.truncate(slot_of(fd), len)? }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { let _ = how; Drive.flush(slot_of(fd))? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { Drive.flush(slot_of(fd), how)? }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { let _ = dir }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
     ..

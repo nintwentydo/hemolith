@@ -43,6 +43,8 @@ test "errors: each write, flush and read failing in turn loses nothing" (seed: u
         for n in 1u64..c.flushes + 1 { 
             for says_full in [false, true] { for shows_lost in [false, true] { faults.push(Faults { flush: n, shows_lost, says_full }) } }
         }
+        // The disk is full, and won't take back what growing the file used.
+        for n in 1u64..c.writes + 1 { faults.push(Faults { write: n, says_full: true, truncate: true }) }
         for n in 1u64..c.reads + 1 { faults.push(Faults { read: n }) }
         let t = Tally {}
         for i in 0u64..faults.len() {
@@ -204,5 +206,74 @@ test "errors: a file that couldn't grow a lot can still grow a little" {
         app_adds(mut a, log, ROOM - PREFIX, false)?
         app_waits(mut a, log, 5)?
         assert Drive.size(1) == 11 * BLOCK
+    }
+}
+
+test "errors: a full disk that won't take the file's new space back stops the log" {
+    // Making the file shorter fails, or the flush after it does.
+    for f in [Faults { write: 1, says_full: true, truncate: true }, Faults { write: 1, says_full: true, flush: 1 }] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, 1)?
+            Drive.set_faults(f)
+            assert answer(try app_added(mut a, log, 9 * ROOM)) == "log_stopped"
+            assert all_refused(log)
+            assert log.why_stopped().is_some()
+            Drive.set_faults(Faults {})
+            comes_back(mut a)?
+            assert a.tried.len() == 1
+        }
+    }
+}
+
+test "errors: a file that couldn't grow is as short as before, even after a power cut" {
+    for mix in 0u64..16 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            let log = fresh(mut a, small())?
+            defer log.close()
+            Drive.set_faults(Faults { room: Drive.size(0) + Drive.size(1) + Drive.size(2) + 2 * BLOCK })
+            assert answer(try app_added(mut a, log, 9 * ROOM)) == "disk_full"
+            Drive.cut(mix)
+            assert Drive.size(1) == 8 * BLOCK
+        }
+    }
+}
+
+/// Makes the current file grow, and the program dies before that's flushed. The disk never lost power, so the file still looks big.
+priv fn dies_while_growing(mut a: App, log: Log) -> bool needs { std.sys.Fs, Drive } {
+    Drive.set_faults(Faults { power: 2 })
+    let grew = answer(try log.append(0, Vec.filled<u8>(6 * ROOM, 1).view_of()))
+    Drive.set_faults(Faults {})
+    let _ = a.said
+    grew == "log_stopped"
+}
+
+test "errors: a file that was still growing when the program died has a safe size after opening" {
+    for switching in [false, true] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            {
+                let log = fresh(mut a, small())?
+                defer log.close()
+                if switching {
+                    let went = try { log.finish(log.switch()?) { _ => if dies_while_growing(mut a, log) { fail broken("the program died") } }?; "finished" } catch { std.sys.IoError { .. } => "died", e => e.code() }
+                    assert went == "died"
+                } else { assert dies_while_growing(mut a, log) }
+            }
+            assert Drive.size(if switching { 0 } else { 1 }) > 8 * BLOCK
+            let log = reopen(mut a, small())?
+            defer log.close()
+            if switching { app_switches(mut a, log, 0)? }
+            // These go past where the file used to end, and it doesn't have to grow for them now.
+            for _ in 0u64..9 { app_adds(mut a, log, ROOM - PREFIX, true)? }
+            app_waits(mut a, log, 9)?
+            Drive.cut(0)
+            comes_back(mut a)?
+            assert a.tried.len() == 9
+        }
     }
 }

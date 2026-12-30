@@ -28,13 +28,11 @@ priv struct Joiner {
     priv left: u64,
     priv time: i64,
     priv bytes: std.bytes.Bytes,
-    /// The block the unfinished record starts in.
-    priv began_in: u64,
     priv ready: std.VecDeque<Record>,
 }
 
 priv fn new_joiner(last: u64, keep: bool) -> Joiner {
-    Joiner { keep, last, prefix: std.bytes.Bytes.new(), left: 0, time: 0, bytes: std.bytes.Bytes.new(), began_in: 0, ready: std.VecDeque.new<Record>() }
+    Joiner { keep, last, prefix: std.bytes.Bytes.new(), left: 0, time: 0, bytes: std.bytes.Bytes.new(), ready: std.VecDeque.new<Record>() }
 }
 
 /// Whether the last block ended exactly where a record did.
@@ -42,11 +40,10 @@ priv fn between_records(j: Joiner) -> bool { j.left == 0 && j.prefix.is_empty() 
 
 /// Adds the records in one block. False means they can't be ours: a length nobody could have saved, a number that skips, or a
 /// batch that stops partway through a record.
-priv fn join_block(mut j: Joiner, index: u64, records: [u8]) -> bool {
+priv fn join_block(mut j: Joiner, records: [u8]) -> bool {
     let at: u64 = 0
     while at < records.len {
         if j.left == 0 {
-            if j.prefix.is_empty() { j.began_in = index }
             let take = std.num.min(PREFIX - j.prefix.len(), records.len - at)
             j.prefix.push_bytes(records[at..at + take])
             at += take
