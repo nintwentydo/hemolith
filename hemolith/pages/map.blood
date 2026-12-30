@@ -44,8 +44,11 @@ pub fn write_map<S: PageReader + std.Copy>(s: S, map: Root, changes: MapChanges)
     w
 }
 
-/// Like `publish`, for a write to the map. The named trees stay as they are.
-pub fn Space.publish_map(mut sp: Space, s: Sealed) { for r in s.replaced { keep_or_free(mut sp, r, s.number) } }
+/// Like `publish`, for a write to the map. The named trees stay as they are. Do this before you seal the next one.
+pub fn Space.publish_map(mut sp: Space, s: Sealed) {
+    for p in s.pages { let _ = sp.map.add(p.at.page.to_u64()) }
+    for r in s.replaced { if sp.map.remove(r.page.to_u64()) { keep_or_free(mut sp, r, s.number) } }
+}
 
 /// Works out which pages are free in a file that's just been opened.
 ///
@@ -70,6 +73,7 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
     let (live, own) = now
     sp.busy.add_all(live)
     sp.busy.add_all(own)
+    sp.map = own
     sp.live = live
     // The last one is for the chosen root. It gets the pages of other roots with the same number, without its own.
     let needed: Vec<Old> = [Old { number: chosen.number, holders: 1, used: Bits.new() }]
