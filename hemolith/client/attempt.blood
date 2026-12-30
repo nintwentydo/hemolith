@@ -1,0 +1,281 @@
+// One try at a request, over one connection.
+namespace hemolith.client
+
+/// The longest error this reads. Hemolith's can be a little over 1 MiB.
+priv const MAX_ERROR_BYTES: u64 = 4_194_304
+/// How many interim replies, such as `100 Continue`, can come before the real one.
+priv const MAX_INTERIM: u64 = 8
+/// How much of an answer has to arrive before the app gets any of its rows. A short answer is checked right
+/// to its end first, so it can still be tried again.
+priv const PIECE_BYTES: u64 = 65_536
+/// How long to look for a reply after a request couldn't be sent in full.
+priv const EARLY_REPLY_MS: u64 = 250
+
+/// Where a reply's body is up to.
+priv struct Body { priv framing: http.BodyFraming, priv left: u64, priv chunks: http.ChunkedDecoder, priv done: bool }
+
+/// What waiting for more of a body came to.
+@derive(Copy, Eq, Show)
+priv enum Part { More, End, Closed, Late, Bad }
+
+/// Why a body wasn't read to its end.
+@derive(Copy, Eq, Show)
+priv enum Short { Closed, Late, Bad, TooLong }
+
+/// Tries once, and keeps the answer if there's a whole one.
+priv fn try_whole(c: Client, work: Work, id: str, until: u64, mut answer: Option<hemolith.wire.Answer>) -> Came
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    exchange(c, work, id, until) { fd, mut line, mut body, reply_until =>
+        let held = std.bytes.Bytes.with_capacity(4096)
+        let ended = try read_all(fd, mut line, mut body, mut held, c.settings.most_answer_bytes, reply_until)
+        let read = try hemolith.wire.read_answer(held.view_of())
+        judge_answer(ended, move read, work.write_id.is_some(), mut answer)
+    }
+}
+
+/// What a body with status 200 means, once there's no more of it.
+priv fn judge_answer(ended: Result<(), Short>, move read: Result<hemolith.wire.Answer, hemolith.wire.AnswerError>, is_write: bool,
+                     mut answer: Option<hemolith.wire.Answer>) -> Came {
+    match move read {
+        .Ok(whole) => {
+            if ended is .Err(short) { return cut(short) }
+            answer = .Some(whole)
+            Came { outcome: .Worked, trouble: trouble("", "") }
+        },
+        // A big answer can fail part way. Then it ends with the error, and the connection is cut. A write's
+        // answer never goes in parts, so this wouldn't be a reply to one.
+        .Err(.Refused(e)) => if is_write { bad_answer("An error came as if it had worked.") } else { refused(200, move e, .None) },
+        .Err(_) => match ended {
+            .Err(short) => cut(short),
+            .Ok(_) => bad_answer("What came back isn't a whole answer from Hemolith."),
+        },
+    }
+}
+
+/// Tries once, and gives `each` the rows as they come.
+priv fn try_rows(c: Client, work: Work, id: str, until: u64, mut given: u64, mut stopped: bool, mut columns: Vec<hemolith.wire.Column>,
+                 each: |Row| -> Next) -> Came needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let came = exchange(c, work, id, until) { fd, mut line, mut body, reply_until =>
+        let rows = new_splitter()
+        let last: Option<hemolith.wire.Answer> = .None
+        loop {
+            let part = next_part(fd, mut line, mut body, mut rows.held, reply_until)
+            let looked = try look(mut rows)
+            if looked is .Err(why) {
+                break if why is .TooLong { bad_answer("One row of the answer is too long to be from Hemolith.") } else { bad_answer("What came back isn't an answer from Hemolith.") }
+            }
+            let is_end = !(part is .More)
+            if is_end {
+                // The end is checked before the last rows are given.
+                let read = try read_end(rows)
+                let ended: Result<(), Short> = match part { .Late => .Err(.Late), .Closed => .Err(.Closed), .Bad => .Err(.Bad), .End | .More => .Ok(()) }
+                let judged = judge_answer(ended, move read, false, mut last)
+                if !(judged.outcome is .Worked) { break judged }
+            } else if rows.held.len() < PIECE_BYTES { continue }
+            let taken = try take_rows(mut rows)
+            match move taken {
+                .Err(_) => break bad_answer("What came back isn't an answer from Hemolith."),
+                .Ok(.Some(table)) => {
+                    let i: u64 = 0
+                    while table.row(i) is .Some(cells) {
+                        i += 1
+                        given += 1
+                        if each(Row { columns: table.columns(), cells }) is .Stop { stopped = true; break }
+                    }
+                    if stopped || is_end { columns = [hemolith.wire.Column { name: k.name.clone(), kind: k.kind.clone() } for k in table.columns()] }
+                },
+                .Ok(.None) => (),
+            }
+            if stopped || is_end {
+                if columns.is_empty() && last is .Some(answer) && answer.table is .Some(table) {
+                    columns = [hemolith.wire.Column { name: k.name.clone(), kind: k.kind.clone() } for k in table.columns()]
+                }
+                break Came { outcome: .Worked, trouble: trouble("", "") }
+            }
+        }
+    }
+    // Once the app has some rows, starting again would give it the same ones twice.
+    if given > 0 && !(came.outcome is .Worked | .Refused { .. }) { came.outcome = .Hopeless }
+    came
+}
+
+/// Sends the request and finds the reply to it. `take` reads the body of a reply with status 200. The
+/// connection is only kept if everything about the exchange was clean.
+priv fn exchange(c: Client, work: Work, id: str, until: u64, take: |std.os.Fd, mut Line, mut Body, u64| -> Came) -> Came
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let idle = take_idle(c)
+    let opened: Result<Link, Trouble> = match move idle {
+        .Some(link) => .Ok(move link),
+        .None => try connect(c, std.num.min(until, started + c.settings.connect_ms * MS)),
+    }
+    let link = match move opened { .Ok(link) => move link, .Err(t) => return Came { outcome: .NotRun, trouble: t } }
+    let keep = false
+    let came = talk(link.fd, mut link.line, work, id, until, mut keep) { fd, mut line, mut body, reply_until => take(fd, mut line, mut body, reply_until) }
+    if came.was_stale { drop_idle(c) }
+    if keep { keep_link(c, move link) } else { close_link(move link) }
+    came
+}
+
+priv fn talk(fd: std.os.Fd, mut line: Line, work: Work, id: str, until: u64, mut keep: bool, take: |std.os.Fd, mut Line, mut Body, u64| -> Came) -> Came
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let head = std.bytes.Bytes.with_capacity(work.head.len() + 64)
+    head.push_bytes(work.head.view_of())
+    head.push_str(id)
+    head.push_str("\r\n\r\n")
+    let sent = send(fd, mut line, head.view_of(), work.body.view_of(), std.num.min(until, std.sys.Clock.now() + work.reply_ms * MS))
+    let all_sent = sent is .All
+    let reply_until = std.num.min(until, std.sys.Clock.now() + (if all_sent { work.reply_ms } else { EARLY_REPLY_MS }) * MS)
+    let clean = false
+    let found = try find_reply(fd, mut line, reply_until)
+    let came = match move found {
+        .Err(short) => {
+            let nothing = line.rx.is_empty()
+            let came = cut_before_body(short, nothing)
+            came.was_stale = line.reused && nothing && short is .Closed
+            came
+        },
+        .Ok(reply) => if reply.request is .Some(other) && other != id {
+            Came { outcome: .Unsure, trouble: trouble("wrong_reply", "The reply was to another request.") }
+        } else {
+            let body = Body { framing: reply.framing, left: match reply.framing { .Sized { len } => len, _ => 0 }, chunks: http.ChunkedDecoder.new(), done: false }
+            let came = if reply.status == 200 { take(fd, mut line, mut body, reply_until) } else { read_refusal(fd, mut line, mut body, reply.status, reply.retry_after_ms, reply_until) }
+            clean = body.done && line.rx.is_empty() && reply.keep
+            came
+        },
+    }
+    keep = clean && all_sent && (came.outcome is .Worked | .Refused { .. })
+    // The server can't have acted on a request that it never had all of.
+    if !all_sent && !(came.outcome is .Refused { .. }) {
+        came.outcome = .NotRun
+        if came.trouble.code != "lost_connection" { came.trouble = trouble("lost_connection", "The connection broke before all of the request was sent.") }
+    }
+    came
+}
+
+/// Waits for the head of the reply, past any interim ones. It takes the head off `line.rx`.
+priv fn find_reply(fd: std.os.Fd, mut line: Line, until: u64) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Short } {
+    let interim: u64 = 0
+    loop {
+        let (look, head) = read_head(line.rx.view_of())
+        match look {
+            .Final => if head is .Some(head) { line.rx.consume(head.end); return head } else { fail Short.Bad },
+            .Bad => fail Short.Bad,
+            .Interim { end } => {
+                line.rx.consume(end)
+                interim += 1
+                if interim > MAX_INTERIM { fail Short.Bad }
+                continue
+            },
+            .More => (),
+        }
+        match receive(fd, mut line, until) { .More => (), .Closed => fail Short.Closed, .Late => fail Short.Late }
+    }
+}
+
+/// Moves what has arrived of a body into `out`. If nothing has, it waits.
+priv fn next_part(fd: std.os.Fd, mut line: Line, mut body: Body, mut out: std.bytes.Bytes, until: u64) -> Part
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if body.done { return .End }
+        let before = out.len()
+        match body.framing {
+            .Empty => body.done = true,
+            .Sized { .. } => {
+                let n = std.num.min(body.left, line.rx.len())
+                out.push_bytes(line.rx.view_range(0, n))
+                line.rx.consume(n)
+                body.left -= n
+                body.done = body.left == 0
+            },
+            .Chunked => {
+                let fed = try body.chunks.feed(line.rx.view_of(), mut out)
+                let used = match fed { .Ok(used) => used, .Err(_) => return .Bad }
+                line.rx.consume(used)
+                body.done = body.chunks.is_done()
+                // Only the start of a line is ever left over, so this is a line with no end.
+                if !body.done && line.rx.len() > READ_BYTES { return .Bad }
+            },
+            // Nothing says where it ends, so there's no telling whether it was cut.
+            .UntilClose => return .Bad,
+        }
+        if out.len() > before { return .More }
+        if body.done { return .End }
+        match receive(fd, mut line, until) { .More => (), .Closed => return .Closed, .Late => return .Late }
+    }
+}
+
+/// Reads all of a body, up to `most` bytes.
+priv fn read_all(fd: std.os.Fd, mut line: Line, mut body: Body, mut out: std.bytes.Bytes, most: u64, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Short } {
+    loop {
+        match next_part(fd, mut line, mut body, mut out, until) {
+            .More => if out.len() > most { fail Short.TooLong },
+            .End => return,
+            .Closed => fail Short.Closed,
+            .Late => fail Short.Late,
+            .Bad => fail Short.Bad,
+        }
+    }
+}
+
+/// Reads a reply whose status isn't 200.
+priv fn read_refusal(fd: std.os.Fd, mut line: Line, mut body: Body, status: u16, retry_after_ms: Option<u64>, until: u64) -> Came
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let held = std.bytes.Bytes.with_capacity(1024)
+    let ended = try read_all(fd, mut line, mut body, mut held, MAX_ERROR_BYTES, until)
+    if ended is .Err(short) && !(short is .Bad | .TooLong) { return cut(short) }
+    // Hemolith never sends 502 or 504. They come from something in between, whatever the body looks like.
+    if ended.is_ok() && status >= 400 && status != 502 && status != 504 {
+        let read = try hemolith.wire.read_answer(held.view_of())
+        if move read is .Err(.Refused(e)) { return refused(status, move e, retry_after_ms) }
+    }
+    let came = bad_answer("What answered wasn't Hemolith. Its HTTP status was $status.")
+    came.retry_after_ms = retry_after_ms
+    came
+}
+
+priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option<u64>) -> Came {
+    Came {
+        outcome: .Refused { status, settled: is_settled(status, e.code), certain: is_certain(status, e.code) },
+        trouble: trouble("", ""), refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
+    }
+}
+
+priv fn bad_answer(why: str) -> Came { Came { outcome: .Unsure, trouble: trouble("bad_answer", why) } }
+
+/// All of the request went, and the reply stopped before its body.
+priv fn cut_before_body(short: Short, nothing: bool) -> Came {
+    match short {
+        .Closed if nothing => Came { outcome: .Unsure, trouble: trouble("lost_connection", "The connection closed before a reply came.") },
+        .Closed => Came { outcome: .Unsure, trouble: trouble("incomplete_answer", "The connection closed part way through the reply.") },
+        .Late => Came { outcome: .Unsure, trouble: trouble("no_reply_in_time", "No reply came in time.") },
+        .Bad | .TooLong => bad_answer("What came back isn't a reply from Hemolith."),
+    }
+}
+
+/// The body stopped before its end.
+priv fn cut(short: Short) -> Came {
+    match short {
+        .Closed => Came { outcome: .Unsure, trouble: trouble("incomplete_answer", "The connection closed part way through the answer.") },
+        .Late => Came { outcome: .Unsure, trouble: trouble("no_reply_in_time", "The rest of the answer didn't come in time.") },
+        .Bad => bad_answer("What came back isn't a reply from Hemolith."),
+        .TooLong => Came { outcome: .Hopeless, trouble: trouble("answer_too_big", "The answer is bigger than most_answer_bytes allows. Use read_each, which can read an answer of any size.") },
+    }
+}
+
+/// Opens a connection, trying each address that a name has.
+priv fn connect(c: Client, until: u64) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let found: Vec<str> = match c.place {
+        .Ip(ip) => [ip.clone()],
+        // The machine decides how long this can take.
+        .Name(name) => std.sys.Dns.resolve(name) catch { _ => fail trouble("no_connection", "Can't find an address for '$name'. Check the name.") },
+    }
+    let last = trouble("no_connection", "The server's name has no address.")
+    for ip in found {
+        let address = std.sys.SocketAddr.parse_ip(ip, c.settings.port) catch { _ => continue }
+        let opened = try open_link(address, until)
+        match move opened { .Ok(link) => return move link, .Err(t) => last = t }
+    }
+    fail last
+}

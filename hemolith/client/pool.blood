@@ -1,0 +1,44 @@
+// Open connections, kept for the next request.
+//
+// The lock is only ever held to move a connection in or out. Everything that touches the network happens
+// after it's been let go.
+namespace hemolith.client
+
+/// A kept connection that still works, or `.None`. It closes the ones it finds that don't.
+priv fn take_idle(c: Client) -> Option<Link> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let found = c.idle.with() { mut idle => try Vec.pop_linear(mut idle) }
+        let link = match move found { .Ok(link) => move link, .Err(_) => return .None }
+        let age = std.sys.Clock.now().saturating_sub(link.line.idle_since)
+        // Anything that's arrived answers no request of ours, and an end means that the server has closed it.
+        if age <= c.settings.idle_ms * MS && is_quiet(link.fd, mut link.line) { return .Some(move link) }
+        close_link(move link)
+    }
+}
+
+/// Keeps a connection after one whole, clean exchange.
+priv fn keep_link(c: Client, move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    link.line.reused = true
+    link.line.idle_since = now
+    // One big answer shouldn't hold on to its memory.
+    if link.line.rx.cap() > 2 * READ_BYTES { link.line.rx = std.bytes.Bytes.with_capacity(4096) }
+    let most = c.settings.idle_connections
+    let oldest = now.saturating_sub(c.settings.idle_ms * MS)
+    let extra: Vec<Link> = c.idle.with() { mut idle =>
+        Vec.push_linear(mut idle, move link)
+        // The one that's been here longest is always first.
+        let extra: Vec<Link> = Vec.new_linear<Link>()
+        while Vec.len_linear(idle) > most || (Vec.len_linear(idle) > 0 && Vec.view_linear(idle)[0].line.idle_since < oldest) {
+            if move (Vec.try_remove(mut idle, 0)) is .Some(link) { Vec.push_linear(mut extra, move link) }
+        }
+        extra
+    }
+    Vec.drain_with(move extra) { move link => close_link(move link) }
+}
+
+/// Closes every kept connection. When one turns out to be dead, the server has probably restarted.
+priv fn drop_idle(c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let all: Vec<Link> = c.idle.with() { mut idle => std.mem.replace(mut idle, Vec.new_linear<Link>()) }
+    Vec.drain_with(move all) { move link => close_link(move link) }
+}
