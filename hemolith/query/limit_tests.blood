@@ -1,0 +1,165 @@
+namespace hemolith.query
+
+// Each limit, tested just under and just over, and where an error says it is.
+
+priv fn times(text: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * count)
+    for _ in 0..count { out.push_str(text) }
+    out.to_str() ?? ""
+}
+
+/// The code of what's wrong with a request, or `ok` if it reads and round-trips.
+priv fn verdict(text: str) -> str {
+    match try hemolith.query.parse(text) {
+        .Ok(request) => if round_trips(request) { "ok" } else { "doesn't round trip" },
+        .Err(e) => e.code.name(),
+    }
+}
+
+priv fn column(expr: str) -> str { verdict("select $expr from T") }
+
+test "limits: text" {
+    let query = "select a from T"
+    let room = MAX_TEXT_BYTES - query.len()
+    assert verdict("$query${times(" ", room)}") == "ok"
+    assert verdict("$query${times(" ", room + 1)}") == "too_long"
+    // Printing adds spaces, so a request that only just fits can print to one that doesn't.
+    let request = read("insert into T set a='${times("b", MAX_TEXT_BYTES - 22)}'")
+    assert print(request).len() == MAX_TEXT_BYTES + 2
+    assert verdict(print(request)) == "too_long"
+}
+
+test "limits: depth" {
+    let most = MAX_DEPTH
+    // One value is one level, and each operator adds one.
+    for sign in ["+", "-", "*", "/"] {
+        assert column("a${times("${sign}a", most - 1)}") == "ok"
+        assert column("a${times("${sign}a", most)}") == "too_deep"
+    }
+    for start in ["not ", "- "] {
+        assert column("${times(start, most - 1)}a") == "ok"
+        assert column("${times(start, most)}a") == "too_deep"
+    }
+    assert column("${times("a and (", most - 1)}a${times(")", most - 1)}") == "ok"
+    assert column("${times("a and (", most)}a${times(")", most)}") == "too_deep"
+    assert column("${times("(", most)}a${times(")", most)}") == "ok"
+    assert column("${times("(", most + 1)}a${times(")", most + 1)}") == "too_deep"
+    assert column("${times("min(", most - 1)}a${times(")", most - 1)}") == "ok"
+    assert column("${times("min(", most)}a${times(")", most)}") == "too_deep"
+    assert column("${times("exists(T where ", most - 1)}a${times(")", most - 1)}") == "ok"
+    assert column("${times("exists(T where ", most)}a${times(")", most)}") == "too_deep"
+    assert column("${times("list(a from T order by ", most - 1)}a${times(")", most - 1)}") == "ok"
+    assert column("${times("list(a from T order by ", most)}a${times(")", most)}") == "too_deep"
+    // A chain on the left of something deeper still counts.
+    assert column("a${times("+a", most - 2)} = b") == "ok"
+    assert column("a${times("+a", most - 1)} = b") == "too_deep"
+    assert column("(a${times("+a", most - 2)}) is null") == "ok"
+    assert column("(a${times("+a", most - 1)}) is null") == "too_deep"
+    // A long run of and or or is one level, and so is a long path.
+    assert column("a${times(" and a", 20_000)}") == "ok"
+    assert column("a${times(" or a", 20_000)}") == "ok"
+    assert column("a${times(".a", 20_000)}") == "ok"
+    // The other places an expression can go.
+    let deep = "a${times("+a", most)}"
+    for text in ["select a from T where $deep", "select a from T group by $deep", "select a from T having $deep", "select a from T order by $deep",
+        "insert into T set a = $deep", "update T set a = 1 where $deep", "delete from T where $deep", "create table T (a int default $deep)",
+        "create table T (a int check ($deep))", "create table T (a int, check ($deep))", "alter table T alter column a set default $deep"] {
+        assert verdict(text) == "too_deep"
+    }
+}
+
+test "limits: names" {
+    let longest = times("n", MAX_NAME_BYTES)
+    assert column(longest) == "ok"
+    assert column("${longest}n") == "bad_name"
+    assert column("$$$longest") == "ok"
+    assert column("$$${longest}n") == "bad_name"
+    assert verdict("select a from $longest") == "ok"
+    assert verdict("create table ${longest}n (a int)") == "bad_name"
+}
+
+test "limits: numbers" {
+    let nines = times("9", MAX_DECIMAL_DIGITS - 1)
+    assert column("$nines.9") == "ok"
+    assert column("-$nines.9") == "ok"
+    assert column("$nines.99") == "number_out_of_range"
+    // Zeros at the front don't count as digits, but the places still count.
+    assert column("0.${times("0", MAX_DECIMAL_PLACES - 1)}1") == "ok"
+    assert column("0.${times("0", MAX_DECIMAL_PLACES)}1") == "number_out_of_range"
+    assert column("${times("1", MAX_FLOAT_BYTES - 2)}e1") == "ok"
+    assert column("${times("1", MAX_FLOAT_BYTES - 1)}e1") == "bad_number"
+    assert verdict("create table T (a decimal($MAX_DECIMAL_PLACES))") == "ok"
+    assert verdict("create table T (a decimal(${MAX_DECIMAL_PLACES + 1}))") == "unknown_type"
+}
+
+test "limits: JSON" {
+    let most = MAX_JSON_DEPTH
+    assert column("json '${times("[", most)}${times("]", most)}'") == "ok"
+    assert column("json '${times("[", most + 1)}${times("]", most + 1)}'") == "bad_json"
+    assert column("json '${times("{\"a\":", most)}1${times("}", most)}'") == "ok"
+    assert column("json '${times("{\"a\":", most + 1)}1${times("}", most + 1)}'") == "bad_json"
+}
+
+priv fn problem(source: [u8]) -> Error {
+    match try hemolith.query.parse(source) {
+        .Ok(_) => {
+            assert false
+            Error { code: .Expected, start: 0, end: 0, line: 0, column: 0, text: "", message: "", correction: .None }
+        },
+        .Err(e) => e,
+    }
+}
+
+test "limits: the text an error repeats" {
+    let short = problem("select a from T where '${times("b", MAX_ERROR_TEXT_BYTES - 1)}")
+    assert short.text == "'${times("b", MAX_ERROR_TEXT_BYTES - 1)}"
+    let long = problem("select a from T where '${times("b", MAX_ERROR_TEXT_BYTES)}")
+    assert long.text == "'${times("b", MAX_ERROR_TEXT_BYTES - 1)}..."
+    // `☃` is three bytes, so byte 80 is in the middle of one.
+    let snow = problem("select a from T where 'aa${times("☃", 40)}")
+    assert snow.text == "'aa${times("☃", 25)}..."
+    assert snow.end - snow.start == 123
+    // A long statement isn't repeated in the correction.
+    assert problem("update T set a = '${times("b", 100)}'").correction.is_none()
+}
+
+priv fn place_of(text: str) -> str {
+    let e = problem(text)
+    "${e.line}:${e.column}"
+}
+
+test "errors: lines and columns" {
+    assert place_of("]") == "1:1"
+    assert place_of("select a\nfrom ]") == "2:6"
+    assert place_of("select a\r\nfrom ]") == "2:6"
+    assert place_of("select a\rfrom ]") == "2:6"
+    assert place_of("select a\r\n\r\n\n\r]") == "5:1"
+    assert place_of("select 'é☃' ]") == "1:13"
+    assert place_of("select '😀' ]") == "1:12"
+    assert place_of("select\t\ta ]") == "1:11"
+    assert place_of("-- é\nselect 'a\nb' ]") == "3:4"
+    assert place_of("select a -- to the end\r]") == "2:1"
+}
+
+test "errors: bad UTF-8" {
+    let sources: [([u8], u64); 6] = [
+        (b"\xff", 0),
+        (b"select '\xc3' from T", 8),
+        (b"select 'a\x80' from T", 9),
+        (b"select a\n\xf0\x9f from T", 9),
+        (b"select '\xed\xa0\x80' from T", 8),
+        (b"select '\xc0\xaf' from T", 8),
+    ]
+    for i in 0..sources.len() {
+        let (source, at) = sources[i]
+        let e = problem(source)
+        assert e.code == .BadUtf8
+        assert e.start == at
+        assert e.end == at + 1
+    }
+    assert problem(b"select a\n\xf0\x9f from T").line == 2
+    assert problem(b"\xff").text == "\\xff"
+    // A zero byte is valid UTF-8, but not part of the language.
+    assert problem(b"select a\0 from T").code == .UnexpectedCharacter
+    assert verdict("select '\0' from T") == "ok"
+}

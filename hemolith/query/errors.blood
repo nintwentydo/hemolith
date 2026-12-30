@@ -190,9 +190,25 @@ priv fn too_long(source: [u8]) -> Error {
     }
 }
 
+/// Where a character that's cut short at `at` starts, or `at` if none is.
+@cold
+priv fn character_start(source: [u8], at: u64) -> u64 {
+    for back in 1..4 {
+        if back > at { break }
+        let b = source[at - back]
+        if b < 0x80 { break }
+        // A byte that starts a character says how many bytes it has.
+        if b >= 0xc0 {
+            let size: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            return if size > back { at - back } else { at }
+        }
+    }
+    at
+}
+
 @cold
 priv fn bad_utf8(source: [u8], at: u64) -> Error {
-    let from = std.num.min(at, source.len())
+    let from = character_start(source, std.num.min(at, source.len()))
     let (line, column) = place(source, from)
     let shown = if from < source.len() { std.text.fmt_hex_u64(source[from].to_u64(), 2) } else { "" }
     Error {

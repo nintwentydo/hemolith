@@ -37,9 +37,11 @@ priv fn unescape(text: str) -> str {
     out.to_str() ?? "not text"
 }
 
-/// Whether printing a request and reading that back gives the same request.
+/// Whether printing a request and reading that back gives the same request. Printing can take a very
+/// long one over the limit, so this doesn't check the length.
 priv fn round_trips(request: Request) -> bool {
-    match try hemolith.query.parse(print(request)) {
+    let report = Report { problem: .None }
+    match try parse_text(print(request), mut report) {
         .Ok(back) => back == request,
         .Err(_) => false,
     }

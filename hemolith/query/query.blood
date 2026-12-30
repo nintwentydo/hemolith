@@ -4,7 +4,8 @@
 /// language and nothing about any database, so it can't tell whether a table or field exists.
 /// [[Request]] is the tree and [[Error]] is everything that can go wrong.
 ///
-/// - `parse(print(tree))` is the same tree, for every tree `parse` can make.
+/// - `parse(print(tree))` is the same tree, for every tree `parse` can make. The one exception is a
+///   request so close to [[MAX_TEXT_BYTES]] that the spaces [[print]] puts in take it over.
 /// - No expression is deeper than [[MAX_DEPTH]], so code that reads a tree can recurse safely.
 /// - No text can stop the server. Whatever is wrong comes back as an [[Error]].
 namespace hemolith.query

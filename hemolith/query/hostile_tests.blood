@@ -1,0 +1,132 @@
+namespace hemolith.query
+
+// Requests built to be slow, at a quarter of the longest length and at the longest. Four times the
+// text should take about four times as long. Work that grows with the square takes sixteen times.
+
+priv const MOST_TIMES: u64 = 9
+priv const MOST_NANOS: u64 = 1_000_000_000
+
+/// `unit` over and over between `start` and `end`, `bytes` long or a little less.
+priv fn filled(start: str, unit: str, end: str, bytes: u64) -> str {
+    "$start${times(unit, (bytes - start.len() - end.len()) / unit.len())}$end"
+}
+
+/// Different names in a row, such as `c0 int, c1 int`. `$` in the unit is the number.
+priv fn numbered(start: str, unit: str, between: str, end: str, bytes: u64) -> str {
+    let parts = unit.split("#")
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    out.push_str(start)
+    let i: u64 = 0
+    while out.len() + unit.len() + between.len() + end.len() + 16 < bytes {
+        if i > 0 { out.push_str(between) }
+        for j in 0..parts.len() {
+            if j > 0 { out.push_str("$i") }
+            out.push_str(parts[j])
+        }
+        i += 1
+    }
+    out.push_str(end)
+    out.to_str() ?? ""
+}
+
+/// The least time of a few that parsing takes, and printing too if it's accepted.
+priv fn nanos(text: str) -> (u64, str) {
+    let least: u64 = 0xffff_ffff_ffff
+    let said: str = ""
+    for _ in 0..3 {
+        let from = std.perf.now_ns()
+        match try hemolith.query.parse(text) {
+            .Ok(request) => {
+                let printed = print(request)
+                least = std.num.min(least, std.perf.now_ns() - from)
+                said = "ok"
+                assert printed.len() > 0
+                assert round_trips(request)
+            },
+            .Err(e) => {
+                least = std.num.min(least, std.perf.now_ns() - from)
+                said = e.code.name()
+            },
+        }
+    }
+    (least, said)
+}
+
+/// Checks one kind of request at both lengths. `want` is `ok` or the error's code.
+priv fn grows_evenly(what: str, small: str, large: str, want: str) {
+    let (quarter, _) = nanos(small)
+    let (whole, said) = nanos(large)
+    let _ = dbg("$what: ${quarter / 1000} us, then ${whole / 1000} us, $said")
+    assert said == want
+    assert whole < MOST_NANOS
+    // Very short times are mostly noise.
+    assert whole < 500_000 || whole < std.num.max(quarter, 1) * MOST_TIMES
+}
+
+test "hostile: one thing over and over" {
+    let cases: [(str, str, str, str); 36] = [
+        ("select ", "(", "", "too_deep"),
+        ("select ", "not ", "", "too_deep"),
+        ("select ", "- ", "", "too_deep"),
+        ("select ", "-", "", "expected"),
+        ("select ", "1+", "1 from T", "too_deep"),
+        ("select ", "a.", "a from T", "ok"),
+        ("select ", "a,", "a from T", "duplicate_heading"),
+        ("", ";", "", "empty_statement"),
+        ("select a from T", ";", "", "empty_statement"),
+        ("select ", "'", "", "unclosed_text"),
+        ("select ", "''", " from T", "ok"),
+        ("select a from T where ", "$$a and ", "a", "ok"),
+        ("select a from T where ", "a or b and ", "a", "ok"),
+        ("select a from T where ", "a = b and ", "a", "ok"),
+        ("select a from T where ", "a = ", "a", "comparison_chain"),
+        ("select a from T where ", "not a or ", "a", "ok"),
+        ("select ", "count(", "", "too_deep"),
+        ("select ", "exists(T where ", "", "too_deep"),
+        ("select ", "list(a from T order by ", "", "too_deep"),
+        ("select ", "one(T where ", "", "too_deep"),
+        ("", "select a from T;", "", "ok"),
+        ("select a from T order by ", "a,", "a", "ok"),
+        ("select a from T group by ", "a,", "a", "ok"),
+        ("select a from T ", " ", "", "ok"),
+        ("select a from T ", "\n", "]", "unexpected_character"),
+        ("select a from T ", "--\n", "", "ok"),
+        ("select a ", "\r", "b c d", "implicit_alias"),
+        ("select ", "é", "", "bad_name"),
+        ("select ", "9", " from T", "number_out_of_range"),
+        ("select ", "0", " from T", "bad_number"),
+        ("select 1.", "0", " from T", "number_out_of_range"),
+        ("select ", "a", " from T", "bad_name"),
+        ("select a from T where a ", "b ", "", "expected"),
+        ("select json '[", "[],", "[]]' from T", "ok"),
+        ("select bytes '\\x", "00", "' from T", "ok"),
+        ("select a from ", "[", "", "unexpected_character"),
+    ]
+    for i in 0..cases.len() {
+        let (start, unit, end, want) = cases[i]
+        grows_evenly("$start$unit", filled(start, unit, end, MAX_TEXT_BYTES / 4), filled(start, unit, end, MAX_TEXT_BYTES), want)
+    }
+}
+
+test "hostile: thousands of different things" {
+    // The names share a long front and differ at the end, which is the slowest to compare.
+    let cases: [(str, str, str, str, str); 13] = [
+        ("select ", "c#", ", ", " from T", "ok"),
+        ("select a, ", "cccccccccccccccccccccccccccccccccccccccc#", ", ", ", a from T", "duplicate_heading"),
+        ("select ", "a + b * c + #", ", ", " from T", "ok"),
+        ("select ", "sum(a from T where b = #)", ", ", " from T", "ok"),
+        ("insert into T set ", "c# = 1", ", ", "", "ok"),
+        ("update T set a = 1, ", "c# = 1", ", ", ", a = 2 where true", "duplicate_name"),
+        ("create table T (", "c# int", ", ", ")", "ok"),
+        ("create table T (a int, ", "c# references T optional default 1", ", ", ", a int)", "duplicate_name"),
+        ("create table T (a enum (", "'v#'", ", ", "))", "ok"),
+        ("create table T (a enum ('x', ", "'vvvvvvvvvvvvvvvvvvvvvvvvvvvvvv#'", ", ", ", 'x'))", "duplicate_name"),
+        ("create table T (a references ", "T#", " | ", ")", "ok"),
+        ("create table T (", "c# int check (a = #) default #", ", ", ")", "ok"),
+        ("alter table T ", "add column c# int check (a = #) default #", ", ", "", "ok"),
+    ]
+    for i in 0..cases.len() {
+        let (start, unit, between, end, want) = cases[i]
+        grows_evenly("$start$unit", numbered(start, unit, between, end, MAX_TEXT_BYTES / 4), numbered(start, unit, between, end, MAX_TEXT_BYTES), want)
+    }
+}
