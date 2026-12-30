@@ -4,6 +4,7 @@ namespace hemolith.tables
 /// What the pretend disk does next. `wrote` has what was there before each write since the last flush that worked.
 priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, steps: Vec<Step> }
 /// `told` is how long the file was when the store last had a reason to look. `grew` is about the time since its last flush.
+@derive(Copy)
 priv struct Opened { fd: i32, is_log: bool, size: u64, told: u64, grew: bool }
 priv struct Wrote { fd: i32, at: u64, was: Vec<u8> }
 
