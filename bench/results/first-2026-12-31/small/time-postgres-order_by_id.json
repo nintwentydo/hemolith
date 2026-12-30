@@ -1,0 +1,396 @@
+{
+ "balance": null,
+ "client_cores": "28-31",
+ "data": "5de9fb5b244e",
+ "database": "postgres",
+ "depends_on": {
+  "client_cores": "28-31",
+  "clients": "1,8,32",
+  "data": "5de9fb5b244e",
+  "image": "postgres@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5",
+  "limit": 10,
+  "loading": "d9de45bde676",
+  "options": [],
+  "preset": {
+   "repeats": 3,
+   "seconds": 3.0,
+   "settle": 240.0,
+   "warm": 1.0
+  },
+  "server_cores": "24-27",
+  "settings": "5b3ca216bf95"
+ },
+ "embedded": false,
+ "flush_us": null,
+ "is_database": true,
+ "isolation": "read committed (its default)",
+ "label": "PostgreSQL 18",
+ "measurements": [
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 21747056,
+   "clients": 1,
+   "database": "postgres",
+   "errors": 0,
+   "notes": "other programs took up to 1.0 of the timing cores",
+   "p50_us": 110.848,
+   "p95_us": 177.664,
+   "p99_us": 269.312,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 0.4232021718896321,
+     "client_cores_busy": 0.4999222382629297,
+     "frozen_seconds": 0,
+     "load_1min": 60.3,
+     "other_cores": 0.2544354231624578,
+     "other_read_bytes": 7544832,
+     "other_write_bytes": 547808768,
+     "per_second": 8984.37307532331,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 26954,
+     "seconds": 3.000098034,
+     "server_cores": 0.6021633348982941,
+     "stolen_cores": 0.026662519373966336,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 0.4426323281302043,
+     "client_cores_busy": 0.883173700864952,
+     "frozen_seconds": 0,
+     "load_1min": 57.31,
+     "other_cores": 0.9839431535876351,
+     "other_read_bytes": 847872,
+     "other_write_bytes": 5505024,
+     "per_second": 8052.255727319038,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 24159,
+     "seconds": 3.000277291,
+     "server_cores": 0.6063903957444914,
+     "stolen_cores": 0.026661847573318454,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 0.447052675013982,
+     "client_cores_busy": 0.7699368651762794,
+     "frozen_seconds": 0,
+     "load_1min": 54.49,
+     "other_cores": 0.8929911080623814,
+     "other_read_bytes": 11001856,
+     "other_write_bytes": 871215104,
+     "per_second": 7945.814928727285,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 23838,
+     "seconds": 3.000069875,
+     "server_cores": 0.5997971499670298,
+     "stolen_cores": 0.04999590033612696,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 74951,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 76.19027312592799,
+     "per_second": 41319.001619691306,
+     "reads": 0.1029315286074376,
+     "seconds": 7.0091238570000005
+    },
+    {
+     "cpu_us": 91.54433386837881,
+     "per_second": 30019.142730289386,
+     "reads": 0.0001369716425896201,
+     "seconds": 7.782534035000001
+    },
+    {
+     "cpu_us": 68.07543685267876,
+     "per_second": 41588.56000763877,
+     "reads": 3.0029398781407e-06,
+     "seconds": 8.007177934
+    },
+    {
+     "cpu_us": 72.39292251158443,
+     "per_second": 30420.267854903694,
+     "reads": 0.0004848076051558235,
+     "seconds": 9.357215438
+    },
+    {
+     "cpu_us": 69.73208557022339,
+     "per_second": 43689.07581351232,
+     "reads": 0,
+     "seconds": 7.013538151
+    },
+    {
+     "cpu_us": 320.50699533644223,
+     "per_second": 6791.444195397305,
+     "reads": 0,
+     "seconds": 9.282561733000001
+    }
+   ],
+   "slowest_us": 3949.256,
+   "started": "2026-12-30T18:43:52Z",
+   "timeouts": 0,
+   "workload": "order_by_id",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 21747056,
+   "clients": 8,
+   "database": "postgres",
+   "errors": 0,
+   "notes": "",
+   "p50_us": 161.28,
+   "p95_us": 308.224,
+   "p99_us": 447.488,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 1.8257560915589903,
+     "client_cores_busy": 1.9963529497835129,
+     "frozen_seconds": 0,
+     "load_1min": 54.49,
+     "other_cores": 0.06773168963745713,
+     "other_read_bytes": 23687168,
+     "other_write_bytes": 23472640,
+     "per_second": 44713.4337672112,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 134147,
+     "seconds": 3.000149814,
+     "server_cores": 3.239039001216148,
+     "stolen_cores": 0.11998114556284717,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 1.7679190033540821,
+     "client_cores_busy": 1.9464541800484834,
+     "frozen_seconds": 0,
+     "load_1min": 54.13,
+     "other_cores": 0.19465874988048038,
+     "other_read_bytes": 10424320,
+     "other_write_bytes": 22968320,
+     "per_second": 43296.705468659384,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 129898,
+     "seconds": 3.000182083,
+     "server_cores": 3.203524950661905,
+     "stolen_cores": 0.09998908459161421,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 1.9022577733137247,
+     "client_cores_busy": 1.9664338415551832,
+     "frozen_seconds": 0,
+     "load_1min": 56.2,
+     "other_cores": 0.05349399966524615,
+     "other_read_bytes": 2289664,
+     "other_write_bytes": 48141824,
+     "per_second": 45134.452220351435,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 135411,
+     "seconds": 3.000169346,
+     "server_cores": 3.29362670236298,
+     "stolen_cores": 0.08665640657701039,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 399456,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 76.19027312592799,
+     "per_second": 41319.001619691306,
+     "reads": 0.1029315286074376,
+     "seconds": 7.0091238570000005
+    },
+    {
+     "cpu_us": 91.54433386837881,
+     "per_second": 30019.142730289386,
+     "reads": 0.0001369716425896201,
+     "seconds": 7.782534035000001
+    },
+    {
+     "cpu_us": 68.07543685267876,
+     "per_second": 41588.56000763877,
+     "reads": 3.0029398781407e-06,
+     "seconds": 8.007177934
+    },
+    {
+     "cpu_us": 72.39292251158443,
+     "per_second": 30420.267854903694,
+     "reads": 0.0004848076051558235,
+     "seconds": 9.357215438
+    },
+    {
+     "cpu_us": 69.73208557022339,
+     "per_second": 43689.07581351232,
+     "reads": 0,
+     "seconds": 7.013538151
+    },
+    {
+     "cpu_us": 320.50699533644223,
+     "per_second": 6791.444195397305,
+     "reads": 0,
+     "seconds": 9.282561733000001
+    }
+   ],
+   "slowest_us": 48470.226,
+   "started": "2026-12-30T18:44:02Z",
+   "timeouts": 0,
+   "workload": "order_by_id",
+   "wrong": 0
+  },
+  {
+   "client_cores_allowed": 4,
+   "client_pool_bytes": 21747056,
+   "clients": 32,
+   "database": "postgres",
+   "errors": 0,
+   "notes": "",
+   "p50_us": 490.496,
+   "p95_us": 890.88,
+   "p99_us": 1298.432,
+   "refused": 0,
+   "repeats": [
+    {
+     "client_cores": 2.1712204251097824,
+     "client_cores_busy": 2.1526800516252216,
+     "frozen_seconds": 0,
+     "load_1min": 56.2,
+     "other_cores": 0,
+     "other_read_bytes": 3256320,
+     "other_write_bytes": 32474112,
+     "per_second": 60118.07704502038,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 180388,
+     "seconds": 3.000561709,
+     "server_cores": 3.9423219424382827,
+     "stolen_cores": 0.05331715298141123,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 2.238288993741599,
+     "client_cores_busy": 2.115783150180458,
+     "frozen_seconds": 0,
+     "load_1min": 56.34,
+     "other_cores": 0,
+     "other_read_bytes": 229376,
+     "other_write_bytes": 5914112,
+     "per_second": 61973.910490804745,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 185989,
+     "seconds": 3.001085433,
+     "server_cores": 3.9342274642033335,
+     "stolen_cores": 0.04664718756303986,
+     "write_bytes": 0,
+     "write_ops": 0
+    },
+    {
+     "client_cores": 2.142088112328114,
+     "client_cores_busy": 2.086238572597881,
+     "frozen_seconds": 0,
+     "load_1min": 56.56,
+     "other_cores": 0,
+     "other_read_bytes": 614400,
+     "other_write_bytes": 13634560,
+     "per_second": 60814.44535204645,
+     "read_bytes": 0,
+     "read_ops": 0,
+     "requests": 182471,
+     "seconds": 3.000454891,
+     "server_cores": 3.9472240335755413,
+     "stolen_cores": 0.029993845292950343,
+     "write_bytes": 0,
+     "write_ops": 0
+    }
+   ],
+   "requests": 548848,
+   "retries": 0,
+   "settling": [
+    {
+     "cpu_us": 76.19027312592799,
+     "per_second": 41319.001619691306,
+     "reads": 0.1029315286074376,
+     "seconds": 7.0091238570000005
+    },
+    {
+     "cpu_us": 91.54433386837881,
+     "per_second": 30019.142730289386,
+     "reads": 0.0001369716425896201,
+     "seconds": 7.782534035000001
+    },
+    {
+     "cpu_us": 68.07543685267876,
+     "per_second": 41588.56000763877,
+     "reads": 3.0029398781407e-06,
+     "seconds": 8.007177934
+    },
+    {
+     "cpu_us": 72.39292251158443,
+     "per_second": 30420.267854903694,
+     "reads": 0.0004848076051558235,
+     "seconds": 9.357215438
+    },
+    {
+     "cpu_us": 69.73208557022339,
+     "per_second": 43689.07581351232,
+     "reads": 0,
+     "seconds": 7.013538151
+    },
+    {
+     "cpu_us": 320.50699533644223,
+     "per_second": 6791.444195397305,
+     "reads": 0,
+     "seconds": 9.282561733000001
+    }
+   ],
+   "slowest_us": 23199.675,
+   "started": "2026-12-30T18:44:12Z",
+   "timeouts": 0,
+   "workload": "order_by_id",
+   "wrong": 0
+  }
+ ],
+ "memory": {
+  "cap": 3221225472,
+  "swap_cap": "0",
+  "used": 770363392
+ },
+ "options": [],
+ "preset": "first",
+ "server_cores": "24-27",
+ "settings": {
+  "data_checksums": "on",
+  "default_transaction_isolation": "read committed",
+  "effective_cache_size": "2GB",
+  "fsync": "on",
+  "full_page_writes": "on",
+  "io_method": "worker",
+  "jit": "off",
+  "max_wal_size": "8GB",
+  "random_page_cost": "1.1",
+  "server_version": "18.7",
+  "shared_buffers": "1GB",
+  "synchronous_commit": "on",
+  "wal_sync_method": "fdatasync",
+  "work_mem": "32MB"
+ },
+ "size": "small",
+ "started_from": "a clone",
+ "workload": "order_by_id"
+}
