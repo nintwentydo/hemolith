@@ -112,7 +112,7 @@ priv fn weigh(file: view std.os.Fd, sums: [u32], threads: u64, bytes: u64)
 
 /// One run for each process. Another would reuse what this one gave back, and seem to take nothing.
 priv fn memory(folder: str, threads: u64, megabytes: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, hemolith.cache.Error } {
-    let path = std.path.join(folder, "cache-bench.data")
+    let path = std.path.join(folder, "cache_bench.data")
     // More pages than fit, or the cache would never fill up.
     let sums = write_sheets(path, std.num.max(FEWEST_SHEETS, (megabytes * 192).to_u32()))?
     defer { let _ = try std.sys.Fs.remove(path) }

@@ -1,8 +1,8 @@
 /// Times the page cache: one person's friends of friends with room for all of the pages or a quarter, a cold start, and
 /// one search of one page. `memory` checks that the cache keeps to its limit.
 ///
-/// Run: cache-bench all|quarter|cold|searches FOLDER THREADS...
-///      cache-bench memory FOLDER THREADS MEGABYTES
+/// Run: cache_bench all|quarter|cold|searches FOLDER THREADS...
+///      cache_bench memory FOLDER THREADS MEGABYTES
 /// FOLDER is somewhere to put a 50 MB file, which is deleted afterwards. For `memory` the file is half as big again as
 /// MEGABYTES, or 23 MB if that's more. Build with `--release`.
 ///
@@ -30,7 +30,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         if n > 0 && n <= most { threads.push(n) }
     }
     if args.len() < 3 || threads.len() != args.len() - 2 {
-        std.sys.Stdio.write_out("usage: cache-bench all|quarter|cold|searches FOLDER THREADS...\n       cache-bench memory FOLDER THREADS MEGABYTES\n")?
+        std.sys.Stdio.write_out("usage: cache_bench all|quarter|cold|searches FOLDER THREADS...\n       cache_bench memory FOLDER THREADS MEGABYTES\n")?
         return
     }
     provide { std.tasks.PoolTasks } {
@@ -40,7 +40,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             "cold" => cold(args[1], threads, ROUNDS)?,
             "searches" => searches(threads, ROUNDS)?,
             "memory" if threads.len() == 2 => memory(args[1], threads[0], threads[1])?,
-            _ => std.sys.Stdio.write_out("usage: cache-bench all|quarter|cold|searches FOLDER THREADS...\n       cache-bench memory FOLDER THREADS MEGABYTES\n")?,
+            _ => std.sys.Stdio.write_out("usage: cache_bench all|quarter|cold|searches FOLDER THREADS...\n       cache_bench memory FOLDER THREADS MEGABYTES\n")?,
         }
     }
 }

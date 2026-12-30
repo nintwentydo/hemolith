@@ -78,7 +78,7 @@ priv fn most_of(threads: [u64]) -> u64 { let m: u64 = 1; for t in threads { m = 
 /// `fits` is whether there's room for every page and some over, or for a quarter of them.
 priv fn friends_of_friends(folder: str, threads: [u64], rounds: u64, fits: bool)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, hemolith.cache.Error } {
-    let path = std.path.join(folder, "cache-bench.data")
+    let path = std.path.join(folder, "cache_bench.data")
     let s = set_up(path)?
     defer { let _ = try std.sys.Fs.remove(path) }
     let file = std.sys.Fs.open(path, .Read)?
@@ -109,7 +109,7 @@ priv fn friends_of_friends(folder: str, threads: [u64], rounds: u64, fits: bool)
 
 /// How often two threads read the same page from the file at once, starting with nothing in memory.
 priv fn cold(folder: str, threads: [u64], rounds: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, hemolith.cache.Error } {
-    let path = std.path.join(folder, "cache-bench.data")
+    let path = std.path.join(folder, "cache_bench.data")
     let s = set_up(path)?
     defer { let _ = try std.sys.Fs.remove(path) }
     let file = std.sys.Fs.open(path, .Read)?
