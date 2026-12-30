@@ -61,8 +61,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Same rules.** Unique emails and SKUs, references that must exist, and no negative stock. Neo4j Community can't enforce the last one, so its query checks.
 - **Same safety.** Every database flushes every commit to disk. We count the flush calls with `strace` instead of trusting the settings.
 - **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
-  long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower, and the results say
-  how much that matters.
+  long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower. `clone-test` measures
+  how much that matters, and it has to run on a quiet disk before anyone relies on the large write figures.
 - **Tuned.** Each database is set up the way its own documentation advises. What we tried is below. Neo4j keeps the settings its image comes with,
   and ours are added at the end. The settings and Java options in the results are read back from the running server.
 - **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
