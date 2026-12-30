@@ -50,8 +50,11 @@ pub fn Space.publish_map(mut sp: Space, s: Sealed) { for r in s.replaced { keep_
 /// Works out which pages are free in a file that's just been opened.
 ///
 /// `chosen` is the root to carry on from, and `older` are the other valid ones. All of them are held, as if by `hold`, so
-/// call `release` with each one's number once it can go. An older root whose map can't be read is left out. Its state wasn't
-/// going to be readable either.
+/// call `release` with each one's number once it can go. If several have the same number, that's once for each, and their
+/// pages are all kept until the last.
+///
+/// An older root is left out, and nothing of it is kept, if its map can't be read or its length can't be right. The same goes
+/// for one with a higher number than the chosen root's, because the next writes will use those numbers again.
 pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [SavedRoot]) -> Space needs { std.sys.Fs } fails { Error } {
     let sp = Space.new()
     sp.newest = chosen.number
@@ -61,19 +64,21 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
     sp.busy.add_all(live)
     sp.busy.add_all(own)
     sp.live = live
-    let _ = sp.hold(chosen.number)
-    let needed: Vec<Old> = []
+    // The last one is for the chosen root. It gets the pages of other roots with the same number, without its own.
+    let needed: Vec<Old> = [Old { number: chosen.number, holders: 1, used: Bits.new() }]
     for r in older {
-        if r.number >= chosen.number { continue }
+        if r.number > chosen.number { continue }
         let .Ok(pair) = (try read_map(s, r)) else { continue }
         let (used, map) = pair
         used.add_all(map)
-        needed.push(Old { number: r.number, used })
         sp.pages = std.num.max(sp.pages, r.pages)
+        if needed.find_index({ o => o.number == r.number }) is .Some(i) {
+            needed[i].holders += 1
+            needed[i].used.add_all(used)
+        } else { needed.push(Old { number: r.number, holders: 1, used }) }
     }
     needed.sort_by { a, b => a.number.cmp(b.number) }
-    sp.held = [Held { number: o.number, holders: 1, waiting: [] } for o in needed]
-    sp.held.push(Held { number: chosen.number, holders: 1, waiting: [] })
+    sp.held = [Held { number: o.number, holders: o.holders, waiting: [] } for o in needed]
     // Each page waits for the newest root that has it, and after that for the ones before, back to the oldest that has it.
     let i = needed.len()
     while i > 0 {
@@ -88,7 +93,7 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
     sp
 }
 
-priv struct Old { number: u64, used: Bits }
+priv struct Old { number: u64, holders: u64, used: Bits }
 
 /// Every number in `a` that isn't in `b`.
 priv fn pages_in(a: Bits, b: Option<view Bits>) -> Vec<u64> {
@@ -115,6 +120,7 @@ priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) n
     let bits: Vec<u8> = []
     let c = Cursor.open(s, r.map, [], .None, .Forwards)
     let bad = damaged(r.map.at.page)
+    if r.pages < FIRST_FREE || r.pages > MAX_PAGES { fail bad }
     while c.next()? {
         if c.key().len() != 8 { fail bad }
         let part = std.bytes.load_u64_be(c.key(), 0)
@@ -131,8 +137,8 @@ priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) n
         // Pages past the end of the file, or with a fixed use, can't be a tree's.
         if live.first_past(r.pages) { fail bad }
     }
-    for n in 0u64..FIRST_FREE { if live.has(n) { fail bad } }
     if !tree_pages(Source { s, drafts: .None }, r.map, mut own)? { fail bad }
+    for n in 0u64..FIRST_FREE { if live.has(n) || own.has(n) { fail bad } }
     for n in pages_in(own, .None) { if live.has(n) || n >= r.pages { fail bad } }
     (live, own)
 }
