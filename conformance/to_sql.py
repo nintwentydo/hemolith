@@ -137,7 +137,7 @@ class Translator:
             return self.float(value)
         if isinstance(value, str):
             return Sql(self.text(value), "text", raw=value, soft=soft)
-        return Sql(self.text(json.dumps(value)) + self.pick("", "::json"), "json")
+        return Sql(self.text(json.dumps(value)) + self.pick("", "::json"), "json", raw=value, soft=soft)
 
     def float(self, value):
         value += 0.0
@@ -166,16 +166,31 @@ class Translator:
                 return self.number(a.raw)
         if a.soft == "uuid" and b.kind == "row":
             return self.typed_text(a.raw, b)
+        if a.kind == "json" and a.soft == "param" and b.kind in ("row", "id", "table_and_id"):
+            if not isinstance(a.raw, dict) or set(a.raw) != {"table", "id"} or a.raw["table"] not in list(self.tables):
+                raise Disagree(f"The reference took {json.dumps(a.raw)} for a row.")
+            table, id = a.raw["table"], self.an_id(a.raw["id"])
+            if b.kind == "row":
+                return Sql(self.text(id), "row", tables=(table,))
+            return Sql(self.text(f"{table}/{id}"), "table_and_id", tables=(table,))
         if b.kind == "float" and a.kind in ("int", "decimal") and a.soft == "number":
             if a.raw is None:
                 return replace(a, code=self.pick(f"cast({a.code} as real)", f"({a.code})::float8"), kind="float")
             return self.float(a.raw.numerator / a.raw.denominator)
         return a
 
+    @staticmethod
+    def an_id(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value, re.ASCII | re.I):
+            raise Disagree(f"The reference took {value!r} for an ID.")
+        return value.lower()
+
     def typed_text(self, value, like):
         kind = like.kind
         if kind in ("id", "row"):
-            return replace(like, code=self.text(value.lower()), raw=None, soft="", alias="")
+            if len(like.tables) > 1:
+                raise Disagree("The reference took an ID for a row, and there's no telling which table it's in.")
+            return replace(like, code=self.text(self.an_id(value)), raw=None, soft="", alias="")
         if kind == "bytes":
             return Sql(self.pick(f"x'{value}'", f"'\\x{value}'::bytea"), "bytes")
         if kind == "enum":
@@ -189,6 +204,8 @@ class Translator:
 
     def sorting(self, a):
         """SQL whose order is the order Hemolith gives this kind of value."""
+        if a.kind in ("row", "table_and_id"):
+            raise Disagree(f"The reference put {a.kind} values in order.")
         if a.kind == "enum":
             cases = " ".join(f"when {self.text(c)} then {i}" for i, c in enumerate(a.choices))
             return f"(case {a.code} {cases} end)"
@@ -274,6 +291,8 @@ class Translator:
     def dot(self, base, name):
         if base.kind == "route":
             return self.route_field(base, name)
+        if base.kind == "row" and len(base.tables) > 1 and name == "id":
+            return replace(base, kind="table_and_id")
         if base.kind != "row" or len(base.tables) != 1:
             raise Disagree(f"The reference let a dot follow {base.kind}.")
         table = self.tables[base.tables[0]]
@@ -332,7 +351,7 @@ class Translator:
                     if tree.kind == "json":
                         return Sql(self.text(json.dumps(json.loads(tree.value))) + self.pick("", "::json"), "json")
                     if tree.kind == "uuid":
-                        return Sql(self.text(tree.value.lower()), "id", raw=tree.value, soft="uuid")
+                        return Sql(self.text(self.an_id(tree.value)), "id", raw=tree.value, soft="uuid")
                     return self.typed_text(tree.value, Sql("", tree.kind))
                 return self.number(tree.value) if tree.kind == "number" else self.literal(tree.value, soft="quoted")
             case t.Param():
@@ -440,20 +459,28 @@ class Translator:
         a, b = self.become(a, b), self.become(b, a)
         if "null" in (a.kind, b.kind):
             return Sql(self.pick("null", "null::boolean"), "boolean")
-        if a.kind != b.kind and {a.kind, b.kind} != {"int", "decimal"}:
+        if a.kind != b.kind and {a.kind, b.kind} not in ({"int", "decimal"}, {"id", "table_and_id"}):
             raise Disagree(f"The reference compared {a.kind} with {b.kind}.")
+        if a.tables and b.tables and not set(a.tables) & set(b.tables):
+            raise Disagree(f"The reference compared a row of {a.tables} with one of {b.tables}.")
         self.exact_only(a)
         self.exact_only(b)
         sign = "<>" if tree.sign == "!=" else tree.sign
-        if a.kind == "row":
+        if a.kind == "row" or "table_and_id" in (a.kind, b.kind):
+            if tree.sign not in ("=", "!="):
+                raise Disagree("The reference put rows in order.")
+            if not a.tables or not b.tables:
+                raise Disagree("The reference compared a row with an ID, and there's no telling which table it's in.")
             return Sql(f"({self.row_code(a, b)} {sign} {self.row_code(b, a)})", "boolean")
         if tree.sign in ("=", "!="):
             return Sql(f"({a.code} {sign} {b.code})", "boolean")
         return Sql(f"({self.sorting(a)} {sign} {self.sorting(b)})", "boolean")
 
     def row_code(self, a, b):
-        """An ID, with its table in front if either side could be in several."""
-        return f"('{a.tables[0]}/' || {a.code})" if len(a.tables) == 1 < len(b.tables) else a.code
+        """An ID, with its table in front if either side has that. Two IDs from one table can do without."""
+        def says(x):
+            return x.kind == "table_and_id" or len(x.tables) > 1
+        return f"('{a.tables[0]}/' || {a.code})" if says(b) and not says(a) else a.code
 
     # Functions
 

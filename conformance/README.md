@@ -18,6 +18,12 @@ Run them from the top of the repo.
 
 The first four have `--help`. `generate.py` makes the same cases every time, so give it another `--seed` for new ones. To run several seeds at once against Postgres, use `--keep` so they share the container, then remove it with `docker rm -f -v hemolith-conformance`.
 
+The unit tests can also run a file at a time, side by side. This runs four at once, and fails if any of them does:
+
+```sh
+printf '%s\n' conformance/tests/test_*.py | xargs -P 4 -n 1 python3 -m unittest
+```
+
 ## Checking a Blood program
 
 Give either of these a command that starts your program:

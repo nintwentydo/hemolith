@@ -1,0 +1,38 @@
+// Making the first admin.
+namespace hemolith.server
+
+/// Where users, roles and passwords are kept.
+pub service SavedUsers {
+    /// `.None` when nothing has been saved yet.
+    fn load() -> Option<Vec<u8>> fails { SetupError }
+    /// Returns once the bytes are safe. If it fails, what was there before still is.
+    fn save(state: [u8]) fails { SetupError }
+}
+
+/// Why no admin was made, in words for whoever asked.
+@derive(Show)
+pub struct SetupError { pub message: str }
+
+/// Makes the first admin, or one more when nobody knows an admin's password, and shows their password,
+/// once. The password is only shown after the admin is
+/// saved, so it always works.
+pub fn set_up_admin(name: str) needs { SavedUsers, std.sys.Random, std.sys.Stdio } fails { SetupError } {
+    let state = match SavedUsers.load()? {
+        .Some(bytes) => hemolith.access.State.from_bytes(bytes.view_of()) catch { _ => fail SetupError { message: "The saved users can't be read. Nothing was changed." } },
+        .None => hemolith.access.State.new() catch { _ => fail SetupError { message: "The users can't be set up. Nothing was changed." } },
+    }
+    let made = hemolith.access.State.add_admin_without_login(mut state, name, .None) catch {
+        hemolith.access.Error.NameTaken { .. } => fail SetupError { message: "There's already a user or role called '${escaped(name)}'. Pick another name." },
+        hemolith.access.Error.NameEmpty => fail SetupError { message: "Give the admin a name." },
+        hemolith.access.Error.NameTooLong => fail SetupError { message: "A name can have up to ${hemolith.access.MAX_NAME_BYTES} bytes." },
+        e => fail SetupError { message: "The admin couldn't be made: ${e.code()}" },
+    }
+    let .Some(made_up) = move made else { fail SetupError { message: "No password was made." } }
+    let password = hemolith.access.Password.into_text(move made_up)
+    let bytes = state.to_bytes()
+    SavedUsers.save(bytes.view_of())?
+    std.sys.Stdio.eprintln("Made the admin '${escaped(name)}'. Keep this password somewhere safe, because it won't be shown again:")
+    std.sys.Stdio.write_out("$password\n") catch {
+        _ => fail SetupError { message: "The admin was made, but the password couldn't be shown. Run this again with another name." }
+    }
+}

@@ -321,8 +321,12 @@ class Checker:
         if type.name != "row":
             raise Refused("unknown_field", f"{base.said!r} is {self.a(type)}, so it has no {name!r}.", tree.at)
         if len(type.tables) > 1:
+            if name == "id":
+                for table in type.tables:
+                    self.table(table, tree.at)
+                return Get(Type("table_and_id", tables=type.tables), tree.at, said, base, name)
             raise Refused("unsupported", f"{base.said!r} can be a row of {' or '.join(type.tables)}, so a dot can't "
-                          "say which fields it means yet.", tree.at)
+                          f"say which fields it means yet. Only {base.said}.id works.", tree.at)
         table = self.table(type.tables[0], tree.at)
         if name == "id":
             return Get(Type("id", tables=(table.name,)), tree.at, said, base, name)
@@ -357,19 +361,26 @@ class Checker:
         """Refuses anything but a simple value."""
         self.one_value(node)
         if node.type.name in ("row", "route"):
-            raise Refused("whole_row", f"{node.said!r} is a whole row, and {doing} needs one value. Pick a field, "
-                          f"such as {node.said}.{self.example(node.type)}.", node.at)
+            tip = "" if isinstance(node, Value) else f" Pick a field, such as {node.said}.{self.example(node.type)}."
+            raise Refused("whole_row", f"{node.said!r} is a whole row, and {doing} needs one value.{tip}", node.at)
         return node
 
     def example(self, type):
         if type.name == "route":
             return "hops"
-        table = self.schema.tables.get(type.tables[0]) if type.tables else None
+        table = self.schema.tables.get(type.tables[0]) if len(type.tables) == 1 else None
         plain = [f.name for f in table.fields.values() if f.type.name in SORTABLE] if table else []
         return plain[0] if plain else "id"
 
+    def different(self, node, doing):
+        """For what only has to tell values apart. An ID with its table can do that, though nothing puts it in order."""
+        return self.plain(node, doing) if node.type.name == "table_and_id" else self.sortable(node, doing)
+
     def sortable(self, node, doing):
         self.plain(node, doing)
+        if node.type.name == "table_and_id":
+            raise Refused("type_mismatch", f"{node.said!r} can be the ID of a row in several tables, and nothing says "
+                          f"which table comes first, so {doing} can't use it.", node.at)
         if node.type.name not in SORTABLE | {"null"}:
             raise Refused("type_mismatch", f"{node.said!r} is {self.a(node.type)}, and {doing} can't use one.", node.at)
         return node
@@ -474,6 +485,8 @@ class Checker:
         soft, kind = getattr(node, "soft", "number"), other.type.name
         if soft == "uuid" and kind in ("id", "row") and len(other.type.tables) == 1:
             return self.meet(replace(node, type=TEXT, soft="quoted"), other)
+        if soft == "param" and node.type.name == "json" and kind in ("row", "id", "table_and_id"):
+            return self.reference(node, "row" if kind == "row" else "table_and_id")
         if node.type == TEXT:
             if kind in ("date", "time", "timestamp", "enum", "bytes", "id") or kind == "row" and len(other.type.tables) == 1:
                 return replace(node, type=other.type, kind=str(other.type), soft="",
@@ -483,6 +496,14 @@ class Checker:
         if kind == "float" and node.type.name in ("int", "decimal") and soft == "number":
             return Turn(FLOAT, node.at, node.said, node)
         return node
+
+    def reference(self, node, kind):
+        """A parameter such as {"table": "Post", "id": "…"} says which row it means. Anything else stays JSON."""
+        said = node.value
+        if not (isinstance(said, dict) and set(said) == {"table", "id"} and all(isinstance(v, str) for v in said.values())):
+            return node
+        table = self.table(said["table"], node.at).name
+        return replace(node, type=Type(kind, tables=(table,)), kind=kind, value=Ref(table, read_text_as(said["id"], ID, node.at)), soft="")
 
     def only_numbers(self, node):
         """Whether an expression is made of nothing but number literals and parameters."""
@@ -569,16 +590,19 @@ class Checker:
             raise Refused("type_mismatch", f"Can't compare {left.said!r}, which is {self.a(left.type)}, with "
                           f"{right.said!r}, which is {self.a(right.type)}.", tree.at)
         if tree.sign not in ("=", "!="):
-            self.plain(left, f"{tree.sign!r}")
-            self.plain(right, f"{tree.sign!r}")
+            self.sortable(left, f"{tree.sign!r}")
+            self.sortable(right, f"{tree.sign!r}")
+        # An ID from one table meets one that says its table, so it has to say its own.
+        left, right = (Turn(b.type, a.at, a.said, a) if a.type.name == "id" and b.type.name == "table_and_id" else a
+                       for a, b in ((left, right), (right, left)))
         return Same(BOOLEAN, tree.at, self.said(tree), tree.sign, left, right)
 
     def comparable(self, a, b):
         if NULL in (a, b) or a.name in ("int", "decimal") and b.name in ("int", "decimal"):
             return True
-        if a.name != b.name:
+        if a.name != b.name and {a.name, b.name} != {"id", "table_and_id"}:
             return False
-        if a.name in ("row", "id"):
+        if a.name in ("row", "id", "table_and_id"):
             return bool(set(a.tables) & set(b.tables)) or a == b == ID
         return a.name != "enum" or a.choices == b.choices
 
@@ -665,7 +689,7 @@ class Checker:
             for arg in args:
                 self.plain(arg, "a list")
                 if tree.how:
-                    self.sortable(arg, "distinct")
+                    self.different(arg, "distinct")
             if tree.how:
                 self.selected_only(order, args)
             type = Type("list", items=tuple(a.type for a in args))
@@ -770,7 +794,7 @@ class Checker:
         for c in s.columns:
             node = self.plain(self.expression(c.value, scope), "a column")
             if s.distinct:
-                self.sortable(node, "distinct")
+                self.different(node, "distinct")
             if c.heading in headings:
                 raise Refused("duplicate_name", f"Two columns are called {c.heading!r}. Rename one with as.", c.at)
             columns.append(node)
@@ -798,7 +822,7 @@ class Checker:
         if node.type.name == "route":
             raise Refused("whole_row", "Every route is different, so a group would hold one. Pick a field.", node.at)
         if node.type.name != "row":
-            self.sortable(node, "group by")
+            self.different(node, "group by")
         if self.constant(node):
             raise Refused("bad_sort", f"{node.said!r} is the same for every row, so it can't make groups. Use a field.",
                           node.at)
@@ -920,7 +944,7 @@ class Checker:
         if type == INT and node.type.name == "decimal" and isinstance(node, Value) and self.said_param(node):
             raise Refused("bad_value", f"{node.said} doesn't fit {where}, which is an int.", node.at)
         if type.name == "row":
-            if node.type.name == "row" and set(node.type.tables) <= set(type.tables):
+            if node.type.name in ("row", "table_and_id") and set(node.type.tables) <= set(type.tables):
                 return node
             # A typed uuid has no table, so it can't say which of several it's from.
             if node.type.name == "id" and node.type.tables and set(node.type.tables) <= set(type.tables):

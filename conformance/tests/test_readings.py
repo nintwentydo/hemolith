@@ -255,7 +255,32 @@ class Readings(Case):
         self.gives("select count(distinct about) as n from Item", [[2]])
         self.gives("select count(*) as n from Item group by about order by n", [[1], [1], [1]])
         self.works("update Item set about = one(Photo) where number = 1", 1)
-        self.refuses("unsupported", "select about.id from Item", "select number from Item where about.title = 'P'")
+        self.refuses("unsupported", "select about.title from Item", "select number from Item where about.title = 'P'")
+        post, photo = [{"table": name, "id": self.ask(f"select id from {name}")["rows"][0][0]} for name in ("Post", "Photo")]
+        self.gives("select about.id from Item order by number", [[photo], [photo], [None]])
+        self.gives("select about.id, count(*) as n from Item where about.id is not null group by about.id", [[photo, 2]])
+        self.gives("select distinct about.id from Item where about.id = one(Photo).id", [[photo]])
+        self.gives("select number from Item where about.id != one(Post).id order by number", [[1], [2]])
+        self.gives("select number from Item where about.id = $p", [], p=post)
+        self.refuses("type_mismatch", "select number from Item order by about.id", "select max(about.id) as m from Item",
+                     "select number from Item where about.id < one(Post).id", "select number from Item where about.id = uuid '" + post["id"] + "'")
+
+    def test_reference_parameter(self):
+        post, bo = {"table": "Post", "id": self.ask("select id from Post")["rows"][0][0]}, {"table": "Customer", "id": BO}
+        self.gives("select number from Item where about = $p", [[1]], p=post)
+        self.gives("select number from Item where customer = $c and customer.id = $c", [[3]], c=bo)
+        self.gives("select number from Item where about = $p", [[2]], p={**post, "table": "Photo"})      # The photo has the same ID.
+        self.works("update Item set about = $p where number = 3", 1, p=post)
+        self.works("update Item set data = $p where number = 3", 1, p=post)
+        self.gives("select data from Item where number = 3", [[post]])
+        self.refuses("type_mismatch", "select number from Item where about = $p", p=bo)
+        self.refuses("type_mismatch", "select number from Item where customer = $p", "update Item set customer = $p where true",
+                     "select number from Item where customer.id < $p", p=post)
+        self.refuses("type_mismatch", "select number from Item where about = $p", p={**post, "more": 1})
+        self.refuses("unknown_table", "select number from Item where about = $p", "select number from Item where customer.id = $p",
+                     p={**post, "table": "Nothing"})
+        self.refuses("bad_value", "select number from Item where about = $p", p={**post, "id": "x"})
+        self.refuses("missing_row", "update Item set about = $p where true", p={**post, "id": row_id(999)})
 
     # Values
 
@@ -341,6 +366,13 @@ class Readings(Case):
         self.gives("select clock, at from Item where number = 1", [["09:30:00.123456", "2026-01-31T09:30:00.123456Z"]])
         self.refuses("bad_value", "update Item set clock = '09:30:00.1234567' where number = 1",
                      "update Item set at = '2026-01-31T09:30:00.1234567Z' where number = 1")
+
+    def test_time_zone(self):
+        for zone, kept in [("+15:59", "2026-12-30T17:31:00Z"), ("-15:59", "2027-01-01T01:29:00Z"), ("+00:00", "2026-12-31T09:30:00Z")]:
+            self.works(f"update Item set at = '2026-12-31T09:30:00{zone}' where number = 1", 1)
+            self.gives("select at from Item where number = 1", [[kept]])
+        self.refuses("bad_value", *(f"update Item set at = '{at}' where number = 1" for at in (
+            "2026-12-31T09:30:00+16:00", "2026-12-31T09:30:00-16:00", "2026-12-31 09:30:00Z", "2026-12-31 09:30:00+10:00")))
 
     def test_sortable(self):
         for n, title in enumerate(["\uffff", "\U0001f600", "a", "B", "e\u0301", "\u00e9"]):
@@ -541,6 +573,19 @@ class Readings(Case):
         self.works("delete from Item where number = 1; insert into Post set title = 'n'", 2)
         self.gives("select count(*) as n from Tag", [[0]])
         self.gives("delete from Photo where true; select number from Item where about is null order by number", [[2], [3]])
+
+    def test_row_gone(self):
+        self.works("create table Pin (about references Post | Photo optional, post references Post optional, n int)")
+        self.works("insert into Pin set about = one(Post), post = one(Post), n = 1", 1)
+        gone = "delete from Post where true; "
+        self.refuses("missing_row", *(gone + f"select {x} as x from Pin" for x in ("about.id", "post.id", "post.title", "about.id is null")))
+        self.refuses("delete_blocked", gone + "select n from Pin where about is not null and about = post")
+        self.gives("select count(*) as n from paths(Road, 1)", [[5]])
+        for_road = "insert into Road set number = 9, start = $i, stop = $i, cost = 1, toll = 1; "
+        self.refuses("divide_by_zero", for_road + "select 1 / (count(*) - 5) as x from paths(Road, 1); insert into Person set id = $i, name = 'z'",
+                     i=row_id(931))     # The five it had, because the new one has no ends yet.
+        self.gives(for_road + "insert into Person set id = $i, name = 'z'; select count(*) as n from paths(Road, 1)", [[6]], i=row_id(931))
+        self.works(gone + "update Pin set about = null, post = null where about = post", 2)       # The post and the pin.
 
     def test_blocked_at_end(self):
         self.refuses("delete_blocked", "delete from Customer where email = 'bo'")
