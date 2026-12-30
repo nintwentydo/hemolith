@@ -47,7 +47,7 @@ priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
     } else { for i in start..start + len { b[i] = 0 } }
 }
 
-/// Some steps with tidy-ups between, then `last`. Everything is flushed, and the log has a note.
+/// Some steps with a tidy-up between, then `last`. It's closed, so everything is flushed and the root says where the log ends.
 priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs, Drive } fails { Wrong } {
     new_folder()?
     let opened = come_back(mut a, small())?
@@ -119,7 +119,7 @@ priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { 
     defer s.close()
     for i in 0u64..saves { app_saves(mut a, s, 10 * stir(seed + i) + 3, false)? }
     if rests { ok(try s.upkeep())? }
-    // Closing leaves a note too, and saves the root again, so both of those have to fail.
+    // Closing saves the root again, so that has to fail.
     Drive.set_faults(Faults { write: 1, dies: 1 })
 }
 

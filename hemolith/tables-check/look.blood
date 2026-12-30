@@ -79,7 +79,7 @@ priv fn look_at_table(s: hemolith.schema.Schema, look: Look, asked: LookTable, m
         let number = hemolith.run.Rows.number_of(t.number, id)?
         numbers.push(number)
     }
-    SeenTable { rows, get, find, numbers, highest: hemolith.run.Rows.highest(t.number) }
+    SeenTable { rows, get, find, numbers, highest: hemolith.run.Rows.highest(t.number)? }
 }
 
 priv fn say_row(s: hemolith.schema.Schema, t: hemolith.schema.Table, batch: hemolith.run.RowBatch, i: u64, mut faults: Vec<str>) -> SeenRow {

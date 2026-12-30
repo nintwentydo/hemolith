@@ -67,7 +67,10 @@ priv fn mem_update(mut s: MemState, table: u32, number: u64, row: [u8]) fails { 
 @derive(Copy)
 priv struct MemClear { row: RowAt, slot: u16 }
 
-priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, cutoff: MemCutoff) -> Vec<RowAt> fails { ChangeError } {
+/// What a delete did.
+priv struct MemDeleted { priv removed: u64, priv cleared: Vec<RowAt> }
+
+priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, cutoff: MemCutoff) -> MemDeleted fails { ChangeError } {
     mem_start(mut s)?
     let t = mem_change_table(s, table)?
     let gone: Vec<RowAt> = []
@@ -109,7 +112,7 @@ priv fn mem_delete(mut s: MemState, table: u32, numbers: [u64], most: u64, cutof
         done.push(row)
     }
     s.phase = .Open
-    done
+    MemDeleted { removed: gone.len(), cleared: done }
 }
 
 priv fn mem_row_order(a: RowAt, b: RowAt) -> Ordering { if a.table == b.table { a.number.cmp(b.number) } else { a.table.cmp(b.table) } }

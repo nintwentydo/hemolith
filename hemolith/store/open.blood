@@ -30,15 +30,17 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs } fails { E
     defer std.sys.Fs.close_quiet(move data)
     let dir = std.path.OsPath.from_str(folder)
     std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
-    hemolith.pages.create_file(data, [0u8; 16]) catch { hemolith.pages.Error.Disk { kind, .. } if is_full(kind) => fail Error.DiskFull, e => fail page_error(e) }
+    hemolith.pages.create_file(data, [0u8; 16]) catch { e => fail new_file_error(e) }
     hemolith.log.create(folder, options.log) { mark =>
         let root = hemolith.pages.SavedRoot { generation: 1, number: 0, names: hemolith.pages.EMPTY, map: hemolith.pages.EMPTY, pages: FIRST, extra: extra_bytes(mark, 0, Known { sizes: log_sizes(folder)?, reached: mark.number }) }
-        hemolith.pages.write_slot(data, 0, root) catch { e => fail page_error(e) }
+        hemolith.pages.write_slot(data, 0, root) catch { e => fail new_file_error(e) }
         std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
         std.sys.Fs.rename("$folder/data.new", "$folder/data") catch { e => fail disk_error(e) }
         std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
     } catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail e }
 }
+
+priv fn new_file_error(e: hemolith.pages.Error) -> Error { match e { .Disk { kind, .. } if is_full(kind) => .DiskFull, _ => page_error(e) } }
 
 /// The header and the root slots.
 priv const FIRST: u64 = 1 + hemolith.pages.ROOT_SLOTS

@@ -71,8 +71,8 @@ MISTAKES = [
     ('9. the same, with many readers', 'threads: many', '0:2', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
     ('10. keeps one root', 'power: any', '0:16', [(PAGES_FILE, '    let newest = newest_slot(slots)\n', '    if slots.len() > 0 { return 0 }\n    let newest = newest_slot(slots)\n')]),
     ('11. saves a write as two halves', 'power: any', '', [
-        (WRITE, 'fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n',
-                'fn append_once(log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n    if (try log.append(time, record[..record.len / 2])) is .Err(e) { fail log_error(e) }\n')]),
+        (WRITE, 'fn append_once(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n',
+                'fn append_once(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n    if (try log.append(time, record[..record.len / 2])) is .Err(e) { fail log_error(e) }\n')]),
     ('12. tries a failed log flush again', 'errors: each', '', [(LOG, LOG_FLUSH, 'if !t.records.is_empty() { if !(try { flush(fd)?; true } catch { _ => false }) { flush(fd)? } }')]),
     ('12. tries a failed flush of the data file again', 'errors: each', '', [(TIDY, '    ' + DATA_FLUSH, '    if (try std.sys.Fs.sync(s.data, .Stable)).is_ok() { return }\n    ' + DATA_FLUSH)]),
     ("13. a tidy-up forgets what the last write did", 'power: any', '', [(TIDY, 'names: state.names, map, pages, extra', 'names: if saved.number > 1 { saved.names } else { state.names }, map, pages, extra')]),
@@ -172,7 +172,7 @@ MISTAKES = [
     ("the root never says that there's something in the log", 'wiped: a log', '', [(TIDY, 'if logged >= d.first && d.known.reached < d.first { logged } else { d.known.reached }', 'd.known.reached')]),
     ("the root only says so about the first log file", 'wiped: a log', '', [(TIDY, 'd.log_file = 1 - d.log_file; d.first = switched.covers() + 1', 'd.log_file = 1 - d.log_file')]),
     ("a tidy-up's root forgets it again", 'wiped: a log', '', [(TIDY, 'reached: std.num.max(d.known.reached, mark.number)', 'reached: mark.number')]),
-    ("closing doesn't say where the log ends", 'wiped: after', '', [(STORE, '    core.tell_end() ?? {}\n', '')]),
+    ("closing doesn't say where the log ends", 'wiped: after', '', [(STORE, 'if !core.is_stopped() { core.tell_end() ?? {} }', '')]),
     ("opening doesn't look at where the log has to end", 'wiped:', '', [(OPEN, 'if last < saved {', 'if last < saved && false {')]),
     ("opening doesn't make sure how long the log's files are", 'errors: a log file', '', [(OPEN, '    settle_sizes(core, log.used())?\n', '')]),
     ("opening looks at the wrong log file's size", 'damage: a log file', '', [(OPEN, 'd.log_file = mark.generation % 2; ', '')]),
@@ -184,7 +184,7 @@ MISTAKES = [
     ("a load writes after the database has stopped", 'errors: whatever', '', [(LOAD, '    if store.is_stopped() { fail Error.Stopped }\n', '')]),
     ("pages go to the file after the database has stopped", 'errors: whatever', '', [(TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    let waiting', '    let waiting')]),
     ("a root is saved again after the database has stopped", 'errors: whatever', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    // Somebody', '    // Somebody')]),
-    ("the data file grows after the database has stopped", 'errors: whatever', '', [(TIDY, '    if want <= have { return }\n    if s.is_stopped() { fail Error.Stopped }\n', '    if want <= have { return }\n')]),
+    ("the data file grows after the database has stopped", 'errors: whatever', '', [(TIDY, '        if s.is_stopped() { fail Error.Stopped }\n        let .Err(e) = (try write_zeros', '        let .Err(e) = (try write_zeros')]),
     ("makes several changes again in one write", 'full: whatever', '', [
         (OPEN, '    let Write { inner, .. } = apply_one<E>(s, record, base, apply)?\n', """    let w = apply_one<E>(s, record, base, apply)?
     let last = record.number
@@ -203,6 +203,8 @@ MISTAKES = [
 }
 
 priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, names'), (OPEN, 's.store.publish(record.number)', 's.store.publish(last)')]),
+    ("a load doesn't count the pages of a long value", 'full: a load makes', '', [(LOAD, 'let need = bytes / (hemolith.pages.PAGE - 256) + TALL', 'let _ = bytes\n    let need = TALL')]),
+    ("the root says that one save more is certain", 'power: any', '', [(TIDY, 'd.known.reached < d.first { logged }', 'd.known.reached < d.first { logged + 1 }')]),
     ("two loads count on the same room", 'full: two loads', '', [(TIDY, 'd.space.free() + d.promised + spare', 'd.space.free() + spare')]),
     ("giving up a load doesn't give back its room", 'full: two loads', '', [(LOAD, 'loader.abandon(mut d.space); d.promised -= ready }', 'loader.abandon(mut d.space); let _ = ready }')]),
     ("finishing a load doesn't give back its room", 'odd: a load', '', [(LOAD, '        d.promised -= ready\n        match', '        let _ = ready\n        match')]),
@@ -218,7 +220,9 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     # What the third review and the kill runs found.
     ("leaves the older page waiting when its number is used again", 'threads: a page', '', [(WRITE, '    s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }\n', '')]),
     ("a save that was waiting writes to the log after the database has stopped", 'errors: a save', '', [(WRITE, '    if s.store.is_stopped() { fail Error.Stopped }\n    if (try log.wait', '    if (try log.wait')]),
-    ("closing writes after the database has stopped", 'errors: a save', '', [(STORE, 'if !core.is_stopped() {', 'if true {')]),
+    ("closing writes after the database has stopped", 'errors: a save', '', [(STORE, 'if !core.is_stopped() { core', 'if true { core')]),
+    ("a save goes in the log after the database has stopped", 'threads: a save', '', [(WRITE, '    // The database may have stopped while this write was making room.\n    if s.store.is_stopped() { fail Error.Stopped }\n', '')]),
+    ("a full disk is just an error for the first root", 'full: making', '', [(OPEN, 'root) catch { e => fail new_file_error(e) }', 'root) catch { e => fail page_error(e) }')]),
     ("a tidy-up doesn't say that its note stopped the log", 'errors: a note', '', [(TIDY, 'log.note() catch { _ => { store.stop(); fail Error.Stopped } }', 'log.note() ?? {}')]),
     ("a structure change doesn't say that its note stopped the log", 'errors: a note', '', [(TIDY, 'if (try log.note()).is_err() { store.stop() }', 'log.note() ?? {}')]),
     ("a tidy-up starts on another piece after the database has stopped", 'threads: a tidy-up', '', [(TIDY, "        // Somebody else's flush may have failed since the last batch.\n        if s.store.is_stopped() { fail Error.Stopped }\n", '')]),
@@ -230,7 +234,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("every save flushes the data file", 'ordinary: saves', '', [(TIDY, 'if logged >= d.first && d.known.reached < d.first { logged }', 'if logged > d.known.reached { logged }')]),
     ("gives its turn back as soon as it has it", 'ordinary: a write that', '', [(WRITE, 'if got { .Some(s.begin_in_turn()) }', 'if got { s.store.turn.release(1); .Some(s.begin_in_turn()) }')]),
     ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 'generation: root.generation + 1, extra: extra_bytes', 'generation: root.generation, extra: extra_bytes')]),
-    ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'hemolith.pages.Error.Disk { kind, .. } if is_full(kind) => fail Error.DiskFull, e =>', 'e =>')]),
+    ("the same, for the start of the data file", 'full: making', '', [(OPEN, '[0u8; 16]) catch { e => fail new_file_error(e) }', '[0u8; 16]) catch { e => fail page_error(e) }')]),
 ]
 
 # These leave a caller waiting for ever, so a test that never ends is what noticing them looks like.

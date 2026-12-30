@@ -63,6 +63,21 @@ priv fn first_step(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u6
     provide { Links.Counting(source, asked, 0) } { walk.next()? }
 }
 
+/// The same until there are no more answers.
+priv fn calls_to_the_end(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>) -> u64 {
+    let asked = std.sync.Atomic.new(0u64)
+    let answers = every_step(source, ask, starts, ends, asked) catch { _ => 0 }
+    assert answers > 0
+    asked.load(.Relaxed)
+}
+
+priv fn every_step(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, asked: std.sync.Atomic<u64>) -> u64 fails { Error } {
+    let walk = Walk.new(ask, pin_of(starts), pin_of(ends), PLENTY)?
+    let answers: u64 = 0
+    provide { Links.Counting(source, asked, 0) } { while walk.next()? { answers += 1 } }
+    answers
+}
+
 priv const WIDE: u64 = 20_000
 
 test "every loop over what a walk holds calls its source" {
@@ -85,25 +100,28 @@ test "every loop over what a walk holds calls its source" {
     for i in 0..2_000u64 { ring.push(Link { link: 10 + i, start: 10 + i, end: 10 + (i + 1) % 2_000, cost: 0 }) }
     let free = SortedLinks.new(ring, false)
     let free_two_way = SortedLinks.new([Link { link: 10 + i, start: 10 + i, end: 10 + (i + 1) % 2_000, cost: 0 } for i in 0..2_000u64], true)
+    // 20,000 links in a row, which make one route. To know that it's the only one, the walk goes back over all of it.
+    let chain = links_between([(i, i + 1) for i in 1..=WIDE], 1, false)
     let middle: Vec<u64> = [10 + i for i in 0..WIDE]
     let nowhere: Vec<u64> = [100_000 + i for i in 0..5_000u64]
     let wrong = false
     // Each number is one call for every 1,024 steps. It drops if any of those loops stops calling.
     for (name, calls, least) in [
-        ("shortest pair", calls_of(one_way, .Shortest, [1], [2]), 97u64),
-        ("shortest to two", calls_of(one_way, .Shortest, [1], [2, 999_999]), 38),
-        ("cheapest pair", calls_of(one_way, .Cheapest, [1], [2]), 333),
-        ("cheapest to two", calls_of(one_way, .Cheapest, [1], [2, 999_999]), 314),
+        ("shortest pair", calls_of(one_way, .Shortest, [1], [2]), 136u64),
+        ("shortest to two", calls_of(one_way, .Shortest, [1], [2, 999_999]), 77),
+        ("cheapest pair", calls_of(one_way, .Cheapest, [1], [2]), 372),
+        ("cheapest to two", calls_of(one_way, .Cheapest, [1], [2, 999_999]), 353),
         ("cheapest to many", calls_of(one_way, .Cheapest, [1], middle), 345),
-        ("improving pair", calls_of(improving, .Cheapest, [1], [2]), 422),
-        ("improving to two", calls_of(improving, .Cheapest, [1], [2, 999_999]), 333),
-        ("paths", calls_of(one_way, .Paths { steps: 2 }, [1], [2]), 58),
+        ("improving pair", calls_of(improving, .Cheapest, [1], [2]), 461),
+        ("improving to two", calls_of(improving, .Cheapest, [1], [2, 999_999]), 372),
+        ("paths", calls_of(one_way, .Paths { steps: 2 }, [1], [2]), 97),
         ("paths to many", calls_of(one_way, .Paths { steps: 2 }, [1], nowhere), 23),
-        ("shortest round", calls_of(two_way, .Shortest, [1], [1]), 156),
-        ("cheapest round", calls_of(two_way, .Cheapest, [1], [1]), 470),
+        ("paths back up", calls_to_the_end(chain, .Paths { steps: WIDE }, [1], []), 19),
+        ("shortest round", calls_of(two_way, .Shortest, [1], [1]), 234),
+        ("cheapest round", calls_of(two_way, .Cheapest, [1], [1]), 548),
         ("free pair", calls_of(free, .Cheapest, [1], [2]), 1957),
         ("free round", calls_of(free, .Cheapest, [10], [10]), 1954),
-        ("free round, two way", calls_of(free_two_way, .Cheapest, [10], [10]), 3927),
+        ("free round, two way", calls_of(free_two_way, .Cheapest, [10], [10]), 3935),
     ] {
         if calls < least {
             dbg("$name: $calls calls, not $least")

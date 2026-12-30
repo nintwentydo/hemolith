@@ -271,12 +271,30 @@ test "a check that a later command drops or moves is read as it ends up" {
             ("create table A (x int check (y > 0)); alter table A rename to C; create table B (y int check (y > 0))", "unknown_field at 29..30:"),
             ("create table A (x int check (y > 0)); alter table A rename to C; create table A (y int check (y > 0))", "unknown_field at 29..30:"),
             ("create table A (y int check (y > 0)); drop table A; create table A (x int check (y > 0))", "unknown_field at 81..82:"),
+            // The first is wrong. The second went with its table, before the first one took its name.
+            ("create table B (x int check (y > 0)); create table A (y int check (y > 0)); drop table A; alter table B rename to A", "unknown_field at 29..30:"),
             ("create table A (x int check (y > 0)); alter table A drop check (y > 0), add check (y > 0)", "unknown_field at 83..84:"),
             ("create table A (x int); alter table A add check (x > 'a')", "type_mismatch at"),
         ] {
             let said = code_for(text)?
             if !said.starts_with(wanted) { dbg("$text: $said") }
             assert said.starts_with(wanted) && !said.contains("nowhere")
+        }
+    }
+}
+
+test "renaming and dropping tables counts every check it looks through" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Checking 3,000 checks takes 9 million looks. 4,000 of either step take another 12 million, and 20 million is the most.
+        let checks: Vec<str> = ["check (x > $i)" for i in 0..3_000u64]
+        let table = "create table A (x int, ${std.text.join(checks, ", ")})"
+        for (step, few) in [("; alter table A rename to B; alter table B rename to A", 20u64), ("; create table C (x int); drop table C; create table C (x int); drop table C", 20)] {
+            let said = code_for("$table${step.repeat(few)}")?
+            if said != "fine" { dbg("$few of $step: $said") }
+            assert said == "fine"
+            let many = code_for("$table${step.repeat(2_000)}")?
+            if !many.starts_with("work_limit") { dbg("Many of $step: $many") }
+            assert many.starts_with("work_limit")
         }
     }
 }

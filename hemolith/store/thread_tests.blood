@@ -616,6 +616,39 @@ test "threads: a tidy-up writes nothing more once somebody else's flush has fail
     }
 }
 
+/// A save is making the data file longer when somebody else's flush fails. Whether or not the disk then has room for it, that save
+/// doesn't go in the log.
+test "threads: a save that's making room writes nothing more once somebody else's flush has failed" {
+    for fits in [true, false] {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            let options = Options { log_limit: 1 << 40, step: 262_144, burst: 8_388_608, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, long_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let logged = hand_in_long(s, 1, 10)?
+            Drive.set_faults(Faults { hold_write: 1 })
+            let (failed, saved) = (false, false)
+            scope {
+                let other = fork { saves_one(db, "another", "x".repeat(150_000)) }
+                Drive.wait_for_hold()
+                // The log's flush, and then the data file's, to tell the root about the log.
+                Drive.set_faults(Faults { flush: 2, shows_lost: true })
+                failed = (try s.wait_for(logged)) == .Err(Error.Stopped)
+                Drive.set_faults(if fits { Faults {} } else { Faults { write: 1, says_full: true } })
+                Drive.let_go()
+                saved = std.tasks.Task.join_ok(move other)
+            }
+            let c = Drive.counts()
+            if c.writes != 1 || c.flushes != 0 { let _ = dbg("fits $fits: ${c.writes} writes and ${c.flushes} flushes") }
+            assert failed && !saved
+            // The one that was held.
+            assert c.writes == 1 && c.flushes == 0
+        }
+    }
+}
+
 /// A new page goes in memory, and then on the list of pages to write. In between, somebody else goes through that list. If an older page
 /// with the same number were still on it, they couldn't find that one, and the database would stop. `reuse_tests.blood` has a model of it.
 test "threads: a page's number can be used again while somebody writes out" {

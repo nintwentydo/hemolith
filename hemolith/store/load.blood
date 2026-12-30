@@ -24,7 +24,8 @@ pub fn Write.start_load(mut w: Write, s: Session, fill: u64) -> Load {
 
 /// Adds an entry. Its key has to come after the last one's.
 ///
-/// A key or value that's refused changes nothing, and the load can carry on. After any other error, all that's left is `give_up`.
+/// A key or value that's refused changes nothing, and the load can carry on. If it came out of order, the file may have grown. After any
+/// other error, all that's left is `give_up`.
 pub fn Load.add(mut l: Load, s: Session, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
     if l.store != s.store.id { fail Error.OtherDatabase }
     // The loader refuses a key or value that's too long, and that mustn't change anything.

@@ -66,6 +66,25 @@ test "whichever call to the storage fails, the request fails with that error and
     }
 }
 
+test "a walk is refused if the highest row number can't be read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with(ROADS)?
+        defer MemoryStore.release(move store)
+        assert say(store, "insert into Road set a = one(Spot where n = 0), b = one(Spot where n = 1), far = 1, words = ''", Params.new(), anything) == "changed 1 "
+        for text in ["select hops from paths(Road, 2)", "select hops from reachable(Road)", "select hops from shortest(Road) where start.n = 0"] {
+            reset_watch(watch)
+            fail_read(watch, .Highest, 1, ReadError { code: "torn", at: 4 })
+            assert refused_code(try send_watched(store, watch, text, PLENTY, anything)) == "torn"
+            // It asks once for each walk.
+            assert calls_of(watch, .Highest) == 1
+            assert (try send_watched(store, watch, text, PLENTY, anything)).is_ok()
+            assert calls_of(watch, .Highest) == 2
+        }
+    }
+}
+
 test "nobody hears a refusal until what it was based on is saved" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with(FAILING_SETUP)?

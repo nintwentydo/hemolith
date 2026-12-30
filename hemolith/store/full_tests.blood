@@ -523,6 +523,36 @@ test "full: two loads in one write don't count on the same room" {
     }
 }
 
+/// A long value can take more than a hundred pages at once. So the load makes sure of all of them before it takes the first.
+test "full: a load makes sure of the room for a long value first" {
+    let (fitted, refused) = (0u64, 0u64)
+    let value = Vec.filled<u8>(hemolith.pages.MAX_VALUE, 1)
+    for spare in 0u64..24 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let options = Options { step: hemolith.pages.PAGE, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "a", "b")?
+            let w = s.begin()?
+            let l = w.start_load(s, 100)
+            Drive.set_faults(Faults { room: used() + (40 + spare * 10) * hemolith.pages.PAGE })
+            let added = try l.add(s, [1], value.view_of())
+            let short = s.store.with_desk { mut d => d.space.pages() - d.space.free() + d.promised + map_pages(d.space.pages()) > d.room }
+            l.give_up(s)
+            w.give_up(s, ()).wait(s)?
+            match added { .Ok(_) => fitted += 1, .Err(e) => { refused += 1; if e != Error.DiskFull { let _ = dbg("$spare: $e") }; assert e == Error.DiskFull } }
+            assert !short && !s.store.is_stopped()
+            Drive.set_faults(Faults {})
+            save(s, 1, "after", "it")?
+            is_healthy(s)?
+        }
+    }
+    assert fitted > 0 && refused > 0
+}
+
 test "full: making a database says so if there's no room for it" {
     provide { std.sys.MemFs } {
         let needs: u64 = 0
@@ -541,6 +571,18 @@ test "full: making a database says so if there's no room for it" {
             }
         }
         assert needs > 100_000
+        // The disk can also fill up at any one write, if somebody else is using it.
+        let write: u64 = 0
+        made = false
+        while !made {
+            write += 1
+            provide { DriveState, DiskFs } {
+                Drive.set_faults(Faults { write, says_full: true })
+                let r = try create("/db", small())
+                if r is .Err(e) { if e != Error.DiskFull { let _ = dbg("at write $write: $e") }; assert e == Error.DiskFull } else { made = true }
+            }
+        }
+        assert write > 4
     }
 }
 

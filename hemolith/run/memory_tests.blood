@@ -179,7 +179,7 @@ test "an ID is used for good once its request finishes, and not if it was undone
             begin_now()?
             let new = Changes.insert(t, .Some(uid(1)), row)?
             let cleared: Vec<RowAt> = []
-            Changes.delete(t, [new.number], 10, Cutoff {}, mut cleared)?
+            assert Changes.delete(t, [new.number], 10, Cutoff {}, mut cleared)? == 1
             Changes.finish(.None, Cutoff {})?
             assert Rows.number_of(t, uid(1))? == .None
             begin_now()?
@@ -208,7 +208,7 @@ test "finish refuses for a clash, then a delete, then a missing row" {
                 let _ = Changes.insert(b, .None, row_of(s, "B", [("a", ref_to(a, 99))])?)?
                 if problems > 1 {
                     let cleared: Vec<RowAt> = []
-                    Changes.delete(a, [1], 10, Cutoff {}, mut cleared)?
+                    assert Changes.delete(a, [1], 10, Cutoff {}, mut cleared)? == 1
                     // A row pointed at it after it went, and that's still in the way.
                     Changes.update(b, 1, row_of(s, "B", [("a", ref_to(a, 1))])?)?
                 }
@@ -247,11 +247,11 @@ test "a cascade can go round, and each cleared row comes once" {
             // Four go and one is cleared, so 5 is enough and 4 isn't.
             let cleared: Vec<RowAt> = []
             begin_now()?
-            assert (try Changes.delete(n, [1], 4, Cutoff {}, mut cleared)) == Result<(), ChangeError>.Err(.TooManyRows)
+            assert (try Changes.delete(n, [1], 4, Cutoff {}, mut cleared)) == Result<u64, ChangeError>.Err(.TooManyRows)
             assert cleared.is_empty()
             Changes.undo()
             begin_now()?
-            Changes.delete(n, [1, 1], 5, Cutoff {}, mut cleared)?
+            assert Changes.delete(n, [1, 1], 5, Cutoff {}, mut cleared)? == 4
             assert cleared == [RowAt { table: n, number: 4 }]
             Changes.finish(.None, Cutoff {})?
             let batch = RowBatch.new()
@@ -495,7 +495,7 @@ test "nothing a caller passes in makes it trap" {
                 assert (try Rows.number_of(t, uid(1))).is_err()
                 assert (try Rows.links(link, RowAt { table: t, number: 1 }, .None, mut numbers)).is_err()
                 assert (try Rows.targets(link, t, .None, mut numbers)).is_err()
-                assert Rows.highest(t) is .None
+                assert Rows.highest(t)? is .None
             }
             for i in [0u32, 99, u32.MAX, person] {
                 assert (try Rows.range(i, everything(), false, mut place, mut numbers)).is_err()
@@ -505,7 +505,7 @@ test "nothing a caller passes in makes it trap" {
             assert (try Rows.links(index, RowAt { table: person, number: 1 }, .None, mut numbers)) == Result<bool, ReadError>.Err(ReadError { code: "not_a_reference", at: index.to_u64() })
             // The number of a row there never was, or of one that's gone, is skipped.
             begin_now()?
-            Changes.delete(person, [0, 5, u64.MAX, 1, 1], 1, Cutoff {}, mut cleared)?
+            assert Changes.delete(person, [0, 5, u64.MAX, 1, 1], 1, Cutoff {}, mut cleared)? == 1
             Changes.undo()
             for t in [0u32, 99, index] { for way in 0..3u64 {
                 begin_now()?
@@ -532,7 +532,7 @@ test "nothing a caller passes in makes it trap" {
                 assert (try Changes.restructure(s, [hemolith.schema.Step { change: 0, table: person, work: work.clone() }], Cutoff {})) is .Err(.Failed(_))
                 Changes.undo()
             }
-            assert Rows.highest(person) == .Some(1)
+            assert Rows.highest(person)? == .Some(1)
         }
     }
 }
@@ -614,7 +614,7 @@ test "every long call gives up when it's told to, and nothing's left of it" {
                     Changes.begin(known.id, Cutoff {})?
                     let cleared: Vec<RowAt> = []
                     let said = if call == 1 {
-                        try Changes.delete(a, [1], 100, cutoff, mut cleared)
+                        (try Changes.delete(a, [1], 100, cutoff, mut cleared)).map { move _ => () }
                     } else if call == 2 {
                         try Changes.restructure(applied.schema, applied.steps, cutoff)
                     } else {

@@ -116,6 +116,8 @@ priv fn busy() -> hemolith.run.ReadError { hemolith.run.ReadError { code: "busy"
 @inline
 priv fn check_reading(is_ours: bool, d: Desk) fails { hemolith.run.ReadError } {
     if !is_ours { fail busy() }
+    // A change that failed can have got partway.
+    if d.phase is .Failed { fail fault("must_undo", 0) }
     // It sees everything through its own write.
     if d.trees.is_writing() { return }
     check_undone(d)?
@@ -148,7 +150,8 @@ fn check_open(d: Desk) fails { hemolith.run.ChangeError } {
 /// - In the middle of a request, the other end of a link is 0 if there's no row there. That's never a row.
 /// - A request that's been told to give up does so within about a thousand entries, one row, or 50 ms of waiting for its turn. Dropping
 ///   one tree can't be stopped partway, and neither can waiting for the disk.
-/// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`.
+/// - Calls in the wrong order are refused with `not_begun`, `already_begun` or `must_undo`. After a change that failed, that goes for
+///   reads as well, because they could see half of it.
 /// - A session has one request at a time. A second layer over the same one is refused with `busy`.
 pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let here: Here = stand_at(m)
@@ -233,13 +236,13 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn highest(table: u32) -> Option<u64> {
+    fn highest(table: u32) -> Option<u64> fails { hemolith.run.ReadError } {
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
         let done = try { check_reading(is_ours, d[0])?; read_highest(here, pick(own, here.s.plan), mut d[0], table)? }
         d[0].plan = own
         here.give_desk(move d)
-        match done { .Ok(last) => last, .Err(_) => .None }
+        done?
     }
 
     fn begin(structure: hemolith.run.StructureId, cutoff: hemolith.run.Cutoff) fails { hemolith.run.ChangeError } {
@@ -280,7 +283,7 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) fails { hemolith.run.ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) -> u64 fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)

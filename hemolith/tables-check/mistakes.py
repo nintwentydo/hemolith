@@ -152,7 +152,7 @@ MISTAKES = [
     ("a save that worked is called cut short", ROWS, (FINISH, "    hand_over(m, mut d, now, r, room)?\n", "    hand_over(m, mut d, now, r, room)?\n    cutoff.check()?\n")),
     ("a delete that's told to give up carries on, and says that it worked", ROWS,
      (LAYER, "start_change(mut d[0])?; delete_rows(here, pick(own, here.s.plan), mut d[0], table, numbers, most, cutoff, mut cleared)? }\n",
-      "start_change(mut d[0])?; let cut = try delete_rows(here, pick(own, here.s.plan), mut d[0], table, numbers, most, cutoff, mut cleared); if !(cut is .Err(.Stopped | .OutOfTime)) { cut? } }\n")),
+      "start_change(mut d[0])?; let cut = try delete_rows(here, pick(own, here.s.plan), mut d[0], table, numbers, most, cutoff, mut cleared); if cut is .Err(.Stopped | .OutOfTime) { 0 } else { cut? } }\n")),
     ("a begin that gives up leaves its request open", ROWS,
      (LAYER, "        d.unsure.push_linear(w.give_up(m.s.inner, ()))\n        fail why\n    }\n    match", "        d.trees.write.push_linear(w)\n        d.phase = .Open\n        fail why\n    }\n    match")),
 

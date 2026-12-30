@@ -125,10 +125,35 @@ priv enum Told { Saved, NotSaved, Maybe }
 
 priv fn told<T>(r: Result<T, hemolith.run.ChangeError>) -> Told { match r { .Ok(_) => .Saved, .Err(.MaybeSaved(_)) => .Maybe, .Err(_) => .NotSaved } }
 
-/// Which file the flush that failed was for. `at` is its number, from 1.
-priv fn what_failed(at: u64) -> Option<Step> needs { Shaker } {
-    let flushes = [x for x in Shaker.steps() if x != .NewPart]
-    if at <= flushes.len() { .Some(flushes[at - 1]) } else { .None }
+/// Why the store saves its root again after a save that's safe already.
+@derive(Copy, Eq, Show)
+priv enum Again { Opened, TidiedUp, NewPart }
+
+/// If the flush that failed was for a root like that, this says why there was one. `at` is that flush's number, from 1, and `why` is what
+/// the root already had to say when the plan was made.
+///
+/// Only the data flush straight after the save's own flush counts. Any other is a tidy-up's, and an app never hears about those.
+priv fn saved_again(at: u64, why: Again) -> Option<Again> needs { Shaker } {
+    let next: Option<Again> = .Some(why)
+    // What a data flush would be for if it came now.
+    let now: Option<Again> = .None
+    let (flushes, in_a_row): (u64, u64) = (0, 0)
+    for step in Shaker.steps() {
+        if step == .NewPart { if next.is_none() { next = .Some(.NewPart) }; continue }
+        flushes += 1
+        if flushes == at { return if step == .FlushData { now } else { .None } }
+        match step {
+            .FlushLog => { now = next; next = .None; in_a_row = 0 },
+            .FlushData => {
+                // A tidy-up flushes the data file twice, and nothing else does.
+                in_a_row = if now.is_some() { 0 } else { in_a_row + 1 }
+                now = .None
+                if in_a_row == 2 { next = .Some(.TidiedUp) }
+            },
+            .FlushGrown | .NewPart => {},
+        }
+    }
+    .None
 }
 
 /// Requests that a small log can't all hold, so it has to be tidied on the way.
@@ -136,9 +161,9 @@ priv const REQUESTS: u64 = 14
 
 /// Runs them all in one layer. Each keeps a reply. Every fourth one is refused, and keeps nothing else.
 ///
-/// Before that, each one tries to save something big while the disk is full. That leaves its wait to the save that comes next, and the
-/// tidy-up after that save can fail.
-priv fn run_them(schema: hemolith.schema.Schema) -> Vec<Told> needs { hemolith.run.Rows, hemolith.run.Changes, Shaker } fails { hemolith.run.ChangeError } {
+/// If `fills`, each one first tries to save something big while the disk is full. That leaves its wait to the save that comes next. It
+/// also tidies up, so then every save is the first after a tidy-up.
+priv fn run_them(schema: hemolith.schema.Schema, fills: bool) -> Vec<Told> needs { hemolith.run.Rows, hemolith.run.Changes, Shaker } fails { hemolith.run.ChangeError } {
     let all: Vec<Told> = []
     for n in 1..=REQUESTS {
         let reply = hemolith.run.SavedReply { write: write_key(0, n, 1), reply: [7] }
@@ -148,13 +173,16 @@ priv fn run_them(schema: hemolith.schema.Schema) -> Vec<Told> needs { hemolith.r
             all.push(.NotSaved)
             continue
         }
-        let _ = put_row(schema, "T", n, [("body", .Text("x".repeat(400_000)))])?
-        Shaker.fill(true)
-        let big = try hemolith.run.Changes.finish(.Some(reply.clone()), hemolith.run.Cutoff {})
-        Shaker.fill(false)
-        // Nobody calls `undo` after `MaybeSaved`.
-        if big is .Err(.MaybeSaved(_)) { all.push(.Maybe); continue }
-        assert big is .Err(.Failed(e)) && e.code == "disk_full"
+        if fills {
+            let _ = put_row(schema, "T", n, [("body", .Text("x".repeat(400_000)))])?
+            Shaker.fill(true)
+            let big = try hemolith.run.Changes.finish(.Some(reply.clone()), hemolith.run.Cutoff {})
+            Shaker.fill(false)
+            // Nobody calls `undo` after `MaybeSaved`.
+            if big is .Err(.MaybeSaved(_)) { all.push(.Maybe); continue }
+            assert big is .Err(.Failed(e)) && e.code == "disk_full"
+        }
+        // A refusal has nothing to save either.
         hemolith.run.Changes.undo()
         if n % 4 == 0 { all.push(told(try hemolith.run.Changes.keep_refusal(reply))); continue }
         if (try begin_now()).is_err() { all.push(.NotSaved); continue }
@@ -171,7 +199,9 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
     let trouble: u64 = 0
     let maybe: u64 = 0
     let saved: u64 = 0
-    for (keeps, grows) in [(false, false), (false, true), (true, true)] {
+    // How often the disk failed while the root was being saved again, for each reason.
+    let (opened, tidied_up, new_part): (u64, u64, u64) = (0, 0, 0)
+    for (keeps, grows, fills) in [(false, false, true), (false, true, true), (true, true, true), (false, false, false), (false, true, false)] {
         let options = small()
         if !grows { options.store.log.first_size = 2_097_152 }
         let at: u64 = 1
@@ -181,17 +211,27 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                 let all: Vec<Told> = []
                 {
                     create("/db", options)?
+                    let table = new_table("T", [text_field("body")], [], .None)
+                    if !fills {
+                        let db = open("/db", options)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        restructure_now(mut s, [table.clone()])?
+                    }
                     let db = open("/db", options)?
                     defer db.close()
                     let s = db.open_session()?
                     defer s.close()
-                    restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
+                    if fills { restructure_now(mut s, [table])? }
                     let m = s.start()?
                     defer m.close()
                     Shaker.plan(at, keeps)
-                    all = provide { Tables.Stored(m) } { run_them(m.schema())? }
+                    all = provide { Tables.Stored(m) } { run_them(m.schema(), fills)? }
                     ran_out = Shaker.flushes() < at
                 }
+                // A structure change ends with a tidy-up.
+                let again = saved_again(at, if fills { .TidiedUp } else { .Opened })
                 Shaker.plan(0, false)
                 if !ran_out { trouble += 1 }
                 let db = open("/db", options)?
@@ -216,10 +256,15 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
                                 // This disk forgets everything that the failed flush was for. So if the write is there, it was safe
                                 // before that, and the answer should have been yes.
                                 //
-                                // There's one exception. When the log's file has grown, the store saves its new length in the data
-                                // file once the write is safe, and says that it stopped if that fails. "Nobody knows" is always
-                                // allowed, so that's fine. A log that never grows never gets there.
-                                assert keeps || !has_reply || grows && what_failed(at) == .Some(.FlushData)
+                                // There's one exception. The store has to save its root again after the first save since opening or
+                                // since a tidy-up, and after the first in a part that the log's file has grown by. That's how opening
+                                // can tell that the log has been wiped or has lost its end, and the store's README has the rule. By then
+                                // the write is safe. But if that flush fails, the store stops, and the app hears that nobody knows. That's
+                                // always a true answer.
+                                assert keeps || !has_reply || again.is_some()
+                                if !keeps && has_reply {
+                                    match again { .Some(.Opened) => { opened += 1 }, .Some(.TidiedUp) => { tidied_up += 1 }, .Some(.NewPart) => { new_part += 1 }, .None => {} }
+                                }
                             },
                         }
                     }
@@ -230,6 +275,7 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
         }
     }
     assert trouble > 20 && maybe > 10 && saved > 100
+    assert opened > 0 && tidied_up > 0 && new_part > 0
 }
 
 /// How the tidy-up in the middle of twenty saves comes about, and whether the log's files have to grow on the way.
@@ -446,6 +492,58 @@ test "saving: a structure change that didn't fit on the disk leaves the old stru
             // The numbers of the rows that didn't fit are never used again.
             assert rows_text(m.schema(), "T")? == ["400 body=fits"]
             assert rows_text(m.schema(), "V")? == ["1 t=500"]
+        }
+    }
+}
+
+test "saving: rows can be deleted from a disk that's full, and then there's room again" {
+    provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for size in [3000u64, 40_000] {
+            let folder = "/db$size"
+            create(folder, small())?
+            let db = open(folder, small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
+            let body: [(str, hemolith.value.Value)] = [("body", .Text("x".repeat(size)))]
+            {
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    let there: Vec<u64> = []
+                    let is_full = false
+                    while !is_full && there.len() < 200 {
+                        if there.len() == 10 { Shaker.fill(true) }
+                        begin_now()?
+                        let number = put_row(m.schema(), "T", there.len(), body)?
+                        match (try save_it()) {
+                            .Ok(_) => { there.push(number) },
+                            .Err(e) => {
+                                assert e is .Failed(why) && why.code == "disk_full"
+                                hemolith.run.Changes.undo()
+                                is_full = true
+                            },
+                        }
+                    }
+                    assert is_full && there.len() >= 10
+                    for number in there {
+                        begin_now()?
+                        let _ = remove(m.schema(), "T", [number], 1)?
+                        save_it()?
+                    }
+                }
+            }
+            s.tidy()?
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "T", 999, body)?
+                save_it()?
+            }
+            Shaker.fill(false)
+            check_database(db)?
         }
     }
 }

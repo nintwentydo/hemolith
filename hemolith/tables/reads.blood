@@ -121,7 +121,9 @@ fn read_number(m: Here, plan: Plan, mut d: Desk, table: u32, id: std.Uuid) -> Op
 fn read_highest(m: Here, plan: Plan, mut d: Desk, table: u32) -> Option<u64> needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let t = need_table(plan, table)?
     let last: Option<u64> = .None
-    d.trees.walk(m, rows_tree(table), rows_spot(t), [], .None, .Backwards, 1) { key, _value => last = number_in(key); false }?
+    let is_bad = false
+    d.trees.walk(m, rows_tree(table), rows_spot(t), [], .None, .Backwards, 1) { key, _value => last = number_in(key); is_bad = last.is_none(); false }?
+    if is_bad { fail damaged_row(0) }
     last
 }
 
