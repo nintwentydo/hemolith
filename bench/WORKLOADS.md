@@ -31,6 +31,8 @@ milliseconds since 1970 in UTC.
 - **No route:** 1 person in 100 has no friends, and a few small groups know only each other.
 - **Buyers and authors:** some buy or post far more than others. Products and likes are spread evenly.
 - **Order notes** are 200 to 600 characters, so orders on the large data don't fit in 3 GB of memory.
+- **Which large workloads need the disk?** We can't list them properly until they're timed. In a short trial with SQLite, `order_by_id` and
+  `customer_orders` read just under 1 KB from the disk for each request, and `friend_feed` read nothing. Its 2,000 questions only touch a few pages.
 - **Times** almost never tie where it matters. No answer on small has a tie in it, and two on large do, so those sizes can't show whether a database
   follows the tie rules below. The tiny data can: many of its orders and posts share a time, times don't rise with IDs, and a quarter of its
   `filtered_route` questions need a friendship made exactly on the date. Tiny is only for checking, and is never timed.

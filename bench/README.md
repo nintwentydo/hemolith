@@ -26,7 +26,12 @@ each size it makes the data, loads it, checks every answer, counts flushes and t
 Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
 skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings
 or the preset, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
-`all` and `time` print an estimate before they start, and `steps.json` in the results says how long each step really took. `--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run.
+`--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run. Don't time writes in two runs at once. One would be
+flushing to the disk while the other was being timed.
+
+**How long it takes:** about 9.5 hours for `final` on both sizes, or 4 hours for small alone. For `first` it's about 6 hours, or 2 for small alone.
+Those are worked out from how long each step took on the machine in the results, which was busy. Two parts are guesses, because we haven't done
+them yet: timing the large data, and a whole `final` run. `all` prints its own estimate when it starts, and `steps.json` in the results keeps the real times.
 
 Run the tests, which need no database:
 
@@ -99,7 +104,7 @@ mean nothing.
 Not compared yet:
 
 - Neo4j's memory split. It gets 1,000 MB for Java's heap and 1,300 MB for its page cache, which leaves room under the cap for what Java needs besides.
-- Postgres at `serializable`, which is closer to what Hemolith will do. The results have one run, for `place_order` on the small data.
+- Postgres at `serializable`, which is closer to what Hemolith will do. `--opt isolation=serializable` runs it.
 
 ## How we know the answers are right
 
@@ -134,5 +139,8 @@ in the other two sizes to test anything, so `all` checks tiny first, and the ora
 
 ## Add a database
 
-Write one file in [driver](driver/), such as `hemolith.go`. It describes the container, and implements the `DB` and `Client` interfaces in
+Write one file in [driver](driver/). It describes the container, and implements the `DB` and `Client` interfaces in
 [adapter.go](driver/adapter.go). Nothing else changes. [httpstub.go](driver/httpstub.go) is the smallest example with a server.
+
+[hemolith.go](driver/hemolith.go) is a placeholder for Hemolith, and its comment says what to fill in. Every method returns "not built yet", and it
+isn't registered, so `all` leaves it out.
