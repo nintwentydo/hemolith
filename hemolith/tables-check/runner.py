@@ -118,7 +118,7 @@ class Runner:
     def on_begin(self, key=None, print=0, at=0, id=None):
         found = self.tell("Start")["structure"]
         self.check_structure(found)
-        self.tell("Begin", structure=None)
+        self.tell("Begin", structure=None, opened=None)
         self.request = {"key": None, "steps": [], "changes": Counter(), "restructured": False}
         if key is not None:
             id = self.keys.setdefault(key, id or make_id(self.clock + at, f"{self.seed} {key}"))
@@ -148,6 +148,8 @@ class Runner:
         time, expiry = id_ms(id), self.layer["expiry"]
         if uuid.UUID(id).version != 7:
             return {"bad_write_id"}
+        if expiry == "saved":
+            return self.right_by_save_time(id, print)
         right = set()
         if id in self.replies:
             right.add("same" if self.replies[id][0] == print else "different")
@@ -162,6 +164,15 @@ class Runner:
         if expiry and time > self.clock + DAY:
             right = right - {"new"} | {"bad_write_id"}
         return right
+
+    def right_by_save_time(self, id, print):
+        """The same, for a layer that goes by when it saved each record, and not by the time in the ID."""
+        if id_ms(id) > self.clock + DAY:
+            return {"bad_write_id"}
+        gone = {old for old, (_, _, _, kept) in self.replies.items() if kept < self.latest - DAY}
+        if id in self.replies:
+            return {"same" if self.replies[id][0] == print else "different"} | ({"expired"} if id in gone else set())
+        return {"new"} | ({"expired"} if any(id <= old for old in gone) else set())
 
     def on_insert(self, row, table, values, own=False, at=0, id_of=None):
         t = self.truth.shape.table(table)
@@ -326,7 +337,7 @@ class Runner:
             raise Wrong(f"the request finished, and it should have been refused with {short(right)}")
         self.note_finish()
         if key:
-            self.replies[key["id"]] = key["print"], reply, self.counts["opened again"]
+            self.replies[key["id"]] = key["print"], reply, self.counts["opened again"], self.clock
         self.ask_second(None)
         restructured = self.request["restructured"]
         self.truth.commit()
@@ -387,7 +398,8 @@ class Runner:
             raise Wrong(f"keeping a refusal failed with {found['why']}")
         if found["word"] != "new":
             raise Wrong(f"keeping a refusal said {found['word']}, and nobody else had used the ID")
-        self.replies[key["id"]] = key["print"], reply, self.counts["opened again"]
+        self.replies[key["id"]] = key["print"], reply, self.counts["opened again"], self.clock
+        self.last_kept = self.last_made     # A refusal can name any ID that was made so far.
         self.counts["refusals kept"] += 1
 
     def on_reopen(self):
@@ -402,8 +414,8 @@ class Runner:
                             for t in self.truth.shape.tables}
         self.tell("Open", folder=self.folder, make=False, log_limit=None)
         self.counts["opened again"] += 1
-        if not self.layer.get("remembers_undone_ids"):
-            self.last_made = self.last_kept
+        # A request that was undone and kept no refusal left nothing with its IDs in it, so they don't count any more.
+        self.last_made = self.last_kept
         self.look_around(False)
 
     gone_before = {}

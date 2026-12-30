@@ -35,8 +35,8 @@ from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": False, "key_limit": False, "reads_after_undo": True, "files": False},
-    "stored": {"tags": True, "expiry": True, "key_limit": True, "reads_after_undo": True, "files": True},
+    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False},
+    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True},
 }
 
 

@@ -103,7 +103,7 @@ priv fn make_kind(k: Kind) -> hemolith.schema.NewType fails { BadLine } {
     }
 }
 
-priv fn say_structure(number: u64, s: hemolith.schema.Schema) -> StructureSays {
+priv fn say_structure(id: hemolith.run.StructureId, s: hemolith.schema.Schema) -> StructureSays {
     let tables = [
         TableSays {
             number: t.number,
@@ -114,5 +114,5 @@ priv fn say_structure(number: u64, s: hemolith.schema.Schema) -> StructureSays {
         }
         for t in s.tables()
     ]
-    StructureSays { number, tables }
+    StructureSays { opened: id.opened.text(), number: id.number, tables }
 }
