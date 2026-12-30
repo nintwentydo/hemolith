@@ -15,7 +15,7 @@ from pathlib import Path
 
 from conformance import run
 from conformance.compare import key
-from conformance.reader import Codes, Step
+from conformance.reader import Codes, Reader, Step
 from conformance.run import Wrong, check_reply
 from conformance.targets import Program, Trouble
 from conformance.tests.liar import LIES, TRUE
@@ -53,6 +53,9 @@ class Honest(unittest.TestCase):
                 copy.parent.mkdir(exist_ok=True)
                 copy.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
             self.assertEqual(runner(folder=folder), runner())
+            theirs, ours = ([step.sql for q in Reader(f).read_all()[0] for step in q.steps] for f in (folder, SAMPLE))
+            self.assertTrue(any(ours))
+            self.assertEqual(theirs, ours)
             for lie, question in [("backwards", "Parcels in number order"), ("wrong-blockers", "Scans block a delete")]:
                 code, out = liar(lie, "--only", question, folder=folder)
                 self.assertEqual(code, 1, out)
