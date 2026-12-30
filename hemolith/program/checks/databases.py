@@ -307,7 +307,15 @@ def removed_while_used(program):
         admin.manage("remove_database", database="shop")
         took = time.monotonic() - started
         check(refusal(admin.ask, "select number from Order", database="shop") == "unknown_database", "a removed database still answers")
-        t.join(60)
+        # A deleted file can still be read by whoever has it open, so the query's answer wouldn't show that its files went too early.
+        looks = 0
+        while t.is_alive():
+            files = list((server.data / "databases").iterdir())
+            if t.is_alive():
+                looks += 1
+                check(files, "its files went while the query was using them")
+        print(f"  looked at its files {looks} times while the query was running")
+        check(looks > 0, "the query was over before anyone looked at the files")
         print(f"  was it running: {was_running}. Removing took {took * 1000:.0f} ms, and the query said {got}")
         check(was_running, "the query was too quick for this to test anything")
         check(got == [right], f"the query that was running should have said {right}")
