@@ -14,7 +14,8 @@
 /// The product of two `f32`s is exact in `f64`. Even 16,000 of the largest or smallest ones can't
 /// overflow or vanish, so a sum is NaN or infinite only if one of the numbers was.
 ///
-/// Callers pass two slices of the same length.
+/// `ys` is a stored vector as it is. `xs` comes from [[widened]], so it's as long as `ys` or up to 15
+/// zeros longer.
 namespace hemolith.search
 
 priv const LANES: u64 = 16
@@ -96,10 +97,28 @@ priv fn Lanes.fold(x: Lanes) -> f64 {
         + (std.simd.f64x4.lane(v, 1) + std.simd.f64x4.lane(v, 3))
 }
 
-/// The last few numbers, with zeros after them. Adding zero never changes a lane.
-priv fn padded<T: Copy>(xs: [T], zero: T) -> [T; 16] {
-    let out = [zero; 16]
-    for i in 0..std.num.min(xs.len(), LANES) { out[i] = xs[i] }
+/// Fewer than 16 numbers, with zeros after them. Adding zero never changes a lane.
+///
+/// This stays in registers. Copying to a padded array first compiles to a call to `memcpy`, which
+/// costs more than all the arithmetic in a short vector.
+@inline
+priv fn Lanes.widen_tail(xs: [f32]) -> Lanes {
+    Lanes { a: widen_up_to4(xs, 0), b: widen_up_to4(xs, 4), c: widen_up_to4(xs, 8), d: widen_up_to4(xs, 12) }
+}
+
+@inline
+priv fn widen_up_to4(xs: [f32], at: u64) -> simd<f64, 4> {
+    if xs.len() >= at + 4 { return widen4(xs, at) }
+    std.simd.f64x4.from_array([or_zero(xs, at), or_zero(xs, at + 1), or_zero(xs, at + 2), 0.0])
+}
+
+@inline
+priv fn or_zero(xs: [f32], at: u64) -> f64 { if at < xs.len() { xs[at].to_f64() } else { 0.0 } }
+
+/// A vector to compare others with, with zeros added until its length is a multiple of 16.
+priv fn widened(numbers: [f32]) -> Vec<f64> {
+    let out = [x.to_f64() for x in numbers]
+    while out.len() % LANES != 0 { out.push(0.0) }
     out
 }
 
@@ -113,9 +132,7 @@ priv fn sum_products(xs: [f64], ys: [f32]) -> f64 {
         x = x[LANES..]
         y = y[LANES..]
     }
-    if x.len() > 0 {
-        sum = sum.add(Lanes.load(padded(x, 0.0f64)).mul(Lanes.widen(padded(y, 0.0f32))))
-    }
+    if y.len() > 0 { sum = sum.add(Lanes.load(x[0..LANES]).mul(Lanes.widen_tail(y))) }
     sum.fold()
 }
 
@@ -133,9 +150,9 @@ priv fn sum_products_and_squares(xs: [f64], ys: [f32]) -> (f64, f64) {
         x = x[LANES..]
         y = y[LANES..]
     }
-    if x.len() > 0 {
-        let wide = Lanes.widen(padded(y, 0.0f32))
-        products = products.add(Lanes.load(padded(x, 0.0f64)).mul(wide))
+    if y.len() > 0 {
+        let wide = Lanes.widen_tail(y)
+        products = products.add(Lanes.load(x[0..LANES]).mul(wide))
         squares = squares.add(wide.mul(wide))
     }
     (products.fold(), squares.fold())
@@ -152,8 +169,8 @@ priv fn sum_squared_gaps(xs: [f64], ys: [f32]) -> f64 {
         x = x[LANES..]
         y = y[LANES..]
     }
-    if x.len() > 0 {
-        let gap = Lanes.load(padded(x, 0.0f64)).sub(Lanes.widen(padded(y, 0.0f32)))
+    if y.len() > 0 {
+        let gap = Lanes.load(x[0..LANES]).sub(Lanes.widen_tail(y))
         sum = sum.add(gap.mul(gap))
     }
     sum.fold()

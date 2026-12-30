@@ -22,7 +22,9 @@ pub fn Measure.check(m: Measure, v: Vector) fails { Error } {
 /// A vector to search for, ready to compare.
 pub struct Query {
     priv measure: Measure
-    /// Widened once here, so each comparison widens only the stored vector.
+    /// How many numbers a stored vector has to have.
+    priv length: u64
+    /// Widened and padded once here, so each comparison only has to widen the stored vector.
     priv wide: Vec<f64>
     /// The sum of its squares.
     priv square: f64
@@ -30,17 +32,16 @@ pub struct Query {
 
 pub fn Query.new(v: Vector, measure: Measure) -> Query fails { Error } {
     measure.check(v)?
-    let wide = [x.to_f64() for x in v.numbers()]
+    let wide = widened(v.numbers())
     let square = sum_products(wide, v.numbers())
-    Query { measure, wide: move wide, square }
+    Query { measure, length: v.numbers().len(), wide: move wide, square }
 }
 
 /// The distance to a stored vector. Never NaN and never negative zero. A stored vector of the wrong
 /// length, or with a bad number in it, is an error.
 pub fn Query.distance(q: Query, stored: [f32]) -> f64 fails { Error } {
-    let declared = q.wide.len()
-    if stored.len() != declared {
-        fail Error { kind: .WrongLength { declared, found: stored.len() } }
+    if stored.len() != q.length {
+        fail Error { kind: .WrongLength { declared: q.length, found: stored.len() } }
     }
     // One NaN or infinity among the stored numbers makes these sums NaN or infinite, and nothing
     // else can. So one look at the sum checks every number.
@@ -126,7 +127,7 @@ pub fn scan<F: Filter>(q: Query, vectors: [f32], rows: [u64], limit: u64, filter
 
 /// The same answer as [[scan]], or the same error, using every core the caller's `Tasks` offers.
 pub fn scan_parallel<F: Filter + std.Shareable>(q: Query, vectors: [f32], rows: [u64], limit: u64, filter: F) -> Vec<Hit> needs { std.tasks.Tasks } fails { Error } {
-    let chunk = std.num.max(CHUNK_NUMBERS / q.wide.len(), 1)
+    let chunk = std.num.max(CHUNK_NUMBERS / q.length, 1)
     scan_chunks(q, vectors, rows, limit, chunk, std.num.max(std.tasks.Tasks.width(), 1), filter)?
 }
 
@@ -160,7 +161,7 @@ priv fn scan_part<F: Filter>(q: Query, vectors: [f32], rows: [u64], start: u64, 
 
 /// Rows `start` up to `end`. Call [[check_block]] first.
 priv fn scan_rows<F: Filter>(q: Query, vectors: [f32], rows: [u64], start: u64, end: u64, mut top: Top, filter: F) fails { Error } {
-    let length = q.wide.len()
+    let length = q.length
     for i in start..end {
         let row = rows[i]
         if filter.passes(row) { offer_row(q, mut top, row, vectors[i * length..(i + 1) * length])? }
@@ -169,7 +170,7 @@ priv fn scan_rows<F: Filter>(q: Query, vectors: [f32], rows: [u64], start: u64, 
 
 /// Divides instead of multiplying, so no length can overflow.
 priv fn check_block(q: Query, vectors: [f32], rows: [u64]) fails { Error } {
-    let length = q.wide.len()
+    let length = q.length
     let found = vectors.len()
     if found % length != 0 || found / length != rows.len() {
         fail Error { kind: .WrongBlock { length, rows: rows.len(), found } }

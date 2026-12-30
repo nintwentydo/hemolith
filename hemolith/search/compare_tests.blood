@@ -59,7 +59,7 @@ test "SIMD sums match the plain version bit for bit at every length" (seed: u64)
         for kind in EVERY_KIND {
             let xs = random_numbers(mut r, kind, length)
             let ys = random_numbers(mut r, kind, length)
-            let wide = [x.to_f64() for x in xs]
+            let wide = widened(xs)
             let products = ref_products(xs, ys)
             let squares = ref_products(ys, ys)
             let gaps = ref_squared_gaps(xs, ys)
@@ -84,7 +84,7 @@ test "one bad number anywhere makes every sum NaN or infinite" {
                 if at % 2 == 0 { xs[at] = 0.0 }
                 let ys = random_numbers(mut r, .Huge, length)
                 ys[at] = b
-                let wide = [x.to_f64() for x in xs]
+                let wide = widened(xs)
                 assert !sum_products(wide, ys).is_finite()
                 assert !sum_products_and_squares(wide, ys).1.is_finite()
                 assert !sum_squared_gaps(wide, ys).is_finite()
@@ -97,10 +97,10 @@ test "a small difference survives next to big numbers" {
     // In f32 the 1 is lost next to 2^30, and both sums come out as 0.
     let big: f32 = 32768.0
     let ones = [big, 1.0f32, big]
-    let query = [big.to_f64(), 1.0, 0.0 - big.to_f64()]
-    assert sum_products(query, ones) == 1.0
+    let query = [big, 1.0f32, 0.0 - big]
+    assert sum_products(widened(query), ones) == 1.0
     // All in lane 0, so the order of adding matters too.
-    let xs = [0.0f64; 33]
+    let xs = [0.0f32; 33]
     let ys = [0.0f32; 33]
     xs[0] = 32768.0
     ys[0] = 32768.0
@@ -108,5 +108,5 @@ test "a small difference survives next to big numbers" {
     ys[16] = 1.0
     xs[32] = -32768.0
     ys[32] = 32768.0
-    assert sum_products(xs, ys) == 1.0
+    assert sum_products(widened(xs), ys) == 1.0
 }
