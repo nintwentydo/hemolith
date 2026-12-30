@@ -15,6 +15,7 @@ import os
 import random
 import re
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -278,7 +279,7 @@ def refused_logins_run_nothing(server):
             raise Wrong(f"{name!r} got in with a wrong password")
         except Refused as e:
             answers.append((e.status, str(e.error)))
-        expect(answers == [(401, "{'code': 'bad_login', 'message': 'The user name or password is wrong.'}")], f"{name!r} got {answers}")
+        expect(answers == [(401, "{'code': 'bad_login', 'message': 'The user name or password is wrong.', 'settled': False, 'maybe_done': False}")], f"{name!r} got {answers}")
         bad.close()
     status, body = c.send(b'{"database":"shop","query":"runs"}', Authorization="Basic")
     expect(status == 401, f"no login got {status}")
@@ -335,73 +336,163 @@ def failures(server):
         c.ask("fail after 2")
         raise Wrong("a failed query gave an answer")
     except Refused as e:
-        want = {"code": "made_to_fail", "message": "This query always fails.", "position": {"start": 0, "end": 4, "line": 1, "column": 1}, "details": {"correction": "rows"}}
+        want = {"code": "made_to_fail", "message": "This query always fails.", "settled": False, "maybe_done": False, "position": {"start": 0, "end": 4, "line": 1, "column": 1}, "details": {"correction": "rows"}}
         expect(e.status == 400 and e.error == want, f"got {e.status} {e.error}")
     try:
         c.ask("fail after 50000")
         raise Wrong("an answer that failed part way looked whole")
     except Incomplete:
         pass
-    # Every status that a kind of error has.
-    for query, more, status, code in [("old", {}, 409, "write_id_too_old"), ("new", {}, 400, "write_id_too_new"), ("moved", {}, 503, "structure_changed"),
-                                      ("rows 5", {"row_limit": 4}, 422, "too_many_rows")]:
+    # Every status that a kind of error has, and whether nobody knows what happened.
+    for query, more, status, code, maybe_done in [("old", {}, 409, "write_id_too_old", True), ("new", {}, 400, "write_id_too_new", False),
+                                                  ("moved", {}, 503, "structure_changed", False), ("rows 5", {"row_limit": 4}, 422, "too_many_rows", False)]:
         try:
             c.ask(query, **more)
             raise Wrong(f"{query} worked")
         except Refused as e:
-            expect((e.status, e.code) == (status, code), f"{query} got {e.status} {e.code}")
-    http_answer = c.send(b'{"database":"shop","query":"moved"}')
-    expect(http_answer[0] == 503, "structure_changed isn't a 503")
-    c.http.request("POST", "/query", b'{"database":"shop","query":"moved"}', {"Authorization": c.login, "Content-Type": "application/json"})
-    answer = c.http.getresponse()
-    expect(answer.getheader("Retry-After") == "1", "structure_changed has no Retry-After")
-    answer.read()
+            expect((e.status, e.code, e.settled, e.maybe_done) == (status, code, False, maybe_done), f"{query} got {e}, with {e.settled} and {e.maybe_done}")
+    # Trying again soon only helps with some of them.
+    for query, want in [("moved", "1"), ("open 1 early", None), ("open 1 late", None), ("full", None), ("nonsense", None)]:
+        c.http.request("POST", "/query", json.dumps({"database": "shop", "query": query}), {"Authorization": c.login, "Content-Type": "application/json"})
+        answer = c.http.getresponse()
+        expect(answer.getheader("Retry-After") == want, f"{query} has Retry-After: {answer.getheader('Retry-After')}")
+        answer.read()
 
 
 def raw(client, query, write_id):
     return client.send(json.dumps({"database": "shop", "query": query, "write_id": write_id}))
 
 
+def outcome(answer):
+    """The status, the code, and the two marks of a refusal."""
+    error = json.loads(answer[1])["error"]
+    return answer[0], error["code"], error["settled"], error["maybe_done"]
+
+
 def writes_sent_again(server):
     c = server.client()
     first = v7()
-    before = c.value("total")
-    one = raw(c, "add 5", first)
-    expect(one[0] == 200 and json.loads(one[1])["rows"] == [[str(int(before) + 5)]], f"got {one}")
-    # The same bytes and status every time, on any connection, and it's only added once.
+    c.ask("empty")
+    one = raw(c, "fill 5 5", first)
+    expect(one[0] == 200 and json.loads(one[1])["rows"] == [["5"]], f"got {one}")
+    # The same bytes and status every time, on any connection, and it's only added once. By now it would be
+    # refused, because the total is full, so each time a refusal on its way finds that the write had worked.
     for _ in range(5):
-        expect(raw(server.client(), "add 5", first) == one, "a repeat got another reply")
-    expect(int(c.value("total")) == int(before) + 5, "a repeat happened twice")
-    # A refusal on its way finds that the write had worked, and gives way.
-    expect(raw(c, "refuse", first) == one, "a refusal hid an earlier success")
-    # A refusal is saved as one. It never comes back as a 200, whatever is asked.
+        expect(raw(server.client(), "fill 5 5", first) == one, "a repeat got another reply")
+    expect(c.value("total") == "5", "a repeat happened twice")
+    # A refusal is saved as one. It never comes back as a 200, even once the write would work.
     second = v7()
-    no = raw(c, "refuse", second)
-    expect(no[0] == 409 and json.loads(no[1])["error"]["code"] == "refused", f"got {no}")
-    for query in ("refuse", "add 5"):
-        expect(raw(server.client(), query, second) == no, "a saved refusal came back differently")
-    expect(int(c.value("total")) == int(before) + 5, "a refused write happened")
+    no = raw(c, "fill 5 5", second)
+    expect(outcome(no) == (409, "full", True, False), f"got {no}")
+    c.ask("empty")
+    expect(raw(server.client(), "fill 5 5", second) == no, "a saved refusal came back differently")
+    expect(c.value("total") == "0", "a refused write happened")
     # An answer that was finished but couldn't be saved is an error, and only an error.
     status, body = raw(c, "clash 5", v7())
-    expect(status == 409 and list(json.loads(body)) == ["error"] and b"complete" not in body, f"got {status} {body}")
-    expect(int(c.value("total")) == int(before) + 5, "a write that couldn't be saved happened")
+    expect(outcome((status, body)) == (409, "clash", False, False) and list(json.loads(body)) == ["error"] and b"complete" not in body, f"got {status} {body}")
+    expect(c.value("total") == "0", "a write that couldn't be saved happened")
     # Bigger than the first piece, which would have gone out already without an ID.
     big = v7()
     one = raw(c, "pad 1 900000", big)
-    expect(one[0] == 200 and len(json.loads(one[1])["rows"][0][0]) == 900_000 and raw(c, "add 1", big) == one, "a big reply didn't come back")
-    status, body = raw(c, "pad 1 1048576", v7())
-    expect(status == 422 and json.loads(body)["error"]["code"] == "reply_too_big", f"got {status} {body[:200]}")
-    expect(int(c.value("total")) == int(before) + 6, "a write with too long a reply happened")
+    expect(one[0] == 200 and len(json.loads(one[1])["rows"][0][0]) == 900_000 and raw(c, "pad 1 900000", big) == one, "a big reply didn't come back")
+    too_long = raw(c, "pad 1 1048576", v7())
+    expect(outcome(too_long) == (422, "reply_too_big", False, False), f"got {too_long[0]} {too_long[1][:200]}")
+    expect(c.value("total") == "1", "a write with too long a reply happened")
     status, body = c.send(json.dumps({"database": "shop", "query": "rows 100000", "write_id": v7()}))
     expect(status == 422 and json.loads(body)["error"]["code"] == "reply_too_big", f"got {status} {body[:200]}")
     # A read that fails after more than a first piece is still a plain error, because nothing had gone.
     status, body = c.send(json.dumps({"database": "shop", "query": "fail after 5000", "write_id": v7()}))
     expect(status == 400 and list(json.loads(body)) == ["error"], f"got {status} {body[:200]}")
     # Damage on the disk is an error, not a trap or a wrong answer.
-    raw(c, "damage", big)
-    status, body = raw(c, "add 1", big)
-    expect(status == 500 and json.loads(body)["error"]["code"] == "damaged_reply", f"got {status} {body[:200]}")
-    expect(int(c.value("total")) == int(before) + 6, "a damaged reply made the write happen again")
+    c.ask(f"damage {big}")
+    status, body = raw(c, "pad 1 900000", big)
+    expect(outcome((status, body)) == (500, "damaged_reply", False, True), f"got {status} {body[:200]}")
+    # The same ID with something else says nothing about the write that had it first.
+    reused = raw(c, "add 1", first)
+    expect(outcome(reused) == (409, "write_id_reused", False, False), f"got {reused}")
+    expect(c.value("total") == "1", "a damaged reply made the write happen again")
+
+
+def only_reading(server):
+    """A request that's sent as read_only never changes anything, and one that only reads can't tell."""
+    c = server.client()
+    c.ask("add 5")
+    before = c.value("total")
+    for start in ("", "select "):
+        for query in ("add 1", "fill 1 100", "pad 1 1", "refuse", "clash 1", "flush 1 1 works", "change 0", "open 1 late", "empty", "role r read:1", "user u r"):
+            for write_id in (None, v7()):
+                more = {"write_id": write_id} if write_id else {}
+                body = json.dumps({"database": "shop", "query": start + query, "read_only": True, **more})
+                answer = c.send(body)
+                saved = write_id is not None and query.split()[0] in ("add", "fill", "pad", "refuse", "clash")
+                expect(outcome(answer) == (400, "not_read_only", saved, False), f"{start}{query} got {answer}")
+                expect(c.send(body) == answer, f"{start}{query} got something else when it was sent again")
+        for query in ("who", "rows 3", "total", "lists"):
+            expect(c.ask(start + query, read_only=True) == c.ask(query), f"{start}{query} is different with read_only")
+    expect(c.value("total") == before, f"the total went from {before} to {c.value('total')}")
+
+
+def saving_slowly(server):
+    """Once a write has been handed over to be saved, it either worked or nobody knows. Nothing the server does
+    in the meantime can change that."""
+    c = server.client()
+    total = lambda: int(server.client().value("total"))
+    worked = lambda answer: answer[0] == 200 and json.loads(answer[1])["complete"] is True
+
+    # Its time runs out while it waits for the disk.
+    for ID in ({}, {"write_id": v7()}):
+        before = total()
+        ask = lambda query: c.send(json.dumps({"database": "shop", "query": query, "time_limit_ms": 200, **ID}))
+        answer = ask("flush 1 500 works")
+        expect(worked(answer) and total() == before + 1, f"a write that was saved late got {answer}")
+        if ID:
+            expect(ask("flush 1 500 works") == answer and total() == before + 1, "it came back differently")
+            ID["write_id"] = v7()
+        answer = ask("flush 1 500 fails")
+        expect(outcome(answer) == (500, "flush_failed", False, True) and total() == before + 2, f"a write that nobody knows about got {answer}")
+        if ID:
+            expect(worked(ask("flush 1 500 fails")) and total() == before + 2, "sending it again didn't settle it")
+    # Stopped for running out of time, and then it can't be undone. The first of those isn't the news.
+    answer = c.send(b'{"database":"shop","query":"undo 5000","time_limit_ms":100}')
+    expect(outcome(answer) == (500, "not_undone", False, True) and b"send stopped it" in answer[1], f"got {answer}")
+    # It fails before anything is saved, so it's not a 500.
+    before = total()
+    answer = c.send(b'{"database":"shop","query":"full"}')
+    expect(outcome(answer) == (507, "disk_full", False, False), f"got {answer}")
+    answer = c.send(b'{"database":"shop","query":"open 1 early"}')
+    expect(outcome(answer) == (503, "broken_answer", False, False) and total() == before, f"got {answer}")
+    answer = c.send(b'{"database":"shop","query":"open 1 late"}')
+    expect(outcome(answer) == (500, "saved_without_answer", False, True) and total() == before + 1, f"got {answer}")
+
+    # The client leaves while it waits.
+    before, write_id = total(), v7()
+    gone = server.client()
+    gone.http.request("POST", "/query", json.dumps({"database": "shop", "query": "flush 1 400 works", "write_id": write_id}), {"Authorization": gone.login, "Content-Type": "application/json"})
+    time.sleep(0.1)
+    gone.http.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    gone.close()
+    until = time.monotonic() + 5
+    while total() == before and time.monotonic() < until:
+        time.sleep(0.05)
+    again = raw(c, "flush 1 400 works", write_id)
+    expect(worked(again) and total() == before + 1, f"a write whose client left got {again}, and the total went from {before} to {total()}")
+
+    # The server is told to stop, and then to stop at once, while two of them wait.
+    got = {}
+    asking = [threading.Thread(target=lambda how=how: got.update({how: server.client().send(json.dumps({"database": "shop", "query": f"flush 1 1000 {how}"}))})) for how in ("works", "fails")]
+    for t in asking:
+        t.start()
+    until = time.monotonic() + 5
+    while server.held()["running"] < 2 and time.monotonic() < until:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    server.process.send_signal(signal.SIGTERM)
+    time.sleep(0.1)
+    code, _ = server.stop()
+    for t in asking:
+        t.join()
+    expect(worked(got["works"]), f"a write that was saved while the server stopped got {got['works']}")
+    expect(outcome(got["fails"]) == (500, "flush_failed", False, True) and code == 0, f"got {got['fails']}, exit {code}")
 
 
 def repeats_at_once(server):
@@ -429,17 +520,17 @@ CHECKS = [
     (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (text, ["ann"]), (times, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
-    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (bad_write_ids, ["ann"]),
+    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
 ]
 
 
-def run(program, check, users):
+def run(program, check, users, **settings):
     what = check.__name__.replace("_", " ")
     started = time.monotonic()
     try:
-        with Server(program, users) as server:
+        with Server(program, users, **settings) as server:
             check(server)
-            expect(server.alive(), "the server stopped")
+            expect(server.alive() or server.stopped, "the server stopped")
     except Exception as e:
         why = str(e) if isinstance(e, Wrong) else "".join(traceback.format_exception(e)[-3:])
         print(f"PROBLEM  {what}: {why[:1500]}")

@@ -1,0 +1,58 @@
+// One value as text, and keeping control characters away from a terminal.
+namespace hemolith.cli
+
+/// The text of one cell, or `.None` if it's missing. Everything but text and choices looks just as it does in
+/// the server's JSON, without the quotes.
+priv fn cell_text(kind: hemolith.wire.ColumnType, cell: hemolith.wire.Cell) -> Option<str> fails { hemolith.wire.Error } {
+    match cell {
+        .Value(.Missing) => return .None,
+        .Value(.Text(s)) => return .Some(s.clone()),
+        .Value(.Json(j)) => return .Some(j.text().to_owned()),
+        .Choice(name) => return .Some(name.clone()),
+        _ => (),
+    }
+    // The same code that writes the server's answers, so a number can't look different here.
+    let w = hemolith.wire.AnswerWriter.new()
+    w.columns([hemolith.wire.Column { name: "", kind: kind.clone() }])?
+    w.clear_ready()
+    w.begin_row()?
+    hemolith.client.write_cell(mut w, kind, cell)?
+    w.end_row()?
+    let row = std.text.from_utf8_lossy(w.ready())
+    // It's `[…]`, and what was text there has quotes around it. None of those need escapes.
+    let inner = row[1..row.len() - 1]
+    .Some(if inner.starts_with("\"") { "${inner[1..inner.len() - 1]}" } else { "$inner" })
+}
+
+/// Whether a terminal could act on this character, or use it to show text in another order.
+priv fn is_unsafe(c: std.text.Char) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn has_unsafe(text: str) -> bool {
+    for c in text.chars() { if is_unsafe(c) { return true } }
+    false
+}
+
+/// `text` with `\n`, `\u001b` and so on in place of every character that isn't safe on a terminal.
+priv fn escaped(text: str) -> str {
+    if !has_unsafe(text) { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if !is_unsafe(c) { out.push_char(c); continue }
+        out.push(match c { 0x0a => "\\n", 0x0d => "\\r", 0x09 => "\\t", n => "\\u${std.text.fmt_hex_u64(n.to_u64(), 4)}" })
+    }
+    out
+}
+
+/// The same for JSON, whose own escapes are used so that it still means the same. Between values only spaces,
+/// tabs and line endings are allowed, and any of those becomes a space.
+priv fn escaped_json(json: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(json)
+    if !has_unsafe(text) { return text }
+    let out = ""
+    for c in text.chars() {
+        if !is_unsafe(c) { out.push_char(c) } else if c < 0x20 { out.push(" ") } else { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }
+    }
+    out
+}

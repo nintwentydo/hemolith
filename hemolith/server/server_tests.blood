@@ -34,18 +34,28 @@ test "a log line has everything on one line" {
     assert log_line(at, 8, 999, Outcome { code: "client_left" }) == "2026-12-31T09:30:00.007Z request=8 status=- code=client_left ms=0.000 rows=0 bytes=0"
 }
 
-test "each kind of error has its own status" {
-    let kinds: [(hemolith.wire.Error.Kind, u16); 7] = [(.BadRequest, 400), (.NotAllowed, 403), (.NotFound, 404), (.Conflict, 409), (.Limit, 422), (.Busy, 503), (.Broken, 500)]
-    for (kind, status) in kinds { assert status_of(kind) == status }
+test "a 500 means that nobody knows what happened, and nothing else does" {
+    let kinds: [(hemolith.wire.Error.Kind, u16); 9] = [(.BadRequest, 400), (.NotAllowed, 403), (.NotFound, 404), (.Conflict, 409), (.Limit, 422), (.Busy, 503), (.Broken, 503), (.NotSent, 503), (.Full, 507)]
+    for (kind, status) in kinds {
+        let e = hemolith.wire.Error.new(kind, "a", "b")
+        assert status_of(e.refusal()) == status
+        assert status_of(e.clone().with_maybe_done().refusal()) == 500
+    }
+    assert status_of(hemolith.wire.write_id_too_old("x").refusal()) == 409
+    assert status_of(hemolith.wire.saved_without_answer().refusal()) == 500
 }
 
 test "the answer's head" {
     let tx = std.bytes.Bytes.new()
     let at = std.time.Timestamp { ns: 1_798_709_400_000_000_000 }
-    push_head(mut tx, 401, .Some(5), false, "", at)
+    push_head(mut tx, Head { status: 401, length: .Some(5), keep: false }, "", at)
     assert std.text.from_utf8_lossy(tx.view_of()) == "HTTP/1.1 401 Unauthorized\r\nDate: Thu, 31 Dec 2026 09:30:00 GMT\r\nContent-Type: application/json\r\nContent-Length: 5\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nWWW-Authenticate: Basic realm=\"hemolith\", charset=\"UTF-8\"\r\nConnection: close\r\n\r\n"
     tx.clear()
-    push_head(mut tx, 503, .None, true, "", at)
+    push_head(mut tx, Head { status: 507, length: .Some(5), keep: true }, "", at)
+    let full = std.text.from_utf8_lossy(tx.view_of())
+    assert full.starts_with("HTTP/1.1 507 ") && !full.contains("Retry-After")
+    tx.clear()
+    push_head(mut tx, Head { status: 503, length: .None, keep: true, again: true }, "a-1", at)
     let busy = std.text.from_utf8_lossy(tx.view_of())
-    assert busy.contains("Transfer-Encoding: chunked\r\n") && busy.contains("Retry-After: 1\r\n") && !busy.contains("Connection:")
+    assert busy.contains("Transfer-Encoding: chunked\r\n") && busy.contains("Retry-After: 1\r\n") && busy.contains("Hemolith-Request: a-1\r\n") && !busy.contains("Connection:")
 }

@@ -27,7 +27,9 @@ PASSWORD = "correct horse battery"
 OLD_ID = "0193f0a0-0000-7000-8000-000000000001"
 DONE = b'{"changed":1,"complete":true}'
 COLUMNS = b'{"columns":[{"name":"n","type":"int"},{"name":"t","type":"text"}],"rows":['
-BUSY = b'{"error":{"code":"busy","message":"Too busy."}}'
+MARKS = b',"settled":false,"maybe_done":false}}'
+BUSY = b'{"error":{"code":"too_busy","message":"Too busy."' + MARKS
+BAD_LOGIN = b'{"error":{"code":"bad_login","message":"Wrong password."' + MARKS
 
 
 class Peer:
@@ -55,6 +57,7 @@ class Peer:
                 raise ConnectionError
             self.held += got
         body, self.held = self.held[:self.length], self.held[self.length:]
+        self.body = body
         self.seen.append((time.monotonic(), self.number, self.id, head.replace(self.id, b"?"), body))
 
     def send(self, data):
@@ -127,7 +130,7 @@ def drip(p):
 
 
 def early_refusal(p):
-    p.reply(b'{"error":{"code":"bad_login","message":"Wrong password."}}', 401)
+    p.reply(BAD_LOGIN, 401)
     time.sleep(1)
 
 
@@ -234,11 +237,13 @@ CASES = [
     ("a proxy's error page, then the answer", Server(reply(b"<html>Bad gateway</html>", 502), OK), [write()], [], both(ends("worked", tries=2), same_bytes)),
     ("a 502 that looks like a refusal", Server(reply(BUSY, 502)), [write()], [ONE], ends("unknown")),
     ("a 504 every time", Server(reply(b"", 504)), [write()], ["tries=3"], both(ends("unknown", tries=3), same_bytes)),
-    ("a 500", Server(reply(b'{"error":{"code":"broken","message":"Broken."}}', 500)), [write()], [], ends("unknown", "broken", 1)),
-    ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "busy", 2)),
-    ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "busy", 3)),
-    ("a bad login for an earlier write", Server(reply(b'{"error":{"code":"bad_login","message":"Wrong password."}}', 401)), [write(write_id=OLD_ID)], [], ends("unknown", "bad_login", 1)),
-    ("a bad login", Server(reply(b'{"error":{"code":"bad_login","message":"Wrong password."}}', 401)), [write()], [], ends("refused", "bad_login", 1)),
+    ("an error that says maybe_done", Server(reply(b'{"error":{"code":"broken","message":"Broken.","settled":false,"maybe_done":true}}', 500)), [write()], [], ends("unknown", "broken", 1)),
+    ("an error without its marks", Server(reply(b'{"error":{"code":"odd","message":"Odd."}}', 400)), [write()], [], ends("unknown", "odd", 1)),
+    ("settled after nobody knows", Server(hang_up, reply(b'{"error":{"code":"taken","message":"Taken.","settled":true,"maybe_done":false}}', 409)), [write()], [], ends("refused", "taken", 2)),
+    ("busy after nobody knows", Server(hang_up, reply(BUSY, 503)), [write()], ["tries=2"], ends("unknown", "too_busy", 2)),
+    ("busy every time", Server(reply(BUSY, 503)), [write()], ["tries=3"], ends("refused", "too_busy", 3)),
+    ("a bad login for an earlier write", Server(reply(BAD_LOGIN, 401)), [write(write_id=OLD_ID)], [], ends("unknown", "bad_login", 1)),
+    ("a bad login", Server(reply(BAD_LOGIN, 401)), [write()], [], ends("refused", "bad_login", 1)),
     ("busy for a second", Server(reply(BUSY, 503, b"Retry-After: 1\r\n"), OK), [write()], [], both(ends("worked", tries=2), gap(1.0, 1.4))),
     ("a kept connection that dies", Server(OK, hang_up, OK), [write(), write()], ["first_wait_ms=2000"], both(ends("worked"), within(0, 1))),
     ("nothing ever comes", Server(silent), [write(time_limit_ms=200)], ["extra_wait_ms=100", "total_ms=1000"], both(ends("unknown", "no_reply_in_time"), within(0.7, 1.4))),

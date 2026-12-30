@@ -146,7 +146,7 @@ pub fn Client.read_each(c: Client, ask: Ask, each: |Row| -> Next) -> Last
         .Err(e) => {
             if given > 0 {
                 e.rows_before = given
-                e.message = "${e.message} The $given rows that came before this count for nothing."
+                e.message = "${e.message} Some rows came before this, and they count for nothing."
             }
             fail e
         },
@@ -205,6 +205,9 @@ priv fn prepare(c: Client, ask: Ask, path: str, write_id: Option<std.Uuid>) -> W
     let request = hemolith.wire.Request {
         database: ask.database.clone() ?? c.settings.database.clone(), query: ask.query.clone(), parameters: ask.parameters.clone(),
         write_id, time_limit_ms: .Some(limit), row_limit: ask.row_limit,
+        // The server checks it too, with the real parser. A read can be sent again without an ID, so nothing
+        // that changes anything can go as one.
+        read_only: write_id.is_none(),
     }
     hemolith.wire.push_request(mut body, request) catch { e => fail not_sent(e, ask.write_id) }
     let head = std.bytes.Bytes.with_capacity(512)
@@ -296,7 +299,7 @@ priv fn final_error(ending: Ending, move came: Came, work: Work, tries: u64) -> 
 priv fn unknown_message(code: str, said: str, write_id: Option<std.Uuid>) -> str {
     let start = "This write may or may not have happened. $said"
     // Sending these again gets the same reply, and the server's own words say what to do.
-    if !is_certain(200, code) { return start }
+    if !asking_tells(code) { return start }
     let .Some(id) = write_id else { return start }
     "$start To find out, send exactly the same write again with the write ID ${id.text()}, within a day. It still only happens once."
 }

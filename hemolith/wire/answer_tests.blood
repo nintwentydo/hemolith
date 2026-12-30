@@ -104,7 +104,7 @@ test "an answer that fails says so, and never says it's complete" {
     early.int(1)?
     early.end_row()?
     early.finish_with_error(e)
-    assert written(early) == r#"{"error":{"code":"damaged","message":"A page is \"damaged\".","position":{"start":1,"end":2,"line":3,"column":4}}}"#
+    assert written(early) == r#"{"error":{"code":"damaged","message":"A page is \"damaged\".","settled":false,"maybe_done":false,"position":{"start":1,"end":2,"line":3,"column":4}}}"#
     // After that, it goes on the end. The row that was being written is dropped.
     let late = AnswerWriter.new()
     late.columns([column("a", "int"), column("b", "list(int)")])?

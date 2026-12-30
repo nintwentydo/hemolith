@@ -2,33 +2,51 @@
 namespace hemolith.server
 
 /// The status for an error from running a request.
-priv fn status_of(kind: hemolith.wire.Error.Kind) -> u16 {
-    match kind {
+///
+/// **A 500 means that nobody knows what happened, and nothing else does.** Many clients treat any 500 like
+/// that, so an error that surely changed nothing never gets one.
+priv fn status_of(r: hemolith.wire.Refusal) -> u16 {
+    // This one is known to be about an earlier try, so it isn't the server that failed.
+    if r.maybe_done && r.code != "write_id_too_old" { return 500 }
+    match r.kind {
         .BadRequest => 400,
         .NotAllowed => 403,
         .NotFound => 404,
         .Conflict => 409,
         .Limit => 422,
-        .Busy => 503,
-        .Broken | .NotSent => 500,
+        .Busy | .Broken | .NotSent => 503,
+        .Full => 507,
     }
 }
 
-/// The status line and headers. Without a `length` the answer goes in chunks.
-priv fn push_head(mut tx: std.bytes.Bytes, status: u16, length: Option<u64>, keep: bool, allow: str, at: std.time.Timestamp) {
+/// What goes above a body.
+priv struct Head {
+    priv status: u16,
+    /// Without one, the answer goes in chunks.
+    priv length: Option<u64>,
+    priv keep: bool,
+    /// The methods for a path that was asked with another one.
+    priv allow: str = "",
+    /// Whether the same request may work in a moment.
+    priv again: bool = false,
+}
+
+/// The status line and headers. `id` is what the client calls its request, or nothing.
+priv fn push_head(mut tx: std.bytes.Bytes, h: Head, id: str, at: std.time.Timestamp) {
     let date = http.date_header(at)
-    let r = http.begin_response(mut tx, status, date)
+    let r = http.begin_response(mut tx, h.status, date)
     let _ = http.push_header(mut tx, r, "Content-Type", "application/json")
-    match length {
+    match h.length {
         .Some(n) => { let _ = http.push_header(mut tx, r, "Content-Length", "$n") },
         .None => { let _ = http.push_header(mut tx, r, "Transfer-Encoding", "chunked") },
     }
     // Answers can hold private data, so nothing on the way should keep one or guess another type for it.
     let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
     let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
-    if status == 401 { let _ = http.push_header(mut tx, r, "WWW-Authenticate", "Basic realm=\"hemolith\", charset=\"UTF-8\"") }
-    if status == 503 { let _ = http.push_header(mut tx, r, "Retry-After", "1") }
-    if !allow.is_empty() { let _ = http.push_header(mut tx, r, "Allow", allow) }
-    if !keep { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    if !id.is_empty() { let _ = http.push_header(mut tx, r, REQUEST_HEADER, id) }
+    if h.status == 401 { let _ = http.push_header(mut tx, r, "WWW-Authenticate", "Basic realm=\"hemolith\", charset=\"UTF-8\"") }
+    if h.again { let _ = http.push_header(mut tx, r, "Retry-After", "1") }
+    if !h.allow.is_empty() { let _ = http.push_header(mut tx, r, "Allow", h.allow) }
+    if !h.keep { let _ = http.push_header(mut tx, r, "Connection", "close") }
     http.finish_headers(mut tx, move r)
 }

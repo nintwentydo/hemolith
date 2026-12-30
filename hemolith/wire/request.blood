@@ -17,6 +17,8 @@ pub struct Request {
     pub time_limit_ms: Option<u64> = .None,
     /// Above 0.
     pub row_limit: Option<u64> = .None,
+    /// Whether to refuse the request if any statement in it would change something.
+    pub read_only: bool = false,
     /// Room for later. The server refuses a request that has one.
     pub transaction: Option<str> = .None,
 }
@@ -57,6 +59,7 @@ priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
     let write_id: Option<std.Uuid> = .None
     let time_limit_ms: Option<u64> = .None
     let row_limit: Option<u64> = .None
+    let read_only: Option<bool> = .None
     let transaction: Option<str> = .None
     if peek(mut s)? != '{' { fail wrong(s.at) }
     take_byte(mut s, '{')?
@@ -68,16 +71,17 @@ priv fn read_fields(mut s: Scan) -> Request fails { Trouble, Error } {
         else if key == "write_id" { fill(mut write_id, key, read_write_id(mut s)?)? }
         else if key == "time_limit_ms" { fill(mut time_limit_ms, key, field_limit(mut s, key)?)? }
         else if key == "row_limit" { fill(mut row_limit, key, field_limit(mut s, key)?)? }
+        else if key == "read_only" { fill(mut read_only, key, field_bool(mut s, key)?)? }
         else if key == "transaction" { fill(mut transaction, key, field_text(mut s, key)?)? }
         else {
             let shown = shorten(key)
-            fail refuse("unknown_request_field", "A request has no '$shown'. It can have database, query, parameters, write_id, time_limit_ms, row_limit and transaction.").with_detail("field", shown)
+            fail refuse("unknown_request_field", "A request has no '$shown'. It can have database, query, parameters, write_id, time_limit_ms, row_limit, read_only and transaction.").with_detail("field", shown)
         }
     }
     check_end(mut s)?
     let .Some(database) = database else { fail missing_field("database") }
     let .Some(query) = query else { fail missing_field("query") }
-    Request { database, query, parameters: parameters ?? [], write_id, time_limit_ms, row_limit, transaction }
+    Request { database, query, parameters: parameters ?? [], write_id, time_limit_ms, row_limit, read_only: read_only ?? false, transaction }
 }
 
 priv fn fill<T>(mut place: Option<T>, name: str, move x: T) fails { Error } {
@@ -115,6 +119,14 @@ priv fn field_limit(mut s: Scan, name: str) -> u64 fails { Trouble, Error } {
     n.to_u64()
 }
 
+priv fn field_bool(mut s: Scan, name: str) -> bool fails { Trouble, Error } {
+    let _ = peek(mut s)?
+    let raw = take_raw(mut s)?
+    if raw == b"true" { return true }
+    if raw != b"false" { fail bad_field(name, "'$name' has to be true or false.") }
+    false
+}
+
 // --- Parameters -----------------------------------------------------------------------------------
 
 priv fn read_parameters(mut s: Scan) -> Vec<Parameter> fails { Trouble, Error } {
@@ -138,13 +150,19 @@ priv fn read_parameters(mut s: Scan) -> Vec<Parameter> fails { Trouble, Error } 
     found
 }
 
+/// Where each parameter is, in order of name. It copies no names, because one can be as long as the request.
+priv fn name_order(ps: [Parameter]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..ps.len()]
+    order.sort_by { a, b => ps[a].name.cmp(ps[b].name) }
+    order
+}
+
 /// Sorts first, so that a request full of names can't make this slow.
 priv fn check_repeats(found: [Parameter]) fails { Error } {
-    let names: Vec<str> = [p.name.clone() for p in found]
-    names.sort()
-    for i in 1..names.len() {
-        if names[i] == names[i - 1] {
-            let shown = shorten(names[i])
+    let order = name_order(found)
+    for i in 1..order.len() {
+        if found[order[i]].name == found[order[i - 1]].name {
+            let shown = shorten(found[order[i]].name)
             fail refuse("repeated_parameter", "The parameter '$shown' is there twice.").with_detail("parameter", shown)
         }
     }
@@ -262,7 +280,7 @@ priv fn bad_value(name: str, wanted: str, kind: hemolith.value.Error.Kind, at: u
         .Inexact => "It has more digits than a $wanted can hold exactly.",
         _ => e.message(),
     }
-    refuse(e.code(), "The parameter '$name' isn't a $wanted Hemolith can use. $why").with_detail("parameter", name)
+    refuse(e.code(), "The parameter '$name' isn't a valid $wanted. $why").with_detail("parameter", name)
 }
 
 priv fn bad_body(at: u64, kind: TroubleKind) -> Error {
@@ -311,8 +329,7 @@ pub fn push_request(mut out: std.bytes.Bytes, r: Request) fails { Error } {
 ///
 /// `before` is for whatever else has to match, such as whose write it is. Give it one fixed length.
 pub fn Request.fingerprint(r: Request, before: [u8]) -> [u8; 32] fails { Error } {
-    let order: Vec<u64> = [i for i in 0..r.parameters.len()]
-    order.sort_by { a, b => r.parameters[a].name.cmp(r.parameters[b].name) }
+    let order = name_order(r.parameters)
     let hash = std.crypto.Sha256.new()
     hash.update(before)
     let written = std.bytes.Bytes.with_capacity(1024)
@@ -353,6 +370,7 @@ priv fn push_fields(mut out: std.bytes.Bytes, r: Request, order: [u64], after_ea
         out.push_byte('}')
     }
     push_limit(mut out, "row_limit", r.row_limit)?
+    if r.read_only { out.push_str(",\"read_only\":true") }
     if r.transaction is .Some(name) {
         out.push_str(",\"transaction\":")
         std.json.push_str(mut out, name)
