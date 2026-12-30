@@ -31,6 +31,8 @@ OVER_HTTP = {"overflow": "bad_value", "bad_utf8": "bad_value"}
 DIFFERENT = {
     "A JSON number keeps its minus, however it's sent": ("it has {", "It sends one -0.0 to a JSON field and a float. Over HTTP a plain -0.0 is an exact decimal, "
                                                          "which has no minus zero. An app that wants the minus sends {\"json\": -0.0}, and gets it back."),
+    "Set a reference from a parameter with a table and an ID": ("The parameter 'odd' isn't a valid id", "It sends an object that only looks like a table and an ID to a JSON "
+                                                               "field. Over HTTP that form is always a row, and an app that means JSON says so with {\"json\": …}."),
 }
 
 

@@ -223,7 +223,8 @@ def main():
     options.add_argument("--program")
     given = options.parse_args()
     program = Path(given.program or build()).resolve()
-    with Real(program, ()) as server:
+    # The usual limit on work is so high that a busy machine gets to the time limit first, and one question is about work.
+    with Real(program, (), work=50_000_000) as server:
         server.start()
         target = Target(server)
         for line in sys.stdin.buffer:
