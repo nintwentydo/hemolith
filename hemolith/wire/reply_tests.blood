@@ -134,3 +134,37 @@ test "a write ID that's too old never reads as if the write didn't happen" {
     assert moved.kind == .Busy && moved.code == "structure_changed"
     assert moved.message.contains("Nothing happened") && moved.message.contains("safe to send")
 }
+
+test "a write ID that came with something else never reads as if that didn't happen" {
+    let e = write_id_reused()
+    assert e.kind == .Conflict && e.code == "write_id_reused"
+    let message = e.message.lower()
+    for word in ["query", "parameters", "database", "login", "may have happened", "look at the data", "new write_id"] { assert message.contains(word) }
+    for word in ["nothing", "didn't", "wasn't", "not ", "no change", "refused"] { assert !message.contains(word) }
+}
+
+test "a blocked delete says what's in the way, and whether there's more that this login can't see" {
+    let id = hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000001")?
+    let blockers = [Blocker { table: "order \"line\"", field: "item", count: 12, first: [id, id] }, Blocker { table: "secret", field: "item", count: 1, first: [] }]
+    let out = std.bytes.Bytes.new()
+    push_error(mut out, delete_blocked("3 rows are in the way.", blockers, true))
+    let id_text = "\"019b7e00-0000-7000-8000-000000000001\""
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"error\":{\"code\":\"delete_blocked\",\"message\":\"3 rows are in the way.\",\"details\":{\"blockers\":[{\"table\":\"order \\\"line\\\"\",\"field\":\"item\",\"count\":12,\"first\":[$id_text,$id_text]},{\"table\":\"secret\",\"field\":\"item\",\"count\":1,\"first\":[]}],\"hidden_blockers\":true}}}"
+    // Both are there even when there's nothing to say.
+    out.clear()
+    push_error(mut out, delete_blocked("x", [], false))
+    assert std.text.from_utf8_lossy(out.view_of()).contains("\"details\":{\"blockers\":[],\"hidden_blockers\":false}")
+}
+
+test "a list of blockers that's too long to send says how many aren't on it" {
+    let name = std.text.repeat("n", 128)
+    let many = [Blocker { table: name.clone(), field: name.clone(), count: std.u64.MAX, first: [] } for _ in 0u64..5000]
+    let e = delete_blocked("x", many, false)
+    // It can still be saved as the reply to a write.
+    assert e.to_saved()?.len() < MAX_SAVED_BYTES
+    let .Json(list) = e.details[0].value else { std.test.fail_msg("no list"); return }
+    let text = list.text().to_owned()
+    let listed = text.split("\"table\"").len() - 1
+    let .Int(left_out) = e.details[2].value else { std.test.fail_msg("no count"); return }
+    assert e.details[2].name == "blockers_left_out" && listed > 1000 && listed + left_out.to_u64() == 5000
+}

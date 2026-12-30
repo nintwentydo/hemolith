@@ -237,6 +237,70 @@ test "random requests come back the same" (seed: u64) {
     }
 }
 
+/// The same request in another order, with another ID and more time.
+priv fn sent_again(mut p: Picker, r: Request) -> Request {
+    let parameters: Vec<Parameter> = []
+    for g in r.parameters { parameters.insert(below(mut p, parameters.len() + 1), Parameter { name: g.name.clone(), value: g.value.clone() }) ?? () }
+    Request {
+        database: r.database.clone(), query: r.query.clone(), parameters, write_id: .Some(std.Uuid { hi: 0x019b_7e00_0000_7000, lo: 0x8000_0000_0000_0000 + below(mut p, 1_000_000) }),
+        time_limit_ms: .Some(below(mut p, 1000) + 1), row_limit: r.row_limit, transaction: r.transaction.clone(),
+    }
+}
+
+@timeout(ms: 60000)
+test "a fingerprint stays the same when a write is sent again, and changes with anything that matters" (seed: u64) {
+    let p = picker(seed * 23 + 5)
+    let seen: Map<str, str> = Map.new<str, str>()
+    for _ in 0..500 {
+        let r = make_request(mut p)
+        let before = [below(mut p, 3).to_u8()]
+        let print = r.fingerprint(before)?
+        assert sent_again(mut p, r).fingerprint(before)? == print
+        // Everything that isn't the same as something before it has a fingerprint of its own.
+        let plain = Request { write_id: .None, time_limit_ms: .None, ..sent_again(mut p, r) }
+        plain.parameters.sort_by { a, b => a.name.cmp(b.name) }
+        let out = std.bytes.Bytes.new()
+        push_request(mut out, plain)?
+        let whole = "${before[0]} ${std.text.from_utf8_lossy(out.view_of())}"
+        let key = std.text.to_hex(print.to_vec())
+        if seen.lookup(key) is .Some(earlier) { assert earlier == whole }
+        seen.insert(key, whole)
+        // One change at a time.
+        assert r.fingerprint([before[0] + 1])? != print
+        let other = sent_again(mut p, r)
+        other.database.push("x")
+        assert other.fingerprint(before)? != print
+        let other = sent_again(mut p, r)
+        other.query.push(" ")
+        assert other.fingerprint(before)? != print
+        let other = sent_again(mut p, r)
+        other.row_limit = if r.row_limit.is_none() { .Some(1) } else { .None }
+        assert other.fingerprint(before)? != print
+        let other = sent_again(mut p, r)
+        other.parameters.push(Parameter { name: "one more", value: .Plain("") })
+        assert other.fingerprint(before)? != print
+        if !r.parameters.is_empty() {
+            let i = below(mut p, r.parameters.len())
+            let other = sent_again(mut p, r)
+            other.parameters[i].name.push("x")
+            assert other.fingerprint(before)? != print
+            let other = sent_again(mut p, r)
+            let _ = other.parameters.swap_remove(i)?
+            assert other.fingerprint(before)? != print
+        }
+    }
+}
+
+test "a fingerprint is what Python's hashlib makes of the same bytes" {
+    let r = Request {
+        database: "shop", query: "add $$a \" é", row_limit: .Some(10), time_limit_ms: .Some(5),
+        parameters: [Parameter { name: "b", value: .Plain("x") }, Parameter { name: "a", value: .Value(.Int(5)) }],
+    }
+    let before = b"test 1\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00"
+    let hex = std.text.to_hex(r.fingerprint(before)?.to_vec())
+    assert hex == "7b3ee38b92fb4fcae97f20e9cccb0ead95ed866805ddc7f580f527d7a68c40b4"
+}
+
 test "a request that couldn't be read back isn't written" {
     let out = std.bytes.Bytes.new()
     let plain = Request { database: "d", query: "q" }

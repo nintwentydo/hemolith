@@ -289,28 +289,8 @@ priv fn shorten(name: str) -> str {
 /// Writes a request that [[read_request]] reads back the same. Refuses one that it wouldn't.
 pub fn push_request(mut out: std.bytes.Bytes, r: Request) fails { Error } {
     let written = std.bytes.Bytes.with_capacity(r.query.len() + 128)
-    written.push_str("{\"database\":")
-    std.json.push_str(mut written, r.database)
-    written.push_str(",\"query\":")
-    std.json.push_str(mut written, r.query)
-    if r.parameters.len() > MAX_PARAMETERS {
-        fail Error.new(.Limit, "too_many_parameters", "A request can have at most $MAX_PARAMETERS parameters.")
-    }
-    if r.parameters.len() > 0 {
-        check_repeats(r.parameters)?
-        written.push_str(",\"parameters\":{")
-        for i in 0..r.parameters.len() {
-            if i > 0 { written.push_byte(',') }
-            let name = r.parameters[i].name.clone()
-            if name.is_empty() || name.starts_with("$$") {
-                fail refuse("bad_parameter_name", "A parameter needs a name, with no $$ in front.")
-            }
-            std.json.push_str(mut written, name)
-            written.push_byte(':')
-            push_given(mut written, name, r.parameters[i].value)?
-        }
-        written.push_byte('}')
-    }
+    let order: Vec<u64> = [i for i in 0..r.parameters.len()]
+    push_fields(mut written, r, order) { _ => }?
     if r.write_id is .Some(id) {
         if !hemolith.value.is_v7(id) { fail bad_write_id() }
         written.push_str(",\"write_id\":\"")
@@ -318,13 +298,65 @@ pub fn push_request(mut out: std.bytes.Bytes, r: Request) fails { Error } {
         written.push_byte('"')
     }
     push_limit(mut written, "time_limit_ms", r.time_limit_ms)?
-    push_limit(mut written, "row_limit", r.row_limit)?
-    if r.transaction is .Some(name) {
-        written.push_str(",\"transaction\":")
-        std.json.push_str(mut written, name)
-    }
     written.push_byte('}')
     out.push_bytes(written.view_of())
+}
+
+/// A fingerprint of what a write asks for. Two that differ in anything that matters never have the same
+/// one, so it tells a write that's sent again from another with the same ID.
+///
+/// It's SHA-256 over `before`, and then the request as [[push_request]] writes it with its parameters in
+/// name order. That form reads back the same, so two different requests can't look alike. It leaves out
+/// `write_id`, and `time_limit_ms`, because it's still the same write with more time.
+///
+/// `before` is for whatever else has to match, such as whose write it is. Give it one fixed length.
+pub fn Request.fingerprint(r: Request, before: [u8]) -> [u8; 32] fails { Error } {
+    let order: Vec<u64> = [i for i in 0..r.parameters.len()]
+    order.sort_by { a, b => r.parameters[a].name.cmp(r.parameters[b].name) }
+    let hash = std.crypto.Sha256.new()
+    hash.update(before)
+    let written = std.bytes.Bytes.with_capacity(1024)
+    push_fields(mut written, r, order) { mut part =>
+        hash.update(part.view_of())
+        part.clear()
+    }?
+    written.push_byte('}')
+    hash.update(written.view_of())
+    hash.finish()
+}
+
+/// Everything that makes a request what it is, with its parameters in this order. It leaves the object
+/// open. `after_each` can take away what's written so far, so a long request needn't be written whole.
+priv fn push_fields(mut out: std.bytes.Bytes, r: Request, order: [u64], after_each: |mut std.bytes.Bytes| -> ()) fails { Error } {
+    out.push_str("{\"database\":")
+    std.json.push_str(mut out, r.database)
+    out.push_str(",\"query\":")
+    std.json.push_str(mut out, r.query)
+    after_each(mut out)
+    if r.parameters.len() > MAX_PARAMETERS {
+        fail Error.new(.Limit, "too_many_parameters", "A request can have at most $MAX_PARAMETERS parameters.")
+    }
+    if r.parameters.len() > 0 {
+        check_repeats(r.parameters)?
+        out.push_str(",\"parameters\":{")
+        for i in 0..order.len() {
+            let p = r.parameters[order[i]]
+            if i > 0 { out.push_byte(',') }
+            if p.name.is_empty() || p.name.starts_with("$$") {
+                fail refuse("bad_parameter_name", "A parameter needs a name, with no $$ in front.")
+            }
+            std.json.push_str(mut out, p.name)
+            out.push_byte(':')
+            push_given(mut out, p.name, p.value)?
+            after_each(mut out)
+        }
+        out.push_byte('}')
+    }
+    push_limit(mut out, "row_limit", r.row_limit)?
+    if r.transaction is .Some(name) {
+        out.push_str(",\"transaction\":")
+        std.json.push_str(mut out, name)
+    }
 }
 
 priv fn push_limit(mut out: std.bytes.Bytes, name: str, given: Option<u64>) fails { Error } {

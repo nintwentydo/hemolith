@@ -72,10 +72,79 @@ pub fn write_id_too_new() -> Error {
         "The time in this write_id is more than a day ahead of the server's clock. Nothing happened. Check the clock on the machine that made it.")
 }
 
+/// This ID came before with something else: a different text, parameters, database or login.
+///
+/// **What it came with then may have happened**, and an app that changed its login partway could be the one
+/// asking. So the message says that, and never that nothing happened. It doesn't say which of them differs,
+/// because the other write could be someone else's.
+pub fn write_id_reused() -> Error {
+    Error.new(.Conflict, "write_id_reused",
+        "This write_id came before with a different query, parameters, database or login, and what it came with then may have happened. Look at the data before you send this again with a new write_id.")
+}
+
 /// Other people's changes to the structure kept getting in the way of this request.
 pub fn structure_changed() -> Error {
     Error.new(.Busy, "structure_changed",
         "The structure of the database kept changing while this request was starting. Nothing happened, and it's safe to send it again.")
+}
+
+/// Rows that stop a delete, through one field that points at what would go.
+@derive(Eq, Show)
+pub struct Blocker {
+    pub table: str,
+    pub field: str,
+    /// How many there are.
+    pub count: u64,
+    /// The first few. It's empty if the login can't read that table.
+    pub first: Vec<std.Uuid>,
+}
+
+/// The most text for the list of blockers.
+priv const MAX_BLOCKERS_BYTES: u64 = 500_000
+
+/// A delete that something still points at. Its details are always these two:
+///
+/// - `blockers`: a list of `{"table", "field", "count", "first"}`
+/// - `hidden_blockers`: whether rows that this login can't know about are in the way too
+///
+/// With thousands of long names the list could be too long to send. Then there's a third,
+/// `blockers_left_out`, with how many aren't on it.
+pub fn delete_blocked(message: str, blockers: [Blocker], hidden_blockers: bool) -> Error {
+    let list = std.bytes.Bytes.with_capacity(256)
+    let listed: u64 = 0
+    list.push_byte('[')
+    for b in blockers {
+        let one = std.bytes.Bytes.with_capacity(128)
+        push_blocker(mut one, b)
+        if list.len() + one.len() + 2 > MAX_BLOCKERS_BYTES { break }
+        if listed > 0 { list.push_byte(',') }
+        list.push_bytes(one.view_of())
+        listed += 1
+    }
+    list.push_byte(']')
+    // This is JSON that was just written, so it can always be read.
+    let value = hemolith.value.read_json(std.text.from_utf8_lossy(list.view_of())) ?? .Missing
+    let e = Error.new(.Conflict, "delete_blocked", message)
+    e.details.push(Detail { name: "blockers", value })
+    e.details.push(Detail { name: "hidden_blockers", value: .Bool(hidden_blockers) })
+    if listed < blockers.len() { e.details.push(Detail { name: "blockers_left_out", value: .Int((blockers.len() - listed).to_i64()) }) }
+    e
+}
+
+priv fn push_blocker(mut out: std.bytes.Bytes, b: Blocker) {
+    out.push_str("{\"table\":")
+    std.json.push_str(mut out, b.table)
+    out.push_str(",\"field\":")
+    std.json.push_str(mut out, b.field)
+    out.push_str(",\"count\":")
+    push_int(mut out, std.num.min(b.count, std.i64.MAX.to_u64()).to_i64())
+    out.push_str(",\"first\":[")
+    for i in 0..b.first.len() {
+        out.push_str(if i > 0 { ",\"" } else { "\"" })
+        push_uuid(mut out, b.first[i])
+        out.push_byte('"')
+    }
+    out.push_str("]}")
 }
 
 /// Writes an answer that's only an error: `{"error":{…}}`.
