@@ -239,7 +239,7 @@ select one(inspections where number > 0).number as i from Shipment where number 
 --- refuse not_one
 
 === A list of pairs keeps the ones that repeat
-why: Two scans say Perth at 5. They're two rows, so both stay unless the list says distinct.
+why: Two scans say Perth at 5. They're two rows, so both stay unless the list says distinct. A list with nothing in it is empty and not missing, so asking whether one is null is a slip.
 --- schema
 create table Parcel (number int);
 create table Scan (parcel references Parcel inverse scans, place text, hour int)

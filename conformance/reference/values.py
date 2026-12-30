@@ -115,11 +115,14 @@ def clean_float(value, at=None):
 
 
 def to_float(value, at=None):
-    """The nearest float to an exact number."""
+    """The nearest float to an exact number. Zero is only ever exact."""
     try:
-        return clean_float(value.numerator / value.denominator, at)
+        nearest = value.numerator / value.denominator
     except OverflowError:
         raise Refused("number_overflow", "The result is too big for a float.", at) from None
+    if value and not nearest:
+        raise Refused("underflow", "The result is too small for a float, and would have become 0.", at)
+    return clean_float(nearest, at)
 
 
 def decimal_text(value, places):

@@ -85,7 +85,7 @@ class Declarer:
             if f.inverse:
                 for target in table.fields[f.name].type.tables:
                     self.way(target, f.inverse, Way(table.name, f.name), f.inverse_at)
-        self.ends(table, new.ends)
+        self.ends(table, new)
         for f in new.fields:
             if f.unique:
                 self.unique(table, (f.name,), f.at)
@@ -160,12 +160,12 @@ class Declarer:
         for target, at, _, _ in self.waiting:
             raise self.checker.no_table(target, at)
 
-    def ends(self, table, found):
-        if not found:
+    def ends(self, table, new):
+        if not new.ends:
             return
-        ends = found[0]
-        if len(found) > 1:
-            raise Refused("bad_ends", f"{table.name} names its ends twice. A table has one pair.", found[1].at)
+        ends = new.ends[0]
+        if len(new.ends) > 1:
+            raise Refused("bad_ends", f"{table.name} names its ends twice. A table has one pair.", new.ends[1].at)
         for name in (ends.a, ends.b):
             if name not in table.fields:
                 raise self.checker.no_field(table.name, name, table.fields, ends.at)
@@ -179,6 +179,11 @@ class Declarer:
         if ends.both_ways and a != b:
             raise Refused("bad_ends", f"A link that goes both ways joins two rows of one table. {ends.a!r} is a {a} "
                           f"and {ends.b!r} is a {b}.", ends.at)
+        for f in new.fields:
+            if ends.both_ways and f.inverse and f.name in (ends.a, ends.b):
+                raise Refused("end_inverse", f"{table.name} goes both ways, so a way back from {f.name!r} would miss the "
+                              f"links saved the other way round. Name the pair instead: between {ends.a} and {ends.b} "
+                              f"inverse {f.inverse}.", f.inverse_at)
         table.ends = Ends(ends.a, ends.b, ends.both_ways)
         if ends.inverse:
             self.way(a.tables[0], ends.inverse, Way(table.name, None), ends.inverse_at)

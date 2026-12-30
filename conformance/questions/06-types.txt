@@ -633,7 +633,7 @@ select n from Lamp order by lit desc
 [3]
 
 === A JSON number keeps its minus, however it's sent
-why: The same -0.0 as a JSON parameter, inside a list, and as JSON text. A float field gives 0.0 for it, and JSON comes back as it was.
+why: The same -0.0 as a JSON parameter, inside a list, as JSON text, and inside an object. A float field gives 0.0 for it, and JSON comes back as it was.
 reading: json-exact, float-finite
 --- schema
 create table Note (n int, j json optional, f float optional)
@@ -642,14 +642,16 @@ table Note n j f
 --- ask
 insert into Note set n = 1, j = $x, f = $x;
 insert into Note set n = 2, j = $y;
-insert into Note set n = 3, j = $z
+insert into Note set n = 3, j = $z;
+insert into Note set n = 4, j = $o
 --- params
-{"x": -0.0, "y": [-0.0], "z": "-0.0"}
---- changed 3
+{"x": -0.0, "y": [-0.0], "z": "-0.0", "o": {"a": -0.0, "b": [{"c": -0.0}]}}
+--- changed 4
 --- after
 + Note {"n": 1, "j": -0.0, "f": 0.0}
 + Note {"n": 2, "j": [-0.0]}
 + Note {"n": 3, "j": -0.0}
++ Note {"n": 4, "j": {"a": -0.0, "b": [{"c": -0.0}]}}
 --- ask
 select j, f from Note order by n
 --- answer
@@ -657,6 +659,7 @@ select j, f from Note order by n
 [-0.0, 0.0]
 [[-0.0], null]
 [-0.0, null]
+[{"a": -0.0, "b": [{"c": -0.0}]}, null]
 
 === A type before a quoted literal
 why: Every value here is written with its type, and gives the same thing back. 09:30 in a zone ten hours ahead is 23:30 the day before in UTC. `Date` works too, because type words ignore case.

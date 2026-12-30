@@ -23,7 +23,7 @@ from conformance.generate import Case, Checks, Different, Maker, as_question, fe
 from conformance.reader import Reader
 from conformance.reference import text as t
 from conformance.reference.evaluate import Ranked
-from conformance.tests.liar import LIES
+from conformance.tests.liar import LIES, TRUE
 from conformance.to_sql import Disagree, Skip, translate
 
 ROWS = {
@@ -188,7 +188,7 @@ class Making(unittest.TestCase):
 
     def test_a_cost_is_checked_in_several_ways(self):
         beside, alone = set(), set()
-        for seed in range(80):
+        for seed in range(200):
             for table in Maker(seed).data()[0]:
                 alone |= {write(rule) for rule, _ in table.checks}
                 beside |= {write(rule) for f in table.fields for rule, _ in f.checks if f.name == "toll"}
@@ -285,11 +285,11 @@ class Noticing(unittest.TestCase):
             finally:
                 with contextlib.suppress(generate.Trouble):
                     checks.close()
-        lies = sorted(LIES.keys() - only_the_runner) + ["nothing"]
+        lies = sorted(LIES.keys() - only_the_runner) + sorted(TRUE)
         with ThreadPoolExecutor(12) as pool:
             for lie, why in zip(lies, pool.map(caught, lies)):
                 with self.subTest(lie):
-                    self.assertEqual(why is None, lie in ("nothing", "not-built"), why)
+                    self.assertEqual(why is None, lie in TRUE or lie == "not-built", why)
                     self.assertEqual("exit code" in str(why), lie == "crash", why)
 
     @staticmethod
@@ -317,6 +317,13 @@ class Noticing(unittest.TestCase):
         for wrong in (lambda b: b[:1], lambda b: b + b[:1], lambda b: [{**one, "count": True} for one in b], lambda b: [], lambda b: None,
                       lambda b: 5, lambda b: "x", lambda b: {"table": "Trip"}, lambda b: True, lambda b: [5, None], lambda b: [[b]]):
             self.assertIn("rows in the way", reply(wrong) or "nothing")
+
+    def test_an_answer_has_nothing_beside_it(self):
+        for lie, word in [("says-more", "partial"), ("warns", "warnings"), ("null-error", "with a code")]:
+            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} {lie}")
+            self.addCleanup(checks.close)
+            for text in ("select cost from Shop order by cost", "update Shop set cost = 1 where cost = 5"):
+                self.assertIn(word, self.differs(checks, case(text)) or "nothing", (lie, text))
 
     def test_a_program_can_use_other_names_for_errors(self):
         broken = case("select nothing from Shop")

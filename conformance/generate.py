@@ -60,6 +60,10 @@ class Case:
     def text(self):
         return ";\n".join(map(write, self.request))
 
+    @property
+    def floats(self):
+        return {(table.table, f.name) for table in self.tables for f in table.fields if f.type == "float"}
+
 
 # From a tree back to text
 
@@ -287,9 +291,10 @@ class Maker:
                 both = self.chance(0.5)
                 start = self.pick(names[:i]) if i and self.chance(0.15) and not both else other
                 if table not in (start, other):     # A required reference to its own table can't have a first row.
-                    fields += [self.new_field("src", "references", ((start, 0),), inverse=next(ways, None) if self.chance(0.6) else None,
-                                              on_delete=self.pick(["cascade", None])),
-                               self.new_field("dst", "references", ((other, 0),), inverse=next(ways, None) if self.chance(0.6) else None)]
+                    # An end of a two-way link can't have a way back of its own. `spoil` asks for one now and then.
+                    out, into = (next(ways, None) if not both and self.chance(0.6) else None for _ in range(2))
+                    fields += [self.new_field("src", "references", ((start, 0),), inverse=out, on_delete=self.pick(["cascade", None])),
+                               self.new_field("dst", "references", ((other, 0),), inverse=into)]
                     ends = (t.NewEnds("src", "dst", both, next(ways, None) if both and self.chance(0.9) else None, 0, 0),)
                     checks = ((self.cost_check(), 0),)
                     if self.chance(0.6) and "toll" not in words:
@@ -778,6 +783,8 @@ class Maker:
 
     def spoil(self, request):
         """Breaks a request in one small way, so refusals get tested too."""
+        if self.writes and self.chance(0.08):
+            return (self.one_sided(),)
         names = [x for s in request for x in nodes(s) if isinstance(x, t.Name)]
         if not names:
             return request
@@ -786,6 +793,14 @@ class Maker:
                          *[name(w) for table in self.model.values() for w in [*table.fields, *table.ways]],
                          t.Call(0, 0, "sum", "", (old,), None), t.Call(0, 0, "count", "", (old,), None)])
         return tuple(swap(s, old, new) for s in request)
+
+
+    def one_sided(self):
+        """A new two-way link with a way back from one end or both, which would miss half the links."""
+        to = ((self.pick(self.model), 0),)
+        out, into = self.pick([("out", None), (None, "back"), ("out", "back")])
+        fields = self.new_field("a", "references", to, inverse=out), self.new_field("b", "references", to, inverse=into)
+        return t.Create(0, 0, "Pair", 0, fields, (), (), (t.NewEnds("a", "b", True, self.pick([None, "pals"]), 0, 0),))
 
 
 def nodes(tree):
@@ -880,7 +895,7 @@ class Checks:
             wrong = difference(columns(asked.answer), loose(asked.answer), reply(again.answer, 0))
             if wrong:
                 raise Different(f"With its rows stored in another order the answer changes. {wrong}")
-        if saved(asked.dump) != saved(again.dump):
+        if saved(asked.dump, case.floats) != saved(again.dump, case.floats):
             raise Different("With its rows stored in another order it saves something else.")
 
     def split(self, case, s):
@@ -917,11 +932,11 @@ class Checks:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
         if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
-        if saved(dump) != saved(asked.dump):
+        if saved(dump, case.floats) != saved(asked.dump, case.floats):
             raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
         if asked.code:
             return "refused for another reason" if another else "refused"
-        if asked.answer is None and "columns" in got:
+        if asked.answer is None and {"columns", "rows"} & set(got):
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
         if wrong:
@@ -1025,9 +1040,13 @@ def in_the_way(blockers):
     return sorted(repr(key("", b)) for b in blockers) if isinstance(blockers, list) else "not a list"
 
 
-def saved(dump):
-    """What a dump holds, whatever order its rows come in."""
-    return {name: sorted(repr(key("", row)) for row in rows) if isinstance(rows, list) else rows for name, rows in dump.items()}
+def saved(dump, floats):
+    """What a dump holds, whatever order its rows come in. Only a float field can say 5 or 5.0."""
+    def one(table, row):
+        if not isinstance(row, dict):
+            return repr(key("", row))
+        return repr(sorted((name, key("float" if (table, name) in floats else "", value)) for name, value in row.items()))
+    return {name: sorted(one(name, row) for row in rows) if isinstance(rows, list) else rows for name, rows in dump.items()}
 
 
 # Making a failure smaller
@@ -1162,6 +1181,7 @@ def read_back(case):
 STATIC = {"syntax", "too_deep", "unsupported", "unknown_table", "unknown_field", "unknown_function", "unknown_param", "duplicate_name",
           "reserved_name", "type_mismatch", "use_is_null", "many_rows", "whole_row", "misplaced_total", "not_fixed", "having_needs_group",
           "repeats", "distinct_total", "count_row", "distinct_order", "bad_sort", "same_both_sides", "needs_where", "bad_count", "bad_ends",
+          "end_inverse", "bad_field_option",
           "bad_cost", "bad_rule", "id_fixed", "work_limit"}     # These tables are far too small to reach the limit.
 
 
