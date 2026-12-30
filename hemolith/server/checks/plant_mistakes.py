@@ -284,7 +284,7 @@ MISTAKES = [
     ("permissions are asked for again half way", S + "stand_in/stand_in.blood",
      ("may_now(work, need)\n", "may_now(work: hemolith.server.Work, need: hemolith.access.Need) -> bool { work.allowed.may(need) }"),
      ("may_now(work, need, kept)\n", "may_now(work: hemolith.server.Work, need: hemolith.access.Need, kept: std.sync.Shared<Kept>) -> bool {\n"
-      "    kept.with() { k => k.users.with() { mut users => users.allowed(work.by, need_database(need), { _: u32 => true }).may(need) } }\n}\n"
+      "    kept.with() { k => k.users.allowed(work.by, need_database(need), { _: u32 => true }).may(need) }\n}\n"
       "priv fn need_database(need: hemolith.access.Need) -> u32 { match need { .Rows { database, .. } => database, .Structure { database } => database, .Export { database } => database } }"),
      rights("one look for one request")),
     ("a blocked delete doesn't say that there's more", W + "error.blood",
