@@ -201,16 +201,67 @@ test "a timestamp needs a time zone" {
     assert read_as("2026-12-30T09:30:15.25", .Timestamp) == "no_time_zone"
     assert read_as("2026-12-30", .Timestamp) == "no_time_zone"
     assert read_as("2026-12-30T09:30:15.25+10:00", .Timestamp) == "2026-12-29T23:30:15.25Z"
-    assert read_as("2026-12-30 09:30-0330", .Timestamp) == "2026-12-30T13:00:00Z"
-    assert read_as("0001-01-01T00:00+00:01", .Timestamp) == "out_of_range"
-    assert read_as("9999-12-31T23:59:59.999999-01", .Timestamp) == "out_of_range"
-    assert read_as("2026-12-30T09:30:15.1234567Z", .Timestamp) == "inexact"
-    assert read_as("2026-12-30T09:30:15.1234560Z", .Timestamp) == "2026-12-30T09:30:15.123456Z"
-    for word in ["infinity", "now", "2026-12-30t09:30Z", "2026-12-30T09:30z"] { assert read_as(word, .Timestamp) == "bad_text" }
-    for word in ["2026-12-30T24:00Z", "2026-12-30T09:30:60Z", "2026-12-30T09:30+16:00"] { assert read_as(word, .Timestamp) == "out_of_range" }
-    assert read_as("24:00", .Time) == "out_of_range"
-    assert read_as("23:59:60", .Time) == "out_of_range"
+    assert read_as("2026-12-30T09:30:00-03:30", .Timestamp) == "2026-12-30T13:00:00Z"
+    assert read_as("2026-12-30T09:30:00+15:59", .Timestamp) == "2026-12-29T17:31:00Z"
+    assert read_as("0001-01-01T00:00:00+00:01", .Timestamp) == "out_of_range"
+    assert read_as("9999-12-31T23:59:59.999999-00:01", .Timestamp) == "out_of_range"
+    for word in ["2026-12-30T24:00:00Z", "2026-12-30T09:30:60Z", "2026-12-30T09:30:00+16:00", "2026-12-30T09:30:00-16:00", "2026-12-30T09:30:00+10:60"] {
+        assert read_as(word, .Timestamp) == "out_of_range"
+    }
+}
+
+test "a date, a time and a timestamp can each be written one way" {
+    assert read_as("2026-12-30", .Date) == "2026-12-30"
+    for text in ["2026-12-3", "2026-1-30", "26-12-30", "02026-12-30", "20261230", "2026/12/30", "2026-12-30 ", " 2026-12-30", "2026-12-30T00:00:00Z", "today", ""] {
+        assert read_as(text, .Date) == "bad_text"
+    }
     assert read_as("2023-02-29", .Date) == "out_of_range"
+    assert read_as("0000-12-31", .Date) == "out_of_range"
+
+    assert read_as("09:30:00", .Time) == "09:30:00"
+    assert read_as("09:30:00.5", .Time) == "09:30:00.5"
+    assert read_as("23:59:59.999999", .Time) == "23:59:59.999999"
+    // The seconds are always there, and a seventh digit after them never is, even if it's a zero.
+    for text in ["09:30", "24:00", "9:30:00", "09:3:00", "09:30:0", "093000", "09:30:00.", "09:30:00,5", "09:30:00.1234567", "09:30:00.1234560", "09:30:00 AM", "09:30:00Z", " 09:30:00"] {
+        assert read_as(text, .Time) == "bad_text"
+    }
+    assert read_as("24:00:00", .Time) == "out_of_range"
+    assert read_as("23:59:60", .Time) == "out_of_range"
+
+    assert read_as("2026-12-30T09:30:00Z", .Timestamp) == "2026-12-30T09:30:00Z"
+    let wrong = [
+        // A space or a small letter where there should be a `T` or a `Z`.
+        "2026-12-30 09:30:00Z", "2026-12-30t09:30:00Z", "2026-12-30T09:30:00z", "2026-12-30T09:30:00 Z", "2026-12-30T 09:30:00Z",
+        // Too little or too much of the time.
+        "2026-12-30T09:30Z", "2026-12-30T09Z", "2026-12-30T09:30:00.1234560Z", "2026-12-30T09:30:00.Z",
+        // A time zone has hours and minutes, with a colon.
+        "2026-12-30T09:30:00+10", "2026-12-30T09:30:00+1000", "2026-12-30T09:30:00+1:00", "2026-12-30T09:30:00+10:0", "2026-12-30T09:30:00+10:00:00",
+        "2026-12-30T09:30:00UTC", "2026-12-30T09:30:00+", "now", "infinity",
+    ]
+    for text in wrong { assert read_as(text, .Timestamp) == "bad_text" }
+}
+
+test "a refused date or time says what to write instead" {
+    for (text, kind, example) in [
+        ("2026-1-1", FieldType.Date, "2026-12-31"), ("09:30", .Time, "09:30:00"), ("09:30:00.1234560", .Time, "09:30:00.25"),
+        ("2026-12-30 09:30:00Z", .Timestamp, "2026-12-31T09:30:00+11:00"), ("2026-12-30T09:30:00", .Timestamp, "2026-12-31T09:30:00Z"),
+    ] {
+        let .Err(e) = try read_text(text, kind) else { assert false; return }
+        assert e.message().contains(example)
+        // And the example has to be right.
+        assert (try read_text(example, kind)).is_ok()
+    }
+}
+
+test "a row saves a time as a number, so how it's written doesn't matter" {
+    // These bytes were made by the version that read `09:30` too.
+    let types: Vec<Option<FieldType>> = [.Some(.Date), .Some(.Time), .Some(.Timestamp)]
+    let saved = std.enc.hex_decode_vec("01000302070e515100967af60700b4047cd96306")?
+    let .Some(row) = Row.open(saved) else { assert false; return }
+    row.check(types)?
+    let shown: Vec<str> = []
+    for slot in 0..3u64 { if types[slot] is .Some(t) && row.value(slot, t) is .Here(v) { shown.push(to_text(v)?) } }
+    assert shown == ["2026-12-30", "09:30:00", "2026-12-30T13:00:00Z"]
 }
 
 test "errors say where the problem is" {
