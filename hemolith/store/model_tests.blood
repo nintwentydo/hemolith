@@ -492,7 +492,7 @@ test "model: notices the planted mistakes" (seed: u64) {
     let all: [(Flaw, str); 16] = [
         (.SavedTooSoon, "saved"), (.ShownTooSoon, "seen"), (.RefusedTooSoon, "saved"), (.RootBeforePages, "broken"), (.ReusedBeforeRoot, "broken"), (.ReusedWhileRead, "reader"),
         (.LogGoneTooSoon, "saved"), (.SwitchDoesNotFlush, "seen"), (.OneSlot, "broken"), (.TrustsAnyRoot, "broken"), (.NeverGivesUp, "broken"), (.LoadTooSoon, "saved"),
-        (.WritesDuringLoad, "saved"), (.TwoWriteTheFile, "broken"), (.FlushRetried, "saved"), (.Nothing, ""),
+        (.WritesDuringLoad, "saved"), (.TwoWriteTheFile, "reader"), (.FlushRetried, "saved"), (.Nothing, ""),
     ]
     for i in [seed * 2 % 16, (seed * 2 + 1) % 16] {
         let (flaw, breaks) = all[i]

@@ -128,7 +128,7 @@ test "damage: each thing a block can say is checked, wherever the block is" {
         }
         // All of these are fine.
         let fine: Vec<(str, Vec<Change>, str)> = [
-            ("a block after the note says exactly what's there is safe", [say(1, 5, SAFE_AT, 6)], "1 2 3 4 proven"),
+            ("a block says exactly what's there is safe", [say(1, 5, SAFE_AT, 6)], "1 2 3 4 proven"),
             ("the second began after exactly the blocks that are there", [say(0, 0, PREVIOUS_AT, 6), say(0, 1, PREVIOUS_AT, 6)], "1 2 3 4 proven"),
             ("the newest root isn't in any block", [say(1, 0, ROOT_AT, 1), say(1, 1, ROOT_AT, 1), say(1, 2, ROOT_AT, 1), say(1, 3, ROOT_AT, 1), say(1, 4, ROOT_AT, 1), say(1, 5, ROOT_AT, 1), say(0, 0, ROOT_AT, 1), say(0, 1, ROOT_AT, 1)], "1 2 3 4 not proven"),
         ]
@@ -153,6 +153,11 @@ test "damage: the pieces of a log have to follow on from each other" {
         later.append_move(blank.clone())
         assert answer_to([blank.clone(), later.clone()], Mark { generation: 3, number: 5 }) == "proven"
         assert answer_to([blank.clone(), later.clone()], NEWEST) == damaged(1, 1)
+
+        // A second switch began before anything went into the first one's file. So only the other file shows the root is safe.
+        let first = batch(Header { kind: .Records, generation: 4, ..three }, 1, [100])
+        first.append_move(blank.clone())
+        assert answer_to([first, blank.clone()], NEWEST) == "1 proven"
 
         // A note partway through a record.
         let files = by_hand()

@@ -112,7 +112,8 @@ priv fn size_after(sizes: [u64], seed: u64) -> u64 {
     match seed % 8 { 0 => sizes[0], 1 => sizes[sizes.len - 1], _ => sizes[stir(seed * 17) % sizes.len] }
 }
 
-priv fn cut_file(mut f: DiskFile, seed: u64) {
+/// What's flushed, with some of the unflushed pieces.
+priv fn some_landed(f: DiskFile, seed: u64) -> Vec<u8> {
     let pieces: u64 = 0
     for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
     let n: u64 = 0
@@ -126,6 +127,11 @@ priv fn cut_file(mut f: DiskFile, seed: u64) {
             n += 1
         }
     }
+    landed
+}
+
+priv fn cut_file(mut f: DiskFile, seed: u64) {
+    let landed = some_landed(f, seed)
     let size = size_after(f.sizes.view_of(), seed)
     landed.truncate(size)
     if landed.len() < size { landed.append_move(Vec.filled<u8>(size - landed.len(), 0)) }
@@ -222,7 +228,8 @@ priv layer DriveState(): Drive {
             let f = d.faults
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush {
-                // None of it is ever saved, whatever reads show.
+                // Some of it may have landed. The rest is never saved, whatever reads show.
+                d.files[file].safe = some_landed(d.files[file], f.flush * 8 + d.counts.edges)
                 if !f.shows_lost || file == 2 { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))
@@ -369,13 +376,18 @@ priv fn newest_root() -> Root needs { std.sys.Fs } fails { std.sys.IoError } {
     r
 }
 
-/// A new folder, with a log in it that has never been opened.
-priv fn new_folder(options: Options) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// A new folder with nothing in it but room for a root.
+priv fn blank_root() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/db")?
     let fd = std.sys.Fs.open("/db/root", .ReadWriteCreateNew)?
     defer std.sys.Fs.close_quiet(move fd)
     write_zeros(fd, 0, 1)?
     std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// A new folder, with a log in it that has never been opened.
+priv fn new_folder(options: Options) needs { std.sys.Fs } fails { std.sys.IoError } {
+    blank_root()?
     create("/db", options) { m => save_root(m, 0)? }?
 }
 
