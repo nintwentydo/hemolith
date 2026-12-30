@@ -11,7 +11,10 @@ comparison_chain	select a from T where a < b ‹<› c
 comparison_chain	select a from T where a < (b = c) ‹<› d	
 comparison_chain	select a from T where a < one(P where b < (c)).d ‹>=› d	
 comparison_chain	select a from T where not a < b ‹<› c	
-comparison_chain	select a from T where ‹a < b› = c	(a < b)
+comparison_chain	select a from T where ‹a < b› = c	
+comparison_chain	select a from T where ‹a < b› != c	
+comparison_chain	select a from T where ‹a < b› = true	(a < b)
+comparison_chain	select a from T where ‹a >= b› != FALSE	(a >= b)
 comparison_chain	select a from T where ‹a = b› < c	
 comparison_chain	select a from T where ‹a = b› = c	
 comparison_chain	select a from T where ‹a = b› is null	(a = b)
@@ -24,6 +27,8 @@ not_needs_brackets	select a from T where -‹not› b	(not ...)
 null_comparison	select a from T where a ‹= null›	is null
 null_comparison	select a from T where a ‹!= NULL›	is not null
 null_comparison	select a from T where ‹null = a›	a is null
+null_comparison	delete from T where null ‹= null›	
+null_comparison	select a from T where null ‹!= null›	
 null_comparison	select a from T where ‹null != (a + b)›	(a + b) is not null
 null_comparison	select a from T where a ‹< null›	
 null_comparison	select a from T where a ‹>= null›	
@@ -208,7 +213,9 @@ not_supported	select a from cheapest(T, c ‹where› b)
 not_supported	select a from cheapest(T ‹where› b)	
 unclosed_bracket	select a from reachable‹(›T order by a	
 unknown_source	select a from ‹longest›(T)	
-unknown_source	select a from ‹reachible›(T)	reachable
+unknown_source	select a from ‹raechable›(T)	reachable
+unknown_source	select a from ‹reachible›(T)		Did you mean reachable?
+unknown_source	select a from ‹path›(T, 2)		Did you mean paths?
 duplicate_heading	select a, ‹b.a› from T	b.a as ...
 duplicate_heading	select a + 1, ‹a + 1› from T	a + 1 as ...
 duplicate_heading	select a+1, a + 1, ‹a+1› from T	a+1 as ...
@@ -237,6 +244,10 @@ expected	insert into T ‹a› = 1	set a
 expected	update T ‹t› set a = 1 where true	
 expected	update oen ‹T› set a = 1 where true	
 expected	update T ‹as t› set a = 1 where true	(take it out)
+expected	update T set a = 1 ‹b› = 2		or a comma
+expected	update T set a = 1, b = 2 ‹c› = 3		or a comma
+expected	update T set a = 1 ‹b› > 2	where b
+expected	delete from T ‹a› = 1	where a
 expected	update T ‹t› set a = 1 where t.a = 2	
 expected	insert into T ‹as t› set a = 1	(take it out)
 expected	delete from T ‹t› where a	
@@ -356,6 +367,8 @@ misspelt_keyword	select a from T ‹ordr› by a	order
 misspelt_keyword	select a from T ‹gruop› by a	group
 misspelt_keyword	select a from T where a = 1 ‹adn› b = 2	and
 misspelt_keyword	‹updte› T set a = 1 where true	update
+misspelt_keyword	select a from T ‹living› b		Did you mean having?
+misspelt_keyword	select a from T ‹havign› b > 1	having
 
 -- Values
 bad_number	select ‹007› from T	
@@ -499,6 +512,8 @@ unknown_type	create table T (a ‹numeric(10, foo)›)
 unknown_type	create table T (a ‹money›)	decimal(...)
 unknown_type	create table T (a ‹bool›)	boolean
 unknown_type	create table T (a ‹bytea›)	bytes
+unknown_type	select ‹bytea› 'cafe' from T		in hex
+unknown_type	select ‹bytea› '\x00ff' from T		in hex
 unknown_type	create table T (a ‹jsonb›)	json
 unknown_type	create table T (a ‹timestamptz›)	timestamp
 unknown_type	create table T (a ‹uuid›)	references ...
@@ -786,8 +801,13 @@ unknown_function	select ‹num›(a) from T
 unknown_function	select ‹mix›(a) from T	
 unknown_function	select ‹mint›(a) from T	
 unknown_function	select ‹smu›(a) from T	sum
-unknown_function	select ‹maxx›(a) from T	max
-unknown_function	select ‹exist›(a) from T	exists
+unknown_function	select ‹lsit›(a from U) from T	list
+unknown_function	select ‹exsits›(U) from T	exists
+unknown_function	select ‹maxx›(a) from T		Did you mean max?
+unknown_function	select ‹mini›(a) from T		Did you mean min?
+unknown_function	select ‹exist›(a) from T		Did you mean exists?
+unknown_function	select ‹exit›(a) from T		Did you mean exists?
+unknown_function	select ‹dist›(a from U) from T		Did you mean list?
 not_supported	select public.T.a from ‹public.T›	
 not_supported	select a from ‹public.T› where PUBLIC.T.a = 1	
 not_supported	select a from ‹public.T› where b = 1	T
@@ -862,6 +882,11 @@ extra_bracket	select a from T order by count desc‹)›
 extra_bracket	select a from T where count - 1‹)›	
 not_supported	create table T (a timestamp default now() ‹not null›)	
 not_supported	create table T (a int default b ‹null›)	
+expected	create table T (a int, b int, c boolean default a ‹between› b and a)	
+expected	create table T (a int, b int, c int default a ‹from› a to b)	
+expected	create table T (a references T, b references T ‹from› a to b)	, from
+expected	create table T (a references T, b references T optional ‹between› a and b)	, between
+expected	create table T (a references T, b text ‹named› by b)	, named
 extra_bracket	alter table T alter column a set default - 10‹)›	
 extra_bracket	select a from T order by - 1‹)›	
 extra_bracket	select a from T where a and b or list(c, d from U)‹)›	

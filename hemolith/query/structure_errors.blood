@@ -185,8 +185,8 @@ priv fn says_optional(p: Parser) -> bool {
     false
 }
 
-/// Whether a default comes before the next token in the same field. In `default a null` or
-/// `default a not null`, an `is` could be missing.
+/// Whether a default comes before the next token in the same field. The token could be meant as part
+/// of it: in `default a null` or `default a not null`, an `is` could be missing.
 @cold
 priv fn follows_default(p: Parser) -> bool {
     for i in field_start(p)..p.at {
@@ -218,7 +218,8 @@ priv fn bad_option(mut p: Parser, is_reference: bool) -> Stop {
     if starts_if_exists(p) { return no_if_exists(mut p) }
     p.at = back
     if token.word is .From | .Between || (token.word == .Named && look(p, 1).word == .By) {
-        return stop(mut p, .Expected, span, "Put a comma before this line.", .Some(", ${lower(p, token)}"))
+        // In `default x between a and b`, it's more likely to be part of the default.
+        return stop(mut p, .Expected, span, "Put a comma before this line.", if follows_default(p) { .None } else { .Some(", ${lower(p, token)}") })
     }
     let text = lower(p, token)
     if text == "autoincrement" || text == "auto_increment" || text == "generated" || text == "identity" {
@@ -434,8 +435,8 @@ priv fn named_type_takes_nothing(mut p: Parser) -> Stop {
     if before == "index" || before == "key" { return index_apart(mut p, field) }
     let sized: [Word; 2] = [.Decimal, .Enum]
     for word in sized {
-        if typing_slips(text, word_text(word)) is .Some(_) {
-            return stop(mut p, .UnknownType, span_of(named), "There's no type called $text. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+        if typing_slips(text, word_text(word)) is .Some(slips) {
+            return stop(mut p, .UnknownType, span_of(named), "There's no type called $text. Did you mean ${word_text(word)}?", if slips == 1 { .Some(word_text(word)) } else { .None })
         }
     }
     let open = peek(p)

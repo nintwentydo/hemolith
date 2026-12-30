@@ -191,9 +191,10 @@ priv fn chained(mut p: Parser, first: Parsed) -> Stop {
         // In mathematics this means both, and in most databases it compares the first answer with `c`.
         return stop(mut p, .ComparisonChain, span_of(token), "Comparisons can't be chained. Compare twice and join them with and, as in a < b and b < c.", .None)
     }
-    // `a = b is null` and `a < b = c` ask about the first answer. `a = b = c` could mean that too, or
-    // that all three are equal, so only the writer knows.
-    let asks_first = token.word == .Is || (!is_order && (first_is_order || p.request.exprs[first.id.at.to_u64()] is .IsNull { .. }))
+    // `a = b is null` and `a < b = true` ask about the first answer. `a < b = c` could mean that too,
+    // or that `b` and `c` are equal, so only the writer knows.
+    let before_truth = first_is_order && look(p, 1).word is .True | .False
+    let asks_first = token.word == .Is || (!is_order && (before_truth || p.request.exprs[first.id.at.to_u64()] is .IsNull { .. }))
     let whole = written(p, first.span)
     let fix: Option<str> = if whole is .Some(text) { if asks_first { .Some("($text)") } else { .None } } else { .None }
     stop(mut p, .ComparisonChain, first.span, "Comparisons can't be chained. Put brackets around one, or join two with and.", move fix)
@@ -207,7 +208,8 @@ priv fn compared_with_null(mut p: Parser, op: CompareOp, sign: Token, left: Pars
     }
     let ask = if op == .NotEqual { "is not null" } else { "is null" }
     let message = "A missing value isn't equal to anything, or different from it, so this never matches. Use $ask."
-    if is_null(p, right) { return stop(mut p, .NullComparison, span, message, .Some(ask)) }
+    // `null = null` never matches, and `null is null` always does.
+    if is_null(p, right) { return stop(mut p, .NullComparison, span, message, if is_null(p, left) { .None } else { .Some(ask) }) }
     let fix: Option<str> = if written(p, right.span) is .Some(text) { .Some("$text $ask") } else { .None }
     stop(mut p, .NullComparison, span, message, move fix)
 }
@@ -339,9 +341,7 @@ priv fn unknown_function(mut p: Parser) -> Stop {
     for word in known {
         let name = word_text(word)
         if typing_slips(text, name) is .Some(_) {
-            // One other letter in a short name often makes another function, such as `sub` or `map`.
-            let is_sure = name.len() > 3 || (uses_letters_of(text, name) && uses_letters_of(name, text))
-            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean $name?", if is_sure { .Some(name) } else { .None })
+            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean $name?", if is_swapped(text, name) { .Some(name) } else { .None })
         }
     }
     if text == "average" || text == "mean" { return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean avg?", .Some("avg")) }
@@ -501,7 +501,8 @@ priv fn bad_typed_literal(mut p: Parser) -> Stop {
     }
     if text == "timestamptz" || text == "datetime" { return stop(mut p, .UnknownType, span_of(token), "Write a timestamp as timestamp '2026-12-31T09:30:00+11:00'.", .Some("timestamp")) }
     if text == "jsonb" { return stop(mut p, .UnknownType, span_of(token), "Write JSON as json '...'.", .Some("json")) }
-    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes as bytes '00ff'.", .Some("bytes")) }
+    // `bytea 'cafe'` is the four letters, and `bytes 'cafe'` is two bytes.
+    if text == "bytea" { return stop(mut p, .UnknownType, span_of(token), "Write bytes in hex, as in bytes '00ff'.", .None) }
     // `name like '...'` has the operator where a type would be.
     if foreign(mut p) is .Some(found) { return found }
     let word = shown(p, token)
@@ -613,7 +614,8 @@ priv fn unknown_source(mut p: Parser) -> Stop {
     let known: [Word; 4] = [.Paths, .Reachable, .Shortest, .Cheapest]
     for word in known {
         if typing_slips(lower(p, token), word_text(word)) is .Some(_) {
-            return stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+            let fix: Option<str> = if is_swapped(lower(p, token), word_text(word)) { .Some(word_text(word)) } else { .None }
+            return stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Did you mean ${word_text(word)}?", move fix)
         }
     }
     stop(mut p, .UnknownSource, span_of(token), "There's nothing called $text(...) to read from. Use a table, or paths, reachable, shortest or cheapest.", .None)
@@ -837,6 +839,10 @@ priv fn missing_where(mut p: Parser, action: Word) -> Stop {
         if recognised(mut p, [.Where, .And, .Or, .Is]) is .Some(found) { return found }
         let token = peek(p)
         if is_plain_name(token) && look(p, 1).kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual {
+            // In `update T set a = 1 b = 2`, a comma could be missing as well as a where.
+            if action == .Update && look(p, 1).kind == .Equal {
+                return stop(mut p, .Expected, span_of(token), "Write where before a condition, or a comma before another field.", .None)
+            }
             let text = shown(p, token)
             return stop(mut p, .Expected, span_of(token), "Write where before the condition.", .Some("where $text"))
         }
