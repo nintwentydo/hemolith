@@ -1,0 +1,152 @@
+"""One test for each reading about changing the structure. test_readings.py runs them with the rest."""
+import json
+
+from conformance.reference.serve import Server
+
+BASE = """create type Status as enum ('open', 'shut');
+create table Shop (n int);
+create table Bin (n int);
+create table Item (n int, c int, d decimal(2), f float, t text, s enum('a', 'b'), st Status, r references Shop optional inverse items,
+  b references Bin optional, j json optional);
+create table Knows (x references Shop, y references Shop, k int);
+"""
+ROW = "insert into Item set n = 1, c = 5, d = 2.50, f = 1, t = 'x', s = 'a', st = 'open'"
+SHOPS = ("insert into Shop set n = 1; insert into Shop set n = 2; insert into Knows set x = one(Shop where n = 1), y = one(Shop where n = 2), k = 1; "
+         "insert into Knows set x = one(Shop where n = 2), y = one(Shop where n = 1), k = 1")
+
+
+class StructureReadings:
+    def tries(self, code, *asks):
+        """Runs some requests on a new database. All but the last have to work, and the last gives this code, or works if it's None."""
+        server = Server()
+        self.assertEqual(server.answer(json.dumps({"open": {"schema": BASE, "rows": {}}}).encode()), {"ok": True})
+        for number, ask in enumerate(asks, 1):
+            reply = server.answer(json.dumps({"ask": ask}).encode())
+            self.assertEqual(reply.get("error", {}).get("code"), code if number == len(asks) else None, (ask, reply))
+        return reply
+
+    def item(self, code, change, *more):
+        return self.tries(code, ROW, f"alter table Item {change}", *more)
+
+    def shows(self, rows, *asks):
+        self.assertEqual(self.tries(None, *asks)["rows"], rows, asks)
+
+    def test_convert_types(self):
+        for change, code in {"c type decimal(1)": None, "c type float": None, "d type decimal(1)": None, "d type decimal(0)": "does_not_fit",
+                             "d type int": "does_not_fit", "s type enum('b', 'a')": None, "s type enum('b')": "does_not_fit", "st type enum('open')": None,
+                             "s type Status": "does_not_fit", "r type references Bin | Shop": None}.items():
+            self.item(code, f"alter column {change}")
+        kinds = {"c": "int", "d": "decimal(2)", "f": "float", "t": "text", "s": "enum('a', 'b')", "r": "references Shop", "j": "json"}
+        works = {("c", "d"), ("c", "f"), ("d", "c"), ("d", "d"), ("s", "s"), ("r", "r")}
+        for old in kinds:
+            for new, words in kinds.items():
+                self.tries(None if (old, new) in works else "cannot_convert", f"alter table Item alter column {old} type {words}")
+
+    def test_same_type(self):
+        self.item(None, "alter column d type decimal(2), alter column s type enum('a', 'b'), alter column r type references Shop, alter column st type Status")
+        self.item("cannot_convert", "alter column c type int")
+
+    def test_converted_default(self):
+        self.tries("does_not_fit", "alter table Item alter column d set default 1.5; alter table Item alter column d type int")
+        self.shows([["7.00"]], "alter table Shop add column c int default 7, add column e int optional; insert into Shop set n = 1",
+                   "alter table Shop alter column c type decimal(2); insert into Shop set n = 2; select c from Shop where n = 2")
+
+    def test_check_after_type(self):
+        self.tries("type_mismatch", "alter table Item add check (c > n)", "alter table Item alter column c type float")
+        self.tries("choice_in_check", "alter table Item add check (s = 'a')", "alter table Item alter column s type enum('b')")
+        self.tries("check_failed", ROW, "alter table Item add check (s < 'b')", "alter table Item alter column s type enum('b', 'a')")
+        self.tries("check_failed", "alter table Item add check (c < 5)", "alter table Item alter column c type decimal(1)", ROW)
+
+    def test_structure_in_turn(self):
+        self.tries("does_not_fit", ROW, "alter table Item alter column r drop optional; update Item set r = null where true")
+        self.tries("unique_clash", ROW, ROW, "alter table Item add unique (n); delete from Item where true")
+        self.tries(None, ROW, ROW, "delete from Item where true; alter table Item add unique (n)")
+
+    def test_structure_list(self):
+        twice = "alter table Item alter column c type decimal(1)", "alter table Item alter column c type decimal(2)"
+        self.tries("converted_twice", "; ".join(twice))
+        self.tries(None, "; select n from Shop; ".join(twice))
+        self.tries("converted_twice", "create table New (c int); alter table New alter column c type float")
+        self.tries(None, "drop table Bin; drop table Item")
+        self.tries("table_in_use", "drop table Bin; select n from Shop; drop table Item")
+
+    def test_new_field_rows(self):
+        self.shows([[4]], ROW, "alter table Item add column e int optional default 4; select e from Item")
+        self.shows([[None]], ROW, "alter table Item add column e int optional; select e from Item")
+        self.shows([[1, 2]], ROW, ROW, "alter table Item add column e timestamp default now(); select count(distinct e) as a, count(e) as b from Item")
+
+    def test_drop_rules_first(self):
+        for rule in ("unique (c)", "check (c > 0)", "named by c"):
+            self.tries("field_in_use", f"alter table Item add {rule}, drop column c")
+            self.tries(None, f"alter table Item add {rule}, drop {rule}, drop column c")
+        self.tries("field_in_use", "create index on Item (n, c desc); alter table Item drop column c")
+        self.tries("field_in_use", "alter table Knows add from x to y, drop column y")
+        self.tries(None, "alter table Item alter column c set default 5, drop column c, drop column r")
+
+    def test_rename_follows(self):
+        self.tries("unique_clash", ROW, "alter table Item add unique (c), rename column c to e, rename to Thing", ROW.replace("Item", "Thing").replace("c =", "e ="))
+        self.tries("field_in_use", "alter table Item add check (c > 0), rename column c to e")
+        self.shows([[2]], SHOPS, "alter table Knows add from x to y, rename column x to a; alter table Shop rename to Store; select count(*) as n from paths(Knows, 2)")
+
+    def test_last_one(self):
+        self.tries("bad_rule", "alter table Shop drop column n")
+        self.tries(None, "alter table Shop add column m int, drop column n")
+        self.tries("bad_rule", "alter table Item alter column s drop value 'a', alter column s drop value 'b'")
+
+    def test_id_stays(self):
+        for change in ("rename column id to x", "drop column id", "alter column id type int", "alter column id set default 1"):
+            self.tries("id_fixed", f"alter table Shop {change}")
+
+    def test_dropped_table_ids(self):
+        add = "insert into Free set id = '019b0000-0000-7000-8000-0000000000aa', n = 1"
+        self.tries("id_taken", "create table Free (n int)", add, "delete from Free where true", add)
+        self.tries(None, "create table Free (n int)", add, "drop table Free with data; create table Free (n int); " + add)
+
+    def test_both_ways_later(self):
+        self.tries("unique_clash", SHOPS, "alter table Knows add unique (x, y)", "alter table Knows add between x and y")
+        self.tries(None, SHOPS, "alter table Knows add unique (x, y)", "alter table Knows add from x to y")
+        self.tries("one_end_unique", "alter table Knows add unique (x)", "alter table Knows add between x and y")
+
+    def test_one_reference_end(self):
+        for change in ("set optional", "type references Shop | Bin"):
+            self.tries("bad_ends", f"alter table Knows add from x to y, alter column x {change}")
+            self.tries(None, f"alter table Knows add from x to y, drop from x to y, alter column x {change}")
+        self.tries("bad_ends", "alter table Knows add between x and y, alter column x type references Bin")
+
+    def test_enum_types(self):
+        self.tries(None, "alter type Status add value 'lost'", ROW.replace("open", "lost"))
+        self.tries("reserved_name", "create type Date as enum ('x')")
+        self.tries("type_in_use", "drop type Status")
+        self.tries(None, "alter table Item drop column st; drop type Status; create type Status as enum ('x')")
+
+    def test_own_choices(self):
+        self.tries(None, "alter table Item alter column s add value 'c'")
+        self.tries("bad_field_option", "alter table Item alter column st add value 'c'")
+        self.tries("bad_field_option", "alter table Item alter column n add value 'c'")
+
+    def test_new_choice_last(self):
+        self.shows([["b"], ["0"]], ROW, ROW, "alter table Item alter column s add value '0', alter column s rename value 'a' to 'z'; update Item set s = 'b' where true; "
+                   + ROW.replace("'a'", "'0'") + "; select distinct s from Item order by s")
+
+    def test_rule_names(self):
+        self.tries("duplicate_name", "alter table Shop add constraint r unique (n), add constraint r check (n > 0)")
+        self.tries(None, "alter table Shop add constraint r unique (n); alter table Bin add constraint r unique (n)")
+        self.tries(None, "alter table Item add constraint r unique (n, c), drop unique (c, n), add constraint r check (n > 0), drop check (( n>0 ))")
+
+    def test_drop_nothing(self):
+        for change in ("alter column n drop default", "alter column n drop optional", "alter column r set optional", "alter column b drop inverse"):
+            self.tries(None, f"alter table Item {change}")
+        for change in ("drop constraint x", "drop unique (n)", "drop check (n > 0)", "drop named by n"):
+            self.tries("unknown_rule", f"alter table Item {change}")
+        self.tries("unknown_index", "drop index x")
+        self.tries("unknown_type", "drop type X")
+        self.tries("unknown_choice", "alter table Item alter column s drop value 'x'")
+
+    def test_named_by_words(self):
+        self.tries(None, "alter table Item add named by t, drop named by t, add named by n")
+        self.tries("bad_rule", "alter table Item add named by t, add named by n")
+        self.tries("bad_rule", "alter table Item add named by j")
+
+    def test_index_order(self):
+        self.tries(None, "create index on Item (n, c); create index on Item (n, c desc); create index on Item (n desc, c)")
+        self.tries("bad_rule", "create index on Item (n, c desc); create index on Item (n asc, c desc)")

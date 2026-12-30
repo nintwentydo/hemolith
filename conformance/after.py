@@ -1,0 +1,122 @@
+"""What a question says about its tables after a request that changed them. See "After a structure change" in format.md.
+
+The new fields come from the question and never from the program or the reference, so a mistake in either still shows.
+"""
+import re
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
+
+from .reference import text as t
+from .reference.errors import Refused
+from .reference.schema import Declarer, Field, Schema, Table
+
+LINE = re.compile(r"table (\w+)(?: to (\w+))?(?: (\(.*\)))?", re.ASCII)
+
+
+class BadQuestion(Exception):
+    """A question that's written wrongly, so running it would prove nothing."""
+
+
+@dataclass(frozen=True)
+class TableLine:
+    """`+` is a new table, `-` is one that's gone, and `~` is one with another name or other fields."""
+    sign: str
+    name: str
+    to: str | None
+    fields: dict | None         # name to Field, and it's every field the table has now
+
+
+class Unsaid:
+    """Stands where a row has a new field, or one with a new type, until the question says what's in it."""
+
+
+UNSAID = Unsaid()
+
+
+def read_line(line):
+    """A line about a table, or None if it's about a row."""
+    sign, _, rest = line.partition(" ")
+    found = LINE.fullmatch(rest)
+    if sign not in ("+", "-", "~") or not found:
+        return None
+    name, to, fields = found.groups()
+    if sign == "-" and (to or fields) or sign == "+" and to or sign == "~" and not (to or fields):
+        raise BadQuestion(f"This line about a table makes no sense: {line[:80]}")
+    return TableLine(sign, name, to, read_fields(name, fields) if fields else None)
+
+
+def read_fields(name, text):
+    try:
+        (made,) = t.parse(f"create table {name} {text}")
+        if made.uniques or made.checks or made.ends or any(f.unique or f.default or f.checks or f.inverse or f.on_delete for f in made.fields):
+            raise BadQuestion(f"Give {name} only its fields and their types here. The rows can't show the rest.")
+        declarer = Declarer(Schema(), None)
+        found = {f.name: Field(f.name, declarer.type(f), f.optional) for f in made.fields}
+    except Refused as error:
+        raise BadQuestion(f"The fields of {name} don't make sense: {error.message}") from None
+    if len(found) != len(made.fields):
+        raise BadQuestion(f"{name} has two fields with one name.")
+    return found
+
+
+def form(type):
+    """What decides how a value is written. An enum is only its text, whatever the choices are."""
+    return type.name, type.places, len(type.tables) > 1
+
+
+def follow(lines, schema, tables, used, labels, add_new):
+    """Applies the lines about tables. Rows keep the fields that are still there with values written the same way. Any other field
+    is UNSAID until a line about the row fills it in. `add_new` finds the fields of a new table from the request."""
+    changed = [x for x in lines if x.sign != "+"]
+    for x in changed:
+        if x.name not in schema.tables:
+            raise BadQuestion(f"--- after changes the table {x.name}, which wasn't there.")
+        if sum(x.name == other.name for other in changed) > 1:
+            raise BadQuestion(f"--- after has two lines about the table {x.name}.")
+    old = {x.name: (schema.tables.pop(x.name), tables.pop(x.name), used.pop(x.name)) for x in changed}
+    moved = {}
+    for x in changed:
+        table, rows, ids = old[x.name]
+        if x.sign == "-":
+            continue
+        name = moved[x.name] = x.to or x.name
+        if name in schema.tables:
+            raise BadQuestion(f"--- after gives two tables the name {name}.")
+        fields = table.fields if x.fields is None else x.fields
+        kept = {f for f in fields if f in table.fields and form(fields[f].type) == form(table.fields[f].type)}
+        schema.tables[name] = replace(table, name=name, fields=dict(fields))
+        tables[name] = {id: {"id": id, **{f: row[f] if f in kept else UNSAID for f in fields}} for id, row in rows.items()}
+        used[name] = ids
+    for label, (table, id) in labels.items():
+        if table in old:
+            labels[label] = moved.get(table, ""), id        # A row whose table is gone isn't in any.
+    new = [x for x in lines if x.sign == "+"]
+    if any(x.fields is None for x in new):
+        add_new()
+    for x in new:
+        if x.name in tables or x.fields and x.name in schema.tables:
+            raise BadQuestion(f"--- after says the request made {x.name}, and it was there before.")
+        if x.fields:
+            schema.tables[x.name] = Table(x.name, fields=dict(x.fields))
+        elif x.name not in schema.tables:
+            raise BadQuestion(f"--- after says the request made {x.name}, and it didn't.")
+        tables[x.name], used[x.name] = {}, set()
+    for name in set(schema.tables) - set(tables):       # The request made it and took it away again.
+        del schema.tables[name]
+
+
+def check_said(tables, said):
+    """Every new field of every row needs a value. Without this, a wrong one could pass."""
+    for name, rows in tables.items():
+        for id, row in rows.items():
+            for field, value in row.items():
+                if value is UNSAID:
+                    raise BadQuestion(f"--- after doesn't say what {field} is now in the row {said(id)} of {name}.")
+
+
+def read_misfits(count, rows, unlabel):
+    """The rows a refusal lists, as labels or IDs. A unique rule's are pairs, written a+b."""
+    rows = [[unlabel(x) for x in row.split("+")] for row in rows]
+    if len(rows) != min(count, 10) or len({len(row) for row in rows}) > 1 or any(len(row) > 2 for row in rows):
+        raise BadQuestion(f"misfits {count} needs its first {min(count, 10)} rows after it, each one a label, or all of them pairs such as @a+@b.")
+    return {"count": count, "rows": [row if len(row) == 2 else row[0] for row in rows]}

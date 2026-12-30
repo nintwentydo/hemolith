@@ -7,6 +7,7 @@ from .check import Change, Checker, Make, Read
 from .errors import Refused
 from .evaluate import MOST_WORK, Evaluator, Frame, show
 from .schema import NOW, Schema
+from .structure import Step, settle
 from .values import ID, NULL, Ref, from_json, read_id, to_json
 
 
@@ -37,8 +38,10 @@ class Database:
         state = State()
         work = Work(state, self)
         for plan in self.check(state, schema, {}):
+            if isinstance(plan, Step) and plan.what == "create type":
+                continue
             if not isinstance(plan, Make):
-                raise Refused("syntax", "Only create table and create index can go in a schema.")
+                raise Refused("syntax", "Only create table, create index and create type can go in a schema.")
             state.add_table(plan.table)
         for name, found in rows.items():
             if name not in state.schema.tables:
@@ -57,13 +60,18 @@ class Database:
         plans = self.check(state, text, params or {})
         work, answer, changed = Work(state, self), None, 0
         for plan in plans:
+            if isinstance(plan, (Read, Change)):
+                settle(work)
             answer = None
             if isinstance(plan, Read):
                 answer = work.evaluator.read(plan)
             elif isinstance(plan, Make):
                 state.add_table(plan.table)
+            elif isinstance(plan, Step):
+                plan.run(work)
             else:
                 changed += work.change(plan)
+        settle(work)
         work.finish()
         self.state = state
         return answer, changed
@@ -92,6 +100,7 @@ class Work:
         self.evaluator = Evaluator(state, database.most_work)
         self.moment = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         self.gone = set()
+        self.refused = {}       # why a list of structure changes can't go ahead, by table
 
     def load(self, table, row):
         for name in row:

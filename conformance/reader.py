@@ -6,22 +6,20 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import compare
+from . import after, compare
+from .after import BadQuestion
 from .compare import Loose, problem, row_problem, split_type
 from .reference import text as t
 from .reference.check import Checker
 from .reference.errors import Refused
 from .reference.schema import Schema
+from .reference.structure_text import OWN
 from .reference.values import from_json, to_json
 
 HERE = Path(__file__).resolve().parent
 sys.setrecursionlimit(20_000)       # A request can nest 128 levels, and reading one takes several calls for each.
 PARTS = ("schema", "rows", "ask", "params", "answer", "answer any order", "answer tied", "refuse", "changed", "after",
          "sql", "sqlite", "postgres")
-
-
-class BadQuestion(Exception):
-    """A question that's written wrongly, so running it would prove nothing."""
 
 
 @dataclass
@@ -34,6 +32,7 @@ class Step:
     code: str | None = None
     mentions: list = field(default_factory=list)
     blockers: list = field(default_factory=list)
+    misfits: dict | None = None
     changed: int | None = None
     after: list | None = None
     sql: dict = field(default_factory=dict)
@@ -195,11 +194,14 @@ class Data:
             raise BadQuestion(f"{where} has a value that doesn't fit: {error.message}") from None
 
 
-def add_tables(schema, text, only_tables=False):
-    """Adds the tables a request makes, so the runner knows the type of each field."""
+def add_tables(schema, text, only_tables=False, changes=False):
+    """Adds the tables a request makes, so the runner knows the type of each field. `changes` follows what it does to the others
+    as well, and gives the structure at the end."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex)) or only_tables]
-        Checker(schema, {}, text).request(made)
+        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex, *(OWN if changes else ()))) or only_tables]
+        checker = Checker(schema, {}, text)
+        checker.request(made)
+        return checker.schema
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None
 
@@ -349,7 +351,7 @@ class Reader:
         elif word == "refuse":
             if done:
                 raise BadQuestion("One --- ask has two results.")
-            self.refusal(step, rest, body)
+            self.refusal(step, rest, body, lambda label: question.data.unlabel(label, labels))
         elif word == "changed" and re.fullmatch(r"\d{1,9}", rest, re.ASCII):
             if step.code or step.changed is not None:
                 raise BadQuestion("--- changed is here twice, or it follows a refusal.")
@@ -427,18 +429,21 @@ class Reader:
                        else v for v in members]
         return Loose.any_order(members) if loose else members
 
-    def refusal(self, step, code, body):
+    def refusal(self, step, code, body, unlabel):
         if code not in self.codes:
             raise BadQuestion(f"There's no error code called {code!r}.")
         step.code = code
         for line in filter(None, map(str.strip, body)):
             blocked = re.fullmatch(r"blocked by (\w+)\.(\w+) (\d{1,9})", line, re.ASCII)
+            misfits = re.fullmatch(r"misfits (\d{1,9})((?: \S+)*)", line, re.ASCII)
             if line.startswith("mentions "):
                 step.mentions.append(line[9:].strip())
+            elif misfits and step.misfits is None:
+                step.misfits = after.read_misfits(int(misfits[1]), misfits[2].split(), unlabel)
             elif blocked:
                 step.blockers.append({"table": blocked[1], "field": blocked[2], "count": int(blocked[3])})
             else:
-                raise BadQuestion(f"After --- refuse, use mentions or blocked by. It says {line[:80]!r}")
+                raise BadQuestion(f"After --- refuse, use mentions, blocked by or misfits. It says {line[:80]!r}")
         if code == "delete_blocked" and not step.blockers:
             raise BadQuestion("A blocked delete needs a line for each field in the way, such as blocked by Trip.place 2.")
         if step.blockers and code != "delete_blocked":
@@ -448,12 +453,12 @@ class Reader:
         """Each one has to be a reference in the tables there are by then, with a row in the way."""
         schema = question.data.schema.copy()
         for step in question.steps:
-            if any(sign == "table" for sign, *_ in step.after or ()):
-                add_tables(schema, step.ask)
+            none = {name: {} for name in schema.tables}
+            after.follow([line for sign, line, *_ in step.after or () if sign == "table"], schema, none, dict(none), {},
+                         lambda: add_tables(schema, step.ask))
             if not step.blockers:
                 continue
-            there = schema.copy()
-            add_tables(there, step.ask)
+            there = add_tables(schema.copy(), step.ask, changes=True)
             references = {(table.name, f.name) for table, f in there.references()}
             named = [(b["table"], b["field"]) for b in step.blockers]
             for (table, name), b in zip(named, step.blockers):
@@ -469,11 +474,11 @@ class Reader:
         found = []
         for line in filter(None, map(str.strip, body)):
             sign, _, rest = line.partition(" ")
-            table = re.fullmatch(r"table (\w+)", rest, re.ASCII)
+            table = after.read_line(line)
             row = re.fullmatch(r"(\w+)(?: ([^\s{]+))? (\{.*\})", rest)
             changed = re.fullmatch(r"(\S+) (\{.*\})", rest)
-            if sign == "+" and table:
-                found.append(("table", table[1], None, None))
+            if table:
+                found.append(("table", table, None, None))
             elif sign == "+" and row:
                 found.append(("+", row[1], row[2], self.fields(row[3])))
                 if row[2]:

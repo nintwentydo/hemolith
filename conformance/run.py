@@ -13,6 +13,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
+from conformance import after  # noqa: E402
 from conformance.compare import Loose, difference, key, problem, show  # noqa: E402
 from conformance.reader import BadQuestion, Codes, Label, Reader, add_tables, known_readings  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
@@ -53,24 +54,19 @@ class Expected:
 
     def follow(self, step, actual):
         """Applies --- after. New rows take their IDs from the dump, if one there matches them."""
-        for sign, table, label, given in step.after or ():
-            if sign == "table":
-                add_tables(self.schema, step.ask)
-                break
+        after.follow([line for sign, line, _, _ in step.after or () if sign == "table"], self.schema, self.tables, self.used,
+                     self.labels, lambda: add_tables(self.schema, step.ask))
         before = {name: set(rows) for name, rows in self.tables.items()}
         for sign, table, label, given in step.after or ():
-            if sign == "table":
-                if table not in self.schema.tables or table in self.tables:
-                    raise BadQuestion(f"--- after says the request made {table}, and it didn't.")
-                self.tables[table], self.used[table], before[table] = {}, set(), set()
-            elif sign in "-~":
+            if sign in "-~":
                 table, id = self.labels[label]
-                if id not in self.tables[table]:
+                if id not in self.tables.get(table, ()):
                     raise BadQuestion(f"--- after changes {label!r}, which was already gone.")
                 if sign == "-":
                     del self.tables[table][id]
                 else:
                     self.tables[table][id] = self.tables[table][id] | self.values(table, given)
+        after.check_said(self.tables, self.said)
         self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
 
     def add_rows(self, new, before, actual):
@@ -206,6 +202,9 @@ def check_reply(step, reply, expected, codes):
                     map(str, map(key_of, step.blockers))):
                 wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
                 raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
+        if step.misfits and key_of(relabel(step.misfits, expected.labels)) != key_of(error.get("misfits")):
+            raise Wrong(f"The rows that don't fit should be {json.dumps(relabel(step.misfits, expected.labels))}, and they are "
+                        f"{json.dumps(error.get('misfits'))}.")
         if code != step.code and len(meanings) > 1:
             codes.needed[code, step.code] += 1
         return

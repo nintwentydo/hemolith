@@ -1,7 +1,9 @@
 """What a database declares: tables, fields, references, ends and rules."""
+import itertools
 from dataclasses import dataclass, field, replace
 
 from .errors import Refused
+from .text import no_type
 from .values import MOST_PLACES, SIMPLE, SORTABLE, Type, decimal, read_int
 
 
@@ -12,6 +14,7 @@ class Field:
     optional: bool = False
     default: object = None      # a value, or NOW
     on_delete: str = "restrict"
+    enum: str | None = None     # the name of its enum type, if it uses one
 
 
 @dataclass(frozen=True)
@@ -37,7 +40,10 @@ class Table:
     uniques: list = field(default_factory=list)     # tuples of field names
     checks: list = field(default_factory=list)      # (checked condition, its text)
     ends: Ends | None = None
-    indexes: list = field(default_factory=list)     # (name or None, field names)
+    indexes: list = field(default_factory=list)     # (name or None, field names, the ones that are desc)
+    rule_names: dict = field(default_factory=dict)  # a rule's name to its field names, or to a check's text
+    named_by: str | None = None
+    made: int = field(default_factory=itertools.count().__next__)      # goes up with each new table, and stays when it's renamed
 
 
 NOW = object()      # a starting value of now()
@@ -47,12 +53,14 @@ MOST_CHOICE = 255      # bytes in one choice of an enum
 
 
 class Schema:
-    def __init__(self, tables=()):
+    def __init__(self, tables=(), types=()):
         self.tables = {t.name: t for t in tables}
+        self.types = dict(types)        # an enum type's name to its choices
 
     def copy(self):
-        """A copy that can gain tables, ways back and indexes without touching this one."""
-        return Schema(replace(t, ways=dict(t.ways), indexes=list(t.indexes)) for t in self.tables.values())
+        """A copy that can change without touching this one."""
+        return Schema((replace(t, fields=dict(t.fields), uniques=list(t.uniques), checks=list(t.checks), rule_names=dict(t.rule_names),
+                               ways=dict(t.ways), indexes=list(t.indexes)) for t in self.tables.values()), self.types)
 
     def references(self):
         """Every reference in the database, as (table, field)."""
@@ -75,7 +83,8 @@ class Declarer:
                 raise Refused("duplicate_name", "Every row already has a field called 'id'.", f.at)
             if f.name in table.fields:
                 raise Refused("duplicate_name", f"{table.name} has two fields called {f.name!r}.", f.at)
-            table.fields[f.name] = Field(f.name, self.type(f), f.optional, None, f.on_delete or "restrict")
+            table.fields[f.name] = Field(f.name, self.type(f), f.optional, None, f.on_delete or "restrict",
+                                         self.enum_name(f))
         self.schema.tables[table.name] = table
         self.finish_waiting(table)
         for f in new.fields:
@@ -107,12 +116,15 @@ class Declarer:
         table = self.checker.table(new.table, new.table_at)
         self.rule_fields(table, new.fields, new.table_at, "An index")
         others = [i for t in self.schema.tables.values() for i in t.indexes]
-        if new.name and any(name == new.name for name, _ in others):
+        if new.name and any(name == new.name for name, _, _ in others):
             raise Refused("duplicate_name", f"There's already an index called {new.name!r}.", new.name_at)
-        if any(fields == new.fields for _, fields in table.indexes):
+        if any(fields == new.fields for _, fields, down in table.indexes if down == new.down):
             raise Refused("bad_rule", f"{table.name} already has an index on {', '.join(new.fields)}.", new.table_at)
-        table.indexes.append((new.name, new.fields))
+        table.indexes.append((new.name, new.fields, new.down))
         return table
+
+    def enum_name(self, f):
+        return f.details[0][0] if f.type == "named" else None
 
     def type(self, f):
         if f.type in SIMPLE:
@@ -123,6 +135,11 @@ class Declarer:
             if places is None or places > MOST_PLACES:
                 raise Refused("bad_rule", f"A decimal can have 0 to {MOST_PLACES} places.", at)
             return decimal(places)
+        if f.type == "named":
+            name, at = f.details[0]
+            if name not in self.schema.types:
+                raise Refused("syntax", no_type(name, self.schema.types), at)
+            return Type("enum", choices=self.schema.types[name])
         names = []
         for name, at in f.details:
             if name in names:

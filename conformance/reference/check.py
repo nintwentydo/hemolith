@@ -225,13 +225,19 @@ class Checker:
     def __init__(self, schema, params, text=""):
         self.schema, self.params, self.text = schema, params, text
         self.declarer = Declarer(schema, self)
+        from .structure import Changer      # It uses the nodes above, so it can't be read any sooner.
+        self.changer = Changer(self)
 
     def request(self, statements):
         plans = [self.statement(s) for s in statements]
+        self.changer.end_list()
         self.declarer.finish()
         return plans
 
     def statement(self, s):
+        own = self.changer.statement(s)
+        if own:
+            return own
         if isinstance(s, t.Select):
             return self.select(s)
         if isinstance(s, t.Create):

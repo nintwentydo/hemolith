@@ -5,12 +5,13 @@ import unittest
 
 from conformance.reader import known_readings
 from conformance.reference.serve import Server
+from conformance.tests.structure_readings import StructureReadings
 from conformance.tests.test_language import ANA, BO, CY, Case, row_id
 
 LEFT = "create table A (n int);\n"
 
 
-class Readings(Case):
+class Readings(StructureReadings, Case):
     def table(self, code, *schemas):
         for schema in schemas:
             with self.subTest(schema):
@@ -613,6 +614,8 @@ class Readings(Case):
     def test_heading_text(self):
         reply = self.ask("select number, customer.name, qty +  1, sum(1 from tags), one(Post).title, (number), (customer.name) from Item limit 1")
         self.assertEqual([h for h, _ in reply["columns"]], ["number", "name", "qty +  1", "sum(1 from tags)", "title", "(number)", "(customer.name)"])
+
+    # The ones about changing the structure are in structure_readings.py.
 
     def test_every_reading_has_a_test(self):
         tested = {name[5:].replace("_", "-") for name in dir(self) if name.startswith("test_")} - {"every-reading-has-a-test"}

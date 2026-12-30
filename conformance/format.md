@@ -12,7 +12,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 | `{"ask": "select …", "params": {"n": 5}}` | an answer, or an error |
 | `{"dump": true}` | `{"tables": {"Shipment": [{"id": "…", "number": 1, …}]}}` |
 
-- `open` throws away the current database and starts a new one with these tables and rows. Each row is an object with its `id`. A field that's `null` or left out is missing. Starting values don't apply.
+- `open` throws away the current database and starts a new one with these tables and rows. The schema can hold `create table`, `create index` and `create type`. Each row is an object with its `id`. A field that's `null` or left out is missing. Starting values don't apply.
 - `ask` runs one request. It can hold several statements. The database carries over to the next line.
 - `dump` gives every row of every table, with every field. The runner uses it to check that nothing else changed.
 - If your program stops, the runner marks that question as failed, starts it again and carries on.
@@ -30,6 +30,18 @@ The runner starts your program once and keeps it open. It writes one JSON object
 {"error": {"code": "delete_blocked", "message": "…", "line": 1, "column": 8,
            "blockers": [{"table": "Inspection", "field": "shipment", "count": 2}]}}
 ```
+
+**When saved rows don't fit a structure change**, the error says which ones in `misfits`. That goes for `does_not_fit`, `unique_clash`, `check_failed`, `not_empty` and `loses_data`, but not when an insert or update breaks a rule.
+
+```json
+{"error": {"code": "does_not_fit", "misfits": {"count": 12, "rows": ["019b…01", "019b…05"]}}}
+{"error": {"code": "unique_clash", "misfits": {"count": 1, "rows": [["019b…01", "019b…02"]]}}}
+```
+
+- `count` is every row that doesn't fit for the reason given. `rows` has the IDs of the first 10, lowest first.
+- A unique rule has pairs. Each row that repeats another one's values is beside the row with the lowest ID that has the same ones, and that one comes first. They're sorted by the first ID, then the second. `count` is how many rows repeat.
+- With `not_empty` and `loses_data`, it's every row of the table.
+- If several changes don't fit, the error is about one of them: the table that was made first, then the earliest change, then the field that was made first. That's among changes with no other statement between them.
 
 An error is the whole reply. Leave `error` out of an answer, instead of sending `null`. A reply to `ask` has nothing but `columns`, `rows` and `changed`. The replies to `open` and `dump` are exactly the ones above. The runner fails a question if a reply has anything else, or can't be read exactly:
 
@@ -110,6 +122,24 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `underflow` | A float result that isn't zero, and is too small for a float to hold |
 | `work_limit` | The request needs too much work |
 
+These come from changing the structure. The first five depend on the rows there are when the change runs.
+
+| Code | When |
+| --- | --- |
+| `loses_data` | Dropping a field or a table that has rows, without `with data` |
+| `not_empty` | A new required field with no default, in a table that has rows |
+| `does_not_fit` | A saved value that can't become the new type exactly, a missing value in a field that's now required, or a choice or a target table that a row still uses. Also a default that can't become its field's new type. |
+| `unique_clash`, `check_failed` | As above. Saved rows break a new rule, or a check that's asked again after its field changed type. |
+| `cannot_convert` | A type that never becomes the other, even in an empty table |
+| `converted_twice` | A field that changes type twice in one list of changes, or in the list that adds it |
+| `field_in_use` | Dropping a field that a check, a unique rule, an index, the ends or `named by` uses, or renaming one that a check names |
+| `table_in_use` | Dropping a table that another table can point to |
+| `type_in_use` | Dropping an enum type that a field uses |
+| `choice_in_check` | Renaming or dropping a choice that a check names, or a new type that leaves it out |
+| `choice_in_use` | Dropping a choice that's a field's default |
+| `one_end_unique` | A unique rule on only one end of a two-way link, when a table that already exists would get one. In `create table` it's `bad_rule`. |
+| `unknown_rule`, `unknown_index`, `unknown_type`, `unknown_choice` | Changing or dropping one that isn't there. A field with a type that isn't there is `syntax`. |
+
 If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give it a list:
 
 ```json
@@ -156,7 +186,7 @@ The parts, in the order they happen:
 | `--- answer` | The headings and types as one JSON object, then one JSON array per row. The rows are in order. |
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
-| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. |
+| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits 1 @i1+@i2`. |
 | `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |
@@ -166,12 +196,35 @@ A row in `after` starts with `+` for a new row, `-` for one that's gone, or `~` 
 - **A new row** can have a label, as in `+ Warehouse F {"name": "F"}`. Then `"@F"` works in the same part and in later asks of that question. The runner finds the row by its fields and ignores its ID, unless the line gives an `id`. A field you leave out has to be missing.
 - **A new table** is listed as `+ table Thing`, and its rows as usual. A new table that isn't listed is a failure, and so is one left behind after a refusal, even if it's empty.
 
+- **A changed table** gets a line of its own, as the next section says.
+
 ```text
 --- after
 ~ s1 {"cost": 800}
 + Shipment {"number": 8, "origin": "@A", "destination": "@D", "cost": 2500, "weight": null}
 - s2
 ```
+
+**After a structure change**, say what the tables are now, and then what's in their rows:
+
+| Line | Means |
+| --- | --- |
+| `~ table Item (n int, price decimal(4))` | These are all the fields `Item` has now. Each has its type, and perhaps `optional`. |
+| `~ table Item to Thing` | It has another name. Its fields can follow, if they changed too. |
+| `- table Item` | It's gone, and so are its rows. |
+| `+ table Thing (n int)` | A new table. Its fields are only needed if the request also changes them, or uses an enum type. |
+
+```text
+--- after
+~ table Item (n int, price decimal(4), size int optional)
+~ i1 {"price": "1.5000", "size": null}
+~ i2 {"price": "2.0000", "size": 7}
+```
+
+- **Every row needs a value for a field that's new, renamed, or written differently now**, even if it's missing. If one has no value, the runner refuses the question.
+- The other fields have to hold what they held before, unless a row's line says otherwise. A field that isn't in the list has to be gone from every row.
+- Write an enum as `enum('a', 'b')` and a reference as `references A | B`. If the choices changed, list the fields again before a row uses a new choice. A reference that can name several tables is written with its table, so list its rows if one of those tables gets another name.
+- Rules, defaults, indexes and ends can't be seen in the rows. Ask something that depends on them.
 
 Rows have labels. In a `.rows` file a table line names the fields, and each row line has a label and a JSON array:
 
