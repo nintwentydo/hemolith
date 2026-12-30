@@ -109,6 +109,69 @@ test "damage: in any page or block, everything's there or it says so" (seed: u64
     }
 }
 
+/// Some saves, then a quiet moment, and then the program dies. The log only grows here, so it's full of saves the root doesn't have.
+priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { std.sys.Fs, Drive } fails { Wrong } {
+    new_folder()?
+    let opened = come_back(mut a, Options { log_limit: 10_000_000, ..small() })?
+    let .Some(db) = move opened else { fail Wrong.Unreadable }
+    defer db.close()
+    let s = ok(try db.open_session())?
+    defer s.close()
+    for i in 0u64..saves { app_saves(mut a, s, 10 * stir(seed + i) + 3, false)? }
+    if rests { ok(try s.upkeep())? }
+    // Closing leaves a note too, so that has to fail.
+    Drive.set_faults(Faults { write: 1 })
+}
+
+/// Harms the log in one way at a time, and gives how many opened with everything there, refused, and lost something.
+priv fn harm_log(seed: u64, saves: u64, rests: bool, cuts_short: bool) -> (u64, u64, u64) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app()
+        let went: Option<()> = try quiet_then_dies(mut a, seed, saves, rests)
+        Drive.set_faults(Faults {})
+        Drive.all_let_go()
+        if went.is_none() || outcome_then_back(a) != .Right { return (0, 0, 1000) }
+        let files = [Drive.find("data"), Drive.find("log0"), Drive.find("log1")]
+        let good = [Drive.bytes(f, false) for f in files]
+        let (right, refused, lost) = (0u64, 0u64, 0u64)
+        for f in 1u64..3 {
+            for block in 0u64..good[f].len() / 4096 {
+                for how in 0u64..HARMS {
+                    let b = good[f].clone()
+                    if cuts_short { b.truncate(block * 4096 + [0u64, 512, 1, 4095, 2048, 40, 8, 3000, 100][how]) } else { harm(mut b, block * 4096, 4096, how) }
+                    if b == good[f] { continue }
+                    for i in 0u64..3 { Drive.replace(files[i], if i == f { b.view_of() } else { good[i].view_of() }) }
+                    match outcome(a) { .Right => right += 1, .WontOpen => refused += 1, _ => lost += 1 }
+                }
+            }
+        }
+        (right, refused, lost)
+    }
+}
+
+test "damage: to the last save is noticed once things have gone quiet" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for saves in 1u64..5 {
+            let (right, refused, lost) = harm_log(seed * 10, saves, true, false)
+            let _ = dbg("$saves saves: $right right, $refused refused, $lost lost")
+            assert lost == 0 && refused > 0
+        }
+    }
+}
+
+test "damage: a log file that's been cut short is noticed" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for saves in [1u64, 6, 20] {
+            for rests in [true, false] {
+                let (right, refused, lost) = harm_log(seed * 10, saves, rests, true)
+                let _ = dbg("$saves saves, went quiet $rests: $right right, $refused refused, $lost lost")
+                // It can only be right if the part that's gone never had anything in it.
+                assert lost == 0 && refused > right
+            }
+        }
+    }
+}
+
 /// Where every whole copy of the newest root is.
 priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
     let best: u64 = 0

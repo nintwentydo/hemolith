@@ -9,8 +9,9 @@ priv fn small() -> Options {
     }
 }
 
-/// `small`, with so little memory that new pages have to go to the file early.
-priv fn tight() -> Options { Options { cache_bytes: 1_048_576, ..small() } }
+/// `small`, with so little memory that new pages have to go to the file early. Each session takes 80 KB of it, which leaves room for
+/// about 50 pages.
+priv fn tight() -> Options { Options { cache_bytes: 1_500_000, sessions: 12, ..small() } }
 
 /// The record that tests save: the tree, then the key, then the value. An empty value means that the key goes.
 priv fn change(tree: u64, key: str, value: str) -> Vec<u8> {

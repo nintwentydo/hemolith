@@ -286,8 +286,8 @@ priv fn app_reads(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys
 priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs } fails { Wrong } {
     for n in 0u64..steps {
         let pick = stir(seed * 1009 + n)
-        let what = pick % 24
-        let more = pick / 24
+        let what = pick % 25
+        let more = pick / 25
         if what < 6 { full_is_fine(try app_saves(mut a, s, more, false))? }
         else if what < 14 { full_is_fine(try app_hands_in(mut a, s, more))? }
         else if what < 16 { if a.steps.len() > 0 { app_waits(mut a, s, a.steps.len())? } }
@@ -296,6 +296,7 @@ priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs } 
         else if what < 21 { app_tidies(mut a, s, more)? }
         else if what < 22 { full_is_fine(try app_saves(mut a, s, more, true))? }
         else if what < 23 { ok(try s.write_out())? }
+        else if what < 24 { ok(try s.upkeep())? }
         else { app_reads(mut a, s, more, steps - n - 1)?; return }
     }
 }

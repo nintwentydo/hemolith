@@ -132,7 +132,7 @@ fn Session.tidy_in_turn(s: Session) -> bool needs { std.sys.Fs } fails { Error }
 }
 
 /// A tidy-up that's under way. New log records already go to the other file.
-priv linear struct Tidy { switched: hemolith.log.Switch, state: State, changes: hemolith.pages.MapChanges }
+priv linear struct Tidy { switched: hemolith.log.Switch, state: State, changes: hemolith.pages.MapChanges, log_sizes: (u64, u64) }
 
 /// Picks the state to save, while no write can start. If there's something to do, the caller then has the file's turn.
 priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { std.sys.Fs } fails { Error } {
@@ -142,6 +142,7 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     let (state, saved) = store.with_desk { mut d => let_go(store, mut d); (d.newest, d.saved.number) }
     if store.is_stopped() { fail Error.Stopped }
     if state.number == saved { store.file_turn.release(1); return .None }
+    let sizes = log_sizes(store.folder)?
     let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
     // The switch flushed everything, and nobody could add to it since.
     store.publish(state.logged)
@@ -149,15 +150,15 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
-    .Some(Tidy { switched, state, changes })
+    .Some(Tidy { switched, state, changes, log_sizes: sizes })
 }
 
 /// Saves the root, and gives the file's turn back. Other writes can go on meanwhile.
 priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std.sys.Fs } fails { Error } {
     let store = s.store
     defer store.file_turn.release(1)
-    let Tidy { switched, state, changes } = move t
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark)? }
+    let Tidy { switched, state, changes, log_sizes } = move t
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
     // Only helps to notice damage later, so it doesn't matter if it fails.
     log.note() ?? {}
@@ -165,9 +166,10 @@ priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std
 
 /// Writes everything a root needs, flushes it, writes the root, and flushes that. The caller has the file's turn, and has held the
 /// state for the root.
-fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChanges, mark: hemolith.log.Mark) needs { std.sys.Fs } fails { Error } {
+fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChanges, mark: hemolith.log.Mark, log_sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
     let store = s.store
     if mark.number != state.logged { fail Error.BadRoot }
+    store.with_desk { mut d => d.log_file = mark.generation % 2 }
     let _ = s.write_waiting()?
     let (saved, unsure) = store.with_desk { mut d => (d.saved, d.unsure) }
     let map = write_map(store, saved.map, changes)?
@@ -175,7 +177,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
     let pages = store.with_desk { mut d => d.space.pages() }
     let generation = saved.generation + 1
-    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(mark, unsure) }
+    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(mark, unsure, log_sizes) }
     hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
     flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }
     // Only now can the old root's pages be used again.
@@ -184,6 +186,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
         let_go(store, mut d)
         d.saved = Saved { number: state.number, generation, names: state.names, map, pages }
         d.unsure = 0
+        d.log_sizes = log_sizes
         d.tidied += 1
         d.no_room_for = std.u64.MAX
     }
@@ -206,10 +209,26 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
     sealed.names
 }
 
-/// Does a tidy-up if enough has piled up.
+/// Looks after the database, so that writes don't have to stop and do it. Call it about ten times a second, from a thread and a
+/// session of its own. It does a tidy-up if one is due.
+///
+/// If not, it leaves a note in the log that everything so far is safe. **Without that note, damage to the last few saves looks just
+/// like a power cut, and they'd vanish without an error.** `close` leaves one too, and so does each tidy-up.
+///
+/// If it's never called, writes do the tidy-ups themselves, but nothing leaves notes in between.
+pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
+    let .Some(log) = s.log else { return }
+    if s.store.shown.with({ mut v => v.looked_after = true; v.stopped }) { fail Error.Stopped }
+    if log.used() >= s.store.options.log_limit { s.tidy()?; return }
+    log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }
+}
+
+/// After a write. Does a tidy-up if one is due and nobody else is going to. If someone is but can't keep up, this writer has to
+/// wait for them or do it, and so does everyone behind it. That keeps the log from growing for ever.
 fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
-    if log.used() >= s.store.options.log_limit { s.tidy()? }
+    let limit = s.store.options.log_limit
+    if log.used() >= (if s.store.shown.with({ mut v => v.looked_after }) { limit.saturating_mul(2) } else { limit }) { s.tidy()? }
 }
 
 /// Puts a second copy of the newest root in another slot.
@@ -224,6 +243,34 @@ priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
     hemolith.pages.write_slot(data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
     flush(data) catch { e => fail Error.Disk { kind: e.kind } }
 }
+
+/// The log's file has grown since the newest root was saved, so this saves the same root again with the new size. Otherwise nobody
+/// could tell if the new part went missing. It's rare, because a file never gets shorter.
+fn Session.save_sizes(s: Session) needs { std.sys.Fs } fails { Error } {
+    let store = s.store
+    store.turn.acquire(1)
+    defer store.turn.release(1)
+    store.file_turn.acquire(1)
+    defer store.file_turn.release(1)
+    if store.is_stopped() { fail Error.Stopped }
+    let sizes = log_sizes(store.folder) catch { _ => { store.stop(); fail Error.Stopped } }
+    if store.with_desk({ mut d => d.log_sizes }) == sizes { return }
+    write_sizes(store, sizes) catch { _ => { store.stop(); fail Error.Stopped } }
+    store.with_desk { mut d => d.log_sizes = sizes; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
+}
+
+priv fn write_sizes(store: Core, sizes: (u64, u64)) needs { std.sys.Fs } fails { Error } {
+    let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
+    let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
+    let .Valid { root } = slots[newest] else { fail Error.BadRoot }
+    let .Some((mark, unsure, _)) = read_extra(root.extra) else { fail Error.BadRoot }
+    let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(mark, unsure, sizes), ..root }
+    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), next) catch { e => fail page_error(e) }
+    flush(store.data) catch { e => fail Error.Disk { kind: e.kind } }
+}
+
+/// Whether the log uses more of its file than the newest root knows about.
+fn Core.has_grown(s: Core, used: u64) -> bool { s.with_desk { mut d => used > (if d.log_file == 0 { d.log_sizes.0 } else { d.log_sizes.1 }) } }
 
 /// Makes a sealed write the newest state by saving a root for it, with nothing in the log. The caller has the turn.
 fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } {
@@ -241,7 +288,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark)?; s.copy_root()? }
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)?; s.copy_root()? }
     if done.is_none() { store.stop(); fail Error.Stopped }
     let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }
     let state = State { logged: marked, ..state }
@@ -260,20 +307,22 @@ priv fn mark_root(log: hemolith.log.Log) -> u64 needs { std.sys.Fs } fails { hem
     number
 }
 
-/// What the store keeps in a root: the version of this layout, how many roots before it might not have reached the disk, and the
-/// log's mark.
+/// What the store keeps in a root: the version of this layout, how many roots before it might not have reached the disk, the log's mark,
+/// and how long each of the log's files was.
 priv const EXTRA: u32 = 1
 
-fn extra_bytes(mark: hemolith.log.Mark, unsure: u64) -> Vec<u8> {
+fn extra_bytes(mark: hemolith.log.Mark, unsure: u64, log_sizes: (u64, u64)) -> Vec<u8> {
     let b: Vec<u8> = []
     b.push_u32_le(EXTRA)
     b.push_u32_le(unsure.to_u32())
     b.push_u64_le(mark.generation)
     b.push_u64_le(mark.number)
+    b.push_u64_le(log_sizes.0)
+    b.push_u64_le(log_sizes.1)
     b
 }
 
-fn read_extra(b: [u8]) -> Option<(hemolith.log.Mark, u64)> {
-    if b.len() != 24 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
-    .Some((hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 8), number: std.bytes.load_u64_le(b, 16) }, std.bytes.load_u32_le(b, 4).to_u64()))
+fn read_extra(b: [u8]) -> Option<(hemolith.log.Mark, u64, (u64, u64))> {
+    if b.len() != 40 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
+    .Some((hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 8), number: std.bytes.load_u64_le(b, 16) }, std.bytes.load_u32_le(b, 4).to_u64(), (std.bytes.load_u64_le(b, 24), std.bytes.load_u64_le(b, 32))))
 }
