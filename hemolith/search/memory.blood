@@ -1,0 +1,128 @@
+/// A text index held in memory. It's for tests, and as the plainest example of a [[TextIndex]].
+namespace hemolith.search
+
+@derive(Eq, Show)
+pub struct Entry { pub key: Vec<u8>, pub value: Vec<u8> }
+
+pub struct MemoryIndex {
+    /// Sorted by key, with no key twice.
+    priv entries: Vec<Entry>
+}
+
+/// An index with no rows.
+pub fn MemoryIndex.new() -> MemoryIndex {
+    MemoryIndex { entries: [Entry { key: Key.Settings.bytes(), value: settings_value() }] }
+}
+
+/// An index with exactly these entries, right or wrong. No key can be there twice.
+pub fn MemoryIndex.from_entries(move entries: Vec<Entry>) -> MemoryIndex {
+    let sorted = move entries
+    sort_entries(mut sorted)
+    MemoryIndex { entries: move sorted }
+}
+
+/// Every entry, in key order.
+pub fn MemoryIndex.entries(x: MemoryIndex) -> [Entry] { x.entries }
+
+/// Makes all the changes, or none of them if one fails. Changes to the same key happen in the order
+/// given. This goes through the whole index, so make many changes at once.
+pub fn MemoryIndex.apply(mut x: MemoryIndex, move changes: Vec<Change>) fails { Error } {
+    let all = move changes
+    all.sort_by { (a: Change, b: Change) -> Ordering => std.bytes.cmp(a.key, b.key) }
+    // Each changed key once, and the new entry if there is one.
+    let keys: Vec<Vec<u8>> = []
+    let made: Vec<Entry> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let key = all[i].key.clone()
+        let value: Option<Vec<u8>> = if get(x, key) is .Some(v) { .Some(v.to_vec()) } else { .None }
+        while i < all.len() && all[i].key == key {
+            value = if value is .Some(v) { all[i].action.result(.Some(v))? } else { all[i].action.result(.None)? }
+            i += 1
+        }
+        if move value is .Some(v) { made.push(Entry { key: key.clone(), value: move v }) }
+        keys.push(move key)
+    }
+
+    let k: u64 = 0
+    x.entries.retain { (e: Entry) -> bool =>
+        while k < keys.len() && std.bytes.cmp(keys[k], e.key) == .Less { k += 1 }
+        k == keys.len() || keys[k] != e.key
+    }
+    for e in move made { x.entries.push(move e) }
+    sort_entries(mut x.entries)
+}
+
+priv fn sort_entries(mut entries: Vec<Entry>) {
+    entries.sort_by { (a: Entry, b: Entry) -> Ordering => std.bytes.cmp(a.key, b.key) }
+}
+
+/// The position of the first entry from `from` on whose key isn't below `key`.
+priv fn seek_key(x: MemoryIndex, key: [u8], from: u64) -> u64 {
+    // Most looks are for keys in order, so the next one is usually close: jump twice as far each time.
+    let low = from
+    let step: u64 = 1
+    while low + step <= x.entries.len() && std.bytes.cmp(x.entries[low + step - 1].key, key) == .Less {
+        low += step
+        step *= 2
+    }
+    let high = std.num.min(low + step - 1, x.entries.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if std.bytes.cmp(x.entries[middle].key, key) == .Less { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn value_at(x: MemoryIndex, at: u64, key: [u8]) -> Option<[u8]> {
+    if at < x.entries.len() && std.bytes.eq(x.entries[at].key, key) { .Some(x.entries[at].value) } else { .None }
+}
+
+priv fn get(x: MemoryIndex, key: [u8]) -> Option<[u8]> { value_at(x, seek_key(x, key, 0), key) }
+
+impl TextIndex for MemoryIndex {
+    fn settings(t: Self) -> Option<Vec<u8>> fails { Error } {
+        if get(t, Key.Settings.bytes()) is .Some(v) { .Some(v.to_vec()) } else { .None }
+    }
+
+    fn totals(t: Self) -> Totals fails { Error } {
+        if get(t, Key.Totals.bytes()) is .Some(v) { read_totals(v)? } else { Totals { rows: 0, words: 0 } }
+    }
+
+    fn rows_with(t: Self, word: str) -> u64 fails { Error } {
+        if get(t, rows_with_key(word)) is .Some(v) { read_rows_with(v)? } else { 0 }
+    }
+
+    fn read_rows(t: Self, word: str, after: Option<u64>, most: u64, mut out: RowTimes) fails { Error } {
+        let prefix = rows_with_key(word)
+        // The first key that can come next. The word's own count sorts before all its rows.
+        let from = if after is .Some(row) { times_key(word, row) } else { prefix.clone() }
+        let at = seek_key(t, from, 0)
+        if value_at(t, at, from) is .Some(_) { at += 1 }
+        let left = most
+        while left > 0 && at < t.entries.len() && std.bytes.starts_with(t.entries[at].key, prefix) {
+            out.rows.push(row_in_key(t.entries[at].key, prefix.len())?)
+            out.times.push(read_times(t.entries[at].value)?)
+            at += 1
+            left -= 1
+        }
+    }
+
+    fn times(t: Self, word: str, rows: [u64], mut out: Vec<u64>) fails { Error } {
+        let at = seek_key(t, rows_with_key(word), 0)
+        for row in rows {
+            let key = times_key(word, row)
+            at = seek_key(t, key, at)
+            out.push(if value_at(t, at, key) is .Some(v) { read_times(v)? } else { 0 })
+        }
+    }
+
+    fn row_words(t: Self, rows: [u64], mut out: Vec<u64>) fails { Error } {
+        let at: u64 = 0
+        for row in rows {
+            let key = row_words_key(row)
+            at = seek_key(t, key, at)
+            out.push(if value_at(t, at, key) is .Some(v) { read_row_words(v)? } else { 0 })
+        }
+    }
+}

@@ -1,0 +1,273 @@
+/// The entries of a text index, and what changes in them when a row changes.
+///
+/// An index is one sorted tree of byte keys and values:
+///
+/// | Key | Value |
+/// | --- | --- |
+/// | `00` | how the index was made: layout, rules and Unicode version |
+/// | `01` | rows, words |
+/// | `02`, row | words in that row |
+/// | `03`, word, `00` | rows with that word |
+/// | `03`, word, `00`, row | times the word is in that row |
+///
+/// Row numbers take 8 bytes with the highest first, so they sort in order. No word has a `00` byte in
+/// it, so words sort in order too. Counts are saved seven bits to a byte, lowest first, and the top
+/// bit says that more follow.
+///
+/// Every reader here is safe on any bytes at all.
+namespace hemolith.search
+
+/// Goes up when the table above changes.
+priv const LAYOUT: u8 = 1
+/// Goes up when [[words]] would split any text differently.
+priv const RULES: u8 = 1
+
+/// The longest key an index can have, in bytes: a word of 200 bytes and a row.
+pub const LONGEST_KEY: u64 = 1 + LONGEST + 1 + 8
+
+@derive(Eq, Show)
+pub enum Key {
+    Settings
+    Totals
+    RowWords { row: u64 }
+    RowsWith { word: str }
+    Times { word: str, row: u64 }
+}
+
+pub fn Key.bytes(k: Key) -> Vec<u8> {
+    match k {
+        .Settings => [0u8],
+        .Totals => [1u8],
+        .RowWords { row } => row_words_key(row),
+        .RowsWith { word } => rows_with_key(word),
+        .Times { word, row } => times_key(word, row),
+    }
+}
+
+pub fn Key.read(bytes: [u8]) -> Key fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let key = match r.u8() ?? fail damaged(.None) {
+        0 => Key.Settings,
+        1 => .Totals,
+        2 => .RowWords { row: r.u64_be() ?? fail damaged(.None) },
+        3 => {
+            let size: u64 = 0
+            while 1 + size < bytes.len() && bytes[1 + size] != 0 { size += 1 }
+            if size == 0 || size > LONGEST { fail damaged(.None) }
+            let word = std.text.from_utf8_slice(r.take(size) ?? fail damaged(.None)) ?? fail damaged(.None)
+            // The zero byte after the word. It's missing if the key stops early.
+            if r.u8() is .None { fail damaged(.None) }
+            if r.is_empty() { .RowsWith { word: move word } } else { .Times { word: move word, row: r.u64_be() ?? fail damaged(.None) } }
+        },
+        _ => fail damaged(.None),
+    }
+    if !r.is_empty() { fail damaged(.None) }
+    key
+}
+
+pub fn row_words_key(row: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte(2)
+    out.push_u64_be(row)
+    out.into_vec()
+}
+
+/// Every key about a word starts with this one.
+pub fn rows_with_key(word: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(word.len() + 2)
+    out.push_byte(3)
+    out.push_str(word)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+pub fn times_key(word: str, row: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(word.len() + 10)
+    out.push_byte(3)
+    out.push_str(word)
+    out.push_byte(0)
+    out.push_u64_be(row)
+    out.into_vec()
+}
+
+/// The row in a key that starts with [[rows_with_key]], which is `prefix` bytes long.
+pub fn row_in_key(key: [u8], prefix: u64) -> u64 fails { Error } {
+    let r = std.bytes.Reader.new(key)
+    if r.skip(prefix) is .None || r.remaining() != 8 { fail damaged(.None) }
+    r.u64_be() ?? fail damaged(.None)
+}
+
+/// The value that says how this version makes an index.
+pub fn settings_value() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(LAYOUT)
+    out.push_byte(RULES)
+    // Letters can change with Unicode. If they did, old text would split differently, and its old
+    // entries would never be found again.
+    out.push_str(std.text.unicode_version())
+    out.into_vec()
+}
+
+/// Refuses an index this version would have made differently. It has to be built again.
+pub fn check_settings(value: [u8]) fails { Error } {
+    if !std.bytes.eq(value, settings_value()) { fail Error { kind: .OldIndex } }
+}
+
+pub fn count_value(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_count(mut out, n)
+    out
+}
+
+pub fn totals_value(t: Totals) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_count(mut out, t.rows)
+    push_count(mut out, t.words)
+    out
+}
+
+pub fn read_totals(value: [u8]) -> Totals fails { Error } {
+    let r = std.bytes.Reader.new(value)
+    let rows = take_count(mut r)?
+    let words = take_count(mut r)?
+    // An index with no rows has no entry for them.
+    if rows == 0 || !r.is_empty() { fail damaged(.None) }
+    Totals { rows, words }
+}
+
+/// How many words a row has. An empty text has 0.
+pub fn read_row_words(value: [u8]) -> u64 fails { Error } {
+    let r = std.bytes.Reader.new(value)
+    let n = take_count(mut r)?
+    if !r.is_empty() { fail damaged(.None) }
+    n
+}
+
+/// How many rows have a word. Never 0, because then there's no entry.
+pub fn read_rows_with(value: [u8]) -> u64 fails { Error } {
+    let n = read_row_words(value)?
+    if n == 0 { fail damaged(.None) }
+    n
+}
+
+/// How many times a row has a word. Never 0, because then there's no entry.
+pub fn read_times(value: [u8]) -> u64 fails { Error } { read_rows_with(value)? }
+
+priv fn push_count(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left > 0x7F {
+        out.push((left & 0x7F).to_u8() | 0x80)
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+/// Refuses a count that's cut short, too big, or longer than it needs to be.
+@inline
+priv fn take_count(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let first = r.u8() ?? fail damaged(.None)
+    if first < 0x80 { return first.to_u64() }
+    let n = first.to_u64() & 0x7F
+    for shift in [7u64, 14, 21, 28, 35, 42, 49, 56, 63] {
+        let b = r.u8() ?? fail damaged(.None)
+        // Only one bit is left for the tenth byte.
+        if b == 0 || (shift == 63 && b > 1) { fail damaged(.None) }
+        n |= (b.to_u64() & 0x7F) << shift
+        if b < 0x80 { return n }
+    }
+    fail damaged(.None)
+}
+
+/// One change to an index.
+@derive(Eq, Show)
+pub struct Change { pub key: Vec<u8>, pub action: Action }
+
+/// Adding to a count is its own action, so it doesn't have to be read before the change is made.
+@derive(Eq, Show)
+pub enum Action {
+    Put { value: Vec<u8> }
+    Delete
+    /// Adds to how many rows have a word.
+    AddRows { by: i64 }
+    AddTotals { rows: i64, words: i64 }
+}
+
+/// What the entry becomes. `.None` means it's deleted, or that there was none. `stored` is what's
+/// there now.
+///
+/// Fails when the index can't have been right before, such as a count that would go below zero.
+pub fn Action.result(a: Action, stored: Option<[u8]>) -> Option<Vec<u8>> fails { Error } {
+    match a {
+        .Put { value } => .Some(value.clone()),
+        .Delete => {
+            if stored is .None { fail damaged(.None) }
+            .None
+        },
+        .AddRows { by } => {
+            let rows = moved(if stored is .Some(v) { read_rows_with(v)? } else { 0 }, by)?
+            if rows == 0 { .None } else { .Some(count_value(rows)) }
+        },
+        .AddTotals { rows, words } => {
+            let old = if stored is .Some(v) { read_totals(v)? } else { Totals { rows: 0, words: 0 } }
+            let new = Totals { rows: moved(old.rows, rows)?, words: moved(old.words, words)? }
+            if new.rows > 0 { return .Some(totals_value(new)) }
+            if new.words > 0 { fail damaged(.None) }
+            .None
+        },
+    }
+}
+
+priv fn moved(count: u64, by: i64) -> u64 fails { Error } {
+    let size = by.unsigned_abs()
+    if by < 0 { count.checked_sub(size) ?? fail damaged(.None) } else { count.checked_add(size) ?? fail damaged(.None) }
+}
+
+/// The one entry an index with no rows has.
+pub fn first_change() -> Change {
+    Change { key: Key.Settings.bytes(), action: .Put { value: settings_value() } }
+}
+
+/// The fewest changes that take a row from its old text to its new one, in key order. Leave out
+/// `old` for a new row and `new` for a deleted one. A missing text is the same as no row.
+pub fn index_changes(row: u64, old: Option<view CountedWords>, new: Option<view CountedWords>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let rows = (if new is .Some(_) { 1i64 } else { 0 }) - (if old is .Some(_) { 1i64 } else { 0 })
+    let words = total_of(new) - total_of(old)
+    if rows != 0 || words != 0 {
+        out.push(Change { key: Key.Totals.bytes(), action: .AddTotals { rows, words } })
+        out.push(Change {
+            key: row_words_key(row),
+            action: if new is .Some(n) { .Put { value: count_value(n.total) } } else { .Delete },
+        })
+    }
+    let none: Vec<WordCount> = []
+    let before: [WordCount] = if old is .Some(c) { c.words } else { none }
+    let after: [WordCount] = if new is .Some(c) { c.words } else { none }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() || j < after.len() {
+        let order = if i == before.len() { Ordering.Greater } else if j == after.len() { Ordering.Less } else { before[i].word.cmp(after[j].word) }
+        match order {
+            .Less => {
+                out.push(Change { key: rows_with_key(before[i].word), action: .AddRows { by: -1 } })
+                out.push(Change { key: times_key(before[i].word, row), action: .Delete })
+                i += 1
+            },
+            .Greater => {
+                out.push(Change { key: rows_with_key(after[j].word), action: .AddRows { by: 1 } })
+                out.push(Change { key: times_key(after[j].word, row), action: .Put { value: count_value(after[j].times) } })
+                j += 1
+            },
+            .Equal => {
+                if before[i].times != after[j].times {
+                    out.push(Change { key: times_key(after[j].word, row), action: .Put { value: count_value(after[j].times) } })
+                }
+                i += 1
+                j += 1
+            },
+        }
+    }
+    out
+}
+
+priv fn total_of(text: Option<view CountedWords>) -> i64 { if text is .Some(c) { c.total.to_i64() } else { 0 } }

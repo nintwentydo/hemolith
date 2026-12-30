@@ -1,0 +1,127 @@
+/// Finds the rows that could be the best with any of the searched words, without reading every row
+/// that has one.
+///
+/// One word can only add so much to a score, and a common word can't add much. So this reads the
+/// rarest words first. Once all the words left couldn't lift a new row into the best, it stops
+/// taking new rows, and only looks up the words left for rows it already has.
+///
+/// The best rows are always the same as if every row had been scored.
+namespace hemolith.search
+
+/// A row that has at least one of the words read so far.
+@derive(Copy)
+priv struct Found {
+    row: u64
+    /// Its score from the words read so far. Later words can only add to it.
+    so_far: f64
+    /// How many words are in its text.
+    length: u64
+    passes: bool
+}
+
+/// Always holds the best `limit` rows, and rarely many more. Every row in it passes the filter.
+priv fn likely_with_any<I: TextIndex, F: Filter>(index: I, words: Lookup, limit: u64, filter: F) -> Table fails { Error } {
+    let order = [at for at in 0..words.words.len() if words.words[at].rows > 0]
+    order.sort_by { a, b => words.words[a].rows.cmp(words.words[b].rows) }
+    // The most that the words from each position on can add together.
+    let rest: Vec<f64> = Vec.filled(order.len() + 1, 0.0)
+    for back in 0..order.len() {
+        let i = order.len() - 1 - back
+        rest[i] = rest[i + 1] + most_gain(words.words[order[i]].rarity)
+    }
+    // Sums made in a different order can differ in their last digits. This is far more than that.
+    let slack = 1.0 + 1e-9 + 1e-15 * order.len().to_f64()
+
+    let table = new_table([], words.words.len())
+    let found: Vec<Found> = []
+    let open = true
+    let i: u64 = 0
+    while i < order.len() {
+        if bar(found, limit) is .Some(least) {
+            if rest[i] * slack < least { open = false }
+            if !open { found.retain { f => f.passes && (f.so_far + rest[i]) * slack >= least } }
+        }
+        // Read enough that going through `found` again is never most of the work.
+        let end = i + 1
+        let reading = words.words[order[i]].rows
+        while end < order.len() && reading < found.len() / 4 {
+            reading = reading.saturating_add(words.words[order[end]].rows)
+            end += 1
+        }
+        let some = order[i..end]
+        if open {
+            for at in some {
+                let list = RowTimes { rows: [], times: [] }
+                read_list(index, words, at, mut list)?
+                table.lists[at] = .Some(move list)
+            }
+            add_new_rows(index, rows_in(table, some), filter, mut found)?
+        }
+        table.rows = [f.row for f in found]
+        for at in some {
+            for s in having(mut table, index, words, at)? {
+                let f = found[s.at]
+                if f.passes {
+                    let gain = gain_of(words, at, f.row, s.times, f.length)?
+                    found[s.at].so_far += gain
+                }
+            }
+        }
+        i = end
+    }
+
+    let least = bar(found, limit) ?? 0.0
+    table.rows = [f.row for f in found if f.passes && f.so_far * slack >= least]
+    table
+}
+
+/// The `limit`th best score so far, if there are that many. No score in the answer is below it.
+priv fn bar(found: [Found], limit: u64) -> Option<f64> {
+    if found.len() < limit { return .None }
+    let top = Top.new(limit, .Largest)
+    for f in found { if f.passes { keep(mut top, Ranked { cost: 0.0 - f.so_far, row: f.row }) } }
+    worst_kept(top)
+}
+
+/// Each row with any of these words once, in order.
+priv fn rows_in(table: Table, some: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in some { if table.lists[at] is .Some(list) { out.append_copy(list.rows) } }
+    if some.len() > 1 { tidy(mut out, AllRows {}) }
+    out
+}
+
+/// Afterwards `found` has all of `rows`. The filter sees each row once, and no row's length is read
+/// until it has passed.
+priv fn add_new_rows<I: TextIndex, F: Filter>(index: I, rows: [u64], filter: F, mut found: Vec<Found>) fails { Error } {
+    let new: Vec<Found> = []
+    let n: u64 = 0
+    for row in rows {
+        while n < found.len() && found[n].row < row { n += 1 }
+        if n < found.len() && found[n].row == row { continue }
+        new.push(Found { row, so_far: 0.0, length: 0, passes: filter.passes(row) })
+    }
+    let lengths = lengths_of(index, [f.row for f in new if f.passes])?
+    let next: u64 = 0
+    for i in 0..new.len() {
+        if new[i].passes {
+            new[i].length = lengths[next]
+            next += 1
+        }
+    }
+
+    let all: Vec<Found> = Vec.with_capacity(found.len() + new.len())
+    let a: u64 = 0
+    for f in new {
+        while a < found.len() && found[a].row < f.row {
+            all.push(found[a])
+            a += 1
+        }
+        all.push(f)
+    }
+    while a < found.len() {
+        all.push(found[a])
+        a += 1
+    }
+    found = move all
+}

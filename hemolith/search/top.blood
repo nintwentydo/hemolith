@@ -39,6 +39,16 @@ pub fn Top.offer(mut t: Top, value: f64, row: u64) fails { Error } {
     keep(mut t, Ranked { cost, row })
 }
 
+/// What a result has to match or beat to be kept. `.None` until there are `limit` results.
+priv fn worst_kept(t: Top) -> Option<f64> {
+    if t.kept.len() < t.limit { return .None }
+    let .Some(worst) = t.kept.peek_view() else { return .None }
+    .Some(match t.best {
+        .Smallest => worst.cost,
+        .Largest => 0.0 - worst.cost,
+    })
+}
+
 /// The results kept, best first.
 pub fn Top.finish(move t: Top) -> Vec<Hit> {
     let Top { best, kept, .. } = move t
