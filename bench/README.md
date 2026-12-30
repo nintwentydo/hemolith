@@ -75,6 +75,7 @@ The winner of each is in bold. Times are for the whole set of questions, and the
 | Postgres | `reachable_3`, 400 questions | **`UNION ALL` then `count(DISTINCT …)` 7.8 s**, a recursive query 8.6 s, `UNION` 9.4 s, following only the last link 12.3 s |
 | Postgres | `reachable_3` on the large data | About 10 s a question with the usual statistics, because the planner thought people had 864 friends and not 56. **Finer statistics brought it to about 0.75 s** |
 | Postgres | `place_order` | One statement for all the lines deadlocked. **Taking the lines in product order** didn't |
+| Postgres | `place_order` sent as one batch | Slower than **a statement at a time in one function call**: 1,277 a second against 2,386 with 32 clients. One run each, side by side on two cores |
 | Postgres | Route functions | Forcing one general plan made no difference, so **the default stayed** |
 | Neo4j | `friends_of_friends`, 2,000 questions | **A `CALL` subquery 2.9 s**, no labels 3.3 s, the plain pattern 4.2 s, `NOT EXISTS` 6.6 s |
 | Neo4j | `reachable_3` | The versions we tried were too close to separate |
@@ -84,8 +85,7 @@ The winner of each is in bold. Times are for the whole set of questions, and the
 Not compared yet:
 
 - Neo4j's memory split. It gets 1,000 MB for Java's heap and 1,300 MB for its page cache, which leaves room under the cap for what Java needs besides.
-- Postgres's `place_order` sent as one batch (`--opt place_order=batch --tag +batch`).
-- Postgres at `serializable`, which is closer to what Hemolith will do.
+- Postgres at `serializable`, which is closer to what Hemolith will do. The results have one run, for `place_order` on the small data.
 
 ## How we know the answers are right
 

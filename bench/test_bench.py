@@ -161,7 +161,10 @@ class Runner(unittest.TestCase):
         good = {"ok": True}
         self.assertEqual(bench.verdict(measurement([100, 101, 102]), good), "")
         self.assertIn("void", bench.verdict(measurement([100], wrong=1), good))
-        self.assertIn("void", bench.verdict(measurement([100]), {"ok": False}))
+        self.assertIn("void: writes don't balance", bench.verdict(measurement([100]), {"ok": False}))
+        unsure = {"ok": False, "off_by": {}, "read_back": {"wrong": 0}, "unknown_outcomes": 9}
+        self.assertEqual("void: 9 writes had an unknown outcome", bench.verdict(measurement([100]), unsure))
+        self.assertIn("void: writes don't balance", bench.verdict(measurement([100]), unsure | {"off_by": {"orders": -1}}))
         self.assertIn("timed out", bench.verdict(measurement([100], errors=2, timeouts=2), good))
         self.assertIn("unsteady", bench.verdict(measurement([50, 100, 101]), good))
         busy = measurement([100])

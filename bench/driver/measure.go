@@ -354,8 +354,17 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
 	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores}
 	retries, refused := b.db.Retries(), b.ledger.Refused
-	if _, _, err := b.burst(ctx, workload, n, warm); err != nil {
+	ts, _, err := b.burst(ctx, workload, n, warm)
+	if err != nil {
 		return nil, err
+	}
+	// Nothing here is timed, but a failure still matters. It can leave a write with an unknown outcome.
+	for _, t := range ts {
+		for _, e := range t.examples {
+			if strings.HasPrefix(e, "error") {
+				fmt.Fprintf(os.Stderr, "while warming up %s with %d clients: %s\n", workload, n, e)
+			}
+		}
 	}
 	var all []float32
 	for len(m.Repeats) < repeats {

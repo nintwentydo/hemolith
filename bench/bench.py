@@ -899,7 +899,8 @@ def verdict(m, balance):
     if m["wrong"]:
         notes.append(f"void: {m['wrong']} wrong answers")
     if balance and not balance["ok"]:
-        notes.append("void: writes don't balance")
+        lost = balance.get("off_by") or (balance.get("read_back") or {}).get("wrong") or not balance.get("unknown_outcomes")
+        notes.append("void: writes don't balance" if lost else f"void: {balance['unknown_outcomes']} writes had an unknown outcome")
     if m["timeouts"]:
         notes.append(f"{m['timeouts']} timed out")
     if m["errors"] > m["timeouts"]:
