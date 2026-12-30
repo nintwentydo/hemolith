@@ -269,6 +269,20 @@ create table T (a references Nowhere)
 --- refuse unknown_table
 mentions Nowhere
 
+=== Following a reference to a table that never comes
+why: E's references can wait for P until the end of the request, but nothing can read a P that isn't there yet.
+reading: later-tables
+--- schema
+create table Q (n int)
+--- ask
+create table E (a references P, b references P, from a to b);
+select list(id from nodes) as n from paths(E, 1)
+--- refuse unknown_table
+--- ask
+create table E (a references P);
+select a.n as n from E
+--- refuse unknown_table
+
 === A table can refer to itself
 why: Ann runs Bob and Cat, and Bob runs Dee.
 --- schema
@@ -599,6 +613,26 @@ insert into group set limit = 21, offset = 22, by = 23, set = 24, one = 25, inde
 --- after
 + group {"limit": 21, "offset": 22, "by": 23, "set": 24, "one": 25, "index": 26, "asc": 27, "desc": 28, "order": 29, "group": "@a"}
 
+=== A field called uuid
+why: Before a quoted literal, uuid is a type. Everywhere else it's a name like any other.
+reading: reserved, typed-literals
+--- schema
+create table Tag (uuid int, name text)
+--- rows
+table Tag uuid name
+a [1, "A"]
+b [2, "B"]
+--- ask
+select uuid, UUID '019b0000-0000-7000-8000-000000000001' as other from Tag where uuid = 2
+--- answer
+{"uuid": "int", "other": "id"}
+[2, "019b0000-0000-7000-8000-000000000001"]
+--- ask
+update one Tag set uuid = uuid + 5 where uuid = 1
+--- changed 1
+--- after
+~ a {"uuid": 6}
+
 === A table called one, and a table called set
 why: `update one set …` changes the table `one`, unless another `set` shows that the table is `set`. The last update matches both rows of `set`, so `one` refuses it.
 reading: reserved
@@ -727,12 +761,16 @@ select n from Plain where x = 5 order by n
 {"n": "int"}
 [2]
 [3]
+--- sql
+select n from plain where x = 5 order by n
 --- ask
 select n from Quick where x = 5 order by n
 --- answer
 {"n": "int"}
 [2]
 [3]
+--- sql
+select n from quick where x = 5 order by n
 
 === A rule has to make sense by itself
 why: Naming a field twice adds nothing. A saved check has nobody to give it a parameter. A table has one pair of ends, even if the second is the first turned around.
@@ -785,6 +823,92 @@ select number from Parcel where weight = 20 order by number
 [4]
 --- changed 0
 --- after
+
+=== An index stays, unless its request fails
+why: The first request breaks the unique rule, so its index was never made and the name is free. The second makes it, and it's still there for the rest.
+reading: index-words
+--- schema
+create table Parcel (number int unique, weight int)
+--- rows
+table Parcel number weight
+p1 [1, 30]
+--- ask
+create index by_weight on Parcel (weight);
+insert into Parcel set number = 1, weight = 5
+--- refuse unique_clash
+--- ask
+create index by_weight on Parcel (weight)
+--- changed 0
+--- after
+--- ask
+create index by_weight on Parcel (weight, number)
+--- refuse duplicate_name
+--- ask
+create index on Parcel (weight)
+--- refuse bad_rule
+
+=== An index doesn't make an old ID free again
+why: p1 still exists and p2 is gone, and both IDs have been used. Making an index has nothing to do with that.
+reading: index-words, own-id
+--- schema
+create table Parcel (number int)
+--- rows
+table Parcel number
+p1 [1]
+p2 [2]
+--- ask
+delete one from Parcel where number = 2
+--- changed 1
+--- after
+- p2
+--- ask
+create index on Parcel (number);
+insert into Parcel set id = $id, number = 3
+--- params
+{"id": "@p2"}
+--- refuse id_taken
+--- ask
+create index on Parcel (number);
+insert into Parcel set id = $id, number = 3
+--- params
+{"id": "@p1"}
+--- refuse id_taken
+--- ask
+create index on Parcel (number)
+--- changed 0
+--- after
+--- ask
+insert into Parcel set id = $id, number = 3
+--- params
+{"id": "@p2"}
+--- refuse id_taken
+
+=== Capitals matter in an index, and it can use a reference
+why: `number` and `Number` are two fields, and `by_number` and `By_Number` are two names. There's no field called NUMBER.
+reading: index-words
+--- schema
+create table Van (name text);
+create table Parcel (number int, Number int, van references Van optional);
+create index by_number on Parcel (number)
+--- rows
+table Van name
+v ["V"]
+table Parcel number Number van
+p1 [1, 10, "@v"]
+p2 [2, 20, null]
+--- ask
+create index By_Number on Parcel (Number);
+create index on Parcel (van);
+create index on Parcel (van, number, Number);
+select number from Parcel where van.name = 'V'
+--- answer
+{"number": "int"}
+[1]
+--- changed 0
+--- after
+--- ask
+create index on Parcel (NUMBER)
+--- refuse unknown_field
 
 === Where an index can and can't go
 why: An index needs its table first. It can't have the name of another index, the same fields in the same order as another index on its table, a field twice, JSON or an ID. Another order of fields is another index.
@@ -841,7 +965,7 @@ select number from Parcel
 --- after
 
 === An index and a table can be called on
-why: Only where a word stands says what it means. The last request has one index with the name `on`, on a table with the name `on`.
+why: Only where a word stands says what it means. The last request makes an index called `on`, on a table called `on2`.
 reading: index-words
 --- schema
 create table on (on int)
@@ -895,8 +1019,51 @@ insert into Parcel set number = 1, weight = 4
 + table Parcel
 + Parcel {"number": 1, "weight": 4}
 
+=== The same rule with another one between
+why: In the first request the first and last checks are the same, and in the second the first and last unique rules use the same two fields. The third repeats a field's own check.
+reading: table-rules
+--- schema
+create table Van (number int)
+--- ask
+create table Parcel (weight int, check (weight < 9), check (weight != 7), check (weight < 9))
+--- refuse bad_rule
+--- ask
+create table Parcel (a int, b int, c int, unique (a, b), unique (a, c), unique (b, a))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int check (weight > 0), depth int check (depth > 0), check (weight > 0))
+--- refuse bad_rule
+
+=== Brackets that change nothing don't make a new rule
+why: A sum already works from the left, so `(weight - 1) - 2` is `weight - 1 - 2`. Brackets inside a run of `and` or `or` change nothing either. `weight - (1 - 2)` is another sum: for 3 the two give 0 and 4.
+reading: table-rules
+--- schema
+create table Van (number int)
+--- ask
+create table Parcel (weight int, check (weight - 1 - 2 > 0), check ((weight - 1) - 2 > 0))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int, check (weight * 2 * 3 < 90), check ((weight * 2) * 3 < 90))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int, check (weight > 0 and weight < 9 and weight != 5), check (weight > 0 and (weight < 9 and weight != 5)))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int, check ((weight < 0 or weight > 9) or weight = 5), check (weight < 0 or weight > 9 or weight = 5))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int, check (weight - (1 - 2) > 0), check (weight - 1 - 2 > 0), check ((weight + 1) * 2 > 9), check (weight + 1 * 2 > 9), check (weight > 0 and (weight < 90 or weight = 95)), check (weight > 0 and weight < 90 or weight = 95));
+insert into Parcel set weight = 8
+--- changed 1
+--- after
++ table Parcel
++ Parcel {"weight": 8}
+--- ask
+insert into Parcel set weight = 3
+--- refuse check_failed
+
 === One check on a field, and any others on the table
-why: A field has one check at most, even if the second says the same or comes after another word. More go after a comma, and every one of them counts. 6 is over 0, under 9 and under 7. 8 fails the last check, and 0 fails the first.
+why: A field has one check at most, even if the second says the same or comes after another word. More go after a comma, and every one of them counts. 6 passes them all. 0, 9 and 7 each fail a different check on weight.
 reading: table-rules
 --- schema
 create table Van (number int)
@@ -910,14 +1077,20 @@ create table Parcel (weight int check (weight > 0) check (weight > 0))
 create table Parcel (weight int check (weight > 0) optional check (weight < 9))
 --- refuse bad_field_option
 --- ask
-create table Parcel (weight int check (weight > 0), depth int check (depth > 0), check (weight < 9), check (weight < 7));
+create table Parcel (weight int check (weight > 0) CHECK (weight < 9))
+--- refuse bad_field_option
+--- ask
+create table Parcel (weight int check (weight > 0), depth int check (depth > 0), check (weight < 9), check (weight != 7));
 insert into Parcel set weight = 6, depth = 1
 --- changed 1
 --- after
 + table Parcel
 + Parcel {"weight": 6, "depth": 1}
 --- ask
-insert into Parcel set weight = 8, depth = 1
+insert into Parcel set weight = 9, depth = 1
+--- refuse check_failed
+--- ask
+insert into Parcel set weight = 7, depth = 1
 --- refuse check_failed
 --- ask
 insert into Parcel set weight = 0, depth = 1
@@ -953,10 +1126,18 @@ create table T (a int inverse b)
 create table T (a int on delete cascade)
 --- refuse bad_field_option
 --- ask
+create table T (a int Unique UNIQUE)
+--- refuse bad_field_option
+--- ask
 create table T (a references Place unique optional inverse b on delete set null)
 --- changed 0
 --- after
 + table T
+--- ask
+create table T2 (a references Place on delete set null inverse c optional)
+--- changed 0
+--- after
++ table T2
 
 === The longest name, and one letter more
 why: 63 letters is the most, the same as Postgres. Each name here is 63 or 64 letters long.
@@ -1008,3 +1189,39 @@ two'))
 --- ask
 create table Truck (size enum('one	two'))
 --- refuse bad_rule
+
+=== A choice with a delete character in it
+why: After the `n` is the character U+007F, which most editors don't show. It's a control character, like a tab.
+reading: choice-length
+--- schema
+create table Van (number int)
+--- ask
+create table Truck (size enum('one'))
+--- refuse bad_rule
+
+=== The longest name for a parameter
+why: The `$` isn't part of the name. The first name is 63 letters long, and the second is 64. Two names further in are the same length.
+reading: name-length
+--- schema
+create table Van (number int)
+--- rows
+table Van number
+v [1]
+--- ask
+select $ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp as x from Van
+--- params
+{"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp": 5}
+--- answer
+{"x": "int"}
+[5]
+--- ask
+select $pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp as x from Van
+--- params
+{"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp": 5}
+--- refuse long_name
+--- ask
+select number as pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp from Van
+--- refuse long_name
+--- ask
+select pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp.number as x from Van as pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+--- refuse long_name

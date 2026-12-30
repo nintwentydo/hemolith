@@ -252,7 +252,7 @@ create table Knows (a references Person inverse out, b references Person, betwee
 create table Knows (a references Person, b references Person inverse back, between a and b)
 --- refuse end_inverse
 --- ask
-create table Knows (between a and b inverse friends, a references Person, b references Person unique inverse back)
+create table Knows (between a and b inverse friends, a references Person, b references Person inverse back)
 --- refuse end_inverse
 --- ask
 create table Knows (a references Person inverse out, b references Person inverse back, between a and b inverse friends)

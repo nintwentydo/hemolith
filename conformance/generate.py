@@ -48,7 +48,7 @@ def row_id(n):
 
 @dataclass(frozen=True)
 class Case:
-    tables: tuple       # Create trees
+    tables: tuple       # Create and CreateIndex trees
     rows: dict          # table to rows, in the form `open` uses
     request: tuple      # statement trees
     params: dict
@@ -63,7 +63,8 @@ class Case:
 
     @property
     def floats(self):
-        return {(table.table, f.name) for table in self.tables for f in table.fields if f.type == "float"}
+        return {(table.table, f.name) for table in self.tables if isinstance(table, t.Create)
+                for f in table.fields if f.type == "float"}
 
 
 # From a tree back to text
@@ -130,6 +131,8 @@ def write(tree):
                      *(f"check ({write(c)})" for c, _ in tree.checks),
                      *map(write, tree.ends)]
             return f"create table {tree.table} ({', '.join(parts)})"
+        case t.CreateIndex():
+            return f"create index {tree.name + ' ' if tree.name else ''}on {tree.table} ({', '.join(tree.fields)})"
         case t.NewField():
             return write_field(tree)
         case t.NewEnds():
@@ -262,6 +265,7 @@ class Maker:
             for i, c in enumerate(creates):
                 self.rows[c.table] = self.some_rows(c)
                 creates[i] = self.with_check(c)
+            creates += [index for c in creates for index in self.indexes(c)]
             case = Case(tuple(creates), self.rows, (), {})
             try:
                 Database().open(case.schema, self.rows)
@@ -306,6 +310,13 @@ class Maker:
                         uniques = ((("src", "dst"), 0),)
             made.append(t.Create(0, 0, table, 0, tuple(fields), uniques, rules, ends))
         return tuple(made)
+
+    def indexes(self, create):
+        """Some indexes for a table. They never change an answer."""
+        able = [f.name for f in create.fields if f.type != "json"]
+        picks = [self.rng.sample(able, self.rng.randint(1, min(3, len(able)))) for _ in range(self.pick([0, 0, 1, 2])) if able]
+        return [t.CreateIndex(0, 0, self.pick([None, f"{create.table}_{n}"]), 0, create.table, 0, fields)
+                for n, fields in enumerate(dict.fromkeys(map(tuple, picks)))]
 
     def cost_check(self):
         """One of the ways to say a cost is never negative."""
@@ -695,8 +706,7 @@ class Maker:
             keys = [name(c.heading) for c in named if c.value not in unsorted] * 2 + [c for c in columns if c not in unsorted]
             if not (distinct or roll < 0.3):
                 keys += [x for x, k in self.paths(place) if k[0] in ORDERED]
-            headings = {c.heading for c in named}       # One of these inside a key would make it something else.
-            keys = [k for k in keys if k not in worked_out or not bare_names(k) & headings]
+            keys = steady_keys(keys, named, worked_out)
             covered = {name(c.heading) for c in named if c.value in unsorted}   # A heading beats a field of the same name.
             keys = [k for k in keys if k not in covered and any(isinstance(x, t.Name) for x in nodes(k))]    # Not by a constant.
             order = tuple((self.pick(keys), self.chance(0.4)) for _ in range(self.pick([1, 1, 2, 3]) if keys else 0))
@@ -814,6 +824,14 @@ def nodes(tree):
     elif isinstance(tree, tuple):
         for x in tree:
             yield from nodes(x)
+
+
+def steady_keys(keys, columns, worked_out):
+    """The sort keys that mean what they did before the columns had headings. A heading inside a key takes the place of a
+    field, so `order by cost + 1` changes if another column is called `cost`. A key that's been grouped by can't hold one."""
+    headings = {c.heading for c in columns}
+    others = {c.heading for c in columns if c.value != name(c.heading)}
+    return [k for k in keys if isinstance(k, t.Name) or not bare_names(k) & (headings if k in worked_out else others)]
 
 
 def bare_names(tree):
@@ -1087,18 +1105,21 @@ def smaller_cases(case):
     for request in smaller(case.request):
         if request:
             yield replace(case, request=request)
-    for i, table in enumerate(case.tables):
-        yield replace(case, tables=case.tables[:i] + case.tables[i + 1:], rows={k: v for k, v in case.rows.items() if k != table.table})
+    for i, table in enumerate(case.tables):     # Taking a table away takes its rows, and an index has none.
+        gone = table.table if isinstance(table, t.Create) else None
+        yield replace(case, tables=case.tables[:i] + case.tables[i + 1:], rows={k: v for k, v in case.rows.items() if k != gone})
     for name, rows in case.rows.items():
         for i in range(len(rows)):
             yield replace(case, rows=case.rows | {name: rows[:i] + rows[i + 1:]})
     for i, table in enumerate(case.tables):
         for new in smaller(table):
-            if not isinstance(new, t.Create) or not new.fields:
+            if not isinstance(new, type(table)) or not new.fields:
                 continue
-            kept = {f.name for f in new.fields} | {"id"}
-            rows = [{k: v for k, v in row.items() if k in kept} for row in case.rows[table.table]]
-            yield replace(case, tables=case.tables[:i] + (new,) + case.tables[i + 1:], rows=case.rows | {table.table: rows})
+            rows = case.rows
+            if isinstance(new, t.Create):
+                kept = {f.name for f in new.fields} | {"id"}
+                rows = rows | {table.table: [{k: v for k, v in row.items() if k in kept} for row in rows[table.table]]}
+            yield replace(case, tables=case.tables[:i] + (new,) + case.tables[i + 1:], rows=rows)
     for name, rows in case.rows.items():
         for i, row in enumerate(rows):
             for f, v in row.items():
@@ -1181,12 +1202,12 @@ def read_back(case):
         raise Different(f"The request was read as something else: {again}")
 
 
-# Refusals that come from a request's names and types alone. One that wasn't broken on purpose shouldn't get them.
-STATIC = {"syntax", "too_deep", "unsupported", "unknown_table", "unknown_field", "unknown_function", "unknown_param", "duplicate_name",
-          "reserved_name", "type_mismatch", "use_is_null", "many_rows", "whole_row", "misplaced_total", "not_fixed", "having_needs_group",
-          "repeats", "distinct_total", "count_row", "distinct_order", "bad_sort", "same_both_sides", "needs_where", "bad_count", "bad_ends",
-          "end_inverse", "bad_field_option",
-          "bad_cost", "bad_rule", "id_fixed", "work_limit"}     # These tables are far too small to reach the limit.
+# Refusals that depend on the rows or the parameters, or that more than one mistake in a request can cause.
+RUNNING = {"bad_value", "check_failed", "delete_blocked", "divide_by_zero", "id_taken", "inexact", "missing_row", "needs_value",
+           "not_one", "number_overflow", "underflow", "unique_clash"}
+# The rest come from a request's names and types alone. One that wasn't broken on purpose shouldn't get them, and the
+# tables are far too small to reach a limit.
+STATIC = known_codes() - RUNNING
 
 
 def could_repeat(case):
@@ -1199,6 +1220,9 @@ def features(case):
     """Which parts of the language a case uses."""
     found = set()
     for c in case.tables:
+        if isinstance(c, t.CreateIndex):
+            found.add("create index")
+            continue
         found |= {"a check between fields" for rule, _ in c.checks if isinstance(rule, t.Compare) and rule.left != name("toll")
                   and isinstance(rule.left, t.Name)}
         found |= {f"{f.type} default" for f in c.fields if f.default}

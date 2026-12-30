@@ -161,6 +161,15 @@ select cost   +  1 from Shipment where number = 4
 {"cost   +  1": "int"}
 [1101]
 
+=== A heading from an expression can be any length
+why: A name can have 63 letters. This text is 86 long, but nobody typed it as a name. Shipment 1 gives 1 + 20.
+reading: heading-text
+--- ask
+select number + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 from Shipment where number = 1
+--- answer
+{"number + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1": "int"}
+[21]
+
 === A condition has to be true or false
 why: 'B' on its own is text.
 --- ask

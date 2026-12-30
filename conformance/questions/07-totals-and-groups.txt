@@ -175,6 +175,25 @@ select cost > 600, count(*), sum(cost) from shipment group by cost > 600 order b
 select cost > 700 as dear, count(*) as n from Shipment group by cost > 600
 --- refuse not_fixed
 
+=== Brackets that change nothing in a group's expression
+why: A sum works from the left, so `(number + 1) + 2` is `number + 1 + 2`. For shipments 1 and 2 that's 4 and 5. `number + (1 + 2)` comes to the same, but it's written as another sum.
+reading: group-expression
+--- ask
+select (number + 1) + 2 as x, count(*) as n from Shipment where number < 3 group by number + 1 + 2 order by x
+--- answer
+{"x": "int", "n": "int"}
+[4, 1]
+[5, 1]
+--- ask
+select number + 1 + 2 as x, (number + 1) + 2 + 3 as y from Shipment where number < 3 group by (number + 1) + 2 order by x
+--- answer
+{"x": "int", "y": "int"}
+[4, 7]
+[5, 8]
+--- ask
+select number + (1 + 2) as x, count(*) as n from Shipment group by number + 1 + 2
+--- refuse not_fixed
+
 === A longer sum can start with the group's expression
 why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.
 reading: group-expression

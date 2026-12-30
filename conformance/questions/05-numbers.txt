@@ -32,6 +32,20 @@ select max(i) - 1 as most, min(i) + 1 as least, sum(i) as total from Num where n
 {"most": "int", "least": "int", "total": "int"}
 ["9223372036854775806", "-9223372036854775807", -1]
 
+=== A minus with a space after it is still part of the number
+why: 9223372036854775808 by itself is one more than an int can be, so `-` can't be a sum of its own here. The minus in `5 - 3` is one, and gives 2.
+reading: smallest-int
+--- schema
+create table Place (n int)
+--- rows
+table Place n
+a [5]
+--- ask
+select - 9223372036854775808 as x, n - 3 as y, n - - 3 as z from Place
+--- answer
+{"x": "int", "y": "int", "z": "int"}
+["-9223372036854775808", 2, 8]
+
 === One past either end is refused
 why: 9223372036854775807 + 1 and its relatives need a 65th bit. None may wrap round to a negative number.
 --- schema
@@ -836,7 +850,7 @@ select rate * 0.75 as x, rate * 0 as nothing, rate - rate as same, rate + rate a
 [5e-324, 0.0, 0.0, 1e-323]
 
 === An average too small to hold
-why: 5e-324 is the smallest float there is. In "third" it's shared by three rows, and in "half" by two. Neither share is zero, and the nearest float to each is 0. In "most", 2/3 of it is nearer to 5e-324. In "none", 5e-324 and -5e-324 cancel out, so the average is exactly zero.
+why: 5e-324 is the smallest float there is. In "third" it's shared by three rows, and in "half" by two. Neither share is zero, and the nearest float to each is 0. In "most", 2/3 of it is nearer to 5e-324. In "none", 5e-324 and -5e-324 cancel out, so the average is exactly zero. In "below", half of -5e-324 isn't zero either.
 reading: float-finite, float-total
 --- schema
 create table Dial (part text, rate float)
@@ -852,6 +866,11 @@ g ["most", 5e-324]
 h ["most", 0.0]
 i ["none", 5e-324]
 j ["none", -5e-324]
+k ["below", -5e-324]
+l ["below", 0.0]
+--- ask
+select avg(rate) as average from Dial where part = 'below'
+--- refuse underflow
 --- ask
 select avg(rate) as average from Dial where part = 'third'
 --- refuse underflow
@@ -875,3 +894,21 @@ select sum(rate) as total from Dial where part = 'third'
 --- answer
 {"total": "float"}
 [5e-324]
+
+=== A starting value can have 28 digits too
+why: The first has 28 digits. The second has 29, which is one more than a decimal in a request can have.
+reading: literal-digits
+--- schema
+create table Fine (n int)
+--- rows
+table Fine n
+--- ask
+create table T (n int, a decimal(1) default 123456789012345678901234567.5);
+insert into T set n = 1
+--- changed 1
+--- after
++ table T
++ T {"n": 1, "a": "123456789012345678901234567.5"}
+--- ask
+create table U (n int, a decimal(1) default 1234567890123456789012345678.5)
+--- refuse bad_rule

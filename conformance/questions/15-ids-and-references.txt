@@ -531,3 +531,44 @@ select name from Place where name = uuid '019b0000-0000-7000-8000-00000000000a'
 --- ask
 select name from Place where id = uuid 'Perth'
 --- refuse bad_value
+
+=== An ID with its type in front, in capitals
+why: The capitals in an ID mean nothing. Only the first place has this one, and only the first trip goes there.
+reading: typed-literals
+--- schema
+create table Place (name text);
+create table Trip (n int, place references Place)
+--- rows
+table Place name
+--- ask
+insert into Place set id = $a, name = 'Perth';
+insert into Place set id = $b, name = 'Hobart';
+insert into Trip set n = 1, place = $a;
+insert into Trip set n = 2, place = $b;
+select name from Place where id = uuid '019B0000-0000-7000-8000-00000000000A'
+--- params
+{"a": "019b0000-0000-7000-8000-00000000000a", "b": "019b0000-0000-7000-8000-00000000000b"}
+--- answer
+{"name": "text"}
+["Perth"]
+--- changed 4
+--- after
++ Place {"id": "019b0000-0000-7000-8000-00000000000a", "name": "Perth"}
++ Place {"id": "019b0000-0000-7000-8000-00000000000b", "name": "Hobart"}
++ Trip {"n": 1, "place": "019b0000-0000-7000-8000-00000000000a"}
++ Trip {"n": 2, "place": "019b0000-0000-7000-8000-00000000000b"}
+--- ask
+select n from Trip where place = uuid '019B0000-0000-7000-8000-00000000000A' and place.id = uuid '019B0000-0000-7000-8000-00000000000A'
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select uuid '019B0000-0000-7000-8000-00000000000A' as id, uuid '019B0000-0000-7000-8000-00000000000A' = uuid '019b0000-0000-7000-8000-00000000000a' as same from Place where name = 'Perth'
+--- answer
+{"id": "id", "same": "boolean"}
+["019b0000-0000-7000-8000-00000000000a", true]
+--- ask
+select n from Trip where place != uuid '019B0000-0000-7000-8000-00000000000A'
+--- answer
+{"n": "int"}
+[2]

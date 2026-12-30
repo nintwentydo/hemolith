@@ -33,7 +33,7 @@ class Sql:
     tables: tuple = ()              # for a row or an id
     items: tuple = ()               # for a list
     raw: object = None              # the value of a literal or parameter that can still change type
-    soft: str = ""                  # quoted, param or number
+    soft: str = ""                  # quoted, param, number or uuid
     alias: str = ""                 # for a row that's already in the from clause
 
     @property
@@ -164,6 +164,8 @@ class Translator:
                 return self.typed_text(a.raw, b)
             if a.soft == "param" and b.kind in ("int", "decimal"):
                 return self.number(a.raw)
+        if a.soft == "uuid" and b.kind == "row":
+            return self.typed_text(a.raw, b)
         if b.kind == "float" and a.kind in ("int", "decimal") and a.soft == "number":
             if a.raw is None:
                 return replace(a, code=self.pick(f"cast({a.code} as real)", f"({a.code})::float8"), kind="float")
@@ -306,8 +308,8 @@ class Translator:
                 if tree.kind in t.TYPED:
                     if tree.kind == "json":
                         return Sql(self.text(json.dumps(json.loads(tree.value))) + self.pick("", "::json"), "json")
-                    if tree.kind == "uuid":     # It takes the type of the ID or reference it meets, like plain text.
-                        return self.literal(tree.value, soft="quoted")
+                    if tree.kind == "uuid":
+                        return Sql(self.text(tree.value.lower()), "id", raw=tree.value, soft="uuid")
                     return self.typed_text(tree.value, Sql("", tree.kind))
                 return self.number(tree.value) if tree.kind == "number" else self.literal(tree.value, soft="quoted")
             case t.Param():
