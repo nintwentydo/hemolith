@@ -46,10 +46,10 @@ priv fn read_links<S: Links>(mut kit: Kit, source: S, row: u64, way: Way, after:
 }
 
 /// Replaces the batch with the next rows that have links. Returns whether there are more.
-priv fn read_rows<S: Links>(mut meter: Meter, mut batch: RowBatch, source: S, way: Way, after: Option<u64>, room: u64) -> bool fails { Error } {
+priv fn read_rows<S: Links>(mut kit: Kit, mut batch: RowBatch, source: S, way: Way, after: Option<u64>, room: u64) -> bool fails { Error } {
     batch.rows.clear()
-    let asked = std.num.clamp(meter.work_left, 1, room)
-    make_room(mut meter, mut batch.rows, asked)?
+    let asked = std.num.clamp(kit.meter.work_left, 1, std.num.min(room, kit.most_room))
+    make_room(mut kit.meter, mut batch.rows, asked)?
     batch.full = asked
     batch.least = least_after(after)?
     let more = source.rows(way, after, mut batch)?

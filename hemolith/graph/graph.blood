@@ -236,7 +236,7 @@ priv fn Walk.pick_anchor<S: Links>(mut w: Walk, source: S) -> bool fails { Error
         let seen = w.found_rows.rows.len()
         let after: Option<u64> = if seen == 0 { .None } else { .Some(w.found_rows.rows[seen - 1]) }
         let room = if seen == 0 { FIRST_ROOM } else { MOST_ROOM }
-        w.more_rows = read_rows(mut w.kit.meter, mut w.found_rows, source, w.plan.way, after, room)?
+        w.more_rows = read_rows(mut w.kit, mut w.found_rows, source, w.plan.way, after, room)?
         w.next_anchor = 0
         if w.found_rows.rows.len() == 0 { return false }
     }
@@ -269,14 +269,28 @@ priv fn Walk.open<S: Links>(mut w: Walk, source: S) fails { Error } {
                 start_exact(mut w.exact, mut w.kit, source, w.plan, w.far)?
             }
         },
-        .Reachable => start_reach(mut w.reach, mut w.kit, source, w.plan, w.plan.others, w.plan.home && !w.plan.both_ways)?,
+        // A pinned pair waits for `next_pair`, which searches from both ends.
+        .Reachable => if w.plan.others != 1 { w.start_outward_reach(source, w.plan.others)? },
         .Shortest => start_best(mut w.steps, w.plan, mut w.kit.meter)?,
         .Cheapest => start_best(mut w.costs, w.plan, mut w.kit.meter)?,
     }
 }
 
+priv fn Walk.start_outward_reach<S: Links>(mut w: Walk, source: S, others: u64) fails { Error } {
+    start_reach(mut w.reach, mut w.kit, source, w.plan, others, w.plan.home && !w.plan.both_ways)?
+}
+
 /// The next answer to `Reachable`.
 priv fn Walk.next_pair<S: Links>(mut w: Walk, source: S) -> bool fails { Error } {
+    if w.plan.others == 1 {
+        w.plan.others = 0
+        let hops = find_hops(mut w.reach, mut w.kit, source, w.plan)?
+        w.start_outward_reach(source, 0)?
+        if hops is .Some(n) {
+            w.kit.found = Found { near: w.plan.anchor, far: w.plan.other, hops: n, cost: .None, has_route: false }
+            return true
+        }
+    }
     if next_reached(mut w.reach, mut w.kit, source, w.plan, w.far)? { return true }
     if w.plan.home && w.plan.both_ways {
         w.plan.home = false

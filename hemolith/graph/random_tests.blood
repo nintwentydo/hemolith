@@ -1,0 +1,238 @@
+/// Bigger random graphs, where one way of asking is checked against another.
+namespace hemolith.graph
+
+/// A small random number generator, so a failing seed can be run again.
+priv struct Dice {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state + 0x9E37_79B9_7F4A_7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    (z ^ (z >> 31)) % sides
+}
+
+/// Makes links between random rows. A skewed graph has a few rows with most of the links. About
+/// one link in `free_in` costs nothing.
+priv fn random_links(mut d: Dice, rows: u64, links: u64, is_skewed: bool, free_in: u64) -> Vec<Link> {
+    let made: Vec<Link> = []
+    let number: u64 = 0
+    for _ in 0..links {
+        number = number + 1 + roll(mut d, 5)
+        let start = random_row(mut d, rows, is_skewed)
+        let end = random_row(mut d, rows, is_skewed)
+        let cost = if roll(mut d, free_in) == 0 { 0 } else { 1 + roll(mut d, 6) }
+        made.push(Link { link: number, start, end, cost: cost.to_i64() })
+    }
+    // Links are given in a different order from their numbers.
+    for i in 1..made.len() {
+        let j = roll(mut d, i + 1)
+        made.swap(i, j)
+    }
+    made
+}
+
+priv fn random_row(mut d: Dice, rows: u64, is_skewed: bool) -> u64 {
+    let n = roll(mut d, rows)
+    if is_skewed && roll(mut d, 3) > 0 { n = roll(mut d, n + 1) / 3 }
+    n * 1_000_003 + 7
+}
+
+priv fn rows_of(links: [Link]) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for l in links {
+        rows.push(l.start)
+        rows.push(l.end)
+    }
+    rows.sort()
+    rows.dedup()
+    rows
+}
+
+priv const RANDOM_KINDS: [Ask; 5] = [
+    .Paths { steps: 2 }, .Paths { steps: 3 }, .Reachable, .Shortest, .Cheapest,
+]
+
+/// Two kinds of graph for each seed, one-way and two-way.
+priv fn random_graph(seed: u64, two_way: bool) -> Vec<Link> {
+    let d = Dice { state: seed * 1_000 + if two_way { 500 } else { 0 } }
+    let is_skewed = seed % 2 == 1
+    // Free links multiply routes, so a two-way graph gets fewer of them.
+    random_links(mut d, 40, if two_way { 80 } else { 120 }, is_skewed, if two_way { 12 } else { 8 })
+}
+
+test "pinning a bigger graph gives the matching part of the whole answer" (seed: u64) {
+    for two_way in [false, true] {
+        let links = random_graph(seed, two_way)
+        let source = SortedLinks.new(links, two_way)
+        let rows = rows_of(links)
+        for ask in RANDOM_KINDS {
+            let from_starts = briefs_of(source, ask, .Any, .Any)?
+            let from_ends = briefs_of(source, ask, .Any, .Rows(rows.clone()))?
+            let d = Dice { state: seed + 77 }
+            for _ in 0..60 {
+                let starts = some_rows(mut d, rows)
+                let ends = some_rows(mut d, rows)
+                let whole = if ends.len() < starts.len() { from_ends.view_of() } else { from_starts.view_of() }
+                let both = briefs_of(source, ask, .Rows(starts.clone()), .Rows(ends.clone()))?
+                assert both == matching(whole, starts, ends)
+                assert briefs_of(source, ask, .Rows(starts.clone()), .Any)? == matching(from_starts, starts, rows)
+                assert briefs_of(source, ask, .Any, .Rows(ends.clone()))? == matching(from_ends, rows, ends)
+            }
+        }
+    }
+}
+
+/// One row half the time, and up to 12 otherwise.
+priv fn some_rows(mut d: Dice, rows: [u64]) -> Vec<u64> {
+    let count = if roll(mut d, 2) == 0 { 1 } else { 1 + roll(mut d, 12) }
+    let picked: Vec<u64> = []
+    for _ in 0..count {
+        let i = roll(mut d, rows.len())
+        picked.push(rows[i])
+    }
+    picked.sort()
+    picked.dedup()
+    picked
+}
+
+/// Collects up to `most` answers, reading at most `room` links at a time.
+priv fn first_briefs<S: Links>(source: S, ask: Ask, move starts: Pin, move ends: Pin, room: u64, most: u64) -> Vec<Brief> fails { Error } {
+    let walk = Walk.new(ask, move starts, move ends, PLENTY)?
+    walk.kit.most_room = room
+    let found: Vec<Brief> = []
+    while found.len() < most && walk.next(source)? {
+        let .Some(a) = walk.answer() else { break }
+        found.push(brief_of(a))
+    }
+    found
+}
+
+test "small batches and early stops change nothing" (seed: u64) {
+    for two_way in [false, true] {
+        let links = random_graph(seed + 100, two_way)
+        let source = SortedLinks.new(links, two_way)
+        let rows = rows_of(links)
+        for ask in RANDOM_KINDS {
+            let whole = briefs_of(source, ask, .Any, .Any)?
+            for room in [1u64, 2, 3, 7] {
+                assert first_briefs(source, ask, .Any, .Any, room, std.u64.MAX)? == whole
+                for i in 0..6 {
+                    let start = rows[(i * 7 + seed) % rows.len()]
+                    let end = rows[(i * 11 + seed) % rows.len()]
+                    let pair = matching(whole, [start], [end])
+                    assert first_briefs(source, ask, only(start), only(end), room, std.u64.MAX)? == pair
+                }
+            }
+            for most in [1u64, 10, 100] {
+                let first = first_briefs(source, ask, .Any, .Any, MOST_ROOM, most)?
+                assert first.view_of() == whole.view_of()[0..std.num.min(most, whole.len())]
+            }
+        }
+    }
+}
+
+/// An answer as it looks in the reversed table.
+priv fn reversed_brief(a: Answer) -> Brief {
+    let links = a.links.to_vec()
+    let rows = a.rows.to_vec()
+    links.reverse()
+    rows.reverse()
+    brief_of(Answer { start: a.end, end: a.start, hops: a.hops, cost: a.cost, links: links.view_of(), rows: rows.view_of() })
+}
+
+test "a one-way table from its ends matches the reversed table from its starts" (seed: u64) {
+    let links = random_graph(seed + 200, false)
+    let source = SortedLinks.new(links, false)
+    let other_way = SortedLinks.new([Link { link: l.link, start: l.end, end: l.start, cost: l.cost } for l in links], false)
+    let rows = rows_of(links)
+    for ask in RANDOM_KINDS {
+        let walk = Walk.new(ask, .Any, .Rows(rows.clone()), PLENTY)?
+        let found: Vec<Brief> = []
+        while walk.next(source)? {
+            let .Some(a) = walk.answer() else { break }
+            found.push(reversed_brief(a))
+        }
+        assert found.len() > 100
+        assert found == briefs_of(other_way, ask, .Any, .Any)?
+    }
+}
+
+/// Gives costs in units of 2^125, so a total of 8 or more is too big.
+priv struct DearLinks {
+    inner: SortedLinks,
+}
+
+impl Links for DearLinks {
+    fn both_ways(s: DearLinks) -> bool { s.inner.two_way }
+
+    fn links(s: DearLinks, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error } {
+        let plain = new_link_batch(true)
+        plain.full = batch.room()
+        let more = s.inner.links(row, way, after, mut plain)?
+        for i in 0..plain.links.len() {
+            batch.add_wide_cost(plain.links[i], plain.rows[i], (plain.costs[i].low << 61).to_i64(), 0)
+        }
+        more
+    }
+
+    fn rows(s: DearLinks, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error } {
+        s.inner.rows(way, after, mut batch)?
+    }
+}
+
+/// The small total that a dear one stands for.
+priv fn undear(a: Answer) -> Brief {
+    let small: Option<Cost> = if a.cost is .Some(cost) { .Some(Cost.from_u64(cost.high >> 61)) } else { .None }
+    brief_of(Answer { start: a.start, end: a.end, hops: a.hops, cost: small, links: a.links, rows: a.rows })
+}
+
+test "a total that's too big is an error exactly when its pair is wanted" (seed: u64) {
+    let too_big: u64 = 0
+    let fine: u64 = 0
+    for round in 0..12 {
+        let two_way = round % 2 == 1
+        let d = Dice { state: seed * 100 + round }
+        // Costs of 0 to 3 over long routes, so that totals fall on both sides of 8.
+        let links = [Link { link: l.link, start: l.start, end: l.end, cost: l.cost % 4 } for l in random_links(mut d, 18, 23, false, 6)]
+        let plain = SortedLinks.new(links, two_way)
+        let dear = DearLinks { inner: SortedLinks.new(links, two_way) }
+        let rows = rows_of(links)
+        for start in rows {
+            for end in rows {
+                let walk = Walk.new(.Cheapest, only(start), only(end), PLENTY)?
+                let wanted: Vec<Brief> = []
+                let total: u64 = 0
+                while walk.next(plain)? {
+                    let .Some(a) = walk.answer() else { break }
+                    if a.cost is .Some(cost) { total = cost.low() }
+                    wanted.push(brief_of(a))
+                }
+                let hard = Walk.new(.Cheapest, only(start), only(end), PLENTY)?
+                let found: Vec<Brief> = []
+                let failed = try {
+                    while hard.next(dear)? {
+                        let .Some(a) = hard.answer() else { break }
+                        found.push(undear(a))
+                    }
+                    false
+                } catch {
+                    Error.CostOverflow => true,
+                    _ => ?,
+                }
+                assert failed == (total >= 8)
+                if failed {
+                    assert found.is_empty()
+                    too_big = too_big + 1
+                } else {
+                    assert found == wanted
+                    fine = fine + 1
+                }
+            }
+        }
+    }
+    assert too_big > 20 && fine > 500
+}

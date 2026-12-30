@@ -91,7 +91,6 @@ priv trait Distance {
     fn of_link(batch: LinkBatch, i: u64) -> Self
     /// The total to give the caller, if this distance is one.
     fn as_cost(a: Self) -> Option<Cost>
-    fn as_steps(a: Self) -> u64
 }
 
 /// Steps. A walk can't hold 2^30 rows, so these sums stay far from the largest `u32`.
@@ -123,9 +122,6 @@ impl Distance for u32 {
 
     @inline(always)
     fn as_cost(_a: u32) -> Option<Cost> { .None }
-
-    @inline(always)
-    fn as_steps(a: u32) -> u64 { a.to_u64() }
 }
 
 impl Distance for Cost {
@@ -164,7 +160,4 @@ impl Distance for Cost {
 
     @inline(always)
     fn as_cost(a: Cost) -> Option<Cost> { .Some(a) }
-
-    @inline(always)
-    fn as_steps(_a: Cost) -> u64 { 0 }
 }

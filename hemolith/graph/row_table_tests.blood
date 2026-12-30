@@ -1,0 +1,128 @@
+/// The row table and the used links against plain lists.
+namespace hemolith.graph
+
+/// The obvious way: look through every key.
+priv struct Plain {
+    keys: Vec<u64>,
+}
+
+priv fn plain_place(p: Plain, key: u64) -> u32 {
+    for i in 0..p.keys.len() {
+        if p.keys[i] == key { return i.to_u32() }
+    }
+    NO_PLACE
+}
+
+priv fn plenty() -> Meter {
+    Meter { work_left: PLENTY.work, memory_left: PLENTY.memory }
+}
+
+/// Row numbers that sit close together, far apart, or at the top of the range.
+priv fn picked_key(mut d: Dice, style: u64) -> u64 {
+    let n = roll(mut d, 900)
+    match style {
+        0 => n,
+        1 => n << 40,
+        2 => n * 0x1_0000_0001,
+        _ => std.u64.MAX - n,
+    }
+}
+
+test "row table matches a plain list" (seed: u64) {
+    let table = new_row_table()
+    let meter = plenty()
+    let d = Dice { state: seed }
+    for turn in 0..24 {
+        clear_table(mut table)
+        let p = Plain { keys: [] }
+        let count = [5u64, 600, 40, 1_500][turn % 4]
+        for _ in 0..count {
+            let key = picked_key(mut d, turn % 4)
+            let wanted = plain_place(p, key)
+            assert find_place(table, key, mut meter)? == wanted
+            let place = find_or_add(mut table, key, p.keys, 0, mut meter)?
+            if wanted == NO_PLACE {
+                assert place.to_u64() == p.keys.len()
+                p.keys.push(key)
+            } else {
+                assert place == wanted
+            }
+        }
+        assert table.count == p.keys.len()
+    }
+}
+
+test "a table that runs out of turns starts clean" {
+    let table = new_row_table()
+    let meter = plenty()
+    clear_table(mut table)
+    let _ = find_or_add(mut table, 5, [], 0, mut meter)?
+    let slots = table.turn
+    table.turn = std.u32.MAX - 1
+    clear_table(mut table)
+    let _ = find_or_add(mut table, 6, [], 0, mut meter)?
+    clear_table(mut table)
+    assert table.turn == slots
+    assert find_place(table, 5, mut meter)? == NO_PLACE && find_place(table, 6, mut meter)? == NO_PLACE
+}
+
+test "chosen row numbers that collide cost work instead of time" {
+    // These rows all begin at the same slot, however big the table gets.
+    let table = new_row_table()
+    let meter = Meter { work_left: 200_000, memory_left: PLENTY.memory }
+    let keys: Vec<u64> = []
+    let inverse: u64 = 0xF1DE_83E1_9937_733D
+    let stopped = try {
+        for i in 1..100_000u64 {
+            let mixed = i.wrapping_mul(inverse)
+            let key = mixed ^ (mixed >> 32)
+            let _ = find_or_add(mut table, key, keys, 0, mut meter)?
+            keys.push(key)
+        }
+        false
+    } catch {
+        Error.WorkLimit => true,
+        _ => false,
+    }
+    assert stopped && keys.len() < 5_000
+}
+
+test "used links come and go in order" (seed: u64) {
+    let used = new_used_links()
+    let meter = plenty()
+    let d = Dice { state: seed }
+    let plain: Vec<u64> = []
+    for _ in 0..20_000 {
+        let link = roll(mut d, 400)
+        assert is_used(used, link, mut meter)? == plain.contains(link)
+        // Leans towards growing for a while, then towards shrinking.
+        let grows = roll(mut d, 10) < if plain.len() < 200 && roll(mut d, 3) > 0 { 8 } else { 3 }
+        if grows && !plain.contains(link) {
+            push_used(mut used, link, mut meter)?
+            plain.push(link)
+        } else {
+            pop_used(mut used, mut meter)?
+            let _ = plain.try_pop()
+        }
+        if roll(mut d, 2_000) == 0 {
+            clear_used(mut used)
+            plain.clear()
+        }
+    }
+}
+
+test "costs add exactly, stop at too big, and write themselves out" {
+    let top = std.u64.MAX
+    assert "${Cost.from_u64(0)}" == "0"
+    assert "${Cost.from_u64(top)}" == "18446744073709551615"
+    assert "${Cost.from_halves(1, 0)}" == "18446744073709551616"
+    assert "${Cost.from_halves(54_210_108_624_275_221, 12_919_594_847_110_692_864)}" == "1000000000000000000000000000000000000"
+    assert "${Cost.from_halves(top, top - 1)}" == "340282366920938463463374607431768211454"
+    let sum = Distance.plus<Cost>(Cost.from_u64(top), Cost.from_u64(1))
+    assert sum == Cost.from_halves(1, 0)
+    assert !Distance.is_too_big<Cost>(Cost.from_halves(top, top - 1))
+    let over = Distance.plus<Cost>(Cost.from_halves(top, top - 1), Cost.from_u64(1))
+    assert Distance.is_too_big<Cost>(over)
+    assert Distance.is_too_big<Cost>(Distance.plus<Cost>(over, over))
+    assert Distance.is_too_big<Cost>(Distance.plus<Cost>(Cost.from_halves(top, 5), Cost.from_halves(0, top)))
+}

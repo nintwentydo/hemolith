@@ -1,0 +1,191 @@
+/// A walk that runs out of its limits says so, and keeps saying so.
+namespace hemolith.graph
+
+/// What a walk did under some limits.
+priv struct Outcome {
+    briefs: Vec<Brief>,
+    error: Option<Error>,
+    left: Limits,
+}
+
+priv fn run_within<S: Links>(source: S, ask: Ask, starts: Vec<u64>, ends: Vec<u64>, limits: Limits) -> Outcome {
+    let out = Outcome { briefs: [], error: .None, left: limits }
+    let started = try { Option.Some(Walk.new(ask, pin_of(starts), pin_of(ends), limits)?) } catch {
+        error => {
+            out.error = .Some(error)
+            .None
+        },
+    }
+    let .Some(walk) = move started else { return out }
+    let going = true
+    while going {
+        let next = try walk.next(source)
+        match next {
+            .Ok(true) => { if walk.answer() is .Some(a) { out.briefs.push(brief_of(a)) } },
+            .Ok(false) => {
+                going = false
+                // Asking again after the end changes nothing.
+                assert !(walk.next(source) ?? true)
+            },
+            .Err(error) => {
+                going = false
+                out.error = .Some(error)
+                // The same failure every time, and no answer left over from before it.
+                for _ in 0..3 {
+                    assert (try walk.next(source)) == Result<bool, Error>.Err(error)
+                    assert walk.answer() is .None
+                }
+            },
+        }
+    }
+    out.left = walk.left()
+    out
+}
+
+/// An empty list stands for `Any` here, to keep the calls short.
+priv fn pin_of(rows: Vec<u64>) -> Pin {
+    if rows.is_empty() { .Any } else { .Rows(rows.clone()) }
+}
+
+priv struct Trial {
+    source: SortedLinks,
+    ask: Ask,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+/// Every kind of question on some small graphs, pinned every way.
+priv fn trials(seed: u64) -> Vec<Trial> {
+    let made: Vec<Trial> = []
+    let d = Dice { state: seed * 31 }
+    for n in 0..4 {
+        let two_way = n % 2 == 1
+        let links = random_links(mut d, 7, 9, n > 1, 3)
+        let rows = rows_of(links)
+        let (a, b) = (rows[0], rows[rows.len() / 2])
+        for ask in RANDOM_KINDS {
+            made.push(Trial { source: SortedLinks.new(links, two_way), ask, starts: [], ends: [] })
+            made.push(Trial { source: SortedLinks.new(links, two_way), ask, starts: [a], ends: [b] })
+            made.push(Trial { source: SortedLinks.new(links, two_way), ask, starts: [a], ends: [a] })
+            made.push(Trial { source: SortedLinks.new(links, two_way), ask, starts: rows.clone(), ends: [a, b] })
+        }
+    }
+    made
+}
+
+/// Long routes and big tables of used links, which small graphs don't reach.
+priv fn long_trials() -> Vec<Trial> {
+    let ring = [Link { link: i + 1, start: i, end: (i + 1) % 18, cost: 0 } for i in 0..18u64]
+    let made: Vec<Trial> = []
+    for two_way in [false, true] {
+        for ask in [Ask.Paths { steps: 18 }, .Shortest, .Cheapest] {
+            made.push(Trial { source: SortedLinks.new(ring, two_way), ask, starts: [3], ends: [] })
+            made.push(Trial { source: SortedLinks.new(ring, two_way), ask, starts: [3], ends: [3] })
+            made.push(Trial { source: SortedLinks.new(ring, two_way), ask, starts: [3], ends: [12] })
+        }
+    }
+    made
+}
+
+test "every work limit gives the whole answer or the work limit error" (seed: u64) {
+    let runs = if seed == 0 { long_trials() } else { trials(seed) }
+    for t in runs {
+        let whole = run_within(t.source, t.ask, t.starts, t.ends, PLENTY)
+        assert whole.error is .None
+        let needed = PLENTY.work - whole.left.work
+        // Every limit for a small walk. A big one takes even steps, and always the last limit.
+        let short: u64 = 0
+        let stride = 1 + needed / 1_500
+        for i in 0..needed / stride + 1 {
+            let work = std.num.min(i * stride, needed - 1)
+            let run = run_within(t.source, t.ask, t.starts, t.ends, Limits { work, memory: PLENTY.memory })
+            if run.error is .Some(error) {
+                assert error == .WorkLimit
+                assert run.left.work == 0
+                assert run.briefs.view_of() == whole.briefs.view_of()[0..run.briefs.len()]
+                short = short + 1
+            } else {
+                // A search that stops part way through a batch reads less if it's given less, so
+                // it can manage with a little under what it used before.
+                assert run.briefs == whole.briefs
+                assert needed - work <= FIRST_ROOM
+            }
+        }
+        assert short > 0
+        let enough = run_within(t.source, t.ask, t.starts, t.ends, Limits { work: needed, memory: PLENTY.memory })
+        assert enough.error is .None && enough.briefs == whole.briefs
+    }
+}
+
+test "every memory limit gives the whole answer or the memory limit error" (seed: u64) {
+    let runs = if seed == 0 { long_trials() } else { trials(seed) }
+    for t in runs {
+        let whole = run_within(t.source, t.ask, t.starts, t.ends, PLENTY)
+        let held = PLENTY.memory - whole.left.memory
+        let short: u64 = 0
+        let memory: u64 = 0
+        // Growing a list holds the old and new copies for a moment, so the most a walk needs can
+        // be more than it holds at the end.
+        while memory < held * 2 {
+            let run = run_within(t.source, t.ask, t.starts, t.ends, Limits { work: PLENTY.work, memory })
+            if run.error is .Some(error) {
+                assert error == .MemoryLimit
+                assert run.briefs.view_of() == whole.briefs.view_of()[0..run.briefs.len()]
+                short = short + 1
+            } else {
+                assert run.briefs == whole.briefs
+                // It really did stay inside the limit.
+                assert memory - run.left.memory == held
+            }
+            memory = memory + 131
+        }
+        assert short > 0
+        assert run_within(t.source, t.ask, t.starts, t.ends, Limits { work: PLENTY.work, memory: held * 2 }).error is .None
+    }
+}
+
+test "a warm walk allocates nothing, whatever it's asked" (seed: u64) {
+    let d = Dice { state: seed + 5 }
+    let answers: u64 = 0
+    for two_way in [false, true] {
+        let links = random_links(mut d, 60, 200, seed % 2 == 1, 1_000)
+        let source = SortedLinks.new(links, two_way)
+        for ask in RANDOM_KINDS {
+            for ends in [move rows_of(links), [], [links[0].end, 5], [links[0].end]] {
+                // Starts are pinned so that every round begins with the same rows.
+                let starts: Vec<u64> = if ends.len() == 1 { [links[0].start] } else { rows_of(links) }
+                let walk = Walk.new(ask, .Rows(move starts), pin_of(ends), PLENTY)?
+                let total: u64 = 0
+                while walk.next(source)? { total = total + 1 }
+                // The same again: every list already has the room it needs.
+                let before = std.perf.heap_allocs()
+                walk.stage = .Between
+                walk.next_anchor = 0
+                let again: u64 = 0
+                while walk.next(source)? {
+                    if walk.answer() is .Some(a) { again = again + if a.hops > 0 { 1 } else { 0 } }
+                }
+                assert std.perf.heap_allocs() - before == 0
+                assert again == total
+                answers = answers + total
+            }
+        }
+    }
+    assert answers > 1_000
+}
+
+test "memory held is what the buffers really hold" {
+    let d = Dice { state: 9 }
+    let source = SortedLinks.new(random_links(mut d, 3_000, 9_000, false, 50), false)
+    for ask in RANDOM_KINDS {
+        let before = std.perf.heap_bytes()
+        let walk = Walk.new(ask, .Any, .Any, PLENTY)?
+        let answers: u64 = 0
+        while answers < 200_000 && walk.next(source)? { answers = answers + 1 }
+        let counted = PLENTY.memory - walk.left().memory
+        // Bytes ever allocated include the old copies of lists that grew, so they're at least
+        // what's counted, and at most a little over twice that.
+        let allocated = std.perf.heap_bytes() - before
+        assert counted <= allocated && allocated <= counted * 5 / 2 + 4_096
+    }
+}

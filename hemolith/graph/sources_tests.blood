@@ -1,0 +1,250 @@
+/// Sources that break their promises, fail part way, or have costs a walk can't use.
+namespace hemolith.graph
+
+@derive(Copy, Eq, Show)
+priv enum Fault {
+    /// Gives the first link again after the last one.
+    Repeats,
+    /// Gives links in descending order.
+    Backwards,
+    /// Ignores `after`, so it would go on forever.
+    ForgetsPlace,
+    /// Says there are more links and adds none.
+    EmptyMore,
+    /// Keeps going after the batch is full.
+    Overfills,
+    CannotRead,
+    BelowZero,
+    NoCost,
+    /// Uses `add` when the walk wants costs.
+    ForgetsCost,
+}
+
+/// Gives the right links, and goes wrong after the ones of one row.
+priv struct Faulty {
+    inner: SortedLinks,
+    fault: Fault,
+    at: u64,
+}
+
+impl Links for Faulty {
+    fn both_ways(s: Faulty) -> bool { s.inner.two_way }
+
+    fn links(s: Faulty, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error } {
+        if row != s.at { return s.inner.links(row, way, after, mut batch)? }
+        if s.fault == .CannotRead { fail .SourceFailed { code: 77 } }
+        let place: Option<u64> = if s.fault == .ForgetsPlace { .None } else { after }
+        let more = s.inner.links(row, way, place, mut batch)?
+        match s.fault {
+            .Repeats => {
+                // Everything again, which begins with a link that isn't above the last one.
+                let again = new_link_batch(true)
+                again.full = MOST_ROOM
+                let _ = s.inner.links(row, way, .None, mut again)?
+                for i in 0..again.links.len() { batch.add_cost(again.links[i], again.rows[i], .Some(1)) }
+                more
+            },
+            .Backwards => {
+                batch.add_cost(0, 1, .Some(1))
+                more
+            },
+            .ForgetsPlace | .EmptyMore => true,
+            .Overfills => {
+                for i in 0..batch.room() + 1 { batch.add_cost(1_000 + i, 1, .Some(1)) }
+                more
+            },
+            .BelowZero => {
+                batch.add_cost(41, 1, .Some(-1))
+                false
+            },
+            .NoCost => {
+                batch.add_cost(42, 1, .None)
+                false
+            },
+            .ForgetsCost => {
+                batch.add(43, 1)
+                false
+            },
+            .CannotRead => false,
+        }
+    }
+
+    fn rows(s: Faulty, way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error } {
+        s.inner.rows(way, after, mut batch)?
+    }
+}
+
+priv fn error_of(fault: Fault) -> Error {
+    match fault {
+        .Repeats | .Backwards | .ForgetsPlace | .EmptyMore | .Overfills => .BrokenSource,
+        .CannotRead => .SourceFailed { code: 77 },
+        .BelowZero => .NegativeCost { link: 41 },
+        .NoCost => .MissingCost { link: 42 },
+        .ForgetsCost => .MissingCost { link: 43 },
+    }
+}
+
+test "a source that goes wrong is an error, and never a short answer" {
+    let faults: [Fault; 9] = [.Repeats, .Backwards, .ForgetsPlace, .EmptyMore, .Overfills, .CannotRead, .BelowZero, .NoCost, .ForgetsCost]
+    for two_way in [false, true] {
+        let good = SortedLinks.new(with_direct(), two_way)
+        for fault in faults {
+            let is_cost_fault = fault is .BelowZero | .NoCost | .ForgetsCost
+            for at in [1u64, 2, 4] {
+                let source = Faulty { inner: SortedLinks.new(with_direct(), two_way), fault, at }
+                for ask in RANDOM_KINDS {
+                    // Nothing pinned means every row is read, so the walk has to notice.
+                    let all = run_within(source, ask, [], [], PLENTY)
+                    if is_cost_fault && ask != .Cheapest {
+                        assert all.error is .None
+                    } else {
+                        assert all.error == Option.Some(error_of(fault))
+                    }
+                    if is_cost_fault { continue }
+                    // Pinned, it might not read the bad row. Then the answer has to be whole.
+                    for start in 1..5u64 {
+                        for end in 1..5u64 {
+                            let run = run_within(source, ask, [start], [end], PLENTY)
+                            if run.error is .Some(error) {
+                                assert error == error_of(fault)
+                            } else {
+                                assert run.briefs == run_within(good, ask, [start], [end], PLENTY).briefs
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Goes wrong when asked which rows have links.
+priv struct FaultyRows {
+    fault: Fault,
+}
+
+impl Links for FaultyRows {
+    fn both_ways(_s: FaultyRows) -> bool { false }
+
+    fn links(_s: FaultyRows, _row: u64, _way: Way, _after: Option<u64>, mut _batch: LinkBatch) -> bool fails { Error } { false }
+
+    fn rows(s: FaultyRows, _way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error } {
+        match s.fault {
+            .Repeats => {
+                batch.add(3)
+                batch.add(3)
+                false
+            },
+            .ForgetsPlace => {
+                batch.add(3)
+                true
+            },
+            .Overfills => {
+                for i in 0..batch.room() + 1 { batch.add(i) }
+                false
+            },
+            .CannotRead => fail .SourceFailed { code: 78 },
+            // The largest row number, with more promised after it.
+            .Backwards => {
+                if after is .None { batch.add(std.u64.MAX) }
+                true
+            },
+            _ => true,
+        }
+    }
+}
+
+test "a bad list of rows is an error" {
+    let faults: [Fault; 6] = [.Repeats, .ForgetsPlace, .Overfills, .EmptyMore, .Backwards, .CannotRead]
+    for fault in faults {
+        for ask in RANDOM_KINDS {
+            let run = run_within(FaultyRows { fault }, ask, [], [], PLENTY)
+            let wanted: Error = if fault == .CannotRead { .SourceFailed { code: 78 } } else { .BrokenSource }
+            assert run.error == Option.Some(wanted)
+            assert run.briefs.is_empty()
+        }
+    }
+}
+
+/// Gives a different answer every time it's asked, without breaking the rules for one batch.
+priv struct Fickle {
+    seed: u64,
+    two_way: bool,
+}
+
+impl Links for Fickle {
+    fn both_ways(s: Fickle) -> bool { s.two_way }
+
+    fn links(s: Fickle, row: u64, way: Way, after: Option<u64>, mut batch: LinkBatch) -> bool fails { Error } {
+        // What it gives depends on the room and the place, which change from one call to the next.
+        let place = after ?? 0
+        let d = Dice { state: s.seed ^ (row * 31) ^ (place * 7) ^ (batch.room() * 101) ^ if way == .Out { 1 } else { 2 } }
+        let link = place
+        for _ in 0..roll(mut d, 4) {
+            link = link + 1 + roll(mut d, 3)
+            if batch.room() > 0 && link < 60 { batch.add_cost(link, roll(mut d, 6), .Some(roll(mut d, 3).to_i64())) }
+        }
+        false
+    }
+
+    fn rows(_s: Fickle, _way: Way, after: Option<u64>, mut batch: RowBatch) -> bool fails { Error } {
+        if after is .None {
+            for row in 0..std.num.min(6u64, batch.room()) { batch.add(row) }
+        }
+        false
+    }
+}
+
+test "a source that keeps changing its mind can't stop the server" (seed: u64) {
+    let modest = Limits { work: 20_000, memory: 1_000_000 }
+    for n in 0..150u64 {
+        let source = Fickle { seed: seed * 1_000 + n, two_way: n % 2 == 1 }
+        for ask in RANDOM_KINDS {
+            // Any answer or error will do. It has to finish without a trap.
+            let _ = run_within(source, ask, [], [], modest)
+            let _ = run_within(source, ask, [n % 6], [n % 5], modest)
+            let _ = run_within(source, ask, [n % 6, 5], [n % 5, 2, 3], modest)
+        }
+    }
+}
+
+test "asking for nothing gives nothing, and never everything" {
+    let source = SortedLinks.new(shipments(), false)
+    for ask in RANDOM_KINDS {
+        assert briefs_of(source, ask, .Rows([]), .Any)?.is_empty()
+        assert briefs_of(source, ask, .Any, .Rows([]))?.is_empty()
+        assert briefs_of(source, ask, .Rows([]), .Rows([]))?.is_empty()
+        assert briefs_of(source, ask, .Rows([1, 2]), .Rows([]))?.is_empty()
+        // Rows that don't exist, or have no links.
+        assert briefs_of(source, ask, .Rows([999]), .Any)?.is_empty()
+        assert briefs_of(source, ask, .Rows([1]), .Rows([999, 5]))?.is_empty()
+    }
+    let none = try { let _ = Walk.new(.Paths { steps: 0 }, .Any, .Any, PLENTY)?; "" } catch { error => error.code() }
+    assert none == "no_steps"
+}
+
+test "the largest row and link numbers work like any others" {
+    let top = std.u64.MAX
+    let links = [
+        Link { link: top, start: top, end: 0, cost: 2 },
+        Link { link: 0, start: 0, end: top, cost: 3 },
+        Link { link: top - 1, start: top, end: top, cost: 0 },
+    ]
+    for two_way in [false, true] {
+        let source = SortedLinks.new(links, two_way)
+        let found = all_of(source, .Cheapest, only(0), only(0))?
+        let wanted: Vec<str> = if two_way {
+            // Out by either link and back by the other, with or without the free loop.
+            // Read backwards, the first begins 0, top - 1 and the second begins 0, top.
+            [
+                "0>0 3 $top,${top - 1},0 0,$top,$top,0 5",
+                "0>0 2 $top,0 0,$top,0 5",
+                "0>0 2 0,$top 0,$top,0 5",
+                "0>0 3 0,${top - 1},$top 0,$top,$top,0 5",
+            ]
+        } else {
+            ["0>0 2 0,$top 0,$top,0 5", "0>0 3 0,${top - 1},$top 0,$top,$top,0 5"]
+        }
+        assert found == wanted
+    }
+}
