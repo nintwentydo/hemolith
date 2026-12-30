@@ -104,7 +104,8 @@ not_supported	select ‹case› a.b when 1 then b end from T
 not_supported	select a, ‹CASE› 'x' WHEN a THEN b END from T	
 not_supported	select a from T where b = ‹case› when a then b end	
 not_supported	select count(* from T where ‹case› when a then b end) from T	
-implicit_alias	select case ‹b› from T, when	as b
+implicit_alias	select case ‹b› from T, when	
+implicit_alias	select case ‹b› from T	as b
 not_supported	select a ‹||› b from T	
 not_supported	select a ‹%› b from T	
 not_supported	select a ‹->› 'b' from T	
@@ -224,7 +225,7 @@ empty_request	‹›
 empty_request	‹›   -- only a comment	
 empty_statement	select a from T;‹;›	(take it out)
 empty_statement	select a from T;‹; ;›	(take it out)
-empty_statement	‹;›	(take it out)
+empty_statement	‹;›	
 expected	insert ‹T› set a = 1	into T
 expected	delete ‹T› where true	from T
 expected	update T ‹a› = 1 where true	set a
@@ -303,10 +304,10 @@ bad_name	select ‹1a› from T
 bad_name	select a.‹5› from T	
 bad_name	select ‹naïve›–b from T	
 unexpected_character	select a from T where ‹¡›a	
-unexpected_character	select a‹；›from T	;
+unexpected_character	select a‹；›from T	
+unexpected_character	select a from T‹；›	;
 unexpected_character	select na‹​›me from T	(take it out)
 unexpected_character	select a‹ ›from T	 
-wrong_quotes	select a from T where a = ‹"b"›	'b'
 wrong_quotes	select a from T where ‹"b"› = 1	
 wrong_quotes	select ‹"b"› from T	
 wrong_quotes	select a from T where a = 1 or a >= ‹"it's ""b"""›	'it''s "b"'
@@ -334,7 +335,7 @@ wrong_quotes	select a from ‹'select'›
 wrong_quotes	select a from T where a = ‹‘b’›	'b'
 wrong_quotes	select ‹‘b’› from T	'b'
 wrong_quotes	select a from T where a = ‹“b”›	'b'
-misspelt_keyword	‹selct› "a" from T	select
+misspelt_keyword	‹selct› "a" from T	
 wrong_quotes	select ‹`a`› from T	a
 unclosed_text	select a from T where a = ‹'b›	
 unclosed_bracket	select a from T where ‹(›a	
@@ -561,7 +562,7 @@ unknown_type	create table T (b int, ‹a› by)	a ...	needs a type
 unknown_type	alter table T add column ‹a›, drop column b	a ...	needs a type
 unknown_type	alter table T alter column a ‹type›, drop column b	type ...	new type for a
 unknown_type	alter table T alter column a ‹type› optional	type ...	new type for a
-not_supported	create table T (a ‹primary key›)	unique
+not_supported	create table T (a ‹primary key›)	
 not_supported	create table T (‹primary key›)	
 not_supported	alter table T add column ‹primary key›	
 unknown_type	create table T (a ‹decimall›(2))	decimal
@@ -635,3 +636,19 @@ not_supported	create index on T (a desc ‹nulls› last)
 not_supported	drop index x ‹on T›	(take it out)
 not_supported	drop index on ‹public.T› (a)	T
 not_supported	drop index on T (a) ‹cascade›	
+
+-- The mark is right but something else is wrong too, so there's no correction
+unexpected_character	select a ‹：› b from T	
+expected	‹(›select a from T)	
+not_supported	select a from T offset 10 ‹fetch next 5 rows only›	
+not_supported	select a from T offset 10 ‹take› 5	
+not_supported	select a from T ‹skip› 10 limit 5	
+not_supported	update T set a = 1 where true ‹take› 5	
+not_supported	delete from T where true ‹sort› by a	
+not_supported	select exists(U where a ‹take› 5) from T	
+not_supported	select a from T limit 5 ‹sort› by a	
+not_supported	alter table T ‹modify column› a text	
+expected	alter table T add ‹index› idx (a)	
+expected	alter table T add ‹frum› a to b	
+expected	insert ‹ignore› into T set a = 1	
+expected	delete ‹t› from T t where a = 1	

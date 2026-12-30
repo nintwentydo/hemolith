@@ -7,7 +7,8 @@ namespace hemolith.query
 ///
 /// `correction` is what to put in place of `start..end`, exactly as it's written. An empty text means
 /// take it out. There's only one when it's clear what the writer meant and the result means that.
-/// It holds `...` where only the writer knows what goes in, so a tool can use any that doesn't.
+/// It holds `...` where only the writer knows what goes in. Without `...`, a tool can put it in and the
+/// whole request can be read. If something else is wrong too, there's no correction.
 pub struct Error {
     pub code: Code,
     pub start: u64,
