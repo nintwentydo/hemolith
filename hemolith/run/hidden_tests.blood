@@ -472,3 +472,30 @@ test "a guess at a hidden row's ID takes the same work, right or wrong" {
         }
     }
 }
+
+/// How much checking a delete from `T` counts.
+priv fn effort_of_delete(setup: str, hide: [str]) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with(setup)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let hidden: Vec<u32> = [number_of_table(known.schema, name) for name in hide]
+    let text = "delete from T where true"
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let params = Params.new()
+    let q = Asked { request, text, everything: known.schema, hidden, may_restructure: false, params, now: 0 }
+    let c = new_checker(true)
+    assert (try reach(mut c, q, number_of_table(known.schema, "T"), NOWHERE)).is_ok()
+    MOST_EFFORT - c.effort_left
+}
+
+test "how much a delete counts says nothing about hidden tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let seen = "create table T (n int); create table A (t references T on delete cascade); create table B (a references A optional on delete set null)"
+        let secret = "$seen; create table S1 (t references T); create table S2 (a references A, t references T); create table S3 (n int)"
+        let plain = effort_of_delete(seen, [])?
+        assert effort_of_delete(secret, ["S1", "S2", "S3"])? == plain
+        // The same tables do count for someone who can see them.
+        assert effort_of_delete(secret, [])? > plain
+    }
+}

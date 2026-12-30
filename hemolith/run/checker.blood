@@ -48,6 +48,8 @@ priv struct Checker {
     priv copies: Vec<Copied>,
     /// The tables that have a plan, with the structure as it is for this statement.
     priv planned: Vec<PlannedTable>,
+    /// What deleting from a table could do, for each table that a statement has deleted from.
+    priv reached: Vec<Reached>,
 }
 
 /// A long constant that was made from a parameter, or by reading another constant as another type.
@@ -60,6 +62,9 @@ priv enum Making { Param, Json, Bytes }
 /// A table's number, and where its plan is in `Plan.tables`.
 @derive(Copy)
 priv struct PlannedTable { priv number: u32, priv plan: u32 }
+
+/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`.
+priv struct Reached { priv table: u32, priv cleared: Vec<u32> }
 
 priv struct Level {
     priv row: LevelRow,
@@ -133,6 +138,7 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         effort_left: MOST_EFFORT,
         copies: [],
         planned: [],
+        reached: [],
     }
 }
 

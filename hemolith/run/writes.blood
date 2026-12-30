@@ -48,28 +48,34 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     split(c.plan, node, mut filters)
     let ones = early_ones(c.plan, first_node)
     let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+    DeleteStep { ones, table: t.number, one, body, cleared: reach(mut c, q, t.number, name.span)?, at: name.span }
+}
 
-    // Everything a delete rule could reach, however far.
-    let reached: Vec<u32> = [t.number]
+/// Notes everything that deleting from a table could do. Gives the plans of the tables that could have a
+/// reference cleared, because those rows have to be checked again.
+priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> Vec<u32> fails { Stop } {
+    // An earlier delete from the same table has noted all of it. A request can have thousands of them.
+    for i in 0..c.reached.len() { if c.reached[i].table == table { return c.reached[i].cleared.clone() } }
+    let reached: Vec<u32> = [table]
     let cleared: Vec<u32> = []
-    let at: u64 = 0
-    while at < reached.len() {
-        need(mut c, .Delete, reached[at])
-        // Finding the links goes through every table.
-        take_effort(mut c, q.everything.tables().len(), name.span)?
+    let next: u64 = 0
+    while next < reached.len() {
+        need(mut c, .Delete, reached[next])
+        // Finding the links goes through every table. Only the ones that this login can see are counted, or the
+        // limit would say how many others there are.
+        take_effort(mut c, q.everything.tables().len().saturating_sub(q.hidden.len()), at)?
         // The rules hold for hidden tables too, so this looks at everything.
-        for link in q.everything.links_to(reached[at]) {
+        for link in q.everything.links_to(reached[next]) {
             let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
             might_name(mut c, link.table)
-            // It looks each table up in these. Going past a number takes less than most of what's counted.
-            take_effort(mut c, 1 + (c.needs.len() + c.named.len() + reached.len() + cleared.len()) / 4, name.span)?
             if hides(q, link.table) {
                 // This need can't be met, so it stops here. Any other refusal comes first, because this one
                 // says that there's a table.
                 if !(f.on_delete is .Restrict) { need(mut c, .Delete, link.table) }
                 continue
             }
+            take_effort(mut c, 1 + (reached.len() + cleared.len()) / 4, at)?
             match f.on_delete {
                 .Cascade => if !reached.contains(link.table) { reached.push(link.table) },
                 .SetNull => {
@@ -79,13 +85,14 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
                 .Restrict => {},
             }
         }
-        at += 1
+        next += 1
     }
     let plans: Vec<u32> = []
     for i in 0..cleared.len() {
         if seen_table(q, cleared[i]) is .Some(from) { plans.push(table_plan(mut c, q, from)?) }
     }
-    DeleteStep { ones, table: t.number, one, body, cleared: move plans, at: name.span }
+    c.reached.push(Reached { table, cleared: plans.clone() })
+    plans
 }
 
 /// Checks what each field is set to. Gives the row's ID, if it's set, one node for each slot, and the
@@ -93,7 +100,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
 priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>, Vec<u32>) fails { Stop } {
     let size = t.slots().len()
     // Each statement has a list this long. There can be thousands of them, for a table with thousands of fields.
-    if inserting || !sets.is_empty() { take_effort(mut c, size, NOWHERE)? }
+    take_effort(mut c, size, NOWHERE)?
     let values: Vec<u32> = Vec.filled(size, NOTHING)
     let id: Option<u32> = .None
     let order: Vec<u32> = []

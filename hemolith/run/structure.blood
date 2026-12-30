@@ -48,6 +48,7 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     let after = Asked { request: q.request, text: q.text, everything: next, hidden: q.hidden, may_restructure: true, params: q.params, now: q.now }
     // The plans so far are for the tables as they were.
     c.planned.clear()
+    c.reached.clear()
     // Only the ones that are still there at the end count. A later command can drop one, or rename its table.
     for t in next.tables() {
         for i in 0..t.checks.len() {
