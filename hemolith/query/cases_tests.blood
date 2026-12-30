@@ -93,7 +93,7 @@ test "cases: every request cut short" {
         let wrong: str = ""
         for text in good {
             let report = Report { problem: .None }
-            let tokens = read_tokens(text, mut report) catch { Stop.Refused => {
+            let tokens = read_tokens(text, ANY_REQUEST, mut report) catch { Stop.Refused => {
                 assert false
                 return
             } }
@@ -108,7 +108,7 @@ test "cases: every request cut short" {
                     .TrailingComma => last.kind == .Comma,
                     // These say what has to come next in words of their own.
                     .MissingWhere => true,
-                    .UnknownType => last.word == .Decimal,
+                    .BadDecimalPlaces => last.word == .Decimal,
                     .BadFieldOption => last.word == .Null,
                     _ => e.message.contains("stops after ") && e.end == last.end.to_u64() && e.start == last.start.to_u64(),
                 }
