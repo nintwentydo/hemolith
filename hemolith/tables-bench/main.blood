@@ -1,0 +1,276 @@
+/// A rough timing of tables, to see whether something is badly slow. One thread, and everything fits in the cache.
+///
+///     blood build hemolith/tables-bench --release -o SOME_FOLDER/tables_bench
+///     SOME_FOLDER/tables_bench NEW_FOLDER ROWS EACH
+///
+/// It adds parcels, which have three indexes and two references, `EACH` to a request, and then reads them by ID. Then it puts entries
+/// of about the same size into as many trees of a store with nothing above it, so the difference is what this layer costs.
+namespace hemolith.tables_bench
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.tables.Error, hemolith.store.Error, hemolith.pages.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 { std.sys.Stdio.eprintln("usage: tables_bench NEW_FOLDER ROWS EACH"); return 2 }
+        let rows = std.num.max(std.num.parse_u64(args[1])?, 1)
+        let each = std.num.max(std.num.parse_u64(args[2])?, 1)
+        std.sys.Fs.create_dir(args[0])?
+        time_tables("${args[0]}/tables", rows, each)?
+        time_store("${args[0]}/store", rows, each)?
+        time_tag()?
+    }
+    0
+}
+
+priv const PLACES: u64 = 10_000
+priv const READS: u64 = 200_000
+/// Requests that add one row each.
+priv const ALONE: u64 = 500
+
+priv fn say(what: str, ns: u64, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tenths = ns / 100 / std.num.max(n, 1)
+    std.sys.Stdio.write_out("$what: ${tenths / 10}.${tenths % 10} us\n")?
+}
+
+priv fn options() -> hemolith.store.Options { hemolith.store.Options { cache_bytes: 2_147_483_648, log_limit: 536_870_912 } }
+
+priv fn field(name: str, kind: hemolith.schema.NewType) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: kind.clone() } }
+
+priv fn index_on(names: [str]) -> hemolith.schema.Change {
+    .CreateIndex { table: "Parcel", index: hemolith.schema.NewIndex { fields: [hemolith.schema.NewIndexField { name: n.clone() } for n in names] } }
+}
+
+priv fn changes() -> Vec<hemolith.schema.Change> {
+    [
+        .CreateTable(hemolith.schema.NewTable { name: "Place", fields: [field("name", .Text)] }),
+        .CreateTable(hemolith.schema.NewTable { name: "Parcel", fields: [
+            field("code", .Text), field("weight", .Int), field("sent", .Timestamp), field("status", .Int),
+            field("origin", .Reference(["Place"])), field("destination", .Reference(["Place"])),
+        ] }),
+        index_on(["code"]), index_on(["sent"]), index_on(["status", "weight"]),
+    ]
+}
+
+/// The `i`th of a set of numbers that are the same every time and look random.
+@inline
+priv fn any(i: u64) -> u64 { std.hash.mix64(i + 0x9e37_79b9) }
+
+priv fn parcel(i: u64, places: [std.Uuid], place: u32) -> [hemolith.value.Value; 6] {
+    [
+        .Text("C${i * 7919 % 10_000_019}"), .Int((i % 1000).to_i64()), .Timestamp(1_760_000_000_000_000 + i.to_i64() * 1_000_000), .Int((i % 5).to_i64()),
+        .Reference(hemolith.value.RowRef { table: place, id: places[any(i * 2) % places.len()] }),
+        .Reference(hemolith.value.RowRef { table: place, id: places[any(i * 2 + 1) % places.len()] }),
+    ]
+}
+
+priv fn begin_now(id: hemolith.run.StructureId) needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } { hemolith.run.Changes.begin(id)? }
+
+@derive(Copy)
+priv struct Spent { making: u64, starting: u64, adding: u64, saving: u64 }
+
+/// Adds parcels in one request, with the rows made before the clock starts.
+priv fn add_parcels(mut s: hemolith.tables.Session, from: u64, n: u64, places: [std.Uuid], mut ids: Vec<std.Uuid>, mut spent: Spent) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.value.Error, hemolith.run.ChangeError } {
+    let t0 = std.perf.now_ns()
+    let m = s.start()?
+    defer m.close()
+    let .Some(t) = m.schema().table_named("Parcel") else { return }
+    let .Some(p) = m.schema().table_named("Place") else { return }
+    let t1 = std.perf.now_ns()
+    let bytes: Vec<u8> = []
+    let ends: Vec<u64> = [0]
+    for i in from..from + n { hemolith.value.push_row(mut bytes, t.version, t.slots(), parcel(i, places, p.number))?; ends.push(bytes.len()) }
+    let t2 = std.perf.now_ns()
+    provide { hemolith.tables.Tables.Stored(m) } {
+        begin_now(m.structure())?
+        for i in 0..n { ids.push(hemolith.run.Changes.insert(t.number, .None, bytes[ends[i]..ends[i + 1]])?.id) }
+        let t3 = std.perf.now_ns()
+        hemolith.run.Changes.finish(.None)?
+        spent.saving += std.perf.now_ns() - t3
+        spent.adding += t3 - t2
+    }
+    spent.starting += t1 - t0
+    spent.making += t2 - t1
+}
+
+priv fn time_tables(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hemolith.tables.Error, hemolith.schema.Error, hemolith.value.Error, hemolith.run.ReadError, hemolith.run.ChangeError } {
+    let o = hemolith.tables.Options { store: options() }
+    hemolith.tables.create(folder, o)?
+    let db = hemolith.tables.open(folder, o)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let places: Vec<std.Uuid> = []
+    {
+        let m = s.start()?
+        defer m.close()
+        let applied = hemolith.schema.apply(m.schema(), changes(), 1_760_000_000_000_000)?
+        let .Some(p) = applied.schema.table_named("Place") else { return }
+        provide { hemolith.tables.Tables.Stored(m) } {
+            begin_now(m.structure())?
+            hemolith.run.Changes.restructure(applied.schema, applied.steps)?
+            let row: Vec<u8> = []
+            for i in 0..PLACES {
+                row.clear()
+                hemolith.value.push_row(mut row, p.version, p.slots(), [.Text("Place $i")])?
+                places.push(hemolith.run.Changes.insert(p.number, .None, row)?.id)
+            }
+            hemolith.run.Changes.finish(.None)?
+        }
+    }
+    let ids: Vec<std.Uuid> = []
+    let spent = Spent { making: 0, starting: 0, adding: 0, saving: 0 }
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(each, rows - at)
+        add_parcels(mut s, at, n, places, mut ids, mut spent)?
+        at += n
+    }
+    say("make a parcel's bytes", spent.making, rows)?
+    say("insert a parcel, $each to a request, without saving", spent.adding, rows)?
+    say("save, for each parcel", spent.saving, rows)?
+    say("start a request", spent.starting, (rows + each - 1) / each)?
+    let one = Spent { making: 0, starting: 0, adding: 0, saving: 0 }
+    for i in 0..ALONE { add_parcels(mut s, rows + i, 1, places, mut ids, mut one)? }
+    say("insert a parcel, 1 to a request, without saving", one.adding, ALONE)?
+    say("save, 1 to a request", one.saving, ALONE)?
+    time_reads(mut s, ids)?
+    time_starts(mut s)?
+}
+
+priv fn time_reads(mut s: hemolith.tables.Session, ids: [std.Uuid]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hemolith.tables.Error, hemolith.run.ReadError } {
+    let m = s.start()?
+    defer m.close()
+    let .Some(t) = m.schema().table_named("Parcel") else { return }
+    let batch = hemolith.run.RowBatch.new()
+    let bytes: u64 = 0
+    provide { hemolith.tables.Tables.Stored(m) } {
+        // The first time round only warms the cache.
+        for round in 0u64..2 {
+            let from = std.perf.now_ns()
+            for i in 0..READS {
+                batch.reset(1, 1_000_000)
+                hemolith.run.Rows.find(t.number, [ids[any(i) % ids.len()]], mut batch)?
+                bytes += batch.row(0).len()
+            }
+            if round == 1 { say("read a row by ID, one at a time", std.perf.now_ns() - from, READS)? }
+        }
+        let from = std.perf.now_ns()
+        for i in 0..READS {
+            batch.reset(1, 1_000_000)
+            hemolith.run.Rows.get(t.number, [any(i) % ids.len() + 1], mut batch)?
+            bytes += batch.row(0).len()
+        }
+        say("read a row by number, one at a time", std.perf.now_ns() - from, READS)?
+        let hundred: Vec<std.Uuid> = []
+        let many = std.perf.now_ns()
+        for i in 0..READS / 100 {
+            hundred.clear()
+            for j in 0u64..100 { hundred.push(ids[any(i * 100 + j) % ids.len()]) }
+            batch.reset(100, 1_000_000)
+            hemolith.run.Rows.find(t.number, hundred, mut batch)?
+            bytes += batch.row(0).len()
+        }
+        say("read a row by ID, a hundred at a time", std.perf.now_ns() - many, READS)?
+    }
+    std.sys.Stdio.write_out("($bytes bytes read)\n")?
+}
+
+priv fn time_starts(mut s: hemolith.tables.Session) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.tables.Error } {
+    let from = std.perf.now_ns()
+    for _ in 0u64..20_000 { let again = s.start()?; again.close() }
+    say("start and end a request that does nothing", std.perf.now_ns() - from, 20_000)?
+}
+
+/// The same seven entries for each parcel, put straight into seven trees.
+priv fn time_store(folder: str, rows: u64, each: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hemolith.store.Error, hemolith.pages.Error } {
+    hemolith.store.create(folder, options())?
+    let db = hemolith.store.open<hemolith.store.Error>(folder, options(), nothing)?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    let at: u64 = 0
+    let (adding, saving) = (0u64, 0u64)
+    while at < rows {
+        let n = std.num.min(each, rows - at)
+        let took = put_parcels(s, at, n)?
+        adding += took.0
+        saving += took.1
+        at += n
+    }
+    say("the store alone, seven entries, $each times to a write, without saving", adding, rows)?
+    say("the store alone, save, for each seven", saving, rows)?
+    let (one, saved) = (0u64, 0u64)
+    for i in 0..ALONE { let took = put_parcels(s, rows + i, 1)?; one += took.0; saved += took.1 }
+    say("the store alone, seven entries, once to a write, without saving", one, ALONE)?
+    say("the store alone, save, seven to a write", saved, ALONE)?
+    let n = s.read()?
+    defer n.close()
+    let rows_in = n.tree(1)?
+    let ids_in = n.tree(2)?
+    let key: Vec<u8> = []
+    let out: Vec<u8> = []
+    let sum: u64 = 0
+    for round in 0u64..2 {
+        let from = std.perf.now_ns()
+        for i in 0..READS {
+            let k = any(i) % rows
+            key.clear()
+            key.push_u64_be(k)
+            key.push_u64_be(any(k))
+            let _ = ids_in.get(key, mut out)?
+            key.clear()
+            key.push_u64_be(k)
+            let _ = rows_in.get(key, mut out)?
+            sum += out.len()
+        }
+        if round == 1 { say("the store alone, an ID and then its row", std.perf.now_ns() - from, READS)? }
+    }
+    std.sys.Stdio.write_out("($sum bytes read)\n")?
+}
+
+/// Seven entries for each of `n` parcels, in one write. Gives how long that took, and how long it took to save.
+priv fn put_parcels(s: hemolith.store.Session, first: u64, n: u64) -> (u64, u64) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    let row: [u8; 110] = [7u8; 110]
+    let key: Vec<u8> = []
+    let record: Vec<u8> = []
+    for _ in 0..n * 150 { record.push(5) }
+    let from = std.perf.now_ns()
+    let w = s.begin()?
+    let made = try {
+        for i in first..first + n {
+            put(mut w, s, 1, mut key, [i], row)?
+            put(mut w, s, 2, mut key, [i, any(i)], row[..8])?
+            put(mut w, s, 3, mut key, [i * 7919 % 10_000_019, i], [])?
+            put(mut w, s, 4, mut key, [i, i], [])?
+            put(mut w, s, 5, mut key, [i % 5, i % 1000, i], [])?
+            put(mut w, s, 6, mut key, [any(i * 2) % PLACES, i], [])?
+            put(mut w, s, 7, mut key, [any(i * 2 + 1) % PLACES, i], [])?
+        }
+    }
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    let added = std.perf.now_ns()
+    w.finish(s, 0, record, .Ordinary)?
+    (added - from, std.perf.now_ns() - added)
+}
+
+priv fn nothing(mut _w: hemolith.store.Write, _s: hemolith.store.Session, _r: hemolith.log.Record) {}
+
+priv fn put(mut w: hemolith.store.Write, s: hemolith.store.Session, tree: u64, mut key: Vec<u8>, parts: [u64], value: [u8]) needs { std.sys.Fs } fails { hemolith.store.Error } {
+    key.clear()
+    for p in parts { key.push_u64_be(p) }
+    w.put(s, tree, key, value)?
+}
+
+/// What the tag on an ID costs: the same hash, over as many bytes.
+priv fn time_tag() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let key = std.crypto.SipKey.from_bytes([3u8; 16])
+    let b: [u8; 14] = [1u8; 14]
+    let sum: u64 = 0
+    let from = std.perf.now_ns()
+    for i in 0u64..10_000_000 {
+        b[0] = (sum & 255).to_u8()
+        b[1] = (i & 255).to_u8()
+        sum = sum ^ key.hash24(b)
+    }
+    let ns = std.perf.now_ns() - from
+    std.sys.Stdio.write_out("the tag on an ID: ${ns / 10_000_000} ns (${sum & 7})\n")?
+}
