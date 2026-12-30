@@ -74,7 +74,7 @@ class Expected:
         self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
 
     def add_rows(self, new, before, actual):
-        pending = [label for _, label, _ in new if label]
+        pending = {label: table for table, label, _ in new if label}
         for label in pending:
             self.labels.pop(label, None)
         wanted = []
@@ -118,6 +118,9 @@ class Expected:
     def same(self, value, actual, names):
         if isinstance(value, Label):
             return isinstance(actual, str) and names.setdefault(value.name, actual) == actual
+        if isinstance(value, dict) and isinstance(value.get("id"), Label):      # A reference that can name several tables.
+            return (isinstance(actual, dict) and set(actual) == set(value) and actual["table"] == value["table"]
+                    and self.same(value["id"], actual["id"], names))
         return key("", value) == key("", actual)
 
     def check(self, actual):
@@ -158,7 +161,7 @@ class Expected:
 
 
 def plain(row):
-    return json.dumps({k: f"@{v.name}" if isinstance(v, Label) else v for k, v in row.items()}, ensure_ascii=False)
+    return json.dumps(row, ensure_ascii=False, default=lambda label: f"@{label.name}")
 
 
 def relabel(value, labels):
@@ -180,11 +183,11 @@ def check_reply(step, reply, expected, codes):
     """Compares one reply. Whether the data changed is looked at separately."""
     error = reply.get("error")
     if error is not None:
-        code = error.get("code") if isinstance(error, dict) else None
+        code = error["code"]
         if code == "not_built":
             raise NotBuilt
-        ours = codes.get(code, code) if isinstance(code, str) else None
-        said = f"{code}: {error.get('message', '')}" if isinstance(error, dict) else json.dumps(error)
+        ours = codes.get(code, code)
+        said = f"{code}: {error.get('message', '')}"
         if step.code is None:
             raise Wrong(f"It was refused with {said}")
         if ours != step.code:
@@ -199,6 +202,9 @@ def check_reply(step, reply, expected, codes):
                 wanted = ", ".join(f"{b['table']}.{b['field']} {b['count']}" for b in step.blockers)
                 raise Wrong(f"The blockers should be {wanted}, and they are {json.dumps(found)}.")
         return
+    extra = sorted(set(reply) - {"columns", "rows", "changed", "error"})
+    if extra:
+        raise Wrong(f"The reply has something format.md doesn't mention: {', '.join(extra)}.")
     if step.code is not None:
         raise Wrong(f"It should be refused with {step.code}, and it replied {json.dumps(reply, ensure_ascii=False)[:500]}")
     if step.columns is None:

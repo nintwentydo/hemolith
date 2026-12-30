@@ -127,6 +127,30 @@ select name, boss is null as free from Person order by name
 ~ bob {"boss": null}
 ~ cat {"boss": null}
 
+=== Clear a reference to a row that went with another
+why: Deleting Ann takes order 1 with her. The note about order 1 stays, and now points at nothing. The note about order 2 is Bob's.
+--- schema
+create table Person (name text unique);
+create table Purchase (number int unique, buyer references Person on delete cascade);
+create table Note (n int, about references Purchase optional on delete set null)
+--- rows
+table Person name
+ann ["Ann"]
+bob ["Bob"]
+table Purchase number buyer
+o1 [1, "@ann"]
+o2 [2, "@bob"]
+table Note n about
+n1 [1, "@o1"]
+n2 [2, "@o2"]
+--- ask
+delete one from Person where name = 'Ann'
+--- changed 1
+--- after
+- ann
+- o1
+~ n1 {"about": null}
+
 === Clearing can break a check, and then nothing happens
 why: Every task needs an owner or a team. Clearing the owner leaves neither.
 reading: row-rules-now

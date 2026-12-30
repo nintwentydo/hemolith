@@ -145,7 +145,7 @@ class Data:
         labels = self.labels if labels is None else labels
         plain = self.unlabel(value, labels, pending)
         if isinstance(plain, Label):
-            return plain
+            return {"table": pending[plain.name], "id": plain} if len(type.tables) > 1 else plain
         if type.name == "row" and len(type.tables) > 1 and isinstance(value, str):
             plain = {"table": labels[value[1:]][0], "id": plain} if value[1:] in labels else plain
         try:
@@ -157,7 +157,7 @@ class Data:
 def add_tables(schema, text, only_tables=False):
     """Adds the tables a request makes, so the runner knows the type of each field."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, t.Create) or only_tables]
+        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex)) or only_tables]
         Checker(schema, {}, text).request(made)
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None

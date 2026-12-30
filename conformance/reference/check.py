@@ -11,8 +11,8 @@ from fractions import Fraction
 from . import text as t
 from .errors import Refused
 from .schema import NOW, Declarer
-from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, INT, MOST_PLACES, NULL, SORTABLE, TEXT,
-                     Ref, Type, Unkept, check_json, check_text, decimal, fits_decimal, read_decimal, read_int,
+from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, ID, INT, MOST_DIGITS, MOST_PLACES, NULL, SIMPLE, SORTABLE, TEXT,
+                     Ref, Type, Unkept, check_json, check_text, decimal, fits_decimal, read_decimal, read_int, read_number,
                      read_text_as, shorten, to_float)
 
 
@@ -235,6 +235,8 @@ class Checker:
             return self.select(s)
         if isinstance(s, t.Create):
             return Make(self.declarer.declare(s).name)
+        if isinstance(s, t.CreateIndex):
+            return Make(self.declarer.index(s).name)
         return self.change(s)
 
     # Errors that suggest a fix
@@ -430,16 +432,15 @@ class Checker:
             return Value(BOOLEAN, tree.at, said, "boolean", tree.value)
         if tree.kind == "text":
             return Value(TEXT, tree.at, said, "text", tree.value, "quoted")
-        if "." in tree.value:
-            found = read_decimal(tree.value)
-            if found is None:
-                raise Refused("bad_value", f"{shorten(said)} is too big for a decimal, which has 28 digits or so and "
-                              f"up to {MOST_PLACES} places.", tree.at)
-            return Value(decimal(found[1]), tree.at, said, "decimal", found[0], "number")
-        value = read_int(tree.value)
-        if value is None:
-            raise Refused("bad_value", f"{shorten(said)} is too big for an int.", tree.at)
-        return Value(INT, tree.at, said, "int", value, "number")
+        if tree.kind == "uuid":     # The ID of a row in any table, until it meets one.
+            return Value(ID, tree.at, said, "id", read_text_as(tree.value, ID, tree.at), "uuid")
+        if tree.kind in t.TYPED:
+            return Value(SIMPLE[tree.kind], tree.at, said, tree.kind, read_text_as(tree.value, SIMPLE[tree.kind], tree.at))
+        found = read_number(tree.value)
+        if found is None:
+            raise Refused("bad_value", f"{shorten(said)} can't be kept exactly. A decimal has up to {MOST_DIGITS} digits, "
+                          f"and up to {MOST_PLACES} of them after the point.", tree.at)
+        return Value(found[0], tree.at, said, found[0].name, found[1], "number")
 
     def param(self, tree):
         if tree.name not in self.params:
@@ -465,6 +466,8 @@ class Checker:
         if not isinstance(node, Value) and not self.only_numbers(node):
             return node
         soft, kind = getattr(node, "soft", "number"), other.type.name
+        if soft == "uuid" and kind in ("id", "row") and len(other.type.tables) == 1:
+            return self.meet(replace(node, type=TEXT, soft="quoted"), other)
         if node.type == TEXT:
             if kind in ("date", "time", "timestamp", "enum", "bytes", "id") or kind == "row" and len(other.type.tables) == 1:
                 return replace(node, type=other.type, kind=str(other.type), soft="",
@@ -510,10 +513,10 @@ class Checker:
                      if isinstance(n, Value) and n.type == TEXT and n.soft == "param" else n for n in nodes]
         signs = [sign for sign, _ in tree.rest]
         for node, sign in zip(nodes, [signs[0], *signs]):
-            self.number(node, f"{sign!r}")
-            if node.type == TEXT:       # Only a parameter gets this far, and only beside a float.
+            if isinstance(node, Value) and node.type == TEXT and node.soft == "param":     # Only beside a float.
                 raise Refused("type_mismatch", f"{node.said} is text, and {sign!r} here works with floats. Send a JSON "
                               "number, such as 1.5, with no quotes around it.", node.at)
+            self.number(node, f"{sign!r}")
         so_far, rest = nodes[0].type, []
         for sign, node in zip(signs, nodes[1:]):
             so_far = self.sum_type(sign, so_far, node.type, node.at)
@@ -570,7 +573,7 @@ class Checker:
         if a.name != b.name:
             return False
         if a.name in ("row", "id"):
-            return bool(set(a.tables) & set(b.tables))
+            return bool(set(a.tables) & set(b.tables)) or a == b == ID
         return a.name != "enum" or a.choices == b.choices
 
     # Functions
@@ -897,8 +900,8 @@ class Checker:
         if type.name == "json" and isinstance(node, Value) and soft:
             if node.type == TEXT:
                 return replace(node, type=type, kind="json", value=read_text_as(node.value, type, node.at), soft="")
-            if self.said_param(node):
-                return replace(node, type=type, kind="json", soft="")
+            if self.said_param(node):       # As it was sent, because a float loses the sign of -0.0.
+                return replace(node, type=type, kind="json", value=self.params[node.said[1:]], soft="")
         node = self.meet(node, Value(type, 0, "", "", None))
         if type.name == "decimal" and node.type.name in ("int", "decimal"):
             if isinstance(node, Value) and not fits_decimal(node.value, type.places):

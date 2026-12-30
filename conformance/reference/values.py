@@ -18,6 +18,7 @@ INT_LEAST, INT_MOST = -(2**63), 2**63 - 1
 SAFE_INT = 2**53 - 1            # Past this, JavaScript changes a JSON number without saying so.
 DECIMAL_SIZE = 2**96
 MOST_PLACES = 28
+MOST_DIGITS = 28        # in a decimal that's written in a request. A parameter can have 29, if it fits.
 MOST_NESTING = 100
 
 
@@ -43,6 +44,7 @@ class Type:
 
 NULL, INT, FLOAT, TEXT, BOOLEAN = (Type(n) for n in ("null", "int", "float", "text", "boolean"))
 SIMPLE = {n: Type(n) for n in ("text", "boolean", "bytes", "json", "int", "float", "date", "time", "timestamp")}
+ID = Type("id")
 ANY_DECIMAL = Type("decimal")
 SORTABLE = {"int", "decimal", "float", "text", "boolean", "bytes", "enum", "date", "time", "timestamp", "id"}
 
@@ -151,6 +153,21 @@ def read_decimal(text):
         return None
     value = Fraction(int(whole + part or "0"), 10**len(part))
     return (-value if sign else value, len(part)) if fits_decimal(value, len(part)) else None
+
+
+def read_number(text):
+    """Reads a number the way a request writes one, as (type, value). Gives None if it can't be kept."""
+    if "e" in text.lower():
+        value = float(text)
+        lost = not value and re.search("[1-9]", re.split("[eE]", text)[0])      # 1e-400 isn't nothing.
+        return None if math.isinf(value) or lost else (FLOAT, value + 0.0)
+    if "." not in text:
+        value = read_int(text)
+        return None if value is None else (INT, value)
+    found = read_decimal(text)
+    if found is None or len(re.sub("[-.]", "", text).lstrip("0")) > MOST_DIGITS:
+        return None
+    return decimal(found[1]), found[0]
 
 
 def read_date(text):
@@ -320,6 +337,8 @@ def clock_text(value):
 def from_json(value, type):
     """Reads a saved value in the form `open` uses. Unlike a parameter, it can only be this type."""
     def wrong():
+        if isinstance(value, Unkept):
+            return Refused("bad_value", f"A value for {type} {value.why}.")
         return Refused("bad_value", f"{shorten(str(value))} doesn't fit {type}.")
     kind = type.name
     if value is None:
