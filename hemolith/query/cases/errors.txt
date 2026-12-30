@@ -721,3 +721,63 @@ not_supported	delete from T ‹from› U where a		A delete can't
 not_supported	update T set a = 1 ‹from› U where a		An update can't
 implicit_alias	select a from Orders ‹orders› order by date	as orders
 misspelt_keyword	select a from Orders ‹orders› by date	order
+
+-- Corrections that would read, and could mean something else
+unexpected_character	delete from T where a = 1 and b‹－›-2 = 3	
+unexpected_character	select a from T where a-‹－›2 > 0	
+unexpected_character	select a from T where a-‹​›-1 > 0	
+unexpected_character	select a from T where a = 'x'‹​›'y'	
+unexpected_character	select a from T where a >‹＝› 1	=
+unexpected_character	select a - ‹－› 1 from T	-
+unexpected_character	select 1‹​›000 from T	(take it out)
+extra_bracket	delete from T where a and b or c‹)›	
+extra_bracket	select a from T where a and b or c‹)› order by a	
+extra_bracket	select a * b + c‹)› from T	
+extra_bracket	select a from T where not a or b‹)›	
+extra_bracket	select -a + b‹)› from T	
+extra_bracket	select a - b - c‹)› from T	
+extra_bracket	select a from T order by a - b - c‹)›	
+extra_bracket	select a from T where a = 1 or b is null‹)›	
+extra_bracket	select a from T where (a or b) and c or d‹)›	
+extra_bracket	update T set a = b * c + d‹)› where true	
+extra_bracket	select a from T where (a or b and c)‹)›	(take it out)
+extra_bracket	select a from T where a and (b or c)‹)›	(take it out)
+extra_bracket	select a from T where a is not null‹)›	(take it out)
+extra_bracket	select a - b, c - d‹)› from T	(take it out)
+extra_bracket	select a - b - c from T where a = b‹)›	(take it out)
+unknown_function	select a from T where ‹none›(U where b = 1)	not exists
+unknown_function	select ‹map›(a) from T	
+unknown_function	select ‹sub›(a) from T	
+unknown_function	select ‹num›(a) from T	
+unknown_function	select ‹mix›(a) from T	
+unknown_function	select ‹smu›(a) from T	sum
+unknown_function	select ‹maxx›(a) from T	max
+unknown_function	select ‹exist›(a) from T	exists
+not_supported	select public.T.a from ‹public.T›	
+not_supported	select a from ‹public.T› where PUBLIC.T.a = 1	
+not_supported	select a from ‹public.T› where b = 1	T
+not_supported	update ‹dbo.T› set dbo = 1 where true	
+expected	alter table T add ‹partition› p1	
+expected	alter table T add ‹fulltext› idx	
+expected	alter table T add ‹trigger› t1	
+expected	alter table T add ‹state› Status	
+expected	alter table T add ‹state› text	column state
+expected	alter table T add ‹a› references U	column a
+
+-- Corrections worth having
+bad_operator	select ‹!›a, b from T	not 
+bad_operator	select ‹!›a as x from T	not 
+bad_operator	select a from T where ‹!›true	not 
+bad_operator	select a from T where ‹!›one(U).b	not 
+bad_operator	select a from T where ‹!›one(U).b = a	
+bad_operator	select a from T where ‹!›null	
+clause_order	select a from T where a = 1 ‹where› b = 2 order by c or d	and
+expected	select a from T where a = 1‹,› b = 2 order by c or d limit 3	 and
+expected	select a from T where a = 1‹,› b = 2 or c	
+bad_number	select a from T where a = ‹1.5_0›	1.50
+bad_number	select a from T where a = ‹1e1_0›	1e10
+not_supported	create table T (a timestamp ‹on update› current_timestamp)		can't change a field by itself
+not_supported	create table T (a int ‹on update› cascade)		can't change a field by itself
+not_supported	create table T (a references U ‹on update› set)	
+not_supported	create table T (a references U ‹on update› set, b int)	
+not_supported	alter table T drop constraint ‹if exists› c	

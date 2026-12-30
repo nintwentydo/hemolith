@@ -39,7 +39,29 @@ priv fn extra_bracket(mut p: Parser) -> Stop {
     // In `a + b) * c` the one that opens could be what's missing.
     let next = look(p, steps + 1)
     let is_over = next.kind is .End | .Semicolon | .Comma || (clause_rank(next.word) > 0 && fits_after(p, next.word, look(p, steps + 2)))
-    stop(mut p, .ExtraBracket, span, message, if is_over { .Some("") } else { .None })
+    stop(mut p, .ExtraBracket, span, message, if is_over && one_way_to_open(p) { .Some("") } else { .None })
+}
+
+/// Whether a `(` could only go in one useful place before the next token, which is a `)`. In
+/// `a and b or c)` it could go in front of `a` or of `b`, and those mean different things.
+@cold
+priv fn one_way_to_open(p: Parser) -> bool {
+    let depth: u64 = 0
+    let operators: u64 = 0
+    let i = p.at
+    while i > 0 {
+        i -= 1
+        let token = p.tokens[i]
+        if token.kind == .Close { depth += 1 }
+        if token.kind == .Open && depth > 0 { depth -= 1 }
+        if depth > 0 { continue }
+        if token.kind is .Comma | .Semicolon || token.word is .Select | .From | .Where | .Having { break }
+        // The `not` in `is not null` is part of the `is`.
+        let is_operator = token.kind is .Star | .Slash | .Plus | .Minus | .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual
+            || token.word is .And | .Or | .Is || (token.word == .Not && !(i > 0 && p.tokens[i - 1].word == .Is))
+        if is_operator { operators += 1 }
+    }
+    operators <= 1
 }
 
 @cold
@@ -329,10 +351,14 @@ priv fn unknown_function(mut p: Parser) -> Stop {
     for word in elsewhere {
         if text == word { return stop(mut p, .NotSupported, span, "Hemolith has no $text yet.", .None) }
     }
+    if text == "none" { return stop(mut p, .UnknownFunction, span, "There's no function called none. To ask that no row fits, write not exists(...).", .Some("not exists")) }
     let known: [Word; 9] = [.Count, .Sum, .Min, .Max, .Avg, .List, .Exists, .One, .Now]
     for word in known {
-        if typing_slips(text, word_text(word)) is .Some(_) {
-            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean ${word_text(word)}?", .Some(word_text(word)))
+        let name = word_text(word)
+        if typing_slips(text, name) is .Some(_) {
+            // One other letter in a short name often makes another function, such as `sub` or `map`.
+            let is_sure = name.len() > 3 || (uses_letters_of(text, name) && uses_letters_of(name, text))
+            return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean $name?", if is_sure { .Some(name) } else { .None })
         }
     }
     if text == "average" || text == "mean" { return stop(mut p, .UnknownFunction, span, "There's no function called $text. Did you mean avg?", .Some("avg")) }
@@ -355,6 +381,13 @@ priv fn sorted_lone_rows(mut p: Parser, call: Token) -> Stop {
     let reason = if call.word == .Exists { "It only asks whether any row matches." } else { "It needs exactly one row to match, so narrow the where instead." }
     let span = clause_span(p)
     stop(mut p, .BadFunctionUse, span, "$text(...) can't have $clause. $reason", .None)
+}
+
+/// Whether every letter of `a` is somewhere in `b`.
+@cold
+priv fn uses_letters_of(a: str, b: str) -> bool {
+    for letter in a.chars() { if !b.contains(std.text.from_scalar(letter)) { return false } }
+    true
 }
 
 @cold
@@ -579,6 +612,10 @@ priv fn only_and(p: Parser) -> Option<str> {
         if token.kind == .Close && depth > 0 { depth -= 1 }
         if token.kind == .Semicolon { break }
         if depth == 0 && token.word == .Or { return .None }
+        // The next clause has conditions of its own. These words can also be names.
+        let next = p.tokens[std.num.min(i + 1, p.tokens.len() - 1)]
+        let is_clause = token.word == .Having || (token.word is .Group | .Order && next.word == .By) || (token.word is .Limit | .Offset && next.kind is .Integer | .Parameter)
+        if depth == 0 && is_clause { break }
         i += 1
     }
     .Some("and")
@@ -661,8 +698,22 @@ priv fn no_schema(mut p: Parser, before: Name) -> Stop {
     // different table with the same name.
     let is_usual = (text == "public" || text == "dbo" || text == "main") && is_plain_name(last) && look(p, 2).kind != .Dot
     let end = if last.kind == .Word { last.end } else { peek(p).end }
-    let fix: Option<str> = if is_usual { .Some(token_text(p, last).to_owned()) } else { .None }
+    // Somewhere else in the statement it would be left behind, and `public.T.a` can also be a field.
+    let fix: Option<str> = if is_usual && !named_elsewhere(p, text, p.at - 1) { .Some(token_text(p, last).to_owned()) } else { .None }
     stop(mut p, .NotSupported, Span { start: before.span.start, end }, "Hemolith has no schemas. Write the name by itself.", move fix)
+}
+
+/// Whether a word is anywhere in this statement apart from at `here`.
+@cold
+priv fn named_elsewhere(p: Parser, text: str, here: u64) -> bool {
+    let first = here
+    while first > 0 && p.tokens[first - 1].kind != .Semicolon { first -= 1 }
+    let i = first
+    while i < p.tokens.len() && p.tokens[i].kind != .Semicolon {
+        if i != here && lower(p, p.tokens[i]) == text { return true }
+        i += 1
+    }
+    false
 }
 
 /// A semicolon with nothing before it. Any more of them straight after it go too.
