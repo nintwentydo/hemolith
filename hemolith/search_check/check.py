@@ -190,7 +190,9 @@ def search_case(r, length=None, count=None):
             if not any(v) and r.random() < 0.95:
                 v[0] = 1.0
     rows = [r.randrange(max(1, count)) + r.choice([0, 0, 2**40]) for _ in range(count)]
-    passing = {row for row in rows if r.random() < r.choice([0.05, 0.5, 1.0])}
+    # One rate for the whole case, or nearly every case would pass about half its rows.
+    rate = r.choice([0, 0.05, 0.5, 0.95, 1])
+    passing = {row for row in rows if r.random() < rate}
     stored = [x for v in vectors for x in v]
     if stored and r.random() < 0.15:
         stored[r.randrange(len(stored))] = r.choice(BAD)
