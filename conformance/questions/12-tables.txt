@@ -1035,8 +1035,8 @@ create table Parcel (weight int check (weight > 0), depth int check (depth > 0),
 --- refuse bad_rule
 
 === Brackets that change nothing don't make a new rule
-why: A sum already works from the left, so `(weight - 1) - 2` is `weight - 1 - 2`. Brackets inside a run of `and` or `or` change nothing either. `weight - (1 - 2)` is another sum: for 3 the two give 0 and 4.
-reading: table-rules
+why: A sum already works from the left, so `(weight - 1) - 2` is `weight - 1 - 2`. Brackets inside a run of `and` or `or` change nothing either. `weight - (1 - 2)` is another sum: for 3 the two give 0 and 4. In the last table, 7 fails only `weight + 1 * 2 > 9`, which gives 9.
+reading: table-rules, extra-brackets
 --- schema
 create table Van (number int)
 --- ask
@@ -1044,6 +1044,9 @@ create table Parcel (weight int, check (weight - 1 - 2 > 0), check ((weight - 1)
 --- refuse bad_rule
 --- ask
 create table Parcel (weight int, check (weight * 2 * 3 < 90), check ((weight * 2) * 3 < 90))
+--- refuse bad_rule
+--- ask
+create table Parcel (weight int, check (weight / 2 / 5 > 1), check ((weight / 2) / 5 > 1))
 --- refuse bad_rule
 --- ask
 create table Parcel (weight int, check (weight > 0 and weight < 9 and weight != 5), check (weight > 0 and (weight < 9 and weight != 5)))
@@ -1059,7 +1062,7 @@ insert into Parcel set weight = 8
 + table Parcel
 + Parcel {"weight": 8}
 --- ask
-insert into Parcel set weight = 3
+insert into Parcel set weight = 7
 --- refuse check_failed
 
 === One check on a field, and any others on the table

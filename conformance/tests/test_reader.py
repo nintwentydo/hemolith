@@ -74,6 +74,43 @@ class Reading(unittest.TestCase):
             with self.subTest(hex(ord(c))):
                 self.passes(text, rows=f'table Thing number note\na {json.dumps([1, said], ensure_ascii=False)}\nb [2, "x"]\n')
 
+    def test_a_carriage_return_stays_one(self):
+        text = GOOD.replace("Thing order by number", "Thing where note = 'x\ry'").replace("[2]\n", "")
+        self.passes(text, rows='table Thing number note\na [1, "x\\ry"]\nb [2, "x\\ny"]\n')
+
+    def test_an_expected_float_has_to_be_one(self):
+        """The nearest float to 9007199254740993 ends in 2, so no program could give it."""
+        dial = """=== A dial
+why: It's what was saved.
+--- schema
+create table Dial (rate float)
+--- rows
+table Dial rate
+a [9007199254740992.0]
+--- ask
+select rate from Dial
+--- answer
+{"rate": "float"}
+[%s]
+"""
+        self.passes(dial % "9007199254740992.0")
+        self.passes(dial % "9007199254740992")
+        for said in ("9007199254740993", "1" + "0" * 400):
+            self.refuses(dial % said, "isn't how float is written")
+        self.refuses(dial.replace("a [9007199254740992.0]", "a [9007199254740993]") % "9007199254740992.0", "9007199254740993")
+
+    def test_a_blocked_delete_names_what_blocks_it(self):
+        text = """=== Two things
+why: Thing b points at thing a.
+data: tiny
+--- ask
+delete from Thing where number = 1
+--- refuse delete_blocked
+"""
+        rows = 'table Thing number next\na [1, null]\nb [2, "@a"]\n'
+        self.refuses(text, "blocked by", rows=rows)
+        self.passes(text + "blocked by Thing.next 1\n", rows=rows)
+
     def test_sloppy_ones(self):
         for name, old, new, why in [
             ("no why", "why: They're the two rows.\n", "", "why:"),

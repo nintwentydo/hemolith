@@ -1,4 +1,5 @@
 """One test for each name in readings.md, in the same order, so the page and the reference can't drift apart."""
+import itertools
 import json
 import unittest
 
@@ -136,9 +137,9 @@ class Readings(Case):
         edge(lambda n: f"select number from Item where exists(Post where {' + '.join(['1'] * n)} = 1)", 126)
         edge(lambda n: f"select sum({' + '.join(['1'] * n)}) as a from Item", 127)
         edge(lambda n: f"select list(title from Post order by {'- ' * n}one(Item where number = 1).number) as a from Item", 124)
-        for word in ("and", "or"):      # A long run is one level. Changing between them isn't.
+        for word in ("and", "or"):      # A long run is one level. Each change from one to the other is another.
             self.works(f"select number from Item where {f' {word} '.join(['flag'] * 9000)}")
-        edge(lambda n: f"select number from Item where {'(' * (n - 1)}flag{''.join(f' {w} flag)' for w in (['and', 'or'] * n)[:n - 1])} and flag", 127)
+        edge(lambda n: f"select number from Item where {'(' * n}flag{''.join(f' {w} flag)' for w in (['and', 'or'] * n)[:n])}", 127)
         # Dots add nothing, however many there are.
         self.gives(f"select {'boss.' * 1000}name from Customer", [[None]] * 3)
 
@@ -425,6 +426,19 @@ class Readings(Case):
     def test_missing_group(self):
         self.gives("select order, count(*) as n from Item group by order order by order", [[5, 1], [None, 2]])
         self.gives("select distinct order from Item order by order", [[5], [None]])
+
+    def test_extra_brackets(self):
+        """The same request with and without them, for sums that treat a float, a big number or text in their own way."""
+        parts = ["number", "rate", "2", "0.5", "null", "$big", "9223372036854775807", "9007199254740993"]
+        for signs in ("+-", "*/"):
+            for a, b, c in itertools.product(parts, repeat=3):
+                for x, y in itertools.product(signs, repeat=2):
+                    plain, more = (self.ask(f"select {start} {y} {c} as a from Item order by number", big="9223372036854775808")
+                                   for start in (f"{a} {x} {b}", f"({a} {x} {b})"))
+                    self.assertEqual(plain.get("rows") or plain["error"]["code"], more.get("rows") or more["error"]["code"], (a, x, b, y, c))
+        self.gives("select 10 - (3 - 2) as a, (10 - 3) - 2 as b, 2 * (3 + 1) as c from Item limit 1", [[9, 5, 8]])
+        self.gives("select (flag or number = 1) and number < 2 as a, flag or number = 1 and number < 2 as b from Item where number = 2", [[False, True]])
+        self.works("select flag and (number = 1 and 1 / 0 = 0) as a from Item group by flag and number = 1")
 
     def test_group_expression(self):
         self.gives("select qty > 1 as big, count(*) as n from Item group by qty > 1 order by big", [[False, 1], [True, 2]])

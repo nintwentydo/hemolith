@@ -232,8 +232,8 @@ def parse_json(text):
         value = float(digits)
         try:
             same = math.isfinite(value) and Decimal(digits) == Decimal(repr(value))
-        except InvalidOperation:
-            same = False
+        except InvalidOperation:        # The power has more digits than Decimal takes. Only 0 can come through that.
+            same = not re.search("[1-9]", re.split("[eE]", digits)[0])
         return value if same else Unkept("holds a number with more digits than a float can keep")
 
     def once(pairs):

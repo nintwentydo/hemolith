@@ -67,6 +67,11 @@ def known_codes():
     return words_in("format.md", "### Error codes")
 
 
+def read(path):
+    """A file's text as it is. Without `newline`, Python turns a carriage return inside a request into a line feed."""
+    return path.read_text(newline="")
+
+
 def known_readings():
     return words_in("readings.md", "# Where the design is silent")
 
@@ -147,6 +152,8 @@ class Data:
             return {"table": pending[plain.name], "id": plain} if len(type.tables) > 1 else plain
         if type.name == "row" and len(type.tables) > 1 and isinstance(value, str):
             plain = {"table": labels[value[1:]][0], "id": plain} if value[1:] in labels else plain
+        if type.name == "float" and (wrong := problem("float", plain)):
+            raise BadQuestion(f"{where} has a value that doesn't fit: {wrong}")
         try:
             return to_json(from_json(plain, type), type)
         except Refused as error:
@@ -180,7 +187,7 @@ class Reader:
             rows = self.folder / "data" / f"{name}.rows"
             if not rows.exists():
                 raise BadQuestion(f"There's no data set called {name!r}.")
-            self.loaded[name] = self.load(rows.read_text(), name)
+            self.loaded[name] = self.load(read(rows), name)
         return self.loaded[name]
 
     def load(self, rows, name=None, schema=None):
@@ -197,7 +204,7 @@ class Reader:
             path = self.folder / "data" / f"{name}.sql"
             if not path.exists():
                 raise BadQuestion(f"There are no tables in data/{name}.sql.")
-            schema = path.read_text()
+            schema = read(path)
         return Data(schema, "\n".join(lines))
 
     def files(self):
@@ -218,7 +225,7 @@ class Reader:
         return questions, problems
 
     def read_file(self, path):
-        lines = path.read_text().rstrip("\n").split("\n")     # splitlines() would also cut at U+0085 and U+2028.
+        lines = read(path).rstrip("\n").split("\n")     # splitlines() would also cut at U+0085 and U+2028.
         starts = [i for i, line in enumerate(lines) if line.startswith("=== ")]
         head = self.head(lines[:starts[0]] if starts else lines)
         found = []
@@ -394,6 +401,8 @@ class Reader:
                 step.blockers.append({"table": blocked[1], "field": blocked[2], "count": int(blocked[3])})
             else:
                 raise BadQuestion(f"After --- refuse, use mentions or blocked by. It says {line[:80]!r}")
+        if code == "delete_blocked" and not step.blockers:
+            raise BadQuestion("A blocked delete needs a line for each field in the way, such as blocked by Trip.place 2.")
 
     def after(self, body, labels):
         """Gives (sign, table or None, label or None, values or None) for each line."""

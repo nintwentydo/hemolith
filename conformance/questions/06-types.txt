@@ -581,6 +581,28 @@ update Note set j = '{"b": {"a": 0.1}, "a": [9223372036854775807, -9223372036854
 --- after
 ~ a {"j": {"a": [9223372036854775807, -9223372036854775808], "b": {"a": 0.1}}}
 
+=== Zero times a huge power of ten is still zero in JSON
+why: 0e99999999999999999999 is exactly 0, so nothing about its value changes. The same with 1 in front is far too big for a float, and 1e-99999999999999999999 is far too small. Neither could come back the same. A minus stays, because JSON keeps -0.0.
+reading: json-exact
+--- schema
+create table Note (n int, j json)
+--- rows
+table Note n j
+--- ask
+insert into Note set n = 1, j = '[0e99999999999999999999, 0.0E+99999999999999999999, 0e-99999999999999999999, -0e99999999999999999999]'
+--- changed 1
+--- after
++ Note {"n": 1, "j": [0.0, 0.0, 0.0, -0.0]}
+--- ask
+insert into Note set n = 2, j = '[1e99999999999999999999]'
+--- refuse bad_value
+--- ask
+insert into Note set n = 2, j = '[1e-99999999999999999999]'
+--- refuse bad_value
+--- ask
+insert into Note set n = 2, j = '[0.0000001e-99999999999999999999]'
+--- refuse bad_value
+
 === False comes before true
 why: Row a is true, b is false and c is missing. A missing value matches nothing, is skipped by min and max, and sorts last both ways.
 reading: sortable

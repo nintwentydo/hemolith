@@ -27,6 +27,8 @@ def shortest(digits):
     """The float a number gives, or None if another number is the shortest one that gives it."""
     try:
         value = float(digits)
+        if not value and not re.search("[1-9]", re.split("[eE]", digits)[0]):
+            return value        # 0 with any power is 0, even one that Decimal can't take.
         return value if Decimal(digits) == Decimal(repr(value)) else None
     except (InvalidOperation, OverflowError):
         return None
@@ -56,9 +58,9 @@ def read_json(text, halves=False):
     def refuse(word):
         raise ValueError(f"{word} isn't JSON")
     value = json.loads(text, parse_int=whole, parse_float=fraction, parse_constant=refuse, object_pairs_hook=once)
-    level = [value]
+    level = [value] if isinstance(value, (list, dict)) else []      # Only these add a level, not what's in them.
     for _ in range(MOST_LEVELS):
-        level = [y for x in level if isinstance(x, (list, dict)) for y in (x.values() if isinstance(x, dict) else x)]
+        level = [y for x in level for y in (x.values() if isinstance(x, dict) else x) if isinstance(y, (list, dict))]
     if level:
         raise ValueError(f"it's nested more than {MOST_LEVELS} levels deep")
     try:
@@ -256,7 +258,8 @@ def problem(type, value):
     if name == "boolean":
         return None if isinstance(value, bool) else said
     if name == "float":
-        return None if isinstance(value, (int, float)) and not isinstance(value, bool) else said
+        fits = isinstance(value, (int, float)) and not isinstance(value, bool) and shortest(repr(value)) is not None
+        return None if fits else said
     if name == "int":
         if isinstance(value, str) and re.fullmatch(r"-?[1-9]\d{15,18}", value, re.ASCII):
             return None if abs(int(value)) > 2**53 - 1 else said

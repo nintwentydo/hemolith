@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,6 +92,14 @@ class Translating(unittest.TestCase):
             with self.subTest(text), self.assertRaises(Disagree):
                 sql(text)
 
+    def test_a_group_key_can_start_a_longer_condition(self):
+        """Only shop 2 has no cost and a parent. The brackets change nothing."""
+        key = "cost is null and parent is not null"
+        for longer in (f"{key} and count(*) > 0", f"({key}) and count(*) > 0", f"cost is null and (parent is not null and count(*) > 0)"):
+            self.assertEqual(self.ask(f"select {longer} as x, count(*) as n from Shop group by {key} order by n"), [(1, 1), (0, 2)])
+        with self.assertRaises(Disagree):
+            sql(f"select parent is not null and cost is null and count(*) > 0 as x from Shop group by {key}")
+
     def test_an_index_and_a_typed_id_change_nothing(self):
         plain, more = tables_from(SCHEMA), tables_from(SCHEMA + "; create index on Shop (cost); create index by_toll on Trip (toll, src)")
         self.assertEqual(plain, more)
@@ -99,6 +108,7 @@ class Translating(unittest.TestCase):
             self.assertEqual(found, [("B",)] if of == "id" else [("a",)])
         lower, upper = generate.row_id(10), generate.row_id(10).upper()
         self.assertEqual(self.ask(f"select uuid '{upper}' as x, uuid '{upper}' = uuid '{lower}' as same from Shop limit 1"), [(lower, 1)])
+        self.assertEqual(sql(f"select uuid '{upper}' as x from Shop").types, ("id",))
 
     def test_routes(self):
         self.assertEqual(self.ask("select start.name as a, end.name as b, hops from reachable(Trip) order by a, b"),
@@ -216,6 +226,18 @@ class Making(unittest.TestCase):
         keys = [size, cost, add(size, "1"), add(cost, "2"), generate.dot(size, "cost")]
         self.assertEqual(list(map(write, generate.steady_keys(keys, columns, []))), ["size", "cost", "cost + 2", "size.cost"])
         self.assertEqual(list(map(write, generate.steady_keys(keys, columns, [add(cost, "2")]))), ["size", "cost", "size.cost"])
+
+    def test_brackets_that_change_nothing_turn_up(self):
+        """Then two programs, or a program and SQL, have to agree about them."""
+        plain = [replace(c, request=generate.joined(c.request)) for c in self.cases]
+        self.assertGreater(sum(c.text != p.text for c, p in zip(self.cases, plain)), 5)
+        self.assertEqual([p.text for p in plain], [p.text for p in (replace(c, request=tuple(t.parse(c.text))) for c in self.cases)])
+
+    def test_a_longer_condition_that_starts_with_a_key_turns_up(self):
+        def longer(s):
+            keys = [write(k) for k in getattr(s, "group", ()) if not isinstance(k, (t.Name, t.Dot))]
+            return any(isinstance(c.value, t.Logic) and write(c.value.parts[0]) in keys for c in s.columns) if keys else False
+        self.assertTrue(any(longer(s) for c in self.cases for s in c.request))
 
     def test_a_longer_sum_that_starts_with_a_key_turns_up(self):
         def longer(s):
@@ -338,6 +360,16 @@ class Noticing(unittest.TestCase):
         for wrong in (lambda b: b[:1], lambda b: b + b[:1], lambda b: [{**one, "count": True} for one in b], lambda b: [], lambda b: None,
                       lambda b: 5, lambda b: "x", lambda b: {"table": "Trip"}, lambda b: True, lambda b: [5, None], lambda b: [[b]]):
             self.assertIn("rows in the way", reply(wrong) or "nothing")
+
+    def test_a_blocked_delete_has_its_blockers_even_as_another_reason(self):
+        """The reference divides by 0 here. A program may have seen something else first, but it still has to say it whole."""
+        for blockers, wrong in [([{"table": "Trip", "field": "src", "count": 2}], False), (None, True), ([], True), ([1], True), ("Trip", True),
+                                ([{"table": "Trip", "field": "src"}], True), ([{"table": "Trip", "field": "src", "count": True}], True)]:
+            checks = Checks(f"{sys.executable} {Path(__file__).with_name('liar.py')} nothing")
+            self.addCleanup(checks.close)
+            error = {"code": "delete_blocked"} | ({} if blockers is None else {"blockers": blockers})
+            checks.program.ask = lambda *_: {"error": error}
+            self.assertEqual("rows in the way" in (self.differs(checks, case("select 1 / 0 as x from Shop")) or ""), wrong, blockers)
 
     def test_an_answer_has_nothing_beside_it(self):
         for lie, word in [("says-more", "partial"), ("warns", "warnings"), ("null-error", "with a code")]:

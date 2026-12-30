@@ -16,6 +16,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 - `ask` runs one request. It can hold several statements. The database carries over to the next line.
 - `dump` gives every row of every table, with every field. The runner uses it to check that nothing else changed.
 - If your program stops, the runner marks that question as failed, starts it again and carries on.
+- When its input closes, your program stops by itself, with exit code 0 and nothing more to say. If it takes longer than the runner's timeout, that's a failure too.
 
 **An answer** has the columns once, then the rows. A request that ends in a change leaves out `columns` and `rows`.
 
@@ -35,7 +36,7 @@ An error is the whole reply. Leave `error` out of an answer, instead of sending 
 - Each line is JSON in UTF-8, with no half of a character pair.
 - A name is in an object once.
 - A number with a point or an exponent is the shortest one that gives its float, and so is any number in a `float` field. That's what Python and JavaScript print. `0.1`, `0.10` and `1e-1` are all fine, because they're the same number. `0.10000000000000001` isn't, and neither are `1e-500` and `-0`.
-- Nothing is nested more than 500 levels deep.
+- Lists and objects are nested at most 500 deep. What's inside the deepest one doesn't count.
 
 A program that's still being built can answer with the code `not_built`. The runner counts those apart, and they still fail the run unless you pass `--allow-not-built`.
 
@@ -144,7 +145,7 @@ The parts, in the order they happen:
 | `--- answer` | The headings and types as one JSON object, then one JSON array per row. The rows are in order. |
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
-| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain, or `blocked by Inspection.shipment 2`. |
+| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. |
 | `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |

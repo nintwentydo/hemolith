@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -189,9 +190,9 @@ class Replies(unittest.TestCase):
 
     def test_a_number_is_never_rounded(self):
         for said in ("0.1", "-0.0", "0.10", "1e-3", "1E+3", "5e-324", "1.7976931348623157e308", "9007199254740993",
-                     "0.30000000000000004", "100000000000000000000", "0", "-5"):
+                     "0.30000000000000004", "100000000000000000000", "0", "-5", "0e99999999999999999999", "-0E-99999999999999999999"):
             self.assertEqual(json.dumps(self.reply(f'{{"rows": [[{said}]]}}')), json.dumps({"rows": [[json.loads(said)]]}))
-        for said in ("0.10000000000000001", "1.0000000000000001e+0", "5.9604644775390625e-8", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "-0",
+        for said in ("0.10000000000000001", "1.0000000000000001e+0", "5.9604644775390625e-8", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "1e-99999999999999999999", "-0",
                      "9007199254740993.0", "0.30000000000000004000000000000001"):
             with self.assertRaisesRegex(Trouble, f"{re.escape(said)} isn't"):
                 self.reply(f'{{"rows": [[{said}]]}}')
@@ -210,6 +211,47 @@ class Replies(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(Trouble, "levels deep"):
                     self.reply(line)
+
+    def test_the_deepest_reply_holds_500_lists_and_objects(self):
+        """What's inside the deepest one doesn't count, so 0 there is as fine as nothing."""
+        for inside in ("", "0", '"x"'):
+            self.assertEqual(list(self.reply('{"rows": ' + "[" * 499 + inside + "]" * 499 + "}")), ["rows"])
+            with self.assertRaisesRegex(Trouble, "levels deep"):
+                self.reply('{"rows": ' + "[" * 500 + inside + "]" * 500 + "}")
+
+    def quick(self, code, wait=2):
+        return Program(shlex.join([sys.executable, "-c", f"import os, subprocess, sys, time\n{code}"]), wait)
+
+    def test_a_program_that_never_reads_does_not_hang_the_runner(self):
+        """A megabyte doesn't fit in the pipe, so writing it waits for the program."""
+        start, target = time.monotonic(), self.quick("os.close(1); time.sleep(30)")
+        with self.assertRaises(Trouble):
+            target.ask("select '" + "a" * 2**20 + "' as x from T", {})
+        self.assertLess(time.monotonic() - start, 15)
+
+    def test_a_program_that_leaves_something_running_does_not_hang_the_runner(self):
+        """The one left behind still holds the output open."""
+        for more in ("", ", start_new_session=True"):
+            start, target = time.monotonic(), self.quick(f"input(); subprocess.Popen(['sleep', '30']{more}); sys.exit(4)")
+            with self.assertRaisesRegex(Trouble, "didn't reply|exit code 4"):
+                target.send({"dump": True})
+            self.assertLess(time.monotonic() - start, 15)
+
+    def test_how_a_program_ends_counts(self):
+        honest = "for line in sys.stdin: print('{}', flush=True)\n"
+        for after, wrong in [("", None), ("time.sleep(0.2)", None), ("print('{}', flush=True)", "nobody asked for"),
+                             ("print('{}', flush=True); time.sleep(30)", "nobody asked for"), ("sys.exit(5)", "exit code 5"),
+                             ("os.kill(os.getpid(), 9)", "exit code -9"), ("time.sleep(30)", "kept running"),
+                             ("sys.stdout.write('half a line'); sys.stdout.flush()", "nobody asked for")]:
+            with self.subTest(after):
+                target = self.quick(honest + after, 60)
+                self.assertEqual(target.send({"dump": True}), {})
+                target.timeout = 2 if "sleep(30)" in after else 60
+                if wrong is None:
+                    target.close()
+                    continue
+                with self.assertRaisesRegex(Trouble, wrong):
+                    target.close()
 
     def test_a_program_that_closes_its_output_does_not_hang_the_runner(self):
         target = Program(shlex.join([sys.executable, "-c", "import os, time; input(); os.close(1); time.sleep(60)"]), 3)

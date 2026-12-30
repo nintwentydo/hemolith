@@ -266,6 +266,18 @@ def depth(tree):
     return 1 + max(map(depth, inside), default=0)
 
 
+def one_run(word, parts):
+    """`a and (b and c)` is `a and b and c`, so the brackets go."""
+    return tuple(q for p in parts for q in (p.parts if isinstance(p, Logic) and p.word == word else (p,)))
+
+
+def one_sum(first, rest):
+    """`(a - b) - c` is `a - b - c`, so the brackets go. In `a - (b - c)` they matter, and in `(a - b) * c`."""
+    if isinstance(first, Arithmetic) and (first.rest[0][0] in "+-") == (rest[0][0] in "+-"):
+        return first.first, first.rest + rest
+    return first, rest
+
+
 def tokens(text):
     at, found = 0, []
     while at < len(text):
@@ -369,7 +381,7 @@ class Parser:
         at, parts = self.now.at, [part()]
         while self.eat(word):
             parts.append(part())
-        return parts[0] if len(parts) == 1 else Logic(at, self.last_end, word, tuple(parts))
+        return parts[0] if len(parts) == 1 else Logic(at, self.last_end, word, one_run(word, parts))
 
     def negation(self):
         at = self.now.at
@@ -408,7 +420,7 @@ class Parser:
         while self.now.word in signs:
             sign = self.take().word
             rest.append((sign, part()))
-        return Arithmetic(at, self.last_end, first, tuple(rest)) if rest else first
+        return Arithmetic(at, self.last_end, *one_sum(first, tuple(rest))) if rest else first
 
     def signed(self):
         at = self.now.at

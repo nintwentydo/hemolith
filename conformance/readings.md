@@ -23,7 +23,7 @@ Someone building an app would run into these before the rest. The tables further
 | --- | --- |
 | `whole-request-first` | Reads the whole request, then checks every name and type in it, then runs it. A mistake in the last statement beats a failure in the first. |
 | `any-one-error` | A request can break two rules at once. Any of them can be the one that's reported, but a mistake in its words, names or types beats a failure while it runs. The questions avoid it, so none depends on this. |
-| `plain-names` | A name is an ASCII letter or `_`, then letters, digits or `_`. |
+| `plain-names` | A name is an ASCII letter or `_`, then letters, digits or `_`. Capitals count, so `Cost` and `cost` are two names. |
 | `reserved` | Nothing can be called one of these 19 words, in any mix of capitals: `select from where having and or not is null true false as distinct all between unique check constraint references`. Every other word can be a name, such as `order`, `limit`, `group` or `index`. A parameter can use all of them, because `$` comes first: `$from` is fine. The error is `reserved_name`, or `syntax` where the word could start something else, such as a unique rule. |
 | `name-length` | A name has at most 63 letters. That goes for every name in a request, aliases and parameters too. The `$` in front of a parameter doesn't count. |
 | `builtin-case` | Function, graph source and type names ignore case, like keywords. |
@@ -43,12 +43,12 @@ Someone building an app would run into these before the rest. The tables further
 | `delete-words` | `on delete restrict`, `on delete cascade` and `on delete set null`, as in SQL. `restrict` is the default. |
 | `default-words` | `default` and then a literal, or `now()` on a `timestamp`. `now()` works nowhere else, and gives one moment for the whole request. |
 | `type-words` | `text boolean bytes json int float date time timestamp`, `decimal(2)` and `enum('open', 'paid')`. `decimal` has to say its places, 0 to 28. |
-| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. Spaces, and brackets that change nothing, don't make another rule: `(a - 1) - 2 > 0` is `a - 1 - 2 > 0`. A field has at most one `check` of its own, and any others go after a comma. |
+| `table-rules` | After the fields, or between them: `unique (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. A table can't have the same rule twice, and a unique rule can't use `id`. `unique (b, a)` is the same rule as `unique (a, b)`. Spaces, and brackets that change nothing, don't make another rule: `(a - 1) - 2 > 0` is `a - 1 - 2 > 0`. A field has at most one `check` of its own, and any others go after a comma. |
 | `index-words` | `create index on Order (customer, placed)`, on its own and after its table. It can have a name before `on`, which no other index has. A table can't have the same index twice, and an index can't use `id`. It never changes an answer. |
 | `choice-length` | One choice of an enum has at most 255 bytes and no control characters, which are U+0000 to U+001F and U+007F to U+009F. That rules out tabs and line breaks. |
 | `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |
 | `row-id` | Every row has a field called `id`. You can read it, compare it, sort by it and set it in an insert. Nothing can change it. Two tables can use the same ID, so comparing the IDs of rows in different tables is refused (`type_mismatch`). |
-| `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
+| `own-id` | An ID an app makes has to be a UUIDv7. Capitals in it don't matter, and it comes back in lower case. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
 | `ends-rules` | The two ends are different, required references, and each names one table. |
 | `two-way` | `between a and b inverse friends`. Both ends name the same table. `friends` gives the rows at the other end, once per link. |
 | `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. For the same reason, `a` and `b` can't have an `inverse` each (`end_inverse`). The pair can, as in `two-way`. |
@@ -62,7 +62,7 @@ Someone building an app would run into these before the rest. The tables further
 | --- | --- |
 | `text-takes-type` | A quoted literal or a text parameter takes the type of what it meets: a date, time, timestamp, enum, bytes, JSON, or the ID of a row. A text *field* never does. A value that doesn't fit is `bad_value`, before any row is read. |
 | `text-numbers` | A text parameter can also be an `int` or a `decimal`, because that's how exact numbers travel. A quoted literal can't. |
-| `float-apart` | A `float` mixes with other floats, and with number literals and parameters. Mixing a float field with an `int` or `decimal` field is refused. |
+| `float-apart` | A `float` mixes with other floats, and with number literals and parameters. Mixing a float field with an `int` or `decimal` field is refused. In a sum with a float, the numbers written beside it are floats too. A `*` or `/` part inside that sum is worked out first, by itself, so `1 / 3 * rate` works and `1 / 3 + rate` is `inexact`. |
 | `float-finite` | A `float` is never infinite or "not a number". A result that's too big is `number_overflow`. One that isn't zero but would round to it is `underflow`. An exact zero is fine. `-0.0` is saved and given as `0.0`. |
 | `decimal-size` | A decimal is a whole number below 2^96 with 0 to 28 places, the same as Blood's. |
 | `decimal-places` | Places come from the type. `+` and `-` keep the larger number of places, `*` adds them, and `sum`, `min` and `max` keep them. `/` and `avg` give as few as needed. |
@@ -71,7 +71,7 @@ Someone building an app would run into these before the rest. The tables further
 | `float-total` | A total of floats is the exact total rounded once, so the order of the rows can't change it. |
 | `sum-end-only` | Only the finished total has to fit. It can pass the end of `int` on the way. |
 | `json-opaque` | JSON can be saved, shown and tested with `is null`. It can't be compared, sorted or grouped (`type_mismatch`), or made unique (`bad_rule`). A JSON field can't hold a bare `null`, because it would look like a missing value. |
-| `json-exact` | JSON comes back with the values it had, or it's refused (`bad_value`). So a name can't appear twice in one object, a whole number has to fit an `int`, and any other number can't have more digits than a float keeps. `-0.0` stays as it is. Spacing and the order of names can change. |
+| `json-exact` | JSON comes back with the values it had, or it's refused (`bad_value`). So a name can't appear twice in one object, a whole number has to fit an `int`, and any other number can't change when it becomes a float. `0e99999999999999999999` is exactly 0, so it's fine. `-0.0` stays as it is. Spacing and the order of names can change. |
 | `bytes-hex` | Bytes are written in hex, such as `'00ff'`, and come back in lower case. |
 | `time-digits` | Times go down to a microsecond. More digits are refused. |
 | `sortable` | Text sorts by code point, `false` before `true`, and an enum in the order it was declared. `<`, `order by`, `min` and `max` all agree. |
@@ -81,6 +81,7 @@ Someone building an app would run into these before the rest. The tables further
 
 | Name | What the reference does |
 | --- | --- |
+| `extra-brackets` | Brackets that change nothing really change nothing: `(a - b) - c` is `a - b - c`, and `a and (b and c)` is `a and b and c`. The types, the levels and what can be refused are the same too. |
 | `left-to-right` | `and` and `or` work from the left and stop once the answer is certain. `b != 0 and a / b > 2` never divides by zero. |
 | `null-parameter` | A parameter that's missing compares as missing, so nothing matches. Only a written `= null` or `where null` is refused. |
 | `same-both-sides` | `shipment = shipment` is refused. It's nearly always a missing outer name. |
@@ -97,11 +98,11 @@ Someone building an app would run into these before the rest. The tables further
 | `count-reference` | `count(customer)` is refused. Say `count(distinct customer)` or `count(*)`. |
 | `count-table` | `count(orders where …)` counts a small table. So does `count(* from orders where …)`. `count(distinct friends)` counts each row once. `count(* where …)` is `syntax`. |
 | `missing-group` | Rows with a missing key make one group. `distinct` treats missing values as the same. |
-| `group-expression` | You can group by an expression, then select that same expression, or a longer one that starts with it. It has to have the same parts in the same order. Spacing, brackets that change nothing and the names of inner aliases don't matter. |
+| `group-expression` | You can group by an expression, then select that same expression, or a longer one that starts with it. It has to have the same parts in the same order. Spacing, brackets that change nothing and the names of inner aliases don't matter. `a and b` can start a longer run of `and` in the same way, and so can `a or b`. |
 | `having-needs-group` | `having` needs a group or a total. |
 | `having-first` | Groups that `having` drops never have their columns worked out. |
 | `errors-before-limit` | A row that `limit` would cut can still fail the request, because columns are worked out first. |
-| `output-name-wins` | In `order by`, a heading beats a field with the same name, even inside a longer expression. Before a dot it's always the field, because a heading is never a row. A heading can't be used anywhere else. |
+| `output-name-wins` | In `order by`, a heading beats a field with the same name, even inside a longer expression. Before a dot, inside a total and inside a small table, a name never means a heading. A heading can't be used anywhere but `order by`. |
 | `no-positions` | `order by 1` and `group by 1` are refused. |
 | `limit-forms` | `limit`, `offset` and the steps in `paths` take a whole number or a parameter, not a sum. |
 | `list-only-tail` | Only `list` takes `order by`, `limit` and `offset`. `one`, `exists`, `count` and the other totals don't. |
@@ -131,7 +132,7 @@ Someone building an app would run into these before the rest. The tables further
 
 | Name | What the reference does |
 | --- | --- |
-| `heading-text` | Without `as`, a field or anything ending in a dot and a name uses the last name. Anything else uses its text exactly as written, however long it is. |
+| `heading-text` | Without `as`, a column that's only a field, or only a dotted name such as `origin.name`, uses its last name. Anything else uses its text exactly as written, however long it is. |
 
 ## Left out
 

@@ -717,7 +717,8 @@ class Maker:
         while True:
             if self.chance(0.3):
                 key = self.condition(place, 1)
-                more = [t.Not(0, 0, key)]
+                word, total = self.pick(["and", "or"]), t.Call(0, 0, "count", "", (t.Star(0, 0),), None)
+                more = [t.Not(0, 0, key), t.Logic(0, 0, word, (key, t.Compare(0, 0, ">", total, lit("number", "1"))))]
             else:
                 key = self.number(place, 2)
                 more = [t.Arithmetic(0, 0, key, ((self.pick("+-*"), lit("number", self.pick("123"))),))]
@@ -949,6 +950,8 @@ class Checks:
         if code is not None and code not in self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
                             "with --codes.")
+        if code == "delete_blocked" and not blockers_fit(error.get("blockers")):
+            raise Different(f"The rows in the way aren't listed the way format.md shows. The program gives {said}")
         another = bool(code and asked.code and code != asked.code and not {code, asked.code} & STATIC)
         if code != asked.code and not another:
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
@@ -1054,6 +1057,12 @@ def loose(answer):
 
 def show_answer(answer):
     return json.dumps(reply(answer, 0), ensure_ascii=False)[:600] if answer else "no error"
+
+
+def blockers_fit(blockers):
+    return (isinstance(blockers, list) and bool(blockers)
+            and all(isinstance(b, dict) and set(b) == {"table", "field", "count"} and isinstance(b["table"], str)
+                    and isinstance(b["field"], str) and type(b["count"]) is int and b["count"] > 0 for b in blockers))
 
 
 def in_the_way(blockers):
@@ -1192,13 +1201,28 @@ def as_question(case, why, seed):
     return "\n".join(lines)
 
 
+def joined(tree):
+    """A tree without the brackets that change nothing, which is how it's read back."""
+    if isinstance(tree, tuple):
+        return tuple(map(joined, tree))
+    if not dataclasses.is_dataclass(tree):
+        return tree
+    tree = replace(tree, **{f.name: joined(getattr(tree, f.name)) for f in dataclasses.fields(tree)})
+    if isinstance(tree, t.Logic):
+        return replace(tree, parts=t.one_run(tree.word, tree.parts))
+    if isinstance(tree, t.Arithmetic):
+        first, rest = t.one_sum(tree.first, tree.rest)
+        return replace(tree, first=first, rest=rest)
+    return tree
+
+
 def read_back(case):
     """Reading a request has to give the same tree it was written from."""
     try:
         again = replace(case, request=tuple(t.parse(case.text))).text
     except Refused as error:
         again = f"{error.code}: {error.message}"
-    if again != case.text:
+    if again != replace(case, request=joined(case.request)).text:
         raise Different(f"The request was read as something else: {again}")
 
 

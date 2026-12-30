@@ -247,6 +247,25 @@ select number, -number as origin from Shipment where number < 5 order by origin.
 [1, -1]
 [4, -4]
 
+=== A heading never stands in inside a total or a small table
+why: The heading is the number upside down, -1 and -2. In `sum(number)` it's the field, so 1 comes before 2. By the heading it would be the other way round, as the second request shows. The third asks for `down` inside a small table, and Inspection has no `down`.
+reading: output-name-wins
+--- ask
+select -number as number from Shipment where number < 3 group by number order by sum(number)
+--- answer
+{"number": "int"}
+[-1]
+[-2]
+--- ask
+select -number as number from Shipment where number < 3 group by number order by number
+--- answer
+{"number": "int"}
+[-2]
+[-1]
+--- ask
+select -number as down from Shipment order by count(inspections where down < 0)
+--- refuse unknown_field
+
 === A heading named after a small table
 why: Departures are A 3, B 2, C 1, D 1 and E 0. count(departures) in order by is the column itself.
 --- ask

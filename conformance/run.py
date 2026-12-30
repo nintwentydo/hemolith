@@ -200,7 +200,7 @@ def check_reply(step, reply, expected, codes):
         for word in step.mentions:
             if word not in str(error.get("message", "")):
                 raise Wrong(f"The message should mention {word!r}. It says {error.get('message', '')!r}")
-        if step.blockers:
+        if ours == "delete_blocked":
             found = error.get("blockers")
             if not isinstance(found, list) or sorted(map(str, map(key_of, found))) != sorted(
                     map(str, map(key_of, step.blockers))):

@@ -177,7 +177,7 @@ select cost > 700 as dear, count(*) as n from Shipment group by cost > 600
 
 === Brackets that change nothing in a group's expression
 why: A sum works from the left, so `(number + 1) + 2` is `number + 1 + 2`. For shipments 1 and 2 that's 4 and 5. `number + (1 + 2)` comes to the same, but it's written as another sum.
-reading: group-expression
+reading: group-expression, extra-brackets
 --- ask
 select (number + 1) + 2 as x, count(*) as n from Shipment where number < 3 group by number + 1 + 2 order by x
 --- answer
@@ -193,6 +193,38 @@ select number + 1 + 2 as x, (number + 1) + 2 + 3 as y from Shipment where number
 --- ask
 select number + (1 + 2) as x, count(*) as n from Shipment group by number + 1 + 2
 --- refuse not_fixed
+
+=== A longer run of and can start with the group's condition
+why: Row x is the only one where both aren't true, so its group has 1 row and the other has 2. For x the answer is certain after `yes and too`, so nothing divides by 1 - 1. For the other group, 2 / (2 - 1) is 2. Brackets inside a run change nothing. Turning the first two round makes another expression.
+reading: group-expression, left-to-right, extra-brackets
+--- schema
+create table Vote (yes boolean, too boolean)
+--- rows
+table Vote yes too
+x [true, false]
+y [true, true]
+z [true, true]
+--- ask
+select yes and too and 2 / (count(*) - 1) = 2 as a, (yes and too) and 2 / (count(*) - 1) = 2 as b, yes and (too and 2 / (count(*) - 1) = 2) as c, count(*) as n from Vote group by yes and too order by n
+--- answer
+{"a": "boolean", "b": "boolean", "c": "boolean", "n": "int"}
+[false, false, false, 1]
+[true, true, true, 2]
+--- ask
+select not yes or not too or 2 / (count(*) - 1) = 3 as a, (not yes or not too) or 2 / (count(*) - 1) = 3 as b, count(*) as n from Vote group by not yes or not too order by n
+--- answer
+{"a": "boolean", "b": "boolean", "n": "int"}
+[true, true, 1]
+[false, false, 2]
+--- ask
+select too and yes and count(*) > 0 as a from Vote group by yes and too
+--- refuse not_fixed
+--- ask
+select yes and too or count(*) > 0 as a, count(*) as n from Vote group by yes and too order by n
+--- answer
+{"a": "boolean", "n": "int"}
+[true, 1]
+[true, 2]
 
 === A longer sum can start with the group's expression
 why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.

@@ -610,6 +610,21 @@ select number from Shipment where number = 1 or number = 1 or number = 1 or numb
 {"number": "int"}
 [1]
 
+=== Brackets inside a run of and don't make it deeper
+why: 126 nots around true are 127 levels, and one run of and makes 128. The brackets are inside that run. 126 is even, so the nots cancel out. One more is too deep.
+reading: deep-nesting, extra-brackets
+--- ask
+select number from Shipment where number = 1 and (true and not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not true)
+--- answer
+{"number": "int"}
+[1]
+--- ask
+select number from Shipment where number = 1 and (true and not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not true)
+--- refuse too_deep
+--- ask
+select number from Shipment where number = 1 or (true or not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not true)
+--- refuse too_deep
+
 === A long chain of dots isn't deep
 why: Row a points at itself, so each of the 1,000 dots leads back to its 1. Dots add no levels.
 reading: deep-nesting

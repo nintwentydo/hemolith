@@ -116,6 +116,11 @@ class Names(Case):
 
 
 class Values(Case):
+    def test_a_number_that_cannot_be_kept_says_why_in_its_own_words(self):
+        for text, word in [("1e400", "float"), ("1e-400", "float"), ("0.12345678901234567890123456789", "28 digits")]:
+            error = self.ask(f"select {text} as x from Item")["error"]
+            self.assertEqual((error["code"], word in error["message"]), ("bad_value", True), error)
+
     def test_missing_values_in_each_connective(self):
         for text, value in [("$x and false", False), ("$x and true", None), ("$x or true", True),
                             ("$x or false", None), ("not $x", None), ("null + 1", None), ("(order > 1) is null", True),

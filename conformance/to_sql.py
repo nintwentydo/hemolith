@@ -333,7 +333,10 @@ class Translator:
             case t.Not():
                 return Sql(f"(not {self.condition(tree.value, scope)})", "boolean")
             case t.Logic():
-                return Sql("(" + f" {tree.word} ".join(self.condition(p, scope) for p in tree.parts) + ")", "boolean")
+                first, used = self.start_key(tree.parts, lambda n: t.Logic(0, 0, tree.word, tree.parts[:n]), 2, scope)
+                said = [first.code] if first else []
+                said += [self.condition(p, scope) for p in tree.parts[used:]]
+                return Sql("(" + f" {tree.word} ".join(said) + ")", "boolean")
             case t.IsNull():
                 a = self.exact_only(self.value(tree.value, scope))
                 return Sql(f"({a.code} is {'' if tree.wanted else 'not '}null)", "boolean")
@@ -359,16 +362,18 @@ class Translator:
     def as_number(self, a):
         return self.number(a.raw) if a.kind == "text" and a.soft == "param" else a
 
+    def start_key(self, parts, start, least, scope):
+        """The longest group key that starts a longer sum, or a longer run of `and` or `or`, and how many parts it takes.
+        A key's own parts might vary in the group, so this has to come first."""
+        for n in range(len(parts) - 1, least - 1, -1) if scope.keys is not None else ():
+            found = None if self.bare_names(start(n)) & scope.headings.keys() else self.key(shape(start(n)), scope)
+            if found:
+                return found, n
+        return None, 0
+
     def arithmetic(self, tree, scope):
-        first, rest = None, tree.rest
-        if scope.keys is not None:
-            # A key can be the start of a longer sum. Its own parts might vary in the group, so look for it first.
-            for n in range(len(tree.rest) - 1, 0, -1):
-                start = t.Arithmetic(0, 0, tree.first, tree.rest[:n])
-                first = None if self.bare_names(start) & scope.headings.keys() else self.key(shape(start), scope)
-                if first:
-                    rest = tree.rest[n:]
-                    break
+        first, used = self.start_key(tree.rest, lambda n: t.Arithmetic(0, 0, tree.first, tree.rest[:n]), 1, scope)
+        rest = tree.rest[used:]
         values = [first or self.value(tree.first, scope), *(self.value(n, scope) for _, n in rest)]
         if any(v.kind == "float" for v in values):
             values = [self.become(v, Sql("", "float")) for v in values]

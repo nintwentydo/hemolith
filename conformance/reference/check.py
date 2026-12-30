@@ -407,9 +407,7 @@ class Checker:
             case t.Not():
                 return Opposite(BOOLEAN, at, said, self.condition(tree.value, scope))
             case t.Logic():
-                parts = [self.condition(p, scope) for p in tree.parts]      # a and (b and c) is a and b and c.
-                parts = [q for p in parts for q in (p.parts if isinstance(p, Both) and p.word == tree.word else [p])]
-                return Both(BOOLEAN, at, said, tree.word, tuple(parts))
+                return Both(BOOLEAN, at, said, tree.word, tuple(self.condition(p, scope) for p in tree.parts))
             case t.IsNull():
                 value = self.one_value(self.expression(tree.value, scope))
                 if value.type.name in ("list", "route"):
@@ -521,13 +519,11 @@ class Checker:
                 raise Refused("type_mismatch", f"{node.said} is text, and {sign!r} here works with floats. Send a JSON "
                               "number, such as 1.5, with no quotes around it.", node.at)
             self.number(node, f"{sign!r}")
-        so_far, first, rest = nodes[0].type, nodes[0], []
-        if isinstance(first, Sum) and (first.rest[0][0] in "+-") == (signs[0] in "+-"):     # (a - b) - c is a - b - c.
-            first, rest = first.first, [*first.rest]
+        so_far, rest = nodes[0].type, []
         for sign, node in zip(signs, nodes[1:]):
             so_far = self.sum_type(sign, so_far, node.type, node.at)
             rest.append((sign, node, so_far))
-        return Sum(so_far, tree.at, self.said(tree), first, tuple(rest))
+        return Sum(so_far, tree.at, self.said(tree), nodes[0], tuple(rest))
 
     def sum_type(self, sign, a, b, at):
         if FLOAT in (a, b):
@@ -821,6 +817,9 @@ class Checker:
                 if replace(node, rest=node.rest[:n]) in group:
                     inside = tuple(x for _, x, _ in node.rest[n:])
                     break
+        if isinstance(node, Both):      # And `a and b` of `a and b and c`.
+            starts = (n for n in range(len(node.parts) - 1, 1, -1) if replace(node, parts=node.parts[:n]) in group)
+            inside = node.parts[next(starts, 0):]
         for part in inside:
             self.fixed(part, group)
 
