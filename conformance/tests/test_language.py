@@ -366,14 +366,82 @@ class Declaring(Case):
         self.gives("select count(distinct d) from T", [[1]])
 
 
+class SmallRules(Case):
+    """One short check for each rule that nothing above looks at."""
+
+    def test_precedence_and_quotes(self):
+        self.gives("select number from Item where true or false and false order by number", [[1], [2], [3]])
+        self.gives("select 2 + 3 * 4 - 10 / 5 as x, COUNT(*) as n from Post", [["12", 1]])
+        self.gives("select 'it''s' as x from Post", [["it's"]])
+        self.gives("select number from Item where not number = 1 and not not number < 3", [[2]])
+        self.refuses("syntax", "select number from Item where 1 < number < 3", "select number from Item where flag = not flag")
+        self.refuses("needs_where", "delete from Item", "update Item set qty = 1; select number from Item")
+        self.gives("select -9223372036854775808 as x from Post", [["-9223372036854775808"]])
+        self.refuses("bad_value", "update Item set data = 'null' where true")
+
+    def test_uncertain_conditions(self):
+        self.gives("select count(items where order != 1) as n from Customer where email = 'ana'", [[1]])
+        self.gives("select customer.email from Item group by customer having max(order) != 1", [["ana"]])
+        self.assertEqual(self.ask("create table C (n int optional check (n > 1)); insert into C set n = null"), {"changed": 1})
+
+    def test_totals_on_the_way(self):
+        self.ask("create table N (o int, n int optional, f float optional)")
+        for i, (n, f) in enumerate([(2**62, 0.1), (2**62, 0.2), (-5, 0.3), (None, None)]):
+            self.assertEqual(self.ask("insert into N set o = $i, n = $n, f = $f", i=i, n=n, f=f), {"changed": 1})
+        self.gives("select sum(n), sum(f), avg(f) from N", [[str(2**63 - 5), 0.6, 0.2]])
+        self.gives("select avg(o), avg(n) from N where o > 1", [["2.5", "-5"]])
+        self.gives("select o from N where o > 1 order by n desc", [[2], [3]])
+        self.gives("select n is null as x from N where o > 1 order by n", [[False], [True]])
+
+    def test_repeats_and_limits(self):
+        self.gives("select distinct order > 9 as x from Item order by x", [[False], [None]])
+        self.gives("select distinct price from Item order by price", [["8.00"], ["9.50"]])
+        self.gives("select list(distinct customer.name from Item) as x from Post", [[["Ana"]]])
+        self.refuses("divide_by_zero", "select 1 / (number - 3) as x from Item limit 1")
+        self.gives("select list(word from tags) as x from Item where number = 2", [[[]]])
+
+    def test_more_routes(self):
+        self.gives("select list(since from edges) as x from paths(Knows, 2) where start.name = 'r'", [[[1, 0]]])
+        self.gives("select list(since from edges) as x from shortest(Knows) where start.name = 's' and end.name = 'r'", [[[2, 0, 1]]])
+        self.refuses("bad_ends", "create table Seen (who references Person, road references Road, from who to road); "
+                     "select hops from reachable(Seen)")
+        self.refuses("bad_cost", "create table Way (a references Person, b references Person, c int optional check (c >= 0), "
+                     "from a to b); select hops from cheapest(Way, c)")
+
+    def test_costs_at_the_end_of_int(self):
+        self.ask("update Road set cost = $m where number = 1 or number = 5", m=2**63 - 1)
+        # q to r to p costs more than an int holds, and it's the only way from q to p.
+        self.refuses("number_overflow", "select hops from cheapest(Road, cost)")
+        self.ask("update Road set cost = 1 where number = 5")
+        # Road 1 and then 4 costs too much for an int, but road 2 is cheaper, so that doesn't matter.
+        self.gives("select list(number from edges) as x from cheapest(Road, cost) where start.name = 'p' and end.name = 'r' order by hops",
+                   [[[2, 4]], [[2, 3, 4]]])
+
+    def test_more_changes(self):
+        self.gives("update Item set qty = one(Item as i where i.number = 1).qty + 1 where true; select sum(qty) from Item", [[9]])
+        self.gives("update Item set qty = sum(qty from Item) where true; select distinct qty from Item", [[9]])
+        self.assertEqual(self.ask("select number from Item; update Item set qty = 1 where number = 1"), {"changed": 1})
+        self.ask("create table Leaf (tag references Tag on delete cascade)")
+        self.ask("insert into Leaf set tag = one(Tag where word = 'x')")
+        self.assertEqual(self.ask("delete from Item where number = 1"), {"changed": 1})
+        self.gives("select count(*) from Leaf", [[0]])
+        self.ask("create table Pin (post references Post optional on delete set null, n int optional, check (post is not null or n > 0), unique (post, n))")
+        self.ask("insert into Pin set post = one(Post), n = 0")
+        self.refuses("check_failed", "delete from Post where true")
+        self.assertEqual(self.ask("insert into Pin set post = one(Post); insert into Pin set post = one(Post)"), {"changed": 2})
+        self.ask("create table D (n int optional default 5)")
+        self.gives("insert into D set n = null; insert into D set n = 1; select n from D order by n", [[1], [None]])
+
+
 class Hostile(Case):
     def test_nesting(self):
         for open, close in [("(", ")"), ("not ", ""), ("- ", ""), ("exists(tags where ", ")"), ("sum(", " from Item)")]:
             inner = "true" if open[0] in "ne" else "1"
-            for n, deep in [(101, True), (3000, True)]:
+            for n in (101, 3000):
                 text = f"select {open * n}{inner}{close * n} as x from Item"
                 self.assertEqual(self.ask(text)["error"]["code"], "too_deep", open)
         self.gives("select " + "(" * 100 + "1" + ")" * 100 + " as x from Post", [[1]])
+        self.gives("select title from Post where " + "not " * 100 + "true", [["P"]])
         self.gives("select " + "1 + " * 20000 + "1 as x from Post", [[20001]])
         self.gives("select title from Post where " + "title = 'x' or " * 20000 + "title = 'P'", [["P"]])
 

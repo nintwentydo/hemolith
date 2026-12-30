@@ -7,6 +7,7 @@ import argparse
 import json
 import random
 import sys
+from collections import Counter
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -286,6 +287,31 @@ def indent(text):
     return "\n".join(f"    {line}" for line in text.splitlines())
 
 
+def ask_all(questions, target, codes=None, shuffle=None, patience=None):
+    """Asks every question. Gives (question, passed or failed or not built, what to print) for each.
+    After `patience` replies that never came or made no sense, it gives up on the rest."""
+    results, troubles = [], 0
+    for q in questions:
+        try:
+            run_question(q, target, codes or {}, shuffle)
+            results.append((q, "passed", ""))
+        except NotBuilt:
+            results.append((q, "not built", ""))
+        except (Wrong, Trouble, BadQuestion) as error:
+            text = str(error)
+            if not text.startswith("✗"):
+                text = f"✗ {q.title}\n  {q.file}:{q.line}\n\n{indent(text)}\n"
+            results.append((q, "failed", text))
+            troubles += target.process is None
+            if patience and troubles >= patience:
+                break
+    try:
+        target.close()
+    except Trouble as error:
+        results.append((None, "failed", f"✗ After the last question\n\n{indent(str(error))}\n"))
+    return results
+
+
 def arguments(args):
     parser = argparse.ArgumentParser(description="Ask a program every question and compare its answers.")
     parser.add_argument("--target", metavar="COMMAND", help="the program to check, instead of the reference")
@@ -326,27 +352,14 @@ def main(args=None):
     codes = json.loads(Path(options.codes).read_text()) if options.codes else {}
     target = Program(options.target or REFERENCE, options.timeout)
     shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
-    failed, not_built = 0, 0
-    for q in questions:
-        try:
-            run_question(q, target, codes, shuffle)
-        except NotBuilt:
-            not_built += 1
-        except Trouble as error:
-            failed += 1
-            print(f"✗ {q.title}\n  {q.file}:{q.line}\n\n{indent(str(error))}\n")
-        except (Wrong, BadQuestion) as error:
-            failed += 1
-            print(error if isinstance(error, Wrong) and str(error).startswith("✗")
-                  else f"✗ {q.title}\n  {q.file}:{q.line}\n\n{indent(str(error))}\n")
-    try:
-        target.close()
-    except Trouble as error:
-        failed += 1
-        print(f"✗ After the last question\n\n{indent(str(error))}\n")
-    passed = max(0, len(questions) - failed - not_built)
-    print(f"{passed} passed, {failed} failed" + (f", {not_built} not built" if not_built else ""))
-    return 1 if failed or not_built and not options.allow_not_built else 0
+    results = ask_all(questions, target, codes, shuffle)
+    for _, _, text in results:
+        if text:
+            print(text)
+    count = Counter(outcome for _, outcome, _ in results)
+    print(f"{count['passed']} passed, {count['failed']} failed"
+          + (f", {count['not built']} not built" if count["not built"] else ""))
+    return 1 if count["failed"] or count["not built"] and not options.allow_not_built else 0
 
 
 if __name__ == "__main__":

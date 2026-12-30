@@ -1,6 +1,7 @@
 """How the runner talks to a program. Comparing answers happens somewhere else.
 
-Another way to talk, such as HTTP, needs a class with the same open, ask, dump and close.
+Another way to talk, such as HTTP, needs a class with the same open, ask, dump and close. `process` is None
+while nothing is running, which is also how the runner knows a reply went wrong.
 """
 import json
 import queue
