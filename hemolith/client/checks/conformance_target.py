@@ -7,11 +7,14 @@ It reads `open`, `ask` and `dump` lines, as conformance/format.md describes, and
 in typed.py. It uses conformance's parser to learn which tables and fields there are, and nothing else from there.
 Set CONFORMANCE to the folder that holds conformance/ if it isn't the top of this repo.
 
-Two things can't be seen from outside:
+Values go on to the runner in the server's own digits, because writing one again could tidy up a mistake.
+
+Three things can't be seen from outside:
 
 - Which end of a two-way link was saved as `a`. It gives the order the link was loaded with while both ends are the
   same, and otherwise the row with the smaller ID first. conformance_check.py compares those two as a pair.
 - A row that a reference names, if it can be in several tables. It asks each table about each of its rows instead.
+- Which tables there are. It asks about each one that a request tried to make, even if the request was refused.
 """
 
 import dataclasses
@@ -31,6 +34,10 @@ from conformance.reference.errors import Refused as CantParse  # noqa: E402
 
 class NotOverHttp(Exception):
     """Something that can't be sent this way."""
+
+
+class WrongAnswer(Exception):
+    """The server answered, and the answer can't be right whatever the question was."""
 
 
 def make_empty_database(client, number):
@@ -89,7 +96,7 @@ def params_in(tree, tables):
 
 class Target:
     def __init__(self, client):
-        self.client, self.opened, self.tables, self.pairs = client, 0, {}, {}
+        self.client, self.opened, self.tables, self.pairs, self.tried = client, 0, {}, {}, set()
 
     def answer(self, line):
         parts = typed.members_of(line, halves=True)     # Half of a character is for the server to refuse.
@@ -105,27 +112,71 @@ class Target:
         except typed.Refused as e:
             return self.refusal(e)
         except NotOverHttp as e:
-            return json.dumps({"error": {"code": "not_over_http", "message": str(e)}})
+            return error("not_over_http", str(e))
+        except WrongAnswer as e:
+            return error("wrong_answer", str(e))
+        except (typed.NotRun, typed.Unsure) as e:
+            return error(f"no_answer_{e.code}", str(e))
 
     def refusal(self, e):
+        # A question that expects a refusal expects that nothing happened, and that the server has no fault of its own.
+        # An error after some rows has the status 200, so that one's fine.
+        if e.error.get("maybe_done") is not False or e.status >= 500:
+            return error("not_a_plain_refusal", f"It came with the status {e.status} and maybe_done is "
+                         f"{json.dumps(e.error.get('maybe_done'))}, so it may have happened. It was {e.code}: {e.message}")
         found = {"code": e.code, "message": e.message}
         found |= {k: v for k, v in e.error.get("position", {}).items() if k in ("line", "column")}
         blockers = e.error.get("details", {}).get("blockers")
         if blockers:        # The server says more about each than a question asks.
-            found["blockers"] = [{k: b[k] for k in ("table", "field", "count")} for b in blockers]
+            found["blockers"] = [{k: b.get(k) for k in ("table", "field", "count")} for b in blockers]
         return json.dumps({"error": found})
 
-    def send(self, query, parameters=None, path="/query"):
-        """`parameters` holds JSON text already."""
+    def send(self, query, parameters=None, path="/query", writes=None):
+        """The answer, and each row as the server wrote it. `parameters` holds JSON text already."""
         body = f'{{"database":{json.dumps(self.client.database)},"query":{json.dumps(query)}'
         if parameters:
             body += ',"parameters":{' + ",".join(f"{json.dumps(k)}:{v}" for k, v in parameters.items()) + "}"
-        return self.client.whole((body + "}").encode(), path)
+        rows, texts = [], []
+        with self.client.start((body + "}").encode(), path, writes=writes) as answer:
+            for row in answer:
+                rows.append(row)
+                texts.append(re.sub("[\\r\\n]", " ", answer.answer.text))      # A reply to the runner is one line.
+        return answer, rows, texts
+
+    def saved(self, columns, table, more="", parameters=None):
+        """Asks what's in the database. The columns get names of their own, so none can clash with `id`."""
+        names = ["c", *(f"c{i}" for i in range(len(columns) - 1))]
+        query = f"select {', '.join(f'{c} as {n}' for c, n in zip(columns, names))} from {table}{more}"
+        answer, rows, texts = self.send(query, parameters, writes=False)
+        if [c.name for c in answer.columns] != names:
+            raise WrongAnswer(f"{query!r} came back with the columns {[c.name for c in answer.columns]}")
+        return rows, texts
+
+    def ids(self, table, more="", parameters=None):
+        """The rows that this is true of, by ID. Each can only be there once."""
+        found = [row.id for (row,) in self.saved(["id"], table, more, parameters)[0]]
+        if len(set(found)) < len(found):
+            raise WrongAnswer(f"{table} gave a row twice{' for' + more if more else ''}")
+        return found
 
     def learn(self, text):
         """Remembers the tables that a request made."""
         if re.search(r"\bcreate\b", text, re.I):
             self.tables |= {s.table: s for s in language.parse(text) if isinstance(s, language.Create)}
+
+    def remember(self, text):
+        """The names of the tables that a request tried to make. It may not have made them, or not even be a good request."""
+        if not re.search(r"\bcreate\b", text, re.I):
+            return
+        try:
+            self.tried |= {s.table for s in language.parse(text) if isinstance(s, language.Create)}
+        except CantParse:
+            for name in re.findall(r"\bcreate\s+table\s+(\w+)", text, re.I):
+                try:
+                    language.parse(f"select id from {name}")
+                    self.tried.add(name)
+                except CantParse:
+                    pass        # No table can have this name.
 
     def rows_among(self, text, params):
         """The parameters that say which row they mean."""
@@ -146,7 +197,7 @@ class Target:
     def open(self, given):
         self.opened += 1
         make_empty_database(self.client, self.opened)
-        self.tables, self.pairs = {}, {}
+        self.tables, self.pairs, self.tried = {}, {}, set()
         schema, rows = json.loads(given.get("schema", '""')), typed.members_of(given.get("rows", "{}"))
         if schema.strip():
             self.send(schema, path="/structure")
@@ -182,7 +233,9 @@ class Target:
                 if ends:
                     self.pairs[json.loads(row["id"])] = tuple(json.loads(row[e]) for e in ends)
         if going:
-            self.send("; ".join(going), parameters)
+            changed = self.send("; ".join(going), parameters)[0].changed
+            if changed != len(going):
+                raise WrongAnswer(f"{len(going)} rows went in, and the answer says {changed}")
 
     def needs(self, table, row):
         fields = self.tables[table].fields if table in self.tables else ()
@@ -201,60 +254,76 @@ class Target:
         return (ends[0].a, ends[0].b) if ends and ends[0].both_ways else None
 
     def ask(self, text, parameters):
-        answer = self.send(text, parameters)
+        self.remember(text)
+        answer, _, texts = self.send(text, parameters)
         self.learn(text)
         if answer.columns is None:
             return f'{{"changed":{answer.changed}}}'
-        types = [typed.read_type(c.type) for c in answer.columns]
         columns = json.dumps([[c.name, c.type] for c in answer.columns])
-        return f'{{"columns":{columns},"rows":[{",".join(typed.write_row(r, types) for r in answer.rows)}],"changed":{answer.changed}}}'
+        return f'{{"columns":{columns},"rows":[{",".join(texts)}],"changed":{answer.changed}}}'
 
     def dump(self):
-        """Every field of every row. The columns get names of their own, so none can clash with `id`."""
-        return '{"tables":{' + ",".join(f"{json.dumps(name)}:[{','.join(self.rows_of(name))}]" for name in self.tables) + "}}"
+        """Every field of every row."""
+        tables = {name: self.rows_of(name) for name in self.tables}
+        for name in sorted(self.tried - set(tables)):
+            try:
+                tables[name] = [f'{{"id":"{id}"}}' for id in self.ids(name)]
+            except typed.Refused as e:
+                if e.code != "unknown_table":
+                    raise
+        return '{"tables":{' + ",".join(f"{json.dumps(name)}:[{','.join(rows)}]" for name, rows in tables.items()) + "}}"
 
     def rows_of(self, name):
+        """Each row that the server gave, even if two have the same ID. The runner has to see that."""
         fields, ends = self.tables[name].fields, self.two_ways(name) or ()
         plain = [f for f in fields if not several(f) and f.name not in ends]
-        columns = ["id as c"] + [f"{f.name}{'.id' if f.type == 'references' else ''} as c{i}" for i, f in enumerate(plain)]
-        answer = self.send(f"select {', '.join(columns)} from {name}")
-        types = [typed.read_type(c.type) for c in answer.columns or ()]
-        found = {}
-        for row in answer.rows or ():
-            found[row[0].id] = {f.name: typed.write_value(v, t) for f, v, t in zip(plain, row[1:], types[1:])}
+        rows, texts = self.saved(["id", *(f.name + (".id" if f.type == "references" else "") for f in plain)], name)
+        known, more = {row[0].id for row in rows}, {}
         for f in filter(several, fields):
-            for id, target in self.targets(name, f, len(found)).items():
-                found[id][f.name] = json.dumps(target)
+            for id, target in self.targets(name, f, known).items():
+                more.setdefault(id, {})[f.name] = json.dumps(target)
         if ends:
             for id, pair in self.links(name).items():
-                found[id] |= {end: json.dumps(row) for end, row in zip(ends, pair)}
-        for id, row in found.items():
-            yield f'{{"id":"{id}"' + "".join(f",{json.dumps(f.name)}:{row.get(f.name, 'null')}" for f in fields) + "}"
+                more.setdefault(id, {}).update({end: json.dumps(row) for end, row in zip(ends, pair)})
+        if set(more) - known:
+            raise WrongAnswer(f"{name} has no row {sorted(set(more) - known)}, and other answers say that it does")
+        found = []
+        for row, text in zip(rows, texts):
+            said = dict(zip([f.name for f in plain], list_of(text)[1:])) | more.get(row[0].id, {})
+            found.append(f'{{"id":"{row[0].id}"' + "".join(f",{json.dumps(f.name)}:{said.get(f.name, 'null')}" for f in fields) + "}")
+        return found
 
-    def targets(self, name, f, rows):
+    def targets(self, name, f, known):
         """The row that each row names, by asking each table about each of its rows."""
-        left = {r[0].id for r in self.send(f"select id from {name} where {f.name} is not null").rows or ()} if rows else set()
+        left = set(self.ids(name, f" where {f.name} is not null")) if known else set()
         found = {}
         for table, _ in f.details:
-            for (row,) in (self.send(f"select id from {table}").rows or ()) if left else ():
-                query = f"select id from {name} where {f.name} = one({table} where id = $row)"
-                for (id,) in self.send(query, {"row": json.dumps(row.id)}).rows or ():
-                    found[id.id] = {"table": table, "id": row.id}
-                    left.discard(id.id)
-        if left:
-            raise NotOverHttp(f"{name}.{f.name} names a row that isn't in any table: {sorted(left)}")
+            for row in self.ids(table) if left - set(found) else ():
+                for id in self.ids(name, f" where {f.name} = one({table} where id = $row)", {"row": json.dumps(row)}):
+                    if id in found or id not in left:
+                        raise WrongAnswer(f"{name}.{f.name} names two rows, or none and one, in {id}")
+                    found[id] = {"table": table, "id": row}
+        if left - set(found):
+            raise WrongAnswer(f"{name}.{f.name} names a row that isn't in any table: {sorted(left - set(found))}")
         return found
 
     def links(self, name):
         """Both ends of each two-way link. The answer has every link once from each end."""
         seen = {}
-        for link, start, end in self.send(f"select first.id as c, start.id as c1, end.id as c2 from paths({name}, 1)").rows or ():
-            seen.setdefault(link.id, set()).add((start.id, end.id))
+        for link, start, end in self.saved(["first.id", "start.id", "end.id"], f"paths({name}, 1)")[0]:
+            seen.setdefault(link.id, []).append((start.id, end.id))
         found = {}
         for id, orders in seen.items():
+            # A link from a row to itself has one end, so it's there once.
+            if sorted(orders) != sorted({orders[0], orders[0][::-1]}):
+                raise WrongAnswer(f"A link of {name} should be there once from each end, and it's there as {orders}")
             order = self.pairs.get(id)
             found[id] = order if order in orders else min(orders)
         return found
+
+
+def error(code, message):
+    return json.dumps({"error": {"code": code, "message": message}})
 
 
 def several(f):

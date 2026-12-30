@@ -6,12 +6,11 @@
 
 The two have to match question by question. FOLDER holds conformance/, and it's the top of this repo unless you say.
 
-Over HTTP, nobody can ask which end of a two-way link was saved as `a`. So those two are compared as a pair here.
+Over HTTP, nobody can ask which end of a two-way link was saved as `a`. So each new link can be either way round here.
 `conformance/run.py --target` compares them in order, and fails a question where a new link has the bigger ID first.
 """
 
 import argparse
-import copy
 import itertools
 import os
 import subprocess
@@ -24,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def compare_pairs(run):
-    """Makes run.py take the ends of a two-way link in either order."""
+    """Makes run.py take the ends of a two-way link in either order, one link at a time."""
     plain = run.Expected
 
     class Expected(plain):
@@ -35,23 +34,11 @@ def compare_pairs(run):
         def turned(self, row, ends):
             return row | {ends[0]: row[ends[1]], ends[1]: row[ends[0]]}
 
-        def follow(self, step, actual):
-            """A new link can be either way round, so it tries both."""
-            new = [(table, i) for table, rows in actual.items() if self.ends(table) for i, row in enumerate(rows) if row["id"] not in self.used[table]]
-            before, first = {k: copy.deepcopy(v) for k, v in vars(self).items() if k != "data"}, None
-            for turns in itertools.product((False, True), repeat=min(len(new), 6)):
-                for (table, i), turn in zip(new, turns):
-                    if turn:
-                        actual[table][i] = self.turned(actual[table][i], self.ends(table))
-                try:
-                    return super().follow(step, actual)
-                except run.Wrong as error:
-                    first = first or error
-                    vars(self).update(copy.deepcopy(before))
-                    for (table, i), turn in zip(new, turns):
-                        if turn:
-                            actual[table][i] = self.turned(actual[table][i], self.ends(table))
-            raise first
+        def add_rows(self, new, before, actual):
+            """A new link can be either way round. Each one is there both ways, with one ID, so only one of them is taken."""
+            super().add_rows(new, before, {table: rows if not self.ends(table) else
+                                           [way for row in rows for way in (row, self.turned(row, self.ends(table)))]
+                                           for table, rows in actual.items()})
 
         def check(self, actual):
             for table, rows in actual.items():
@@ -79,10 +66,10 @@ def main():
     from conformance import run
     from conformance_server import MISTAKES
 
-    questions, problems = run.Reader(run.HERE).read_all()
+    theirs, problems = run.Reader(run.HERE).read_all()
     ours, wrong = run.Reader(HERE).read_all()
-    questions, problems = questions + ours, problems + wrong
-    if problems or not ours or len(questions) == len(ours):
+    questions, problems = theirs + ours, problems + wrong
+    if problems or not ours or not theirs:
         raise SystemExit(f"The questions can't be read: {problems[:3]}")
 
     def over_http(questions, mistake=""):
@@ -94,43 +81,66 @@ def main():
             try:
                 port = int(server.stdout.readline())
                 command = f"{sys.executable} {HERE / 'conformance_target.py'} 127.0.0.1:{port} ann {password}"
-                return run.ask_all(questions, run.Program(command, 30))
+                results = run.ask_all(questions, run.Program(command, 30))
             finally:
                 server.stdin.close()
+                made = server.stdout.read()
                 server.wait(60)
+            return results, int(made)
 
     def count(results):
         good = sum(outcome == "passed" for _, outcome, _ in results)
         return f"{good} passed, {len(results) - good} failed"
 
+    def show(results):
+        for _, outcome, what in [r for r in results if r[1] != "passed"][:10]:
+            print(f"\n{what or outcome}")
+
     if options.mistakes:
         compare_pairs(run)
+        # A question that always fails would look as if it noticed every mistake.
+        results, made = over_http(questions)
+        print(f"With nothing wrong: {count(results)}", flush=True)
+        if made or any(outcome != "passed" for _, outcome, _ in results):
+            show(results)
+            print("\nSome questions fail without a mistake, so they can't say anything about one.")
+            return 1
         missed = 0
-        for mistake in MISTAKES:
+        for mistake, what in MISTAKES.items():
             # Few questions can notice some mistakes, so it goes on with others until one does.
+            times = 0
             for start in range(12):
-                results = over_http(questions[start::12], mistake)
-                noticed = any(outcome != "passed" for _, outcome, _ in results)
+                results, made = over_http(questions[start::12], mistake)
+                times += made
+                noticed = made and any(outcome != "passed" for _, outcome, _ in results)
                 if noticed:
                     break
             missed += not noticed
-            print(f"{'✓' if noticed else '✗'} a server that gets {mistake} wrong: {count(results)}", flush=True)
+            print(f"{'✓' if noticed else '✗'} {mistake} ({what}): made {times} times, then {count(results)}", flush=True)
+        print(f"\n{missed} of {len(MISTAKES)} mistakes weren't noticed")
         return 1 if missed else 0
 
-    print(f"{len(questions) - len(ours)} questions from conformance/ and {len(ours)} from here")
+    print(f"{len(theirs)} questions from conformance/ and {len(ours)} from here")
     started = time.monotonic()
     direct = run.ask_all(questions, run.Program(run.REFERENCE, 30))
     print(f"Straight from the reference: {count(direct)}", flush=True)
-    in_order = over_http(questions)
+    in_order, _ = over_http(theirs)
     print(f"Over HTTP, as run.py --target compares: {count(in_order)}", flush=True)
+    for q, outcome, _ in in_order:
+        if outcome != "passed":
+            print(f"    {q.file}:{q.line} {q.title}" if q else "    after the last question")
     compare_pairs(run)
-    http = over_http(questions)
+    http, _ = over_http(questions)
     print(f"Over HTTP, with two-way links as pairs: {count(http)}")
     different = [(a, b) for a, b in itertools.zip_longest(direct, http) if a is None or b is None or a[:2] != b[:2]]
     for one, other in different[:10]:
         print(f"\n✗ The two don't match\n{(other or one)[2] or (one or other)[2]}")
+    failed = [r for r in direct if r[1] != "passed"]
+    if failed:
+        print("\nThese fail without HTTP too:")
+        show(failed)
     print(f"\n{len(different)} of {len(questions)} questions came out differently, in {time.monotonic() - started:.0f} s")
-    return 1 if different else 0
+    return 1 if different or failed else 0
 
 
 if __name__ == "__main__":

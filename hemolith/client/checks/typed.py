@@ -625,7 +625,10 @@ class Answer:
     def __iter__(self):
         while self.waiting:
             for _ in self.rows:
+                self.json.next()
+                start = self.json.at
                 row = tuple(read_values(self.json, self.types))
+                self.text = self.json.text[start:self.json.at]      # The row as the server wrote it.
                 self.given += 1
                 yield row
                 self.json.forget()

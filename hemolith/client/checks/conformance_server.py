@@ -3,8 +3,8 @@
 
     conformance_server.py PASSWORD_FILE [MISTAKE]
 
-It prints its port, and stops when its standard input ends. A mistake is `rows`, `places`, `changed` or `code`, and
-conformance_check.py uses them to see that a wrong server fails.
+It prints its port, and stops when its standard input ends. Then it prints how many times it made its mistake.
+MISTAKES has them all, and conformance_check.py uses them to see that a wrong server fails.
 
 It's here so that conformance_target.py can be tried before Hemolith can answer real queries. It has one user, `ann`,
 and makes a database when it first hears its name. It keeps everything in memory and does one request at a time.
@@ -15,18 +15,34 @@ import json
 import re
 import sys
 import threading
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import typed
 import conformance_target  # noqa: F401  (it puts conformance/ on the path)
 
+from conformance.reference import text as language
 from conformance.reference.check import Checker
+from conformance.reference.errors import Refused as CantParse
 from conformance.reference.serve import Server as Reference
 
 STATUS = {"unknown_table": 404, "work_limit": 422, "check_failed": 409, "unique_clash": 409, "missing_row": 409, "delete_blocked": 409, "id_taken": 409, "not_one": 409,
           "needs_value": 409}
-MISTAKES = ("rows", "places", "changed", "code")
+MISTAKES = {
+    "rows": "leaves out a row",
+    "places": "drops the places of a decimal",
+    "changed": "counts one change too many",
+    "code": "refuses with the wrong code",
+    "same_row_twice": "gives a saved row twice, the second time with other values",
+    "another_column": "gives one more column than it was asked for, when it's asked what's saved",
+    "read_changes": "says that reading what's saved changed something",
+    "table_left": "leaves a table behind after a refusal",
+    "not_shortest": "sends more digits of a float than it has",
+    "maybe_done": "refuses, and says that the request may have happened",
+    "failed": "refuses with the status for a fault of its own",
+    "one_way": "gives a two-way link from one of its ends only",
+}
 FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit", "read_only")
 
 
@@ -111,24 +127,67 @@ class Handler(BaseHTTPRequestHandler):
             given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
             reference = server.databases.setdefault(database, Reference())
             found = reference.answer(f'{{"ask":{json.dumps(query)},"params":{{{given}}}}}'.encode())
+            if "error" in found and server.mistake == "table_left":
+                self.leave_a_table(reference, query)
         if "error" in found:
             raise self.refusal(found["error"], query)
         if Rows.sent - Rows.used:
             raise Refusal(400, "type_mismatch", f"These were sent as rows, and nothing here takes a row: {sorted(Rows.sent - Rows.used)}")
-        if server.mistake == "rows" and len(found.get("rows", ())) > 3:
-            found["rows"].pop()
-        if server.mistake == "changed":
-            found["changed"] += found["changed"] > 1
+        self.spoil(query, found)
         text = ""
-        if server.mistake == "places":
-            found = json.loads(re.sub(r'("-?[0-9]+)\.00"', r'\1"', json.dumps(found).replace("decimal(2)", "decimal")))
         if "columns" in found:
-            text = '"columns":' + json.dumps([{"name": n, "type": t} for n, t in found["columns"]]) + ',"rows":' + json.dumps(found["rows"], ensure_ascii=False) + ","
+            rows = json.dumps(found["rows"], ensure_ascii=False)
+            if server.mistake == "not_shortest":
+                rows = self.longer(rows)
+            text = '"columns":' + json.dumps([{"name": n, "type": t} for n, t in found["columns"]]) + ',"rows":' + rows + ","
         return "{" + text + f'"changed":{found["changed"]},"complete":true}}'
 
+    def spoil(self, query, found):
+        """Makes the mistake that this server was started with, wherever it fits, and counts it."""
+        rows, before = found.get("rows", []), json.dumps(found)
+        whats_saved = query.startswith("select id as c")        # That's how conformance_target.py asks.
+        match self.server.mistake:
+            case "rows" if len(rows) > 3:
+                rows.pop()
+            case "changed":
+                found["changed"] += found["changed"] > 1
+            case "places":
+                found |= json.loads(re.sub(r'("-?[0-9]+)\.00"', r'\1"', before.replace("decimal(2)", "decimal")))
+            case "same_row_twice" if whats_saved and rows and len(rows[0]) > 1:
+                rows.insert(0, [rows[0][0], *[None] * (len(rows[0]) - 1)])
+            case "another_column" if whats_saved and rows:
+                found["columns"].append(["more", "int"])
+                found["rows"] = [[*row, 1] for row in rows]
+            case "read_changes" if whats_saved:
+                found["changed"] = 99
+            case "one_way" if " from paths(" in query and rows:
+                found["rows"] = [row for i, row in enumerate(rows) if row[0] not in [r[0] for r in rows[:i]]]
+        self.server.made += json.dumps(found) != before
+
+    def longer(self, rows):
+        """Each float with all of its digits, which still gives the same float when it's read."""
+        def digits(found):
+            if found[1] is None:
+                return found[0]
+            whole = f"{Decimal(float(found[1])):f}"
+            self.server.made += whole != found[1]
+            return whole
+        return re.sub(r'"(?:[^"\\]|\\.)*"|(-?[0-9]+\.[0-9]+(?:e[+-]?[0-9]+)?)', digits, rows)
+
+    def leave_a_table(self, reference, query):
+        """Makes the first table of a request that was refused."""
+        try:
+            tables = [s.table for s in language.parse(query) if isinstance(s, language.Create)]
+        except CantParse:
+            tables = re.findall(r"\bcreate\s+table\s+(\w+)", query)
+        for name in tables[:1]:
+            self.server.made += "error" not in reference.answer(json.dumps({"ask": f"create table {name} (n int)"}).encode())
+
     def refusal(self, error, query):
-        if self.server.mistake == "code" and error["code"] == "unknown_field":
+        mistake = self.server.mistake
+        if mistake == "code" and error["code"] == "unknown_field":
             error["code"] = "unknown_table"
+            self.server.made += 1
         made = Refusal(STATUS.get(error["code"], 400), error["code"], error["message"])
         if "line" in error:
             before = query.split("\n")[:error["line"]]
@@ -137,6 +196,9 @@ class Handler(BaseHTTPRequestHandler):
             made.error["position"] = {"start": start, "end": start, "line": error["line"], "column": error["column"]}
         if "blockers" in error:
             made.error["details"] = {"blockers": error["blockers"]}
+        if mistake in ("maybe_done", "failed"):
+            self.server.made += 1
+            made.status, made.error["maybe_done"] = (500, False) if mistake == "failed" else (made.status, True)
         return made
 
     def reply(self, status, text):
@@ -162,7 +224,7 @@ class ConformanceServer(ThreadingHTTPServer):
         if mistake not in ("", *MISTAKES):
             raise SystemExit(f"There's no mistake called {mistake!r}. They are: {', '.join(MISTAKES)}")
         super().__init__(("127.0.0.1", 0), Handler)
-        self.mistake = mistake
+        self.mistake, self.made = mistake, 0        # What to get wrong, and how often it has.
         self.password, self.databases, self.lock = password, {}, threading.Lock()
 
 
@@ -173,3 +235,4 @@ if __name__ == "__main__":
     print(made.server_port, flush=True)
     threading.Thread(target=made.serve_forever, daemon=True).start()
     sys.stdin.read()
+    print(made.made, flush=True)
