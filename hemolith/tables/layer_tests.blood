@@ -235,3 +235,59 @@ test "layer: nothing a caller passes in makes it trap" {
         check_all_is_well(mut s)?
     }
 }
+
+test "layer: once a change is saved, nothing reads from before it, however the next request ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [["n"]], .None)])?
+        defer db.close()
+        let (s, other) = (db.open_session()?, db.open_session()?)
+        defer s.close()
+        defer other.close()
+        let over = Result<Vec<str>, hemolith.run.ReadError>.Err(fault("request_over", 0))
+        for way in 0u64..7 {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let count: u64 = 0
+            provide { Tables.Stored(m) } {
+                // Nothing is saved yet, so ending a request goes back to the moment.
+                begin_now()?
+                hemolith.run.Changes.undo()
+                let before = rows_text(schema, "T")?
+                begin_now()?
+                let _ = put_row(schema, "T", 100 + way, [("n", .Int(way.to_i64()))])?
+                save_it()?
+                assert (try rows_text(schema, "T")) == over
+                match way {
+                    0 => {},
+                    1 => { begin_now()?; hemolith.run.Changes.undo() },
+                    2 => { begin_now()?; hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? },
+                    3 => { assert (try hemolith.run.Changes.begin(hemolith.run.StructureId { opened: uid(1), number: 1 })) == Result<(), hemolith.run.ChangeError>.Err(.StructureChanged) },
+                    4 => {
+                        begin_now()?
+                        let _ = put_row(schema, "T", 200, [("n", .Int(way.to_i64()))])?
+                        assert (try save_it()) is .Err(.UniqueClash { .. })
+                        // This request can still read what it did.
+                        assert rows_text(schema, "T")?.len() == before.len() + 2
+                        hemolith.run.Changes.undo()
+                        hemolith.run.Changes.undo()
+                    },
+                    5 => { assert hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: write_key(0, way, 1), reply: [1] })? == .New },
+                    _ => {
+                        assert (try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: hemolith.run.WriteKey { id: uid(1), fingerprint: [0; 32] }, reply: Vec.filled<u8>(hemolith.run.MAX_REPLY_BYTES + 1, 0) })).is_err()
+                        begin_now()?
+                        save_it()?
+                    },
+                }
+                assert (try rows_text(schema, "T")) == over
+                begin_now()?
+                assert rows_text(schema, "T")?.len() == before.len() + 1
+                hemolith.run.Changes.undo()
+                assert (try rows_text(schema, "T")) == over
+                count = before.len()
+            }
+            assert count == way
+        }
+        check_all_is_well(mut other)?
+    }
+}
