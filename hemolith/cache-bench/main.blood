@@ -3,7 +3,8 @@
 ///
 /// Run: cache-bench all|quarter|cold|searches FOLDER THREADS...
 ///      cache-bench memory FOLDER THREADS MEGABYTES
-/// FOLDER is somewhere to put a 50 MB file, which is deleted afterwards. Build with `--release`.
+/// FOLDER is somewhere to put a 50 MB file, which is deleted afterwards. For `memory` the file is half as big again as
+/// MEGABYTES, or 23 MB if that's more. Build with `--release`.
 ///
 /// Linux keeps the file in its own memory, so a miss here is much cheaper than reading from a disk.
 namespace hemolith.cache_bench
@@ -24,7 +25,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let threads: Vec<u64> = []
     for i in 2u64..std.num.max(args.len(), 2) {
         let n = (try std.num.parse_u64(args[i])).ok() ?? 0
-        if n > 0 && n <= 64 { threads.push(n) }
+        // The last number for `memory` is megabytes, not threads.
+        let most: u64 = if args[0] == "memory" && i == 3 { 1024 } else { 64 }
+        if n > 0 && n <= most { threads.push(n) }
     }
     if args.len() < 3 || threads.len() != args.len() - 2 {
         std.sys.Stdio.write_out("usage: cache-bench all|quarter|cold|searches FOLDER THREADS...\n       cache-bench memory FOLDER THREADS MEGABYTES\n")?
