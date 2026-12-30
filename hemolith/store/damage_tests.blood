@@ -327,53 +327,56 @@ test "damage: a log file that has just grown is noticed when it's cut short, eve
 }
 
 test "damage: a log file that grows doesn't have to wait for the tidy-up that's running" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
-        create("/db", small())?
-        let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
-        let (during, again_later): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
-        let (second, was) = (0u64, 0u64)
-        {
-            let db = open<Error>("/db", options, again)?
-            defer db.close()
-            let s = db.open_session()?
-            defer s.close()
-            let .Some(log) = s.log else { fail Wrong.Unhealthy }
-            assert saves_big(db, 0, 12)
-            second = 2 - s.store.with_desk { mut d => d.log_file }
-            was = Drive.size(Drive.find(NAMES[second]))
-            // The tidy-up has written some of its pages, and is about to write more.
-            Drive.set_faults(Faults { hold_write: 2 })
-            let answered = std.sync.Atomic.new<u64>(0)
-            let (early, saved, tidied) = (false, false, false)
-            scope {
-                let tidier = fork { tidies(db) }
-                Drive.wait_for_hold()
-                let saver = fork { let ok = saves_big(db, 12, 4); answered.store(1, .Release); ok }
-                for _ in 0u64..500 { if answered.load(.Acquire) == 0 { a_moment() } }
-                early = answered.load(.Acquire) == 1
-                during = flushed_files()
-                Drive.let_go()
-                tidied = std.tasks.Task.join_ok(move tidier)
-                saved = std.tasks.Task.join_ok(move saver)
+    // Each save makes the log's file longer, and so saves the last root again. This tries the next root in the places before and after.
+    for first in 10u64..13 {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+            let (during, again_later): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+            let (second, was) = (0u64, 0u64)
+            {
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let .Some(log) = s.log else { fail Wrong.Unhealthy }
+                assert saves_big(db, 0, first)
+                second = 2 - s.store.with_desk { mut d => d.log_file }
+                was = Drive.size(Drive.find(NAMES[second]))
+                // The tidy-up has written some of its pages, and is about to write more.
+                Drive.set_faults(Faults { hold_write: 2 })
+                let answered = std.sync.Atomic.new<u64>(0)
+                let (early, saved, tidied) = (false, false, false)
+                scope {
+                    let tidier = fork { tidies(db) }
+                    Drive.wait_for_hold()
+                    let saver = fork { let ok = saves_big(db, first, 4); answered.store(1, .Release); ok }
+                    for _ in 0u64..500 { if answered.load(.Acquire) == 0 { a_moment() } }
+                    early = answered.load(.Acquire) == 1
+                    during = flushed_files()
+                    Drive.let_go()
+                    tidied = std.tasks.Task.join_ok(move tidier)
+                    saved = std.tasks.Task.join_ok(move saver)
+                }
+                assert early && saved && tidied
+                assert Drive.size(Drive.find(NAMES[second])) > was
+                // The next tidy-up starts on the log's other file again, and the power goes before it has a root.
+                s.store.turn.acquire(1)
+                let started = try start_tidy(s, log)
+                s.store.turn.release(1)
+                let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+                let .Some(t) = move begun else { fail Wrong.Unhealthy }
+                let more = saves_big(db, first + 4, 4)
+                again_later = flushed_files()
+                finish_tidy(s, log, move t)?
+                assert more
             }
-            assert early && saved && tidied
-            assert Drive.size(Drive.find(NAMES[second])) > was
-            // The next tidy-up starts on the log's other file again, and the power goes before it has a root.
-            s.store.turn.acquire(1)
-            let started = try start_tidy(s, log)
-            s.store.turn.release(1)
-            let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
-            let .Some(t) = move begun else { fail Wrong.Unhealthy }
-            let more = saves_big(db, 16, 4)
-            again_later = flushed_files()
-            finish_tidy(s, log, move t)?
-            assert more
+            assert count_big(again_later, options)? == .Some(first + 8)
+            assert count_big(during, options)? == .Some(first + 4)
+            // The root that was saved in the middle knows how long the file is.
+            during[second].truncate(was)
+            assert count_big(during, options)?.is_none()
         }
-        assert count_big(again_later, options)? == .Some(20)
-        assert count_big(during, options)? == .Some(16)
-        // The root that was saved in the middle knows how long the file is.
-        during[second].truncate(was)
-        assert count_big(during, options)?.is_none()
     }
 }
 
