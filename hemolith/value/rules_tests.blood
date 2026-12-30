@@ -1,0 +1,296 @@
+// The rules people rely on, one small example at a time. The generated cases cover far more, but
+// these say what each rule is, and they're picked so that breaking a rule always shows.
+namespace hemolith.value
+
+priv fn dec(s: str) -> Value { .Decimal(read_decimal(s) ?? decimal.Decimal.ZERO) }
+
+priv fn said(r: Result<Value, Error>) -> str {
+    match r {
+        .Ok(.Missing) => "missing",
+        .Ok(v) => to_text(v) ?? "?",
+        .Err(e) => e.code(),
+    }
+}
+
+priv fn read_as(s: str, t: FieldType) -> str { said(try read_text(s, t)) }
+
+priv fn total_of(what: Aggregate, t: FieldType, values: [Value]) -> str {
+    said(try {
+        let total = Total.new(what, t)?
+        for v in values { total.add(v)? }
+        total.finish()?
+    })
+}
+
+test "nothing is rounded without being asked for" {
+    assert said(try divide(.Int(5), .Int(2))) == "2.5"
+    assert said(try divide(.Int(6), .Int(2))) == "3"
+    assert said(try divide(.Int(1), .Int(3))) == "inexact"
+    assert said(try divide_rounded(.Int(1), .Int(3), 2u8)) == "0.33"
+    assert said(try divide_rounded(.Int(-1), .Int(8), 2u8)) == "-0.13"
+    assert said(try add(dec("79228162514264337593543950335"), dec("0.5"))) == "inexact"
+    assert said(try add(dec("79228162514264337593543950335"), dec("1"))) == "overflow"
+    assert said(try add(dec("79228162514264337593543950335"), dec("0.0"))) == "79228162514264337593543950335"
+    assert said(try add(.Int(9_007_199_254_740_993), .Float(1.0f64))) == "inexact"
+    assert said(try fit(dec("1.55"), .Decimal(1u8))) == "inexact"
+    assert said(try fit(dec("1.50"), .Decimal(1u8))) == "1.5"
+    assert said(try fit(.Int(5), .Decimal(2u8))) == "5.00"
+    assert said(try fit(dec("3.0"), .Int)) == "3"
+    assert said(try fit(dec("3.5"), .Int)) == "inexact"
+}
+
+test "numbers keep their places" {
+    assert said(try add(dec("1.20"), dec("3.4"))) == "4.60"
+    assert said(try multiply(dec("1.20"), dec("3.4"))) == "4.080"
+    assert said(try multiply(dec("0.00"), dec("1.5"))) == "0.000"
+}
+
+test "numbers that are too big are refused" {
+    assert said(try add(.Int(std.i64.MAX), .Int(1))) == "overflow"
+    assert said(try subtract(.Int(std.i64.MIN), .Int(1))) == "overflow"
+    assert said(try multiply(.Int(std.i64.MIN), .Int(-1))) == "overflow"
+    assert said(try divide(.Int(std.i64.MIN), .Int(-1))) == "9223372036854775808"
+    assert said(try negate(.Int(std.i64.MIN))) == "overflow"
+    assert said(try multiply(.Float(1e200f64), .Float(1e200f64))) == "overflow"
+}
+
+test "a float that would vanish is refused, and minus zero is zero" {
+    assert said(try multiply(.Float(1e-200f64), .Float(1e-200f64))) == "underflow"
+    assert said(try divide(.Float(1e-200f64), .Float(1e200f64))) == "underflow"
+    for v in [multiply(.Float(0.0f64), .Float(-1.0f64))?, negate(.Float(0.0f64))?, read_text("-0.0", .Float)?, fit(.Float(-0.0f64), .Float)?] {
+        assert v.is_same(.Float(0.0f64))
+    }
+    assert read_as("1e-999", .Float) == "underflow"
+    assert read_as("0.000e-999", .Float) == "0.0"
+    assert read_as("1e999", .Float) == "overflow"
+    for word in ["nan", "NaN", "inf", "-inf", "Infinity", "0x1p3"] { assert read_as(word, .Float) == "bad_text" }
+}
+
+test "missing stays missing, and a type that can't work is refused first" {
+    assert said(try divide(.Missing, .Int(0))) == "missing"
+    assert said(try divide(.Missing, dec("0"))) == "missing"
+    assert said(try divide(.Missing, .Float(0.0f64))) == "missing"
+    assert said(try divide(.Int(0), .Missing)) == "missing"
+    assert said(try divide_rounded(.Missing, .Int(0), 2u8)) == "missing"
+    assert said(try negate(.Missing)) == "missing"
+    assert said(try add(.Missing, .Date(0))) == "wrong_type"
+    assert said(try add(.Date(0), .Missing)) == "wrong_type"
+    assert said(try add(dec("1.5"), .Float(1.5f64))) == "wrong_type"
+    assert (try result_kind(.Add, .Decimal, .Float)) is .Err(e) && e.kind is .WrongType
+    assert result_kind(.Divide, .Int, .Int)? is .Decimal
+    assert (try to_text(.Missing)).is_err()
+}
+
+test "comparing with missing is unknown, and unknown matches nothing" {
+    assert equal(.Missing, .Missing)? is .Unknown
+    assert not_equal(.Missing, .Int(1))? is .Unknown
+    let heavier = greater(.Missing, .Int(10))?
+    assert !heavier.matches() && !heavier.not().matches()
+    // Only a definite no fails a check.
+    assert heavier.passes_check() && !Truth.False.passes_check()
+    assert sort_order(.Missing, .Int(1), false)? is .Greater
+    assert sort_order(.Missing, .Int(1), true)? is .Greater
+}
+
+test "numbers of different types compare exactly" {
+    // As floats these two are the same number.
+    assert greater(.Int(9_007_199_254_740_993), .Float(9007199254740992.0f64))? is .True
+    assert less(.Float(9007199254740992.0f64), .Int(9_007_199_254_740_993))? is .True
+    assert less(.Int(std.i64.MAX), .Float(9223372036854775808.0f64))? is .True
+    assert equal(.Int(std.i64.MIN), .Float(-9223372036854775808.0f64))? is .True
+    assert less(.Int(-1), .Float(-0.5f64))? is .True
+    assert equal(dec("1.2"), dec("1.20"))? is .True
+    assert equal(.Int(3), dec("3.000"))? is .True
+    assert (try equal(dec("1.5"), .Float(1.5f64))) is .Err(e) && e.kind is .WrongType
+    assert (try equal(.Json("1"), .Json("1"))) is .Err(f) && f.kind is .NotComparable
+    assert (try equal(.Json("1"), .Missing)) is .Err(g) && g.kind is .NotComparable
+    let first = Value.Enum(EnumChoice { enum_type: 1, choice: 1 })
+    let other = Value.Enum(EnumChoice { enum_type: 2, choice: 1 })
+    assert (try equal(first, other)) is .Err(h) && h.kind is .WrongType
+}
+
+test "totals of nothing, and of only missing values" {
+    for t in [FieldType.Int, .Decimal(2u8), .Float] {
+        assert total_of(.CountRows, t, []) == "0"
+        assert total_of(.Count, t, [.Missing, .Missing]) == "0"
+        assert total_of(.CountRows, t, [.Missing, .Missing]) == "2"
+        assert total_of(.Sum, t, [.Missing, .Missing]) == "missing"
+        for what in [Aggregate.Average, .Min, .Max] {
+            assert total_of(what, t, []) == "missing"
+            assert total_of(what, t, [.Missing]) == "missing"
+        }
+    }
+    assert total_of(.Sum, .Int, []) == "0"
+    assert total_of(.Sum, .Decimal(2u8), []) == "0.00"
+    assert total_of(.Sum, .Float, []) == "0.0"
+    assert total_of(.Sum, .Int, [.Int(2), .Missing, .Int(3)]) == "5"
+    assert (try Total.new(.Sum, .Date)) is .Err(e) && e.kind is .WrongType
+    assert (try Total.new(.Min, .Json)) is .Err(f) && f.kind is .NotComparable
+}
+
+test "the order of the rows never changes a total" {
+    // Too big half way through, and fine at the end.
+    let high: Vec<Value> = [.Int(std.i64.MAX), .Int(std.i64.MAX), .Int(std.i64.MIN), .Int(std.i64.MIN), .Int(5)]
+    assert total_of(.Sum, .Int, high) == "3"
+    assert total_of(.Sum, .Int, [.Int(std.i64.MAX), .Int(1)]) == "overflow"
+    let big: Vec<Value> = [dec("79228162514264337593543950335"), dec("0.01"), dec("-79228162514264337593543950335")]
+    assert total_of(.Sum, .Decimal(0u8), big) == "0.01"
+    // Equal numbers with different places: the same one has to win from either end.
+    for what in [Aggregate.Min, .Max] {
+        assert total_of(what, .Decimal(2u8), [dec("1.2"), dec("1.20"), dec("1.200")]) == "1.200"
+        assert total_of(what, .Decimal(2u8), [dec("1.200"), dec("1.20"), dec("1.2")]) == "1.200"
+    }
+}
+
+test "floats add up exactly and round once" {
+    let tenths: Vec<Value> = [.Float(0.1f64) for _ in 0..10]
+    assert total_of(.Sum, .Float, tenths) == "1.0"
+    assert total_of(.Sum, .Float, [.Float(1e308f64), .Float(1.0f64), .Float(1e308f64), .Float(-1e308f64), .Float(-1e308f64)]) == "1.0"
+    assert total_of(.Sum, .Float, [.Float(1e308f64), .Float(1e308f64)]) == "overflow"
+    // 2^53 + 1 is half way between two floats. The even one is below it.
+    let whole = 9007199254740992.0f64
+    assert total_of(.Sum, .Float, [.Float(whole), .Float(1.0f64)]) == "9007199254740992.0"
+    // The next half way point goes up, because the even one is above it.
+    assert total_of(.Sum, .Float, [.Float(whole), .Float(2.0f64), .Float(1.0f64)]) == "9007199254740996.0"
+    // And the smallest float there is tips the first one over.
+    assert total_of(.Sum, .Float, [.Float(whole), .Float(1.0f64), .Float(5e-324f64)]) == "9007199254740994.0"
+    assert total_of(.Sum, .Float, [.Float(5e-324f64), .Float(5e-324f64)]) == "1e-323"
+}
+
+test "an average is exact, or rounded when asked" {
+    assert total_of(.Average, .Int, [.Int(1), .Int(2)]) == "1.5"
+    assert total_of(.Average, .Int, [.Int(1), .Int(1), .Int(2)]) == "inexact"
+    let total = Total.new(.Average, .Int)?
+    for v in [1i64, 1i64, 2i64] { total.add(.Int(v))? }
+    assert said(try total.finish_rounded(2u8)) == "1.33"
+}
+
+test "reading a decimal never loses a digit" {
+    assert read_as("5", .Decimal(2u8)) == "5.00"
+    assert read_as("1.555", .Decimal(2u8)) == "inexact"
+    assert read_as("1.5500", .Decimal(2u8)) == "1.55"
+    assert read_as("15e-1", .Decimal(2u8)) == "1.50"
+    assert read_as("1e-999999999", .Decimal(28u8)) == "inexact"
+    assert read_as("1e999999999", .Decimal(2u8)) == "overflow"
+    // 30 digits, and only the last one doesn't fit.
+    assert read_as("1.00000000000000000000000000001", .Decimal(28u8)) == "inexact"
+    assert read_as("1.00000000000000000000000000000", .Decimal(28u8)) == "1.0000000000000000000000000000"
+    // The number itself is fine and only its last digit doesn't fit, then the number is too big anyway.
+    assert read_as("12345678901234567890123456789.5", .Decimal(1u8)) == "inexact"
+    assert read_as("99999999999999999999999999999.5", .Decimal(1u8)) == "overflow"
+    for word in ["", "-", ".5", "5.", "+5", "1,000", "1_000", " 5", "5 ", "1e", "--5", "٣"] {
+        assert read_as(word, .Decimal(2u8)) == "bad_text"
+    }
+}
+
+test "a timestamp needs a time zone" {
+    assert read_as("2026-12-30T09:30:15.25", .Timestamp) == "no_time_zone"
+    assert read_as("2026-12-30", .Timestamp) == "no_time_zone"
+    assert read_as("2026-12-30T09:30:15.25+10:00", .Timestamp) == "2026-12-29T23:30:15.25Z"
+    assert read_as("2026-12-30 09:30-0330", .Timestamp) == "2026-12-30T13:00:00Z"
+    assert read_as("0001-01-01T00:00+00:01", .Timestamp) == "out_of_range"
+    assert read_as("9999-12-31T23:59:59.999999-01", .Timestamp) == "out_of_range"
+    assert read_as("2026-12-30T09:30:15.1234567Z", .Timestamp) == "inexact"
+    assert read_as("2026-12-30T09:30:15.1234560Z", .Timestamp) == "2026-12-30T09:30:15.123456Z"
+    for word in ["infinity", "now", "2026-12-30t09:30Z", "2026-12-30T09:30z"] { assert read_as(word, .Timestamp) == "bad_text" }
+    for word in ["2026-12-30T24:00Z", "2026-12-30T09:30:60Z", "2026-12-30T09:30+16:00"] { assert read_as(word, .Timestamp) == "out_of_range" }
+    assert read_as("24:00", .Time) == "out_of_range"
+    assert read_as("23:59:60", .Time) == "out_of_range"
+    assert read_as("2023-02-29", .Date) == "out_of_range"
+}
+
+test "errors say where the problem is" {
+    assert (try read_int("12x4")) is .Err(a) && a.at == 2
+    assert (try read_date("2026-1x-01")) is .Err(b) && b.at == 6
+    assert (try read_timestamp("2026-12-30T09:30:15")) is .Err(c) && c.at == 19
+    assert (try check_json("[1, 2,, 3]")) is .Err(d) && d.at == 6
+}
+
+test "JSON is kept as it was written, and hostile JSON is refused" {
+    let odd = " {\"n\": 12345678901234567890.00, \"n\": 1e2} "
+    assert read_as(odd, .Json) == odd
+    assert read_as("\"\\ud800\"", .Json) == "bad_json"
+    assert read_as("\"\\ud83d\\ude00\"", .Json) == "\"\\ud83d\\ude00\""
+    for open in ["[", "{\"a\":"] {
+        let deep = ""
+        for _ in 0..100_000 { deep.push(open) }
+        assert read_as(deep, .Json) == "json_too_deep"
+    }
+    assert (try check_json(b"\"\xff\"")) is .Err(e) && e.kind is .BadUtf8
+}
+
+priv fn key_of(v: Value, t: FieldType, down: bool) -> str {
+    let out: Vec<u8> = []
+    match (try push_key(mut out, v, t, down)) {
+        .Ok(_) => std.enc.hex_str(out),
+        .Err(e) => e.code(),
+    }
+}
+
+test "keys for the awkward values" {
+    assert key_of(dec("1.2"), .Decimal(2u8), false) == key_of(dec("1.20"), .Decimal(2u8), false)
+    // A marker, a header and two pairs: 12 and 50.
+    assert key_of(dec("12.50"), .Decimal(2u8), false) == "01a01964"
+    assert key_of(.Missing, .Int, false) == "02"
+    assert key_of(.Missing, .Int, true) == "02"
+    assert key_of(.Json("1"), .Json, false) == "no_key"
+    assert key_of(.Missing, .Json, false) == "no_key"
+    assert key_of(.Float(std.f64.NAN), .Float, false) == "not_finite"
+    assert key_of(.Float(-0.0f64), .Float, false) == key_of(.Float(0.0f64), .Float, false)
+    assert key_of(.Date(MAX_DATE + 1), .Date, false) == "out_of_range"
+    assert key_of(.Int(1), .Text, false) == "wrong_type"
+}
+
+priv fn refuses(bytes: [u8], t: FieldType) -> bool {
+    let r = KeyReader.new(bytes)
+    r.next(t, false) is .Damaged && r.position() == 0
+}
+
+test "a key reader refuses what's never written" {
+    // Minus zero, infinity, not a number.
+    assert refuses(b"\x01\x7f\xff\xff\xff\xff\xff\xff\xff", .Float)
+    assert refuses(b"\x01\xff\xf0\x00\x00\x00\x00\x00\x00", .Float)
+    assert refuses(b"\x01\xff\xf8\x00\x00\x00\x00\x00\x00", .Float)
+    // A decimal with a trailing zero, and one with more places than the field.
+    assert refuses(b"\x01\xa0\x03\x00", .Decimal(2u8))
+    assert refuses(b"\x01\xa0\x03\x29\x28", .Decimal(2u8))
+    // Text with no end, a zero with nothing after it, bad UTF-8, and a marker nobody writes.
+    assert refuses(b"\x01a", .Text) && refuses(b"\x01a\x00", .Text) && refuses(b"\x01\xff\x00\x01", .Text)
+    assert refuses(b"\x03\x00", .Bool) && refuses(b"\x01\x02", .Bool) && refuses(b"", .Bool)
+}
+
+test "a field added later isn't missing" {
+    let types: Vec<Option<FieldType>> = [.Some(.Int), .None, .Some(.Text)]
+    let out: Vec<u8> = []
+    push_row(mut out, 3, types, [.Int(0), .Missing, .Missing])?
+    let .Some(row) = Row.open(out) else { assert false; return }
+    row.check(types)?
+    assert row.version == 3 && row.slots == 3
+    assert row.int(0) is .Here(zero) && zero == 0
+    assert row.text(2) is .Missing
+    assert row.int(3) is .NotYet
+    // A removed field can't be given a value.
+    let again: Vec<u8> = [9u8]
+    assert (try push_row(mut again, 3, types, [.Int(0), .Int(1), .Missing])) is .Err(e) && e.at == 1
+    assert again.len() == 1
+}
+
+test "rows have limits, and say so" {
+    let long = std.text.join(Vec.filled<str>(MAX_VALUE_BYTES / 16, "0123456789abcdef"), "")
+    let out: Vec<u8> = []
+    push_row(mut out, 1, [.Some(.Text)], [.Text(long.clone())])?
+    let .Some(row) = Row.open(out) else { assert false; return }
+    assert row.text(0) is .Here(b) && b.len() == MAX_VALUE_BYTES
+    row.check([.Some(.Text)])?
+    let two: Vec<Option<FieldType>> = [.Some(.Text), .Some(.Text)]
+    assert (try push_row(mut out, 1, two, [.Text(long.clone()), .Text(long.clone())])) is .Err(a) && a.kind is .TooLong && a.at == 1
+    long.push("x")
+    assert (try push_row(mut out, 1, [.Some(.Text)], [.Text(long.clone())])) is .Err(c) && c.kind is .TooLong
+    let many: Vec<Option<FieldType>> = [.Some(.Int) for _ in 0..MAX_SLOTS + 1]
+    let zeros: Vec<Value> = [.Int(0) for _ in 0..MAX_SLOTS + 1]
+    assert (try push_row(mut out, 1, many, zeros)) is .Err(d) && d.kind is .TooManyFields
+    let full: Vec<u8> = []
+    push_row(mut full, 1, many.view_of()[..MAX_SLOTS], zeros.view_of()[..MAX_SLOTS])?
+    let .Some(wide) = Row.open(full) else { assert false; return }
+    assert wide.int(MAX_SLOTS - 1) is .Here(last) && last == 0
+}

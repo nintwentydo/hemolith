@@ -142,8 +142,8 @@ pub fn read_decimal(s: [u8]) -> decimal.Decimal fails { Error } {
     // follows them, so a million trailing zeros cost nothing.
     let digits = uint.U256.ZERO
     let used: u64 = 0
+    let kept: u64 = 0
     let waiting: u64 = 0
-    let too_many = false
     for at in parts.start..parts.end {
         let b = s[at]
         if b == '.' { continue }
@@ -154,30 +154,31 @@ pub fn read_decimal(s: [u8]) -> decimal.Decimal fails { Error } {
         let step = waiting + 1
         waiting = 0
         used += step
-        // 2^96 has 29 digits, so more than that can never fit.
-        if used > 29 {
-            too_many = true
-            continue
+        // 29 digits before the point and 28 after it are all a decimal could ever have. Anything
+        // longer is refused below, and the first 57 are enough to say why.
+        if used <= 57 {
+            digits = digits.wrapping_mul(power_of_ten(step.to_u32())).wrapping_add(uint.U256.from_u8(b - '0'))
+            kept = used
         }
-        digits = digits.wrapping_mul(power_of_ten(step.to_u32())).wrapping_add(uint.U256.from_u8(b - '0'))
     }
     // How many places the text asked for. Below zero means it ends in whole tens.
     let written: i64 = parts.fraction.to_i64() - parts.exponent
     if used == 0 { return build(false, digits, clamp_places(written))? }
-    // How many places the digits that matter need.
+    // How many places the digits that matter need, and how many digits that leaves before the point.
     let needed: i64 = written - waiting.to_i64()
-    // The number is below 10^(used - needed) and at least a tenth of that.
     let whole_digits: i64 = used.to_i64() - needed
     if whole_digits > 29 { fail bad(.Overflow) }
-    if needed > 28 || too_many { fail bad(.Inexact) }
-    if needed < 0 {
-        let whole = digits.wrapping_mul(power_of_ten((-needed).to_u32()))
+    if whole_digits > 0 {
+        // The number without its fraction. If that's too big, dropping places wouldn't have helped.
+        let spare = kept.to_i64() - whole_digits
+        let whole = if spare > 0 { digits.div(power_of_ten(spare.to_u32())) ?? uint.U256.MAX } else { digits.wrapping_mul(power_of_ten((-spare).to_u32())) }
         if !is_96_bits(whole) { fail bad(.Overflow) }
-        return widen(parts.negative, whole, 0, clamp_places(written))?
+        if needed < 0 { return widen(parts.negative, whole, 0, clamp_places(written))? }
     }
-    let places = needed.to_u32()
-    if !is_96_bits(digits) { fail does_not_fit(digits, places) }
-    widen(parts.negative, digits, places, clamp_places(written))?
+    if needed > 28 { fail bad(.Inexact) }
+    // At most 29 digits before the point and 28 after, so every digit was kept.
+    if !is_96_bits(digits) { fail bad(.Inexact) }
+    widen(parts.negative, digits, needed.to_u32(), clamp_places(written))?
 }
 
 priv fn clamp_places(n: i64) -> u32 { std.num.clamp(n, 0i64, 28i64).to_u32() }

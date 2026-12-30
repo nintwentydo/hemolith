@@ -402,11 +402,13 @@ def read(t, s):
         raise Refused("no_time_zone")
     offset = 0
     if zone != "Z":
-        z = re.match(r"([+-])([0-9]{2})(?::?([0-9]{2}))?\Z", zone)
-        if not z:
+        z = re.match(r"([+-])([0-9]{2})(?::?([0-9]{2}))?(.*)\Z", zone, re.S)
+        if not z or z[4] and z[3] is None:
             raise Refused("bad_text")
         if int(z[2]) > 15 or int(z[3] or 0) > 59:
             raise Refused("out_of_range")
+        if z[4]:
+            raise Refused("bad_text")
         offset = (int(z[2]) * 60 + int(z[3] or 0)) * 60_000_000 * (-1 if z[1] == "-" else 1)
     moment = days * DAY + clock - offset
     if not MIN_TS <= moment <= MAX_TS:
@@ -528,6 +530,12 @@ class Picker:
         return r.choice(["int", "dec:%d" % self.places(), "flt", "txt", "byt", "bool", "date", "time", "ts", "enum:7", "ref:4", "ref:4,9,300"])
 
 
+def long_number(r):
+    """About as many digits as a decimal can hold, on either side of the point."""
+    whole = r.choice([str(LIMIT - 1), str(LIMIT), "9" * 29, str(r.getrandbits(r.randint(80, 98))), str(r.getrandbits(8))])
+    return whole + "." + "0" * r.choice([0, 0, 1, 20, 27, 28, 30, 60]) + r.choice(["5", "1", "0", str(r.getrandbits(r.randint(1, 100)))])
+
+
 def text_near(p, t):
     """Text that's right, nearly right, or wrong."""
     r = p.r
@@ -537,7 +545,7 @@ def text_near(p, t):
     elif kind in ("dec", "flt"):
         s = r.choice([dec_text(p.dec()), dec_text(p.dec()) + "0" * r.randint(1, 40), "%de%d" % (p.int(), r.randint(-40, 40)),
                       dec_text(p.dec()) + "e%d" % r.randint(-30, 30), float_text(p.flt()), dec_text(p.dec()) + str(r.getrandbits(80)),
-                      "0" * r.randint(1, 40) + dec_text(p.dec()).strip("-"), "%d.%0*d" % (p.int(), r.randint(1, 40), 0),
+                      long_number(r), long_number(r), "0" * r.randint(1, 40) + dec_text(p.dec()).strip("-"), "%d.%0*d" % (p.int(), r.randint(1, 40), 0),
                       r.choice(["1e-999999999", "1e999999999", "0e999999999", "0e-999999999", "1e-28", "1e-29", "1e28", "1e29", "1e999", "1e-999",
                                 "-0", "-0.00", "0.0", "1e308", "1.8e308", "2e-324", "3e-324", "1e99999999999999999999999", "nan", "inf", "-inf",
                                 "Infinity", "0x1p3", ".5", "5.", "+5", "1_000", "1,5", "--1", "-", "", "e5", "1e", "1e+", "1.e5", "1e1.5",
@@ -580,6 +588,9 @@ def text_near(p, t):
         s = s[:i] + r.choice(" -.:e0Z٣") + s[i + 1 :]
     return s
 
+
+# In this order, `and` is the lower of the two and `or` is the higher.
+TRUTHS = ["false", "unknown", "true"]
 
 JSONS = [
     '{}', '[]', '1', '-0', '-1.5e+10', '"x"', 'null', 'true', ' [1, 2] ', '{"a":1,"a":2}', '"\\u00e9"', '"\\ud83d\\ude00"', '"\\\\ud800"',
@@ -685,6 +696,11 @@ def cases(seed, size):
         t = r.choice(["int", "dec", "dec:2", "dec:28", "flt", "flt", "date", "time", "ts", "ts", "ts", "bool", "byt", "ref:4"])
         s = text_near(p, t)
         say("read %s %s = %s" % (t, hexed(s), answer(lambda: read(t, s))))
+    for a in TRUTHS:
+        say("logic not %s = %s" % (a, TRUTHS[2 - TRUTHS.index(a)]))
+        for b in TRUTHS:
+            say("logic and %s %s = %s" % (a, b, TRUTHS[min(TRUTHS.index(a), TRUTHS.index(b))]))
+            say("logic or %s %s = %s" % (a, b, TRUTHS[max(TRUTHS.index(a), TRUTHS.index(b))]))
     for s in JSONS:
         say("json %s = %s" % (hexed(s), json_answer(s)))
     for _ in range(60 * size):
@@ -828,4 +844,5 @@ def main():
     print(len(lines), "lines")
 
 
-main()
+if __name__ == "__main__":
+    main()

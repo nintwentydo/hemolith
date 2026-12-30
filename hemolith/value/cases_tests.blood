@@ -102,6 +102,20 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
             if ways != there { return "the operators give $ways" }
             there
         },
+        "logic" => {
+            let a = truth_word(words[2])
+            let found = match words[1] {
+                "and" => a.and(truth_word(words[3])),
+                "or" => a.or(truth_word(words[3])),
+                _ => a.not(),
+            }
+            if found.matches() != (found is .True) || found.passes_check() == (found is .False) { return "nonsense" }
+            match found {
+                .True => "true",
+                .False => "false",
+                .Unknown => "unknown",
+            }
+        },
         "fit" => {
             let v = case_value(words[2])?
             case_answer(try fit(v, case_type(words[1])))
@@ -130,6 +144,7 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
             if case_text(read_text(text, .Float)?) != words[1] { return "$text doesn't read back" }
             std.enc.hex_str(text)
         },
+        "moment" => to_text(.Timestamp(std.num.parse_i64(words[1])?))?,
         "key" => {
             let t = case_type(words[1])
             let down = words[2] == "down"
@@ -144,6 +159,14 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
         "row" => run_row(words)?,
         "count" | "min" | "max" | "sum" | "average" => run_total(words)?,
         rule => if rule.starts_with("average/") { run_total(words)? } else { "no rule called $rule" },
+    }
+}
+
+priv fn truth_word(s: str) -> Truth {
+    match s {
+        "true" => .True,
+        "false" => .False,
+        _ => .Unknown,
     }
 }
 
@@ -265,7 +288,9 @@ priv fn run_cases(text: str) -> (u64, Vec<str>) {
     for line in text.lines() {
         if line.is_empty() { continue }
         ran += 1
-        let said = try {
+        // What's wrong with this line, if anything. It's an `Option` and not a word such as "ok",
+        // because "ok" is also an answer, and a wrong one could then pass for a right one.
+        let trouble: Option<str> = try {
             let words = line.split(" ")
             if words[0] == "sorted" {
                 types.clear()
@@ -276,25 +301,25 @@ priv fn run_cases(text: str) -> (u64, Vec<str>) {
                     types.push(case_type(parts[0]))
                     downs.push(parts[1] == "down")
                 }
-                "ok"
+                Option<str>.None
             } else if words[0] == "next" || words[0] == "same" {
                 let key: Vec<u8> = []
                 for i in 0..types.len() { push_key(mut key, case_value(words[i + 1])?, types[i], downs[i])? }
                 let o = std.bytes.cmp(last, key)
                 last = move key
                 let want: Ordering = if words[0] == "same" { .Equal } else { .Less }
-                if o == want { "ok" } else { "the key before it is ${std.text.show(o)}" }
+                if o == want { Option<str>.None } else { .Some("the key before it is ${std.text.show(o)}") }
             } else {
                 let half = line.find(" = ") ?? line.len()
                 let answer = line[half + 3..].clone()
                 let said = run_case(line[..half].clone().split(" "))?
-                if said == answer { "ok" } else { said }
+                if said == answer { Option<str>.None } else { .Some(said) }
             }
         } catch {
-            Error { .. } => "refused",
-            std.Malformed { .. } | std.Overflow { .. } => "a case that can't be read",
+            Error { kind, .. } => .Some("refused, ${std.text.show(kind)}"),
+            std.Malformed { .. } | std.Overflow { .. } => .Some("a case that can't be read"),
         }
-        if said != "ok" && wrong.len() < 20 { wrong.push("$line\n    Blood says: $said") }
+        if trouble is .Some(said) && wrong.len() < 20 { wrong.push("$line\n    Blood says: $said") }
     }
     (ran, wrong)
 }
@@ -309,6 +334,26 @@ test "answers match Python" {
         if !wrong.is_empty() { std.r#test.fail_msg(std.text.join(wrong, "\n")) }
         assert ran > 1000
     }
+}
+
+test "a wrong answer is noticed, whatever it says" {
+    // The first two were let through once, because Blood's answer was the word "ok".
+    let lines = [
+        "json 5b315d = !bad_json",
+        "json 5b = ok",
+        "math add int:1 int:1 = int:3",
+        "compare int:1 - = less",
+        "count int - = int:1",
+        "no_such_rule = ok",
+        "sorted int/up\nnext int:2\nnext int:1",
+        "sorted int/up\nnext int:2\nnext int:2",
+    ]
+    for line in lines {
+        let (_, wrong) = run_cases(line)
+        assert wrong.len() == 1
+    }
+    let (ran, wrong) = run_cases("json 5b315d = ok\nmath add int:1 int:1 = int:2")
+    assert ran == 2 && wrong.is_empty()
 }
 
 test "every date prints and reads like Python's" {
