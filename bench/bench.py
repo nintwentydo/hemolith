@@ -950,8 +950,10 @@ def rate(v):
 
 
 def ms(us):
-    v = us / 1000
-    return "0" if not us else f"{us / 1000:.3f}" if us < 100 else f"{us / 1000:.2f}" if us < 10_000 else f"{us / 1000:.0f}"
+    """Milliseconds, with more places for the very short ones."""
+    if not us:
+        return "0"
+    return f"{us / 1000:.3f}" if us < 100 else f"{us / 1000:.2f}" if us < 10_000 else f"{us / 1000:,.0f}"
 
 
 def cell_time(m, which, needed):

@@ -22,7 +22,7 @@ python3 bench/bench.py compare RESULTS_FOLDER ANOTHER_FOLDER
 
 Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
 skipped, so an interrupted run picks up where it stopped. `--again` repeats a step. `--help` lists the rest, such as folders and cores.
-`time` prints an estimate before it starts.
+`time` prints an estimate before it starts. `--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run.
 
 Run the tests, which need no database:
 
@@ -65,6 +65,28 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **SQLite's link questions** use many small queries from the client. That's normal for a database inside the app, and would be slow over a network.
 - **SQLite's writers** queue on a lock in the client, in order. Without it they'd sleep and try again.
 
+### What we tried
+
+The winner of each is in bold. Times are for the whole set of questions, and the better of two runs. The machine was busy, so small gaps mean nothing.
+
+| Database | Question | What we tried |
+| --- | --- | --- |
+| Postgres | `friends_of_friends`, 2,000 questions | **`NOT IN` 1.8 s**, counting first 2.7 s, `NOT EXISTS` 2.9 s |
+| Postgres | `reachable_3`, 400 questions | **`UNION ALL` then `count(DISTINCT …)` 7.8 s**, a recursive query 8.6 s, `UNION` 9.4 s, following only the last link 12.3 s |
+| Postgres | `reachable_3` on the large data | About 10 s a question with the usual statistics, because the planner thought people had 864 friends and not 56. **Finer statistics brought it to about 0.75 s** |
+| Postgres | `place_order` | One statement for all the lines deadlocked. **Taking the lines in product order** didn't |
+| Postgres | Route functions | Forcing one general plan made no difference, so **the default stayed** |
+| Neo4j | `friends_of_friends`, 2,000 questions | **A `CALL` subquery 2.9 s**, no labels 3.3 s, the plain pattern 4.2 s, `NOT EXISTS` 6.6 s |
+| Neo4j | `reachable_3` | The versions we tried were too close to separate |
+| SQLite | `reachable_3`, 400 questions | **Many small queries 3.1 s**. One big query for each question hadn't finished after 50 s |
+| SQLite | Memory allocator | **The C library's own** beat mimalloc in one short run of three workloads |
+
+Not compared yet:
+
+- Neo4j's memory split. It gets 1,000 MB for Java's heap and 1,300 MB for its page cache, which leaves room under the cap for what Java needs besides.
+- Postgres's `place_order` sent as one batch (`--opt place_order=batch --tag +batch`).
+- Postgres at `serializable`, which is closer to what Hemolith will do.
+
 ## How we know the answers are right
 
 A database that's fast and wrong is no use, so nothing is timed until every answer is checked.
@@ -83,6 +105,8 @@ A database that's fast and wrong is no use, so nothing is timed until every answ
 - **Timed out** requests are failures and are always shown.
 - **Client was the limit** means the client used over 80% of its cores, so the database could have gone faster.
 - **Void** means don't use the number.
+- **Frozen** means the whole machine stopped for a moment during a repeat. If there's time, that repeat is thrown away and run again. The JSON keeps
+  what was thrown away.
 
 ## Add a database
 
