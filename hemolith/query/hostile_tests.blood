@@ -1,9 +1,11 @@
 namespace hemolith.query
 
-// Requests built to be slow, at a quarter of the longest length and at the longest. Four times the
-// text should take about four times as long. Work that grows with the square takes sixteen times.
+// Requests built to be slow, at a sixteenth of the longest length and at the longest. Sixteen times
+// the text should take about sixteen times as long. Work that grows with the square takes 256 times.
+// The limit is far from both, because a busy machine or a full cache can easily double a time.
 
-priv const MOST_TIMES: u64 = 9
+priv const SHORTER: u64 = MAX_TEXT_BYTES / 16
+priv const MOST_TIMES: u64 = 64
 priv const MOST_NANOS: u64 = 1_000_000_000
 
 /// `unit` over and over between `start` and `end`, `bytes` long or a little less.
@@ -54,23 +56,23 @@ priv fn nanos(text: str) -> (u64, str) {
 
 /// Checks one kind of request at both lengths. `want` is `ok` or the error's code.
 priv fn grows_evenly(what: str, small: str, large: str, want: str) {
-    let quarter: u64 = 0xffff_ffff_ffff
+    let short: u64 = 0xffff_ffff_ffff
     let whole: u64 = 0xffff_ffff_ffff
     let shown = if what.len() > 40 { "${what[..40]}..." } else { what.clone() }
     // A busy machine can make any one time too long, so a bad result has to come up every time.
-    for _ in 0..10 {
-        let (quarter_again, _) = nanos(small)
-        let (whole_again, said) = nanos(large)
+    for _ in 0..4 {
+        let (short_again, _) = nanos(small)
+        let (long_again, said) = nanos(large)
         assert said == want
-        quarter = std.num.min(quarter, quarter_again)
-        whole = std.num.min(whole, whole_again)
+        short = std.num.min(short, short_again)
+        whole = std.num.min(whole, long_again)
         // Very short times are mostly noise.
-        if whole < 500_000 || (whole < MOST_NANOS && whole < quarter * MOST_TIMES) {
-            let _ = dbg("$shown: ${quarter / 1000} us, then ${whole / 1000} us, $want")
+        if whole < 500_000 || (whole < MOST_NANOS && whole < short * MOST_TIMES) {
+            let _ = dbg("$shown: ${short / 1000} us, then ${whole / 1000} us, $want")
             return
         }
     }
-    let _ = dbg("$shown: ${quarter / 1000} us, then ${whole / 1000} us, which is too slow")
+    let _ = dbg("$shown: ${short / 1000} us, then ${whole / 1000} us, which is too slow")
     assert false
 }
 
@@ -122,7 +124,7 @@ test "hostile: one thing over and over" {
     ]
     for i in 0..cases.len() {
         let (start, unit, end, want) = cases[i]
-        grows_evenly("$start$unit", filled(start, unit, end, MAX_TEXT_BYTES / 4), filled(start, unit, end, MAX_TEXT_BYTES), want)
+        grows_evenly("$start$unit", filled(start, unit, end, SHORTER), filled(start, unit, end, MAX_TEXT_BYTES), want)
     }
 }
 
@@ -145,6 +147,6 @@ test "hostile: thousands of different things" {
     ]
     for i in 0..cases.len() {
         let (start, unit, between, end, want) = cases[i]
-        grows_evenly("$start$unit", numbered(start, unit, between, end, MAX_TEXT_BYTES / 4), numbered(start, unit, between, end, MAX_TEXT_BYTES), want)
+        grows_evenly("$start$unit", numbered(start, unit, between, end, SHORTER), numbered(start, unit, between, end, MAX_TEXT_BYTES), want)
     }
 }

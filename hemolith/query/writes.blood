@@ -15,7 +15,7 @@ priv fn update(mut p: Parser) -> Statement fails { Stop } {
     // `one` is the keyword unless it's the table's own name, as in `update one set cost = 1`. Only
     // a table called `one` can have `set`, a field and `=` straight after it. The dot and the quotes
     // are mistakes, but they're mistakes in the field's name.
-    let is_table = look(p, 1).word == .Set && (look(p, 3).kind is .Equal | .Dot || look(p, 2).kind == .Quoted)
+    let is_table = look(p, 1).word == .Set && (look(p, 3).kind is .Equal | .Dot | .End || look(p, 2).kind == .Quoted)
     let one = at_word(p, .One) && !is_table
     if one { p.at += 1 }
     let table = table_name(mut p, "the name of a table")?

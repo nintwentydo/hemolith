@@ -216,6 +216,10 @@ priv fn bad_delete_rule(mut p: Parser) -> Stop {
     let text = lower(p, token)
     let both = joined(span_of(token), span_of(next))
     if text == "no" && lower(p, next) == "action" { return stop(mut p, .NotSupported, both, "Hemolith calls this restrict. It refuses the delete while rows still refer to this one.", .Some("restrict")) }
+    if token.word == .Set && next.kind is .End | .Semicolon {
+        p.at += 1
+        return stopped_early(mut p, "Write null next.")
+    }
     if token.word == .Set && next.word == .Default { return stop(mut p, .NotSupported, both, "A delete can't set a default. Use restrict, cascade or set null.", .None) }
     unexpected(mut p, "restrict, cascade or set null", [.Restrict, .Cascade])
 }
