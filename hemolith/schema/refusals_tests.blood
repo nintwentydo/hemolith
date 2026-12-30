@@ -326,17 +326,22 @@ priv fn work_for(changes: [Change]) -> str fails { Error } {
     let out: str = ""
     for step in applied.steps {
         let name = if s.table(step.table) is .Some(t) { t.name.clone() } else { "NEW" }
-        let what: str = match step.work {
-            .LosesData => "loses data",
-            .BuildIndex { .. } => "build index",
-            .CheckRows => "check rows",
-            .BuildUnique { .. } => "build unique",
-            .NeedsNoRows => "needs no rows",
-            .Rewrite { from, to } => "rewrite $from to $to",
-        }
-        out.push("${step.change} $name $what; ")
+        out.push("${step.change} $name ${work_name(step.work)}")
+        if step.work is .Rewrite { from, to, .. } { out.push(" $from to $to") }
+        out.push("; ")
     }
     out
+}
+
+priv fn work_name(work: Work) -> str {
+    match work {
+        .LosesData => "loses data",
+        .BuildIndex { .. } => "build index",
+        .CheckRows => "check rows",
+        .BuildUnique { .. } => "build unique",
+        .NeedsNoRows => "needs no rows",
+        .Rewrite { .. } => "rewrite",
+    }
 }
 
 test "each change says what it needs doing to saved rows" {
@@ -346,16 +351,19 @@ test "each change says what it needs doing to saved rows" {
     assert work_for([.AddField { table: "Shipment", field: optional("x", .Int) }])? == ""
     assert work_for([.AddField { table: "Shipment", field: with_default("x", .Int, .Int(1)) }])? == ""
     assert work_for([.AddField { table: "Shipment", field: field("x", .Int) }])? == "0 Shipment needs no rows; "
-    assert work_for([.AddField { table: "Shipment", field: optional("x", .Int) }, .DropField { table: "Shipment", field: "x" }])? == "1 Shipment loses data; "
-    assert work_for([.SetType { table: "Shipment", field: "number", kind: .Decimal(2) }])? == "0 Shipment rewrite 0 to 6; "
+    // No row ever had anything in it.
+    assert work_for([.AddField { table: "Shipment", field: optional("x", .Int) }, .DropField { table: "Shipment", field: "x" }])? == ""
+    assert work_for([.SetType { table: "Shipment", field: "number", kind: .Decimal(2) }])? == "0 Shipment rewrite 0 to 6; 0 Shipment build unique; "
     assert work_for([.SetType { table: "Shipment", field: "number", kind: .Int }])? == ""
     assert work_for([.SetType { table: "Shipment", field: "size", kind: .Choices(["small", "large", "huge"]) }])? == ""
     assert work_for([.SetType { table: "Shipment", field: "size", kind: .Choices(["small"]) }])? == "0 Shipment check rows; "
     assert work_for([.SetType { table: "Shipment", field: "size", kind: .Choices(["large", "small"]) }])? == "0 Shipment rewrite 5 to 6; "
     assert work_for([.SetType { table: "Shipment", field: "origin", kind: .Reference(["Warehouse", "Shipment"]) }, .SetEnds { table: "Shipment", ends: .None }])?
-        == "0 Shipment rewrite 1 to 6; "
+        == "0 Shipment rewrite 1 to 6; 0 Shipment build index; "
     assert work_for([.SetOptional { table: "Shipment", field: "number", optional: true }])? == ""
-    assert work_for([.SetOptional { table: "Shipment", field: "number", optional: true }, .SetOptional { table: "Shipment", field: "number", optional: false }])? == "1 Shipment check rows; "
+    assert work_for([.SetOptional { table: "Warehouse", field: "notes", optional: false }])? == "0 Warehouse check rows; "
+    // Every row already has a number, so there's nothing to look for.
+    assert work_for([.SetOptional { table: "Shipment", field: "number", optional: true }, .SetOptional { table: "Shipment", field: "number", optional: false }])? == ""
     assert work_for([.SetDefault { table: "Shipment", field: "number", default: .Some(.Value(.Int(1))) }])? == ""
     assert work_for([.AddUnique { table: "Shipment", unique: unique(["cost"]) }])? == "0 Shipment build unique; "
     assert work_for([.AddCheck { table: "Shipment", check: check("cost < 9") }])? == "0 Shipment check rows; "
@@ -365,7 +373,7 @@ test "each change says what it needs doing to saved rows" {
     // Going both ways changes what "the same pair" means, so its rule is built again.
     let both: NewEnds = .Between { a: "origin", b: "destination" }
     assert work_for([.AddUnique { table: "Shipment", unique: unique(["destination", "origin"]) }, .SetEnds { table: "Shipment", ends: .Some(both) }])?
-        == "0 Shipment build unique; 1 Shipment build unique; "
+        == "1 Shipment build unique; "
     assert work_for([.AddChoice { of: .Named("Status"), choice: "lost" }])? == ""
     assert work_for([.RenameChoice { of: .Named("Status"), choice: "sent", to: "gone" }])? == ""
     assert work_for([.DropChoice { of: .Named("Status"), choice: "sent" }])? == "0 Shipment check rows; "
@@ -454,4 +462,52 @@ test "a saved schema that no changes could have made is refused" {
     s = shop()?
     s.tables[0].named_by = .Some(9)
     assert why_not_loaded(s)? == "impossible the field a row goes by"
+}
+
+test "a saved default that isn't JSON any more is refused" {
+    let good = save(apply(Schema.new(), [one(.Json, hemolith.value.read_json("[1,2]")?)], 0)?.schema)?
+    assert (try load(good)).is_ok()
+    let changed: u64 = 0
+    for i in 0..good.len() - 4 {
+        if good.view_of()[i..i + 5] != b"[1,2]" { continue }
+        let bytes = good.clone()
+        bytes[i + 2] = ' '
+        assert (try load(bytes)) is .Err(.Damaged { .. })
+        changed += 1
+    }
+    // Once for the default, and once for what older rows show.
+    assert changed == 2
+}
+
+test "a saved schema that could never have anything added is refused" {
+    let s = Schema.new()
+    assert why_not_loaded(s)? == "loaded"
+    s.next_number = 0
+    assert why_not_loaded(s)? == "impossible the next number to give out"
+    s = Schema.new()
+    s.next_enum = 0
+    assert why_not_loaded(s)? == "impossible the next number to give out"
+}
+
+test "a table made by hand can't cause a crash" {
+    let s = shop()?
+    let t = s.tables[1].clone()
+    let u = t.uniques[0].clone()
+    // More slots than it says it has, no fields at all, and rules and ends about fields it hasn't got.
+    t.next_slot = 0
+    assert t.slots().len() == 6 && t.slots()[5] is .Some(.Enum(_))
+    t.fields[0].slot = std.u16.MAX
+    assert t.slots().len() == 65_536
+    assert t.field(7).is_none() && t.field(std.u16.MAX).is_some() && t.field_named("").is_none()
+    // A row can't have that many, and says so.
+    let out: Vec<u8> = []
+    let nothing: Vec<hemolith.value.Value> = Vec.filled(65_536, hemolith.value.Value.Missing)
+    assert (try hemolith.value.push_row(mut out, 1, t.slots(), nothing)) is .Err(e) && e.kind is .TooManyFields
+    t.fields = []
+    assert t.slots().is_empty() && t.field(0).is_none()
+    t.ends = .Some(.Between { a: 9, b: 9 })
+    u.fields = [9, 9, 9]
+    assert t.either_way(u) == .Some((2, 2))
+    u.fields = []
+    assert t.either_way(u).is_none()
 }

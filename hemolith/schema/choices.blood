@@ -41,20 +41,22 @@ pub fn Schema.read_text(s: Schema, text: str, kind: hemolith.value.FieldType) ->
     }
 }
 
-/// Prints any value so that [[Schema.read_text]] reads the same one back.
+/// Prints any value so that [[Schema.read_text]] reads the same one back. Refuses a choice of
+/// another enum type, and a reference to a table that isn't in the field's list.
 pub fn Schema.push_text(s: Schema, mut out: Vec<u8>, v: hemolith.value.Value, kind: hemolith.value.FieldType) fails { Error } {
     match v {
         .Enum(choice) => {
+            if kind != .Enum(choice.enum_type) { fail about(.BadValue(.WrongType), "", "") }
             let .Some(text) = s.choice_text(choice) else { fail about(.BadValue(.Damaged), "", "") }
             out.push_str(text)
         },
         .Reference(row) => {
-            if kind is .Reference(targets) {
-                if targets.len() > 1 {
-                    let .Some(t) = s.table(row.table) else { fail about(.BadValue(.WrongTable), "", "") }
-                    out.push_str(t.name)
-                    out.push(':')
-                }
+            let .Reference(targets) = kind else { fail about(.BadValue(.WrongType), "", "") }
+            if !targets.contains(row.table) { fail about(.BadValue(.WrongTable), "", "") }
+            if targets.len() > 1 {
+                let .Some(t) = s.table(row.table) else { fail about(.BadValue(.WrongTable), "", "") }
+                out.push_str(t.name)
+                out.push(':')
             }
             out.push_str(row.id.text())
         },

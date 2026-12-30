@@ -11,6 +11,8 @@ pub const MAX_CHOICE_BYTES: u64 = 255
 priv const MAX_WRITTEN_DIGITS: u64 = 28
 
 priv fn check_schema(s: Schema) fails { Error } {
+    // With a 0 here, nothing could ever be added. The checks below only notice if a number is in use.
+    if s.next_number == 0 || s.next_enum == 0 { fail impossible("the next number to give out") }
     check_enums(s)?
     let names: std.Map<str, u64> = std.Map.new()
     for i in 0..s.enums.len() {

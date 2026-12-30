@@ -227,7 +227,7 @@ priv fn shown(s: Schema, v: hemolith.value.Value) -> str {
     match v {
         .Missing => "missing",
         .Enum(choice) => (s.choice_text(choice) ?? "NO SUCH CHOICE").to_owned(),
-        .Reference(row) => "row ${row.id.text()}",
+        .Reference(row) => "row ${row.id.text()} in ${row.table}",
         .Decimal(d) => written_decimal(d) ?? "NO TEXT",
         // An int that became a float prints as `5.0`, and it's still the same number.
         .Float(_) => {
@@ -301,11 +301,11 @@ priv fn carry_out(old: Schema, new: Schema, steps: Vec<Step>, mut rows: Vec<Kept
         let .Some(was) = old.table(rows[i].table) else { continue }
         let .Some(row) = hemolith.value.Row.open(rows[i].bytes) else { continue }
         let checked = false
-        let moved: Vec<(u16, u16)> = []
+        let moved: Vec<(u16, u16, Vec<ChoiceMove>)> = []
         for step in steps {
             if step.table != t.number { continue }
             if step.work is .CheckRows { checked = true }
-            if step.work is .Rewrite { from, to } { moved.push((from, to)) }
+            if step.work is .Rewrite { from, to, choices } { moved.push((from, to, choices.clone())) }
         }
         let bytes = rows[i].bytes.clone()
         if !moved.is_empty() {
@@ -313,7 +313,12 @@ priv fn carry_out(old: Schema, new: Schema, steps: Vec<Step>, mut rows: Vec<Kept
             for _ in 0..t.next_slot.to_u64() { values.push(.Missing) }
             for j in 0..t.fields.len() {
                 let from = t.fields[j].slot
-                for (a, b) in moved { if b == from { from = a } }
+                let choices: Vec<ChoiceMove> = []
+                for k in 0..moved.len() {
+                    if moved[k].1 != t.fields[j].slot { continue }
+                    from = moved[k].0
+                    choices = moved[k].2.clone()
+                }
                 let .Some(f) = was.field(from) else {
                     values[t.fields[j].slot.to_u64()] = t.fields[j].before.clone()
                     continue
@@ -322,9 +327,10 @@ priv fn carry_out(old: Schema, new: Schema, steps: Vec<Step>, mut rows: Vec<Kept
                 if from != t.fields[j].slot {
                     if v is .Enum(choice) {
                         let .Enum(number) = t.fields[j].kind else { return false }
-                        let text = (old.choice_text(choice) ?? "").to_owned()
-                        let found = new.choice(number, text) catch { Error { .. } => return false }
-                        v = .Enum(found)
+                        let found: Option<u16> = .None
+                        for m in choices { if m.from == choice.choice { found = .Some(m.to) } }
+                        let .Some(next) = found else { return false }
+                        v = .Enum(hemolith.value.EnumChoice { enum_type: number, choice: next })
                     } else if v is .Reference(target) {
                         if !points_at(t.fields[j].kind, target.table) { return false }
                     } else {
@@ -650,4 +656,461 @@ test "a huge count is refused before any room is made for it" {
         if found.is_err() { refused += 1 }
     }
     assert refused > good.len() / 2
+}
+
+/// A copy of the tables and their rows that makes a list of changes one at a time, the way the
+/// changes read. It only knows names and text. Slots, numbers and steps are what it's here to test.
+priv struct Model {
+    tables: Vec<ModelTable>,
+    types: Vec<ModelType>,
+    /// The change that lost some data, and the table it was in.
+    lost: Vec<(u64, u32)>,
+    /// Something wasn't there. `apply` should have refused the list.
+    confused: bool,
+}
+
+/// `number` is 0 for a table that the list made.
+priv struct ModelTable { number: u32, name: str, rows: u64, fields: Vec<ModelField> }
+
+/// `was` is the slot it had before the list, and `cells` is what each row shows. A value that can't
+/// be kept shows as `REFUSED`, which only matters if the field is still there at the end.
+priv struct ModelField { name: str, optional: bool, enum_type: Option<u64>, was: Option<u16>, cells: Vec<str> }
+
+/// A dropped type stays here without a name, because a field can still be using it.
+priv struct ModelType { name: Option<str>, choices: Vec<str> }
+
+priv const REFUSED: str = "REFUSED"
+
+priv fn model_of(s: Schema, rows: Vec<Kept>) -> Model {
+    let m = Model { tables: [], types: [], lost: [], confused: false }
+    for i in 0..s.enums.len() { m.types.push(ModelType { name: s.enums[i].name.clone(), choices: choice_texts(s.enums[i]) }) }
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        let made = ModelTable { number: t.number, name: t.name.clone(), rows: 0, fields: [] }
+        for k in 0..rows.len() { if rows[k].table == t.number { made.rows += 1 } }
+        for j in 0..t.fields.len() {
+            let enum_type: Option<u64> = if t.fields[j].kind is .Enum(number) { .Some(enum_at(s, number)) } else { .None }
+            let cells: Vec<str> = []
+            for k in 0..rows.len() {
+                if rows[k].table != t.number { continue }
+                for c in rows[k].cells { if c.field == t.fields[j].name { cells.push(c.shows.clone()) } }
+            }
+            made.fields.push(ModelField { name: t.fields[j].name.clone(), optional: t.fields[j].optional, enum_type, was: .Some(t.fields[j].slot), cells })
+        }
+        m.tables.push(made)
+    }
+    m
+}
+
+/// Where a table and its field are, or past the end.
+priv fn Model.find(m: Model, table: str, field: str) -> (u64, u64) {
+    for i in 0..m.tables.len() {
+        if m.tables[i].name != table { continue }
+        for j in 0..m.tables[i].fields.len() { if m.tables[i].fields[j].name == field { return (i, j) } }
+        return (i, std.u64.MAX)
+    }
+    (std.u64.MAX, std.u64.MAX)
+}
+
+priv fn Model.type_named(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.types.len() { if m.types[i].name == .Some(name.clone()) { return .Some(i) } }
+    .None
+}
+
+priv fn Model.type_of(m: Model, of: EnumName) -> Option<u64> {
+    match of {
+        .Named(name) => m.type_named(name),
+        .On { table, field } => {
+            let (t, f) = m.find(table, field)
+            if f == std.u64.MAX { .None } else { m.tables[t].fields[f].enum_type }
+        },
+    }
+}
+
+/// The enum type a new type stands for. It makes one for a list of choices.
+priv fn Model.type_for(mut m: Model, kind: NewType) -> Option<u64> {
+    match kind {
+        .Choices(choices) => {
+            m.types.push(ModelType { name: .None, choices: choices.clone() })
+            .Some(m.types.len() - 1)
+        },
+        .Enum(name) => {
+            let found = m.type_named(name)
+            if found.is_none() { m.confused = true }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv fn Model.new_field(mut m: Model, field: NewField, rows: u64) -> ModelField {
+    let shows: str = match field.default {
+        .None => "missing",
+        .Some(.Now) => "1970-01-01T00:00:00.000777Z",
+        .Some(.Value(v)) => if v is .Text(text) { text.clone() } else { shown(Schema.new(), v) },
+    }
+    ModelField { name: field.name.clone(), optional: field.optional, enum_type: m.type_for(field.kind), was: .None, cells: Vec.filled(rows, shows) }
+}
+
+/// Changes every cell that shows a choice of this type.
+priv fn Model.change_choice(mut m: Model, enum_type: u64, choice: str, to: str) {
+    for i in 0..m.tables.len() {
+        for j in 0..m.tables[i].fields.len() {
+            if m.tables[i].fields[j].enum_type != .Some(enum_type) { continue }
+            for k in 0..m.tables[i].fields[j].cells.len() {
+                if m.tables[i].fields[j].cells[k] == choice { m.tables[i].fields[j].cells[k] = to.clone() }
+            }
+        }
+    }
+}
+
+/// How many digits a printed number has after its point.
+priv fn places_shown(cell: str) -> u64 {
+    let point = cell.find(".") catch { NotFound => return 0 }
+    cell.len() - point - 1
+}
+
+/// Makes one change.
+priv fn Model.make(mut m: Model, change: Change, at: u64) {
+    match change {
+        .CreateTable(table) => {
+            let made = ModelTable { number: 0, name: table.name.clone(), rows: 0, fields: [] }
+            for i in 0..table.fields.len() {
+                let field = m.new_field(table.fields[i], 0)
+                made.fields.push(field)
+            }
+            m.tables.push(made)
+        },
+        .RenameTable { table, to } => {
+            let (t, _) = m.find(table, "")
+            if t == std.u64.MAX { m.confused = true } else { m.tables[t].name = to.clone() }
+        },
+        .DropTable(table) => {
+            let (t, _) = m.find(table, "")
+            if t == std.u64.MAX { m.confused = true; return }
+            let number = m.tables[t].number
+            if number != 0 {
+                // Losing the whole table covers any field it lost before that.
+                m.lost.retain({ x => x.1 != number })
+                m.lost.push((at, number))
+            }
+            let _ = m.tables.try_remove(t)
+        },
+        .AddField { table, field } => {
+            let (t, _) = m.find(table, "")
+            if t == std.u64.MAX { m.confused = true; return }
+            let made = m.new_field(field, m.tables[t].rows)
+            m.tables[t].fields.push(made)
+        },
+        .RenameField { table, field, to } => {
+            let (t, f) = m.find(table, field)
+            if f == std.u64.MAX { m.confused = true } else { m.tables[t].fields[f].name = to.clone() }
+        },
+        .DropField { table, field } => {
+            let (t, f) = m.find(table, field)
+            if f == std.u64.MAX { m.confused = true; return }
+            if m.tables[t].fields[f].was.is_some() { m.lost.push((at, m.tables[t].number)) }
+            let _ = m.tables[t].fields.try_remove(f)
+        },
+        .SetOptional { table, field, optional } => {
+            let (t, f) = m.find(table, field)
+            if f == std.u64.MAX { m.confused = true } else { m.tables[t].fields[f].optional = optional }
+        },
+        .SetType { table, field, kind } => {
+            let (t, f) = m.find(table, field)
+            if f == std.u64.MAX { m.confused = true; return }
+            let enum_type = m.type_for(kind)
+            m.tables[t].fields[f].enum_type = enum_type
+            for k in 0..m.tables[t].fields[f].cells.len() {
+                let cell = m.tables[t].fields[f].cells[k].clone()
+                if cell == "missing" { continue }
+                let kept = match kind {
+                    .Choices(_) | .Enum(_) => if enum_type is .Some(e) { m.types[e].choices.contains(cell) } else { false },
+                    .Int => places_shown(cell) == 0,
+                    .Decimal(places) => places_shown(cell) <= places.to_u64(),
+                    _ => true,
+                }
+                if !kept { m.tables[t].fields[f].cells[k] = REFUSED.clone() }
+            }
+        },
+        .CreateType { name, choices } => m.types.push(ModelType { name: .Some(name.clone()), choices: choices.clone() }),
+        .RenameType { name, to } => if m.type_named(name) is .Some(e) { m.types[e].name = .Some(to.clone()) } else { m.confused = true },
+        .DropType(name) => if m.type_named(name) is .Some(e) { m.types[e].name = .None } else { m.confused = true },
+        .AddChoice { of, choice } => if m.type_of(of) is .Some(e) { m.types[e].choices.push(choice.clone()) } else { m.confused = true },
+        .RenameChoice { of, choice, to } => {
+            let .Some(e) = m.type_of(of) else { m.confused = true; return }
+            for i in 0..m.types[e].choices.len() { if m.types[e].choices[i] == choice { m.types[e].choices[i] = to.clone() } }
+            m.change_choice(e, choice, to)
+        },
+        .DropChoice { of, choice } => {
+            let .Some(e) = m.type_of(of) else { m.confused = true; return }
+            m.types[e].choices.retain({ x => x != choice })
+            m.change_choice(e, choice, REFUSED)
+        },
+        // None of these change what a row shows.
+        .SetDefault { .. } | .SetOnDelete { .. } | .SetInverse { .. } | .AddUnique { .. } | .AddCheck { .. } | .DropRule { .. } => {},
+        .SetEnds { .. } | .SetNamedBy { .. } | .CreateIndex { .. } | .DropIndex(_) => {},
+    }
+}
+
+/// Whether some row can't be kept, going by what the fields are at the end.
+priv fn Model.refuses(m: Model, new: Schema) -> bool {
+    for i in 0..m.tables.len() {
+        let .Some(t) = new.table_named(m.tables[i].name) else { return true }
+        for j in 0..m.tables[i].fields.len() {
+            let .Some(f) = t.field_named(m.tables[i].fields[j].name) else { return true }
+            for cell in m.tables[i].fields[j].cells {
+                if cell == REFUSED || cell == "missing" && !m.tables[i].fields[j].optional { return true }
+                if f.kind is .Reference(targets) && cell != "missing" {
+                    let reachable = false
+                    for target in targets { if cell.ends_with(" in $target") { reachable = true } }
+                    if !reachable { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// What's wrong with the steps, or nothing. It looks only at the two schemas, the changes and what
+/// the model lost, so it says what has to be true and not how `apply` got there.
+priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> str {
+    let new = applied.schema
+    let losses: Vec<(u64, u32)> = []
+    let rewrites: u64 = 0
+    let builds: u64 = 0
+    for i in 0..applied.steps.len() {
+        let step = applied.steps[i]
+        if step.change >= changes.len() || i > 0 && applied.steps[i - 1].change > step.change { return "a step out of order" }
+        for j in 0..i { if applied.steps[j] == step { return "a step twice" } }
+        if step.work is .LosesData {
+            losses.push((step.change, step.table))
+            continue
+        }
+        let .Some(was) = old.table(step.table) else { return "work on a table that had no rows" }
+        let .Some(t) = new.table(step.table) else { return "work on a table that's gone" }
+        match step.work {
+            .LosesData => {},
+            .BuildIndex { index } => {
+                builds += 1
+                let there = false
+                for j in 0..t.fields.len() { if t.fields[j].index == .Some(index) { there = true } }
+                for j in 0..t.indexes.len() { if t.indexes[j].number == index { there = true } }
+                if !there || index < old.next_number { return "an index that isn't new" }
+                if !(changes[step.change] is .CreateIndex { .. } | .AddField { .. } | .SetType { .. }) { return "an index with the wrong change" }
+            },
+            .BuildUnique { index } => {
+                builds += 1
+                let there = false
+                for j in 0..t.uniques.len() { if t.uniques[j].number == index { there = true } }
+                if !there || index < old.next_number { return "a unique rule that isn't new" }
+                if !(changes[step.change] is .AddUnique { .. } | .SetEnds { .. } | .SetType { .. }) { return "a unique rule with the wrong change" }
+            },
+            .Rewrite { from, to, .. } => {
+                rewrites += 1
+                if was.field(from).is_none() || t.field(to).is_none() { return "a rewrite with no field" }
+                if !(changes[step.change] is .SetType { .. }) { return "a rewrite with the wrong change" }
+            },
+            .NeedsNoRows => {
+                let needed = false
+                for j in 0..t.fields.len() { if t.fields[j].slot >= was.next_slot && !t.fields[j].optional && t.fields[j].before.is_missing() { needed = true } }
+                if !needed { return "no rows allowed for no reason" }
+                if !(changes[step.change] is .AddField { .. } | .SetOptional { .. }) { return "no rows allowed by the wrong change" }
+            },
+            .CheckRows => {
+                let needed = match changes[step.change] {
+                    .AddCheck { check, .. } => t.checks.contains(check),
+                    .SetOptional { optional, .. } => !optional && became_required(was, t, m),
+                    .DropChoice { .. } | .SetType { .. } => allows_less(old, new, was, t),
+                    _ => false,
+                }
+                if !needed { return "a check on every row for no reason" }
+            },
+        }
+    }
+    if losses != m.lost { return "the wrong losses" }
+    let moved: u64 = 0
+    let wanted: u64 = 0
+    for i in 0..m.tables.len() {
+        if m.tables[i].number == 0 { continue }
+        let .Some(t) = new.table(m.tables[i].number) else { return "a table is missing" }
+        for j in 0..m.tables[i].fields.len() {
+            let .Some(f) = t.field_named(m.tables[i].fields[j].name) else { return "a field is missing" }
+            if m.tables[i].fields[j].was is .Some(from) {
+                if f.slot == from { continue }
+                moved += 1
+                let found = false
+                for step in applied.steps { if step.table == t.number { if step.work is .Rewrite { from: a, to: b, .. } { if a == from && b == f.slot { found = true } } } }
+                if !found { return "a field that moved without a rewrite" }
+            }
+        }
+        for j in 0..t.fields.len() { if t.fields[j].index is .Some(number) { if number >= old.next_number { wanted += 1 } } }
+        for j in 0..t.indexes.len() { if t.indexes[j].number >= old.next_number { wanted += 1 } }
+        for j in 0..t.uniques.len() { if t.uniques[j].number >= old.next_number { wanted += 1 } }
+    }
+    if moved != rewrites { return "a rewrite too many" }
+    if builds != wanted { return "a new index that isn't built" }
+    ""
+}
+
+/// Whether some field that could be missing before the list can't be now.
+priv fn became_required(was: Table, now: Table, m: Model) -> bool {
+    for i in 0..m.tables.len() {
+        if m.tables[i].number != now.number { continue }
+        for j in 0..m.tables[i].fields.len() {
+            let .Some(slot) = m.tables[i].fields[j].was else { continue }
+            let .Some(f) = was.field(slot) else { continue }
+            if f.optional && !m.tables[i].fields[j].optional { return true }
+        }
+    }
+    false
+}
+
+/// Whether a field that stayed where it was, or its older rows, can hold something it can't now.
+priv fn allows_less(old: Schema, new: Schema, was: Table, now: Table) -> bool {
+    for i in 0..now.fields.len() {
+        let f = now.fields[i]
+        if f.before is .Enum(choice) { if new.choice_text(choice).is_none() { return true } }
+        let .Some(g) = was.field(f.slot) else { continue }
+        match (g.kind, f.kind) {
+            (.Reference(before), .Reference(after)) => { for target in before { if !after.contains(target) { return true } } },
+            (.Enum(number), .Enum(_)) => {
+                let .Some(before) = old.enum_type(number) else { continue }
+                for j in 0..before.choices.len() {
+                    if new.choice_text(hemolith.value.EnumChoice { enum_type: number, choice: before.choices[j].number }).is_none() { return true }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// The same texts in another order, sometimes with one more or one fewer.
+priv fn Picker.reordered(mut p: Picker, texts: Vec<str>) -> Vec<str> {
+    let left = texts.clone()
+    if p.pick(2) == 0 {
+        let extra = TEXTS[p.pick(6)].clone()
+        if !left.contains(extra) { left.push(extra) }
+    }
+    let out: Vec<str> = []
+    let keep = if p.pick(6) == 0 { 1 } else { 0 }
+    while left.len() > keep { if left.try_remove(p.pick(left.len())) is .Some(text) { out.push(text) } }
+    if out.is_empty() { texts.clone() } else { out }
+}
+
+/// A change to one enum field or to its type, using the choices it really has.
+priv fn Picker.choice_change(mut p: Picker, s: Schema, table: str, field: str) -> Change {
+    let other = p.change(s, 7)
+    let .Some(t) = s.table_named(table) else { return other }
+    let .Some(f) = t.field_named(field) else { return other }
+    let .Enum(number) = f.kind else { return other }
+    let .Some(e) = s.enum_type(number) else { return other }
+    let texts = choice_texts(e)
+    let choice = texts[p.pick(texts.len())].clone()
+    let of: EnumName = if e.name is .Some(own) { .Named(own.clone()) } else { .On { table: table.clone(), field: field.clone() } }
+    match p.pick(12) {
+        0 | 1 | 2 => .SetType { table: table.clone(), field: field.clone(), kind: .Choices(p.reordered(texts)) },
+        3 => .SetType { table: table.clone(), field: field.clone(), kind: .Enum(p.enum_named(s)) },
+        4 => .CreateType { name: p.name(), choices: p.reordered(texts) },
+        5 => if e.name is .Some(own) { .DropType(own.clone()) } else { other },
+        6 => .AddChoice { of, choice: TEXTS[p.pick(6)].clone() },
+        7 => .SetDefault { table: table.clone(), field: field.clone(), default: if p.pick(2) == 0 { .None } else { .Some(.Value(.Text(choice))) } },
+        8 => .DropChoice { of, choice },
+        _ => .RenameChoice { of, choice, to: if p.pick(2) == 0 { "x${p.pick(3)}" } else { TEXTS[p.pick(6)].clone() } },
+    }
+}
+
+priv const MOST_KINDS: [u64; 16] = [2, 3, 3, 3, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 19, 20]
+
+/// Up to six changes. Each one is picked for the schema as the ones before it left it, when that's a
+/// schema at all, so most lists make sense all the way through. A change that leaves things broken
+/// mostly goes back, unless it's a drop, because a later change can put that right.
+priv fn Picker.list(mut p: Picker, s: Schema) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let now = s.clone()
+    let (table, field) = p.enum_field(s) ?? ("", "")
+    let about_choices = p.pick(2) == 0
+    for _ in 0..1 + p.pick(6) {
+        let kind = if p.pick(10) == 0 { p.pick(CHANGE_KINDS) } else { MOST_KINDS[p.pick(16)] }
+        let change = if about_choices && p.pick(8) > 0 { p.choice_change(now, table, field) } else { p.change(now, kind) }
+        let is_drop = change is .DropType(_) | .DropTable(_)
+        changes.push(change)
+        if (try apply(s, changes, 777)) is .Ok(applied) {
+            now = applied.schema.clone()
+        } else if !is_drop && p.pick(4) > 0 {
+            let _ = changes.try_remove(changes.len() - 1)
+        }
+    }
+    changes
+}
+
+test "the steps for a list do what its changes say, one at a time" (seed: u64) {
+    let p = Picker { rng: std.rand.Rng { state: seed } }
+    let allowed: u64 = 0
+    let refused: u64 = 0
+    let compared: u64 = 0
+    let renamed: u64 = 0
+    let seen: std.Map<str, u64> = std.Map.new()
+    for _ in 0..80 {
+        let s = shop()?
+        let rows: Vec<Kept> = []
+        for _ in 0..12 {
+            for i in 0..s.tables.len() { if rows.len() < 30 && p.pick(3) > 0 { rows.push(p.row(s, s.tables[i])?) } }
+            let changes = p.list(s)
+            let .Ok(applied) = try apply(s, changes, 777) else { continue }
+            let m = model_of(s, rows)
+            for i in 0..changes.len() { m.make(changes[i], i) }
+            assert !m.confused
+            assert fault_in(s, applied, changes, m) == ""
+            for step in applied.steps {
+                let what = work_name(step.work)
+                let before = seen.lookup_str(what) ?? 0
+                seen.insert(what, before + 1)
+            }
+            let next = rows.clone()
+            let worked = carry_out(s, applied.schema, applied.steps, mut next)
+            assert worked == !m.refuses(applied.schema)
+            if !worked {
+                refused += 1
+                continue
+            }
+            allowed += 1
+            for step in applied.steps {
+                let .Rewrite { choices, .. } = step.work else { continue }
+                if choices.is_empty() || !has_rows(rows, step.table) { continue }
+                for c in changes { if c is .RenameChoice { .. } { renamed += 1 } }
+            }
+            for i in 0..m.tables.len() {
+                let row: u64 = 0
+                for k in 0..next.len() {
+                    if next[k].table != m.tables[i].number { continue }
+                    let cells = cells_of(applied.schema, next[k])
+                    assert cells.len() == m.tables[i].fields.len()
+                    for c in cells {
+                        for j in 0..m.tables[i].fields.len() {
+                            if m.tables[i].fields[j].name != c.field { continue }
+                            assert c.shows == m.tables[i].fields[j].cells[row]
+                            compared += 1
+                        }
+                    }
+                    next[k].cells = cells
+                    row += 1
+                }
+                assert m.tables[i].number == 0 || row == m.tables[i].rows
+            }
+            s = applied.schema.clone()
+            rows = next
+        }
+    }
+    // Every kind of work has to have come up, or this proves less than it seems to.
+    for what in ["loses data", "build index", "check rows", "build unique", "needs no rows", "rewrite"] { assert (seen.lookup_str(what) ?? 0) > 5 }
+    assert allowed > 100 && refused > 20 && compared > 5000
+    // A choice that's renamed in the same list as its field gets a new type is the easiest to get wrong.
+    assert renamed > 10
+}
+
+priv fn has_rows(rows: Vec<Kept>, table: u32) -> bool {
+    for i in 0..rows.len() { if rows[i].table == table { return true } }
+    false
 }

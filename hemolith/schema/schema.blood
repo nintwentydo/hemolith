@@ -9,6 +9,7 @@
 /// | `schema.blood` | the types, and finding things in a schema |
 /// | `change.blood` | the changes, and what each one means for rows already saved |
 /// | `apply.blood` | making a list of changes, all or nothing |
+/// | `steps.blood` | what the list needs doing to the rows already saved |
 /// | `rules.blood` | every rule a finished schema has to keep |
 /// | `names.blood` | what a name can be, and "did you mean" |
 /// | `conditions.blood` | what we can tell about a check from its text |
@@ -203,9 +204,14 @@ pub fn Table.field_named(t: Table, name: str) -> Option<view Field> from { t } {
 
 /// The type in each slot of a row, the way `value.push_row` wants them. A slot whose field has been
 /// removed has no type, and is written as missing.
+///
+/// Every field has its slot in here, even if someone made the table by hand and got `next_slot`
+/// wrong. `push_row` refuses it if that's more slots than a row can have.
 pub fn Table.slots(t: Table) -> Vec<Option<hemolith.value.FieldType>> {
-    let types: Vec<Option<hemolith.value.FieldType>> = Vec.with_capacity(t.next_slot.to_u64())
-    for _ in 0..t.next_slot.to_u64() { types.push(.None) }
+    let size = t.next_slot.to_u64()
+    for i in 0..t.fields.len() { size = std.num.max(size, t.fields[i].slot.to_u64() + 1) }
+    let types: Vec<Option<hemolith.value.FieldType>> = Vec.with_capacity(size)
+    for _ in 0..size { types.push(.None) }
     for i in 0..t.fields.len() { types[t.fields[i].slot.to_u64()] = .Some(t.fields[i].kind.clone()) }
     types
 }

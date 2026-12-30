@@ -115,14 +115,17 @@ pub enum EnumName {
 /// A new schema, and what has to happen to the rows already saved before it can be used.
 pub struct Applied {
     pub schema: Schema,
-    /// In the order of the changes. A change with nothing to say about saved rows isn't here.
-    /// If one refuses, nothing in the list can happen.
+    /// In the order of the changes, and only what the finished schema needs. If a later change undid
+    /// an earlier one, neither is here. If one step refuses, nothing in the list can happen.
+    ///
+    /// They're all about the finished schema, so they don't have to be done in this order. Rewrite a
+    /// row first, then check it and put it in the new indexes.
     pub steps: Vec<Step>,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Step {
-    /// Which change it's for, counting from 0.
+    /// Which change it's for, counting from 0. It's there so that a refusal can say which one.
     pub change: u64,
     /// The number of the table whose rows it's about.
     pub table: u32,
@@ -133,11 +136,13 @@ pub struct Step {
 ///
 /// A change to a table that the same list creates never needs anything, because it has no rows.
 /// Rows are read with the old schema and written with the new one.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Work {
-    /// It's instant, but what's in the table, or in this field, is gone. Ask first.
+    /// It's instant, but what was in the table, or in one field of it, is gone. Ask first.
     LosesData,
     /// Read every row to build a new index. This can only fail if a value is too long for a key.
+    /// Every index that the old schema didn't have gets one of these or a `BuildUnique`, even one
+    /// that only has a new number because a field moved.
     BuildIndex { index: u32 },
     /// Read every row and refuse if one doesn't fit. That covers a new check, a field that's now
     /// required, a choice that's gone and a table a reference can't point to any more. A row that's
@@ -147,8 +152,15 @@ pub enum Work {
     BuildUnique { index: u32 },
     /// It only works if the table has no rows, because they'd have nothing in a required field.
     NeedsNoRows,
-    /// Turn what's in slot `from` into the new type with `value.fit`, or by the text of the choice
-    /// for an enum, and write it in slot `to`. Refuse if a value doesn't fit. Every row has to be
-    /// written again, and the indexes that use the field have new numbers and have to be built.
-    Rewrite { from: u16, to: u16 },
+    /// Turn what's in slot `from` into the new type and write it in slot `to`, in every row. Refuse
+    /// if a value doesn't fit.
+    ///
+    /// For an enum, `choices` says which choice becomes which. If a row has one that isn't there,
+    /// refuse. Never match choices by their text, because the same list can rename them. For any
+    /// other type it's empty, and `value.fit` does the work.
+    Rewrite { from: u16, to: u16, choices: Vec<ChoiceMove> },
 }
+
+/// A choice in the old type, and the one that takes its place in the new type, by number.
+@derive(Copy, Eq, Show)
+pub struct ChoiceMove { pub from: u16, pub to: u16 }

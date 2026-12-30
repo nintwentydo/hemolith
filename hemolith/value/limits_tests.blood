@@ -40,6 +40,8 @@ test "totals of floats refuse what a float can't be here" {
         for odd in [std.f64.NAN, 1.0f64 / 0.0f64, -1.0f64 / 0.0f64] {
             let first = Total.new(what, .Float)?
             assert (try first.add(.Float(odd))) is .Err(e) && e.kind is .NotFinite
+            // It still hasn't seen a row, so a sum is 0 and not missing.
+            assert refused(try first.finish()) == if what is .Sum { "ok 0.0" } else { "ok ?" }
             let second = Total.new(what, .Float)?
             second.add(.Float(1.0f64))?
             assert (try second.add(.Float(odd))) is .Err(f) && f.kind is .NotFinite
@@ -98,6 +100,13 @@ test "a value can be a mebibyte and no more" {
     assert (try read_text(more, .Text)) is .Err(a) && a.kind is .TooLong
     assert (try fit(.Text(most.clone()), .Text)).is_ok()
     assert (try fit(.Text(more.clone()), .Text)) is .Err(b) && b.kind is .TooLong
+
+    // Nobody writes a number this long, and working it out would be slow.
+    let zeros = std.text.from_utf8_lossy(Vec.filled<u8>(MAX_VALUE_BYTES, '0'))
+    assert read_decimal(zeros)?.is_zero() && read_float(zeros)? == 0.0f64
+    zeros.push("0")
+    assert (try read_decimal(zeros)) is .Err(i) && i.kind is .TooLong
+    assert (try read_float(zeros)) is .Err(j) && j.kind is .TooLong
 
     let hex = std.enc.hex_str(Vec.filled<u8>(MAX_VALUE_BYTES, 7u8))
     assert read_bytes(hex)?.len() == MAX_VALUE_BYTES
@@ -168,6 +177,16 @@ test "the size of a row counts every part of its head" {
     assert out.len() == MAX_ROW_BYTES
     let .Some(row) = Row.open(out) else { assert false; return }
     row.check(types)?
+    // The same row with one more byte in its second field, so every end after the first is one later.
+    let ends_at: u64 = 6
+    for slot in 1..9u64 {
+        let at = ends_at + slot * 4
+        let end = std.bytes.load_u32_le(out, at) + 1
+        for i in 0..4u64 { out[at + i] = ((end >> (i * 8).to_u32()) & 0xff).to_u8() }
+    }
+    out.push(9u8)
+    let .Some(over) = Row.open(out) else { assert false; return }
+    assert (try over.check(types)) is .Err(e) && e.kind is .Damaged
 }
 
 test "a row can have 4,096 slots and no more" {
