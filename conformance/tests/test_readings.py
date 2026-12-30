@@ -367,6 +367,13 @@ class Readings(Case):
         self.refuses("bad_value", "update Item set clock = '09:30:00.1234567' where number = 1",
                      "update Item set at = '2026-01-31T09:30:00.1234567Z' where number = 1")
 
+    def test_time_zone(self):
+        for zone, kept in [("+15:59", "2026-12-30T17:31:00Z"), ("-15:59", "2027-01-01T01:29:00Z"), ("+00:00", "2026-12-31T09:30:00Z")]:
+            self.works(f"update Item set at = '2026-12-31T09:30:00{zone}' where number = 1", 1)
+            self.gives("select at from Item where number = 1", [[kept]])
+        self.refuses("bad_value", *(f"update Item set at = '{at}' where number = 1" for at in (
+            "2026-12-31T09:30:00+16:00", "2026-12-31T09:30:00-16:00", "2026-12-31 09:30:00Z", "2026-12-31 09:30:00+10:00")))
+
     def test_sortable(self):
         for n, title in enumerate(["\uffff", "\U0001f600", "a", "B", "e\u0301", "\u00e9"]):
             self.works(f"insert into Post set id = '{row_id(910 + n)}', title = $t", 1, t=title)
