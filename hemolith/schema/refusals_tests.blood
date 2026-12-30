@@ -108,6 +108,19 @@ test "names that can't be used are refused" {
     assert refusal([.AddCheck { table: "Shipment", check: Check { name: .Some("is"), text: "cost > 1" } }])?.starts_with("reserved_name")
 }
 
+test "an enum type can't have a built-in type's name" {
+    // If one could, a field of that type would print as `a text` and load back as plain text.
+    for word in ["text", "boolean", "bytes", "json", "enum", "int", "decimal", "float", "date", "time", "timestamp", "Text", "TIMESTAMP"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "built_in_type 0: $word is a built-in type, so an enum type can't be called that."
+        assert refusal([.RenameType { name: "Status", to: word.clone() }])?.starts_with("built_in_type 0")
+        // Nothing else reads as a type, so tables and fields can still have these names.
+        assert refusal([table(word, [field(word, .Int)])])? == "allowed"
+    }
+    for word in ["texts", "integer", "Status2", "optional"] {
+        assert refusal([.CreateType { name: word.clone(), choices: ["a"] }])? == "allowed"
+    }
+}
+
 test "names that clash are refused" {
     assert refusal([table("Warehouse", [field("a", .Int)])])? == "table_taken 0: There's already a table or enum type called Warehouse."
     assert refusal([table("Status", [field("a", .Int)])])?.starts_with("table_taken")
@@ -215,6 +228,30 @@ test "a default has to fit its field exactly" {
     // The query language can't write 29 digits, so the structure couldn't be loaded again.
     let long = hemolith.value.Value.Decimal(hemolith.value.read_decimal("12345678901234567890123456789")?)
     assert refusal([one(.Decimal(0), long)])?.starts_with("bad_default")
+}
+
+test "a choice can't have a control character in it" {
+    // Either side of both runs of them, and characters that end in the same byte as one.
+    let cases = [
+        (0x00u32, false), (0x1f, false), (0x20, true), (0x7e, true), (0x7f, false), (0x80, false), (0x85, false), (0x9f, false),
+        (0xa0, true), (0xc0, true), (0xdf, true), (0x100, true), (0x2019, true),
+    ]
+    for (scalar, allowed) in cases {
+        let odd: str = ""
+        std.text.push_scalar(mut odd, scalar)
+        for text in [odd.clone(), "a${odd.clone()}b", "é$odd"] {
+            let by_change: [Change; 4] = [
+                .CreateType { name: "E", choices: ["x", text.clone()] },
+                table("T", [field("a", .Choices([text.clone()]))]),
+                .AddChoice { of: .Named("Status"), choice: text.clone() },
+                rename_choice("sent", text),
+            ]
+            for change in by_change {
+                let said = refusal([change.clone()])?
+                if allowed { assert said == "allowed" } else { assert said.starts_with("bad_choice") }
+            }
+        }
+    }
 }
 
 test "types, rules and indexes that make no sense are refused" {
@@ -510,6 +547,9 @@ test "a saved schema that no changes could have made is refused" {
     s = shop()?
     s.enums[0].next_choice = 1
     assert why_not_loaded(s)? == "impossible a choice's number"
+    s = shop()?
+    s.enums[0].name = .Some("text")
+    assert why_not_loaded(s)? == "built_in_type text"
     s = shop()?
     s.tables[1].name = "Warehouse"
     assert why_not_loaded(s)? == "table_taken Warehouse"

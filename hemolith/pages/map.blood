@@ -1,0 +1,213 @@
+/// Saving which pages are in use, and working out what's free when a file is opened.
+///
+/// The map is a tree of its own. Each entry covers `CHUNK` pages: the key is which part of the file, and the value has one bit
+/// for each page, set if the named trees use it. Saving only writes the parts that changed. The map doesn't list its own
+/// pages, because opening reads all of it anyway and sees them then.
+namespace hemolith.pages
+
+/// The parts of the map that changed, as they were after write `number`.
+pub struct MapChanges { priv number: u64, priv parts: Vec<Part> }
+
+/// `bits` is empty if none of these pages are used any more.
+priv struct Part { index: u64, bits: Vec<u8> }
+
+/// Copies what has changed since the last call, as it is in the newest state. Writes can carry on while it's being saved.
+///
+/// If saving fails, give it back with `undo_map_changes`, or the next save will leave these parts out.
+pub fn Space.map_changes(mut sp: Space) -> MapChanges {
+    let parts: Vec<Part> = []
+    let changed = std.mem.replace(mut sp.changed, Bits.new())
+    for c in pages_in(changed, .None) {
+        let bits: Vec<u8> = []
+        if c < sp.live.chunks.len() && sp.live.counts[c] > 0 {
+            for word in sp.live.chunks[c] { bits.push_u64_le(word) }
+        }
+        parts.push(Part { index: c, bits })
+    }
+    MapChanges { number: sp.newest, parts }
+}
+
+/// Makes sure the next save has these parts again.
+pub fn Space.undo_map_changes(mut sp: Space, changes: MapChanges) {
+    for p in changes.parts { let _ = sp.changed.add(p.index) }
+}
+
+/// Puts the changes in the map. Then `seal` it: `Sealed.names` is the new map's root. Tell the space with `publish_map`.
+///
+/// The number of the changes has to be higher than that of the last map that was saved, unless there are no changes.
+pub fn write_map<S: PageReader + std.Copy>(s: S, map: Root, changes: MapChanges) -> Write<S> needs { std.sys.Fs } fails { Error } {
+    let w = Write.begin(s, map, changes.number)
+    for p in changes.parts {
+        let key = name_key(p.index)
+        if p.bits.len() == 0 { let _ = delete_in(mut w, 0, key)? } else { put_in(mut w, 0, key, p.bits)? }
+    }
+    w
+}
+
+/// Like `publish`, for a write to the map. The named trees stay as they are. Do this before you seal the next one.
+pub fn Space.publish_map(mut sp: Space, s: Sealed) {
+    for p in s.pages { let _ = sp.map.add(p.at.page.to_u64()) }
+    for r in s.replaced { if sp.map.remove(r.page.to_u64()) { keep_or_free(mut sp, r, s.number) } }
+}
+
+/// Works out which pages are free in a file that's just been opened.
+///
+/// `chosen` is the root to carry on from, and `older` are the other valid ones. The answer also says, for each of `older`,
+/// whether it's held. The chosen one always is.
+///
+/// Once a root that's held can go, call `release` with its number. **Never do that for one that isn't held.** Another root may
+/// have the same number, now or later, and its pages would be written over. If several that are held have the same number,
+/// release it once for each. Their pages are all kept until the last.
+///
+/// An older root isn't held, and nothing of it is kept, if its map can't be read or its length can't be right. The same goes
+/// for one with a higher number than the chosen root's, because the next writes will use those numbers again.
+///
+/// Being held here doesn't mean that an older root can still be read. That's only so if its number was held until its slot was
+/// written over. If not, some of its pages may have been used again before the file was opened, and reading those gives an
+/// error.
+pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [SavedRoot]) -> (Space, Vec<bool>) needs { std.sys.Fs } fails { Error } {
+    let sp = Space.new()
+    sp.newest = chosen.number
+    sp.pages = chosen.pages
+    let now = read_map(s, chosen)?
+    let (live, own) = now
+    sp.busy.add_all(live)
+    sp.busy.add_all(own)
+    sp.map = own
+    sp.live = live
+    // The last one is for the chosen root. It gets the pages of other roots with the same number, without its own.
+    let needed: Vec<Old> = [Old { number: chosen.number, holders: 1, used: Bits.new() }]
+    let held = Vec.filled<bool>(older.len(), false)
+    for k in 0u64..older.len() {
+        let r = older[k]
+        if r.number > chosen.number { continue }
+        let .Ok(pair) = (try read_map(s, r)) else { continue }
+        held[k] = true
+        let (used, map) = pair
+        used.add_all(map)
+        sp.pages = std.num.max(sp.pages, r.pages)
+        if needed.find_index({ o => o.number == r.number }) is .Some(i) {
+            needed[i].holders += 1
+            needed[i].used.add_all(used)
+        } else { needed.push(Old { number: r.number, holders: 1, used }) }
+    }
+    needed.sort_by { a, b => a.number.cmp(b.number) }
+    sp.held = [Held { number: o.number, holders: o.holders, waiting: [] } for o in needed]
+    // Each page waits for the newest root that has it, and after that for the ones before, back to the oldest that has it.
+    let i = needed.len()
+    while i > 0 {
+        i -= 1
+        for n in pages_in(needed[i].used, .Some(sp.busy)) {
+            let j: u64 = 0
+            while !needed[j].used.has(n) { j += 1 }
+            sp.held[i].waiting.push(Replaced { page: n.to_u32(), born: needed[j].number })
+        }
+        for r in sp.held[i].waiting { let _ = sp.busy.add(r.page.to_u64()) }
+    }
+    (sp, held)
+}
+
+priv struct Old { number: u64, holders: u64, used: Bits }
+
+/// Every number in `a` that isn't in `b`.
+priv fn pages_in(a: Bits, b: Option<view Bits>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0u64..a.chunks.len() {
+        for i in 0u64..a.chunks[c].len() {
+            let word = a.chunks[c][i]
+            if b is .Some(not) {
+                if c < not.chunks.len() && not.chunks[c].len() > 0 { word = word & (std.u64.MAX ^ not.chunks[c][i]) }
+            }
+            while word != 0 {
+                out.push(c * CHUNK + i * 64 + word.trailing_zeros())
+                word = word & (word - 1)
+            }
+        }
+    }
+    out
+}
+
+/// The pages that a root's map lists, and the pages that the map itself is in.
+priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) needs { std.sys.Fs } fails { Error } {
+    let live = Bits.new()
+    let own = Bits.new()
+    let bits: Vec<u8> = []
+    let c = Cursor.open(s, r.map, [], .None, .Forwards)
+    let bad = damaged(r.map.at.page)
+    if r.pages < FIRST_FREE || r.pages > MAX_PAGES { fail bad }
+    while c.next()? {
+        if c.key().len() != 8 { fail bad }
+        let part = std.bytes.load_u64_be(c.key(), 0)
+        c.load(mut bits)?
+        if bits.len() != CHUNK_WORDS * 8 || part > MAX_PAGES / CHUNK { fail bad }
+        // The parts come in order, so this is the last one so far.
+        live.reach(part)
+        let words = [std.bytes.load_u64_le(bits, i * 8) for i in 0u64..CHUNK_WORDS]
+        let ones: u64 = 0
+        for word in words { ones += word.popcount() }
+        live.ones += ones
+        live.counts[part] = ones
+        live.chunks[part] = words
+        // Pages past the end of the file, or with a fixed use, can't be a tree's.
+        if live.first_past(r.pages) { fail bad }
+    }
+    if !tree_pages(Source { s, drafts: .None }, r.map, mut own)? { fail bad }
+    for n in 0u64..FIRST_FREE { if live.has(n) || own.has(n) { fail bad } }
+    for n in pages_in(own, .None) { if live.has(n) || n >= r.pages { fail bad } }
+    (live, own)
+}
+
+/// Whether any number in the last part is `n` or more.
+fn Bits.first_past(b: Bits, n: u64) -> bool {
+    let c = b.chunks.len() - 1
+    if (c + 1) * CHUNK <= n { return false }
+    for i in 0u64..b.chunks[c].len() {
+        let word = b.chunks[c][i]
+        if word != 0 && c * CHUNK + i * 64 + 63 - word.leading_zeros() >= n { return true }
+    }
+    false
+}
+
+/// Adds every page of a tree to `out`, with its long values' pages. False if any page is there twice.
+priv fn tree_pages<S: PageReader + std.Copy>(src: Source<S>, root: Root, mut out: Bits) -> bool needs { std.sys.Fs } fails { Error } {
+    if root.entries == 0 { return true }
+    let todo: Vec<(PageRef, u8)> = [(root.at, root.level)]
+    let pieces: Vec<u8> = []
+    while todo.try_pop() is .Some(next) {
+        let (at, level) = next
+        if !out.add(at.page.to_u64()) { return false }
+        let ok = false
+        let below: Vec<PageRef> = []
+        let longs: Vec<LongValue> = []
+        read(src.s, at) { p => below.clear(); longs.clear(); ok = pointers_in(p, level, mut below, mut longs) }?
+        if !ok { fail damaged(at.page) }
+        for to in below { todo.push((to, level - 1)) }
+        for v in longs {
+            if !out.add(v.at.page.to_u64()) { return false }
+            if v.len <= PER_PIECE { continue }
+            list_pieces(src, v, mut pieces)?
+            for i in 0u64..pieces.len() / 8 {
+                if !out.add(ref_of(std.bytes.load_u64_le(pieces, i * 8)).page.to_u64()) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Everything a tree page points at.
+priv fn pointers_in<P: Raw>(p: P, level: u8, mut below: Vec<PageRef>, mut longs: Vec<LongValue>) -> bool {
+    let .Some(h) = head_of(p) else { return false }
+    if h.level != level { return false }
+    for i in 0u64..h.count {
+        if level > 0 {
+            let .Some(to) = child_of(p, h, i) else { return false }
+            below.push(to)
+        } else if !h.fixed {
+            let .Some(e) = entry_of(p, h, i) else { return false }
+            if !e.long { continue }
+            let .Some(v) = long_at(p, e.val) else { return false }
+            longs.push(v)
+        }
+    }
+    true
+}

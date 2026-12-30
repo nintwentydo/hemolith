@@ -1,0 +1,28 @@
+# The seven shipments again, with a tag. An assignment goes when its shipment does.
+# A tag can't go while an assignment uses it.
+table Warehouse name
+A ["A"]
+B ["B"]
+C ["C"]
+D ["D"]
+E ["E"]
+table Inspector name
+lin ["Lin"]
+mo ["Mo"]
+table Tag name
+fragile ["fragile"]
+table Shipment number origin destination cost
+s1 [1, "@A", "@B", 500]
+s2 [2, "@A", "@B", 500]
+s3 [3, "@A", "@C", 700]
+s4 [4, "@B", "@D", 1100]
+s5 [5, "@C", "@D", 1300]
+s6 [6, "@D", "@A", 1700]
+s7 [7, "@B", "@B", 0]
+table Inspection number inspector shipment
+i10 [10, "@lin", "@s1"]
+i11 [11, "@mo", "@s1"]
+i12 [12, "@lin", "@s3"]
+table Assignment number shipment tag
+t20 [20, "@s1", "@fragile"]
+t21 [21, "@s2", "@fragile"]

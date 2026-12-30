@@ -1,0 +1,233 @@
+# Missing values. Every truth table here was filled in by hand from Postgres's rules.
+# A holds 1, 5, 10, 15 and a missing value. p and q hold every pair of true, false and missing.
+
+=== Every pair of true, false and missing
+why: and is false if either side is false, and missing if it still can't tell. or is true if either side is true, and missing if it still can't tell. not missing is missing.
+--- schema
+create table Pair (n int, p boolean optional, q boolean optional)
+--- rows
+table Pair n p q
+r1 [1, true, true]
+r2 [2, true, false]
+r3 [3, true, null]
+r4 [4, false, true]
+r5 [5, false, false]
+r6 [6, false, null]
+r7 [7, null, true]
+r8 [8, null, false]
+r9 [9, null, null]
+--- ask
+select n, p and q as both, p or q as either, not p as opposite from Pair order by n
+--- answer
+{"n": "int", "both": "boolean", "either": "boolean", "opposite": "boolean"}
+[1, true, true, false]
+[2, false, true, false]
+[3, null, true, false]
+[4, false, true, true]
+[5, false, false, true]
+[6, false, null, true]
+[7, null, true, null]
+[8, false, null, null]
+[9, null, null, null]
+--- sql
+select n, p and q, p or q, not p from pair order by n
+--- ask
+select n from Pair where p and q order by n
+--- answer
+{"n": "int"}
+[1]
+--- ask
+select n from Pair where not (p and q) order by n
+--- answer
+{"n": "int"}
+[2]
+[4]
+[5]
+[6]
+[8]
+--- sql
+select n from pair where not (p and q) order by n
+--- ask
+select n from Pair where (p and q) is null order by n
+--- answer
+{"n": "int"}
+[3]
+[7]
+[9]
+--- ask
+select n, p = q as same, p != q as different from Pair order by n
+--- answer
+{"n": "int", "same": "boolean", "different": "boolean"}
+[1, true, false]
+[2, false, true]
+[3, null, null]
+[4, false, true]
+[5, true, false]
+[6, null, null]
+[7, null, null]
+[8, null, null]
+[9, null, null]
+--- sql
+select n, p = q, p <> q from pair order by n
+
+=== Heavier, not heavier and missing cover every row once
+why: 15 is heavier than 10. 1, 5 and 10 aren't. The last has no weight and matches neither.
+--- schema
+create table Box (n int, weight int optional)
+--- rows
+table Box n weight
+b1 [1, 1]
+b2 [2, 5]
+b3 [3, 10]
+b4 [4, 15]
+b5 [5, null]
+--- ask
+select n from Box where weight > 10 order by n
+--- answer
+{"n": "int"}
+[4]
+--- ask
+select n from Box where not (weight > 10) order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+--- ask
+select n from Box where weight is null
+--- answer
+{"n": "int"}
+[5]
+--- ask
+select n from Box where weight is not null and n > 3
+--- answer
+{"n": "int"}
+[4]
+--- ask
+select n from Box where weight = 10 or weight != 10 order by n
+--- answer
+{"n": "int"}
+[1]
+[2]
+[3]
+[4]
+--- sql
+select n from box where weight = 10 or weight <> 10 order by n
+--- ask
+select n, weight + 1 as more, -weight as less, weight * 0 as none from Box where n > 3 order by n
+--- answer
+{"n": "int", "more": "int", "less": "int", "none": "int"}
+[4, 16, -15, 0]
+[5, null, null, null]
+--- sql
+select n, weight + 1, -weight, weight * 0 from box where n > 3 order by n
+
+=== Equals null is refused
+why: Nothing ever equals a missing value, so the design refuses it and says what to write.
+data: shipments
+--- ask
+select number from Shipment where weight = null
+--- refuse use_is_null
+mentions is null
+--- ask
+select number from Shipment where weight != null
+--- refuse use_is_null
+mentions is not null
+--- ask
+select number from Shipment where null = weight
+--- refuse use_is_null
+--- ask
+select number from Shipment where weight > null
+--- refuse use_is_null
+
+=== A missing parameter matches nothing
+why: Comparing with a missing value is unknown, as in Postgres. Shipment 2 is the only one with a weight.
+data: shipments
+reading: null-parameter
+--- ask
+select number from Shipment where weight = $w
+--- params
+{"w": null}
+--- answer
+{"number": "int"}
+--- ask
+select number from Shipment where weight != $w
+--- params
+{"w": null}
+--- answer
+{"number": "int"}
+--- ask
+select number from Shipment where $w is null and number < 3 order by number
+--- params
+{"w": null}
+--- answer
+{"number": "int"}
+[1]
+[2]
+
+=== Following a missing reference gives a missing value
+why: Ben has no boss. Cy's boss is Ben, whose boss is missing, so Cy's boss's boss is missing too. No row is lost.
+--- schema
+create table Person (name text unique, boss references Person optional inverse reports)
+--- rows
+table Person name boss
+ana ["Ana", "@cy"]
+ben ["Ben", null]
+cy ["Cy", "@ben"]
+--- ask
+select name, boss.name as boss, boss.boss.name as top from Person order by name
+--- answer
+{"name": "text", "boss": "text", "top": "text"}
+["Ana", "Cy", "Ben"]
+["Ben", null, null]
+["Cy", "Ben", null]
+--- sql
+select p.name, b.name, t.name from person p left join person b on b.id = p.boss left join person t on t.id = b.boss order by p.name
+--- ask
+select name from Person where boss.name != 'Cy' order by name
+--- answer
+{"name": "text"}
+["Cy"]
+--- ask
+select name from Person where boss is null
+--- answer
+{"name": "text"}
+["Ben"]
+--- ask
+select name, count(boss.reports) as peers from Person order by name
+--- answer
+{"name": "text", "peers": "int"}
+["Ana", 1]
+["Ben", 0]
+["Cy", 1]
+--- ask
+select name, exists(boss.reports) as has, list(name from boss.reports) as names, sum(1 from boss.reports) as ones from Person where name = 'Ben'
+--- answer
+{"name": "text", "has": "boolean", "names": "list(text)", "ones": "int"}
+["Ben", false, [], 0]
+
+=== Missing isn't the same as empty text
+why: Zed's phone is missing and Ari's is empty.
+--- schema
+create table Member (name text, phone text optional)
+--- rows
+table Member name phone
+m1 ["Zed", null]
+m2 ["Ari", ""]
+--- ask
+select name from Member where phone = ''
+--- answer
+{"name": "text"}
+["Ari"]
+--- ask
+select name, phone from Member where phone is null
+--- answer
+{"name": "text", "phone": "text"}
+["Zed", null]
+
+=== Null isn't a condition
+why: It's neither true nor false, and it's never what someone meant.
+data: shipments
+--- ask
+select number from Shipment where null
+--- refuse type_mismatch

@@ -1,0 +1,27 @@
+# Rows from the language trial. Loans, reviews, payments, rides and friends.
+schema library
+table Member email name phone
+m_c_x ["c@x", "Zed", null]
+m_a_x ["a@x", "Kai", null]
+m_b_x ["b@x", "Ana", "123"]
+table Book isbn title genre
+b_2 ["2", "A, B", "Story"]
+b_10 ["10", "Zoe's", "Story"]
+table Loan ref member book fee returned days
+l_1 ["1", "@m_c_x", "@b_2", 0, false, 1]
+l_2 ["2", "@m_b_x", "@b_2", 9, true, 2]
+l_3 ["3", "@m_c_x", "@b_10", 9, false, 2]
+l_4 ["4", "@m_b_x", "@b_10", 8, false, 2]
+l_5 ["5", "@m_a_x", "@b_10", 0, false, 0]
+table Review code loan rating
+r_5 ["5", "@l_1", 2]
+r_1 ["1", "@l_5", 5]
+r_2 ["2", "@l_3", 4]
+r_10 ["10", "@l_4", 4]
+table Payment receipt member amount
+p_1 ["1", "@m_a_x", 1]
+table Station code
+table Ride ticket origin destination minutes fare
+table Friend a b
+f_1 ["@m_a_x", "@m_c_x"]
+f_2 ["@m_b_x", "@m_a_x"]

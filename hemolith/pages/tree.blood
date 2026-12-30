@@ -1,0 +1,135 @@
+/// Trees, and looking things up in them.
+namespace hemolith.pages
+
+/// One tree as it was at one moment. Small enough to pass around, and it never changes.
+///
+/// Every page it needs has to stay in the file for as long as someone reads from it. `Space` keeps track of that.
+@derive(Copy, Eq, Show)
+pub struct Root {
+    priv at: PageRef,
+    /// 0 when the top page is a leaf.
+    priv level: u8,
+    pub entries: u64,
+}
+
+/// A tree with nothing in it. It has no page.
+pub const EMPTY: Root = Root { at: PageRef { page: 0, sum: 0 }, level: 0, entries: 0 }
+/// How many bytes `Root.push_to` adds.
+pub const ROOT_BYTES: u64 = 17
+
+/// Adds the root's byte form to `out`.
+pub fn Root.push_to(r: Root, mut out: Vec<u8>) {
+    out.push_u64_le(word_of(r.at))
+    out.push_u64_le(r.entries)
+    out.push(r.level)
+}
+
+/// Reads a root's byte form. `.None` if it can't be one.
+pub fn Root.from_bytes(b: [u8]) -> Option<Root> {
+    if b.len() != ROOT_BYTES { return .None }
+    let r = Root { at: ref_of(std.bytes.load_u64_le(b, 0)), entries: std.bytes.load_u64_le(b, 8), level: b[16] }
+    if r.entries == 0 { return if r == EMPTY { .Some(r) } else { .None } }
+    // No file has room for that many entries, and counting on from a number near the top would overflow.
+    if r.at.page.to_u64() < FIRST_FREE || r.level.to_u64() > MAX_LEVEL || r.entries > MAX_PAGES * PAGE { return .None }
+    .Some(r)
+}
+
+/// How many pages there are from the top of the tree to a leaf.
+pub fn Root.height(r: Root) -> u64 { if r.entries == 0 { 0 } else { r.level.to_u64() + 1 } }
+
+/// The top page, if there is one.
+pub fn Root.top(r: Root) -> Option<PageRef> { if r.entries == 0 { .None } else { .Some(r.at) } }
+
+/// Where pages come from: a reader, and the pages of the write that's asking, if one is.
+///
+/// A write's own pages have no number yet. A `PageRef` to one has page 0, which is never a tree's page, and its place in
+/// `drafts` where the checksum would be.
+@derive(Copy)
+struct Source<S> { s: S, drafts: Option<[Draft]> }
+
+/// A page this write made, which nobody else can see yet.
+struct Draft {
+    bytes: Vec<u8>,
+    /// Which pages have to be finished before this one: 0 for a long value's bytes, 1 for its list, and then the levels.
+    rank: u8,
+    used: bool,
+    /// The page it started as a copy of, or 0. Only so that an error can name a page.
+    was: u32,
+}
+
+priv fn damaged(page: u32) -> Error { Error.Damaged { page, what: .Contents } }
+
+fn Source.draft<S>(src: Source<S>, at: PageRef) -> Option<Plain> from { src } {
+    let .Some(drafts) = src.drafts else { return .None }
+    let i = at.sum.to_u64()
+    if at.page != 0 || i >= drafts.len() { return .None }
+    .Some(Plain { bytes: drafts[i].bytes })
+}
+
+/// The page to name when what `at` points at makes no sense.
+fn Source.name<S>(src: Source<S>, at: PageRef) -> u32 {
+    let .Some(drafts) = src.drafts else { return at.page }
+    if at.page == 0 && at.sum.to_u64() < drafts.len() { drafts[at.sum.to_u64()].was } else { at.page }
+}
+
+/// What looking for a key in one page gives.
+@derive(Copy)
+priv enum Found { Bad, Below { to: PageRef }, Absent, Here { long: Option<LongValue> } }
+
+@inline
+priv fn look_in<P: Raw>(p: P, level: u8, key: [u8], mut out: Vec<u8>) -> Found {
+    let .Some(h) = head_of(p) else { return .Bad }
+    if h.level != level { return .Bad }
+    let .Some(spot) = seek(p, h, key) else { return .Bad }
+    if level > 0 {
+        let .Some(to) = child_of(p, h, spot.child()) else { return .Bad }
+        return .Below { to }
+    }
+    if !spot.exact { return .Absent }
+    let .Some(e) = entry_of(p, h, spot.at) else { return .Bad }
+    if e.long {
+        let .Some(v) = long_at(p, e.val) else { return .Bad }
+        return .Here { long: .Some(v) }
+    }
+    if !p.copy_out(e.val, e.vlen, mut out) { return .Bad }
+    .Here { long: .None }
+}
+
+/// Looks up `key`. If it's there, `out` becomes its value. If not, or if this fails, `out` is left empty.
+pub fn get<S: PageReader + std.Copy>(s: S, root: Root, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    get_from(Source { s, drafts: .None }, root, key, mut out)?
+}
+
+/// Looks up `key`. If it's there, its value is added to the end of `out`. If not, or if this fails, `out` stays as it was.
+pub fn get_onto<S: PageReader + std.Copy>(s: S, root: Root, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    get_from(Source { s, drafts: .None }, root, key, mut out)?
+}
+
+/// Adds to the end of `out`. A page may be shown wrong before it's shown right, or before the read fails, so `out` always goes
+/// back to how long it was.
+priv fn get_from<S: PageReader + std.Copy>(src: Source<S>, root: Root, key: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    if root.entries == 0 { return false }
+    let had = out.len()
+    errdefer out.truncate(had)
+    let at = root.at
+    let level = root.level
+    while true {
+        let found = Found.Bad
+        if at.page == 0 {
+            if src.draft(at) is .Some(p) { found = look_in(p, level, key, mut out) }
+        } else {
+            read(src.s, at) { p => out.truncate(had); found = look_in(p, level, key, mut out) }?
+        }
+        match found {
+            .Bad => fail damaged(src.name(at)),
+            .Below { to } => { at = to; level -= 1 },
+            .Absent => return false,
+            .Here { long } => {
+                if long is .Some(v) { load_onto(src, v, mut out)? }
+                return true
+            },
+        }
+    }
+    false
+}

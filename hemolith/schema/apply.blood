@@ -134,12 +134,12 @@ priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
         },
         .DropIndex(name) => drop_index(mut d.schema, name)?,
         .CreateType { name, choices } => {
-            check_free(d.schema, name)?
+            check_free_type(d.schema, name)?
             let _ = add_enum(mut d.schema, .Some(name.clone()), choices)?
         },
         .RenameType { name, to } => {
             let at = find_enum(d.schema, .Named(name.clone()))?
-            if name != to { check_free(d.schema, to)? }
+            if name != to { check_free_type(d.schema, to)? }
             d.schema.enums[at].name = .Some(to.clone())
         },
         .DropType(name) => {
@@ -271,6 +271,11 @@ priv fn find_choice(s: Schema, at: u64, text: str) -> u64 fails { Error } {
 priv fn check_free(s: Schema, name: str) fails { Error } {
     check_name(name)?
     if s.table_named(name).is_some() || s.enum_named(name).is_some() { fail about(.TableTaken, "", name) }
+}
+
+priv fn check_free_type(s: Schema, name: str) fails { Error } {
+    check_type_name(name)?
+    check_free(s, name)?
 }
 
 priv fn check_free_field(t: Table, name: str) fails { Error } {

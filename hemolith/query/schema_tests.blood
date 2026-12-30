@@ -1,0 +1,854 @@
+namespace hemolith.query
+
+// Everything the schema package can hold, print or change has to have a way to write it here. These
+// tests make random schemas with that package, and take each one through text and back.
+//
+// `text_of` writes a change by hand and doesn't use our printer, so a mistake in the printer can't
+// hide one in the parser. Every kind of thing is counted, so nothing can be left out by accident.
+
+priv struct Maker { rng: std.rand.Rng, counts: std.Map<str, u64> }
+
+priv fn maker(seed: u64) -> Maker { Maker { rng: std.rand.seeded(seed + 5000), counts: std.Map.new() } }
+
+priv fn Maker.pick(mut m: Maker, n: u64) -> u64 { m.rng.below(n) }
+
+priv fn Maker.chance(mut m: Maker, one_in: u64) -> bool { m.rng.below(one_in) == 0 }
+
+priv fn Maker.count(mut m: Maker, what: str) { let _ = m.counts.insert(what.clone(), (m.counts.lookup(what) ?? 0) + 1) }
+
+/// Fails if something in `wanted` never came up, or something came up that isn't in it.
+priv fn Maker.saw_all(m: Maker, wanted: Vec<str>) {
+    let wrong: str = ""
+    for what in wanted { if (m.counts.lookup(what) ?? 0) == 0 { wrong.push("\nNever saw: $what") } }
+    m.counts.for_each({ what, times =>
+        if times > 0 && !wanted.contains(what) { wrong.push("\nNot expected: $what") }
+    })
+    let _ = dbg(wrong.clone())
+    assert wrong.is_empty()
+}
+
+// Most of these are keywords, because those are the names that could go wrong.
+priv const FIELD_NAMES: [str; 14] = ["a", "b", "Cost", "x_1", "named", "by", "value", "type", "date", "if", "primary", "on", "index", "optional"]
+priv const TABLE_NAMES: [str; 8] = ["Ship", "T", "table", "named", "on", "text", "order", "with"]
+/// The parser refuses more names than the schema package does, so all of these are ones it allows.
+priv const TYPE_NAMES: [str; 7] = ["Status", "kind", "exists", "value", "named", "type", "keys"]
+priv const VALUES: [str; 6] = ["open", "it's", "", "paid", "é ☃", "to"]
+
+priv fn Maker.table(mut m: Maker, s: hemolith.schema.Schema) -> str {
+    let tables = s.tables()
+    if tables.is_empty() || m.chance(12) { return TABLE_NAMES[m.pick(TABLE_NAMES.len())].clone() }
+    tables[m.pick(tables.len())].name.clone()
+}
+
+priv fn Maker.field(mut m: Maker, s: hemolith.schema.Schema, table: str) -> str {
+    if m.chance(12) { return FIELD_NAMES[m.pick(FIELD_NAMES.len())].clone() }
+    let .Some(t) = s.table_named(table) else { return "a" }
+    t.fields[m.pick(t.fields.len())].name.clone()
+}
+
+/// A field whose type is one of these, if there is one, and its table.
+priv fn Maker.field_like(mut m: Maker, s: hemolith.schema.Schema, fits: hemolith.schema.Field -> bool) -> Option<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for t in s.tables() { for i in 0..t.fields.len() { if fits(t.fields[i]) { found.push((t.name.clone(), t.fields[i].name.clone())) } } }
+    if found.is_empty() { .None } else { .Some(found[m.pick(found.len())].clone()) }
+}
+
+priv fn Maker.type_name(mut m: Maker, s: hemolith.schema.Schema) -> str {
+    let names: Vec<str> = []
+    for e in s.enums() { if e.name is .Some(own) { names.push(own.clone()) } }
+    if names.is_empty() || m.chance(12) { return TYPE_NAMES[m.pick(TYPE_NAMES.len())].clone() }
+    names[m.pick(names.len())].clone()
+}
+
+priv fn Maker.value(mut m: Maker) -> str { VALUES[m.pick(VALUES.len())].clone() }
+
+/// Usually one of the values this enum has.
+priv fn Maker.value_in(mut m: Maker, s: hemolith.schema.Schema, of: hemolith.schema.EnumName) -> str {
+    let number: Option<u32> = match of {
+        .Named(name) => if s.enum_named(name) is .Some(e) { .Some(e.number) } else { .None },
+        .On { table, field } => if s.table_named(table) is .Some(t) && t.field_named(field) is .Some(f) && f.kind is .Enum(e) { .Some(e) } else { .None },
+    }
+    if number is .Some(n) && s.enum_type(n) is .Some(e) && !m.chance(8) { return e.choices[m.pick(e.choices.len())].text.clone() }
+    m.value()
+}
+
+priv fn Maker.values(mut m: Maker) -> Vec<str> {
+    let some: Vec<str> = []
+    for _ in 0..m.pick(4) + 1 {
+        let next = m.value()
+        if !some.contains(next) { some.push(next) }
+    }
+    some
+}
+
+priv fn Maker.rule_name(mut m: Maker) -> Option<str> { if m.chance(2) { .Some("rule_${m.pick(12)}") } else { .None } }
+
+priv fn Maker.kind(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema.NewType {
+    match m.pick(17) {
+        0 => .Text,
+        1 => .Bool,
+        2 => .Bytes,
+        3 => .Json,
+        4 => .Int,
+        5 => .Decimal(m.pick(29).to_u8()),
+        6 => .Float,
+        7 => .Date,
+        8 => .Time,
+        9 => .Timestamp,
+        10 | 11 => .Choices(m.values()),
+        12 | 13 => .Enum(m.type_name(s)),
+        _ => {
+            let targets: Vec<str> = [m.table(s)]
+            let another = m.table(s)
+            if another != targets[0] && m.chance(3) { targets.push(another) }
+            .Reference(targets)
+        },
+    }
+}
+
+/// A constant that often fits the type.
+priv fn Maker.constant(mut m: Maker, s: hemolith.schema.Schema, kind: hemolith.schema.NewType) -> hemolith.value.Value {
+    let small = m.pick(9).to_i64() - 4
+    match kind {
+        .Text | .Choices(_) => .Text(m.value()),
+        .Enum(name) => .Text(m.value_in(s, .Named(name.clone()))),
+        .Bool => .Bool(m.chance(2)),
+        .Bytes => .Bytes([m.pick(256).to_u8(), 0]),
+        .Json => hemolith.value.read_json("{\"it's\": [1.0, null]}") ?? .Missing,
+        .Int => .Int(small),
+        .Decimal(0) => .Int(small),
+        .Decimal(_) => if (try hemolith.value.read_decimal("$small.5")) is .Ok(half) { .Decimal(half) } else { .Missing },
+        .Float => .Float(small.to_f64() / 4.0),
+        .Date => .Date(small.to_i32() * 1000),
+        .Time => .Time(m.pick(86_400_000_000).to_i64()),
+        .Timestamp => .Timestamp(small * 1_234_567_890_123),
+        .Reference(_) => .Missing,
+    }
+}
+
+priv fn Maker.default(mut m: Maker, s: hemolith.schema.Schema, kind: hemolith.schema.NewType) -> hemolith.schema.NewDefault {
+    if kind is .Timestamp && m.chance(2) { return .Now }
+    let constant = m.constant(s, kind)
+    .Value(if constant is .Missing { .Int(1) } else { constant })
+}
+
+/// The next field called `name`. It's always one that can be written: only a reference has an inverse
+/// or a delete rule.
+priv fn Maker.new_field(mut m: Maker, s: hemolith.schema.Schema, name: str) -> hemolith.schema.NewField {
+    let kind = m.kind(s)
+    let optional = m.chance(2)
+    let field = hemolith.schema.NewField { name: name.clone(), kind: kind.clone(), optional }
+    if kind is .Reference(_) {
+        if m.chance(3) { field.inverse = .Some("back_${m.pick(30)}") }
+        if m.chance(2) { field.on_delete = if optional { .SetNull } else { .Cascade } }
+    } else if m.chance(2) {
+        field.default = .Some(m.default(s, kind))
+    }
+    field
+}
+
+/// Conditions exactly as we print them, since that's how they'd be saved.
+priv fn Maker.condition(mut m: Maker, a: str, b: str) -> str {
+    match m.pick(4) {
+        0 => "$a > 1 or $b = ')'",
+        1 => "$a is not null",
+        2 => "not ($a = 'it''s' and $b < 2.5)",
+        _ => "($a + 1) * 2 != -$b",
+    }
+}
+
+priv fn Maker.ends(mut m: Maker, a: str, b: str) -> hemolith.schema.NewEnds {
+    if m.chance(2) { .Between { a: a.clone(), b: b.clone() } } else { .From { start: a.clone(), end: b.clone() } }
+}
+
+priv fn Maker.new_table(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema.NewTable {
+    let made = hemolith.schema.NewTable { name: TABLE_NAMES[m.pick(TABLE_NAMES.len())].clone(), fields: [] }
+    let first = m.pick(FIELD_NAMES.len())
+    for i in 0..m.pick(5) + 1 { made.fields.push(m.new_field(s, FIELD_NAMES[(first + i) % FIELD_NAMES.len()])) }
+    let a = made.fields[0].name.clone()
+    let b = made.fields[made.fields.len() - 1].name.clone()
+    if m.chance(3) {
+        let target = if m.chance(3) { made.name.clone() } else { m.table(s) }
+        for name in ["one", "two"] { made.fields.push(hemolith.schema.NewField { name: name.clone(), kind: .Reference([target.clone()]) }) }
+        if m.chance(2) { made.ends = .Some(m.ends("one", "two")) }
+        if m.chance(2) { made.uniques.push(hemolith.schema.NewUnique { name: m.rule_name(), fields: ["two", "one"] }) }
+    }
+    if m.chance(3) { made.uniques.push(hemolith.schema.NewUnique { name: m.rule_name(), fields: [a.clone()] }) }
+    for _ in 0..m.pick(3) { made.checks.push(hemolith.schema.Check { name: m.rule_name(), text: m.condition(a, b) }) }
+    if m.chance(3) { made.named_by = .Some(b) }
+    made
+}
+
+/// A change that often makes sense. It's one the grammar has words for even when it doesn't.
+priv fn Maker.change(mut m: Maker, s: hemolith.schema.Schema) -> hemolith.schema.Change {
+    if s.tables().len() < 2 { return .CreateTable(m.new_table(s)) }
+    let table = m.table(s)
+    let field = m.field(s, table)
+    let other = m.field(s, table)
+    let kind = m.pick(36)
+    let choice = kind >= 28 && m.chance(2)
+    if choice { if m.field_like(s, { f => f.kind is .Enum(_) }) is .Some((t, f)) { table = t.clone(); field = f.clone() } }
+    if kind is 12 | 13 { if m.field_like(s, { f => f.kind is .Reference(_) }) is .Some((t, f)) { table = t.clone(); field = f.clone() } }
+    let of: hemolith.schema.EnumName = if choice { .On { table: table.clone(), field: field.clone() } } else { .Named(m.type_name(s)) }
+    match kind {
+        0 | 1 => .CreateTable(m.new_table(s)),
+        2 => .RenameTable { table, to: TABLE_NAMES[m.pick(TABLE_NAMES.len())].clone() },
+        3 => .DropTable(table),
+        4 | 5 => {
+            let name = FIELD_NAMES[m.pick(FIELD_NAMES.len())].clone()
+            .AddField { table, field: m.new_field(s, name) }
+        },
+        6 => .RenameField { table, field, to: FIELD_NAMES[m.pick(FIELD_NAMES.len())].clone() },
+        7 => .DropField { table, field },
+        8 | 9 => .SetType { table, field, kind: m.kind(s) },
+        10 => .SetOptional { table, field, optional: m.chance(2) },
+        11 => {
+            let kind = m.kind(s)
+            .SetDefault { table, field, default: if m.chance(4) { .None } else { .Some(m.default(s, kind)) } }
+        },
+        12 => .SetOnDelete { table, field, rule: match m.pick(3) { 0 => .Restrict, 1 => .Cascade, _ => .SetNull } },
+        13 => .SetInverse { table, field, inverse: if m.chance(3) { .None } else { .Some("back_${m.pick(30)}") } },
+        14 | 15 => .AddUnique { table, unique: hemolith.schema.NewUnique { name: m.rule_name(), fields: if m.chance(3) { [field] } else { [field, other] } } },
+        16 => {
+            let text = m.condition(field, other)
+            .AddCheck { table, check: hemolith.schema.Check { name: m.rule_name(), text } }
+        },
+        17 | 18 => .DropRule { table: table.clone(), rule: m.rule_of(s, table) },
+        19 => .SetEnds { table, ends: if m.chance(3) { .None } else { .Some(m.ends(if m.chance(3) { field } else { "one" }, if m.chance(3) { other } else { "two" })) } },
+        20 => .SetNamedBy { table, field: if m.chance(3) { .None } else { .Some(field) } },
+        21 | 22 => {
+            let fields: Vec<hemolith.schema.NewIndexField> = [hemolith.schema.NewIndexField { name: field, descending: m.chance(2) }]
+            if m.chance(2) { fields.push(hemolith.schema.NewIndexField { name: other, descending: m.chance(2) }) }
+            .CreateIndex { table, index: hemolith.schema.NewIndex { name: if m.chance(2) { .Some("index_${m.pick(12)}") } else { .None }, fields } }
+        },
+        23 => .DropIndex(m.index_of(s, table)),
+        24 | 25 => .CreateType { name: TYPE_NAMES[m.pick(TYPE_NAMES.len())].clone(), choices: m.values() },
+        26 => .RenameType { name: m.type_name(s), to: TYPE_NAMES[m.pick(TYPE_NAMES.len())].clone() },
+        27 => .DropType(m.type_name(s)),
+        28 | 29 => .AddChoice { of, choice: m.value() },
+        30 | 31 | 32 => .RenameChoice { of: of.clone(), choice: m.value_in(s, of), to: m.value() },
+        _ => .DropChoice { of: of.clone(), choice: m.value_in(s, of) },
+    }
+}
+
+/// One of the table's own rules if it has any, by its name if it has one.
+priv fn Maker.rule_of(mut m: Maker, s: hemolith.schema.Schema, table: str) -> hemolith.schema.RuleName {
+    let .Some(t) = s.table_named(table) else { return .Named("rule_1") }
+    let rules: Vec<hemolith.schema.RuleName> = []
+    for i in 0..t.uniques.len() {
+        let names: Vec<str> = []
+        for slot in t.uniques[i].fields { names.push(field_called(t, slot)) }
+        rules.push(if t.uniques[i].name is .Some(own) { .Named(own.clone()) } else { .Unique(names) })
+    }
+    for i in 0..t.checks.len() { rules.push(if t.checks[i].name is .Some(own) { .Named(own.clone()) } else { .Check(t.checks[i].text.clone()) }) }
+    if rules.is_empty() { .Unique(["a", "b"]) } else { rules[m.pick(rules.len())].clone() }
+}
+
+priv fn Maker.index_of(mut m: Maker, s: hemolith.schema.Schema, table: str) -> hemolith.schema.IndexName {
+    let .Some(t) = s.table_named(table) else { return .Named("index_1") }
+    if t.indexes.is_empty() { return .Named("index_1") }
+    let index = t.indexes[m.pick(t.indexes.len())]
+    if index.name is .Some(own) { return .Named(own.clone()) }
+    let fields: Vec<hemolith.schema.NewIndexField> = []
+    for each in index.fields { fields.push(hemolith.schema.NewIndexField { name: field_called(t, each.slot), descending: each.descending }) }
+    .On { table: table.clone(), fields }
+}
+
+priv fn field_called(t: hemolith.schema.Table, slot: u16) -> str { if t.field(slot) is .Some(f) { f.name.clone() } else { "NO SUCH FIELD" } }
+
+// A change as text, written by hand.
+
+priv fn quoted(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+priv fn all_quoted(texts: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..texts.len() { out.push(quoted(texts[i])) }
+    std.text.join(out, ", ")
+}
+
+priv fn type_text(kind: hemolith.schema.NewType) -> str {
+    match kind {
+        .Text => "text",
+        .Bool => "boolean",
+        .Bytes => "bytes",
+        .Json => "json",
+        .Choices(texts) => "enum (${all_quoted(texts)})",
+        .Enum(name) => name.clone(),
+        .Int => "int",
+        .Decimal(places) => "decimal($places)",
+        .Float => "float",
+        .Date => "date",
+        .Time => "time",
+        .Timestamp => "timestamp",
+        .Reference(tables) => "references ${std.text.join(tables, " | ")}",
+    }
+}
+
+priv fn default_text(default: hemolith.schema.NewDefault) -> str {
+    let .Value(v) = default else { return "now()" }
+    let plain = hemolith.value.to_text(v) ?? "NO TEXT"
+    match v {
+        .Text(_) => quoted(plain),
+        .Json(_) => "json ${quoted(plain)}",
+        .Bytes(bytes) => "bytes '\\x${std.enc.hex_str(bytes)}'",
+        .Date(_) => "date '$plain'",
+        .Time(_) => "time '$plain'",
+        .Timestamp(_) => "timestamp '$plain'",
+        .Float(_) => "${plain}e0",
+        _ => plain,
+    }
+}
+
+priv fn on_delete_text(rule: hemolith.schema.OnDelete) -> str {
+    match rule {
+        .Restrict => "on delete restrict",
+        .Cascade => "on delete cascade",
+        .SetNull => "on delete set null",
+    }
+}
+
+priv fn field_text(f: hemolith.schema.NewField) -> str {
+    let out = "${f.name} ${type_text(f.kind)}"
+    if f.kind is .Reference(_) { out.push(" ${on_delete_text(f.on_delete)}") }
+    if f.default is .Some(default) { out.push(" default ${default_text(default)}") }
+    if f.inverse is .Some(back) { out.push(" inverse $back") }
+    if f.optional { out.push(" optional") }
+    out
+}
+
+priv fn named_rule(name: Option<str>, rule: str) -> str { if name is .Some(own) { "constraint $own $rule" } else { rule.clone() } }
+
+priv fn ends_text(ends: hemolith.schema.NewEnds) -> str {
+    match ends {
+        .From { start, end } => "from $start to $end",
+        .Between { a, b } => "between $a and $b",
+    }
+}
+
+priv fn index_text(table: str, fields: Vec<hemolith.schema.NewIndexField>) -> str {
+    let out: Vec<str> = []
+    for i in 0..fields.len() { out.push(if fields[i].descending { "${fields[i].name} desc" } else { fields[i].name.clone() }) }
+    "on $table (${std.text.join(out, ", ")})"
+}
+
+priv fn enum_text(of: hemolith.schema.EnumName) -> str {
+    match of {
+        .Named(name) => "alter type $name",
+        .On { table, field } => "alter table $table alter column $field",
+    }
+}
+
+priv fn text_of(change: hemolith.schema.Change) -> str {
+    match change {
+        .CreateTable(t) => {
+            let lines: Vec<str> = []
+            for i in 0..t.fields.len() { lines.push(field_text(t.fields[i])) }
+            // They go in an order the printer never uses.
+            if t.named_by is .Some(name) { lines.push("named by $name") }
+            for i in 0..t.checks.len() { lines.push(named_rule(t.checks[i].name, "check (${t.checks[i].text})")) }
+            if t.ends is .Some(ends) { lines.push(ends_text(ends)) }
+            for i in 0..t.uniques.len() { lines.push(named_rule(t.uniques[i].name, "unique (${std.text.join(t.uniques[i].fields, ", ")})")) }
+            "create table ${t.name} (${std.text.join(lines, ", ")})"
+        },
+        .RenameTable { table, to } => "alter table $table rename to $to",
+        .DropTable(name) => "drop table $name",
+        .AddField { table, field } => "alter table $table add column ${field_text(field)}",
+        .RenameField { table, field, to } => "alter table $table rename column $field to $to",
+        .DropField { table, field } => "alter table $table drop column $field",
+        .SetType { table, field, kind } => "alter table $table alter column $field type ${type_text(kind)}",
+        .SetOptional { table, field, optional } => "alter table $table alter column $field ${if optional { "set" } else { "drop" }} optional",
+        .SetDefault { table, field, default } => {
+            let what = if default is .Some(value) { "set default ${default_text(value)}" } else { "drop default" }
+            "alter table $table alter column $field $what"
+        },
+        .SetOnDelete { table, field, rule } => "alter table $table alter column $field set ${on_delete_text(rule)}",
+        .SetInverse { table, field, inverse } => {
+            let what = if inverse is .Some(back) { "set inverse $back" } else { "drop inverse" }
+            "alter table $table alter column $field $what"
+        },
+        .AddUnique { table, unique } => "alter table $table add ${named_rule(unique.name, "unique (${std.text.join(unique.fields, ", ")})")}",
+        .AddCheck { table, check } => "alter table $table add ${named_rule(check.name, "check (${check.text})")}",
+        .DropRule { table, rule } => match rule {
+            .Named(name) => "alter table $table drop constraint $name",
+            .Unique(fields) => "alter table $table drop unique (${std.text.join(fields, ", ")})",
+            .Check(text) => "alter table $table drop check ($text)",
+        },
+        // Which ends or which field goes is for the reader. The change itself doesn't say.
+        .SetEnds { table, ends } => if ends is .Some(both) { "alter table $table add ${ends_text(both)}" } else { "alter table $table drop from one to two" },
+        .SetNamedBy { table, field } => if field is .Some(name) { "alter table $table add named by $name" } else { "alter table $table drop named by a" },
+        .CreateIndex { table, index } => {
+            let name = if index.name is .Some(own) { "$own " } else { "" }
+            "create index $name${index_text(table, index.fields)}"
+        },
+        .DropIndex(.Named(name)) => "drop index $name",
+        .DropIndex(.On { table, fields }) => "drop index ${index_text(table, fields)}",
+        .CreateType { name, choices } => "create type $name as enum (${all_quoted(choices)})",
+        .RenameType { name, to } => "alter type $name rename to $to",
+        .DropType(name) => "drop type $name",
+        .AddChoice { of, choice } => "${enum_text(of)} add value ${quoted(choice)}",
+        .RenameChoice { of, choice, to } => "${enum_text(of)} rename value ${quoted(choice)} to ${quoted(to)}",
+        .DropChoice { of, choice } => "${enum_text(of)} drop value ${quoted(choice)}",
+    }
+}
+
+// The tree as changes, which is what the code that runs a request will do.
+
+/// Something in a tree that no change can say.
+priv enum Unusable { Because(str) }
+
+priv fn texts_of(names: Vec<Name>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() { out.push(names[i].text.clone()) }
+    out
+}
+
+priv fn value_texts(values: Vec<EnumValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..values.len() { out.push(values[i].text.clone()) }
+    out
+}
+
+priv fn text_if(name: Option<Name>) -> Option<str> { if name is .Some(own) { .Some(own.text.clone()) } else { .None } }
+
+priv fn value_of(r: Request, id: ExprId) -> hemolith.schema.NewDefault fails { Unusable } {
+    if r.expr(id) is .Now { return .Now }
+    let .Literal(literal) = r.expr(id) else { fail Unusable.Because("an expression as a default") }
+    .Value(match literal {
+        .Bool(x) => .Bool(x),
+        .Int(x) => .Int(x),
+        .Decimal(d) => .Decimal(hemolith.value.read_decimal(d.text()) catch { e => fail Unusable.Because(e.code()) }),
+        .Float(x) => .Float(x),
+        .Text(x) => .Text(x.clone()),
+        .Date(d) => .Date(hemolith.value.read_date("${padded(d.year.to_u64(), 4)}-${padded(d.month.to_u64(), 2)}-${padded(d.day.to_u64(), 2)}") catch { e => fail Unusable.Because(e.code()) }),
+        .Time(t) => .Time(((t.hour.to_u64() * 3600 + t.minute.to_u64() * 60 + t.second.to_u64()) * 1_000_000 + t.nano.to_u64() / 1000).to_i64()),
+        .Timestamp { micros } => .Timestamp(micros),
+        .Bytes(x) => .Bytes(x.clone()),
+        .Json(x) => {
+            let text = x.clone()
+            return .Value(hemolith.value.read_json(text) catch { e => fail Unusable.Because(e.code()) })
+        },
+        .Null | .Uuid { .. } => fail Unusable.Because("a value no field can have"),
+    })
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let out: str = ""
+    std.text.push_u64_pad_start(mut out, n, width, std.text.Char('0'))
+    out
+}
+
+priv fn type_of(kind: ValueType) -> hemolith.schema.NewType {
+    match kind {
+        .Text => .Text,
+        .Boolean => .Bool,
+        .Bytes => .Bytes,
+        .Json => .Json,
+        .Enum(values) => .Choices(value_texts(values)),
+        .Int => .Int,
+        .Decimal(places) => .Decimal(places),
+        .Float => .Float,
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp => .Timestamp,
+        .Named(name) => .Enum(name.text.clone()),
+    }
+}
+
+priv fn rule_of(rule: DeleteRule) -> hemolith.schema.OnDelete {
+    match rule {
+        .Restrict => .Restrict,
+        .Cascade => .Cascade,
+        .SetNull => .SetNull,
+    }
+}
+
+priv fn field_of(r: Request, f: Field) -> hemolith.schema.NewField fails { Unusable } {
+    let made = hemolith.schema.NewField { name: f.name.text.clone(), kind: .Int, optional: f.optional }
+    if f.default is .Some(id) { made.default = .Some(value_of(r, id)?) }
+    match f.kind {
+        .Value(kind) => { made.kind = type_of(kind) },
+        .Reference { tables, inverse, on_delete } => {
+            made.kind = .Reference(texts_of(tables))
+            made.inverse = text_if(inverse)
+            made.on_delete = rule_of(on_delete)
+        },
+    }
+    made
+}
+
+priv fn check_of(r: Request, check: Check) -> hemolith.schema.Check {
+    hemolith.schema.Check { name: text_if(check.name), text: print_expr(r, check.condition) }
+}
+
+/// The rules on a field's own line.
+priv fn own_rules(r: Request, f: Field) -> (Vec<hemolith.schema.NewUnique>, Vec<hemolith.schema.Check>) {
+    let uniques: Vec<hemolith.schema.NewUnique> = []
+    let checks: Vec<hemolith.schema.Check> = []
+    if f.unique is .Some(unique) { uniques.push(hemolith.schema.NewUnique { name: text_if(unique.name), fields: [f.name.text.clone()] }) }
+    if f.check is .Some(check) { checks.push(check_of(r, check)) }
+    (uniques, checks)
+}
+
+priv fn ends_of(ends: Ends) -> hemolith.schema.NewEnds {
+    match ends {
+        .From { start, end } => .From { start: start.text.clone(), end: end.text.clone() },
+        .Between { a, b } => .Between { a: a.text.clone(), b: b.text.clone() },
+    }
+}
+
+priv fn table_from(r: Request, t: CreateTable) -> hemolith.schema.NewTable fails { Unusable } {
+    let made = hemolith.schema.NewTable { name: t.name.text.clone(), fields: [], named_by: text_if(t.named_by) }
+    for i in 0..t.fields.len() {
+        made.fields.push(field_of(r, t.fields[i])?)
+        let (uniques, checks) = own_rules(r, t.fields[i])
+        for each in move uniques { made.uniques.push(move each) }
+        for each in move checks { made.checks.push(move each) }
+    }
+    for i in 0..t.rules.len() {
+        match t.rules[i] {
+            .Unique { name, fields } => made.uniques.push(hemolith.schema.NewUnique { name: text_if(name), fields: texts_of(fields) }),
+            .Check(check) => made.checks.push(check_of(r, check)),
+        }
+    }
+    if t.ends is .Some(ends) { made.ends = .Some(ends_of(ends)) }
+    made
+}
+
+priv fn index_fields_of(fields: Vec<IndexField>) -> Vec<hemolith.schema.NewIndexField> {
+    let out: Vec<hemolith.schema.NewIndexField> = []
+    for i in 0..fields.len() { out.push(hemolith.schema.NewIndexField { name: fields[i].name.text.clone(), descending: fields[i].descending }) }
+    out
+}
+
+priv fn value_change_of(of: hemolith.schema.EnumName, change: ValueChange) -> hemolith.schema.Change {
+    match change {
+        .Add(value) => .AddChoice { of: of.clone(), choice: value.text.clone() },
+        .Rename { from, to } => .RenameChoice { of: of.clone(), choice: from.text.clone(), to: to.text.clone() },
+        .Drop(value) => .DropChoice { of: of.clone(), choice: value.text.clone() },
+    }
+}
+
+priv fn add_table_changes(mut out: Vec<hemolith.schema.Change>, r: Request, its_name: Name, changes: Vec<Change>) -> () fails { Unusable } {
+    let table = its_name.text.clone()
+    for i in 0..changes.len() {
+        let table = table.clone()
+        match changes[i] {
+            .AddColumn(f) => {
+                out.push(.AddField { table: table.clone(), field: field_of(r, f)? })
+                let (uniques, checks) = own_rules(r, f)
+                for unique in move uniques { out.push(.AddUnique { table: table.clone(), unique: move unique }) }
+                for check in move checks { out.push(.AddCheck { table: table.clone(), check: move check }) }
+            },
+            .DropColumn { column, .. } => out.push(.DropField { table, field: column.text.clone() }),
+            .RenameTable(to) => out.push(.RenameTable { table, to: to.text.clone() }),
+            .RenameColumn { from, to } => out.push(.RenameField { table, field: from.text.clone(), to: to.text.clone() }),
+            .SetType { column, kind } => {
+                let new_kind: hemolith.schema.NewType = match kind {
+                    .Value(value) => type_of(value),
+                    .References(tables) => .Reference(texts_of(tables)),
+                }
+                out.push(.SetType { table, field: column.text.clone(), kind: new_kind })
+            },
+            .SetDefault { column, value } => out.push(.SetDefault { table, field: column.text.clone(), default: .Some(value_of(r, value)?) }),
+            .DropDefault(column) => out.push(.SetDefault { table, field: column.text.clone(), default: .None }),
+            .SetOptional(column) => out.push(.SetOptional { table, field: column.text.clone(), optional: true }),
+            .DropOptional(column) => out.push(.SetOptional { table, field: column.text.clone(), optional: false }),
+            .SetDeleteRule { column, rule } => out.push(.SetOnDelete { table, field: column.text.clone(), rule: rule_of(rule) }),
+            .SetInverse { column, inverse } => out.push(.SetInverse { table, field: column.text.clone(), inverse: .Some(inverse.text.clone()) }),
+            .DropInverse(column) => out.push(.SetInverse { table, field: column.text.clone(), inverse: .None }),
+            .ChangeValue { column, change: values } => out.push(value_change_of(.On { table, field: column.text.clone() }, values)),
+            .AddRule(.Unique { name, fields }) => out.push(.AddUnique { table, unique: hemolith.schema.NewUnique { name: text_if(name), fields: texts_of(fields) } }),
+            .AddRule(.Check(check)) => out.push(.AddCheck { table, check: check_of(r, check) }),
+            .DropConstraint(name) => out.push(.DropRule { table, rule: .Named(name.text.clone()) }),
+            .DropUnique(fields) => out.push(.DropRule { table, rule: .Unique(texts_of(fields)) }),
+            .DropCheck(condition) => out.push(.DropRule { table, rule: .Check(print_expr(r, condition)) }),
+            .AddEnds(ends) => out.push(.SetEnds { table, ends: .Some(ends_of(ends)) }),
+            .DropEnds(_) => out.push(.SetEnds { table, ends: .None }),
+            .AddNamedBy(field) => out.push(.SetNamedBy { table, field: .Some(field.text.clone()) }),
+            .DropNamedBy(_) => out.push(.SetNamedBy { table, field: .None }),
+        }
+    }
+}
+
+priv fn changes_of(r: Request) -> Vec<hemolith.schema.Change> fails { Unusable } {
+    let out: Vec<hemolith.schema.Change> = []
+    for i in 0..r.statements.len() {
+        match r.statements[i] {
+            .CreateTable(t) => out.push(.CreateTable(table_from(r, t)?)),
+            .AlterTable { table, changes } => add_table_changes(mut out, r, table, changes)?,
+            .DropTable { table, .. } => out.push(.DropTable(table.text.clone())),
+            .CreateIndex { name, table, fields } => out.push(.CreateIndex { table: table.text.clone(), index: hemolith.schema.NewIndex { name: text_if(name), fields: index_fields_of(fields) } }),
+            .DropIndex(.Named(name)) => out.push(.DropIndex(.Named(name.text.clone()))),
+            .DropIndex(.On { table, fields }) => out.push(.DropIndex(.On { table: table.text.clone(), fields: index_fields_of(fields) })),
+            .CreateType { name, values } => out.push(.CreateType { name: name.text.clone(), choices: value_texts(values) }),
+            .AlterType { name, change: .Rename(to) } => out.push(.RenameType { name: name.text.clone(), to: to.text.clone() }),
+            .AlterType { name, change: .Value(change) } => out.push(value_change_of(.Named(name.text.clone()), change)),
+            .DropType { name } => out.push(.DropType(name.text.clone())),
+            .Select(_) | .Insert { .. } | .Update { .. } | .Delete { .. } => fail Unusable.Because("something that isn't a change"),
+        }
+    }
+    out
+}
+
+/// A text as changes, or what's wrong with it.
+priv fn read_changes(text: str) -> Vec<hemolith.schema.Change> fails { Unusable } {
+    let request = parse_structure(text) catch { e => fail Unusable.Because("${e.code.name()} at ${e.start}: ${e.message}") }
+    changes_of(request)?
+}
+
+// What came up.
+
+priv fn change_kind(change: hemolith.schema.Change) -> str {
+    match change {
+        .CreateTable(_) => "create table",
+        .RenameTable { .. } => "rename table",
+        .DropTable(_) => "drop table",
+        .AddField { .. } => "add field",
+        .RenameField { .. } => "rename field",
+        .DropField { .. } => "drop field",
+        .SetType { .. } => "set type",
+        .SetOptional { optional, .. } => if optional { "set optional" } else { "drop optional" },
+        .SetDefault { default, .. } => if default is .Some(_) { "set default" } else { "drop default" },
+        .SetOnDelete { rule, .. } => "set ${on_delete_text(rule)}",
+        .SetInverse { inverse, .. } => if inverse is .Some(_) { "set inverse" } else { "drop inverse" },
+        .AddUnique { .. } => "add unique",
+        .AddCheck { .. } => "add check",
+        .DropRule { rule, .. } => match rule {
+            .Named(_) => "drop constraint",
+            .Unique(_) => "drop unique",
+            .Check(_) => "drop check",
+        },
+        .SetEnds { ends, .. } => if ends is .Some(_) { "set ends" } else { "drop ends" },
+        .SetNamedBy { field, .. } => if field is .Some(_) { "set named by" } else { "drop named by" },
+        .CreateIndex { .. } => "create index",
+        .DropIndex(.Named(_)) => "drop index",
+        .DropIndex(.On { .. }) => "drop index on",
+        .CreateType { .. } => "create type",
+        .RenameType { .. } => "rename type",
+        .DropType(_) => "drop type",
+        .AddChoice { of, .. } => if of is .Named(_) { "add value" } else { "add value on a field" },
+        .RenameChoice { of, .. } => if of is .Named(_) { "rename value" } else { "rename value on a field" },
+        .DropChoice { of, .. } => if of is .Named(_) { "drop value" } else { "drop value on a field" },
+    }
+}
+
+/// Every kind [[change_kind]] gives. A new kind of change doesn't compile until it has one.
+priv const CHANGE_KINDS: [str; 38] = [
+    "create table", "rename table", "drop table", "add field", "rename field", "drop field", "set type", "set optional", "drop optional",
+    "set default", "drop default", "set on delete restrict", "set on delete cascade", "set on delete set null", "set inverse", "drop inverse",
+    "add unique", "add check", "drop constraint", "drop unique", "drop check", "set ends", "drop ends", "set named by", "drop named by",
+    "create index", "drop index", "drop index on", "create type", "rename type", "drop type", "add value", "add value on a field",
+    "rename value", "rename value on a field", "drop value", "drop value on a field", "a list of changes",
+]
+
+/// Counts everything that's in a schema about to be printed.
+priv fn Maker.count_parts(mut m: Maker, s: hemolith.schema.Schema) {
+    for e in s.enums() { if e.name.is_some() { m.count("a named type") } }
+    for t in s.tables() {
+        for i in 0..t.fields.len() {
+            let f = t.fields[i]
+            let what = match f.kind {
+                .Text => "text", .Bool => "boolean", .Bytes => "bytes", .Json => "json", .Int => "int", .Decimal(_) => "decimal",
+                .Float => "float", .Date => "date", .Time => "time", .Timestamp => "timestamp",
+                .Enum(number) => if s.enum_type(number) is .Some(e) && e.name.is_some() { "an enum by name" } else { "enum" },
+                .Reference(targets) => if targets.len() > 1 { "a reference to several" } else { "a reference" },
+            }
+            m.count(what)
+            if f.default is .Some(default) { m.count(if default is .Now { "default now()" } else { "$what default" }) }
+            if f.optional { m.count("optional") }
+            if f.inverse.is_some() { m.count("inverse") }
+            if f.on_delete != .Restrict { m.count(on_delete_text(if f.on_delete == .Cascade { .Cascade } else { .SetNull })) }
+        }
+        for i in 0..t.uniques.len() {
+            let what = if t.uniques[i].fields.len() == 1 { "unique on a field" } else { "unique on a line" }
+            m.count(if t.uniques[i].name.is_some() { "$what, named" } else { what })
+        }
+        for i in 0..t.checks.len() { m.count(if t.checks[i].name.is_some() { "check, named" } else { "check" }) }
+        if t.ends is .Some(ends) { m.count(if ends is .Between { .. } { "between" } else { "from" }) }
+        if t.named_by.is_some() { m.count("named by") }
+        for i in 0..t.indexes.len() {
+            m.count(if t.indexes[i].name.is_some() { "index, named" } else { "index" })
+            for each in t.indexes[i].fields { m.count(if each.descending { "desc" } else { "asc" }) }
+            if t.indexes[i].fields.len() > 1 { m.count("index on several") }
+        }
+    }
+}
+
+priv const PARTS: [str; 46] = [
+    "a named type", "text", "boolean", "bytes", "json", "int", "decimal", "float", "date", "time", "timestamp", "an enum by name", "enum",
+    "a reference", "a reference to several", "text default", "boolean default", "bytes default", "json default", "int default",
+    "decimal default", "float default", "date default", "time default", "timestamp default", "an enum by name default", "enum default",
+    "default now()", "optional", "inverse", "on delete cascade", "on delete set null", "unique on a field", "unique on a field, named",
+    "unique on a line", "unique on a line, named", "check", "check, named", "from", "between", "named by", "index", "index, named", "index on several", "asc", "desc",
+]
+
+/// Whether the list has a change that's wrong whatever the schema is, because it gives a field twice.
+/// The schema package doesn't mind if a later change drops the table. The parser refuses it by itself.
+priv fn is_undone_later(changes: Vec<hemolith.schema.Change>) -> bool {
+    for i in 0..changes.len() {
+        let twice = match changes[i] {
+            .AddUnique { unique, .. } => unique.fields.len() == 2 && unique.fields[0] == unique.fields[1],
+            .CreateIndex { index, .. } => index.fields.len() == 2 && index.fields[0].name == index.fields[1].name,
+            .SetEnds { ends: .Some(.From { start, end }), .. } => start == end,
+            .SetEnds { ends: .Some(.Between { a, b }), .. } => a == b,
+            _ => false,
+        }
+        // The last one can't be undone.
+        if twice && i + 1 < changes.len() { return true }
+    }
+    false
+}
+
+test "schema: every change can be written, and means the same" (seed: u64) {
+    let m = maker(seed)
+    for _ in 0..60 {
+        let s = hemolith.schema.Schema.new()
+        for _ in 0..80 {
+            let changes: Vec<hemolith.schema.Change> = []
+            for _ in 0..if m.chance(4) { m.pick(4) + 2 } else { 1 } { changes.push(m.change(s)) }
+            let texts: Vec<str> = []
+            for i in 0..changes.len() { texts.push(text_of(changes[i])) }
+            let text = std.text.join(texts, ";\n")
+            let direct = try hemolith.schema.apply(s, changes, 7)
+            let read = try read_changes(text)
+            match direct {
+                .Err(e) => {
+                    // The parser can refuse it too. If it doesn't, the same thing has to be wrong.
+                    if read is .Ok(again) {
+                        let .Err(also) = try hemolith.schema.apply(s, again, 7) else {
+                            let _ = dbg("Read as something that works:\n$text\n${e.message()}")
+                            assert false
+                            return
+                        }
+                        if also != e { let _ = dbg("$text\n${e.message()}\n${also.message()}") }
+                        assert also == e
+                    }
+                },
+                .Ok(applied) => {
+                    let again = match read {
+                        .Ok(found) => found.clone(),
+                        .Err(.Because(why)) => {
+                            if is_undone_later(changes) { continue }
+                            let _ = dbg("Refused:\n$text\n$why")
+                            assert false
+                            return
+                        },
+                    }
+                    let through_text = hemolith.schema.apply(s, again, 7) catch { e => {
+                        let _ = dbg("Changed on the way:\n$text\n${e.message()}")
+                        assert false
+                        return
+                    } }
+                    let same = hemolith.schema.save(through_text.schema)? == hemolith.schema.save(applied.schema)? && through_text.steps == applied.steps
+                    if !same { let _ = dbg("Not the same:\n$text\n${hemolith.schema.print(through_text.schema)?}") }
+                    assert same
+                    for i in 0..changes.len() { m.count(change_kind(changes[i])) }
+                    if changes.len() > 1 { m.count("a list of changes") }
+                    s = applied.schema.clone()
+                },
+            }
+        }
+    }
+    m.saw_all(CHANGE_KINDS.to_vec())
+}
+
+test "schema: everything it prints is read back" (seed: u64) {
+    let m = maker(seed + 100)
+    for _ in 0..80 {
+        let s = hemolith.schema.Schema.new()
+        for step in 0..60 {
+            if (try hemolith.schema.apply(s, [m.change(s)], 7)) is .Ok(applied) { s = applied.schema.clone() }
+            if step % 20 != 0 && step != 59 { continue }
+            m.count_parts(s)
+            let text = hemolith.schema.print(s)?
+            let request = parse_structure(text) catch { e => {
+                let _ = dbg("$text\n$e")
+                assert false
+                return
+            } }
+            // The two printers write the same thing, apart from a `;` at the very end.
+            let ours = if request.statements.is_empty() { "" } else { "${print(request)};\n" }
+            if ours != text { let _ = dbg("$text\n---\n$ours") }
+            assert ours == text
+            if s.tables().is_empty() && s.enums().is_empty() { continue }
+            assert (try hemolith.query.parse(text)) is .Ok(short) && short == request
+            // Loading it into an empty database gives the same structure.
+            let changes = changes_of(request) catch { Unusable.Because(why) => {
+                let _ = dbg("$text\n$why")
+                assert false
+                return
+            } }
+            let loaded = hemolith.schema.apply(hemolith.schema.Schema.new(), changes, 7)?
+            assert hemolith.schema.print(loaded.schema)? == text
+        }
+    }
+    m.saw_all(PARTS.to_vec())
+}
+
+test "schema: an empty database's structure is read back" {
+    let text = hemolith.schema.print(hemolith.schema.Schema.new())?
+    let request = parse_structure(text)?
+    assert request.statements.is_empty() && print(request) == text
+}
+
+/// Every keyword, every word any hint looks for, and a few that have no other meaning.
+priv fn all_words() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let words = hint_words()?
+    for (_, text) in WORDS { if !words.contains(text) { words.push(text.clone()) } }
+    for word in ["Status", "zzzz", "_", "x1", "txt"] { words.push(word.clone()) }
+    words
+}
+
+priv fn refusal(change: hemolith.schema.Change) -> str {
+    let old: hemolith.schema.Change = .CreateType { name: "old_type", choices: ["a"] }
+    match try hemolith.schema.apply(hemolith.schema.Schema.new(), [old, change.clone()], 0) {
+        .Ok(_) => "",
+        .Err(e) => e.code(),
+    }
+}
+
+test "schema: the same names are reserved, and names can be as long" {
+    provide { std.sys.SystemFs } {
+        assert MAX_NAME_BYTES == hemolith.schema.MAX_NAME_BYTES
+        let reserved: u64 = 0
+        for word in all_words()? {
+            for name in [word.clone(), word.ascii_upper_str()] {
+                let field = hemolith.schema.NewField { name: name.clone(), kind: .Int }
+                let theirs = refusal(.CreateTable(hemolith.schema.NewTable { name: name.clone(), fields: [field] }))
+                let ours = verdict("create table $name ($name int)")
+                if theirs == "" { assert ours == "ok" } else { assert theirs == "reserved_name" && ours == "reserved_word" }
+                if theirs != "" { reserved += 1 }
+            }
+        }
+        assert reserved == 19 * 2
+    }
+}
+
+/// Whether we read this as one of our own types in a field, with whatever it needs in brackets.
+priv fn is_own_type(name: str) -> bool {
+    for size in ["", "(2)", "('x')"] {
+        let request = hemolith.query.parse("create table T (a $name$size)") catch { Error { .. } => continue }
+        let .CreateTable(table) = request.statements[0] else { return false }
+        return table.fields[0].kind is .Value(kind) && !(kind is .Named(_))
+    }
+    false
+}
+
+test "schema: the same types are built in" {
+    provide { std.sys.SystemFs } {
+        let own: u64 = 0
+        for word in all_words()? {
+            for name in [word.clone(), word.ascii_upper_str()] {
+                let made = refusal(.CreateType { name: name.clone(), choices: ["a"] })
+                let renamed = refusal(.RenameType { name: "old_type", to: name.clone() })
+                let _ = if made != renamed || (made == "built_in_type") != is_own_type(name) { dbg("$name: $made, $renamed") } else { "" }
+                assert made == renamed
+                assert (made == "built_in_type") == is_own_type(name)
+                if is_own_type(name) { own += 1 }
+                // Anything that can be a type's name for us can be one for them.
+                if (try hemolith.query.parse("create type $name as enum ('a')")) is .Ok(_) { assert made == "" }
+            }
+        }
+        assert own == 11 * 2
+    }
+}
