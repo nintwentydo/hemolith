@@ -286,6 +286,7 @@ def one_shot_attacks(ann):
         ("health", b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", ok),
         ("health from a browser", b"GET /health HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: none\r\n\r\n", ok),
         ("health from a page", b"GET /health HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\n\r\n", "web_page"),
+        ("health with an Origin", b"GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n", "web_page"),
         ("health by another name", b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n", "unknown_host"),
         ("POST on health", b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", "wrong_method"),
         ("health with a body", b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999\r\n\r\n", ok),
@@ -572,6 +573,172 @@ def reader_leaves(server, ann):
             time.sleep(0.01)
 
 
+def gone_holds_nothing(server, ann):
+    """A client that has gone gives up its turn, however it went and whatever it sent before that.
+
+    That's for as much as the socket can hold. If a client sends more, Linux only passes on that it closed after the
+    server has read the rest, which it does when the request is over."""
+    ways = {
+        "closed": lambda s: s.close(),
+        "reset": reset,
+        "closed its side": lambda s: s.shutdown(socket.SHUT_WR),
+    }
+    for query, reads in ((b"wait 60000", False), (b"rows 60000 60000", True)):
+        for how, leave in ways.items():
+            for early in (0, 1, 70_000):
+                gone = [connect(server.port, small_window=reads) for _ in range(2)]
+                for s in gone:
+                    s.sendall(post(ann, b'{"database":"shop","query":"%s","time_limit_ms":60000}' % query) + b"X" * early)
+                wait_until_held(server, "running", 2)
+                if reads:
+                    # The answer fills what the connection can hold, so the server has to wait for this client to read.
+                    # After that it has nothing to send for a long time.
+                    time.sleep(0.2)
+                    for s in gone:
+                        got = 0
+                        s.settimeout(0.3)
+                        try:
+                            while piece := s.recv(65536):
+                                got += len(piece)
+                        except socket.timeout:
+                            pass
+                        expect(got > 5 * MB, f"only {got} bytes came")
+                for s in gone:
+                    leave(s)
+                started = time.monotonic()
+                while server.held()["running"]:
+                    # Far less than the 60 seconds they'd take, and enough for a busy machine.
+                    expect(took_since(started) < 15, f"'{query.decode()}' held its turn after its client {how} with {early} bytes waiting")
+                    time.sleep(0.02)
+                still_right(server)
+                for s in gone:
+                    if how == "closed its side":
+                        s.settimeout(5)
+                        rest, end = read_all(s)
+                        expect(b'"complete"' not in rest and end in ("closed", "reset"), f"after closing its side it got {rest[-200:]!r}, {end}")
+                    s.close()
+
+
+def in_chunks(body, size):
+    """A body in chunks of up to this many bytes."""
+    return b"".join(b"%x\r\n%s\r\n" % (len(body[i:i + size]), body[i:i + size]) for i in range(0, len(body), size)) + b"0\r\n\r\n"
+
+
+def biggest_body_in_chunks(server, ann):
+    """With the least room for bodies that the server accepts, a body of exactly the limit still gets in, however
+    it's cut up and whatever comes right after it."""
+    for limits in ((MB, MB // 2), (MB // 2, MB)):
+        settings = {"max_body_bytes": limits[0], "max_structure_body_bytes": limits[1]}
+        refused = subprocess.run([server.program, "serve", server.folder / "users", "port=0", "max_bodies_bytes=1", *(f"{k}={v}" for k, v in settings.items())],
+                                 capture_output=True, timeout=60, text=True)
+        least = re.search(r"max_bodies_bytes is 1\. It has to be from (\d+) ", refused.stdout + refused.stderr)
+        expect(least, f"it started with no room for bodies: {refused}")
+        with Server(server.program, max_bodies_bytes=int(least[1]), **settings) as small:
+            login = basic("ann", small.passwords["ann"]).encode()
+            for path, limit in ((b"/query", limits[0]), (b"/structure", limits[1])):
+                start, end = b'{"database":"shop","query":"who","parameters":{"a":"', b'"}}'
+                body = start + b"x" * (limit - len(start) - len(end)) + end
+                shapes = {
+                    "one chunk": in_chunks(body, limit), "chunks of 4 KB": in_chunks(body, 4096),
+                    "a last part in chunks of 1 byte": in_chunks(body[:-30_000], 65536)[:-5] + in_chunks(body[-30_000:], 1),
+                    "long lines between the last chunks": in_chunks(body[:-100], 65536)[:-5] + b"".join(b"1;" + b"y" * 4000 + b"\r\n%c\r\n" % b for b in body[-100:]) + b"0\r\n\r\n",
+                }
+                for shape, sent in shapes.items():
+                    s = connect(small.port)
+                    s.sendall(post(login, sent, b"Transfer-Encoding: chunked", b"Connection: close", line=b"POST " + path + b" HTTP/1.1", length=False) + b" " * 200_000)
+                    got = b""
+                    # What came after the request can make the server close with a reset, once it has answered.
+                    while b'"complete":true}' not in got and b'"error"' not in got and (piece := s.recv(65536)):
+                        got += piece
+                    s.close()
+                    expect(got.startswith(b"HTTP/1.1 200 ") and b'"complete":true}' in got, f"{path.decode()}, {shape}: got {got[:600]!r}")
+
+
+def says_when_it_closes(server, ann):
+    """An answer says that the connection closes after it, if that's what the client asked for, and only then."""
+    for text in ("who", "rows 200", "fail after 0"):
+        for asked in (True, False):
+            s = connect(server.port, 1)
+            s.sendall(post(ann, query(text), *([b"Connection: close"] if asked else [])))
+            got, end = read_all(s)
+            s.close()
+            ((_, headers, _),) = answers_in(got)
+            expect(headers.get("connection") == ("close" if asked else None) and end == ("closed" if asked else "silent"), f"{text}, asked to close: {asked}. Got {headers}, {end}")
+            expect(("transfer-encoding" in headers) == (text == "rows 200"), f"{text} has {headers}")
+
+
+class Waiting:
+    """A server that runs one request at a time, with one running and one waiting for its turn."""
+
+    def __init__(self, server, first, second, **settings):
+        self.server = Server(server.program, running=1, **{"turn_wait_ms": 20_000, **settings})
+        self.texts, self.got, self.took = (first, second), {}, {}
+
+    def ask(self, which):
+        text, more = self.texts[which]
+        c = self.server.client(timeout=40)
+        c.http.connect()
+        started = time.monotonic()
+        try:
+            c.ask(text, **more)
+            self.got[which] = "yes"
+        except Refused as e:
+            self.got[which] = (e.status, e.code, e.settled, e.maybe_done)
+        self.took[which] = took_since(started)
+        c.close()
+
+    def __enter__(self):
+        self.server.__enter__()
+        self.threads = [threading.Thread(target=self.ask, args=(i,)) for i in range(2)]
+        self.threads[0].start()
+        one = wait_until_held(self.server, "running")["bodies"]
+        self.threads[1].start()
+        # Its body has been read by now, so the only thing left to wait for is its turn.
+        wait_until_held(self.server, "bodies", one + 1)
+        return self
+
+    def __exit__(self, *_):
+        for t in self.threads:
+            t.join(40)
+        self.server.__exit__()
+
+
+def waiting_ends(server, ann):
+    """A request that's waiting for its turn never runs once the server is stopping, or its own time is up."""
+    # `late` never looks at anything, so only the server can keep it from running.
+    # Stopping: the one that runs still gets its time to finish.
+    with Waiting(server, ("wait 3000", {}), ("late 0 1", {})) as w:
+        w.server.process.send_signal(signal.SIGTERM)
+        w.threads[1].join(10)
+        expect(w.got.get(1) == (503, "stopping", False, False) and 0 not in w.got, f"after the first signal: {w.got}")
+        code, _ = w.server.stop()
+        w.threads[0].join(10)
+        expect(w.got[0] == (503, "stopping", False, False) and code == 0 and w.server.ran == 1, f"after the second signal: {w.got}, and {w.server.ran} ran")
+    with Waiting(server, ("wait 2000", {}), ("late 0 1", {})) as w:
+        code, _ = w.server.stop()
+        w.threads[0].join(10)
+        expect(w.got == {0: "yes", 1: (503, "stopping", False, False)} and code == 0 and w.server.ran == 1, f"after one signal: {w.got}, and {w.server.ran} ran")
+    # Two signals at nearly the same moment. The turn comes free just after, while the other one still waits for it.
+    for _ in range(3):
+        with Waiting(server, ("wait 20000", {}), ("late 0 1", {})) as w:
+            w.server.process.send_signal(signal.SIGTERM)
+            code, _ = w.server.stop(signal.SIGINT)
+            for t in w.threads:
+                t.join(10)
+            expect(w.got == {i: (503, "stopping", False, False) for i in range(2)} and code == 0 and w.server.ran == 1, f"after two signals: {w.got}, and {w.server.ran} ran")
+    # Out of its own time.
+    with Waiting(server, ("wait 2500", {}), ("late 0 1", {"time_limit_ms": 300})) as w:
+        w.threads[1].join(10)
+        expect(w.got.get(1) == (422, "out_of_time", False, False) and 0 not in w.got, f"out of time: {w.got} after {w.took} s")
+        w.threads[0].join(10)
+        # This one is the second to run.
+        expect(w.got[0] == "yes" and w.server.client().value("runs") == 2 and not w.server.held()["running"], f"after that: {w.got}")
+    # The server's limit on waiting is still the shorter one here.
+    with Waiting(server, ("wait 2500", {}), ("late 0 1", {}), turn_wait_ms=300) as w:
+        w.threads[1].join(10)
+        expect(w.got.get(1) == (503, "too_busy", False, False), f"waited too long: {w.got}")
+
+
 def wait_for_log(server, text, seconds=5):
     until = time.monotonic() + seconds
     while text not in server.log():
@@ -672,6 +839,11 @@ def too_many_bodies(server, ann):
     s.sendall(half)
     got, _ = read_all(s)
     expect(b" 503 " in got and b"too_many_bodies" in got, f"got {got!r}")
+    # A client that asks first hears about it before it's told to go on.
+    s = connect(server.port)
+    s.sendall(post(ann, b"", b"Content-Length: 900000", b"Expect: 100-continue", length=False))
+    got, _ = read_all(s)
+    expect([a[0] for a in answers_in(got)] == [503] and b"too_many_bodies" in got, f"after asking first, got {got!r}")
     for h in held:
         h.close()
     time.sleep(0.3)
@@ -1178,6 +1350,10 @@ SLOW_ATTACKS = [
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
+    ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
+    ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
+    ("waiting for a turn ends in time", waiting_ends, {}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),

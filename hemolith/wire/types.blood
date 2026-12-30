@@ -121,6 +121,8 @@ priv fn take_type(s: [u8], mut at: u64, depth: u64) -> Option<ColumnType> {
         // Two digits are enough for 28, so this can't run past a `u8`.
         while at < s.len() && at < first + 2 && s[at] >= '0' && s[at] <= '9' { at += 1 }
         let places = hemolith.value.read_int(s[first..at]) ?? 99i64
+        // Each type has one name, so there's no `decimal(02)`.
+        if at - first == 2 && s[first] == '0' { return .None }
         if places > 28 || !take_if(s, mut at, b")") { return .None }
         return .Some(.Decimal(.Some(places.to_u8())))
     }

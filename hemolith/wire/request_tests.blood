@@ -351,3 +351,30 @@ test "nothing sent to a reader can trap" (seed: u64) {
     // Some damage does no harm. If none got through, the damage would be too rough to test much.
     assert whole > 20
 }
+
+test "an end that could go on is cut short, and one that nothing could follow isn't UTF-8" {
+    let some = [0x00u8, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xf8, 0xff]
+    for a in some {
+        for b in some {
+            for c in some {
+                for n in 1u64..=3 {
+                    let end: Vec<u8> = [a, b, c]
+                    end.truncate(n)
+                    if std.bytes.is_valid_utf8(end) { continue }
+                    // Whether anything that could follow makes it right, tried one by one.
+                    let hope = false
+                    for x in [0x80u8, 0x90, 0xa0, 0xbf] {
+                        for more in 1u64..4 {
+                            let whole = end.clone()
+                            whole.push(x)
+                            for _ in 1..more { whole.push(0x80) }
+                            if std.bytes.is_valid_utf8(whole) { hope = true }
+                        }
+                    }
+                    let short = match try open_json(end) { .Ok(_) => { std.test.fail_msg("$a $b $c passed"); false }, .Err(e) => e.kind == .CutShort }
+                    if short != hope { std.test.fail_msg("$a $b $c, ${end.len()} bytes: cut short is $short, and hope is $hope") }
+                }
+            }
+        }
+    }
+}
