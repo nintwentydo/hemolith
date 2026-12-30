@@ -55,13 +55,15 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     let at: u64 = 0
     while at < reached.len() {
         need(mut c, .Delete, reached[at])
+        // Finding the links goes through every table.
+        take_effort(mut c, q.everything.tables().len(), name.span)?
         // The rules hold for hidden tables too, so this looks at everything.
         for link in q.everything.links_to(reached[at]) {
             let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
             might_name(mut c, link.table)
-            // It looks each table up in these. Going past a number takes much less than most of what's counted.
-            take_effort(mut c, 1 + (c.needs.len() + c.named.len() + reached.len() + cleared.len()) / 8, name.span)?
+            // It looks each table up in these. Going past a number takes less than most of what's counted.
+            take_effort(mut c, 1 + (c.needs.len() + c.named.len() + reached.len() + cleared.len()) / 4, name.span)?
             if hides(q, link.table) {
                 // This need can't be met, so it stops here. Any other refusal comes first, because this one
                 // says that there's a table.
