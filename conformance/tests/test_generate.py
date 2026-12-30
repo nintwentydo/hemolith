@@ -1,6 +1,7 @@
 """The generator and the SQL translator: that they notice mistakes, and don't make up any."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -169,13 +170,15 @@ class Translating(unittest.TestCase):
 class Making(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.cases = []
-        for seed in (1, 2, 3, 4, 5):
-            maker = Maker(seed)
-            for n in range(120):
-                if n % 8 == 0:
-                    tables, rows = maker.data()
-                cls.cases.append(Case(tables, rows, maker.request(), maker.params))
+        cls.cases = [c for seed in (1, 2, 3, 4, 5) for c in cls.make(seed)]
+
+    @staticmethod
+    def make(seed):
+        maker = Maker(seed)
+        for n in range(120):
+            if n % 8 == 0:
+                tables, rows = maker.data()
+            yield Case(tables, rows, maker.request(), maker.params)
 
     def test_a_seed_gives_the_same_cases(self):
         again = Maker(1)
@@ -307,17 +310,20 @@ class Making(unittest.TestCase):
         self.assertTrue(any(longer(s) for c in self.cases for s in c.request))
 
     def test_a_longer_run_with_the_same_word_as_its_key_turns_up(self):
-        """As in `a and b and count(*) > 1`, grouped by `a and b`. It's written with brackets and without."""
-        found = set()
-        for c in self.cases:
+        """As in `a and b and count(*) > 1`, grouped by `a and b`. It's written with brackets and without. Each of the four
+        comes about twice in 600 requests, so this makes up to 3,600 and stops once it has seen them all."""
+        found, wanted = set(), {("and", True), ("and", False), ("or", True), ("or", False)}
+        for c in itertools.chain(self.cases, *map(self.make, range(6, 31))):
             for written, read in zip(c.request, t.parse(c.text)):
                 for key in getattr(read, "group", ()):
                     for before, after in zip(written.columns, read.columns):
                         run = after.value
                         if isinstance(key, t.Logic) and isinstance(run, t.Logic) and key.word == run.word and len(key.parts) < len(run.parts):
                             if write(replace(run, parts=run.parts[:len(key.parts)])) == write(key):
-                                found.add((key.word, len(before.value.parts) < len(run.parts)))
-        self.assertEqual(found, {("and", True), ("and", False), ("or", True), ("or", False)})
+                                found.add((key.word, write(generate.joined(before.value.parts[0])) == write(key)))
+            if found == wanted:
+                break
+        self.assertEqual(found, wanted)
 
     def test_a_longer_sum_that_starts_with_a_key_turns_up(self):
         def longer(s):
