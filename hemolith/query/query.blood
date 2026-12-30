@@ -75,6 +75,7 @@ pub fn parse(source: [u8]) -> Request fails { Error } { read_request(source, ANY
 pub fn parse_structure(source: [u8]) -> Request fails { Error } { read_request(source, WHOLE_STRUCTURE)? }
 
 /// How much a text can hold, and what.
+@derive(Copy)
 priv struct Limits {
     bytes: u64,
     tokens: u64,

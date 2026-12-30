@@ -61,8 +61,9 @@ priv fn only_this_extra(p: Parser) -> bool {
         if token.kind == .Open && depth > 0 { depth -= 1 }
         if depth == 0 && (token.kind == .Comma || token.word is .Select | .From | .Where | .Having) { is_clause = false }
         if !is_clause { continue }
-        // `-(1)` isn't the same as `-1`, and `count a)` could be `count(a)`.
-        let is_negative = token.kind == .Minus && i > 0 && (!ends_value(p.tokens[i - 1]) || p.tokens[i - 1].word == .Default)
+        // `-(1)` isn't the same as `-1`, and `count a)` could be `count(a)`. A keyword before a minus could
+        // be a field's name, as in `default - 1`, but it's more likely not to be.
+        let is_negative = token.kind == .Minus && i > 0 && (!ends_value(p.tokens[i - 1]) || p.tokens[i - 1].word != .Name)
         let is_call = token.word is .Count | .Sum | .Min | .Max | .Avg | .List | .Exists | .One | .Now
         if is_negative || (is_call && p.tokens[i + 1].kind != .Open) { return false }
         // The `not` in `is not null` is part of the `is`, and the `*` in `count(*)` is all there is.

@@ -505,7 +505,7 @@ test "compare: a mistyped request is only corrected to what it was" {
                 let broken = "${text[..start]}$typed${text[end..]}"
                 let .Err(e) = try hemolith.query.parse(broken) else { continue }
                 // Nothing shows that a name was left out either, as in `select a, from T`.
-                if typed.is_empty() && e.code == .TrailingComma { continue }
+                if typed.is_empty() && (e.code == .TrailingComma || runs_together(tokens, i)) { continue }
                 let .Some(fixed) = mended_text(broken, e) else {
                     left += 1
                     continue
@@ -523,6 +523,13 @@ test "compare: a mistyped request is only corrected to what it was" {
         assert wrong.is_empty()
         assert mended > 2000
     }
+}
+
+/// Whether the tokens on each side of this one mean something else without it. `exists and (a)` turns
+/// into a call, and `a or - b` into a subtraction.
+priv fn runs_together(tokens: Vec<Token>, i: u64) -> bool {
+    let next = tokens[i + 1].kind
+    next == .Minus || (next == .Open && i > 0 && tokens[i - 1].kind == .Word)
 }
 
 /// The requests in the case files that Hemolith reads. Mending these takes a while, so from a bigger set

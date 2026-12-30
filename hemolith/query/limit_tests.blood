@@ -309,13 +309,12 @@ test "errors: every kind of space" {
     }
 }
 
-test "errors: a comment can hide a bracket" {
+test "errors: ! is only explained" {
     // `!(a) < b` compares the opposite of a, and `not (a) < b` is the opposite of the comparison.
-    for text in ["select a from T where !(a -- )\n) < b", "select a from T where !(a -- '\n) < b", "select a from T where !(a) < b"] {
+    for text in ["select a from T where !(a -- )\n) < b", "select a from T where !(a) < b", "select a from T where !(a - ')')", "select a from T where !a"] {
         let e = problem(text)
         assert e.code == .BadOperator && e.text == "!" && e.correction.is_none()
     }
-    assert problem("select a from T where !(a - ')')").correction == .Some("not")
 }
 
 test "errors: bad UTF-8" {

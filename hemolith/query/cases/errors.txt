@@ -863,5 +863,6 @@ extra_bracket	select a from T where count - 1‹)›
 not_supported	create table T (a timestamp default now() ‹not null›)	
 not_supported	create table T (a int default b ‹null›)	
 extra_bracket	alter table T alter column a set default - 10‹)›	
+extra_bracket	select a from T order by - 1‹)›	
 extra_bracket	select a from T where a and b or list(c, d from U)‹)›	
 expected	select a from T order by a ‹dasc›	
