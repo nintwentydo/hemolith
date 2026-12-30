@@ -1,7 +1,7 @@
 # Performance baselines
 
-Hemolith can't be measured yet. This folder measures three databases people already use, on one machine, so that Hemolith's speed targets come from
-real numbers. When Hemolith can answer the same questions, it gets measured the same way and the results get published, losses included.
+This folder measures three databases people already use, on one machine, so that Hemolith's speed targets come from real numbers. Hemolith is
+measured the same way. It isn't finished, so no results of its own are published here yet. When they are, that'll include where it loses.
 
 - [WORKLOADS.md](WORKLOADS.md) says what each workload asks, and what the right answer is.
 - [results](results/) has the numbers.
@@ -48,6 +48,7 @@ bench/driver/build.sh CACHE_FOLDER OUTPUT_FOLDER test ./...
 | --- | --- |
 | PostgreSQL 18 | Its own container. The client connects over TCP on the same machine |
 | Neo4j Community 2026.11 | The same. Community doesn't include Enterprise's faster query runtimes, so this isn't Neo4j at its fastest |
+| Hemolith | The same. Each request goes over HTTP, as JSON, with a password |
 | SQLite 3.55 | Inside the client, in one container. **It skips the network completely**, so its short reads aren't a like-for-like comparison |
 | HTTP and JSON only | Not a database. A small server that answers from memory. It shows the most HTTP and JSON would let Hemolith do |
 | Harness only | Not a database. The client answers itself. It shows the most the client can do |
@@ -73,14 +74,17 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   processor time. It gets up to 4 minutes in all, and `delete_order` stops once a quarter of the orders are gone. If requests were still getting cheaper
   at the end, the result says so.
 - **Never more than three settling at once,** each on its own cores.
-- **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter will make one from each number.
+- **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter makes one from each number.
 
 ### Differences you should know about
 
-- **Isolation:** Postgres and Neo4j run at their default, read committed. SQLite only ever runs one write at a time, which is stricter. Hemolith will
-  act as if writes ran one at a time too, so it'll be doing more than the first two do here.
+- **Isolation:** Postgres and Neo4j run at their default, read committed. SQLite only ever runs one write at a time, which is stricter. Hemolith
+  acts as if writes ran one at a time too, so it does more than the first two do here.
 - **Checksums:** Postgres checks every page it reads, which is its default. SQLite doesn't.
 - **SQLite's link questions** use many small queries from the client. That's normal for a database inside the app, and would be slow over a network.
+- **Hemolith's `friend_feed`** is one request for the newest posts of each friend, and the client picks the newest of them all. Asked for those
+  directly, Hemolith reads every post there is, and takes seconds. `--opt feed=plain` times it that way.
+- **Hemolith can't do `filtered_route` yet.** A search for the shortest route can't leave out some of the links, so the results say it wasn't asked.
 - **SQLite's writers** queue on a lock in the client, in order. Without it they'd sleep and try again.
 
 ### What we tried
@@ -148,5 +152,5 @@ in the other two sizes to test anything, so `all` checks tiny first, and the ora
 Write one file in [driver](driver/). It describes the container, and implements the `DB` and `Client` interfaces in
 [adapter.go](driver/adapter.go). Nothing else changes. [httpstub.go](driver/httpstub.go) is the smallest example with a server.
 
-[hemolith.go](driver/hemolith.go) is a placeholder for Hemolith, and its comment says what to fill in. Every method returns "not built yet", and it
-isn't registered, so `all` leaves it out.
+[hemolith.go](driver/hemolith.go) is the one for Hemolith. The `build` step builds the server too, or takes one that's built already with `--program`.
+Use `--db hemolith` to measure it alone.
