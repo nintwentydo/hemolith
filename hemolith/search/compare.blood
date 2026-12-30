@@ -19,6 +19,10 @@ namespace hemolith.search
 
 priv const LANES: u64 = 16
 
+// Each loop below slices off exactly 16 numbers before loading them. That way the compiler knows
+// every load is in range, and leaves no checks inside the loop. The functions aren't inlined, so
+// that stays true wherever they're called from.
+
 /// Lanes 0 to 3, 4 to 7, 8 to 11 and 12 to 15.
 priv struct Lanes { a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4> }
 
@@ -99,12 +103,13 @@ priv fn padded<T: Copy>(xs: [T], zero: T) -> [T; 16] {
     out
 }
 
+@inline(never)
 priv fn sum_products(xs: [f64], ys: [f32]) -> f64 {
     let sum = Lanes.zero()
     let x = xs
     let y = ys
     while x.len() >= LANES && y.len() >= LANES {
-        sum = sum.add(Lanes.load(x).mul(Lanes.widen(y)))
+        sum = sum.add(Lanes.load(x[0..LANES]).mul(Lanes.widen(y[0..LANES])))
         x = x[LANES..]
         y = y[LANES..]
     }
@@ -115,14 +120,15 @@ priv fn sum_products(xs: [f64], ys: [f32]) -> f64 {
 }
 
 /// The sum of `x * y`, and the sum of `y * y`.
+@inline(never)
 priv fn sum_products_and_squares(xs: [f64], ys: [f32]) -> (f64, f64) {
     let products = Lanes.zero()
     let squares = Lanes.zero()
     let x = xs
     let y = ys
     while x.len() >= LANES && y.len() >= LANES {
-        let wide = Lanes.widen(y)
-        products = products.add(Lanes.load(x).mul(wide))
+        let wide = Lanes.widen(y[0..LANES])
+        products = products.add(Lanes.load(x[0..LANES]).mul(wide))
         squares = squares.add(wide.mul(wide))
         x = x[LANES..]
         y = y[LANES..]
@@ -135,12 +141,13 @@ priv fn sum_products_and_squares(xs: [f64], ys: [f32]) -> (f64, f64) {
     (products.fold(), squares.fold())
 }
 
+@inline(never)
 priv fn sum_squared_gaps(xs: [f64], ys: [f32]) -> f64 {
     let sum = Lanes.zero()
     let x = xs
     let y = ys
     while x.len() >= LANES && y.len() >= LANES {
-        let gap = Lanes.load(x).sub(Lanes.widen(y))
+        let gap = Lanes.load(x[0..LANES]).sub(Lanes.widen(y[0..LANES]))
         sum = sum.add(gap.mul(gap))
         x = x[LANES..]
         y = y[LANES..]

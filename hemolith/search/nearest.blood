@@ -127,7 +127,7 @@ pub fn scan<F: Filter>(q: Query, vectors: [f32], rows: [u64], limit: u64, filter
 /// The same answer as [[scan]], or the same error, using every core the caller's `Tasks` offers.
 pub fn scan_parallel<F: Filter + std.Shareable>(q: Query, vectors: [f32], rows: [u64], limit: u64, filter: F) -> Vec<Hit> needs { std.tasks.Tasks } fails { Error } {
     let chunk = std.num.max(CHUNK_NUMBERS / q.wide.len(), 1)
-    scan_chunks(q, vectors, rows, limit, chunk, std.tasks.Tasks.width(), filter)?
+    scan_chunks(q, vectors, rows, limit, chunk, std.num.max(std.tasks.Tasks.width(), 1), filter)?
 }
 
 /// About 1 MB of vectors for each piece of work. That takes far longer to read than to hand out.
