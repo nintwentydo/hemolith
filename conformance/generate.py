@@ -716,9 +716,12 @@ class Maker:
         """An expression to group by, then others that hold it."""
         while True:
             if self.chance(0.3):
-                key = self.condition(place, 1)
-                word, total = self.pick(["and", "or"]), t.Call(0, 0, "count", "", (t.Star(0, 0),), None)
-                more = [t.Not(0, 0, key), t.Logic(0, 0, word, (key, t.Compare(0, 0, ">", total, lit("number", "1"))))]
+                key, word = self.condition(place, 1), self.pick(["and", "or"])
+                if self.chance(0.6):        # `a and b` can also start a longer run, such as `a and b and count(*) > 1`.
+                    key = t.Logic(0, 0, word, (key, self.condition(place, 0)))
+                many = t.Compare(0, 0, ">", t.Call(0, 0, "count", "", (t.Star(0, 0),), None), lit("number", "1"))
+                run = key.parts if isinstance(key, t.Logic) and key.word == word and self.chance(0.5) else (key,)    # or in brackets
+                more = [t.Not(0, 0, key), t.Logic(0, 0, word, (*run, many))]
             else:
                 key = self.number(place, 2)
                 more = [t.Arithmetic(0, 0, key, ((self.pick("+-*"), lit("number", self.pick("123"))),))]
@@ -1206,17 +1209,20 @@ def as_question(case, why, seed):
 
 
 def joined(tree):
-    """A tree without the brackets that change nothing, which is how it's read back."""
+    """A tree without the brackets that change nothing, which is how it's read back. It doesn't use the parser's functions for
+    that, so a mistake in them shows."""
     if isinstance(tree, tuple):
         return tuple(map(joined, tree))
     if not dataclasses.is_dataclass(tree):
         return tree
     tree = replace(tree, **{f.name: joined(getattr(tree, f.name)) for f in dataclasses.fields(tree)})
     if isinstance(tree, t.Logic):
-        return replace(tree, parts=t.one_run(tree.word, tree.parts))
-    if isinstance(tree, t.Arithmetic):
-        first, rest = t.one_sum(tree.first, tree.rest)
-        return replace(tree, first=first, rest=rest)
+        parts = []
+        for part in tree.parts:
+            parts += part.parts if isinstance(part, t.Logic) and part.word == tree.word else [part]
+        return replace(tree, parts=tuple(parts))
+    if isinstance(tree, t.Arithmetic) and isinstance(tree.first, t.Arithmetic) and binding(tree) == binding(tree.first):
+        return replace(tree, first=tree.first.first, rest=tree.first.rest + tree.rest)
     return tree
 
 

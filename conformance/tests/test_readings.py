@@ -562,8 +562,8 @@ class Readings(Case):
     # Headings
 
     def test_heading_text(self):
-        reply = self.ask("select number, customer.name, qty +  1, sum(1 from tags), one(Post).title from Item limit 1")
-        self.assertEqual([h for h, _ in reply["columns"]], ["number", "name", "qty +  1", "sum(1 from tags)", "title"])
+        reply = self.ask("select number, customer.name, qty +  1, sum(1 from tags), one(Post).title, (number), (customer.name) from Item limit 1")
+        self.assertEqual([h for h, _ in reply["columns"]], ["number", "name", "qty +  1", "sum(1 from tags)", "title", "(number)", "(customer.name)"])
 
     def test_every_reading_has_a_test(self):
         tested = {name[5:].replace("_", "-") for name in dir(self) if name.startswith("test_")} - {"every-reading-has-a-test"}

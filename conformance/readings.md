@@ -132,7 +132,7 @@ Someone building an app would run into these before the rest. The tables further
 
 | Name | What the reference does |
 | --- | --- |
-| `heading-text` | Without `as`, a column that's only a field, or only a dotted name such as `origin.name`, uses its last name. Anything else uses its text exactly as written, however long it is. |
+| `heading-text` | Without `as`, a column that's only a field, or only a dotted name such as `origin.name`, uses its last name. So does a dotted name after a function: `one(T).n` becomes `n`. Anything else uses its text exactly as written, however long it is. Brackets are part of the text, so `(n)` stays `(n)`. |
 
 ## Left out
 

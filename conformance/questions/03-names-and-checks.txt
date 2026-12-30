@@ -170,6 +170,15 @@ select s.number, 1 + s.number from Shipment as s where number = 1
 {"number": "int", "1 + s.number": "int"}
 [1, 2]
 
+=== Brackets stay in a heading, and one(…).name is called name
+why: `(number)` has brackets, so it isn't only a field and keeps its text. `one(…).name` is a row and then a name, just as `origin.name` is, so it's called name. Shipment 1 goes from A.
+reading: heading-text
+--- ask
+select (number), one(Warehouse where name = 'E').name, (origin.name) from Shipment where number = 1
+--- answer
+{"(number)": "int", "name": "text", "(origin.name)": "text"}
+[1, "E", "A"]
+
 === A heading from an expression can be any length
 why: A name can have 63 letters. This text is 86 long, but nobody typed it as a name. Shipment 1 gives 1 + 20.
 reading: heading-text

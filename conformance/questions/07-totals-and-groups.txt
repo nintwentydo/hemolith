@@ -226,6 +226,97 @@ select yes and too or count(*) > 0 as a, count(*) as n from Vote group by yes an
 [true, 1]
 [true, 2]
 
+=== What follows the group's condition has to be the same for the whole group
+why: Rows y and z are in one group, because yes and too are both true. late is true for y and false for z, so the longer condition has no one value there. With late as a key of its own there are three groups: x has false and true, which gives false, y has true and true, and z has true and false.
+reading: group-expression
+--- schema
+create table Vote (yes boolean, too boolean, late boolean)
+--- rows
+table Vote yes too late
+x [true, false, true]
+y [true, true, true]
+z [true, true, false]
+--- ask
+select yes and too and late as a from Vote group by yes and too
+--- refuse not_fixed
+--- ask
+select not yes or not too or late as a from Vote group by not yes or not too
+--- refuse not_fixed
+--- ask
+select yes and too and late as a, count(*) as n from Vote group by yes and too, late order by a
+--- answer
+{"a": "boolean", "n": "int"}
+[false, 1]
+[false, 1]
+[true, 1]
+--- sql
+select k and late, n from (select yes and too as k, late, count(*) as n from vote group by 1, late) g order by 1
+
+=== The group's condition can have three parts, with more than one after it
+why: All three are true only for y, so that group has 1 row and the other has 2. At least one is false for x and z, so that group has 2 and y is alone again. 1 > 1 is false and 2 > 1 is true, and both groups have fewer than 9.
+reading: group-expression, extra-brackets
+--- schema
+create table Vote (yes boolean, too boolean, late boolean)
+--- rows
+table Vote yes too late
+x [true, false, true]
+y [true, true, true]
+z [true, true, false]
+--- ask
+select yes and too and late and count(*) > 0 as a, yes and (too and late) and count(*) > 0 and count(*) < 9 as b, count(*) as n from Vote group by yes and too and late order by n
+--- answer
+{"a": "boolean", "b": "boolean", "n": "int"}
+[true, true, 1]
+[false, false, 2]
+--- sql
+select k and n > 0, k and n > 0 and n < 9, n from (select yes and too and late as k, count(*) as n from vote group by 1) g order by n
+--- ask
+select not yes or not too or not late or count(*) > 1 as a, not yes or not too or not late or count(*) > 9 or count(*) > 1 as b, count(*) as n from Vote group by not yes or not too or not late order by n
+--- answer
+{"a": "boolean", "b": "boolean", "n": "int"}
+[false, false, 1]
+[true, true, 2]
+--- sql
+select k or n > 1, k or n > 9 or n > 1, n from (select not yes or not too or not late as k, count(*) as n from vote group by 1) g order by n
+
+=== What an inner row is called doesn't make another group
+why: Shipment 3 costs 700 and has inspection 12, so it's alone in its group and the other six are together. Five shipments cost over 600 or have an inspection above 10: numbers 3 to 6, and 1 with inspection 11. That leaves 2 and 7. 1 < 2 is true, and 2 > 2 is false. An inspection above 10 isn't the same condition as one above 11.
+reading: group-expression
+--- ask
+select cost > 600 and exists(inspections as j where j.number > 11) as a, cost > 600 and exists(inspections as j where j.number > 11) and count(*) < 2 as b, count(*) as n from Shipment group by cost > 600 and exists(inspections as i where i.number > 11) order by n
+--- answer
+{"a": "boolean", "b": "boolean", "n": "int"}
+[true, true, 1]
+[false, false, 6]
+--- sql
+select k, k and n < 2, n from (select cost > 600 and exists (select 1 from inspection i where i.shipment = shipment.id and i.number > 11) as k, count(*) as n from shipment group by 1) g order by n
+--- ask
+select cost > 600 or exists(inspections where number > 10) or count(*) > 2 as a, count(*) as n from Shipment group by cost > 600 or exists(inspections as i where i.number > 10) order by n
+--- answer
+{"a": "boolean", "n": "int"}
+[false, 2]
+[true, 5]
+--- sql
+select k or n > 2, n from (select cost > 600 or exists (select 1 from inspection i where i.shipment = shipment.id and i.number > 10) as k, count(*) as n from shipment group by 1) g order by n
+--- ask
+select cost > 600 and exists(inspections as i where i.number > 10) as a from Shipment group by cost > 600 and exists(inspections as i where i.number > 11)
+--- refuse not_fixed
+
+=== What follows the group's sum has to be the same for the whole group
+why: Shipments 1 and 2 both cost 500, so they're in one group, and their numbers differ. For the second request each number is a group of its own: 1 + 1 + 2 + 1 = 5 and 2 + 1 + 2 + 1 = 6.
+reading: group-expression
+--- ask
+select cost + 1 + number as x from Shipment group by cost + 1
+--- refuse not_fixed
+--- ask
+select number + 1 + 2 + count(*) as x from Shipment where number < 3 group by number + 1 order by x
+--- answer
+{"x": "int"}
+[5]
+[6]
+--- sql
+select k + 2 + n from (select number + 1 as k, count(*) as n from shipment where number < 3 group by 1) g order by 1
+
 === A longer sum can start with the group's expression
 why: Sums work from the left, so cost + cost + 1 is the key plus 1. Two shipments cost 500. In 1 + cost + cost, the key isn't there.
 reading: group-expression

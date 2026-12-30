@@ -261,11 +261,47 @@ class Making(unittest.TestCase):
         self.assertGreater(sum(c.text != p.text for c, p in zip(self.cases, plain)), 5)
         self.assertEqual([p.text for p in plain], [p.text for p in (replace(c, request=tuple(t.parse(c.text))) for c in self.cases)])
 
+    def test_a_mistake_in_how_the_parser_drops_brackets_is_noticed(self):
+        """Every tree here is made by hand, so the parser can't have changed it first."""
+        a, b, c = map(generate.name, "abc")
+
+        def logic(word, *parts):
+            return t.Logic(0, 0, word, parts)
+
+        def add(first, *rest):
+            return t.Arithmetic(0, 0, first, rest)
+        keep, flat = lambda word, parts: tuple(parts), lambda word, parts: tuple(q for p in parts for q in getattr(p, "parts", (p,)))
+        keep_sum = lambda first, rest: (first, rest)
+        for helper, wrong, tree in [
+            ("one_run", keep, logic("and", logic("and", a, b), c)), ("one_run", keep, logic("or", a, logic("or", b, c))),
+            ("one_run", flat, logic("and", logic("or", a, b), c)), ("one_run", lambda word, parts: tuple(parts)[:2], logic("and", a, b, c)),
+            ("one_sum", keep_sum, add(add(a, ("-", b)), ("-", c))), ("one_sum", keep_sum, add(add(a, ("*", b)), ("/", c))),
+            ("one_sum", lambda first, rest: (first, rest[:1]), add(a, ("-", b), ("-", c))),
+        ]:
+            made = Case((), {}, (t.Select(0, 0, False, (t.Column(tree, "x", 0),), t.Source(0, 0, "table", "T", 0), None, 0, None, (), None, (), None, None),), {})
+            with self.subTest(made.text):
+                read_back(made)
+                with mock.patch.object(t, helper, wrong), self.assertRaisesRegex(Different, "read as something else"):
+                    read_back(made)
+
     def test_a_longer_condition_that_starts_with_a_key_turns_up(self):
         def longer(s):
             keys = [write(k) for k in getattr(s, "group", ()) if not isinstance(k, (t.Name, t.Dot))]
             return any(isinstance(c.value, t.Logic) and write(c.value.parts[0]) in keys for c in s.columns) if keys else False
         self.assertTrue(any(longer(s) for c in self.cases for s in c.request))
+
+    def test_a_longer_run_with_the_same_word_as_its_key_turns_up(self):
+        """As in `a and b and count(*) > 1`, grouped by `a and b`. It's written with brackets and without."""
+        found = set()
+        for c in self.cases:
+            for written, read in zip(c.request, t.parse(c.text)):
+                for key in getattr(read, "group", ()):
+                    for before, after in zip(written.columns, read.columns):
+                        run = after.value
+                        if isinstance(key, t.Logic) and isinstance(run, t.Logic) and key.word == run.word and len(key.parts) < len(run.parts):
+                            if write(replace(run, parts=run.parts[:len(key.parts)])) == write(key):
+                                found.add((key.word, len(before.value.parts) < len(run.parts)))
+        self.assertEqual(found, {("and", True), ("and", False), ("or", True), ("or", False)})
 
     def test_a_longer_sum_that_starts_with_a_key_turns_up(self):
         def longer(s):
