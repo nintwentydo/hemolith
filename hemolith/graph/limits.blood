@@ -23,7 +23,7 @@ priv struct Meter {
 }
 
 @inline(always)
-priv fn spend(mut m: Meter, units: u64) fails { Error } {
+priv fn spend(mut m: Meter, units: u64) fails { Stop } {
     if units > m.work_left {
         m.work_left = 0
         fail .WorkLimit
@@ -33,14 +33,14 @@ priv fn spend(mut m: Meter, units: u64) fails { Error } {
 
 /// Makes room for `extra` more items, so pushing them won't allocate.
 @inline(always)
-priv fn make_room<T>(mut m: Meter, mut items: Vec<T>, extra: u64) fails { Error } {
+priv fn make_room<T>(mut m: Meter, mut items: Vec<T>, extra: u64) fails { Stop } {
     if extra > items.cap() || items.len() > items.cap() - extra { grow_list(mut m, mut items, extra)? }
 }
 
 /// Doubles a list, or more if it needs it. The old and new copies exist together for a moment,
 /// so both have to fit in the limit.
 @cold
-priv fn grow_list<T>(mut m: Meter, mut items: Vec<T>, extra: u64) fails { Error } {
+priv fn grow_list<T>(mut m: Meter, mut items: Vec<T>, extra: u64) fails { Stop } {
     let size = std.mem.size_of<T>()
     let old = items.cap()
     let want = FEWEST_ITEMS

@@ -1,7 +1,7 @@
 /// Finds the smallest distance between two different rows by searching from both.
 namespace hemolith.graph
 
-priv fn search_pair<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Error } {
+priv fn search_pair<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
     start_search(mut b.near, plan.anchor, plan.way, false, mut kit.meter)?
     start_search(mut b.far, plan.other, reversed(plan.way), false, mut kit.meter)?
     b.near.is_paired = true
@@ -33,7 +33,7 @@ priv fn search_pair<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan
 
 /// The best total so far, after one side found smaller distances. `met` is how many nodes it had
 /// before.
-priv fn best_meeting<D: Distance + Copy>(moved: Search<D>, still: Search<D>, met: u64, best: Option<D>, mut meter: Meter) -> Option<D> fails { Error } {
+priv fn best_meeting<D: Distance + Copy>(moved: Search<D>, still: Search<D>, met: u64, best: Option<D>, mut meter: Meter) -> Option<D> fails { Stop } {
     let least = best.clone()
     let count = if Distance.by_steps<D>() { moved.distances.len() - met } else { moved.improved.len() }
     for i in 0..count {
@@ -52,7 +52,7 @@ priv fn best_meeting<D: Distance + Copy>(moved: Search<D>, still: Search<D>, met
 /// Distances never fall along a best route, so the rows the near side has followed come first.
 /// Every route crosses over once, to a row the near side has met but not followed. From there on,
 /// the far side has followed every row.
-priv fn join_sides<D: Distance + Copy>(mut b: Best<D>, plan: Plan, total: D, mut meter: Meter) -> u32 fails { Error } {
+priv fn join_sides<D: Distance + Copy>(mut b: Best<D>, plan: Plan, total: D, mut meter: Meter) -> u32 fails { Stop } {
     let edge: Option<D> = nearest(mut b.near)
     let place = find_place(b.near.table, plan.other, mut meter)?
     if place != NO_PLACE {
@@ -77,7 +77,7 @@ priv fn join_sides<D: Distance + Copy>(mut b: Best<D>, plan: Plan, total: D, mut
 }
 
 /// Notes a row where a best route crosses from the near side to the far side.
-priv fn add_meeting<D: Distance + Copy>(mut b: Best<D>, node: u32, total: D, mut meter: Meter) fails { Error } {
+priv fn add_meeting<D: Distance + Copy>(mut b: Best<D>, node: u32, total: D, mut meter: Meter) fails { Stop } {
     spend(mut meter, 1)?
     let place = find_place(b.far.table, b.near.nodes.rows[node.to_u64()], mut meter)?
     if place == NO_PLACE { return }

@@ -31,7 +31,7 @@ priv fn new_exact(steps: u64) -> Exact {
 }
 
 /// Goes back to one layer that holds only `row`, or to none.
-priv fn restart_layers(mut l: Layers, row: Option<u64>, mut meter: Meter) fails { Error } {
+priv fn restart_layers(mut l: Layers, row: Option<u64>, mut meter: Meter) fails { Stop } {
     clear_table(mut l.table)
     clear_nodes(mut l.nodes)
     l.from = 0
@@ -40,7 +40,7 @@ priv fn restart_layers(mut l: Layers, row: Option<u64>, mut meter: Meter) fails 
 
 /// The node for `row` in the last layer, adding it if it's new.
 @inline
-priv fn add_to_layer(mut l: Layers, row: u64, mut meter: Meter) -> u32 fails { Error } {
+priv fn add_to_layer(mut l: Layers, row: u64, mut meter: Meter) -> u32 fails { Stop } {
     let count = l.nodes.rows.len()
     let node = find_or_add(mut l.table, row, l.nodes.rows, l.from, mut meter)?
     if node.to_u64() == count { let _ = add_node(mut l.nodes, row, mut meter)? }
@@ -48,7 +48,7 @@ priv fn add_to_layer(mut l: Layers, row: u64, mut meter: Meter) -> u32 fails { E
 }
 
 /// Adds a layer of every row one step past the last layer.
-priv fn grow_layer(mut l: Layers, mut kit: Kit, way: Way) needs { Links } fails { Error } {
+priv fn grow_layer(mut l: Layers, mut kit: Kit, way: Way) needs { Links } fails { Stop } {
     let (from, end) = (l.from, l.nodes.rows.len())
     clear_table(mut l.table)
     l.from = end
@@ -71,7 +71,7 @@ priv fn grow_layer(mut l: Layers, mut kit: Kit, way: Way) needs { Links } fails 
     }
 }
 
-priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Links } fails { Error } {
+priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Links } fails { Stop } {
     e.unwind.frames.clear()
     if e.steps > FEW_STEPS && !has_enough_links(mut e.near, mut kit, plan, e.steps)? { return }
     restart_layers(mut e.near, .Some(plan.anchor), mut kit.meter)?
@@ -97,7 +97,7 @@ priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Li
 }
 
 /// Joins the last layers of both sides, and gets ready to list the routes from the anchor.
-priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: bool) fails { Error } {
+priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: bool) fails { Stop } {
     clear_places(mut e.places, e.near.nodes.rows.len(), mut kit.meter)?
     e.queue.clear()
     for node in e.near.from..e.near.nodes.rows.len() {
@@ -122,7 +122,7 @@ priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: b
 }
 
 /// Finds the next route. Returns false when there are no more from this anchor.
-priv fn next_exact(mut e: Exact, mut kit: Kit, plan: Plan) -> bool fails { Error } {
+priv fn next_exact(mut e: Exact, mut kit: Kit, plan: Plan) -> bool fails { Stop } {
     if !next_route(mut e.unwind, mut e.far.nodes, mut kit)? { return false }
     kit.found = Found { near: plan.anchor, far: last_row(kit.route), hops: e.steps, cost: .None, has_route: true }
     true
@@ -133,7 +133,7 @@ priv const FEW_STEPS: u64 = 16
 
 /// Whether the anchor can reach at least `steps` different links. A route can't use a link twice,
 /// so without that many there's no answer, however many ways round there are.
-priv fn has_enough_links(mut l: Layers, mut kit: Kit, plan: Plan, steps: u64) -> bool needs { Links } fails { Error } {
+priv fn has_enough_links(mut l: Layers, mut kit: Kit, plan: Plan, steps: u64) -> bool needs { Links } fails { Stop } {
     restart_layers(mut l, .Some(plan.anchor), mut kit.meter)?
     // A two-way link is read once from each side, and a loop only once.
     let need = if plan.both_ways { steps.saturating_mul(2) } else { steps }

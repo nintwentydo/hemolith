@@ -139,6 +139,11 @@ test "a source's error is never taken for one of the walk's" {
     }
 }
 
+test "the error used inside a walk stays small" {
+    // A bigger one slows down every walk. `Stop` says by how much.
+    assert std.mem.size_of<Stop>() <= 16
+}
+
 /// Stands in for the part of Hemolith that reads table rows. It knows nothing about walks.
 priv service Shelf {
     /// The first item above `after`, in order of number.

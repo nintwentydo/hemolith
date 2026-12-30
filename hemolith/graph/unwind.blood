@@ -38,7 +38,7 @@ priv fn new_unwind() -> Unwind {
 
 /// Gets ready to list the routes from `node`. A route has at least one step, even if `node` is
 /// the anchor.
-priv fn start_unwind(mut u: Unwind, mut nodes: Nodes, node: u32, shape: Shape, goals: u32, backwards: bool, mut kit: Kit) fails { Error } {
+priv fn start_unwind(mut u: Unwind, mut nodes: Nodes, node: u32, shape: Shape, goals: u32, backwards: bool, mut kit: Kit) fails { Stop } {
     u.shape = shape
     u.goals = goals
     clear_used(mut kit.used)
@@ -50,7 +50,7 @@ priv fn start_unwind(mut u: Unwind, mut nodes: Nodes, node: u32, shape: Shape, g
 }
 
 /// Moves `kit.route` to the next route. Returns false when there are no more.
-priv fn next_route(mut u: Unwind, mut nodes: Nodes, mut kit: Kit) -> bool fails { Error } {
+priv fn next_route(mut u: Unwind, mut nodes: Nodes, mut kit: Kit) -> bool fails { Stop } {
     while u.frames.len() > 0 {
         let depth = u.frames.len()
         let frame = u.frames[depth - 1]
@@ -104,7 +104,7 @@ priv fn can_end(nodes: Nodes, back: Back, began: u64) -> bool {
 ///
 /// Rows joined by free links can form rings, so links already used can cut off the only way out.
 /// Without this check, a walk could try every way round a tangle that leads nowhere.
-priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> bool fails { Error } {
+priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> bool fails { Stop } {
     start_marks(mut u, nodes.rows.len(), mut kit.meter)?
     u.queue.clear()
     make_room(mut kit.meter, mut u.queue, 1)?
@@ -134,7 +134,7 @@ priv fn has_way_out(mut u: Unwind, nodes: Nodes, node: u32, mut kit: Kit) -> boo
 }
 
 /// Makes every node unmarked.
-priv fn start_marks(mut u: Unwind, count: u64, mut meter: Meter) fails { Error } {
+priv fn start_marks(mut u: Unwind, count: u64, mut meter: Meter) fails { Stop } {
     if u.mark == std.u32.MAX {
         for mark in mut u.marks { mark = 0 }
         u.mark = 0

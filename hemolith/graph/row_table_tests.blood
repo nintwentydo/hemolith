@@ -115,7 +115,7 @@ test "chosen row numbers that collide cost work instead of time" {
         }
         false
     } catch {
-        Error.WorkLimit => true,
+        Stop.WorkLimit => true,
         _ => ?,
     }
     assert stopped && keys.len() < 5_000

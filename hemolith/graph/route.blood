@@ -16,7 +16,7 @@ priv fn new_route() -> Route {
 }
 
 /// Starts again from `row`, with no steps.
-priv fn start_route(mut r: Route, row: u64, backwards: bool, mut meter: Meter) fails { Error } {
+priv fn start_route(mut r: Route, row: u64, backwards: bool, mut meter: Meter) fails { Stop } {
     r.steps = 0
     r.backwards = backwards
     if r.rows.len() == 0 { grow_route(mut r, mut meter)? }
@@ -26,7 +26,7 @@ priv fn start_route(mut r: Route, row: u64, backwards: bool, mut meter: Meter) f
 
 /// Adds a step along `link` to `row`.
 @inline
-priv fn push_step(mut r: Route, link: u64, row: u64, mut meter: Meter) fails { Error } {
+priv fn push_step(mut r: Route, link: u64, row: u64, mut meter: Meter) fails { Stop } {
     if r.steps + 1 >= r.rows.len() { grow_route(mut r, mut meter)? }
     let len = r.rows.len()
     if r.backwards {
@@ -57,7 +57,7 @@ priv fn route_rows(r: Route) -> [u64] {
 }
 
 @cold
-priv fn grow_route(mut r: Route, mut meter: Meter) fails { Error } {
+priv fn grow_route(mut r: Route, mut meter: Meter) fails { Stop } {
     let old = r.rows.len()
     let len = if old == 0 { FEWEST_ITEMS } else { old * 2 }
     make_room(mut meter, mut r.links, len - old)?
@@ -93,7 +93,7 @@ priv fn clear_used(mut u: UsedLinks) {
 }
 
 @inline
-priv fn is_used(u: UsedLinks, link: u64, mut meter: Meter) -> bool fails { Error } {
+priv fn is_used(u: UsedLinks, link: u64, mut meter: Meter) -> bool fails { Stop } {
     if u.links.len() <= FEW_LINKS {
         for used in u.links {
             if used == link { return true }
@@ -104,14 +104,14 @@ priv fn is_used(u: UsedLinks, link: u64, mut meter: Meter) -> bool fails { Error
 }
 
 @inline
-priv fn push_used(mut u: UsedLinks, link: u64, mut meter: Meter) fails { Error } {
+priv fn push_used(mut u: UsedLinks, link: u64, mut meter: Meter) fails { Stop } {
     make_room(mut meter, mut u.links, 1)?
     u.links.push(link)
     if u.links.len() > FEW_LINKS { hash_used(mut u, mut meter)? }
 }
 
 /// Puts the links the table doesn't have yet into it, oldest first.
-priv fn hash_used(mut u: UsedLinks, mut meter: Meter) fails { Error } {
+priv fn hash_used(mut u: UsedLinks, mut meter: Meter) fails { Stop } {
     while u.hashed < u.links.len() {
         if u.table.count >= u.table.most {
             // Growing puts every link back, including the new ones.
@@ -125,7 +125,7 @@ priv fn hash_used(mut u: UsedLinks, mut meter: Meter) fails { Error } {
 }
 
 @inline
-priv fn pop_used(mut u: UsedLinks, mut meter: Meter) fails { Error } {
+priv fn pop_used(mut u: UsedLinks, mut meter: Meter) fails { Stop } {
     let .Some(link) = u.links.try_pop() else { return }
     if u.hashed > u.links.len() {
         remove_last(mut u.table, link, mut meter)?

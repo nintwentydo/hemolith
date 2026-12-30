@@ -64,7 +64,7 @@ priv fn new_search<D: Distance + Copy>() -> Search<D> {
 
 /// Starts again from `anchor`, which becomes node 0. `is_round` looks for the anchor's way back
 /// in a two-way table.
-priv fn start_search<D: Distance + Copy>(mut s: Search<D>, anchor: u64, way: Way, is_round: bool, mut meter: Meter) fails { Error } {
+priv fn start_search<D: Distance + Copy>(mut s: Search<D>, anchor: u64, way: Way, is_round: bool, mut meter: Meter) fails { Stop } {
     clear_table(mut s.table)
     clear_nodes(mut s.nodes)
     s.distances.clear()
@@ -85,7 +85,7 @@ priv fn start_search<D: Distance + Copy>(mut s: Search<D>, anchor: u64, way: Way
 
 /// Adds a row that the search hasn't met before.
 @inline
-priv fn meet_row<D: Distance + Copy>(mut s: Search<D>, row: u64, distance: D, mut meter: Meter) fails { Error } {
+priv fn meet_row<D: Distance + Copy>(mut s: Search<D>, row: u64, distance: D, mut meter: Meter) fails { Stop } {
     let node = add_node(mut s.nodes, row, mut meter)?
     make_room(mut meter, mut s.distances, 1)?
     s.distances.push(distance)
@@ -117,7 +117,7 @@ priv fn waiting<D: Distance + Copy>(s: Search<D>) -> u64 {
 
 /// Follows the links of every row at the nearest distance, including rows that free links add at
 /// that same distance on the way. Returns false if there's nothing left to follow.
-priv fn follow_nearest<D: Distance + Copy>(mut s: Search<D>, mut kit: Kit) -> bool needs { Links } fails { Error } {
+priv fn follow_nearest<D: Distance + Copy>(mut s: Search<D>, mut kit: Kit) -> bool needs { Links } fails { Stop } {
     s.followed.clear()
     s.improved.clear()
     let .Some(distance) = nearest(mut s) else { return false }
@@ -145,7 +145,7 @@ priv fn follow_nearest<D: Distance + Copy>(mut s: Search<D>, mut kit: Kit) -> bo
 }
 
 /// Reads every link of one row and updates the rows they lead to.
-priv fn follow<D: Distance + Copy>(mut s: Search<D>, node: u32, mut kit: Kit) needs { Links } fails { Error } {
+priv fn follow<D: Distance + Copy>(mut s: Search<D>, node: u32, mut kit: Kit) needs { Links } fails { Stop } {
     spend(mut kit.meter, 1)?
     let row = s.nodes.rows[node.to_u64()]
     let here: D = s.distances[node.to_u64()].clone()
@@ -168,7 +168,7 @@ priv fn follow<D: Distance + Copy>(mut s: Search<D>, node: u32, mut kit: Kit) ne
 
 /// Follows one link from `from` to `row`, which puts `row` at `distance`.
 @inline
-priv fn meet<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link: u64, row: u64, distance: D, mut meter: Meter) fails { Error } {
+priv fn meet<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link: u64, row: u64, distance: D, mut meter: Meter) fails { Stop } {
     let count = s.nodes.rows.len()
     let node = find_or_add(mut s.table, row, s.nodes.rows, 0, mut meter)?
     let at = node.to_u64()
@@ -197,13 +197,13 @@ priv fn toward_of<D: Distance + Copy>(from: u32, here: D, distance: D) -> u32 {
     if !Distance.by_steps<D>() && Distance.same<D>(here, distance) { from | FLAG } else { from }
 }
 
-priv fn note_improved<D: Distance + Copy>(mut s: Search<D>, node: u32, mut meter: Meter) fails { Error } {
+priv fn note_improved<D: Distance + Copy>(mut s: Search<D>, node: u32, mut meter: Meter) fails { Stop } {
     make_room(mut meter, mut s.improved, 1)?
     s.improved.push(node)
 }
 
 /// Keeps a link that leads back to the anchor, if it ties for the smallest total.
-priv fn come_home<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link: u64, total: D, mut meter: Meter) fails { Error } {
+priv fn come_home<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link: u64, total: D, mut meter: Meter) fails { Stop } {
     let next = NONE
     if s.home is .Some(best) {
         if Distance.less<D>(best, total) { return }
@@ -218,7 +218,7 @@ priv fn come_home<D: Distance + Copy>(mut s: Search<D>, from: u32, here: D, link
 /// Keeps a link between two rows that have both been followed. It's noted once, when the second
 /// of them is followed. Only a loop at the anchor matters, because any other loop just adds to a
 /// round trip.
-priv fn note_crossing<D: Distance + Copy>(mut s: Search<D>, a: u32, b: u32, link: u64, distance: D, mut meter: Meter) fails { Error } {
+priv fn note_crossing<D: Distance + Copy>(mut s: Search<D>, a: u32, b: u32, link: u64, distance: D, mut meter: Meter) fails { Stop } {
     if a == b && a != 0 { return }
     make_room(mut meter, mut s.crossings, 1)?
     let total = Distance.plus<D>(distance, s.distances[b.to_u64()])

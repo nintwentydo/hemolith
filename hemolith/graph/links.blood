@@ -54,7 +54,7 @@ pub struct LinkBatch {
     /// The smallest link number the source may add next.
     priv least: u64,
     priv weighted: bool,
-    priv fault: Option<Error>,
+    priv fault: Option<Stop>,
 }
 
 priv fn new_link_batch(weighted: bool) -> LinkBatch {
@@ -131,8 +131,8 @@ priv fn LinkBatch.put(mut b: LinkBatch, link: u64, row: u64) -> bool {
 
 /// Keeps the first thing that went wrong. The walk fails with it once the source returns.
 @cold
-priv fn LinkBatch.refuse(mut b: LinkBatch, move error: Error) {
-    if b.fault is .None { b.fault = .Some(move error) }
+priv fn LinkBatch.refuse(mut b: LinkBatch, stop: Stop) {
+    if b.fault is .None { b.fault = .Some(stop) }
 }
 
 /// Keeps the first `len` links and drops the rest.
@@ -148,7 +148,7 @@ pub struct RowBatch {
     priv rows: Vec<u64>,
     priv full: u64,
     priv least: u64,
-    priv fault: Option<Error>,
+    priv fault: Option<Stop>,
 }
 
 priv fn new_row_batch() -> RowBatch {

@@ -27,7 +27,7 @@ priv fn new_paths(steps: u64) -> Paths {
     Paths { steps, frames: [], answered: false, counted: new_layers() }
 }
 
-priv fn start_paths(mut p: Paths, mut kit: Kit, plan: Plan) needs { Links } fails { Error } {
+priv fn start_paths(mut p: Paths, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
     p.frames.clear()
     p.answered = false
     if p.steps > FEW_STEPS && !has_enough_links(mut p.counted, mut kit, plan, p.steps)? { return }
@@ -38,7 +38,7 @@ priv fn start_paths(mut p: Paths, mut kit: Kit, plan: Plan) needs { Links } fail
 }
 
 /// Opens a row and reads its first few links.
-priv fn open_frame(mut p: Paths, mut kit: Kit, row: u64, way: Way) needs { Links } fails { Error } {
+priv fn open_frame(mut p: Paths, mut kit: Kit, row: u64, way: Way) needs { Links } fails { Stop } {
     spend(mut kit.meter, 1)?
     make_room(mut kit.meter, mut p.frames, 1)?
     let from = kit.batch.links.len()
@@ -47,7 +47,7 @@ priv fn open_frame(mut p: Paths, mut kit: Kit, row: u64, way: Way) needs { Links
 }
 
 /// Finds the next route. Returns false when there are no more from this anchor.
-priv fn next_path(mut p: Paths, mut kit: Kit, plan: Plan) -> bool needs { Links } fails { Error } {
+priv fn next_path(mut p: Paths, mut kit: Kit, plan: Plan) -> bool needs { Links } fails { Stop } {
     if p.answered {
         pop_step(mut kit.route)
         p.answered = false

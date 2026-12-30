@@ -12,7 +12,7 @@ priv struct Heap<D> {
     priv items: Vec<Waiting<D>>,
 }
 
-priv fn push_waiting<D: Distance + Copy>(mut h: Heap<D>, distance: D, node: u32, mut meter: Meter) fails { Error } {
+priv fn push_waiting<D: Distance + Copy>(mut h: Heap<D>, distance: D, node: u32, mut meter: Meter) fails { Stop } {
     make_room(mut meter, mut h.items, 1)?
     let at = h.items.len()
     h.items.push(Waiting { distance, node })

@@ -11,6 +11,8 @@ priv struct Kit {
     priv route: Route,
     priv used: UsedLinks,
     priv found: Found,
+    /// What the source said when it failed.
+    priv source_error: Option<SourceError>,
 }
 
 /// The answer the walk last found, seen from the anchor.
@@ -27,7 +29,7 @@ priv const FIRST_ROOM: u64 = 16
 priv const MOST_ROOM: u64 = 1_024
 
 /// Adds the next links of `row` to the end of the batch. Returns whether there are more.
-priv fn read_links(mut kit: Kit, row: u64, way: Way, after: Option<u64>, room: u64) -> bool needs { Links } fails { Error } {
+priv fn read_links(mut kit: Kit, row: u64, way: Way, after: Option<u64>, room: u64) -> bool needs { Links } fails { Stop } {
     let from = kit.batch.links.len()
     // Never ask for more than the work limit can pay for, but always ask for one, because a row
     // with no more links costs nothing.
@@ -37,8 +39,13 @@ priv fn read_links(mut kit: Kit, row: u64, way: Way, after: Option<u64>, room: u
     if kit.batch.weighted { make_room(mut kit.meter, mut kit.batch.costs, asked)? }
     kit.batch.full = from + asked
     kit.batch.least = least_after(after)?
-    let more = Links.links(row, way, after, mut kit.batch) catch { e => fail .SourceFailed(e) }
-    if kit.batch.fault is .Some(error) { fail error.clone() }
+    let more = Links.links(row, way, after, mut kit.batch) catch {
+        error => {
+            kit.source_error = .Some(error)
+            fail .SourceFailed
+        },
+    }
+    if kit.batch.fault is .Some(stop) { fail stop }
     let added = kit.batch.links.len() - from
     if more && added == 0 { fail .BrokenSource }
     spend(mut kit.meter, added)?
@@ -46,20 +53,25 @@ priv fn read_links(mut kit: Kit, row: u64, way: Way, after: Option<u64>, room: u
 }
 
 /// Replaces the batch with the next rows that have links. Returns whether there are more.
-priv fn read_rows(mut kit: Kit, mut batch: RowBatch, way: Way, after: Option<u64>, room: u64) -> bool needs { Links } fails { Error } {
+priv fn read_rows(mut kit: Kit, mut batch: RowBatch, way: Way, after: Option<u64>, room: u64) -> bool needs { Links } fails { Stop } {
     batch.rows.clear()
     let asked = std.num.clamp(kit.meter.work_left, 1, std.num.min(room, kit.most_room))
     make_room(mut kit.meter, mut batch.rows, asked)?
     batch.full = asked
     batch.least = least_after(after)?
-    let more = Links.rows(way, after, mut batch) catch { e => fail .SourceFailed(e) }
-    if batch.fault is .Some(error) { fail error.clone() }
+    let more = Links.rows(way, after, mut batch) catch {
+        error => {
+            kit.source_error = .Some(error)
+            fail .SourceFailed
+        },
+    }
+    if batch.fault is .Some(stop) { fail stop }
     if more && batch.rows.len() == 0 { fail .BrokenSource }
     more
 }
 
 /// The smallest number a source may give next. Nothing can come after the largest one.
-priv fn least_after(after: Option<u64>) -> u64 fails { Error } {
+priv fn least_after(after: Option<u64>) -> u64 fails { Stop } {
     match after {
         .None => 0,
         .Some(last) => {
@@ -78,7 +90,7 @@ priv struct Far {
 }
 
 @inline
-priv fn is_wanted(far: Far, row: u64, mut meter: Meter) -> bool fails { Error } {
+priv fn is_wanted(far: Far, row: u64, mut meter: Meter) -> bool fails { Stop } {
     if far.any { return true }
     find_place(far.table, row, mut meter)? != NO_PLACE
 }

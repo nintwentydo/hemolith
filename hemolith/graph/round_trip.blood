@@ -12,7 +12,7 @@
 namespace hemolith.graph
 
 /// Finds the smallest total for a round trip, leaving what's needed to list the routes.
-priv fn find_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) -> Option<D> needs { Links } fails { Error } {
+priv fn find_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) -> Option<D> needs { Links } fails { Stop } {
     start_search(mut b.near, plan.anchor, plan.way, true, mut kit.meter)?
     b.middles.clear()
     let best: Option<D> = .None
@@ -41,7 +41,7 @@ priv fn find_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan)
 
 /// Works out the first links of the rows just followed. The anchor passes on only the link
 /// itself. Free links pass first links between rows at the same distance until nothing changes.
-priv fn settle_firsts<D: Distance + Copy>(mut b: Best<D>, mut meter: Meter) fails { Error } {
+priv fn settle_firsts<D: Distance + Copy>(mut b: Best<D>, mut meter: Meter) fails { Stop } {
     b.queue.clear()
     for i in 0..b.near.followed.len() {
         let node = b.near.followed[i]
@@ -93,7 +93,7 @@ priv fn joins_different(nodes: Nodes, a: u32, b: u32, link: u64) -> bool {
     x.count > 0 && y.count > 0 && (x.count == 2 || y.count == 2 || x.a != y.a)
 }
 
-priv fn search_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Error } {
+priv fn search_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
     b.phase = .Done
     let .Some(total) = find_round(mut b, mut kit, plan)? else { return }
     if Distance.is_too_big<D>(total) { fail .CostOverflow }
@@ -107,7 +107,7 @@ priv fn search_round<D: Distance + Copy>(mut b: Best<D>, mut kit: Kit, plan: Pla
 }
 
 /// Adds the nodes for the way back, and returns the one where routes end.
-priv fn add_way_back<D: Distance + Copy>(mut b: Best<D>, total: D, mut meter: Meter) -> u32 fails { Error } {
+priv fn add_way_back<D: Distance + Copy>(mut b: Best<D>, total: D, mut meter: Meter) -> u32 fails { Stop } {
     clear_places(mut b.places, b.near.nodes.rows.len(), mut meter)?
     b.queue.clear()
     let home = back_node(mut b, 0, mut meter)?
@@ -126,7 +126,7 @@ priv fn add_way_back<D: Distance + Copy>(mut b: Best<D>, total: D, mut meter: Me
 }
 
 /// The node for `node`'s row on the way back.
-priv fn back_node<D: Distance + Copy>(mut b: Best<D>, node: u32, mut meter: Meter) -> u32 fails { Error } {
+priv fn back_node<D: Distance + Copy>(mut b: Best<D>, node: u32, mut meter: Meter) -> u32 fails { Stop } {
     let place = b.places[node.to_u64()]
     if place != NONE { return place }
     let added = add_node(mut b.near.nodes, b.near.nodes.rows[node.to_u64()], mut meter)?
@@ -137,7 +137,7 @@ priv fn back_node<D: Distance + Copy>(mut b: Best<D>, node: u32, mut meter: Mete
 }
 
 /// Joins the way out at `up` to the way back at `down`, if `down` is under half way.
-priv fn add_middle<D: Distance + Copy>(mut b: Best<D>, up: u32, down: u32, link: u64, total: D, mut meter: Meter) fails { Error } {
+priv fn add_middle<D: Distance + Copy>(mut b: Best<D>, up: u32, down: u32, link: u64, total: D, mut meter: Meter) fails { Stop } {
     let half = b.near.distances[down.to_u64()]
     if !Distance.less<D>(Distance.plus<D>(half, half), total) { return }
     let node = back_node(mut b, down, mut meter)?
@@ -150,7 +150,7 @@ priv fn add_middle<D: Distance + Copy>(mut b: Best<D>, up: u32, down: u32, link:
 
 /// Turns `node`'s links back round for the way back, and passes on the first links it leads to.
 /// A node comes here again if its first links change, which happens at most twice.
-priv fn pass_back<D: Distance + Copy>(mut b: Best<D>, node: u32, mut meter: Meter) fails { Error } {
+priv fn pass_back<D: Distance + Copy>(mut b: Best<D>, node: u32, mut meter: Meter) fails { Stop } {
     if node == 0 { return }
     let from = b.places[node.to_u64()]
     let firsts = b.near.nodes.firsts[from.to_u64()]

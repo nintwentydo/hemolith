@@ -61,7 +61,7 @@ pub struct Walk {
 
     priv plan: Plan,
     priv stage: Stage,
-    priv failed: Option<Error>,
+    priv failed: Option<Stop>,
 
     priv paths: Paths,
     priv exact: Exact,
@@ -102,6 +102,10 @@ priv struct Plan {
 /// Starts a question. It reads nothing until the first [[Walk.next]].
 pub fn Walk.new(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> Walk fails { Error } {
     if ask is .Paths { steps: 0 } { fail .NoSteps }
+    new_walk(ask, move starts, move ends, limits) catch { stop => fail error_from(stop, .None) }
+}
+
+priv fn new_walk(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> Walk fails { Stop } {
     let meter = Meter { work_left: limits.work, memory_left: limits.memory }
     let (any_start, start_rows) = tidy_pin(move starts, mut meter)?
     let (any_end, end_rows) = tidy_pin(move ends, mut meter)?
@@ -125,6 +129,7 @@ pub fn Walk.new(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> W
             route: new_route(),
             used: new_used_links(),
             found: Found { near: 0, far: 0, hops: 0, cost: .None, has_route: false },
+            source_error: .None,
         },
         anchors,
         any_anchor,
@@ -145,7 +150,7 @@ pub fn Walk.new(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> W
 }
 
 /// Sorts a pinned list and drops repeats. Returns whether any row will do, and the list.
-priv fn tidy_pin(move pin: Pin, mut meter: Meter) -> (bool, Vec<u64>) fails { Error } {
+priv fn tidy_pin(move pin: Pin, mut meter: Meter) -> (bool, Vec<u64>) fails { Stop } {
     match move pin {
         .Any => (true, []),
         .Rows(rows) => {
@@ -163,12 +168,12 @@ priv fn tidy_pin(move pin: Pin, mut meter: Meter) -> (bool, Vec<u64>) fails { Er
 ///
 /// If it fails, every later call fails the same way. After it returns false, it keeps doing so.
 pub fn Walk.next(mut w: Walk) -> bool needs { Links } fails { Error } {
-    if w.failed is .Some(error) { fail error.clone() }
+    if w.failed is .Some(stop) { fail error_from(stop, w.kit.source_error) }
     let found = try { w.find_next()? } catch {
-        error => {
-            w.failed = .Some(error.clone())
+        stop => {
+            w.failed = .Some(stop)
             w.stage = .Finished
-            fail error
+            fail error_from(stop, w.kit.source_error)
         },
     }
     if !found { w.stage = .Finished }
@@ -193,7 +198,7 @@ pub fn Walk.left(w: Walk) -> Limits {
     Limits { work: w.kit.meter.work_left, memory: w.kit.meter.memory_left }
 }
 
-priv fn Walk.find_next(mut w: Walk) -> bool needs { Links } fails { Error } {
+priv fn Walk.find_next(mut w: Walk) -> bool needs { Links } fails { Stop } {
     if w.stage == .New {
         w.plan.both_ways = Links.both_ways()
         w.plan.way = if w.from_end { .In } else { .Out }
@@ -240,7 +245,7 @@ priv fn Walk.tell_highest(mut w: Walk, highest: u64) {
 }
 
 /// Moves to the next anchor. Returns false after the last one.
-priv fn Walk.pick_anchor(mut w: Walk) -> bool needs { Links } fails { Error } {
+priv fn Walk.pick_anchor(mut w: Walk) -> bool needs { Links } fails { Stop } {
     if !w.any_anchor {
         if w.next_anchor >= w.anchors.len() { return false }
         w.plan.anchor = w.anchors[w.next_anchor]
@@ -262,7 +267,7 @@ priv fn Walk.pick_anchor(mut w: Walk) -> bool needs { Links } fails { Error } {
 }
 
 /// Works out which far rows are wanted from this anchor.
-priv fn Walk.make_plan(mut w: Walk) fails { Error } {
+priv fn Walk.make_plan(mut w: Walk) fails { Stop } {
     if w.far.any {
         w.plan.others = std.u64.MAX
         w.plan.home = true
@@ -276,7 +281,7 @@ priv fn Walk.make_plan(mut w: Walk) fails { Error } {
     }
 }
 
-priv fn Walk.open(mut w: Walk) needs { Links } fails { Error } {
+priv fn Walk.open(mut w: Walk) needs { Links } fails { Stop } {
     match w.ask {
         .Paths { .. } => {
             if w.far.any {
@@ -292,12 +297,12 @@ priv fn Walk.open(mut w: Walk) needs { Links } fails { Error } {
     }
 }
 
-priv fn Walk.start_outward_reach(mut w: Walk, others: u64) needs { Links } fails { Error } {
+priv fn Walk.start_outward_reach(mut w: Walk, others: u64) needs { Links } fails { Stop } {
     start_reach(mut w.reach, mut w.kit, w.plan, others, w.plan.home && !w.plan.both_ways)?
 }
 
 /// The next answer to `Reachable`.
-priv fn Walk.next_pair(mut w: Walk) -> bool needs { Links } fails { Error } {
+priv fn Walk.next_pair(mut w: Walk) -> bool needs { Links } fails { Stop } {
     if w.plan.others == 1 {
         w.plan.others = 0
         let hops = find_hops(mut w.reach, mut w.kit, w.plan)?

@@ -51,3 +51,34 @@ pub fn Error.code(e: Error) -> str {
         .SourceFailed(source) => source.code.clone(),
     }
 }
+
+/// Why a walk stopped, for use inside this package. It's [[Error]] without the source's details,
+/// which the walk keeps in one place.
+///
+/// Nearly every function here can fail, so they all pay for a big error. Using [[Error]] instead
+/// made friends of friends take half as long again.
+@derive(Copy, Eq)
+priv enum Stop {
+    WorkLimit,
+    MemoryLimit,
+    CostOverflow,
+    NegativeCost { link: u64 },
+    MissingCost { link: u64 },
+    BrokenSource,
+    /// `Kit.source_error` says why.
+    SourceFailed,
+}
+
+/// The error a caller sees.
+@cold
+priv fn error_from(stop: Stop, source_error: Option<SourceError>) -> Error {
+    match stop {
+        .WorkLimit => .WorkLimit,
+        .MemoryLimit => .MemoryLimit,
+        .CostOverflow => .CostOverflow,
+        .NegativeCost { link } => .NegativeCost { link },
+        .MissingCost { link } => .MissingCost { link },
+        .BrokenSource => .BrokenSource,
+        .SourceFailed => if source_error is .Some(error) { .SourceFailed(error.clone()) } else { .BrokenSource },
+    }
+}
