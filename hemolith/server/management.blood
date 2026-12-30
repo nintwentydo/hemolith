@@ -43,6 +43,20 @@ pub shareable service Management {
     /// still count.
     fn tables(database: u32) -> Vec<Numbered> fails { hemolith.wire.Error }
 
+    /// Gets the files of a new database ready, for a [[Management.create_database]] that's about to come. That can take a
+    /// while on a busy disk, so **the server calls this before the new database has its turn, and many can run at once.**
+    /// Then nobody who only wants a new password has to wait for it.
+    ///
+    /// The server only calls this for an admin, with a name that's free. Even so, the other call may never come, because
+    /// the change can still be refused. Keep what's left over for the next one, or delete it, and have it gone after a
+    /// restart at the latest. **Put a limit on how much can be left over,** and count what's still being made, so that asking
+    /// again and again can't fill the disk.
+    ///
+    /// The other call may also come without this one. A layer whose databases are quick to make needn't do anything.
+    ///
+    /// If it fails, no database has been made, so there's no `maybe_done`.
+    fn prepare_database() fails { hemolith.wire.Error } { }
+
     /// Makes an empty database. The server has checked that no other has this name. It can be any text of up to 128
     /// bytes, slashes and control characters included, so **never make a file name out of it.** Use the number.
     ///

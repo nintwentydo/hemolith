@@ -50,6 +50,7 @@
 /// | `table NAME` | makes a table in this database |
 /// | `drop NAME` | drops a table of this database |
 /// | `disk LETTERS` | says how the next saves for `/manage` go, with a letter for each. `registry.blood` lists them. |
+/// | `files HOW` | how often files were made for a new database. From now on that will `hold`, `fail`, or `work` |
 /// | `shut yes` or `shut no` | whether `/manage` is told that no tables can be read |
 /// | `may PERMISSION MS` | asks twice whether the login may do that, with a pause between |
 /// | `runs` | how many queries have run so far, with this one |
@@ -94,7 +95,7 @@ priv fn start()
     let registry = load_registry("$path.databases")?
     let kept = std.sync.Shared.new(Kept {
         settings: settings.clone(), users: hemolith.server.Users.new(move users), users_path: path.clone(), runs: std.sync.Atomic.new(0u64),
-        registry: std.sync.Mutex.new(move registry), fates: std.sync.Mutex.new(""),
+        registry: std.sync.Mutex.new(move registry), fates: std.sync.Mutex.new(""), files: std.sync.Mutex.new(Files {}),
         places: [std.sync.Atomic.new(0u64) for _ in 0..settings.running], clashes: std.sync.Atomic.new(0u64), highest: std.sync.Atomic.new(0u64),
         ended: std.sync.Atomic.new(0u64), upkeep: Upkeep { how: std.sync.Mutex.new((0u64, "")) },
         book: std.sync.Mutex.new(Book { path: "$path.saves", totals: Map.new<u32, u64>(), replies: Map.new<std.Uuid, SavedReply>() }), names: std.sync.Mutex.new([]),
@@ -104,12 +105,13 @@ priv fn start()
     let saw = kept.with() { k => "calls=${k.upkeep.calls.load(.Acquire)} wrong=${k.upkeep.wrong.load(.Acquire)} missed=${k.ended.load(.Acquire) - k.upkeep.seen.load(.Acquire)}\n" }
     let noted = try add_line("$path.upkeep", saw)
     std.sync.Shared.release_with(move kept) { move k =>
-        let Kept { users, names, book, upkeep, registry, fates, .. } = move k
+        let Kept { users, names, book, upkeep, registry, fates, files, .. } = move k
         let Upkeep { how, .. } = move upkeep
         let _ = std.sync.Mutex.into_inner(move how)
         hemolith.server.Users.release(move users)
         let _ = std.sync.Mutex.into_inner(move registry)
         let _ = std.sync.Mutex.into_inner(move fates)
+        let _ = std.sync.Mutex.into_inner(move files)
         let _ = std.sync.Mutex.into_inner(move book)
         let _ = std.sync.Mutex.into_inner(move names)
     }
@@ -186,6 +188,7 @@ priv struct Kept {
     priv registry: std.sync.Mutex<Registry>,
     /// How the next saves go. See `save_file`.
     priv fates: std.sync.Mutex<str>,
+    priv files: std.sync.Mutex<Files>,
     priv runs: std.sync.Atomic<u64>,
     priv book: std.sync.Mutex<Book>,
     /// 1 for each place that a query has now.
@@ -371,7 +374,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         let n = kept.with() { k => k.book.with() { mut book => look_after(mut book, database, words) } }
         one_text(mut answer, first, "$n")?
     }
-    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" || first == "shut" { with_databases(kept, database, words, mut answer, send)? }
+    else if first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "letters" || first == "shut" || first == "files" { with_databases(kept, database, words, mut answer, send)? }
     else if first == "may" {
         let need = need_from(word(words, 1))?
         let before = work.allowed.may(need)
@@ -419,6 +422,11 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
         one_text(mut answer, "letters", left)?
         return
     }
+    if first == "files" {
+        let asked = kept.with() { k => k.files.with() { mut f => { if words.len() > 1 { f.how = word(words, 1).clone() }; f.asked } } }
+        one_text(mut answer, "asked", "$asked")?
+        return
+    }
     if first == "shut" { kept.with() { k => k.registry.with() { mut r => r.shut = word(words, 1) == "yes" } } }
     else if first == "disk" {
         let letters = word(words, 1)
@@ -435,7 +443,7 @@ priv fn has_replies(first: str) -> bool { first == "add" || first == "fill" || f
 /// Whether a query changes something, or would if it worked.
 priv fn changes(first: str) -> bool {
     has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "full" || first == "empty"
-        || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut"
+        || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut" || first == "files"
 }
 
 /// The write queries, in the order that a real one works in.

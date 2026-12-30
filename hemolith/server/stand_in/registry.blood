@@ -158,6 +158,7 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
         if shut { fail hemolith.wire.Error.new(.Broken, "database_unavailable", "The stand-in was told that its tables can't be read.") }
         kept.with() { k => k.registry.with() { mut r => tables_of(r, database) } }
     }
+    fn prepare_database() fails { hemolith.wire.Error } { prepare(kept)? }
     fn create_database(name: str) fails { hemolith.wire.Error } {
         change_registry(kept) { mut r =>
             r.list.push(Shop { number: r.next, name: name.clone(), next_table: 1, tables: [] })
@@ -167,6 +168,22 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
     fn remove_database(number: u32) fails { hemolith.wire.Error } {
         // Requests that are using it go on with its number, which nobody else will ever have.
         change_registry(kept) { mut r => r.list.retain { d => d.number != number } }?
+    }
+}
+
+/// How often the server has had files made for a new database, and how that goes.
+priv struct Files { priv asked: u64 = 0, priv how: str = "" }
+
+/// There's nothing to get ready here, so this only counts, and waits or fails when it's told to.
+priv fn prepare(kept: std.sync.Shared<Kept>) needs { std.sys.Clock } fails { hemolith.wire.Error } {
+    kept.with() { k => k.files.with() { mut f => f.asked += 1 } }
+    // A check that broke mustn't leave this here for ever.
+    for _ in 0..6_000 {
+        let how = kept.with() { k => k.files.with() { mut f => f.how.clone() } }
+        // With `maybe_done`, which a layer shouldn't give here.
+        if how == "fail" { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in was told to fail.").with_maybe_done() }
+        if how != "hold" { return }
+        std.sys.Clock.sleep(std.time.millis(5))
     }
 }
 

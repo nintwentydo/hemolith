@@ -956,6 +956,57 @@ def removed_while_in_use(server):
     expect(root.value("total") == "0", "the request that was running changed the new one")
 
 
+def files_come_first(server):
+    """The files of a new database are made before it has its turn, so nobody else waits for them. Only an admin can cause it, and
+    everything is checked again afterwards."""
+    root = server.client()
+    good = "a password that is long enough"
+    for user, kind in (("m", "manager"), ("o", "ordinary"), ("boss", "admin")):
+        root.manage("create_user", user=user, kind=kind, password=good)
+    server.passwords.update(m=good, o=good, boss=good)
+    before = everything(root)
+    # None of these gets as far as making files.
+    for who, name, code in (("m", "new", "not_allowed"), ("o", "new", "not_allowed"), ("m", "shop", "not_allowed"), ("root", "shop", "name_taken"), ("root", "", "name_empty"), ("root", "n" * 129, "name_too_long")):
+        got = tried(server.client(who), "create_database", database=name)
+        expect(got == code, f"{who} making {name!r} got {got}")
+    expect(tried(server.log_in("root", good), "create_database", database="new") == "bad_login", "a wrong password worked")
+    expect(root.value("files") == "0", "files were made for someone who couldn't have a database")
+    # Failing means that nothing was made, whatever the layer says.
+    root.ask("files fail")
+    try:
+        raise Wrong(f"it worked with no files: {root.manage('create_database', database='new')}")
+    except Refused as e:
+        expect((e.status, e.code, e.maybe_done) == (503, "not_saved", False), f"with no files it got {e.status} {e.error}")
+    expect(everything(root) == before, "something changed")
+
+    got, making = [], []
+
+    def make(name, who):
+        """Asks for a database, and comes back once its files are being made."""
+        n = int(root.value("files hold"))
+        c = server.client(who, timeout=60)
+        making.append(threading.Thread(target=lambda: got.append((name, who, tried(c, "create_database", database=name)))))
+        making[-1].start()
+        until = time.monotonic() + 20
+        while int(root.value("files")) == n:
+            expect(time.monotonic() < until and making[-1].is_alive(), f"no files were made for {name}")
+            time.sleep(0.002)
+
+    make("one", "root")
+    make("one", "root")
+    make("two", "boss")
+    # Every other change goes ahead meanwhile.
+    root.manage("create_role", role="r")
+    root.manage("remove_database", database="vault")
+    root.manage("replace_password", user="boss")
+    expect(not got, f"they didn't wait for their files: {got}")
+    root.ask("files work")
+    for t in making:
+        t.join()
+    expect(sorted(got, key=str) == [("one", "root", "name_taken"), ("one", "root", {}), ("two", "boss", "bad_login")], f"they got {got}")
+    expect(root.manage("list_databases")["databases"] == ["shop", "one"], "the wrong databases are there")
+
+
 def between_looking_and_running(server):
     """A database is removed after the server looked at a login's permissions and before the request runs. Another
     already has its name. Nothing may happen in that one."""
@@ -1221,12 +1272,12 @@ PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
     (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (given_up, ["root"], PATIENT), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
-    (databases_come_and_go, ["root"], {}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
+    (databases_come_and_go, ["root"], {}), (files_come_first, ["root"], PATIENT), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [saving_fails, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
+STAND_IN_ONLY = [saving_fails, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running]
 
 
 def check_given(a, chosen):

@@ -11,7 +11,7 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     let left = false
     // These share the limit on how many requests run at once.
     let done: Result<hemolith.wire.Managed, Refusal> = if take_room(mut room, .Query, "", shared) is .Some(e) { .Err(Refusal { status: status_of(e.refusal()), error: e }) } else {
-        manage(ready, std.sys.Clock.now() + shared.settings.turn_wait_ms * MS) {
+        manage(ready, shared.settings.turn_wait_ms * MS) {
             if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
             else if !still_waits(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
             else { .None }
@@ -43,12 +43,12 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     ready.keep
 }
 
-/// Does what's asked for, or says why not. A change waits for its turn until `until`.
+/// Does what's asked for, or says why not. A change waits for its turn for up to `wait_ns`.
 ///
 /// `stop` is asked once a change has its turn and before anything happens. A client that gave up on a new password
 /// may have asked for another one since. If this one still went ahead, it could come second, and the password that
 /// the client has would stop working.
-priv fn manage(ready: ReadyToManage, until: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
+priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
     needs { Management, std.sys.Clock, std.sys.Random } {
     let answer: Result<hemolith.wire.Managed, Refusal> = .Err(refusal(503, .Broken, "no_users", "The server couldn't get at its users. This request did nothing."))
     Management.with_users() { users =>
@@ -56,8 +56,9 @@ priv fn manage(ready: ReadyToManage, until: u64, stop: || -> Option<Refusal>) ->
         let entered = look_at(users) { s => try enter(s, ready) }
         answer = if entered is .Err(why) { .Err(why) }
         else if only_looks(ready.wanted) && is_sure(users) { look_at(users) { s => try look(s, ready) } }
+        else if (try prepare_files(ready)) is .Err(why) { .Err(why) }
         else {
-            with_turn(users, until) {
+            with_turn(users, std.sys.Clock.now() + wait_ns) {
                 if stop() is .Some(why) { .Err(why) }
                 else if (try settle(users)) is .Err(why) { .Err(why) }
                 else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready) } }
@@ -197,15 +198,27 @@ priv fn shown_once(move made: Option<hemolith.access.Password>) -> hemolith.wire
 
 // --- Databases ------------------------------------------------------------------------------------
 
+/// The slow part of making a database, so that other changes don't have to wait for it. Only call this once [[enter]] has let
+/// the login in. Everything is checked again when it's this change's turn.
+priv fn prepare_files(ready: ReadyToManage) needs { Management } fails { Refusal } {
+    let .CreateDatabase { database } = ready.wanted else { return }
+    check_new_name(ready.wanted, databases_now()?, database)?
+    Management.prepare_database() catch { e => fail did_nothing(e) }
+}
+
+priv fn check_new_name(wanted: hemolith.wire.Manage, there: [Numbered], name: str) fails { Refusal } {
+    if name.is_empty() { fail refusal_for(.NameEmpty) }
+    if name.len() > hemolith.access.MAX_NAME_BYTES { fail refusal_for(.NameTooLong) }
+    if number_of(there, name) is .Some(_) { fail name_taken(wanted, name) }
+}
+
 /// Only call this inside [[with_turn]], so that no other database can get the same name meanwhile.
 priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management } fails { Refusal } {
     let _ = look_at(users) { s => try enter(s, ready) }?
     let there = databases_now()?
     match ready.wanted {
         .CreateDatabase { database } => {
-            if database.is_empty() { fail refusal_for(.NameEmpty) }
-            if database.len() > hemolith.access.MAX_NAME_BYTES { fail refusal_for(.NameTooLong) }
-            if number_of(there, database) is .Some(_) { fail name_taken(ready.wanted, database) }
+            check_new_name(ready.wanted, there, database)?
             Management.create_database(database) catch { e => fail passed_on(e) }
         },
         .RemoveDatabase { database } => {
@@ -220,12 +233,15 @@ priv fn change_databases(users: Users, ready: ReadyToManage) -> hemolith.wire.Ma
 // --- Names and numbers ----------------------------------------------------------------------------
 
 /// The databases there are, or a refusal while nobody knows. Nothing is worked out from a list that may be wrong.
-priv fn databases_now() -> Vec<Numbered> needs { Management } fails { Refusal } { Management.databases() catch { e => fail passed_on(e) } }
+priv fn databases_now() -> Vec<Numbered> needs { Management } fails { Refusal } { Management.databases() catch { e => fail did_nothing(e) } }
 
-priv fn tables_now(database: u32) -> Vec<Numbered> needs { Management } fails { Refusal } { Management.tables(database) catch { e => fail passed_on(e) } }
+priv fn tables_now(database: u32) -> Vec<Numbered> needs { Management } fails { Refusal } { Management.tables(database) catch { e => fail did_nothing(e) } }
 
 /// What the layer said, in its own words.
 priv fn passed_on(e: hemolith.wire.Error) -> Refusal { Refusal { status: status_of(e.refusal()), error: e.clone() } }
+
+/// The same after something that can't have changed anything, so nobody has to find out whether it did.
+priv fn did_nothing(e: hemolith.wire.Error) -> Refusal { if e.maybe_done() { still_unsure() } else { passed_on(e) } }
 
 priv fn number_of(list: [Numbered], name: str) -> Option<u32> {
     for x in list { if x.name == name { return .Some(x.number) } }

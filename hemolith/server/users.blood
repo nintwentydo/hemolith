@@ -113,5 +113,5 @@ priv fn undone() -> Refusal {
 }
 
 priv fn still_unsure() -> Refusal {
-    refusal(503, .Broken, "not_saved", "The disk failed during an earlier change to the users and roles, and it's still failing. This request did nothing.")
+    refusal(503, .Broken, "not_saved", "The disk failed during an earlier change to users, roles or databases, and it's still failing. This request did nothing.")
 }
