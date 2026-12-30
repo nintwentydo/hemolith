@@ -228,11 +228,11 @@ priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.q
     let words = shorten(text)
     match other {
         .Enum(number) => {
-            let choice = q.schema.choice(number, text) catch {
+            let choice = q.everything.choice(number, text) catch {
                 e => {
-                    let choices = choice_names(q.schema, number)
+                    let choices = choice_names(q.everything, number)
                     let _ = e
-                    fail refuse(mut c, .BadValue, at, "'$words' isn't one of the choices, which are $choices. ${suggestion_only(text, q.schema, number)}")
+                    fail refuse(mut c, .BadValue, at, "'$words' isn't one of the choices, which are $choices. ${suggestion_only(text, q.everything, number)}")
                 },
             }
             constant(mut c, .Enum(choice), other.clone(), .No, at)
@@ -430,7 +430,7 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     let right = meet(mut c, q, move two, one_kind)?
     if left.is_route || left.kind is .List(_) | .Json { fail cannot_compare(mut c, q, left) }
     if right.is_route || right.kind is .List(_) | .Json { fail cannot_compare(mut c, q, right) }
-    if !comparable(q.schema, left.kind, right.kind) {
+    if !comparable(q.everything, left.kind, right.kind) {
         fail refuse(mut c, .TypeMismatch, at, "Can't compare '${said(q, left.at)}', which is ${a_type(q, left)}, with '${said(q, right.at)}', which is ${a_type(q, right)}.")
     }
     if !(op is .Equal | .NotEqual) {

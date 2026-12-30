@@ -158,7 +158,7 @@ priv fn flipped(op: hemolith.query.CompareOp) -> hemolith.query.CompareOp {
 
 priv fn can_be_missing(p: Plan, q: Asked, field: u32) -> bool {
     let f: view PlanField = p.fields[field.to_u64()]
-    let .Some(t) = q.schema.table(f.table) else { return true }
+    let .Some(t) = seen_table(q, f.table) else { return true }
     let .Some(found) = t.field(f.slot) else { return true }
     found.optional
 }
@@ -176,7 +176,7 @@ priv fn choose(c: Checker, q: Asked, level: u32, source: Source, filters: Vec<u3
             if known[i].field == NOTHING && known[i].op is .Equal { return .ById(known[i].value) }
         }
     }
-    let .Some(t) = q.schema.table(table) else { return .All }
+    let .Some(t) = seen_table(q, table) else { return .All }
     let best: Option<IndexWay> = .None
     let best_score: u64 = 0
     for i in 0..t.uniques.len() {

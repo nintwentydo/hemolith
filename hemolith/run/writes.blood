@@ -61,9 +61,14 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     let at: u64 = 0
     while at < reached.len() {
         need(mut c, .Delete, reached[at])
-        for link in q.schema.links_to(reached[at]) {
-            let .Some(from) = q.schema.table(link.table) else { continue }
+        // The rules hold for hidden tables too, so this looks at everything.
+        for link in q.everything.links_to(reached[at]) {
+            let .Some(from) = q.everything.table(link.table) else { continue }
             let .Some(f) = from.field(link.slot) else { continue }
+            might_name(mut c, link.table)
+            if hides(q, link.table) && !(f.on_delete is .Restrict) {
+                fail refuse(mut c, .MissingPermission, name.span, "This delete also reaches rows in a table that this login can't use, so it isn't allowed. Nothing was changed.")
+            }
             match f.on_delete {
                 .Cascade => if !reached.contains(link.table) { reached.push(link.table) },
                 .SetNull => {
@@ -77,7 +82,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     }
     let plans: Vec<TablePlan> = []
     for i in 0..cleared.len() {
-        if q.schema.table(cleared[i]) is .Some(from) { plans.push(table_plan(mut c, q, from)?) }
+        if seen_table(q, cleared[i]) is .Some(from) { plans.push(table_plan(mut c, q, from)?) }
     }
     DeleteStep { ones, table: t.number, one, body, cleared: move plans, at: name.span }
 }
@@ -103,7 +108,7 @@ priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Ve
             continue
         }
         let .Some(f) = t.field_named(name.text) else {
-            if q.schema.inverse(t.number, name.text).is_some() {
+            if seen_way(q, t.number, name.text).is_some() {
                 fail refuse(mut c, .UnknownField, name.span, "'${name.text}' is a way back into ${t.name}, not a field. Change the rows that point here instead.")
             }
             let names: Vec<str> = ["id"]
@@ -155,7 +160,7 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
         _ => {
             if found.kind is .Row(_) { plain(mut c, q, found, place)? }
             let fits = match (found.kind, wanted) {
-                (.Enum(a), .Enum(b)) => same_choices(q.schema, a, b),
+                (.Enum(a), .Enum(b)) => same_choices(q.everything, a, b),
                 (.Id(a), .Id(b)) => share_one(a, b),
                 _ => found.kind == wanted,
             }
@@ -198,6 +203,8 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fai
 // --- What it takes to write a row ---
 
 priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TablePlan fails { Stop } {
+    might_name(mut c, t.number)
+    for i in 0..t.fields.len() { if t.fields[i].kind is .Reference(targets) { for to in targets { might_name(mut c, to) } } }
     let slots = t.slots()
     let before: Vec<hemolith.value.Value> = Vec.with_capacity(slots.len())
     for _ in 0..slots.len() { before.push(.Missing) }
@@ -212,7 +219,7 @@ priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TableP
         let text: view str = t.checks[i].text
         let .Some(request) = parse_condition(text) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
         let .Some(id) = only_filter(request) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
-        let condition = rule(mut c, Asked { request, text, schema: q.schema, params: q.params, now: q.now }, t, id)?
+        let condition = rule(mut c, Asked { request, text, everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id)?
         checks.push(PlanCheck { condition, text: text.to_owned() })
     }
     TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, required, checks }

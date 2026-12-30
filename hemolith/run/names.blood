@@ -4,30 +4,6 @@
 // around it. A row's own names always win, so adding a table later can't change what a query means.
 namespace hemolith.run
 
-/// Every name that can follow a dot after a row of this table: its fields, and the ways back to it.
-priv fn table_names(s: hemolith.schema.Schema, t: hemolith.schema.Table) -> Vec<str> {
-    let names: Vec<str> = ["id"]
-    for i in 0..t.fields.len() { names.push(t.fields[i].name.clone()) }
-    for other in s.tables() {
-        if other.ends is .Some(.Between { a, inverse: .Some(own), .. }) {
-            if other.field(a) is .Some(f) { if reaches(f.kind, t.number) { names.push(own.clone()) } }
-        }
-        for i in 0..other.fields.len() {
-            if other.fields[i].inverse is .Some(own) {
-                if reaches(other.fields[i].kind, t.number) { names.push(own.clone()) }
-            }
-        }
-    }
-    names
-}
-
-priv fn reaches(kind: hemolith.value.FieldType, table: u32) -> bool {
-    match kind {
-        .Reference(targets) => targets.contains(table),
-        _ => false,
-    }
-}
-
 priv fn route_names(r: RouteRow) -> Vec<str> {
     let names: Vec<str> = ["start", "end", "hops"]
     if r.whole {
@@ -41,8 +17,8 @@ priv fn level_names(c: Checker, q: Asked, level: u64) -> Vec<str> {
     match c.levels[level].row {
         .Nothing => [],
         .Route(r) => route_names(r),
-        .Row(tables) => match q.schema.table(tables[0]) {
-            .Some(t) => table_names(q.schema, t),
+        .Row(tables) => match seen_table(q, tables[0]) {
+            .Some(t) => table_names(q, t),
             .None => [],
         },
     }
@@ -55,8 +31,8 @@ priv fn has_name(c: Checker, q: Asked, level: u64, name: str) -> bool {
         .Route(r) => route_names(r).contains(name.clone()),
         .Row(tables) => {
             if name == "id" { return true }
-            let .Some(t) = q.schema.table(tables[0]) else { return false }
-            t.field_named(name).is_some() || q.schema.inverse(tables[0], name).is_some()
+            let .Some(t) = seen_table(q, tables[0]) else { return false }
+            t.field_named(name).is_some() || seen_way(q, tables[0], name).is_some()
         },
     }
 }
@@ -66,7 +42,7 @@ priv fn owner(c: Checker, q: Asked, level: u64) -> str {
     match c.levels[level].row {
         .Nothing => "An insert",
         .Route(_) => "A route",
-        .Row(tables) => table_name(q.schema, tables[0]),
+        .Row(tables) => seen_name(q, tables[0]),
     }
 }
 
@@ -127,7 +103,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
     if tables.len() != 1 {
         fail refuse(mut c, .Unsupported, at, "'${said(q, base.at)}' can be a row of ${table_list(q, tables)}, so a dot can't say which fields it means yet.")
     }
-    let .Some(t) = q.schema.table(tables[0]) else { fail refuse(mut c, .UnknownTable, at, "That table isn't there any more.") }
+    let .Some(t) = seen_table(q, tables[0]) else { fail out_of_sight(mut c, q, base.at) }
     if c.in_rule && !(c.plan.nodes[base.node.to_u64()].op is .Row(_)) {
         fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow '${said(q, at)}'.")
     }
@@ -153,11 +129,11 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         }
         return .Value(Found { node, kind: type_of(f.kind), is_route: false, soft: .No, at })
     }
-    if q.schema.inverse(t.number, name.text) is .Some(way) {
+    if seen_way(q, t.number, name.text) is .Some(way) {
         if c.in_rule { fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow '${said(q, at)}'.") }
         return .Rows(way_back(mut c, q, base.node, way, at)?)
     }
-    let hint = suggest(name.text, table_names(q.schema, t))
+    let hint = suggest(name.text, table_names(q, t))
     fail refuse(mut c, .UnknownField, at, "${t.name} has no '${name.text}'. $hint")
 }
 
@@ -186,7 +162,7 @@ priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inv
 
 /// A reference field and the number of its index.
 priv fn link_field(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<(u32, u32)> {
-    let .Some(t) = q.schema.table(table) else { return .None }
+    let .Some(t) = seen_table(q, table) else { return .None }
     let .Some(f) = t.field(slot) else { return .None }
     let .Some(index) = f.index else { return .None }
     .Some((plan_field(mut c, table, f), index))
@@ -287,7 +263,7 @@ priv fn plain(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
 /// A field worth suggesting.
 priv fn example_field(q: Asked, t: Type) -> str {
     if t is .Row(tables) {
-        if q.schema.table(tables[0]) is .Some(found) {
+        if seen_table(q, tables[0]) is .Some(found) {
             for i in 0..found.fields.len() {
                 if !(found.fields[i].kind is .Reference(_) | .Json) { return found.fields[i].name.clone() }
             }

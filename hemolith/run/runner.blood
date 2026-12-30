@@ -4,6 +4,8 @@ namespace hemolith.run
 priv struct Runner {
     /// The row at each level.
     priv spots: Vec<Spot>,
+    /// Tables whose rows this login can't read, for what a refusal says.
+    priv unseen: Vec<u32>,
     /// One for each of `Plan.loops`.
     priv states: Vec<LoopState>,
     priv followed: Followed,
@@ -73,6 +75,7 @@ priv fn new_runner(r: Ready, limits: Limits) -> Runner needs { std.sys.Random } 
     for _ in 0..r.plan.loops.len() { states.push(new_state()) }
     Runner {
         spots: Vec.filled(r.levels, EMPTY_SPOT),
+        unseen: r.unseen.clone(),
         states,
         followed: new_followed(),
         short: new_held(SHORT_LIVED),

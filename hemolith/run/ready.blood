@@ -17,6 +17,10 @@ pub struct Ready {
     priv plan: Plan,
     priv steps: Vec<Step>,
     priv needs: Vec<Need>,
+    /// Tables that a refusal could be about once it runs.
+    priv named: Vec<u32>,
+    /// The ones of those whose rows the login can't read.
+    priv unseen: Vec<u32>,
     priv known: view Structure,
     /// The enum types and tables that messages and answers need, once the structure has changed.
     priv next: Option<hemolith.schema.Schema>,
@@ -28,34 +32,70 @@ pub struct Ready {
     priv has_sets: bool,
 }
 
-/// Checks a request before anything runs. `text` is what was parsed. `now` is the moment the request
-/// started, in microseconds since 1970, and it's what `now()` gives.
+/// Checks a request before anything runs, and makes sure that the login behind it may do all of it.
+///
+/// `text` is what was parsed. `now` is the moment the request started, in microseconds since 1970, and
+/// it's what `now()` gives. `may` says whether the login may do something to a table, or to the structure.
+/// It has to give the same answer each time it's asked. [[anything]] is for when there's no login.
 ///
 /// Every statement is checked before any of them runs, so a mistake in the last one beats a failure in
 /// the first.
-pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64) -> Ready from { known } fails { Error } {
-    check_as(request, text, known, params, now, true)?
+///
+/// **A refusal never says whether there's a table that the login can't use.** It's the refusal there'd be
+/// without that table. See `sight.blood`.
+pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    check_as(request, text, known, params, now, true, may)?
 }
 
 /// [[check]], with every shortcut turned off: it looks at every row and follows every route. The answers
 /// have to be the same. It's for tests that make sure of that.
-pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64) -> Ready from { known } fails { Error } {
-    check_as(request, text, known, params, now, false)?
+pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    check_as(request, text, known, params, now, false, may)?
 }
 
-priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool) -> Ready from { known } fails { Error } {
+/// Allows everything, for when nobody's logged in, such as in a test.
+pub fn anything(_: Need) -> bool { true }
+
+priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, may: Need -> bool) -> Ready from { known } fails { Error } {
+    // First as if the login could do anything. If nothing it needs is refused, then nothing that's hidden
+    // made a difference.
+    let first = try check_seeing(request, text, known, params, now, shortcuts, [], true)
+    if first is .Ok(ready) { if first_refused(ready.needs, may) is .None { return allowed(move first?, may) } }
+    // It broke a rule or needs something it can't have. Either could say too much, so it's checked again
+    // without what this login can't see, and only that counts.
+    let hidden = hidden_tables(known.schema, may)
+    let may_restructure = may(Need { action: .Structure, table: 0 })
+    if first is .Err(_) && hidden.is_empty() && (may_restructure || !restructures(request)) { return first? }
+    let ready = check_seeing(request, text, known, params, now, shortcuts, hidden, may_restructure)?
+    if first_refused(ready.needs, may) is .Some(need) { fail not_allowed(need, ready.schema()) }
+    allowed(move ready, may)
+}
+
+priv fn restructures(request: hemolith.query.Request) -> bool {
+    for i in 0..request.statements.len() { if is_structure(request.statements[i]) { return true } }
+    false
+}
+
+/// Notes what a refusal can't show this login, once the request runs.
+priv fn allowed(move ready: Ready, may: Need -> bool) -> Ready {
+    let r = move ready
+    for i in 0..r.named.len() { if !may(Need { action: .Read, table: r.named[i] }) { r.unseen.push(r.named[i]) } }
+    move r
+}
+
+priv fn check_seeing(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, hidden: [u32], may_restructure: bool) -> Ready from { known } fails { Error } {
     let c = new_checker(shortcuts)
-    let result = try statements(mut c, request, text, known.schema, params, now)
+    let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure, params, now })
     match move result {
         .Ok((steps, next)) => {
             let changes = false
             for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
-            let Checker { plan, needs, .. } = move c
+            let Checker { plan, needs, named, .. } = move c
             // A check looks at a row at level 0, even when nothing else has one.
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, needs, known, next, changes, shortcuts, levels, has_sets }
+            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c
@@ -71,7 +111,8 @@ priv fn uses_sets(p: Plan, steps: Vec<Step>) -> bool {
     false
 }
 
-priv fn statements(mut c: Checker, request: hemolith.query.Request, text: [u8], schema: hemolith.schema.Schema, params: Params, now: i64) -> (Vec<Step>, Option<hemolith.schema.Schema>) fails { Stop } {
+priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.schema.Schema>) fails { Stop } {
+    let request = given.request
     let steps: Vec<Step> = []
     let next: Option<hemolith.schema.Schema> = .None
     let at: u64 = 0
@@ -80,8 +121,8 @@ priv fn statements(mut c: Checker, request: hemolith.query.Request, text: [u8], 
         c.totals = .Fine
         let newer: Option<hemolith.schema.Schema> = .None
         {
-            let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { schema }
-            let q = Asked { request, text, schema: latest, params, now }
+            let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { given.everything }
+            let q = Asked { everything: latest, ..given }
             if is_structure(request.statements[at]) {
                 // Commands that follow each other are made together, so new tables can point at each other.
                 let end = at + 1

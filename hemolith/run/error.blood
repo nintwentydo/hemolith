@@ -11,6 +11,9 @@ pub struct Error {
     pub message: str,
     /// For `DeleteBlocked`: what still points at a row that would go.
     pub blockers: Vec<InTheWay>,
+    /// For `DeleteBlocked`: whether rows that this login can't read are in the way, too. There's nothing
+    /// more to say about those.
+    pub hidden_blockers: bool,
 }
 
 /// Rows that stop a delete, through one reference field.
@@ -20,7 +23,7 @@ pub struct InTheWay {
     pub field: str,
     /// How many there are.
     pub count: u64,
-    /// The first few, up to [[MOST_BLOCKERS_SHOWN]]. Only show them to someone who can read the table.
+    /// The first few, up to [[MOST_BLOCKERS_SHOWN]]. They're only there for a login that can read the table.
     pub first: Vec<std.Uuid>,
 }
 
@@ -28,6 +31,8 @@ pub struct InTheWay {
 pub enum Error.Kind {
     // Names.
     UnknownTable, UnknownField, UnknownParam, DuplicateName,
+    /// The login behind the request may not do this to a table it knows about, or to the structure.
+    MissingPermission,
     // What goes with what.
     TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported, TooDeep,
     // Totals, groups and order.
@@ -58,6 +63,7 @@ pub fn Error.code(e: Error) -> str {
         .UnknownField => "unknown_field",
         .UnknownParam => "unknown_param",
         .DuplicateName => "duplicate_name",
+        .MissingPermission => "missing_permission",
         .TypeMismatch => "type_mismatch",
         .BadValue => "bad_value",
         .ManyRows => "many_rows",
@@ -110,7 +116,7 @@ pub fn Error.code(e: Error) -> str {
 
 @cold
 priv fn refusal(kind: Error.Kind, at: Option<hemolith.query.Span>, move message: str) -> Error {
-    Error { kind: kind.clone(), at, message, blockers: [] }
+    Error { kind: kind.clone(), at, message, blockers: [], hidden_blockers: false }
 }
 
 /// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly

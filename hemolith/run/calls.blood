@@ -214,7 +214,7 @@ priv fn rows_or_value(mut c: Checker, q: Asked, p: hemolith.query.Path) -> Optio
     let first = find_name(mut c, q, names[0])?
     if first is .None {
         if names.len() > 1 { fail lost(mut c, q, names[0]) }
-        if q.schema.table_named(names[0].text) is .Some(t) {
+        if seen_table_named(q, names[0].text) is .Some(t) {
             need(mut c, .Read, t.number)
             return .Some(.Rows(SmallTable { source: .Table(t.number), tables: [t.number], at: names[0].span }))
         }
@@ -235,7 +235,7 @@ priv fn small_source(mut c: Checker, q: Asked, p: hemolith.query.Path) -> SmallT
         },
         .None => {
             let choices = level_names(c, q, c.levels.len() - 1)
-            for t in q.schema.tables() { choices.push(t.name.clone()) }
+            choices.append_move(move seen_tables(q))
             fail refuse(mut c, .UnknownTable, names[0].span, "There's no table or way back called '${names[0].text}'. ${suggest(names[0].text, choices)}")
         },
     }
