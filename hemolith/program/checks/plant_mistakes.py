@@ -86,6 +86,8 @@ MISTAKES = [
     ("a parameter can name a table that's hidden", "hemolith/run/sight.blood",
      "    let .Some(t) = q.everything.table_named(name) else { return .None }\n    if hides(q, t.number) { return .None }\n    .Some(t)",
      "    q.everything.table_named(name)", ("params.py",)),
+    ("settings are used before they're checked", "hemolith/server/server.blood",
+     "    let _ = check_settings(settings)?\n    make_room_for_files", "    make_room_for_files", databases("odd_settings")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
      ("    let ready = try hemolith.server.get_ready(settings)\n    let signals = match move ready {\n        .Ok(signals) => signals,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "    std.sys.Signals.close(move signals) ?? ()\n"), ("", ""), KILL),

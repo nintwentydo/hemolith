@@ -12,6 +12,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import statistics
 import struct
 import sys
@@ -20,7 +21,7 @@ import threading
 import time
 import traceback
 
-from real import TROUBLE, Real, Refused, build, uuid7
+from real import TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -506,7 +507,34 @@ def number_not_saved(program):
         check(admin.manage("list_databases")["databases"] == ["new"], "no database can be made after that")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names]
+def odd_settings(program):
+    """Whatever a setting is, the server either works or says what's wrong with it. It never just crashes."""
+    settings = ["port"] + re.findall(r'^        "(\w+)" => (?:s\.|o\.)', (WORKSPACE / "hemolith/program/settings.blood").read_text(), re.M)
+    check(len(settings) > 25, f"only found the settings {settings}")
+    started = 0
+    with Real(program, ("shop",)) as server:
+        for name in settings:
+            for value in (0, 2 ** 64 - 1):
+                server.settings = {name: value}
+                server.begin()
+                until = time.monotonic() + 60
+                while server.alive() and not server.find_port() and time.monotonic() < until:
+                    time.sleep(0.005)
+                if server.find_port():
+                    started += 1
+                    try:
+                        server.client().ask("select 1 as one")
+                    except Refused:
+                        pass  # such as a limit of no work at all
+                    check(server.stop() == 0, f"with {name}={value} it didn't stop cleanly: {server.log()[-300:]}")
+                    continue
+                check(not server.alive(), f"with {name}={value} it neither starts nor ends")
+                code = server.stop(signal.SIGKILL) if server.alive() else server.process.returncode
+                check(code == 1 and "trap" not in server.log() and server.log().count("\n") <= 2, f"with {name}={value} it ended with {code}: {server.log()[-300:]}")
+    print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
+
+
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, odd_settings]
 
 
 def main():

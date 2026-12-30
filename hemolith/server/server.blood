@@ -256,6 +256,7 @@ pub fn serve(settings: Settings)
 /// Every thread that starts afterwards leaves the signals to `serve`. Without that, Linux could give one to a thread that isn't
 /// waiting for it, and the program would end there and then, with requests still running.
 pub fn get_ready(settings: Settings) -> std.sys.SignalWatcher needs { std.sys.Poll, std.sys.Signals } fails { StartError } {
+    let _ = check_settings(settings)?
     make_room_for_files(settings)?
     std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Usr1]) catch { e => fail cannot("watch for signals", e) }
 }
