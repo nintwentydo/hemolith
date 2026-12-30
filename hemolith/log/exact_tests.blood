@@ -91,16 +91,20 @@ test "damage: each thing a block can say is checked, wherever the block is" {
             ("a newer root than the caller has", [say(0, 1, ROOT_AT, 4)], damaged(0, 1)),
             ("a root from after it was written", [say(1, 6, ROOT_AT, 2)], damaged(1, 6)),
             ("no such kind", [say(1, 5, KIND_AT, 3)], damaged(1, 5)),
+            ("no kind at all, on a note", [say(1, 5, KIND_AT, 0)], damaged(1, 5)),
+            ("no kind at all, on records", [say(1, 1, KIND_AT, 0)], damaged(1, 1)),
             ("more than fits in a block", [say(1, 3, USED_AT, ROOM + 1)], damaged(1, 3)),
             ("records that aren't there", [say(1, 1, USED_AT, 0)], damaged(1, 1)),
             ("a note with records in it", [say(1, 5, USED_AT, 1)], damaged(1, 5)),
             ("another version", [say(1, 6, VERSION_AT, 2)], "${Error.OtherVersion { version: 2 }}"),
+            ("a version before the first", [say(1, 6, VERSION_AT, 0)], "${Error.OtherVersion { version: 0 }}"),
             // A generation's blocks have to agree about what came before it.
             ("another base", [say(1, 1, BASE_AT, 1)], damaged(1, 1)),
             ("another count of blocks before", [say(1, 1, PREVIOUS_AT, 1)], damaged(1, 1)),
             ("another base, in the other file", [say(0, 1, BASE_AT, 2)], damaged(0, 1)),
             // And the second has to follow on from the first. Its records do in all of these.
             ("records before it that aren't there", [say(0, 0, BASE_AT, 4), say(0, 1, BASE_AT, 4)], damaged(1, 6)),
+            ("fewer records before it than there are", [say(0, 0, BASE_AT, 2), say(0, 1, BASE_AT, 2)], damaged(1, 6)),
             ("blocks before it that aren't there", [say(0, 0, PREVIOUS_AT, 7), say(0, 1, PREVIOUS_AT, 7)], damaged(1, 6)),
             // No block may say more is safe than there is.
             ("more is safe", [say(1, 1, SAFE_AT, 7)], damaged(1, 6)),
@@ -109,7 +113,9 @@ test "damage: each thing a block can say is checked, wherever the block is" {
             ("an empty record", [say(1, 1, LENGTH_AT, 0)], damaged(1, 1)),
             ("a huge record", [say(1, 2, LENGTH_AT, MAX_RECORD + 1)], damaged(1, 2)),
             ("a number that skips", [say(1, 1, NUMBER_AT, 2)], damaged(1, 1)),
+            ("a number that repeats", [say(1, 2, NUMBER_AT, 2)], damaged(1, 2)),
             ("a batch that stops partway through a record", [say(1, 3, USED_AT, ROOM - 1)], damaged(1, 3)),
+            ("a batch that stops partway through a record's length", [say(1, 1, USED_AT, PREFIX + 100 + 2)], damaged(1, 1)),
             // It isn't one of ours, so the generation ends there, and later blocks say it was safe.
             ("the wrong magic number", [say(1, 1, 4, 0x474c_4d49)], damaged(1, 1)),
         ]
@@ -141,6 +147,10 @@ test "damage: the pieces of a log have to follow on from each other" {
         note.append_move(blank.clone())
         assert answer_to([blank.clone(), note.clone()], NEWEST) == "proven"
         assert answer_to([blank.clone(), note.clone()], Mark { generation: 3, number: 5 }) == damaged(1, 1)
+        let later = batch(Header { base: 5, ..three }, 0, [])
+        later.append_move(blank.clone())
+        assert answer_to([blank.clone(), later.clone()], Mark { generation: 3, number: 5 }) == "proven"
+        assert answer_to([blank.clone(), later.clone()], NEWEST) == damaged(1, 1)
 
         // A note partway through a record.
         let files = by_hand()
@@ -193,18 +203,18 @@ test "damage: a block that reads differently the second time is refused for good
     provide { std.sys.MemFs, DriveState, DiskFs } {
         assert changed_later(by_hand()) == "1 2 3 4 started"
         // Block 3 is the middle of a record, so there's no length or number in it to give a wrong one away.
-        let rows: Vec<(str, Change, str, u64, u64)> = [
-            ("from long ago", say(1, 3, GENERATION_AT, 1), "1 2 ", 1, 3),
-            ("from another place", say(1, 3, INDEX_AT, 4), "1 2 ", 1, 3),
-            ("not ours", say(1, 3, 4, 0), "1 2 ", 1, 3),
-            ("more than fits", say(1, 3, USED_AT, ROOM + 1), "1 2 ", 1, 3),
+        let rows: Vec<(str, Vec<Change>, str, u64, u64)> = [
+            ("from long ago", [say(1, 3, GENERATION_AT, 1), say(1, 3, ROOT_AT, 1)], "1 2 ", 1, 3),
+            ("from another place", [say(1, 3, INDEX_AT, 4)], "1 2 ", 1, 3),
+            ("not ours", [say(1, 3, 4, 0)], "1 2 ", 1, 3),
+            ("more than fits", [say(1, 3, USED_AT, ROOM + 1)], "1 2 ", 1, 3),
             // Record 1 was whole, but it came from a block that can't be trusted.
-            ("the second record skips", say(1, 1, LENGTH_AT + PREFIX + 100 + 4, 9), "", 1, 1),
-            ("from long ago, in the other file", say(0, 0, GENERATION_AT, 2), "1 2 3 ", 0, 0),
+            ("the second record skips", [say(1, 1, LENGTH_AT + PREFIX + 100 + 4, 9)], "", 1, 1),
+            ("from long ago, in the other file", [say(0, 0, GENERATION_AT, 2), say(0, 0, ROOT_AT, 2)], "1 2 3 ", 0, 0),
         ]
         for row in rows {
             let files = by_hand()
-            make(mut files, row.1)
+            for c in row.1 { make(mut files, c) }
             let again = "${damaged(row.3, row.4)} "
             let want = row.2.clone()
             for _ in 0u64..12 - row.2.len() / 2 { want = "$want$again" }

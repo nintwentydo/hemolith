@@ -70,9 +70,9 @@ priv fn build_blocks(first: Header, records: [u8]) -> std.bytes.Bytes {
     out
 }
 
-/// Reads one block's header. It takes any bytes at all. Whether what it says fits its place is for the caller to check.
+/// Reads the header of one whole block, with any bytes at all in it. Whether what it says fits its place is for the caller to check.
 priv fn read_block(block: [u8]) -> Block {
-    if block.len != BLOCK || std.bytes.load_u32_le(block, 4) != MAGIC { return .NotWhole }
+    if std.bytes.load_u32_le(block, 4) != MAGIC { return .NotWhole }
     if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }
     let version = std.bytes.load_u16_le(block, 8)
     if version != VERSION { return .OtherVersion { version: version.to_u64() } }

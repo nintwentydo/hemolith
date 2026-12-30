@@ -95,3 +95,24 @@ test "power: Blood's own simulator agrees" (seed: u64) {
         assert s.passed() && s.edges() > 30
     }
 }
+
+/// Two notes in a row, because the root became safe after the first. Neither is flushed, so the next block can't say they're safe.
+test "power: a note that was never flushed can go missing" {
+    for mix in 0u64..64 {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            let a = new_app(1)
+            {
+                let log = fresh(mut a, small())?
+                defer log.close()
+                app_adds(mut a, log, 300, false)?
+                log.finish(log.switch()?) { m => if (try log.note()).is_err() { fail broken("no note") }; app_root(a, m)? }?
+                log.note()?
+                app_adds(mut a, log, 300, false)?
+                Drive.set_faults(Faults { power: 2 })
+                assert waited(log, 2) == "log_stopped"
+            }
+            Drive.cut(mix)
+            comes_back(mut a)?
+        }
+    }
+}

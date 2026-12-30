@@ -10,11 +10,13 @@ bytes mean, and keeps a small **root** that says which records its data file alr
 - When `wait` returns, that record and every one before it has been flushed to the disk.
 - After a crash, `open` hands back every safe record that the root doesn't cover, in order. It may also hand back a few newer ones
   that were still on their way to the disk. Each record is either whole or not there.
-- If the files are damaged, `open` refuses and says where. The limits below say what it can't notice.
+- If the files are damaged, `open` refuses and says where. The limits below say what it can't notice. `next` checks each block again,
+  and once it has refused one, it hands over nothing more.
 - After a failed write or flush, the log stops and refuses everything until it's opened again. It never tries the flush again,
   because Linux can say yes the second time without having saved anything.
 - There's one exception. If a file can't grow because the disk or a quota is full, only that record is refused, with `DiskFull`, and the
-  log carries on. A flush that says the disk is full still stops it, because that flush may have lost blocks from before.
+  log carries on. The file goes back to its old size first, and if that fails, the log stops. A flush that says the disk is full also
+  stops it, because that flush may have lost blocks from before.
 
 ## How to use it, in order
 
@@ -47,6 +49,10 @@ log.close()
 2. Write a root with `mark` in it, and flush that too.
 
 If it fails, the log won't let go of the old records. While it runs in `finish`, other callers can keep saving.
+
+`finish` has to be called on the log that the `Switch` came from. If a program with several logs mixes them up, the log it calls stops,
+`write_root` isn't called, and nothing is lost. The log that the `Switch` came from still saves records, but it can't switch again until
+it has been opened again.
 
 Before the store writes over an older root, it should look at `opening.root_proven()`. If that's false, the newest root might only be
 in memory after a flush that failed, so the older one has to stay until another root is safe.
@@ -87,6 +93,12 @@ records that free some space, such as deletes. There's also always one block lef
 
 A record is from 1 byte to 64 MB. It takes 20 bytes more than its own length, and each flush uses at least one 4 KB block.
 
+Every other `append` waits while a record is copied into memory. That took about 20 ms for a 64 MB record on the machine it was timed
+on, so split up anything big if other callers are in a hurry.
+
+`note` does nothing if the file is exactly full. The next `append` makes the file bigger, and the flush after it says what the note
+would have.
+
 ## The bytes
 
 Everything is little-endian. A file is a row of 4,096-byte blocks, and each has a 64-byte header:
@@ -126,7 +138,8 @@ From the workspace root:
 ```sh
 blood test hemolith/log --release                                    # everything that needs no real disk
 blood test hemolith/log --engine native --show-output -k "model"     # how many situations the models tried, and the steps that break each mistake
-python3 hemolith/log/checks/mistakes.py FOLDER                       # plants one mistake at a time, and shows which tests notice
+python3 hemolith/log/checks/mistakes.py FOLDER                       # plants one mistake at a time, and runs the tests that have to notice
+python3 hemolith/log/checks/mistakes.py FOLDER --all                 # the same, and shows which other tests notice too
 
 blood build hemolith.log_check.main --release -o ./log_check
 python3 hemolith/log/checks/kill.py ./log_check 1600 FOLDER...       # kills a real program, and reads its files without Blood
@@ -140,7 +153,7 @@ python3 hemolith/log/checks/timing.py ./log_check FOLDER...
 | `ordinary` | One caller and a good disk |
 | `power` | Cut the power at every write and flush, with 16 different mixes of the unflushed 512-byte pieces landing each time. Then cut it again while it recovers |
 | `errors` | Fail every write, flush and read in turn, with a broken disk and a full one, and fill the disk or a quota at 200 sizes a seed |
-| `damage` | Spoil every block in 20 ways, swap and shorten the files, and open bytes that no log ever wrote |
+| `damage` | Spoil every block in 20 ways, swap and shorten the files, and open bytes that no log ever wrote. Change one number at a time in files built by hand, and check that exactly the right block is refused, both in `open` and when `next` reads it again |
 | `threads` | Many callers at once on real threads. When `wait` returns, the flushed bytes alone have to hold the record, and nobody waits for ever |
 | `model` | Try every order of events in the design, without the code |
 
@@ -149,4 +162,4 @@ What they don't show:
 - No real power cut has been tried. The simulated disk lands or loses whole 512-byte pieces, and a real one may do something else.
 - `kill.py` only stops the program. Linux still holds what wasn't flushed, so it can't show a missing flush.
 - The models are written by hand from the design. They can't tell whether the code still matches it.
-- Only Linux has been tried, on ext4 and xfs. Elsewhere the log uses the slower full flush.
+- Only Linux has been tried, on ext4 and xfs. Elsewhere the log uses the slower full flush, and the tests only check that it picks it.

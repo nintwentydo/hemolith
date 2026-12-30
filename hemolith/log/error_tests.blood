@@ -277,3 +277,8 @@ test "errors: a file that was still growing when the program died has a safe siz
         }
     }
 }
+
+test "errors: only a full disk or a quota counts as full" {
+    for code in 0i32..200 { assert is_full(std.sys.io(.Other { code }, "write")) == (code == std.os.ENOSPC || code == EDQUOT) }
+    assert !is_full(std.sys.io(.UnexpectedEof, "write"))
+}

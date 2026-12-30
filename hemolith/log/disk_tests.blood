@@ -38,7 +38,14 @@ priv struct Faults {
 }
 
 @derive(Copy)
-priv struct Counts { priv edges: u64 = 0, priv writes: u64 = 0, priv flushes: u64 = 0, priv reads: u64 = 0 }
+priv struct Counts {
+    priv edges: u64 = 0,
+    priv writes: u64 = 0,
+    priv flushes: u64 = 0,
+    /// How many of those flushes were `.Stable`.
+    priv stable: u64 = 0,
+    priv reads: u64 = 0,
+}
 
 priv struct Going { priv at: u64, priv bytes: Vec<u8> }
 
@@ -211,6 +218,7 @@ priv layer DriveState(): Drive {
         let failed: Option<std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.edges += 1
             d.counts.flushes += 1
+            if how is .Stable { d.counts.stable += 1 }
             let f = d.faults
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush {

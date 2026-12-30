@@ -204,10 +204,8 @@ priv fn line_up(mut s: State) -> Step {
 /// to look for themselves.
 priv fn pass_on(log: Log) {
     let gate = log.state.with { mut s =>
-        if s.busy { Option<std.sync.Shared<std.sync.Latch>>.None } else {
-            s.led = false
-            Option<std.sync.Shared<std.sync.Latch>>.Some(std.mem.replace(mut s.next, new_gate(true)))
-        }
+        if s.busy { Option<std.sync.Shared<std.sync.Latch>>.None }
+        else { Option<std.sync.Shared<std.sync.Latch>>.Some(std.mem.replace(mut s.next, new_gate(true))) }
     }
     if move gate is .Some(g) { open_gate(move g) }
 }
@@ -259,8 +257,8 @@ priv fn run_turn(log: Log, move t: Turn) needs { std.sys.Fs } {
     // Never flush again after a failure. Linux forgets the blocks it couldn't write, so a second try looks fine and isn't.
     if failed.is_some() { stop(log, failed) }
     log.state.with { mut s =>
-        // Something else may have stopped the log meanwhile, and then nobody hears "saved".
-        if !s.stopped && !note {
+        // If this failed, or something else stopped the log meanwhile, nobody looks at these again.
+        if !note {
             s.safe = t.last
             if !t.switched { s.safe_blocks = t.header.index + blocks_for(t.records.len()) }
         }
@@ -347,31 +345,34 @@ priv fn take_turns(log: Log, look: (mut State) -> Step) -> u64 needs { std.sys.F
 /// If nobody is flushing, the caller flushes everything that's pending. Otherwise it waits, and one of the waiting callers does
 /// the next flush for all of them.
 pub fn Log.wait(log: Log, number: u64) needs { std.sys.Fs } fails { Error } {
-    let _ = take_turns(log) { mut s =>
-        if number == 0 || number > s.last { Step.Refuse { error: .NoSuchRecord } }
-        else if number <= s.safe { .Done { number } }
-        else if !s.busy { .Write { turn: begin_flush(mut s) } }
-        // The running turn only covers this record if it was there when the turn took its batch.
-        else if number <= s.taken { .Wait { gate: s.now.share(), leads: false } }
-        else { line_up(mut s) }
-    }?
+    let _ = take_turns(log) { mut s => wait_for(mut s, number) }?
+}
+
+priv fn wait_for(mut s: State, number: u64) -> Step {
+    if number == 0 || number > s.last { Step.Refuse { error: .NoSuchRecord } }
+    else if number <= s.safe { .Done { number } }
+    else if !s.busy { .Write { turn: begin_flush(mut s) } }
+    // The running turn only covers this record if it was there when the turn took its batch.
+    else if number <= s.taken { .Wait { gate: s.now.share(), leads: false } }
+    else { line_up(mut s) }
 }
 
 /// For when things go quiet. Says in the log that everything so far is safe, so that damage to the last flush can't pass for a
 /// power cut. It isn't flushed, because it's true even if it never reaches the disk. It does nothing if there's nothing new to
 /// say, or if the log is busy.
 pub fn Log.note(log: Log) needs { std.sys.Fs } fails { Error } {
-    let _ = take_turns(log) { mut s =>
-        // After this has written its note, there's nothing new to say.
-        let nothing_new = s.said == s.safe && s.said_root == s.root
-        if s.busy || !s.pending.is_empty() || nothing_new || s.next_block >= size_of(s) { Step.Done { number: 0 } } else {
-            begin(mut s)
-            let header = next_header(mut s, .Note)
-            // `safe_blocks` doesn't count it until a flush covers it.
-            s.next_block += 1
-            .Write { turn: Turn { header, records: std.bytes.Bytes.new(), last: s.safe, switched: false } }
-        }
-    }?
+    let _ = take_turns(log) { mut s => say_it(mut s) }?
+}
+
+priv fn say_it(mut s: State) -> Step {
+    // After this has written its note, there's nothing new to say.
+    let nothing_new = s.said == s.safe && s.said_root == s.root
+    if s.busy || !s.pending.is_empty() || nothing_new || s.next_block >= size_of(s) { return .Done { number: 0 } }
+    begin(mut s)
+    let header = next_header(mut s, .Note)
+    // `safe_blocks` doesn't count it until a flush covers it.
+    s.next_block += 1
+    .Write { turn: Turn { header, records: std.bytes.Bytes.new(), last: s.safe, switched: false } }
 }
 
 /// Flushes what's pending in this file, then sends new records to the other one, so that the caller can make a new root and let

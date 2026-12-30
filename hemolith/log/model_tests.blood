@@ -405,10 +405,14 @@ priv fn holds_with(records: u8, notes: u8, switches: u8, troubles: u8) needs { s
     found.verdict.assert_proved()
 }
 
+/// The bigger models take 5 to 20 seconds by themselves, and longer on a busy machine, so each has a longer limit.
+@timeout(ms: 120_000)
 test "model of the files: four records, a note and a switch, with two troubles" { holds_with(4, 1, 1, 2) }
 
+@timeout(ms: 120_000)
 test "model of the files: three records, a note and two switches, with two troubles" { holds_with(3, 1, 2, 2) }
 
+@timeout(ms: 120_000)
 test "model of the files: two records, a note and a switch, with three troubles" { holds_with(2, 1, 1, 3) }
 
 test "model of the files: notices the planted mistakes" (seed: u64) {
@@ -484,7 +488,8 @@ priv struct Queue {
 @derive(Eq, Copy)
 priv enum Move { Goes { who: u8 }, Fails { who: u8 }, Leaves { who: u8 }, Rest }
 
-priv struct Sharing { priv slip: Slip, priv jobs: Vec<Job>, priv each: u8, priv room: u8, priv failures: u8, priv refusals: u8 }
+/// `limit` is how many records can be pending before an append has to flush them first.
+priv struct Sharing { priv slip: Slip, priv jobs: Vec<Job>, priv each: u8, priv room: u8, priv limit: u8 = 9, priv failures: u8, priv refusals: u8 }
 
 /// How many records fit after a file has grown, or after a switch. More than one, so that one caller's turn can serve another.
 priv const STEP: u8 = 2
@@ -542,11 +547,13 @@ priv fn q_leave(mut c: Caller, to: Place, slip: Slip) {
 }
 
 /// The first look at the state, for each job.
-priv fn q_start(mut q: Queue, mut c: Caller, slip: Slip) {
+priv fn q_start(mut q: Queue, mut c: Caller, slip: Slip, limit: u8) {
     if q.stopped { q_leave(mut c, .Refused, slip); return }
     match c.job {
         .Save | .Add => {
-            if q.room > 0 {
+            if q.last - q.taken >= limit {
+                if q.busy { q_line_up(mut q, mut c, .Start) } else { q_begin(mut q, mut c, slip); q.taken = q.last; c.at = .Flushing; c.then = .Start }
+            } else if q.room > 0 {
                 q.room -= 1
                 q.last += 1
                 c.number = q.last
@@ -574,10 +581,10 @@ priv fn q_start(mut q: Queue, mut c: Caller, slip: Slip) {
     }
 }
 
-priv fn q_step(mut q: Queue, who: u64, slip: Slip) {
+priv fn q_step(mut q: Queue, who: u64, slip: Slip, limit: u8) {
     let c = q.callers[who]
     match c.at {
-        .Start => q_start(mut q, mut c, slip),
+        .Start => q_start(mut q, mut c, slip, limit),
         .Growing => { q.room += STEP; c.at = .LetsGo },
         .Look => {
             if slip == .NoStopCheck && c.number <= q.safe { q_leave(mut c, .Told, slip) }
@@ -596,7 +603,7 @@ priv fn q_step(mut q: Queue, who: u64, slip: Slip) {
         .Counts => { if !q.stopped || slip == .NoStopCheck { q.safe = if slip == .NewestCountsAsSaved { q.last } else { q.taken } }; c.at = .LetsGo },
         .LetsGo => { q.busy = false; c.gate = q.now; c.at = .Opens },
         .Opens => { if slip != .NextNotWoken { q.open = q.open | (1u16 << c.gate) }; c.gate = UNSET; q_go_on(mut c) },
-        .PassesOn => if q.busy { q_go_on(mut c) } else { q.led = false; c.gate = new_next(mut q); c.at = .Opens },
+        .PassesOn => if q.busy { q_go_on(mut c) } else { c.gate = new_next(mut q); c.at = .Opens },
         // The new root is safe, or the log had stopped.
         .Finishes => if q.stopped { c.at = .Refused } else { q.switching = false; c.at = .Told },
         .Told | .Added | .Refused => { c.more -= 1; c.number = 0; c.at = .Start },
@@ -638,7 +645,7 @@ impl verify.Model<Queue, Move> for Sharing {
     fn step(m: Self, s: Queue, a: Move) -> Option<Queue> {
         let q = s.clone()
         match a {
-            .Goes { who } => q_step(mut q, who.to_u64(), m.slip),
+            .Goes { who } => q_step(mut q, who.to_u64(), m.slip, m.limit),
             .Fails { who } => {
                 let c = q.callers[who.to_u64()]
                 // A full disk only refuses the record. A flush that fails stops the log.
@@ -679,31 +686,43 @@ impl verify.Named<Move> for Sharing {
 priv fn sharing_holds(m: Sharing) needs { std.test.Asserts } {
     let spec = verify.spec<Sharing, Queue, Move>(m.clone())
     let found = spec.try_explore(.{ name: "callers", deadlock: true })
-    let _ = dbg("${m.jobs}, ${m.each} each, room for ${m.room}, ${m.failures} failed flushes, ${m.refusals} full disks: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Move, Sharing>(m, found.verdict)}")
+    let _ = dbg("${m.jobs}, ${m.each} each, room for ${m.room}, ${m.limit} can be pending, ${m.failures} failed flushes, ${m.refusals} full disks: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Move, Sharing>(m, found.verdict)}")
     found.verdict.assert_proved()
     spec.try_liveness(found.space, .{ name: "callers" }).assert_proved()
 }
 
+@timeout(ms: 120_000)
 test "model of the callers: three save twice each, and a flush fails" {
     sharing_holds(Sharing { slip: .Nothing, jobs: [.Save, .Save, .Save], each: 2, room: 9, failures: 1, refusals: 0 })
 }
 
+@timeout(ms: 120_000)
 test "model of the callers: four save, and a flush fails" { sharing_holds(Sharing { slip: .Nothing, jobs: [.Save, .Save, .Save, .Save], each: 1, room: 9, failures: 1, refusals: 0 }) }
 
+@tag("slow")
+@timeout(ms: 120_000)
 test "model of the callers: two only add, two save, and the file has to grow" {
     sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Add, .Save, .Save], each: 1, room: 0, failures: 1, refusals: 1 })
 }
 
+@timeout(ms: 120_000)
 test "model of the callers: one adds twice, one saves twice, and one switches twice" {
     sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Save, .Switch], each: 2, room: 1, failures: 1, refusals: 1 })
 }
 
+@timeout(ms: 120_000)
 test "model of the callers: two switch at once, one adds and one saves" {
     sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Save, .Switch, .Switch], each: 1, room: 0, failures: 1, refusals: 0 })
 }
 
+@timeout(ms: 120_000)
 test "model of the callers: one writes notes while others add, save and switch" {
     sharing_holds(Sharing { slip: .Nothing, jobs: [.Note, .Add, .Save, .Switch], each: 1, room: 0, failures: 0, refusals: 1 })
+}
+
+@timeout(ms: 120_000)
+test "model of the callers: two only add, one saves, and only one record can be pending" {
+    sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Add, .Save], each: 2, room: 9, limit: 1, failures: 1, refusals: 0 })
 }
 
 test "model of the callers: notices the planted mistakes" {
@@ -715,7 +734,8 @@ test "model of the callers: notices the planted mistakes" {
         (Sharing { slip: .NextNotWoken, ..saves.clone() }, "state"), (Sharing { slip: .NextLeaderLeaves, ..saves.clone() }, "state"),
         (Sharing { slip: .LedNeverCleared, ..saves.clone() }, "state"), (Sharing { slip: .StopWakesOnlySome, ..saves.clone() }, "state"),
         // These only matter when somebody turns out not to need a turn, because there's room now or because the disk was full. A switch
-        // that's refused can't leave anyone behind, because whoever switched first took a turn, and that woke them.
+        // that's refused can't leave anyone behind, and neither can an append that waited because too much was pending. Somebody else
+        // must have taken a turn for that to change, and that woke them.
         (Sharing { slip: .LeaderSaysNothing, jobs: [.Add, .Add, .Save], each: 1, room: 0, failures: 0, refusals: 0 }, "state"),
         (Sharing { slip: .RefusedLeaderSaysNothing, jobs: [.Add, .Add, .Save], each: 1, room: 1, failures: 0, refusals: 1 }, "state"),
     ]

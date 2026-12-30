@@ -29,8 +29,10 @@ priv fn wait_for_a_leader(log: Log) needs { std.tasks.Tasks } {
 }
 
 /// Puts the test itself in line, as a caller with nothing to do.
-priv fn in_line(log: Log) -> std.sync.Shared<std.sync.Latch> {
-    let step = log.state.with { mut s => line_up(mut s) }
+priv fn in_line(log: Log) -> std.sync.Shared<std.sync.Latch> { gate_of(log.state.with { mut s => line_up(mut s) }) }
+
+/// The gate a step says to wait at, or a closed one if it says anything else.
+priv fn gate_of(move step: Step) -> std.sync.Shared<std.sync.Latch> {
     match move step { .Wait { gate, .. } => gate, .Done { .. } | .Refuse { .. } | .Write { .. } | .Grow { .. } => new_gate(true) }
 }
 
@@ -200,9 +202,11 @@ test "threads: whoever is first in line is woken by this turn, and the rest by t
             let _ = log.append(0, "during the first turn")?
             let leader = in_line(log)
             let behind = in_line(log)
-            let early = (is_open(leader), is_open(behind))
+            // This record is in the batch, so whoever waits for it mustn't wait for the turn after.
+            let covered = gate_of(log.state.with { mut s => wait_for(mut s, n * 3 + 1) })
+            let early = (is_open(leader), is_open(behind), is_open(covered))
             run_turn(log, move turn)
-            let first_turn = (is_open(leader), is_open(behind))
+            let first_turn = (is_open(leader), is_open(behind), is_open(covered))
             let safe = log.state.with { mut s => s.safe }
             // The leader looks again, finds nobody busy, and takes everyone's records.
             let another = log.state.with { mut s => begin_flush(mut s) }
@@ -213,12 +217,33 @@ test "threads: whoever is first in line is woken by this turn, and the rest by t
             std.sync.Shared.release(move leader)
             std.sync.Shared.release(move behind)
             std.sync.Shared.release(move late)
-            assert early == (false, false)
-            assert first_turn == (true, false)
+            std.sync.Shared.release(move covered)
+            assert early == (false, false, false)
+            assert first_turn == (true, false, true)
             assert safe == n * 3 + 1
             assert second_turn == (true, true)
         }
         assert waited(log, 12) == "12"
+    }
+}
+
+test "threads: a note takes its turn like everyone else" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, Options { first_size: 1 << 20, ..small() })?
+        defer log.close()
+        app_adds(mut a, log, 1, false)?
+        app_waits(mut a, log, 1)?
+        let step = log.state.with { mut s => say_it(mut s) }
+        let second = answer(try log.append(0, "second"))
+        // Nobody else can start a flush until the note is written, or it might land on top of theirs.
+        let behind = gate_of(log.state.with { mut s => wait_for(mut s, 2) })
+        let early = is_open(behind)
+        let wrote = match move step { .Write { turn } => { run_turn(log, move turn); true }, .Wait { gate, .. } => { std.sync.Shared.release(move gate); false }, .Done { .. } | .Refuse { .. } | .Grow { .. } => false }
+        let late = is_open(behind)
+        std.sync.Shared.release(move behind)
+        assert wrote && !early && late
+        assert second == "2" && waited(log, 2) == "2"
     }
 }
 

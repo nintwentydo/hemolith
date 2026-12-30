@@ -57,6 +57,8 @@ test "ordinary: one save is one write and one flush" {
         let after = Drive.counts()
         assert before.edges == 0
         assert after.writes == 1 && after.flushes == 1
+        // The faster flush is enough on Linux, because the file's size hasn't changed.
+        assert after.stable == (if std.os.linux() { 0 } else { 1 })
     }
 }
 
@@ -72,19 +74,24 @@ test "ordinary: a note is one write, no flush, and only when there's something t
         log.note()?
         let pending = Drive.counts().edges
         app_waits(mut a, log, 1)?
+        // There's something to say now, but the next flush will say it.
+        app_adds(mut a, log, 300, false)?
+        log.note()?
+        let still_pending = Drive.counts().edges
+        app_waits(mut a, log, 2)?
         log.note()?
         log.note()?
         let c = Drive.counts()
         // It's in a block of its own, straight after the record's.
-        let block = read_block(Drive.bytes(1, false).view_of()[2 * BLOCK..3 * BLOCK])
+        let block = read_block(Drive.bytes(1, false).view_of()[3 * BLOCK..4 * BLOCK])
         app_switches(mut a, log, 0)?
         log.note()?
-        assert quiet == 0 && pending == 0
-        assert c.writes == 2 && c.flushes == 1
-        assert block is .Whole { header } && header.kind == .Note && header.safe_blocks == 2 && header.root == 3
+        assert quiet == 0 && pending == 0 && still_pending == 2
+        assert c.writes == 3 && c.flushes == 2
+        assert block is .Whole { header } && header.kind == .Note && header.safe_blocks == 3 && header.root == 3
         // After a switch it also says the old file and the new root are safe.
         let next = read_block(Drive.bytes(0, false).view_of()[0..BLOCK])
-        assert next is .Whole { header: h } && h.kind == .Note && h.previous_blocks == 2 && h.root == 4 && h.base == 1
+        assert next is .Whole { header: h } && h.kind == .Note && h.previous_blocks == 3 && h.root == 4 && h.base == 2
     }
 }
 
@@ -259,6 +266,26 @@ test "ordinary: an append flushes what's waiting when there's too much of it" {
     }
 }
 
+test "ordinary: the smallest sizes there can be still work" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let tiny = Options { first_size: 0, step: 0, kept_back: 0, pending_limit: 0 }
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, tiny)?
+            defer log.close()
+            assert Drive.size(0) == 2 * BLOCK && Drive.size(1) == 2 * BLOCK
+            for i in 0u64..12 { app_adds(mut a, log, SIZES[i], false)? }
+            app_waits(mut a, log, 12)?
+            app_switches(mut a, log, 3)?
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, a.tried.len())?
+        }
+        let all = a.tried.len()
+        come_back(mut a, tiny)?.close()
+        assert a.tried.len() == all
+    }
+}
+
 /// What opening says about the newest root, without starting.
 priv fn proven(mut a: App) -> bool needs { std.sys.Fs } fails { Wrong } {
     let o = come_back(mut a, small())?
@@ -282,6 +309,30 @@ test "ordinary: opening knows whether the log shows that the newest root is safe
         // Any block shows it, and a note will do.
         log.note()?
         assert proven(mut a)?
+    }
+}
+
+test "ordinary: a note says each new root once, even after a switch with nothing to write" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        app_switches(mut a, log, 0)?
+        // The switch's own root is two writes and flushes away from the log's. Only count the log's.
+        let before = Drive.counts().writes
+        let roots: Vec<u64> = Vec.new<u64>()
+        log.finish(log.switch()?) { m =>
+            // Generation 4's root is safe, and no block says so yet, because the switch had nothing to write.
+            for _ in 0u64..2 { if (try log.note()).is_err() { fail broken("no note") } }
+            roots.push(Drive.counts().writes - before)
+            if read_block(Drive.bytes(1, false).view_of()[0..BLOCK]) is .Whole { header } { roots.push(header.root) }
+            app_root(a, m)?
+        }?
+        let after = Drive.counts().writes
+        for _ in 0u64..2 { log.note()? }
+        roots.push(Drive.counts().writes - after)
+        assert roots == [1, 4, 1]
     }
 }
 
@@ -336,6 +387,50 @@ test "ordinary: a switch from another log stops this one, and the other can stil
         assert again == "log_still_switching"
         comes_back(mut a)?
         assert a.tried.len() == 2
+    }
+}
+
+/// A switch from a log that was made later, and is closed now.
+priv fn from_elsewhere() -> Option<Switch> needs { std.sys.Fs } {
+    let c = new_app(1)
+    let made: Option<Halfway> = try halfway(mut c)
+    match move made { .None => .None, .Some(h) => { let Halfway { log, switched } = move h; log.close(); .Some(move switched) } }
+}
+
+test "ordinary: a switch from a newer log stops this one too" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let Halfway { log: one, switched } = halfway(mut a)?
+        defer one.close()
+        let theirs = provide { std.sys.MemFs, DriveState, DiskFs } { from_elsewhere() }
+        let heard = match move theirs { .Some(s) => finished(one, move s), .None => "no other log" }
+        assert heard == "log_stopped, didn't ask"
+        assert finished(one, move switched) == "log_stopped, didn't ask"
+    }
+}
+
+test "ordinary: a note does nothing when the file is exactly full" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        app_adds(mut a, log, 300, false)?
+        log.finish(log.switch()?) { m =>
+            // Seven blocks of records, and a note in the last one.
+            for _ in 0u64..7 { if (try app_adds(mut a, log, ROOM - PREFIX, true)).is_err() { fail broken("no room") } }
+            if waited(log, 8) != "8" || (try log.note()).is_err() { fail broken("no note") }
+            app_root(a, m)?
+        }?
+        // The new root is safe, so there's something to say, and nowhere to say it.
+        assert log.used() == 8 * BLOCK
+        Drive.set_faults(Faults {})
+        log.note()?
+        assert Drive.counts().writes == 0 && log.used() == 8 * BLOCK
+        // The next append grows the file, and its flush says it.
+        app_adds(mut a, log, 1, false)?
+        app_waits(mut a, log, 9)?
+        assert Drive.size(0) == 14 * BLOCK
+        assert proven(mut a)?
     }
 }
 
