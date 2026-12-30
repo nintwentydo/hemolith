@@ -14,6 +14,10 @@ priv struct Asking {
     priv checks: Vec<NewCheck>,
 }
 
+/// What copying one table's structure counts as, in comparisons. It allows a hundred thousand of them in
+/// one request.
+priv const EFFORT_PER_TABLE: u64 = 200
+
 /// A check written in this request, so that a mistake in it can be pointed at.
 priv struct NewCheck { priv table: str, priv condition: hemolith.query.ExprId }
 
@@ -23,6 +27,8 @@ priv fn structure(mut c: Checker, q: Asked, statements: [hemolith.query.Statemen
     // Someone who can't do this isn't told what's wrong with it, because that could say what's there.
     if !q.may_restructure { fail refuse(mut c, .MissingPermission, NOWHERE, "This request would change the structure of this database, and this login isn't allowed to. Nothing was changed.") }
     need(mut c, .Structure, 0)
+    // It makes a copy of the whole structure.
+    take_effort(mut c, q.everything.tables().len().saturating_add(statements.len()).saturating_mul(EFFORT_PER_TABLE), NOWHERE)?
     let a = Asking { changes: [], places: [], agreed: [], checks: [] }
     for i in 0..statements.len() { ask(mut c, q, mut a, statements[i])? }
     let made = try hemolith.schema.apply(q.everything, a.changes, q.now)

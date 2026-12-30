@@ -203,6 +203,7 @@ priv fn path(mut c: Checker, q: Asked, p: hemolith.query.Path) -> Named fails { 
     let names = q.request.path(p)
     if names.is_empty() { fail refuse(mut c, .UnknownField, NOWHERE, "A name is missing here.") }
     if c.sees_headings && names.len() == 1 {
+        take_effort(mut c, c.headings.len(), names[0].span)?
         for i in 0..c.headings.len() {
             if c.headings[i].name == names[0].text {
                 let kind = c.headings[i].kind.clone()

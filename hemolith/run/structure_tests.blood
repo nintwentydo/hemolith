@@ -2,10 +2,10 @@
 namespace hemolith.run
 
 priv const TWO_TABLES: str = "
-    create table Person (name text unique, size int check (size > 0) optional, rate decimal(1) optional, day date optional, at timestamp optional, extra json optional);
+    create table Person (name text unique, size int check (size > 0) optional, day date optional, at timestamp optional, extra json optional);
     create table Friend (a references Person, b references Person, between a and b inverse friends);
     create table Follow (who references Person, whom references Person, from who to whom);
-    create table Chat (title text, named by title);
+    create table Chat (title text, size int optional, rate decimal(1) optional, named by title);
     insert into Person set name = 'Ann', size = 1"
 
 /// The code for a request on its own copy of [[TWO_TABLES]], or "fine". A refused one has to change nothing.
@@ -107,9 +107,10 @@ test "half of a two-part character is refused in JSON, wherever it's written" {
     }
 }
 
-/// What the owner hears, and what someone hears who can change the structure but can't read a row.
+/// What the owner hears, and what someone hears who can change the structure but can't read a row. Chat has
+/// no `check`, because looking at one would also note that the table could be named.
 priv fn both_hear(text: str) -> (str, str) needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.schema.Error } {
-    let store = store_with("$TWO_TABLES; insert into Person set name = 'Bo', size = 1, rate = 1.5")?
+    let store = store_with("$TWO_TABLES; insert into Chat set title = 'One', size = 1, rate = 1.5; insert into Chat set title = 'Two', size = 1")?
     defer MemoryStore.release(move store)
     let before = hemolith.schema.save(store.schema())?
     let owner = say(store, text, Params.new(), anything)
@@ -120,13 +121,13 @@ priv fn both_hear(text: str) -> (str, str) needs { std.sys.Clock, std.sys.Random
 
 test "changing the structure doesn't give away a row's ID to someone who can't read it" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let (owner, other) = both_hear("alter table Person alter column rate type int")?
-        assert owner.starts_with("does_not_fit at 32..36: This doesn't suit what's already saved: a value in the row with the ID ")
-        assert other == "does_not_fit at 32..36: This doesn't suit what's already saved: a value in a row that this login can't read doesn't fit. []"
+        let (owner, other) = both_hear("alter table Chat alter column rate type int")?
+        assert owner.starts_with("does_not_fit at 30..34: This doesn't suit what's already saved: a value in the row with the ID ")
+        assert other == "does_not_fit at 30..34: This doesn't suit what's already saved: a value in a row that this login can't read doesn't fit. []"
 
-        let (owner2, other2) = both_hear("alter table Person add unique (size)")?
-        assert owner2.starts_with("unique_clash at nowhere: Two rows of Person have the same size, which has to be unique: ")
-        assert other2 == "unique_clash at nowhere: Two rows of Person have the same size, which has to be unique. []"
+        let (owner2, other2) = both_hear("alter table Chat add unique (size)")?
+        assert owner2.starts_with("unique_clash at nowhere: Two rows of Chat have the same size, which has to be unique: ")
+        assert other2 == "unique_clash at nowhere: Two rows of Chat have the same size, which has to be unique. []"
     }
 }
 
@@ -142,5 +143,26 @@ test "a rule that can't be worked out is named, with no place in the request" {
             ("alter table T add check (n > 7)", "check_failed at nowhere: This breaks a rule of T, which is check (n > 7). []"),
             ("alter table T add check (big / 0 > 7)", "divide_by_zero at nowhere: $why (big / 0 > 7). This divides by zero. []"),
         ] { assert say(store, text.clone(), Params.new(), anything) == said }
+    }
+}
+
+test "a request that takes too much checking is refused, not left running" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a int)")?
+        defer MemoryStore.release(move store)
+        let sums: Vec<str> = ["a+${i + 10}" for i in 0..12_000u64]
+        let tables: Vec<str> = ["create table A$i (a int); insert into A$i set a = 1" for i in 0..2_000u64]
+        for text in [
+            "select a from T group by a, ${std.text.join(sums, ",")} order by ${std.text.join(sums, ",")}",
+            "select distinct ${std.text.join(sums, ",")} from T order by ${std.text.join(sums, ",")}",
+            std.text.join(tables, ";"),
+        ] {
+            let said = say(store, text, Params.new(), anything)
+            assert said.starts_with("work_limit ") && said.contains("too much in this request to check")
+        }
+        // A big request that makes sense is fine.
+        let some = std.text.join(sums[0..500].to_vec(), ",")
+        assert say(store, "select distinct $some from T order by $some", Params.new(), anything).starts_with("changed")
+        assert say(store, std.text.join(tables[0..200].to_vec(), ";"), Params.new(), anything).starts_with("changed 200")
     }
 }

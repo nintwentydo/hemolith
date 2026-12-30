@@ -20,24 +20,48 @@ pub enum Param {
 }
 
 /// Values by name. A name that comes twice keeps its last value.
-pub struct Params { priv names: Vec<str>, priv values: Vec<Param> }
+pub struct Params {
+    priv names: Vec<str>,
+    priv values: Vec<Param>,
+    /// Where each name is, in the order of the names, so that a request with thousands is quick to check.
+    priv sorted: Vec<u32>,
+}
 
-pub fn Params.new() -> Params { Params { names: [], values: [] } }
+pub fn Params.new() -> Params { Params { names: [], values: [], sorted: [] } }
 
 pub fn Params.set(mut p: Params, move name: str, move value: Param) {
-    for i in 0..p.names.len() {
-        if p.names[i] == name {
-            p.values[i] = value
-            return
-        }
+    let (place, found) = param_place(p, name)
+    if found is .Some(i) {
+        p.values[i] = value
+        return
     }
+    let number = p.names.len().to_u32()
+    // `place` is never past the end, so the second way never happens.
+    p.sorted.insert(place, number) catch { std.NotFound { .. } => p.sorted.push(number) }
     p.names.push(name)
     p.values.push(value)
 }
 
-priv fn Params.get(p: Params, name: str) -> Option<view Param> from { p } {
-    for i in 0..p.names.len() { if p.names[i] == name { return p.values.get_view(i) } }
-    .None
+priv fn find_param(p: Params, name: str) -> Option<view Param> from { p } {
+    let (_, found) = param_place(p, name)
+    let .Some(i) = found else { return .None }
+    p.values.get_view(i)
+}
+
+/// Where a name goes in `sorted`, and which one it is if it's there.
+priv fn param_place(p: Params, name: str) -> (u64, Option<u64>) {
+    let low: u64 = 0
+    let high = p.sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let i = p.sorted[middle].to_u64()
+        match p.names[i].cmp(name) {
+            .Less => low = middle + 1,
+            .Equal => return (middle, .Some(i)),
+            .Greater => high = middle,
+        }
+    }
+    (low, .None)
 }
 
 /// The type of an expression or a column.
