@@ -39,6 +39,7 @@ enum {
     MADE = 4,      // a file or folder that wasn't there
     RENAMED = 5,   // the rest is the new path
     REMOVED = 6,   // the rest is where the file still is, or nothing for a folder
+    ZEROS = 7,     // a write over nothing but zeros. The rest is how many there were (u64). New files are full of these.
 };
 struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 
@@ -118,6 +119,13 @@ static void note(uint32_t kind, const char *path, uint64_t offset, uint64_t len,
     journal_len += all;
 }
 
+static int all_zeros(const char *bytes, size_t len) { return !len || (!bytes[0] && !memcmp(bytes, bytes + 1, len - 1)); }
+
+static void note_write(const char *path, uint64_t offset, uint64_t len, const char *old) {
+    if (all_zeros(old, len)) note(ZEROS, path, offset, sizeof len, &len);
+    else note(WRITE, path, offset, len, old);
+}
+
 static void note_size(int fd, const char *path, uint64_t to, int always) {
     struct stat s;
     if (fstat(fd, &s)) broken("the size of a file");
@@ -139,7 +147,7 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     }
     step();
     note_size(fd, path, offset + len, 0);
-    note(WRITE, path, offset, len, old);
+    note_write(path, offset, len, old);
     *dirty(path) = 1;
     ssize_t done = REAL(pwrite)(fd, bytes, len, offset);
     pthread_mutex_unlock(&turn);
@@ -256,15 +264,20 @@ static void lose(int fd, const char *path) {
         name[h.path_len] = 0;
         int is_it = !strcmp(name, path);
         if (h.kind == FLUSH && is_it && h.offset > kept) kept = h.offset;
-        if (h.kind == WRITE && is_it) {
+        if ((h.kind == WRITE || h.kind == ZEROS) && is_it) {
             if (count == room) { room = room ? room * 2 : 256; all = realloc(all, room * sizeof *all); if (!all) broken("memory"); }
-            all[count++] = (struct entry){at, h.offset, h.len, at + sizeof h + h.path_len};
+            struct entry e = {at, h.offset, h.len, at + sizeof h + h.path_len};
+            if (h.kind == ZEROS) {
+                if (pread(journal, &e.len, sizeof e.len, e.data) != sizeof e.len) broken("reading the journal");
+                e.data = 0;
+            }
+            all[count++] = e;
         }
         at += sizeof h + h.path_len + h.len;
     }
     while (count-- > 0 && all[count].at >= kept) {
-        char *old = malloc(all[count].len ? all[count].len : 1);
-        if (!old || pread(journal, old, all[count].len, all[count].data) != (ssize_t)all[count].len) broken("reading the journal");
+        char *old = calloc(1, all[count].len ? all[count].len : 1);
+        if (!old || (all[count].data && pread(journal, old, all[count].len, all[count].data) != (ssize_t)all[count].len)) broken("reading the journal");
         if (REAL(pwrite)(fd, old, all[count].len, all[count].offset) != (ssize_t)all[count].len) broken("putting bytes back");
         free(old);
     }

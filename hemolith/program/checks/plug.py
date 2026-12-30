@@ -17,7 +17,7 @@ from pathlib import Path
 
 HEAD = struct.Struct("<IIQQQ")
 SECTOR = 512
-WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED = range(1, 7)
+WRITE, FLUSH, SIZE, MADE, RENAMED, REMOVED, ZEROS = range(1, 8)
 Change = collections.namedtuple("Change", "at kind path offset rest file")
 
 
@@ -64,8 +64,8 @@ def read_journal(journal):
                 kept[file] = max(kept[file], offset)
                 kept_names[path] = max(kept_names[path], offset)
                 continue
-            if kind == WRITE:
-                contents[file].append(Change(at, kind, path, offset, (rest, length), file))
+            if kind in (WRITE, ZEROS):
+                contents[file].append(Change(at, WRITE, path, offset, (rest, length, kind), file))
                 continue
             if kind == SIZE:
                 contents[file].append(Change(at, kind, path, offset, None, file))
@@ -86,7 +86,8 @@ def read_journal(journal):
                 for i, c in enumerate(changes):
                     if c.kind == WRITE:
                         f.seek(c.rest[0])
-                        changes[i] = c._replace(rest=f.read(c.rest[1]))
+                        old = f.read(c.rest[1])
+                        changes[i] = c._replace(rest=old if c.rest[2] == WRITE else bytes(struct.unpack("<Q", old)[0]))
                 left[last_path[file]] = changes
     return left, {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
 
