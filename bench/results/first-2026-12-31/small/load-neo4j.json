@@ -1,0 +1,20 @@
+{
+ "bytes": 1255579648,
+ "log_bytes": 538968064,
+ "seconds": 96,
+ "totals": {
+  "customers": 100000,
+  "friend_since_seconds": 760373043681565,
+  "friendships": 446200,
+  "likes": 1000000,
+  "line_quantity": 3752026,
+  "line_value": 94237648514,
+  "order_lines": 1500458,
+  "order_total": 94237648514,
+  "orders": 500000,
+  "people": 20000,
+  "posts": 200000,
+  "products": 10000,
+  "stock": 5482436419
+ }
+}

@@ -1,0 +1,405 @@
+namespace hemolith.query
+
+/// One request: the statements, and every expression in them.
+///
+/// Expressions live side by side in one list and refer to each other by [[ExprId]], so a tree is
+/// cheap to build and to drop. Read one with [[Request.expr]], and use the other `Request` methods
+/// for lists of things. An id only means something in the request it came from.
+///
+/// `==` compares what two requests mean and ignores where things were in the text. `(a and b) and c`
+/// equals `a and b and c`, and `COUNT(x)` equals `count(x)`.
+pub struct Request {
+    pub statements: Vec<Statement>,
+    priv exprs: Vec<Expr>,
+    priv spans: Vec<Span>,
+    priv names: Vec<Name>,
+    priv ids: Vec<ExprId>,
+    priv keys: Vec<OrderKey>,
+}
+
+impl std.Eq for Request {
+    fn eq(a: Self, b: Self) -> bool {
+        a.statements == b.statements && a.exprs == b.exprs && a.names == b.names && a.ids == b.ids && a.keys == b.keys
+    }
+}
+
+/// Room for what a request with this many tokens usually needs, so a short one doesn't regrow.
+priv fn request_with_room(tokens: u64) -> Request {
+    let some = tokens / 2 + 1
+    Request {
+        statements: Vec.with_capacity(1),
+        exprs: Vec.with_capacity(some),
+        spans: Vec.with_capacity(some),
+        names: Vec.with_capacity(some),
+        ids: [],
+        keys: [],
+    }
+}
+
+/// The expression an id stands for.
+pub fn Request.expr(r: Request, id: ExprId) -> view Expr { r.exprs[id.at.to_u64()] }
+
+/// Where an expression is in the text, without any brackets around it.
+pub fn Request.span(r: Request, id: ExprId) -> Span { r.spans[id.at.to_u64()] }
+
+/// How many expressions the request has.
+pub fn Request.expr_count(r: Request) -> u64 { r.exprs.len() }
+
+/// The names in a dotted path, in order.
+pub fn Request.path(r: Request, path: Path) -> [Name] from { r } { r.names[path.first.to_u64()..path_end(path)] }
+
+/// The expressions in a list, in order.
+pub fn Request.list(r: Request, list: ExprList) -> [ExprId] from { r } { r.ids[list.first.to_u64()..list_end(list)] }
+
+/// What to sort by, in order.
+pub fn Request.order(r: Request, order: Order) -> [OrderKey] from { r } { r.keys[order.first.to_u64()..order_end(order)] }
+
+/// A stretch of the request's text, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u32, pub end: u32 }
+
+/// A name as it was written. Two names are equal if they're spelled the same, wherever they are.
+pub struct Name { pub text: str, pub span: Span }
+
+impl std.Eq for Name { fn eq(a: Self, b: Self) -> bool { a.text == b.text } }
+
+/// Stands for one expression in a [[Request]].
+@derive(Copy, Eq)
+pub struct ExprId { priv at: u32 }
+
+/// One or more names joined by dots, such as `customer.name`. Read it with [[Request.path]].
+@derive(Copy, Eq)
+pub struct Path { priv first: u32, priv count: u32 }
+
+pub fn Path.len(p: Path) -> u64 { p.count.to_u64() }
+priv fn path_end(p: Path) -> u64 { p.first.to_u64() + p.count.to_u64() }
+
+/// Some expressions in order. Read them with [[Request.list]].
+@derive(Copy, Eq)
+pub struct ExprList { priv first: u32, priv count: u32 }
+
+pub fn ExprList.len(l: ExprList) -> u64 { l.count.to_u64() }
+priv fn list_end(l: ExprList) -> u64 { l.first.to_u64() + l.count.to_u64() }
+
+/// What to sort by. It's empty if the query didn't say. Read it with [[Request.order]].
+@derive(Copy, Eq)
+pub struct Order { priv first: u32, priv count: u32 }
+
+pub fn Order.len(o: Order) -> u64 { o.count.to_u64() }
+priv fn order_end(o: Order) -> u64 { o.first.to_u64() + o.count.to_u64() }
+
+@derive(Copy, Eq)
+pub struct OrderKey { pub value: ExprId, pub descending: bool }
+
+@derive(Eq)
+pub enum Statement {
+    Select(Select),
+    Insert { table: Name, sets: Vec<Assignment> },
+    /// `one` means exactly one row has to match.
+    Update { one: bool, table: Name, sets: Vec<Assignment>, filter: ExprId },
+    Delete { one: bool, table: Name, filter: ExprId },
+    CreateTable(CreateTable),
+    AlterTable { table: Name, changes: Vec<Change> },
+    /// `with_data` means the writer agreed to lose the rows.
+    DropTable { table: Name, with_data: bool },
+    /// At least one field, and no two the same.
+    CreateIndex { name: Option<Name>, table: Name, fields: Vec<IndexField> },
+    DropIndex(IndexName),
+    /// An enum type with a name, which any table can use. At least one value, and no two the same.
+    CreateType { name: Name, values: Vec<EnumValue> },
+    AlterType { name: Name, change: TypeChange },
+    DropType { name: Name },
+}
+
+@derive(Eq)
+pub struct Select {
+    pub distinct: bool,
+    /// At least one. No two have the same heading.
+    pub columns: Vec<Column>,
+    pub from: Source,
+    pub alias: Option<Name>,
+    pub filter: Option<ExprId>,
+    /// Empty if there's no `group by`.
+    pub group: ExprList,
+    pub having: Option<ExprId>,
+    pub order: Order,
+    pub limit: Option<Whole>,
+    pub offset: Option<Whole>,
+}
+
+/// [[Request.heading]] says what the column is called.
+@derive(Eq)
+pub struct Column { pub value: ExprId, pub alias: Option<Name> }
+
+@derive(Eq)
+pub struct Assignment { pub field: Name, pub value: ExprId }
+
+/// Where a `select` gets its rows.
+@derive(Eq)
+pub enum Source {
+    Table(Name),
+    /// Routes of exactly this many steps, which is 1 or more.
+    Paths { table: Name, steps: Whole },
+    Reachable(Name),
+    Shortest(Name),
+    Cheapest { table: Name, cost: Name },
+}
+
+/// A whole number that isn't negative, or the parameter that holds it.
+@derive(Eq)
+pub enum Whole { Number(u64), Parameter(Name) }
+
+/// The rows a call works on, as in `sum(cost from edges where ...)`. The path starts with a field
+/// that leads to many rows, or with a table. Only the database knows which.
+@derive(Eq)
+pub struct Rows {
+    pub path: Path,
+    pub alias: Option<Name>,
+    pub filter: Option<ExprId>,
+}
+
+/// [[Rows]] in an order, and perhaps only some of them.
+@derive(Eq)
+pub struct SortedRows {
+    pub rows: Rows,
+    pub order: Order,
+    pub limit: Option<Whole>,
+    pub offset: Option<Whole>,
+}
+
+@derive(Eq)
+pub enum Expr {
+    Literal(Literal),
+    Parameter(Name),
+    /// A field, perhaps reached through others. The first name can also be an alias.
+    Field(Path),
+    Negate(ExprId),
+    Math { op: MathOp, left: ExprId, right: ExprId },
+    /// Neither side is the literal `null`.
+    Compare { op: CompareOp, left: ExprId, right: ExprId },
+    IsNull { value: ExprId, negated: bool },
+    Not(ExprId),
+    /// Two or more conditions joined by `and`. The first is never another `And`.
+    And(ExprList),
+    /// Two or more conditions joined by `or`. The first is never another `Or`.
+    Or(ExprList),
+    /// `now()`.
+    Now,
+    Exists(Rows),
+    /// The only row that matches, and perhaps a field reached from it. The path can be empty.
+    One { rows: Rows, path: Path },
+    /// `count(*)`, which counts the rows of the group or the whole answer.
+    CountAll,
+    /// `count(* from ...)`. `count(inspections where ...)` is the same thing. `distinct` counts
+    /// each row once, and always comes with a filter, because `count(distinct inspections)` could
+    /// also be a [[Expr.Total]].
+    CountRows { distinct: bool, from: SortedRows },
+    /// A total of one value per row, over `from` or else over the group or the whole answer.
+    ///
+    /// `count(inspections)` is one of these, with a field as its value. It means "how many aren't
+    /// missing" for an ordinary field and "how many rows" for a small table, and only the database
+    /// knows which one `inspections` is.
+    Total { of: TotalKind, repeats: Repeats, value: ExprId, from: Option<SortedRows> },
+    List { distinct: bool, values: ExprList, from: SortedRows },
+}
+
+@derive(Copy, Eq)
+pub enum MathOp { Add, Subtract, Multiply, Divide }
+
+@derive(Copy, Eq)
+pub enum CompareOp { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+
+@derive(Copy, Eq)
+pub enum TotalKind { Count, Sum, Min, Max, Avg }
+
+/// `Any` is when the query didn't say. `All` is `sum(all ...)`, which counts repeats on purpose.
+/// `Distinct` never comes with `Sum`.
+@derive(Copy, Eq)
+pub enum Repeats { Any, All, Distinct }
+
+@derive(Eq)
+pub enum Literal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Decimal(Decimal),
+    /// Never infinite, not a number, or `-0.0`.
+    Float(f64),
+    Text(str),
+    /// Between the years 1 and 9999.
+    Date(std.time.Date),
+    /// Whole microseconds, so `nano` is a multiple of 1,000.
+    Time(std.time.TimeOfDay),
+    /// Microseconds since the start of 1970 in UTC, between the years 1 and 9999.
+    Timestamp { micros: i64 },
+    Bytes(Vec<u8>),
+    /// Valid JSON, exactly as it was written.
+    Json(str),
+    /// The 16 bytes as two big-endian halves.
+    Uuid { high: u64, low: u64 },
+}
+
+/// An exact decimal, with the digits and places it was written with: `1.50` isn't `1.5`.
+@derive(Eq)
+pub struct Decimal { priv text: str }
+
+/// The number as text: an optional `-`, digits, a point and more digits.
+pub fn Decimal.text(d: Decimal) -> view str from { d } { d.text }
+
+/// How many digits come after the point. It's from 1 to [[MAX_DECIMAL_PLACES]].
+pub fn Decimal.places(d: Decimal) -> u64 {
+    let dot = d.text.find(".") catch { NotFound => return 0 }
+    d.text.len() - dot - 1
+}
+
+@derive(Eq)
+pub struct CreateTable {
+    pub name: Name,
+    /// At least one. No two have the same name.
+    pub fields: Vec<Field>,
+    /// The rules on lines of their own. The unique ones come first and then the checks, each in the
+    /// order they were written.
+    pub rules: Vec<Rule>,
+    pub ends: Option<Ends>,
+    /// `named by f`: the field that says which row it is, in messages. It's one of `fields`.
+    pub named_by: Option<Name>,
+}
+
+@derive(Eq)
+pub struct Field {
+    pub name: Name,
+    pub kind: FieldKind,
+    pub optional: bool,
+    pub unique: Option<Unique>,
+    pub default: Option<ExprId>,
+    pub check: Option<Check>,
+}
+
+@derive(Eq)
+pub enum FieldKind {
+    Value(ValueType),
+    /// `SetNull` as the delete rule only comes with an optional field.
+    Reference { tables: Vec<Name>, inverse: Option<Name>, on_delete: DeleteRule },
+}
+
+@derive(Eq)
+pub enum ValueType {
+    Text,
+    Boolean,
+    Bytes,
+    Json,
+    /// At least one, and no two the same.
+    Enum(Vec<EnumValue>),
+    Int,
+    /// How many decimal places, from 0 to [[MAX_DECIMAL_PLACES]].
+    Decimal(u8),
+    Float,
+    Date,
+    Time,
+    Timestamp,
+    /// The name of a type somebody made with `create type`. The parser can't tell whether there is one.
+    /// It's never the name of a type above, or a word that could come after a type.
+    Named(Name),
+}
+
+/// One value of an `enum`. Like a [[Name]], where it was in the text doesn't affect `==`.
+pub struct EnumValue { pub text: str, pub span: Span }
+
+impl std.Eq for EnumValue { fn eq(a: Self, b: Self) -> bool { a.text == b.text } }
+
+/// What happens to a row when the row it refers to is deleted.
+@derive(Copy, Eq)
+pub enum DeleteRule {
+    /// Refuse the delete. This is the rule if the field doesn't name one.
+    Restrict,
+    /// `cascade`: delete this row too.
+    Cascade,
+    /// `set null`: clear the field.
+    SetNull,
+}
+
+/// A `unique` on one field, and its constraint name if it has one.
+@derive(Eq)
+pub struct Unique { pub name: Option<Name> }
+
+/// A `check` on one field or a whole table.
+@derive(Eq)
+pub struct Check { pub name: Option<Name>, pub condition: ExprId }
+
+/// A rule on a line of its own.
+@derive(Eq)
+pub enum Rule {
+    /// One or more fields, no two the same.
+    Unique { name: Option<Name>, fields: Vec<Name> },
+    Check(Check),
+}
+
+/// The two reference fields that make a table a link. They're always different fields.
+@derive(Eq)
+pub enum Ends {
+    /// `from a to b`: one way.
+    From { start: Name, end: Name },
+    /// `between a and b`: both ways.
+    Between { a: Name, b: Name },
+}
+
+/// One field of an index, and which way it runs. Leaving `asc` out means the same as writing it.
+@derive(Eq)
+pub struct IndexField { pub name: Name, pub descending: bool }
+
+/// Which index to drop. One with no name is known by what it's on.
+@derive(Eq)
+pub enum IndexName {
+    Named(Name),
+    On { table: Name, fields: Vec<IndexField> },
+}
+
+/// What `alter type` can do.
+@derive(Eq)
+pub enum TypeChange {
+    Rename(Name),
+    Value(ValueChange),
+}
+
+/// A change to the values of an enum, whether it has a name or is written on a field.
+@derive(Eq)
+pub enum ValueChange {
+    /// It goes after all the others.
+    Add(EnumValue),
+    Rename { from: EnumValue, to: EnumValue },
+    Drop(EnumValue),
+}
+
+@derive(Eq)
+pub enum Change {
+    AddColumn(Field),
+    /// `with_data` means the writer agreed to lose what's in the field.
+    DropColumn { column: Name, with_data: bool },
+    RenameTable(Name),
+    RenameColumn { from: Name, to: Name },
+    SetType { column: Name, kind: NewType },
+    SetDefault { column: Name, value: ExprId },
+    DropDefault(Name),
+    SetOptional(Name),
+    DropOptional(Name),
+    SetDeleteRule { column: Name, rule: DeleteRule },
+    SetInverse { column: Name, inverse: Name },
+    DropInverse(Name),
+    /// For a field with its own `enum (...)`, and not one that uses a type with a name.
+    ChangeValue { column: Name, change: ValueChange },
+    AddRule(Rule),
+    DropConstraint(Name),
+    /// `drop unique (a, b)`, for a rule with no name.
+    DropUnique(Vec<Name>),
+    /// `drop check (condition)`, for a rule with no name.
+    DropCheck(ExprId),
+    AddEnds(Ends),
+    DropEnds(Ends),
+    AddNamedBy(Name),
+    DropNamedBy(Name),
+}
+
+/// What `alter column c type ...` can say. The inverse name and delete rule of a reference have
+/// changes of their own, so a new list of tables leaves them alone.
+@derive(Eq)
+pub enum NewType { Value(ValueType), References(Vec<Name>) }

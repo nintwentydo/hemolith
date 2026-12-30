@@ -1,0 +1,362 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSameSeedSameBytes(t *testing.T) {
+	read := func(seed uint64) map[string]string {
+		dir := t.TempDir()
+		if err := generate(dir, "tiny", seed); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		names, _ := filepath.Glob(filepath.Join(dir, "*"))
+		for _, n := range names {
+			b, err := os.ReadFile(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[filepath.Base(n)] = string(b)
+		}
+		return out
+	}
+	a, b, c := read(1), read(1), read(2)
+	if len(a) != 9 {
+		t.Fatalf("expected 8 CSV files and a manifest, got %d", len(a))
+	}
+	for n := range a {
+		if a[n] != b[n] {
+			t.Errorf("%s changed between two runs with one seed", n)
+		}
+		if a[n] == c[n] {
+			t.Errorf("%s is the same for two seeds", n)
+		}
+	}
+}
+
+func TestFriendGraphShape(t *testing.T) {
+	size := sizes["small"]
+	edges := friendships(stream(5, "friendships"), size)
+	degree := make([]int, size.People+1)
+	near := map[int][]int{}
+	for i, e := range edges {
+		a, b := int(e>>32), int(e&0xffffffff)
+		if a >= b || a < 1 || b > size.People {
+			t.Fatalf("bad pair %d-%d", a, b)
+		}
+		if i > 0 && edges[i-1] == e {
+			t.Fatalf("pair %d-%d appears twice", a, b)
+		}
+		degree[a]++
+		degree[b]++
+		near[a] = append(near[a], b)
+		near[b] = append(near[b], a)
+	}
+	lonely, most := 0, 0
+	for _, d := range degree[1:] {
+		if d == 0 {
+			lonely++
+		}
+		most = max(most, d)
+	}
+	if lonely < size.People/200 {
+		t.Errorf("only %d people have no friends", lonely)
+	}
+	if most > maxFriends || most < 300 {
+		t.Errorf("the most popular person has %d friends", most)
+	}
+	// How often are two of my friends friends with each other? In a random graph this size it's about 1 in 450.
+	r := rand.New(rand.NewPCG(1, 1))
+	closed, tried := 0, 0
+	for range 20_000 {
+		p := 1 + r.IntN(size.People)
+		if f := near[p]; len(f) > 1 {
+			a, b := f[r.IntN(len(f))], f[r.IntN(len(f))]
+			if a != b {
+				tried++
+				if slices.Contains(near[a], b) {
+					closed++
+				}
+			}
+		}
+	}
+	if share := float64(closed) / float64(tried); share < 0.05 {
+		t.Errorf("only %.3f of friend pairs know each other", share)
+	} else {
+		t.Logf("%.3f of friend pairs know each other, most friends %d, lonely %d", share, most, lonely)
+	}
+}
+
+func TestScatterVisitsEverythingOnce(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 10, 500, 2000, 99_991} {
+		seen := make([]bool, n)
+		for i := range n {
+			if s := scatter(i, n); seen[s] {
+				t.Fatalf("%d of %d comes up twice", s, n)
+			} else {
+				seen[s] = true
+			}
+		}
+	}
+}
+
+func TestItemsAreSortedAndDifferent(t *testing.T) {
+	w := newWorker(&Work{prices: make([]int64, 8)}, nil, 0, 1, 3)
+	short := 0
+	for range 20_000 {
+		items := w.newItems()
+		if len(items) < 1 || len(items) > 5 {
+			t.Fatalf("%d items", len(items))
+		}
+		for i, it := range items {
+			if it.Product < 1 || it.Product > 7 || i > 0 && items[i-1].Product >= it.Product {
+				t.Fatalf("bad items %v", items)
+			}
+			if it.Quantity > maxStock {
+				short++
+			}
+		}
+	}
+	if short < 120 || short > 290 {
+		t.Errorf("%d in 20,000 ask for too much, expected about 200", short)
+	}
+}
+
+func TestChecksNoticeWrongAnswers(t *testing.T) {
+	o := Order{ID: 1, Customer: 2, PlacedAt: 3, Status: "new", Total: 4, Note: "x"}
+	q := Point[int64]{1, sumOrder(o)}
+	for _, change := range []func(*Order){func(o *Order) { o.ID++ }, func(o *Order) { o.Customer++ }, func(o *Order) { o.PlacedAt++ },
+		func(o *Order) { o.Status = "sent" }, func(o *Order) { o.Total++ }, func(o *Order) { o.Note += " " }} {
+		changed := o
+		change(&changed)
+		if checkPoint(q, changed, true, sumOrder) == "" {
+			t.Errorf("order_by_id let %+v through", changed)
+		}
+	}
+	if checkPoint(q, o, true, sumOrder) != "" || checkPoint(q, o, false, sumOrder) == "" || checkPoint(Point[int64]{Q: 1}, o, true, sumOrder) == "" {
+		t.Error("order_by_id")
+	}
+	right := CustomerOrders{"Ada", []OrderBrief{{ID: 9}, {ID: 8}}}
+	co := Point[int64]{1, sumCustomerOrders(right)}
+	if checkPoint(co, CustomerOrders{"Ada", []OrderBrief{{ID: 9}, {ID: 8}}}, true, sumCustomerOrders) != "" {
+		t.Error("customer_orders refused a right answer")
+	}
+	for _, bad := range []CustomerOrders{{"Ada", []OrderBrief{{ID: 8}, {ID: 9}}}, {"Ada", []OrderBrief{{ID: 9}}}, {"Bea", right.Orders}, {Name: "Ada"},
+		{"Ada", []OrderBrief{{ID: 9}, {ID: 8}, {}}}} {
+		if checkPoint(co, bad, true, sumCustomerOrders) == "" {
+			t.Errorf("customer_orders let %+v through", bad)
+		}
+	}
+	route := PoolRow[int64]{N1: 5, N2: 7, Found: true, Answer: 2}
+	for _, c := range []struct {
+		route []int64
+		ok    bool
+	}{{[]int64{5, 6, 7}, true}, {[]int64{5, 7}, false}, {[]int64{5, 6, 8}, false}, {nil, false}, {[]int64{}, false}} {
+		if (checkRoute(route, c.route) == "") != c.ok {
+			t.Errorf("route %v", c.route)
+		}
+	}
+	none := PoolRow[int64]{N1: 5, N2: 7}
+	if checkRoute(none, nil) != "" || checkRoute(none, []int64{5, 7}) == "" {
+		t.Error("no route")
+	}
+}
+
+func TestTimesAreWithinOnePercent(t *testing.T) {
+	r := rand.New(rand.NewPCG(4, 4))
+	var a, b times
+	var all []time.Duration
+	for i := range 200_000 {
+		d := time.Duration(math.Exp(r.Float64() * 23)) // from 1 ns to 10 s
+		all = append(all, d)
+		if i%2 == 0 {
+			a.add(d)
+		} else {
+			b.add(d)
+		}
+	}
+	a.merge(&b)
+	slices.Sort(all)
+	for _, share := range []float64{0, 0.5, 0.95, 0.99, 0.9999} {
+		want := float64(all[int(share*float64(len(all)))]) / 1000
+		if got := a.at(share); math.Abs(got-want) > 0.01*want {
+			t.Errorf("%v of them: got %v us, expected %v", share, got, want)
+		}
+	}
+	if a.total != 200_000 || a.slowest != all[len(all)-1] {
+		t.Errorf("total %d, slowest %v", a.total, a.slowest)
+	}
+}
+
+func TestLevel(t *testing.T) {
+	var warming, filling []Stretch
+	for i := range 16 {
+		warming = append(warming, Stretch{PerSecond: 1000, CPU: 300 * (1 + math.Exp(-float64(i)/2)), Reads: 0.01})
+		filling = append(filling, Stretch{PerSecond: 1000, CPU: 300, Reads: 4 * math.Exp(-float64(i)/2)})
+	}
+	for k, want := range map[int]bool{3: false, 4: false, 6: false, 16: true} {
+		if level(warming[:k]) != want {
+			t.Errorf("after %d stretches at one speed, with requests getting cheaper, level is %v", k, !want)
+		}
+	}
+	for k, want := range map[int]bool{4: false, 7: false, 16: true} {
+		if level(filling[:k]) != want {
+			t.Errorf("after %d stretches with a cache still filling, level is %v", k, !want)
+		}
+	}
+	if !level([]Stretch{{PerSecond: 900, CPU: 300}, {PerSecond: 4000, CPU: 350}, {PerSecond: 100, CPU: 290}, {PerSecond: 2000, CPU: 410}}) {
+		t.Error("other programs came and went, and nothing got cheaper, so it's level")
+	}
+	// What a cold Neo4j really did in 90 seconds of delete_order, in pairs of stretches. It looked level for a while on the way down.
+	neo4j := []Stretch{{CPU: 15527}, {CPU: 4921}, {CPU: 3271}, {CPU: 2632}, {CPU: 2350}, {CPU: 1213}, {CPU: 952}}
+	for k := range neo4j {
+		if level(neo4j[:k+1]) {
+			t.Errorf("a cold Neo4j passed as warm after %d stretches", k+1)
+		}
+	}
+}
+
+// tiny is the only set where times tie, so it's the only one that can catch a wrong tie rule.
+// oracle.py counts the questions that depend on this, and refuses to write answers without them.
+func TestTinyHasTimesThatTie(t *testing.T) {
+	dir := t.TempDir()
+	if err := generate(dir, "tiny", 20261230); err != nil {
+		t.Fatal(err)
+	}
+	for file, owner := range map[string]int{"orders.csv": 1, "posts.csv": 1} {
+		ties, backwards := 0, 0
+		last, seen := int64(0), map[string]bool{}
+		err := eachRow(filepath.Join(dir, file), func(cols [][]byte) error {
+			key := string(cols[owner]) + "/" + string(cols[2])
+			if seen[key] {
+				ties++
+			}
+			seen[key] = true
+			at, err := strconv.ParseInt(string(cols[2]), 10, 64)
+			if at < last {
+				backwards++
+			}
+			last = at
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ties < 100 || backwards < 100 {
+			t.Errorf("%s: %d rows share an owner and a time with another, and %d are older than the row before", file, ties, backwards)
+		}
+	}
+}
+
+func TestCPUOfAnEmbeddedDatabaseIsCountedOnce(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cpu.stat"), []byte("usage_usec 3000000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := (meter{cgroup: dir}).now().server; got != 3 {
+		t.Errorf("a server's container used 3 seconds, and we read %v", got)
+	}
+	if got := (meter{cgroup: dir, embedded: true}).now().server; got != 0 {
+		t.Errorf("an embedded database's container holds the client too, so it should add nothing, and it added %v", got)
+	}
+}
+
+func TestSmallerRunsReuseTheSameClients(t *testing.T) {
+	db := &countingDB{}
+	b := &Bench{db: db}
+	for _, n := range []int{8, 32, 1, 32} {
+		c, err := b.connect(context.Background(), n)
+		if err != nil || len(c) != n {
+			t.Fatalf("asked for %d, got %d, %v", n, len(c), err)
+		}
+	}
+	if n := db.opened.Load(); n != 32 {
+		t.Errorf("opened %d", n)
+	}
+}
+
+type countingDB struct {
+	DB
+	opened atomic.Int64
+}
+
+func (d *countingDB) Client(context.Context) (Client, error) { d.opened.Add(1); return nil, nil }
+
+func TestPlantingNeedsSomethingToBreak(t *testing.T) {
+	q := map[string]string{"a": "ORDER BY id DESC"}
+	if err := change(q, "id DESC", "id ASC", "a"); err != nil || q["a"] != "ORDER BY id ASC" {
+		t.Errorf("%v %q", err, q["a"])
+	}
+	if change(q, "id DESC", "id ASC", "a") == nil || change(q, "id DESC", "id ASC", "gone") == nil {
+		t.Error("a mistake that changes nothing went unnoticed")
+	}
+}
+
+func TestHemolithIsOnlyAPlaceholder(t *testing.T) {
+	if _, there := adapters["hemolith"]; there {
+		t.Skip("Hemolith is registered now, so this test has done its job. Delete it.")
+	}
+	ctx := context.Background()
+	if _, err := (hemolithDB{}).Client(ctx); err != errNotBuilt {
+		t.Error(err)
+	}
+	if _, found, err := (hemolithClient{}).OrderByID(ctx, 1); found || err != errNotBuilt {
+		t.Error(found, err)
+	}
+}
+
+// saved answers like a database that holds these orders.
+type saved struct {
+	Client
+	orders map[int64]Order
+}
+
+func (s saved) OrderByID(_ context.Context, id int64) (Order, bool, error) {
+	if id < 0 {
+		return Order{}, false, errors.New("gone away")
+	}
+	o, ok := s.orders[id]
+	return o, ok, nil
+}
+
+func TestReadingBackNoticesEachKindOfLoss(t *testing.T) {
+	l := Ledger{Updated: map[int64]string{1: "sent", 2: "paid"}, Deleted: []int64{3, 4}}
+	db := saved{orders: map[int64]Order{1: {ID: 1, Status: "sent"}, 2: {ID: 2, Status: "paid"}}}
+	for id := newOrderBase; id < newOrderBase+500; id++ {
+		o := Order{ID: id, Customer: 7, Total: id % 9, Status: "new"}
+		db.orders[id] = o
+		l.Sample = append(l.Sample, savedOrder{Order: o})
+	}
+	clients := []Client{db, db, db}
+	check := func(what string, wrong int) {
+		t.Helper()
+		checked, problems, err := readBack(context.Background(), clients, &l)
+		if err != nil || checked != 504 || len(problems) != wrong {
+			t.Errorf("%s: checked %d, %d problems, error %v", what, checked, len(problems), err)
+		}
+	}
+	check("all there", 0)
+	delete(db.orders, newOrderBase+3)
+	check("one order lost", 1)
+	db.orders[newOrderBase+4] = Order{ID: newOrderBase + 4, Customer: 7, Status: "new", Total: 99}
+	check("one total wrong", 2)
+	db.orders[2] = Order{ID: 2, Status: "new"}
+	check("one change lost", 3)
+	db.orders[3] = Order{ID: 3}
+	check("one deleted order back", 4)
+	l.Sample = append(l.Sample, savedOrder{Order: Order{ID: -1}})
+	if _, _, err := readBack(context.Background(), clients, &l); err == nil {
+		t.Error("a failed read went unnoticed")
+	}
+}
