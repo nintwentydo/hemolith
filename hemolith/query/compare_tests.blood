@@ -1,0 +1,286 @@
+namespace hemolith.query
+
+// Compares the parser with things that aren't written in Blood. compare/README.md says what the case
+// files hold and how to run a bigger set.
+
+/// The lines of a case file, each split at its tabs.
+priv fn case_lines(file: str) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let folder = std.sys.Env.var("HEMOLITH_QUERY_CASES") ?? "hemolith/query/compare"
+    let text = std.sys.Fs.read_text("$folder/$file")?
+    let out: Vec<Vec<str>> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        out.push(line.split("\t"))
+    }
+    out
+}
+
+/// Turns `\n`, `\t`, `\r` and `\\` back into what they stand for.
+priv fn unescape(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\\' && i + 1 < bytes.len() {
+            out.push_byte(match bytes[i + 1] {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            })
+            i += 2
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? "not text"
+}
+
+/// Whether printing a request and reading that back gives the same request.
+priv fn round_trips(request: Request) -> bool {
+    match try hemolith.query.parse(print(request)) {
+        .Ok(back) => back == request,
+        .Err(_) => false,
+    }
+}
+
+/// Why Hemolith refuses some queries that the trial's grammar reads. Any other reason is a mistake.
+priv fn explained(code: Code) -> Option<str> {
+    match code {
+        // The trial read `a < b < c` as `(a < b) < c`, and `a = b is null` as `(a = b) is null`.
+        .ComparisonChain => .Some("comparisons don't chain"),
+        // The trial left these for later steps to refuse, or didn't check.
+        .NullComparison => .Some("= null is refused by the parser"),
+        .BadFunctionUse => .Some("a function is used in a way that has no meaning"),
+        .BadLimit => .Some("limit, offset and steps take a whole number or a parameter"),
+        .DuplicateHeading => .Some("spacing and case don't make a new heading"),
+        .SelectStar => .Some("* only works in count(*)"),
+        .DotNotAllowed => .Some("a dot only follows a field or one(...)"),
+        // The trial read `a = not b` as `a = (not b)`.
+        .NotNeedsBrackets => .Some("not needs brackets after a tighter operator"),
+        // The trial had no reserved words, so a slip could turn a keyword into a field.
+        .ReservedWord | .Expected | .TrailingComma | .ClauseOrder => .Some("reserved words are never names"),
+        .BadOperator => .Some("<> is written !="),
+        .BadNumber | .BadName => .Some("a number runs into a word, or starts with 0"),
+        .NumberOutOfRange => .Some("the number doesn't fit an int"),
+        .NotSupported => .Some("a select in brackets, or a graph source inside a call"),
+        _ => .None,
+    }
+}
+
+/// Why Hemolith reads some queries that the trial's grammar refuses. Any other reason is a mistake.
+priv fn only_hemolith(tree: str) -> Option<str> {
+    if tree.contains("(structure") { return .Some("the trial had no structure commands") }
+    if tree.contains("(now)") { return .Some("the trial had no now()") }
+    // The trial always took `one` as the keyword. An exact update has the table's name after it.
+    if tree.ascii_lower_str().contains("(update one ((") { return .Some("update one set x = 1 changes a table called one") }
+    .None
+}
+
+priv fn add_one(mut counts: Map<str, u64>, key: str) {
+    let before = counts.get(key) ?? 0
+    counts.insert(key.clone(), before + 1)
+}
+
+test "compare: the trial's grammar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let same: u64 = 0
+        let both_refuse: u64 = 0
+        let made: u64 = 0
+        let reasons: Map<str, u64> = Map.new()
+        let wrong: str = ""
+        for line in case_lines("reads.txt")? {
+            let query = unescape(line[1])
+            let want: view str = line[2]
+            match try hemolith.query.parse(query) {
+                .Ok(request) => {
+                    let got = neutral(request)
+                    if !round_trips(request) { wrong.push("\nDoesn't round trip: $query") }
+                    if want == "!" {
+                        if only_hemolith(got) is .Some(reason) {
+                            add_one(mut reasons, reason)
+                        } else {
+                            wrong.push("\nOnly Hemolith reads: $query\n  as $got")
+                        }
+                    } else if got == want {
+                        same += 1
+                    } else {
+                        wrong.push("\nDifferent trees for: $query\n  want $want\n  got  $got")
+                    }
+                },
+                .Err(e) => {
+                    assert e.start <= e.end && e.end <= query.len()
+                    if want == "!" {
+                        both_refuse += 1
+                    } else if line[0] == "made" {
+                        // These come from the rules themselves, so there's no reason to refuse one.
+                        wrong.push("\nRefused a good query: $query\n  $e")
+                    } else if explained(e.code) is .Some(reason) {
+                        add_one(mut reasons, reason)
+                    } else {
+                        wrong.push("\nNo known reason to refuse: $query\n  ${e.code.name()}: $e")
+                    }
+                },
+            }
+            if line[0] == "made" { made += 1 }
+        }
+        let summary = "\nsame tree: $same (of which made from the rules: $made)\nboth refuse: $both_refuse"
+        reasons.for_each({ reason, count => summary.push("\n$reason: $count") })
+        let _ = dbg(summary)
+        let _ = dbg(wrong.clone())
+        assert wrong.is_empty()
+        // Without these, an empty file or a parser that refuses everything would pass.
+        assert same > 500 && both_refuse > 100 && made > 300
+    }
+}
+
+/// What an expression is worth for one row, with `.None` for null. True is 1 and false is 0, as in
+/// SQLite.
+priv fn worth(r: Request, id: ExprId, row: [Option<i64>]) -> Option<i64> {
+    match r.expr(id) {
+        .Literal(.Null) => .None,
+        .Literal(.Int(n)) => .Some(n),
+        .Literal(.Bool(b)) => .Some(if b { 1 } else { 0 }),
+        .Field(path) => {
+            let name = r.path(path)[0].text.clone()
+            row[(name.byte(0) - 'a').to_u64()]
+        },
+        .Negate(value) => {
+            let .Some(x) = worth(r, value, row) else { return .None }
+            .Some(-x)
+        },
+        .Not(value) => {
+            let .Some(x) = worth(r, value, row) else { return .None }
+            .Some(if x == 0 { 1 } else { 0 })
+        },
+        .IsNull { value, negated } => .Some(if worth(r, value, row).is_none() != negated { 1 } else { 0 }),
+        .Math { op, left, right } => {
+            let a = worth(r, left, row)
+            let b = worth(r, right, row)
+            let .Some(x) = a else { return .None }
+            let .Some(y) = b else { return .None }
+            match op {
+                .Add => .Some(x + y),
+                .Subtract => .Some(x - y),
+                .Multiply => .Some(x * y),
+                .Divide => if y == 0 { .None } else { .Some(x / y) },
+            }
+        },
+        .Compare { op, left, right } => {
+            let a = worth(r, left, row)
+            let b = worth(r, right, row)
+            let .Some(x) = a else { return .None }
+            let .Some(y) = b else { return .None }
+            let holds = match op {
+                .Equal => x == y,
+                .NotEqual => x != y,
+                .Less => x < y,
+                .LessEqual => x <= y,
+                .Greater => x > y,
+                .GreaterEqual => x >= y,
+            }
+            .Some(if holds { 1 } else { 0 })
+        },
+        .And(list) => {
+            let result: Option<i64> = .Some(1)
+            for part in r.list(list) {
+                match worth(r, part, row) {
+                    .Some(0) => return .Some(0),
+                    .None => { result = .None },
+                    _ => (),
+                }
+            }
+            result
+        },
+        .Or(list) => {
+            let result: Option<i64> = .Some(0)
+            for part in r.list(list) {
+                match worth(r, part, row) {
+                    .Some(0) => (),
+                    .None => { result = .None },
+                    _ => return .Some(1),
+                }
+            }
+            result
+        },
+        _ => .None,
+    }
+}
+
+/// The rows in cases.py's ROWS.
+priv const ROWS: [[Option<i64>; 4]; 5] = [
+    [.Some(1), .Some(2), .Some(3), .Some(0)],
+    [.Some(0), .Some(0), .Some(1), .None],
+    [.None, .Some(1), .None, .Some(2)],
+    [.Some(-3), .Some(2), .Some(-2), .Some(1)],
+    [.None, .None, .None, .None],
+]
+
+test "compare: SQLite's values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let count: u64 = 0
+        for line in case_lines("values.txt")? {
+            let query = "select ${unescape(line[0])} from T"
+            let request = hemolith.query.parse(query) catch { e => {
+                let _ = dbg("$query\n$e")
+                assert false
+                return
+            } }
+            let .Select(select) = request.statements[0] else { return }
+            let got: str = ""
+            for i in 0..5 {
+                if i > 0 { got.push(",") }
+                if worth(request, select.columns[0].value, ROWS[i]) is .Some(n) { got.push("$n") } else { got.push("null") }
+            }
+            if got != line[1] { let _ = dbg("$query\nwant ${line[1]}\ngot  $got") }
+            assert got == line[1]
+            assert round_trips(request)
+            count += 1
+        }
+        assert count >= 1000
+    }
+}
+
+/// A literal as cases.py writes what Python made of it.
+priv fn plain(literal: Literal) -> str {
+    match literal {
+        .Int(n) => "$n",
+        .Decimal(d) => d.text().to_owned(),
+        .Float(x) => std.text.fmt_hex_u64(x.to_bits(), 16),
+        .Date(date) => "${std.time.days_from_civil(date)}",
+        .Time(time) => "${clock_micros(time)}",
+        .Timestamp { micros } => "$micros",
+        .Bytes(bytes) => "x${std.text.to_hex(bytes)}",
+        .Json(_) => "ok",
+        .Uuid { high, low } => "${std.text.fmt_hex_u64(high, 16)}${std.text.fmt_hex_u64(low, 16)}",
+        _ => "?",
+    }
+}
+
+test "compare: Python's literals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let good: u64 = 0
+        let bad: u64 = 0
+        for line in case_lines("literals.txt")? {
+            let body = unescape(line[1])
+            let written = match line[0] {
+                "int" | "decimal" | "float" => body.clone(),
+                kind => "$kind '${body.replace("'", "''")}'",
+            }
+            let want: view str = line[2]
+            let got: str = "!"
+            let read = try hemolith.query.parse("select $written from T")
+            if read is .Ok(request) {
+                if request.statements[0] is .Select(select) {
+                    if request.expr(select.columns[0].value) is .Literal(literal) { got = plain(literal) }
+                }
+                assert round_trips(request)
+            }
+            if got != want { let _ = dbg("$written\nwant $want\ngot  $got") }
+            assert got == want
+            if want == "!" { bad += 1 } else { good += 1 }
+        }
+        assert good > 1000 && bad > 500
+    }
+}

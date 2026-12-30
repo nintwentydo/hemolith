@@ -125,6 +125,7 @@ pub fn Code.name(code: Code) -> str {
 
 /// Says that reading stopped and the reason is in the [[Report]]. It's tiny because every step of
 /// the parser can return it, and the reason is only needed once.
+@derive(Copy)
 priv enum Stop { Refused }
 
 priv struct Problem { code: Code, start: u64, end: u64, message: str, correction: Option<str> }

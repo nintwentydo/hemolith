@@ -11,8 +11,11 @@ priv fn lower(p: Parser, token: Token) -> str {
     if token.kind != .Word { return "" }
     let text = token_text(p, token)
     let out: str = ""
-    // A word is only letters, digits and `_`, so every byte is one character.
-    for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i))) }
+    for i in 0..text.len() {
+        let b = std.text.ascii_lower(text.byte(i))
+        // Always true, because a word is only letters, digits and `_`.
+        if b < 128 { out.push_byte(b) }
+    }
     out
 }
 

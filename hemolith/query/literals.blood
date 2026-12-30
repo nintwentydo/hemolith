@@ -42,7 +42,7 @@ priv fn whole_literal(mut p: Parser, token: Token, negative: bool) -> i64 fails 
 priv fn negated(size: u64) -> i64 { (0u64 - size).to_i64() }
 
 priv fn parsed_u64(digits: str) -> Option<u64> {
-    let value = std.num.parse_u64(digits) catch { _ => return .None }
+    let value = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow => return .None }
     .Some(value)
 }
 
@@ -128,6 +128,7 @@ priv fn digits_at(text: [u8], at: u64, count: u64) -> Option<u64> {
 
 priv fn byte_is(text: [u8], at: u64, b: u8) -> bool { at < text.len() && text[at] == b }
 
+@derive(Copy)
 priv enum DayError { Shape, NoSuchDay }
 
 /// The day in the first ten bytes, `YYYY-MM-DD`.
@@ -152,6 +153,7 @@ priv fn date_literal(mut p: Parser, at: Span, text: str) -> std.time.Date fails 
     }
 }
 
+@derive(Copy)
 priv enum ClockError { Shape, NoSeconds, Finer, NoSuchTime }
 
 /// `HH:MM:SS`, perhaps with a fraction, from `from`. Gives the time and where it ends.

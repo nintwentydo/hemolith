@@ -1,4 +1,6 @@
 Package {
     name: "hemolith.query"
     caps: []
+    // The tests read the case files in compare/, and where to find a bigger set of them.
+    test_caps: [.Fs, .Env]
 }
