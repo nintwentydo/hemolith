@@ -154,11 +154,12 @@ class Both:
     def fail(self, text):
         self.failures.append(text)
 
-    def ask(self, body, do="read"):
-        """What each client made of it: an answer, or why there isn't one."""
+    def ask(self, body, do="read", took=()):
+        """What each client made of it: an answer, or why there isn't one. `took` can be a list for answers that the driver
+        took, and that the client in typed.py is too strict to read back."""
         found = []
         try:
-            found.append(self.python.whole(body.encode()))
+            found.append(self.python.whole(body.encode(), writes=do == "write"))
         except (typed.Unsure, typed.NotRun, typed.Refused) as e:
             found.append(e)
         try:
@@ -168,6 +169,9 @@ class Both:
         try:
             found.append(said.answer if said.outcome == "worked" and said.answer_text else said)
         except typed.Bad as e:
+            if took == []:
+                took.append(said)
+                return [*found, said]
             self.fail(f"The driver wrote an answer that can't be read, because {e}: {said}")
             found.append(said)
         return found
@@ -253,6 +257,8 @@ class Case:
     cut: bool = False       # Close the connection after it.
     named: bool = True
     says: str = ""          # What the message has to have in it.
+    marks: tuple = ()       # A refusal's `settled` and `maybe_done`, if it has them.
+    strict: bool = False    # The Python client has to refuse it, even if the page doesn't say so.
     code: str = ""          # What the Blood client has to call it, after one try, because another can't help.
 
 
@@ -295,7 +301,8 @@ BAD = [
     ("float", '"0.1"'), ("float", "1e999"), ("float", "true"), ("text", "5"), ("text", "{}"), ("text", "true"), ("enum", "5"), ("boolean", "0"), ("boolean", '"true"'),
     ("bytes", '"0"'), ("bytes", '"zz"'), ("bytes", "0"), ("date", '"2026-02-30"'), ("date", '"2026-1-1"'), ("date", '"2025-02-29"'), ("date", "20261231"), ("time", '"25:00:00"'), ("time", '"09:30:00.1234567"'),
     ("timestamp", '"2026-12-31T09:30:00"'), ("timestamp", '"2026-13-31T09:30:00Z"'), ("id", '"abc"'), ("id", f'{{"table":"Post","id":"{ID}"}}'), ("table_and_id", f'"{ID}"'), ("table_and_id", '{"table":"Post"}'), ("table_and_id", f'{{"id":"{ID}"}}'),
-    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("table_and_id", '{"table":null}'), ("table_and_id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
+    ("list(int)", "5"), ("list(int)", '["a"]'), ("list(int, text)", "[[1]]"), ("list(int, text)", '[[1,"a",2]]'), ("list(int, text)", '[1,"a"]'), ("table_and_id", '{"table":null}'),
+    ("json", '"\\ud83d"'), ("json", '{"a":["\\ude00\\ud83d"]}'), ("json", '{"\\ud83d":1}'), ("table_and_id", f'{{"table":5,"id":"{ID}"}}'), ("null", "5"), ("list(int", "[]"), ("decimal(x)", '"1"'),
     ("text", '"a\nb"'), ("text", '"\\x41"'), ("text", '"\\u00"'), ("text", '"\\ud83d"'), ("text", '"\\ude00\\ud83d"'), ("text", '"a'), ("int", "05"), ("int", "+5"), ("int", "NaN"), ("float", "Infinity"),
     ("float", ".5"), ("float", "5."), ("json", "[1,]"), ("json", "{a:1}"), ("json", "nul"), ("json", ""), ("json", "'a'"), ("json", "[1}"), ("text", "'a'"),
 ]
@@ -359,8 +366,15 @@ def cases():
     yield Case("one byte at a time", chunked(SMALL, 9), SMALL_READ, pieces=1)
     yield Case("escapes for everything", reply(escaped(SMALL)), SMALL_READ)
     yield Case("spaces between everything", reply(spaced(SMALL)), SMALL_READ)
-    # The driver sends this as a read, so a change can't be the answer. The Python client doesn't know what it's asking.
+    # These two can only be the answer to a write.
     yield Case("only a change", reply(CHANGE), typed.Whole(None, None, 3), code="bad_answer")
+    yield Case("rows and a change", reply(SMALL.replace('"changed":0', '"changed":3')), typed.Whole(SMALL_READ.columns, SMALL_READ.rows, 3), code="bad_answer")
+    yield Case("rows and a change, in chunks", chunked(SMALL.replace('"changed":0', '"changed":3'), 50), typed.Whole(SMALL_READ.columns, SMALL_READ.rows, 3), code="bad_answer")
+    # The JSON is whole, and HTTP says that there's more to come.
+    for name, body in (("rows", SMALL), ("a change", CHANGE)):
+        yield Case(f"{name}, and 10 bytes missing", reply(body).replace(b"Content-Length: %d" % len(body), b"Content-Length: %d" % (len(body) + 10)), cut=True)
+        yield Case(f"{name}, and no last chunk", chunked(body, 50, ending=b""), cut=True)
+        yield Case(f"{name}, and half of the last chunk", chunked(body, 50, ending=b"0"), cut=True)
     none = SMALL.replace('[1,"12.50"],[2,null]', "")
     yield Case("no rows", reply(none), typed.Whole(SMALL_READ.columns, [], 0))
     unknown = '"new":{"complete":false,"rows":[[1]],"a":"\\"}"}'
@@ -369,6 +383,12 @@ def cases():
     yield Case("an unknown field before complete", reply(SMALL.replace('"complete"', unknown + ',"complete"')), SMALL_READ)
     yield Case("an unknown field of a column", reply(SMALL.replace('"name":"cost"', '"new":[1,{"type":"int"}],"name":"cost"')), SMALL_READ)
     yield Case("unclear: no request name", reply(SMALL), ("either", SMALL_READ), named=False)
+    other = b"Hemolith-Request: 0123456789abcdef"
+    settled = '{"error":{"code":"old","message":"No.","settled":true,"maybe_done":false}}'
+    yield Case("unclear: a settled refusal with no request name", reply(settled, 409), ("either", "old"), named=False, marks=("true", "false"))
+    yield Case("an answer to another request", reply(SMALL, 200, other), named=False)
+    yield Case("a settled refusal of another request", reply(settled, 409, other), named=False)
+    yield Case("a settled refusal of two requests", reply(settled, 409, other))
     yield Case("other headers", reply(SMALL, 200, b"X-New:", b"x-other:   a b \t", b"Via: 1.1 proxy"), SMALL_READ)
     yield Case("a wait first", b"HTTP/1.1 100 Continue\r\n\r\n" + reply(SMALL), SMALL_READ)
     yield Case("chunks with extras", chunked(SMALL, 10, b";a=b"), SMALL_READ)
@@ -416,6 +436,25 @@ def cases():
     yield Case("a refusal, spaced", reply(spaced(error), 409), "unknown_field")
     yield Case("a refusal with something new in it", reply(error.replace('"code"', '"settled":true,"new":[1],"code"'), 422), "unknown_field")
     yield Case("a refusal after some rows", chunked(SMALL.replace('"changed":0,"complete":true}', error[1:]), 50, ending=b""), ("either", "unknown_field"), cut=True)
+    # Rows have gone out, so the status is 200 already. The error comes last, and then the closing bracket.
+    late = SMALL.replace('"changed":0,"complete":true}', error[1:])
+    for name, body in (("nothing after its error", late[:-1]), ("an answer's ending after its error", late[:-1] + ',"changed":0,"complete":true}'), ("a new field after its error", late[:-1] + ',"new":1}'),
+                       ("rubbish after its error", late + "x"), ("two errors", late[:-1] + "," + error[1:])):
+        yield Case(f"rows, then {name}", reply(body))
+        yield Case(f"rows, then {name}, cut", chunked(body, 50, ending=b""), cut=True)
+    yield Case("rows, then an error, in whole HTTP", reply(late), ("either", "unknown_field"))
+    marks = '{"error":{"code":"no","message":"No.","settled":%s,"maybe_done":%s}}'
+    for settled, maybe_done in (("true", "false"), ("false", "false"), ("false", "true"), ("true", "true")):
+        yield Case(f"a refusal with the marks {settled} and {maybe_done}", reply(marks % (settled, maybe_done), 409), "no", marks=(settled, maybe_done))
+    for settled, maybe_done in (('"true"', "false"), ("false", '"false"'), ("1", "false"), ("false", "0"), ("null", "false"), ("false", "null"), ("[]", "{}")):
+        yield Case(f"a refusal with the marks {settled} and {maybe_done}", reply(marks % (settled, maybe_done), 409))
+    yield Case("unclear: a refusal with an empty code", reply('{"error":{"code":"","message":"no"}}', 400), ("either", ""), strict=True)
+    yield Case("unclear: an empty table name", reply(one_value("table_and_id", f'{{"table":"","id":"{ID}"}}')), ("either", one("table_and_id", RowId(ID, ""))), strict=True)
+    half = "\\ud83d"
+    yield Case("unclear: half a pair in an unknown field", reply("{" + f'"new":"{half}",' + SMALL[1:]), ("either", SMALL_READ), strict=True)
+    yield Case("unclear: half a pair deep in an unknown field", reply(SMALL.replace('"changed"', '"new":{"a":["' + half + '"]},"changed"')), ("either", SMALL_READ), strict=True)
+    yield Case("half a pair in a name nobody knows", reply("{" + f'"{half}":1,' + SMALL[1:]))
+    yield Case("half a pair in a refusal", reply(error.replace('"cost"', f'"{half}"'), 400))
     yield Case("a refusal with no code", reply('{"error":{"message":"no"}}', 400))
     yield Case("a refusal that's only a word", reply('{"error":"no"}', 400))
     yield Case("a refusal and an answer", reply(SMALL[:-1] + "," + error[1:], 400))
@@ -434,8 +473,9 @@ def cases():
 class OddServer:
     """Sends the reply for `select case N`, whatever it is."""
 
-    def __init__(self, cases):
-        self.cases, self.listener = cases, socket.create_server(("127.0.0.1", 0), backlog=64)
+    def __init__(self, cases, host="127.0.0.1"):
+        self.cases, self.hosts = cases, set()
+        self.listener = socket.create_server((host, 0), family=socket.AF_INET6 if ":" in host else socket.AF_INET, backlog=64)
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -460,6 +500,7 @@ class OddServer:
                         held += piece
                     case = self.cases[int(re.search(rb"select case (\d+)", held)[1])]
                     name = re.search(rb"(?i)hemolith-request: *([^\r\n]*)", held)
+                    self.hosts |= set(re.findall(rb"(?i)\r\nhost: *([^\r\n]*)", held))
                     held, data = b"", case.reply
                     if case.named and name and data.startswith(b"HTTP/"):
                         # It belongs in the last head, after any that only say to wait.
@@ -478,16 +519,27 @@ class OddServer:
             pass
 
 
-def matches(found, want):
+def matches(found, want, writes=False, sure=True):
+    """Whether that's the right way to take a reply. With nothing to go by, a write is unknown, and a read has no answer."""
     if isinstance(want, typed.Whole):
         return isinstance(found, typed.Whole) and found.columns == want.columns and found.changed == want.changed and (found.rows is None) == (want.rows is None) and same(found.rows or [], want.rows or [])
     if isinstance(want, str):
-        return found.code == want and (isinstance(found, typed.Refused) or getattr(found, "outcome", "") == "refused") if not isinstance(found, typed.Whole) else False
-    return not isinstance(found, (typed.Whole, typed.Refused)) and getattr(found, "outcome", "no_answer") == "no_answer"
+        return not isinstance(found, typed.Whole) and found.code == want and (isinstance(found, typed.Refused) or getattr(found, "outcome", "") == ("refused" if sure or not writes else "unknown"))
+    lost = "unknown" if writes else "no_answer"
+    return not isinstance(found, (typed.Whole, typed.Refused)) and getattr(found, "outcome", lost) == lost
+
+
+def wanted(case, writes):
+    """What this reply has to be taken for, whether nothing at all is right too, and whether a refusal is sure about a write."""
+    either, want = isinstance(case.want, tuple), case.want[1] if isinstance(case.want, tuple) else case.want
+    if writes and not case.named or not writes and isinstance(want, typed.Whole) and (want.changed or want.columns is None):
+        either, want = False, None
+    # A 500 means that something broke, so it isn't sure of anything. Without its marks, no refusal is.
+    return want, either, bool(case.marks) and case.marks[1] == "false" and b" 500 " not in case.reply[:15]
 
 
 def check_odd_answers(command, folder, only):
-    """Each odd reply goes to both clients, as one read and as a read by the row."""
+    """Each odd reply goes to both clients, as one read, as a read by the row, and as a write."""
     listed = list(cases())
     server = OddServer(listed)
     both = Both(server.port, "x", command, folder, total_ms=20_000, time_limit_ms=15_000, extra_wait_ms=2_000, threads=1)
@@ -496,23 +548,31 @@ def check_odd_answers(command, folder, only):
         if only and only not in case.name:
             continue
         body = f'{{"database":"shop","query":"select case {i}"}}'
-        found = both.ask(body) + both.ask(body, "read_each")[1:]
-        either = isinstance(case.want, tuple)
-        want = case.want[1] if either else case.want
+        found = []
+        for do, names in (("read", ("Python", "Blood")), ("read_each", (None, "Blood by the row")), ("write", ("Python, to a write", "Blood, to a write"))):
+            unreadable = [] if case.strict else ()
+            for who, one_found in zip(names, both.ask(body, do, unreadable), strict=True):
+                if who:
+                    found.append((who, one_found, do == "write", bool(unreadable) and who.startswith("Blood")))
         took = []
-        for who, one_found in zip(("Python", "Blood", "Blood by the row"), found):
+        for who, one_found, writes, taken_anyway in found:
             both.count[f"odd replies ({who})"] += 1
-            expected = None if case.code and who != "Python" else want
-            right = matches(one_found, expected)
-            took.append(right)
+            if taken_anyway:
+                took.append(True)
+                continue
+            expected, either, sure = wanted(case, writes)
+            right = matches(one_found, expected, writes, sure)
+            took.append(right and expected is not None)
             if right and case.says not in str(getattr(one_found, "message", one_found)):
                 both.fail(f"{who}: {case.name!r} should say {case.says!r}, and it says {str(one_found)[:400]}")
-            if right and case.code and who != "Python" and command[:2] != STUB and (one_found.code, one_found.tries) != (case.code, 1):
+            if right and expected is None and case.code and who.startswith("Blood") and command[:2] != STUB and (one_found.code, one_found.tries) != (case.code, 1):
                 both.fail(f"{who}: {case.name!r} should be {case.code} after one try, and it gave {str(one_found)[:400]}")
-            if not right and not (either and matches(one_found, None)):
+            if case.strict and who.startswith("Python") and not matches(one_found, None, writes):
+                both.fail(f"Python: {case.name!r} should be refused, and it gave {str(one_found)[:400]}")
+            if not right and not (either and matches(one_found, None, writes)):
                 shown = expected if isinstance(expected, str) else "an answer" if expected else "no answer"
                 both.fail(f"{who}: {case.name!r} should give {shown}, and it gave {str(one_found)[:400]}")
-        if either:
+        if isinstance(case.want, tuple):
             unclear.append((case.name, took))
     both.close()
     return both, unclear
@@ -530,6 +590,25 @@ def check_short_total(both, command, folder):
     both.count["settings that can't work"] += 1
     if not code or "total_ms" not in why:
         both.fail(f"The driver should refuse total_ms=700, and it gave {why[:300]}")
+
+
+def check_ipv6(command, folder):
+    """An IPv6 address has colons of its own, so it goes in brackets, in the driver's address and in the Host header."""
+    failures = []
+    for who in ("Python", "Blood"):
+        server = OddServer([Case("an answer", reply(SMALL), SMALL_READ)], "::1")
+        if who == "Python":
+            client = Typed(server.port, "ann", "x", host="::1")
+            found = client.ask("select case 0")
+            client.close()
+        else:
+            driver = Driver(command, f"[::1]:{server.port}", "ann", "x", folder, tries=1)
+            said = driver.ask("read", '{"database":"shop","query":"select case 0"}')
+            found = said.answer if said.outcome == "worked" else said
+            driver.close()
+        if not matches(found, SMALL_READ) or server.hosts != {b"[::1]:%d" % server.port}:
+            failures.append(f"{who} over IPv6 gave {str(found)[:300]}, and said it was asking {server.hosts}")
+    return failures, Counter({"clients over IPv6": 2})
 
 
 def check(stand_in, command, folder, only=None, seed=1):
@@ -551,11 +630,16 @@ def check(stand_in, command, folder, only=None, seed=1):
         both, unclear = check_odd_answers(command, folder, None if only == "odd" else only)
         failures += both.failures
         count += both.count
+        if only in (None, "odd"):
+            found, checked = check_ipv6(command, folder)
+            failures += found
+            count += checked
     return failures, count, unclear
 
 
 # Mistakes in stub_driver.py, and which part has to notice each.
-CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd"}
+CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd", "ignores_http_end": "odd",
+             "reads_a_change": "odd", "trusts_nameless": "odd"}
 
 
 def main():
@@ -565,6 +649,10 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--mistakes", action="store_true", help="check that planted mistakes are noticed")
     options, started = parser.parse_args(), time.monotonic()
+    if options.only and options.mistakes:
+        parser.error("--only doesn't go with --mistakes")
+    if options.only not in (None, "values", "shapes", "odd") and not any(options.only in case.name for case in cases()):
+        parser.error(f"no odd reply has {options.only!r} in its name, and it isn't `values`, `shapes` or `odd`")
     if options.mistakes:
         options.driver = "stub"
     with ready(options) as (stand_in, command, folder):
@@ -581,9 +669,10 @@ def main():
     print("Checked: " + ", ".join(f"{n:,} {what}" for what, n in count.items()))
     if unclear:
         print("\nThe page doesn't settle these. Either is fine, as long as the value is right:")
-        for name, (python, blood, by_row) in unclear:
+        for name, (python, blood, by_row, python_writes, blood_writes) in unclear:
             print(f"  {name.removeprefix('unclear: ')}: Python {'takes' if python else 'refuses'} it, Blood {'takes' if blood else 'refuses'} it"
-                  + ("" if blood == by_row else f", and by the row it {'takes' if by_row else 'refuses'} it"))
+                  + ("" if blood == by_row else f", and by the row it {'takes' if by_row else 'refuses'} it")
+                  + ("" if (python, blood) == (python_writes, blood_writes) else f". For a write, Python {'takes' if python_writes else 'refuses'} it and Blood {'takes' if blood_writes else 'refuses'} it"))
     for text in failures[:40]:
         print(f"\n✗ {text}")
     print(f"\n{len(failures)} failures in {time.monotonic() - started:.0f} s")

@@ -40,6 +40,11 @@ MISTAKES = {
     "rounds": "reads every number as a float",
     "loses_rows_before": "says that no rows were given when some were",
     "rows_again": "tries again after it gave some rows, and gives them twice",
+    "keeps_half_sent": "uses a connection again after sending part of a request",
+    "trusts_nameless": "takes a reply to a write that doesn't say which request it's for",
+    "other_id_worked": "gives another ID with a write that worked",
+    "ignores_http_end": "takes a whole answer from HTTP that stopped too soon",
+    "reads_a_change": "takes an answer that says something changed for a read",
     "shows_reply": "puts what it was sent in its error",
     "loses_places": "drops the zeros at the end of a decimal",
     "empty_is_missing": "takes empty text for a missing value",
@@ -86,6 +91,10 @@ class Stub:
         made = Typed(self.port, self.user, self.password, host=self.host)
         made.checks_reply = self.mistake != "any_reply"
         made.checks_leftovers = self.mistake != "leftovers"
+        made.closes_half_sent = self.mistake != "keeps_half_sent"
+        made.needs_name = self.mistake != "trusts_nameless"
+        made.checks_http_end = self.mistake != "ignores_http_end"
+        made.checks_change = self.mistake != "reads_a_change"
         if self.mistake == "leftovers":
             made.checks_reply = False       # Otherwise that catches it, and nobody would see the mistake.
         return made
@@ -163,7 +172,7 @@ class Stub:
     def one(self, client, do, request, until, progress, rows):
         """One try. Each row goes on `rows`, and `progress` counts the ones that the app has been given."""
         path = "/structure" if do == "structure" else "/query"
-        with client.start(request.encode(), path, until) as reading:
+        with client.start(request.encode(), path, until, do in ("write", "structure")) as reading:
             try:
                 for row in reading:
                     rows.append(row)
@@ -172,8 +181,6 @@ class Stub:
                 if self.mistake != "short_answer":
                     raise
                 reading.changed = 0
-        if do in ("read", "read_each") and reading.columns is None:
-            raise Unsure("bad_answer", "This was a read, and the answer is to a change")
         if self.mistake in CHANGES:
             rows = [tuple(CHANGES[self.mistake](v) for v in row) for row in rows]
         return typed.Whole(reading.columns, rows if reading.columns is not None else None, reading.changed)
@@ -195,6 +202,8 @@ def line_for(stub, line):
         if do == "read_each":
             found["rows_before"] = e.rows_before
         return json.dumps(found)
+    if stub.mistake == "other_id_worked":
+        write_id = v7()
     named = f',"write_id":"{write_id}"' if do in ("write", "structure") else ""
     return f'{{"id":{number},"tries":{tries},"outcome":"worked"{named},"answer":{typed.write_answer(answer)}}}'
 

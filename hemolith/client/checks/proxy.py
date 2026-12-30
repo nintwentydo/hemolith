@@ -30,6 +30,8 @@ class Fault:
     late          the reply, but the request waited `ms` first                  the request, late
     slow          the reply, with a wait of `ms` after its first `at` bytes     the request
     short         a good HTTP reply around the first `at` bytes of the body     the request
+    longer        the reply, in HTTP that says there's more, then it ends       the request
+    unended       the reply in chunks, without HTTP's last one, then it ends    the request
     twice         the reply two times                                           the request
     leftover      the reply, then an old reply                                  the request
     old           an old reply, to another request                              the request if `reaches`
@@ -132,7 +134,9 @@ class Proxy:
         self.plans, self.seen, self.old = {}, [], deque(maxlen=20)
         self.copies, self.since = defaultdict(int), {}
         # For each new connection: None, or (how much to read before ending it, whether to reset it, what to say first).
+        # A fourth part that's true means that it stays open after that, like a server that skips the rest of the request.
         self.arrivals = deque()
+        self.mixed_up = 0           # How many requests went out as part of the one before.
         self.waiting, self.busy, self.letting_through = [], 0, True
         self.open_now, self.connections, self.problems = {}, 0, []
         self.listener, self.port, self.closed = None, 0, False
@@ -247,16 +251,28 @@ class Proxy:
     def serve(self, sock, number, arrival):
         reset = False
         try:
+            held = b""
             if arrival is not None:
-                at, reset, page = arrival
-                self.read_a_few(sock, at)
-                if page:
+                at, reset, page, *stays = arrival
+                held = self.read_a_few(sock, at)
+                page = page and named(page, header(held.split(b"\r\n\r\n")[0] + b"\r\n", b"Hemolith-Request"))
+                if page and stays:
+                    sock.sendall(page)
+                    time.sleep(0.2)         # Long enough for the client to run out of room, with some of it still to send.
+                    held, length = self.read_request(sock, held)
+                    if b"\r\nhost:" in held[held.find(b"\r\n\r\n"):length].lower():
+                        self.mixed_up += 1
+                    if length is None:
+                        return
+                    held = held[length:]
+                elif page:
                     # Like the server, it says no without reading the rest, then lets the client finish.
                     sock.sendall(page)
                     sock.shutdown(socket.SHUT_WR)
                     self.read_a_few(sock, 1 << 30)
-                return
-            held = b""
+                    return
+                else:
+                    return
             while True:
                 with self.lock:
                     if self.open_now.get(sock) is False:
@@ -283,12 +299,17 @@ class Proxy:
             end(sock, reset)
 
     def read_a_few(self, sock, most):
+        """Up to `most` bytes, or fewer if the client leaves. It gives back the first piece or so, which has the headers."""
         sock.settimeout(1)
+        first = b""
         while most > 0:
             piece = sock.recv(min(most, 65_536))
             if not piece:
-                return
+                break
             most -= len(piece)
+            if len(first) < 65_536:
+                first += piece
+        return first
 
     def read_request(self, sock, held):
         """More bytes until there's a whole request, and how long it is. None if the client left first."""
@@ -334,7 +355,8 @@ class Proxy:
             with self.lock:
                 others = [r for t, r in self.old if t != seen.tag]
             if others and not fault.reaches:
-                return self.say(sock, others[fault.at % len(others)])
+                other = others[fault.at % len(others)]
+                return self.say(sock, other if fault.names else unnamed(other))
         reply = self.server(seen, whole, len(whole))
         if reply is None:
             return False, fault.reset
@@ -359,7 +381,11 @@ class Proxy:
         if kind == "leftover":
             return self.say(sock, reply + (others[fault.at % len(others)] if others else reply))
         if kind == "old" and others:
-            return self.say(sock, others[fault.at % len(others)])
+            other = others[fault.at % len(others)]
+            return self.say(sock, other if fault.names else unnamed(other))
+        if kind in ("longer", "unended"):
+            sock.sendall(in_cut_http(reply, kind == "unended"))
+            return False, fault.reset
         if kind == "page":
             return self.say(sock, page)
         if kind == "swap":
@@ -445,6 +471,17 @@ def shortened(reply, at):
         return head + b"\r\n\r\n" + (b"%x\r\n%b\r\n" % (len(part), part) if part else b"") + b"0\r\n\r\n"
     part = body[:at]
     return re.sub(rb"(?i)\r\nContent-Length: *\d+", b"\r\nContent-Length: %d" % len(part), head) + b"\r\n\r\n" + part
+
+
+def in_cut_http(reply, in_chunks):
+    """All of the body, in HTTP that stops too soon: a length that's 10 too long, or no last chunk."""
+    whole = shortened(reply, 1 << 40)
+    head, body = whole.split(b"\r\n\r\n", 1)
+    if (header(head + b"\r\n", b"Transfer-Encoding") or "").lower() == "chunked":
+        return whole.removesuffix(b"0\r\n\r\n")
+    if in_chunks:
+        return re.sub(rb"(?i)Content-Length: *\d+", b"Transfer-Encoding: chunked", head) + b"\r\n\r\n%x\r\n%b\r\n" % (len(body), body)
+    return re.sub(rb"(?i)Content-Length: *\d+", b"Content-Length: %d" % (len(body) + 10), head) + b"\r\n\r\n" + body
 
 
 PAGE = "<html><head><title>{0}</title></head><body><center><h1>{0}</h1></center><hr><center>a proxy</center></body></html>\r\n"

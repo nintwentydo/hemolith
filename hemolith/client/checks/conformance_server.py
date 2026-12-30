@@ -21,11 +21,36 @@ from pathlib import Path
 import typed
 import conformance_target  # noqa: F401  (it puts conformance/ on the path)
 
+from conformance.reference.check import Checker
 from conformance.reference.serve import Server as Reference
 
 STATUS = {"unknown_table": 404, "work_limit": 422, "check_failed": 409, "unique_clash": 409, "missing_row": 409, "delete_blocked": 409, "id_taken": 409, "not_one": 409,
           "needs_value": 409}
+MISTAKES = ("rows", "places", "changed", "code")
 FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit", "read_only")
+
+
+class Rows:
+    """The parameters of one request that were sent as `{"table": …, "id": …}`, and the ones that were used as a row.
+
+    The reference is told both rows and JSON in one form, and takes such an object for a row wherever one fits. Hemolith
+    is told which of the two it is. So here, JSON is never a row, and a row that nothing uses as one is an error."""
+
+    sent, used = set(), set()
+
+
+as_a_row = Checker.reference
+
+
+def reference(self, node, kind):
+    name = node.said.removeprefix("$")
+    if name not in Rows.sent:
+        return node
+    Rows.used.add(name)
+    return as_a_row(self, node, kind)
+
+
+Checker.reference = reference
 
 
 class Refusal(Exception):
@@ -40,7 +65,10 @@ def for_the_reference(name, raw):
         if raw[0] in "-0123456789" and re.search("[.eE]", raw):
             return json.dumps(raw)      # An exact decimal. The reference takes those as text.
         return raw
-    parts = typed.members_of(raw)
+    parts = typed.members_of(raw, halves=True)
+    if set(parts) == {"table", "id"}:
+        Rows.sent.add(name)
+        return raw
     kind, value = next(iter(parts.items()), ("", ""))
     if len(parts) != 1 or kind not in ("json", "float"):
         # The reference can't be told these types. Only conformance_target.py asks here, and it doesn't send them.
@@ -71,19 +99,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Type") != "application/json" or not self.headers.get("Host"):
             raise Refusal(400, "bad_request", "A header is missing.")
         try:
-            parts = typed.members_of(body.decode())
-            parameters = typed.members_of(parts.get("parameters", "{}"))
+            parts = typed.members_of(body.decode(), halves=True)
+            parameters = typed.members_of(parts.get("parameters", "{}"), halves=True)
             database, query = json.loads(parts["database"]), json.loads(parts["query"])
         except (ValueError, KeyError) as e:
             raise Refusal(400, "bad_json", f"The body can't be read: {e}") from None
         if set(parts) - set(FIELDS):
             raise Refusal(400, "bad_request", "There's a field that isn't known.")
-        given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
         with server.lock:
+            Rows.sent, Rows.used = set(), set()
+            given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
             reference = server.databases.setdefault(database, Reference())
             found = reference.answer(f'{{"ask":{json.dumps(query)},"params":{{{given}}}}}'.encode())
         if "error" in found:
             raise self.refusal(found["error"], query)
+        if Rows.sent - Rows.used:
+            raise Refusal(400, "type_mismatch", f"These were sent as rows, and nothing here takes a row: {sorted(Rows.sent - Rows.used)}")
         if server.mistake == "rows" and len(found.get("rows", ())) > 3:
             found["rows"].pop()
         if server.mistake == "changed":
@@ -128,6 +159,8 @@ class ConformanceServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, password, mistake=""):
+        if mistake not in ("", *MISTAKES):
+            raise SystemExit(f"There's no mistake called {mistake!r}. They are: {', '.join(MISTAKES)}")
         super().__init__(("127.0.0.1", 0), Handler)
         self.mistake = mistake
         self.password, self.databases, self.lock = password, {}, threading.Lock()

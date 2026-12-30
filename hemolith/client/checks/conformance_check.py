@@ -21,7 +21,6 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MISTAKES = ("rows", "places", "changed", "code")
 
 
 def compare_pairs(run):
@@ -78,9 +77,12 @@ def main():
     os.environ["CONFORMANCE"] = str(folder)
     sys.path.insert(0, str(folder))
     from conformance import run
+    from conformance_server import MISTAKES
 
     questions, problems = run.Reader(run.HERE).read_all()
-    if problems or not questions:
+    ours, wrong = run.Reader(HERE).read_all()
+    questions, problems = questions + ours, problems + wrong
+    if problems or not ours or len(questions) == len(ours):
         raise SystemExit(f"The questions can't be read: {problems[:3]}")
 
     def over_http(questions, mistake=""):
@@ -115,6 +117,7 @@ def main():
             print(f"{'✓' if noticed else '✗'} a server that gets {mistake} wrong: {count(results)}", flush=True)
         return 1 if missed else 0
 
+    print(f"{len(questions) - len(ours)} questions from conformance/ and {len(ours)} from here")
     started = time.monotonic()
     direct = run.ask_all(questions, run.Program(run.REFERENCE, 30))
     print(f"Straight from the reference: {count(direct)}", flush=True)

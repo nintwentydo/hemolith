@@ -62,7 +62,9 @@ class Refused(small.Refused):
 
     def __init__(self, status, error, retry_after=None):
         super().__init__(status, error)
-        self.message, self.settled, self.retry_after = error["message"], error.get("settled") is True, retry_after
+        # A missing maybe_done counts as true. The two are never both true, and if they are, the careful one wins.
+        self.message, self.retry_after = error["message"], retry_after
+        self.settled = error.get("settled") is True and error.get("maybe_done") is False
 
 
 class Bad(ValueError):
@@ -214,7 +216,7 @@ def read_table_and_id(scan):
             found[name] = scan.word("null")
         else:
             found[name] = scan.string() if name in ("table", "id") else scan.skip()
-    if "table" not in found or not ID.fullmatch(found.get("id", "")):
+    if found.get("table", "") == "" or not ID.fullmatch(found.get("id", "")):
         raise Bad("a table_and_id needs both of them")
     return RowId(found["id"], found["table"], hidden=found["table"] is None)
 
@@ -390,6 +392,7 @@ def request(database, query, parameters=None, **more):
 # --- Reading JSON a piece at a time ------------------------------------------------------------------
 
 SPACE = re.compile(r"[ \t\n\r]*+")
+HALF = re.compile(r"\\u[dD][89a-fA-F]")          # It may be half of a pair, or a good pair.
 STRING = re.compile(r'"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"')
 NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?")
 DEEPEST = 1_000
@@ -398,8 +401,9 @@ DEEPEST = 1_000
 class Scanner:
     """Reads JSON in order. `pieces` gives more text, so a big answer is never all here at once."""
 
-    def __init__(self, pieces):
+    def __init__(self, pieces, halves=False):
         self.pieces, self.text, self.at, self.ended = iter(pieces), "", 0, False
+        self.halves = halves        # Whether text can have half of a character pair in it.
 
     def more(self):
         """Gets at least as much again as there is now, so a long value isn't looked through too often."""
@@ -449,18 +453,15 @@ class Scanner:
             found = STRING.match(self.text, self.at)
             if found:
                 self.at = found.end()
+                if not self.halves and HALF.search(found[0]) and any("\ud800" <= c <= "\udfff" for c in json.loads(found[0])):
+                    raise Bad("half of a character")
                 return found[0]
             if not self.more():
                 raise Short("this text never ends, or has something in it that JSON doesn't allow")
 
     def string(self):
         raw = self.raw_string()
-        if "\\" not in raw:
-            return raw[1:-1]
-        text = json.loads(raw)
-        if any("\ud800" <= c <= "\udfff" for c in text):
-            raise Bad("half of a character")
-        return text
+        return json.loads(raw) if "\\" in raw else raw[1:-1]
 
     def number(self):
         self.next()
@@ -545,9 +546,9 @@ class Scanner:
                 return
 
 
-def members_of(text):
+def members_of(text, halves=False):
     """The text of each member of a JSON object, by name."""
-    scanner = Scanner([text])
+    scanner = Scanner([text], halves)
     found = {name: scanner.skip() for name in scanner.members()}
     scanner.end()
     return found
@@ -566,8 +567,9 @@ class RowsThenError(Exception):
 class Answer:
     """An answer, a row at a time. `changed` and `complete` are only right once the rows have run out."""
 
-    def __init__(self, pieces):
+    def __init__(self, pieces, checks_http_end=True):
         self.json, self.columns, self.changed, self.complete, self.given = Scanner(pieces), None, None, False, 0
+        self.checks_http_end = checks_http_end
         self.rows, self.fields = None, self.json.members()
         self.waiting = self.next_field()
 
@@ -577,7 +579,10 @@ class Answer:
             if self.complete:
                 raise Bad(f"{name!r} comes after complete")
             if name == "error":
-                raise RowsThenError(read_error(self.json))
+                error = read_error(self.json)
+                self.json.take("}")
+                self.nothing_follows()
+                raise RowsThenError(error)
             if self.columns is not None and self.rows is None and name != "rows" and name in KNOWN:
                 raise Bad("there are columns and no rows")
             if name == "columns":
@@ -600,8 +605,18 @@ class Answer:
                 self.json.skip()
         if not self.complete:
             raise Bad("it never says that it's complete")
-        self.json.end()
+        if self.checks_http_end:
+            self.json.end()
+        else:
+            self.nothing_follows()
         return False
+
+    def nothing_follows(self):
+        """After an error the connection closes without HTTP's own ending, so that's the one place where it isn't missed."""
+        try:
+            self.json.end()
+        except Unsure:
+            pass
 
     def in_order(self, is_right, name):
         if not is_right:
@@ -639,6 +654,10 @@ def read_error(scanner):
         found[name] = scanner.string() if name in ("code", "message") else json.loads(scanner.skip())
     if "code" not in found or "message" not in found:
         raise Bad("an error needs a code and a message")
+    if not found["code"]:
+        raise Bad("an error's code can't be empty")
+    if any(not isinstance(found.get(mark, False), bool) for mark in ("settled", "maybe_done")):
+        raise Bad("an error's marks have to be true or false")
     return found
 
 
@@ -692,6 +711,8 @@ class Connection:
         sent = 0
         try:
             while sent < len(data):
+                if sent and select.select([self.socket], [], [], 0)[0]:
+                    return sent, "the server answered, or left, before it had all of it"
                 self.socket.settimeout(self.left(NotRun))
                 sent += self.socket.send(memoryview(data)[sent:sent + PIECE])
         except (OSError, NotRun) as e:
@@ -794,11 +815,16 @@ def text_of(pieces):
 class Typed(small.Client):
     """One connection at a time, and one try for each request. It opens again after anything that wasn't clean."""
 
-    checks_reply = True         # stub_driver.py turns these two off to be wrong on purpose.
+    checks_reply = True         # stub_driver.py turns these off to be wrong on purpose.
     checks_leftovers = True
+    closes_half_sent = True
+    needs_name = True
+    checks_http_end = True
+    checks_change = True
 
     def __init__(self, port, name, password, timeout=15, host="127.0.0.1", database="shop"):
         super().__init__(port, name, password, timeout)
+        host = host.removeprefix("[").removesuffix("]")
         self.last = None            # The last connection, for whoever has to find out what went wrong.
         self.host, self.port, self.timeout, self.database, self.open_now = host, port, timeout, database, None
 
@@ -806,8 +832,8 @@ class Typed(small.Client):
         """A whole answer, with Python values in and out."""
         return self.whole(request(self.database, query, parameters, **more))
 
-    def whole(self, body, path="/query", until=None):
-        with self.start(body, path, until) as answer:
+    def whole(self, body, path="/query", until=None, writes=None):
+        with self.start(body, path, until, writes) as answer:
             rows = list(answer)
         return Whole(answer.columns, rows if answer.columns is not None else None, answer.changed)
 
@@ -815,8 +841,9 @@ class Typed(small.Client):
         """An answer to go through a row at a time. The rows count for nothing unless the loop ends by itself."""
         return self.start(request(self.database, query, parameters, **more))
 
-    def start(self, body, path="/query", until=None):
-        return Reading(self, body, path, until or time.monotonic() + self.timeout)
+    def start(self, body, path="/query", until=None, writes=None):
+        """`writes` says whether this may change something. Without it, a request with a write ID is a write, and nothing is surely a read."""
+        return Reading(self, body, path, until or time.monotonic() + self.timeout, writes)
 
     def connection(self, until):
         held, self.open_now = self.open_now, None
@@ -837,16 +864,19 @@ class Typed(small.Client):
 class Reading:
     """One try: sends a request and gives its rows. Leaving it early closes the connection."""
 
-    def __init__(self, client, body, path, until):
+    def __init__(self, client, body, path, until, writes=None):
         self.client, self.name = client, secrets.token_hex(16)
-        head = (f"POST {path} HTTP/1.1\r\nHost: {client.host}:{client.port}\r\nAuthorization: {client.login}\r\n"
+        self.only_reads, self.writes = writes is False, b'"write_id"' in body if writes is None else writes
+        host = f"[{client.host}]" if ":" in client.host else client.host
+        head = (f"POST {path} HTTP/1.1\r\nHost: {host}:{client.port}\r\nAuthorization: {client.login}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nHemolith-Request: {self.name}\r\n\r\n")
         self.connection = client.last = client.connection(until)
         self.given, self.clean = 0, False
         try:
             self.begin(head.encode() + body)
         except BaseException:
-            self.connection.close()
+            if not self.clean:
+                self.connection.close()
             raise
 
     def begin(self, data):
@@ -856,6 +886,10 @@ class Reading:
             try:
                 self.answer = self.reply()
             except Refused:
+                # Whatever comes next on this connection would be taken for the rest of this request.
+                if self.client.closes_half_sent:
+                    self.connection.close()
+                    self.client.open_now = None
                 raise
             except (Unsure, Bad):
                 pass
@@ -872,11 +906,14 @@ class Reading:
         names = headers.get("hemolith-request", [])
         if self.client.checks_reply and names and names != [self.name]:
             raise Unsure("wrong_reply", "This is the reply to another request")
+        if self.client.checks_reply and self.client.needs_name and self.writes and not names:
+            # It could be an old reply to anything, so it can't say what became of a write.
+            raise Unsure("wrong_reply", "The reply doesn't say which request it's for")
         text = text_of(self.connection.body(headers))
         if status != 200:
             raise self.refusal(status, headers, text)
         try:
-            answer = Answer(text)
+            answer = Answer(text, self.client.checks_http_end)
         except RowsThenError as e:
             raise Refused(status, e.error) from None
         self.columns = answer.columns
@@ -898,6 +935,9 @@ class Reading:
 
     def finish(self):
         """The reply was whole. The connection can only be used again if nothing is left on it."""
+        answer = getattr(self, "answer", None)
+        if answer is not None and self.only_reads and self.client.checks_change and (answer.changed or answer.columns is None):
+            raise Bad("this was a read, and the answer says that something changed")
         self.clean = True
         self.changed = getattr(getattr(self, "answer", None), "changed", None)
         if self.keep and (not self.connection.held or not self.client.checks_leftovers):

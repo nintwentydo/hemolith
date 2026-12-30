@@ -49,6 +49,7 @@ RULES = {
     "wrong ending": "The ending is the one that shared rules give for what the client saw.",
     "not settled": "Asking again with the same ID says what happened.",
     "password": "The password is never in anything the driver says, or in the process list.",
+    "mixed up": "A connection that had part of a request is never used for another one.",
     "stopped": "The driver never stops or hangs.",
 }
 NEVER_FIXED = (400, 401, 403, 404, 409, 413, 422)
@@ -248,6 +249,9 @@ class Bench:
     def look_at(self, batch, grown, group):
         """Checks a batch of requests against how much the server's total grew."""
         self.runs += 1
+        if self.proxy.mixed_up:
+            self.proxy.mixed_up = 0
+            self.fail("mixed up", f"The server took a request for the rest of the one before: {[str(a)[:300] for a in batch]}")
         for asked in batch:
             asked.copies = self.proxy.copies_of(asked.tag)
             self.endings[group][asked.said.outcome] += 1
@@ -292,14 +296,14 @@ class Bench:
                 self.check_answer(asked, said.answer)
             except (typed.Bad, ValueError, TypeError, IndexError) as e:
                 self.fail("wrong answer", f"{e!r}: {asked}")
-        elif said.outcome == "unknown":
-            if not asked.writes:
-                self.fail("wrong ending", f"A read can't be unknown: {asked}")
+        elif said.outcome == "unknown" and not asked.writes:
+            self.fail("wrong ending", f"A read can't be unknown: {asked}")
+        elif said.outcome not in ("refused", "no_answer", "unknown"):
+            self.fail("wrong ending", f"There's no such ending: {asked}")
+        if said.outcome in ("worked", "unknown") and asked.writes:
             ids = {c.write_id for c in asked.copies} | ({asked.write_id} if asked.write_id else set())
             if ids and {said.write_id} != ids or not re.fullmatch("[0-9a-f-]{14}7[0-9a-f-]{21}", said.write_id or ""):
                 self.fail("wrong ID", f"It said {said.write_id} and sent {ids}: {asked}")
-        elif said.outcome not in ("refused", "no_answer"):
-            self.fail("wrong ending", f"There's no such ending: {asked}")
         if said.outcome != "worked" and not (said.code and said.message):
             self.fail("wrong ending", f"It needs a code and a message: {asked}")
         rows = re.fullmatch("select rows ([0-9]+)", asked.query)
@@ -388,11 +392,11 @@ class Bench:
 STAY = [(400, "syntax"), (401, "bad_login"), (403, "not_allowed"), (404, "unknown_database"), (409, "unique_clash"), (413, "too_big"), (422, "work_limit")]
 MAYBE = {"maybe_done": True}
 UNSURE = [(409, "write_id_too_old", MAYBE), (409, "write_id_reused", {}), (500, "damaged_reply", MAYBE), (500, "saved_without_answer", MAYBE), (500, "flush_failed", MAYBE),
-          (409, "no_marks", {"settled": None, "maybe_done": None}),
+          (409, "no_marks", {"settled": None, "maybe_done": None}), (409, "both_marks", {"settled": True, "maybe_done": True}),
           # A 500 means that something broke, so it can't be sure of anything, whatever its marks say.
           (500, "not_done", {}), (500, "never_done", {"settled": True})]
 QUICK = [CLOSED, Fault("cut_reply", 0, reset=True), Fault("cut_reply", 60), Fault("cut_reply", -1), Fault("cut_request", 100), Fault("cut_request", -1),
-         Fault("old"), Fault("old", reaches=True), Fault("short", 40), Fault("short", -1), Fault("page", page=BAD_GATEWAY), Fault("page", page=GATEWAY_TIMEOUT, reaches=True),
+         Fault("longer"), Fault("unended"), Fault("old"), Fault("old", reaches=True), Fault("short", 40), Fault("short", -1), Fault("page", page=BAD_GATEWAY), Fault("page", page=GATEWAY_TIMEOUT, reaches=True),
          Fault("page", page=BROKEN_PAGE, reaches=True), Fault("page", page=WRONG_PAGE), Fault("page", page=EMPTY, reaches=True), Fault("page", page=RUBBISH),
          Fault("page", page=refusal(503, "busy")), Fault("page", page=refusal(408, "too_slow")), Fault("page", page=refusal(504, "too_slow")),
          Fault("page", page=BAD_GATEWAY[:-20], reaches=True), Fault("page", page=refusal(503, "busy")[:-9])]
@@ -458,6 +462,31 @@ def later_refusals(b):
     b.expect(b.one("write", "add 1", Fault("cut_request", 100), Fault("page", page=refusal(409, "unique_clash", settled=True)), adds=1), "refused", "unique_clash", copies=2)
     b.expect(b.one("write", "refuse", CLOSED), "refused", "refused", copies=2)
     b.expect(b.one("write", "clash 1", CLOSED, adds=1), "unknown", "clash", copies=2)
+
+
+def replies_to_others(b):
+    """An old reply can turn up in place of the right one. Unless it names this request, it says nothing about a write, even if it's settled."""
+    tries = b.settings["tries"]
+    nameless = refusal(409, "old_refusal", settled=True)
+    others = refusal(409, "old_refusal", "Hemolith-Request: 0123456789abcdef", settled=True)
+    worked = http(200, '{"changed":9,"complete":true}')
+    for page in (nameless, others, worked, refusal(503, "busy"), BAD_GATEWAY):
+        for first in ((), (CLOSED,)):
+            for reaches in (False, True):
+                for on_a_new_connection in (False, True):
+                    if on_a_new_connection:
+                        b.proxy.close_all()
+                    old = Fault("page", page=page, reaches=reaches, names=False)
+                    b.expect(b.one("write", "add 1", *first, old, adds=1), "worked", copies=len(first) + 2, rule="gave up")
+    for page in (nameless, others):
+        # The reply is lost, and an old refusal comes for the last try. Then the app asks again with the same ID, and it has happened once.
+        old = Fault("page", page=page, names=False)
+        b.start(tries=2)
+        settled(b, b.expect(b.one("write", "add 1", CLOSED, old, adds=1), "unknown", copies=2))
+        b.start(tries=1)
+        settled(b, b.expect(b.one("write", "add 1", Fault("page", page=page, names=False, reaches=True), adds=1), "unknown", copies=1))
+        b.start(tries=tries)
+    b.expect(b.one("read", "select total", *[Fault("page", page=others, names=False)] * tries), "no_answer", copies=tries)
 
 
 def given_ids(b):
@@ -532,6 +561,10 @@ def connections(b):
     for do, query, adds in (("write", "add 1", 1), ("read", "select total", 0)):
         b.proxy.close_all()
         b.expect(b.one(do, query, adds=adds, arrivals=[(5_000, False, refusal(413, "body_too_big", "Connection: close"))], big=big), "refused", "body_too_big", copies=0)
+        # This one stays open, and takes what comes next for the rest of the same request.
+        b.proxy.close_all()
+        b.expect(b.one(do, query, adds=adds, arrivals=[(5_000, False, refusal(413, "body_too_big"), True)], big=big * 4), "refused", "body_too_big", copies=0)
+        b.expect(b.one(do, query, adds=adds), "worked", copies=1, rule="gave up")
 
 
 def bytes_left_over(b):
@@ -566,7 +599,7 @@ def pages_with_the_password(b):
             settled(b, asked)
 
 
-SCENES = [pages_with_the_password, one_fault, errors_that_stay, errors_nobody_knows, later_refusals, given_ids, limits, connections, bytes_left_over, rows_and_then_nothing]
+SCENES = [pages_with_the_password, one_fault, errors_that_stay, errors_nobody_knows, later_refusals, replies_to_others, given_ids, limits, connections, bytes_left_over, rows_and_then_nothing]
 
 CUTS = [("write", "add 1", 1), ("structure", "add 1", 1), ("read", "select total", 0), ("read_each", "select rows 2", 0)]
 
@@ -607,10 +640,13 @@ def chunk_cuts(b, which):
 MOODS = {"calm": 0.0, "one": 0.0, "rough": 0.35, "awful": 0.75}
 
 
-def some_fault(rng, total_ms):
+def some_fault(rng, total_ms, writes):
+    # Nobody can tell that an old reply without a name isn't for this read. For a write, it has to be unclear.
+    names = not (writes and rng.random() < 0.3)
     at = rng.choice([0, rng.randrange(500), rng.randrange(500), -rng.randrange(1, 40)])
     reset, reaches = rng.random() < 0.3, rng.random() < 0.5
-    kind = rng.choices(["cut_request", "cut_reply", "drop", "late", "slow", "short", "twice", "leftover", "old", "swap", "page"], [3, 5, 0.5, 1.5, 1, 1, 1, 1, 2, 3, 5])[0]
+    kind = rng.choices(["cut_request", "cut_reply", "drop", "late", "slow", "short", "twice", "leftover", "old", "swap", "page", "longer", "unended"],
+                       [3, 5, 0.5, 1.5, 1, 1, 1, 1, 2, 3, 5, 0.5, 0.5])[0]
     if kind in ("late", "slow"):
         return Fault(kind, at, ms=rng.choice([5, 30, total_ms // 2, total_ms + 200]), reset=reset)
     if kind == "swap":
@@ -619,8 +655,8 @@ def some_fault(rng, total_ms):
         made_up = rng.choice([BAD_GATEWAY, GATEWAY_TIMEOUT, BROKEN_PAGE, WRONG_PAGE, EMPTY, RUBBISH, refusal(500, "flush_failed", maybe_done=True)])
         # The server only says these before it has run anything.
         early = rng.choice([refusal(503, "busy"), refusal(503, "busy"), refusal(503, "busy", "Retry-After: 0"), refusal(408, "too_slow"), refusal(401, "bad_login")])
-        return Fault(kind, page=made_up, reaches=reaches) if rng.random() < 0.6 else Fault(kind, page=early)
-    return Fault(kind, at, reset=reset, reaches=reaches)
+        return Fault(kind, page=made_up, reaches=reaches, names=names) if rng.random() < 0.6 else Fault(kind, page=early, names=names)
+    return Fault(kind, at, reset=reset, reaches=reaches, names=names or kind != "old")
 
 
 def some_request(rng, k):
@@ -652,7 +688,7 @@ def history(b, rng, mood):
     b.proxy.forget()
     for asked in batch:
         if p:
-            asked.faults = tuple(some_fault(rng, total_ms) if rng.random() < p else Fault() for _ in range(b.settings["tries"]))
+            asked.faults = tuple(some_fault(rng, total_ms, asked.writes) if rng.random() < p else Fault() for _ in range(b.settings["tries"]))
         if asked.writes and rng.random() < 0.15:
             asked.write_id = str(v7())
     if mood == "one":
@@ -837,7 +873,8 @@ CAUGHT_BY = {
     "leftovers": {"wrong answer"}, "cut_is_refusal": {"did happen"}, "never_retries": {"gave up"}, "any_reply": {"wrong answer"},
     "wrong_id": {"wrong ID"}, "retries_all": {"went on"}, "changes_form": {"two forms"}, "ignores_time": {"time"}, "ignores_tries": {"tries"},
     "trusts_500": {"did happen"}, "shows_reply": {"password"}, "loses_rows_before": {"gave up"},
-    "rows_again": {"wrong answer"},
+    "rows_again": {"wrong answer"}, "keeps_half_sent": {"mixed up"}, "trusts_nameless": {"did happen"}, "other_id_worked": {"wrong ID"},
+    "ignores_http_end": {"gave up"},
 }
 
 
@@ -877,6 +914,12 @@ def main():
     parser.add_argument("--mistakes", action="store_true", help="check that planted mistakes are noticed")
     parser.add_argument("--only-mistake", metavar="NAME", help="with --mistakes, only this one")
     options = parser.parse_args()
+    if options.only_mistake and not options.mistakes:
+        parser.error("--only-mistake goes with --mistakes")
+    if options.only_mistake and options.only_mistake not in CAUGHT_BY:
+        parser.error(f"there's no mistake called {options.only_mistake!r}. They are: {', '.join(CAUGHT_BY)}")
+    if not jobs_for(options):
+        parser.error(f"no check has {options.only!r} in its name. They are: {', '.join(sorted({name for name, _ in jobs_for(argparse.Namespace(**vars(options) | {'only': None}))}))}")
     if options.mistakes:
         options.driver = "stub"
         options.histories = min(options.histories, 200)

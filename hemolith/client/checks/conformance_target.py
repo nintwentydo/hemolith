@@ -14,6 +14,7 @@ Two things can't be seen from outside:
 - A row that a reference names, if it can be in several tables. It asks each table about each of its rows instead.
 """
 
+import dataclasses
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import typed
 sys.path.insert(0, os.environ.get("CONFORMANCE") or str(Path(__file__).resolve().parents[3]))
 
 from conformance.reference import text as language  # noqa: E402
+from conformance.reference.errors import Refused as CantParse  # noqa: E402
 
 
 class NotOverHttp(Exception):
@@ -41,8 +43,10 @@ def make_empty_database(client, number):
     client.database = f"conformance_{os.getpid()}_{number}"
 
 
-def sent(raw):
+def sent(raw, is_row=False):
     """A parameter in conformance's form, as the server wants it. Both are JSON text, so no digit is lost."""
+    if is_row:
+        return raw
     if raw[0] in "{[":
         return f'{{"json":{raw}}}'
     if raw[0] in "-0123456789" and re.search("[.eE]", raw):
@@ -50,18 +54,53 @@ def sent(raw):
     return raw
 
 
+def could_be_a_row(raw):
+    if raw[0] != "{":
+        return False
+    parts = typed.members_of(raw, halves=True)
+    return set(parts) == {"table", "id"} and all(p[0] == '"' for p in parts.values())
+
+
+def params_in(tree, tables):
+    """Each parameter in a request, with whether a row fits where it stands.
+
+    conformance has one form for a row and for JSON with the same two names, and says which it is by where it stands.
+    A row fits on either side of a comparison, because JSON can't be compared, and in a field that references a table."""
+    if isinstance(tree, language.Param):
+        yield tree.name, False
+    elif isinstance(tree, (list, tuple)):
+        for part in tree:
+            yield from params_in(part, tables)
+    elif dataclasses.is_dataclass(tree):
+        for part in dataclasses.fields(tree):
+            value = getattr(tree, part.name)
+            if isinstance(tree, language.Compare) and isinstance(value, language.Param):
+                yield value.name, True
+            elif part.name == "sets":
+                types = {f.name: f.type for f in tables[tree.table].fields} if tree.table in tables else {}
+                for name, _, given in value:
+                    if isinstance(given, language.Param):
+                        yield given.name, name == "id" or types.get(name) == "references"
+                    else:
+                        yield from params_in(given, tables)
+            else:
+                yield from params_in(value, tables)
+
+
 class Target:
     def __init__(self, client):
         self.client, self.opened, self.tables, self.pairs = client, 0, {}, {}
 
     def answer(self, line):
-        parts = typed.members_of(line)
+        parts = typed.members_of(line, halves=True)     # Half of a character is for the server to refuse.
         try:
             if "open" in parts:
                 return self.open(typed.members_of(parts["open"]))
             if "ask" in parts:
-                params = typed.members_of(parts["params"]) if parts.get("params", "null") != "null" else {}
-                return self.ask(json.loads(parts["ask"]), {name: sent(raw) for name, raw in params.items()})
+                params = typed.members_of(parts["params"], halves=True) if parts.get("params", "null") != "null" else {}
+                text = json.loads(parts["ask"])
+                rows = self.rows_among(text, params)
+                return self.ask(text, {name: sent(raw, name in rows) for name, raw in params.items()})
             return self.dump()
         except typed.Refused as e:
             return self.refusal(e)
@@ -87,6 +126,22 @@ class Target:
         """Remembers the tables that a request made."""
         if re.search(r"\bcreate\b", text, re.I):
             self.tables |= {s.table: s for s in language.parse(text) if isinstance(s, language.Create)}
+
+    def rows_among(self, text, params):
+        """The parameters that say which row they mean."""
+        maybe = {name for name, raw in params.items() if could_be_a_row(raw)}
+        if not maybe:
+            return maybe
+        try:
+            statements = language.parse(text)
+        except CantParse:
+            return set()        # The server refuses it before it looks at them.
+        tables = self.tables | {s.table: s for s in statements if isinstance(s, language.Create)}
+        uses = {use for use in params_in(statements, tables) if use[0] in maybe}
+        both = {name for name, _ in uses if {(name, True), (name, False)} <= uses}
+        if both:
+            raise NotOverHttp(f"{sorted(both)} would have to be a row and JSON at once, and a request says which one it is.")
+        return {name for name, is_row in uses if is_row}
 
     def open(self, given):
         self.opened += 1
