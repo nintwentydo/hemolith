@@ -40,22 +40,39 @@ priv fn longest(sample: str) -> u64 {
     }
 }
 
+/// How long this thread has waited while other programs had the processor, in nanoseconds. Linux
+/// keeps count in the second number of this file. Anywhere else it's 0.
+priv fn waited() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { _ => return 0 }
+    let numbers = text.split(" ")
+    let .Some(wait) = numbers.get_view(1) else { return 0 }
+    std.num.parse_u64(wait) catch { _ => 0 }
+}
+
+/// How long this thread has worked since `from`, when it had waited for `wait`. A wait while a clock
+/// is read counts as work, so the answer can be a little high and never too low.
+priv fn worked(from: u64, wait: u64) -> u64 needs { std.sys.Fs } {
+    let waits = waited() - wait
+    std.perf.now_ns() - from - waits
+}
+
 /// The least time of a few that parsing takes, and printing too if it's accepted.
-priv fn nanos(text: str) -> (u64, str) {
+priv fn nanos(text: str) -> (u64, str) needs { std.sys.Fs } {
     let least: u64 = 0xffff_ffff_ffff
     let said: str = ""
     for _ in 0..3 {
         let from = std.perf.now_ns()
+        let wait = waited()
         match try hemolith.query.parse(text) {
             .Ok(request) => {
                 let printed = print(request)
-                least = std.num.min(least, std.perf.now_ns() - from)
+                least = std.num.min(least, worked(from, wait))
                 said = "ok"
                 assert printed.len() > 0
                 assert holds_up(request)
             },
             .Err(e) => {
-                least = std.num.min(least, std.perf.now_ns() - from)
+                least = std.num.min(least, worked(from, wait))
                 said = e.code.name()
             },
         }
@@ -64,7 +81,7 @@ priv fn nanos(text: str) -> (u64, str) {
 }
 
 /// Checks one kind of request at both lengths. `want` is `ok` or the error's code.
-priv fn grows_evenly(what: str, small: str, large: str, want: str) {
+priv fn grows_evenly(what: str, small: str, large: str, want: str) needs { std.sys.Fs } {
     let short: u64 = 0xffff_ffff_ffff
     let whole: u64 = 0xffff_ffff_ffff
     let shown = if what.len() > 40 { "${what[..40]}..." } else { what.clone() }
@@ -149,7 +166,7 @@ test "hostile: one thing over and over" {
     for i in 0..cases.len() {
         let (start, unit, end, want) = cases[i]
         let most = longest(filled(start, unit, end, MAX_TEXT_BYTES / 16))
-        grows_evenly("$start$unit", filled(start, unit, end, most / 16), filled(start, unit, end, most), want)
+        provide { std.sys.SystemFs } { grows_evenly("$start$unit", filled(start, unit, end, most / 16), filled(start, unit, end, most), want) }
     }
 }
 
@@ -180,6 +197,6 @@ test "hostile: thousands of different things" {
     for i in 0..cases.len() {
         let (start, unit, between, end, want) = cases[i]
         let most = longest(numbered(start, unit, between, end, MAX_TEXT_BYTES / 16))
-        grows_evenly("$start$unit", numbered(start, unit, between, end, most / 16), numbered(start, unit, between, end, most), want)
+        provide { std.sys.SystemFs } { grows_evenly("$start$unit", numbered(start, unit, between, end, most / 16), numbered(start, unit, between, end, most), want) }
     }
 }
