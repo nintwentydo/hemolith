@@ -35,7 +35,7 @@ breaks this has no speed at all.
 
 - **We'd lose to Postgres on single rows, by about a third.** The stand-in does no database work, but still used about 54 µs of processor time for each
   request. Postgres used 65 µs for everything. So HTTP and JSON alone cost nearly as much as a whole Postgres request.
-- **The stand-in could go faster than its 55,381 a second.** By then our client was using nearly all of its own cores, and the stand-in still had one of
+- **The stand-in could go faster than its 55,381 a second.** By then our client was using over 80% of its own cores, and the stand-in still had one of
   its four free.
 - **The room we have:** the target allows 96 µs for each `order_by_id` on four cores. Taking off the stand-in's 54 µs leaves about 42 µs to check the
   login, read the query, find the row and write it out.
