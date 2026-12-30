@@ -215,3 +215,22 @@ test "a page with two neighbours swapped, or a branch that leads to a page with 
         }
     }
 }
+
+test "a slot whose first four bytes aren't its key's is never let in" {
+    // Keys with nothing after the prefix, and with 1, 3, 4 and 9 bytes. The last entry ends where the page does.
+    let run = Run.new()
+    for len in [0u64, 1, 3, 4, 9] { run.push(Vec.filled<u8>(len, 5), Vec.filled<u8>(std.num.min(len, 1), 1), false) }
+    let f = NOTHING
+    for i in 0u64..run.len() { f = f.with(run, i) }
+    let b: Vec<u8> = []
+    run.lay_out(0, run.len(), f, 0, 1, mut b)
+    let .Some(h) = head_of(Plain { bytes: b }) else { std.test.fail_msg("not a page"); return }
+    assert !h.fixed && is_whole(Plain { bytes: b })
+    for i in 0u64..h.count {
+        for byte in 4u64..8 {
+            let c = b.clone()
+            c[h.keys + i * 8 + byte] = c[h.keys + i * 8 + byte] ^ 1
+            assert !is_whole(Plain { bytes: c })
+        }
+    }
+}

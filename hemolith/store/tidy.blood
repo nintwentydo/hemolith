@@ -7,22 +7,38 @@ namespace hemolith.store
 /// How many pages to write in one go.
 priv const JOINED: u64 = 128
 
-/// Flushes the data file. `.Ordered` is `fdatasync` on Linux, which also saves a new length. Elsewhere it isn't enough.
-priv fn flush(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync(data, if std.os.linux() { .Ordered } else { .Stable })? }
+/// Flushes the data file, and its length. A lighter flush needn't save the length, and the file may have grown since the last one.
+priv fn flush(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync(data, .Stable)? }
 
 /// How many pages a tidy-up needs for its own list of what's in use, with some to spare.
 priv fn map_pages(pages: u64) -> u64 { 2 * (pages / 65_024 + 1) + 8 }
 
-/// Makes sure the data file has room on the disk for every page before `top`, and that enough stays free.
+/// Makes sure that `count` more pages fit in the data file, before they get their numbers. The caller has the turn.
+///
+/// If there's no room, a tidy-up might make some, because pages that were replaced can't be used again until there's a new root.
+fn Session.room_for(s: Session, count: u64, room: Room) needs { std.sys.Fs } fails { Error } {
+    // New pages always get the lowest numbers that are free, so it's enough to count them.
+    let first = try s.store.make_room(0, count + s.store.spare_after(room))
+    if first is .Err(e) {
+        if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }
+        s.store.make_room(0, count + s.store.spare_after(room))?
+    }
+}
+
+/// How many pages have to stay free after a write. A tidy-up can't work without some, and only a tidy-up gives any back.
+fn Core.spare_after(s: Core, room: Room) -> u64 {
+    let pages = s.with_desk { mut d => d.space.pages() }
+    map_pages(pages) + (if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 })
+}
+
+/// Makes sure the data file has room on the disk for every page before `top`, and for `spare` pages more than are in use now.
 ///
 /// Everything in the log has to fit in the data file later, so a write finds out here that it won't, before it goes in the log.
-fn Core.make_room(s: Core, top: u64, room: Room) needs { std.sys.Fs } fails { Error } {
+fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Error } {
     s.growing.acquire(1)
     defer s.growing.release(1)
-    let keep = if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 }
     let (have, want, full) = s.with_desk { mut d =>
-        let used = d.space.pages() - d.space.free()
-        (d.room, std.num.max(top, used + map_pages(d.space.pages()) + keep), d.no_room_for)
+        (d.room, std.num.max(top, d.space.pages() - d.space.free() + spare), d.no_room_for)
     }
     if want <= have { return }
     let step = std.num.max(s.options.step / hemolith.pages.PAGE, 1)
@@ -81,6 +97,7 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
         }
         let _ = std.sys.Fs.write_at(s.store.data, first * hemolith.pages.PAGE, bytes) catch { _ => { s.store.stop(); fail Error.Stopped } }
         s.store.with_desk { mut d =>
+            d.written += to - from
             for w in waiting.view_of()[from..to] {
                 // If the page has been used again since, what's waiting now is something newer.
                 if s.store.cache.written(w.ticket) { let _ = d.unwritten.remove(w.at.page) }
@@ -96,19 +113,22 @@ fn Session.write_waiting(s: Session) -> u64 needs { std.sys.Fs } fails { Error }
 ///
 /// The store does this by itself when it's due, so nobody has to call it. If it fails, the database stops.
 pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } {
-    let store = s.store
     let .Some(log) = s.log else { fail Error.Stopped }
-    store.turn.acquire(1)
+    s.store.turn.acquire(1)
     let started = try start_tidy(s, log)
-    store.turn.release(1)
+    s.store.turn.release(1)
     let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
     let .Some(t) = move begun else { return }
-    defer store.file_turn.release(1)
-    let Tidy { switched, state, changes } = move t
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark)? }
-    if done.is_none() { store.stop(); fail Error.Stopped }
-    // Only helps to notice damage later, so it doesn't matter if it fails.
-    log.note() ?? {}
+    finish_tidy(s, log, move t)?
+}
+
+/// `tidy`, for a write that has the turn and has run out of room. False if there was nothing to do.
+fn Session.tidy_in_turn(s: Session) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(log) = s.log else { return false }
+    let begun = start_tidy(s, log)?
+    let .Some(t) = move begun else { return false }
+    finish_tidy(s, log, move t)?
+    true
 }
 
 /// A tidy-up that's under way. New log records already go to the other file.
@@ -119,8 +139,9 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
     let store = s.store
     store.file_turn.acquire(1)
     errdefer store.file_turn.release(1)
-    let (state, saved) = store.with_desk { mut d => (d.newest, d.saved.number) }
-    if state.number == saved || store.is_stopped() { store.file_turn.release(1); return .None }
+    let (state, saved) = store.with_desk { mut d => let_go(store, mut d); (d.newest, d.saved.number) }
+    if store.is_stopped() { fail Error.Stopped }
+    if state.number == saved { store.file_turn.release(1); return .None }
     let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
     // The switch flushed everything, and nobody could add to it since.
     store.publish(state.logged)
@@ -129,6 +150,17 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
         d.space.map_changes()
     }
     .Some(Tidy { switched, state, changes })
+}
+
+/// Saves the root, and gives the file's turn back. Other writes can go on meanwhile.
+priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std.sys.Fs } fails { Error } {
+    let store = s.store
+    defer store.file_turn.release(1)
+    let Tidy { switched, state, changes } = move t
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark)? }
+    if done.is_none() { store.stop(); fail Error.Stopped }
+    // Only helps to notice damage later, so it doesn't matter if it fails.
+    log.note() ?? {}
 }
 
 /// Writes everything a root needs, flushes it, writes the root, and flushes that. The caller has the file's turn, and has held the
@@ -149,8 +181,10 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     // Only now can the old root's pages be used again.
     store.with_desk { mut d =>
         let _ = d.space.release(saved.number)
-        d.saved = Saved { number: state.number, generation, map }
+        let_go(store, mut d)
+        d.saved = Saved { number: state.number, generation, names: state.names, map, pages }
         d.unsure = 0
+        d.tidied += 1
         d.no_room_for = std.u64.MAX
     }
 }
@@ -163,19 +197,57 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
     let parked = w.put_down()
     let sealed = seal(store, reader, move parked)?
     // These go straight to the file. If one of the numbers belonged to a page that never got there, that page must not follow it.
-    store.with_desk { mut d => for p in sealed.pages { forget_page(store, mut d, p.at.page) } }
-    store.make_room(highest(sealed), .Frees)?
+    store.with_desk { mut d => for p in sealed.pages { hide_page(store, mut d, p.at.page) } }
+    // This is what the spare pages are for.
+    store.make_room(highest(sealed), 0)?
     let placed = [hemolith.pages.Placed { page: sealed.pages[i].at.page, bytes: sealed.pages[i].words.as_view() } for i in 0u64..sealed.pages.len()]
     hemolith.pages.write_pages(store.data, mut placed) catch { e => fail page_error(e) }
-    store.with_desk { mut d => d.space.publish_map(sealed) }
+    store.with_desk { mut d => d.space.publish_map(sealed); d.written += sealed.pages.len() }
     sealed.names
 }
 
 /// Does a tidy-up if enough has piled up.
 fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
     let .Some(log) = s.log else { return }
-    let waiting = s.store.with_desk { mut d => d.unwritten.len() }
-    if log.used() >= s.store.options.log_limit || waiting >= s.store.cache.stats().frames / 2 { s.tidy()? }
+    if log.used() >= s.store.options.log_limit { s.tidy()? }
+}
+
+/// Puts a second copy of the newest root in another slot.
+///
+/// If the newest root is damaged, opening goes back to the one before and makes the changes since then again from the log. After a
+/// change that isn't in the log, that would leave the change out and nobody could tell. With two copies, damage to one does no harm.
+priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
+    let data = s.store.data
+    let slots = hemolith.pages.read_slots(data) catch { e => fail page_error(e) }
+    let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
+    let .Valid { root } = slots[newest] else { fail Error.BadRoot }
+    hemolith.pages.write_slot(data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
+    flush(data) catch { e => fail Error.Disk { kind: e.kind } }
+}
+
+/// Makes a sealed write the newest state by saving a root for it, with nothing in the log. The caller has the turn.
+fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } {
+    let store = s.store
+    let .Some(log) = s.log else { undo(store, sealed); fail Error.Stopped }
+    store.file_turn.acquire(1)
+    defer store.file_turn.release(1)
+    let switched = log.switch() catch { _ => { store.stop(); fail Error.Stopped } }
+    store.publish(base.logged)
+    let state = State { number: base.number + 1, logged: base.logged, names: sealed.names }
+    // Readers keep the old state until the root is safe. It can't be in `coming`, or another thread could show it too early.
+    let changes = store.with_desk { mut d =>
+        d.space.publish(sealed)
+        drop_freed(store, mut d, sealed)
+        let _ = d.space.hold(state.number)
+        d.space.map_changes()
+    }
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark)?; s.copy_root()? }
+    if done.is_none() { store.stop(); fail Error.Stopped }
+    store.with_desk { mut d =>
+        d.newest = state
+        show(store, mut d, state)
+    }
+    log.note() ?? {}
 }
 
 /// What the store keeps in a root: the version of this layout, how many roots before it might not have reached the disk, and the

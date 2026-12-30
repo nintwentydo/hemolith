@@ -1,7 +1,7 @@
 /// A buffer of entries copied out of a tree.
 namespace hemolith.pages
 
-/// Entries copied out of a tree, in key order. Use one again and again, so that reading doesn't allocate.
+/// Entries copied out of a tree, in the order they were asked for. Use one again and again, so that reading doesn't allocate.
 pub struct Entries {
     /// Each entry's key, then its value.
     priv bytes: Vec<u8>,
@@ -69,7 +69,8 @@ pub fn load<S: PageReader + std.Copy>(s: S, value: LongValue, mut out: Vec<u8>) 
 
 /// Loads a long value that came from this write, whether or not the write put it there. If it fails, `out` is left empty.
 ///
-/// Do it before the write changes anything else. After that, the value's pages may hold something new.
+/// If the write has replaced or deleted the value since, one that this write put there gives `Error.Damaged`. An older one can
+/// still be loaded.
 pub fn Write.load<S: PageReader + std.Copy>(w: Write<S>, value: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     out.clear()
     if w.stopped { fail Error.WriteStopped }
@@ -92,20 +93,21 @@ priv fn stop_being_even(mut e: Entries) {
     e.even = false
 }
 
-/// Adds a page's entries `from` to `to`. False if any of them don't make sense, and then some may have been added.
+/// Adds a page's entries `from` to `to`, last one first if `back`. False if any of them don't make sense, and then some may have
+/// been added.
 @inline
-priv fn add_entries<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> bool {
+priv fn add_entries<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64, back: bool) -> bool {
     if from >= to { return true }
     if h.fixed {
         let klen = h.prefix + h.kw
         if e.n == 0 { e.even = true; e.klen = klen; e.vlen = h.vw }
         if e.even && (klen != e.klen || h.vw != e.vlen) { stop_being_even(mut e) }
-        return add_fixed(mut e, p, h, from, to)
+        return add_fixed(mut e, p, h, from, to, back)
     }
     if e.n == 0 { e.even = false; e.marks.clear() }
     stop_being_even(mut e)
-    for i in from..to {
-        let .Some(x) = entry_of(p, h, i) else { return false }
+    for n in from..to {
+        let .Some(x) = entry_of(p, h, if back { to - 1 - (n - from) } else { n }) else { return false }
         let at = e.bytes.len()
         if !p.copy_out(START, h.prefix, mut e.bytes) || !p.copy_out(x.key, x.klen + x.vlen, mut e.bytes) { return false }
         e.marks.push(Mark { at, klen: (h.prefix + x.klen).to_u16(), vlen: x.vlen.to_u16(), long: x.long })
@@ -115,7 +117,7 @@ priv fn add_entries<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -
 }
 
 @inline
-priv fn add_fixed<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> bool {
+priv fn add_fixed<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64, back: bool) -> bool {
     let row = h.prefix + h.kw + h.vw
     let start = e.bytes.len()
     if !e.even {
@@ -124,7 +126,8 @@ priv fn add_fixed<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> 
         }
     }
     if h.vw % 8 != 0 {
-        for i in from..to {
+        for n in from..to {
+            let i = if back { to - 1 - (n - from) } else { n }
             if !p.copy_out(START, h.prefix, mut e.bytes) || !p.copy_out(h.keys + i * h.kw, h.kw, mut e.bytes) || !p.copy_out(h.vals + i * h.vw, h.vw, mut e.bytes) { return false }
         }
         e.n += to - from
@@ -134,7 +137,8 @@ priv fn add_fixed<P: Raw>(mut e: Entries, p: P, h: Head, from: u64, to: u64) -> 
     // into bytes that are cut off at the end.
     e.bytes.resize_u8(start + (to - from) * row + 8, 0)
     let at = start
-    for i in from..to {
+    for n in from..to {
+        let i = if back { to - 1 - (n - from) } else { n }
         if !copy_words(mut e.bytes, at, p, START, h.prefix) { return false }
         if !copy_words(mut e.bytes, at + h.prefix, p, h.keys + i * h.kw, h.kw) { return false }
         if !copy_words(mut e.bytes, at + h.prefix + h.kw, p, h.vals + i * h.vw, h.vw) { return false }

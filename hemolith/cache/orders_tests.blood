@@ -62,6 +62,8 @@ test "nothing goes wrong in any order: PinnedGone" { provide { std.sys.MemFs, st
 
 test "nothing goes wrong in any order: LateForget" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.LateForget, 3, true, 50, [4])? } }
 
+test "nothing goes wrong in any order: OneSpare" { provide { std.sys.MemFs, std.tasks.PoolTasks } { all_right(.OneSpare, 3, false, 500, [5])? } }
+
 test "a planted mistake is noticed: VacateSpare" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
     caught(.VacateSpare, .Spare, 2, false, .Mixed)?
 } }

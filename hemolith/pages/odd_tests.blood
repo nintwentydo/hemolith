@@ -84,13 +84,15 @@ priv fn Mix.val(_m: Mix, i: u64, len: u64, below: [PageRef]) -> Vec<u8> {
 priv fn some_mix(mut t: std.rand.Rng, mark: u8, level: u64) -> Mix {
     let prefix = [0u64, 0, 1, 7, 8, 9, 100, 1000, 1023, 1024][t.below(10)]
     let kw = std.num.min([0u64, 1, 1, 2, 7, 8, 9, 30, 200, 1024][t.below(10)], MAX_KEY - prefix)
+    let fixed = t.below(2) == 0
+    let gap = t.below(5)
     let vw = if level > 0 && t.below(8) > 0 { 8 } else {
-        // Up to the most a leaf holds, one more than that, and far more.
-        [0u64, 1, 7, 8, 9, 100, 600, 2032 - std.num.min(prefix + kw, 1024), 2033 - prefix - kw, 2500, 4000, 7000][t.below(12)]
+        // Up to the most a leaf holds, one more than that, and far more, up to filling the page to its last byte.
+        [0u64, 1, 7, 8, 9, 100, 600, 2032 - std.num.min(prefix + kw, 1024), 2033 - prefix - kw, 2500, 7000, PAGE, PAGE][t.below(13)]
     }
     // At least one entry has to fit.
-    let vw = std.num.min(vw, PAGE - 64 - pad8(prefix) - kw)
-    Mix { mark, prefix, kw, vw, count: [1u64, 1, 2, 3, 1 + t.below(40), 30_000][t.below(6)], fixed: t.below(2) == 0, uneven: t.below(2) == 0 && level == 0, gap: t.below(5) }
+    let vw = std.num.min(vw, PAGE - START - pad8(prefix) - kw - (if fixed { 0 } else { 10 + gap }))
+    Mix { mark, prefix, kw, vw, count: [1u64, 1, 2, 3, 1 + t.below(40), 30_000][t.below(6)], fixed, uneven: t.below(2) == 0 && level == 0, gap }
 }
 
 /// A tree made of odd pages, and what's in it. Its keys are only in order if nothing about it is wrong.
@@ -263,6 +265,10 @@ test "a tree that says it's empty too soon isn't thrown away" {
         assert w.delete(1, [1u8])?
         assert (try w.delete(1, [2u8])) is .Err(.Damaged { .. })
         assert (try w.seal(mut toy.space)) is .Err(.WriteStopped)
+        // The other way round: it has one, and its root says two.
+        let toy = one_tree(leaf(5, [1u8]), 0, 2)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        assert (try w.delete(1, [1u8])) == .Err(damaged(12))
     }
 }
 
@@ -298,6 +304,44 @@ test "a page that splits into a branch is refused if its keys don't belong there
             assert sealed.pages.len() == 4
             toy.accept(move sealed)
             no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+        }
+    }
+}
+
+test "the last of several new pages has to belong in the branch too" {
+    let b = branch(1, 5, [(10u8, PageRef { page: 20, sum: 0 }), (20u8, PageRef { page: 21, sum: 0 }), (30u8, PageRef { page: 22, sum: 0 })])
+    let p = Plain { bytes: b }
+    let .Some(h) = head_of(p) else { std.test.fail_msg("no head"); return }
+    let step = Step { at: private(0), index: 0, count: 3, exact: false, below: false }
+    for c in [(11u8, 15u8, true), (11, 20, false), (11, 25, false), (11, 35, false)] {
+        let ups = Run.new()
+        ups.push_child([c.0], private(1))
+        ups.push_child([c.1], private(2))
+        assert go_after(p, h, step, [], ups) == c.2
+    }
+}
+
+test "two pages with the same key are never joined" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Taking out the first key leaves a page that's nearly empty, so it's joined with the next.
+        for next in [2u8, 3] {
+            let toy = Toy.new()
+            let one = toy.place(20, leaf(5, [1u8, 2]))
+            let two = toy.place(21, leaf(5, [next, 4]))
+            toy.name_it(23, Root { at: toy.place(22, branch(1, 5, [(1u8, one), (next, two)])), level: 1, entries: 4 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            assert (try w.delete(1, [1u8])) == (if next == 3 { .Ok(true) } else { .Err(damaged(21)) })
+        }
+        // The last page has nothing after it, so it's joined with the one before.
+        for last in [2u8, 3] {
+            let toy = Toy.new()
+            let one = toy.place(20, leaf(5, [1u8, last]))
+            let two = toy.place(21, leaf(5, [3u8, 4]))
+            toy.name_it(23, Root { at: toy.place(22, branch(1, 5, [(1u8, one), (3u8, two)])), level: 1, entries: 4 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            assert (try w.delete(1, [4u8])) == (if last == 2 { .Ok(true) } else { .Err(damaged(20)) })
         }
     }
 }

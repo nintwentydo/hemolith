@@ -4,8 +4,8 @@
 /// a page that's in memory is found and read without a lock.
 ///
 /// - Each thread that reads opens a `Seat`, and makes a `Reader` from it for a file. `hemolith.pages.read` does the rest.
-/// - The writer hands each new page to `put`, before anyone can ask for it. It stays in memory until the writer has saved
-///   it to the file and calls `written`.
+/// - The writer hands each page of a sealed write to `put`, before anyone can ask for it. It stays in memory until the
+///   writer has saved it to the file and calls `written`.
 /// - When a page number is freed, or a write is given up, the writer calls `forget`.
 ///
 /// The one rule for callers: don't use a page number again while a reader could still ask for the old page. If that rule
@@ -90,7 +90,7 @@ priv const LEAST_FRAMES: u64 = 2
 /// service. The cache can't make them for it, so it sets the memory aside.
 ///
 /// Three pages is 24 KB, but the system's allocator keeps a heap for each thread and leaves gaps in it. Under steady misses
-/// each thread's heap grew to as much as 61 KB. `cache-bench memory` checks this from outside.
+/// each thread's heap grew to as much as 61 KB. `cache_bench memory` checks this from outside.
 priv const READ_BUFFERS: u64 = 10 * hemolith.pages.PAGE
 
 /// The cache makes ten blocks of memory, and each can take up to 4 KB more than we ask for: Blood's allocator and the
