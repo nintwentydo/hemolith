@@ -105,8 +105,8 @@ class Names(Case):
 
     def test_order_can_be_a_name(self):
         self.gives("select order from Item order by order, number", [[5], [None], [None]])
-        self.refuses("reserved_name", "select number as limit from Item", "create table Group (a int)",
-                     "create table T (from text)", "create table T (a int, index int)")
+        self.refuses("reserved_name", "select number as having from Item", "create table All (a int)", "create table T (references int)")
+        self.refuses("syntax", "create table T (from text)", "create table T (a int, unique int)", "create table T (a int, constraint x unique (a))")
 
     def test_two_way_ends_cannot_be_read(self):
         self.refuses("unsupported", "select a.name from Knows", "select since from Knows where b is null",
@@ -116,6 +116,11 @@ class Names(Case):
 
 
 class Values(Case):
+    def test_a_number_that_cannot_be_kept_says_why_in_its_own_words(self):
+        for text, word in [("1e400", "float"), ("1e-400", "float"), ("0.12345678901234567890123456789", "28 digits")]:
+            error = self.ask(f"select {text} as x from Item")["error"]
+            self.assertEqual((error["code"], word in error["message"]), ("bad_value", True), error)
+
     def test_missing_values_in_each_connective(self):
         for text, value in [("$x and false", False), ("$x and true", None), ("$x or true", True),
                             ("$x or false", None), ("not $x", None), ("null + 1", None), ("(order > 1) is null", True),
@@ -143,11 +148,11 @@ class Values(Case):
                      "select 1 / 536870912 as x from Item")
         self.refuses("number_overflow", "select 9223372036854775807 + qty as x from Item",
                      "select -(-9223372036854775807 - 1) as x from Item",
-                     "select 7922816251426433759354395033.5 + 7922816251426433759354395033.5 as x from Item",
+                     "select 999999999999999999999999999.9 * 8 as x from Item",
                      "select sum(9223372036854775807) from Item", "select rate + $x * 10 as x from Item", x=1.7e308)
         self.gives("select sum(9223372036854775807 * (2 - number)) as x from Item", [[0]])
         self.gives("select 9007199254740991 as a, 9007199254740992 as b from Post", [[9007199254740991, "9007199254740992"]])
-        self.refuses("bad_value", "select 9223372036854775808 as x from Item", "select - 9223372036854775808 as x from Item",
+        self.refuses("bad_value", "select 9223372036854775808 as x from Item", "select -9223372036854775809 as x from Item",
                      "select 1." + "0" * 29 + " as x from Item", "select " + "9" * 5000 + " as x from Item",
                      "select " + "9" * 5000 + ".5 as x from Item")
 
@@ -344,7 +349,7 @@ class Declaring(Case):
     def test_rules_that_cannot_work(self):
         for code, body in [
             ("bad_rule", "a decimal(29)"), ("bad_rule", "a int default 'x'"), ("bad_rule", "a decimal(2) default 1.255"),
-            ("bad_rule", "a date default now()"), ("bad_rule", "a references Post on delete set null"),
+            ("bad_rule", "a date default now()"), ("bad_field_option", "a references Post on delete set null"),
             ("bad_rule", "a references Post, check (a.title = 'x')"), ("bad_rule", "a int, check (exists(Post))"),
             ("bad_rule", "a json unique"), ("bad_rule", "a int check (a > $x)"),
             ("bad_rule", "a references Post, b references Post, unique (a), between a and b"),
@@ -355,8 +360,8 @@ class Declaring(Case):
             ("bad_ends", "a references Post | Photo, b references Post, from a to b"),
             ("duplicate_name", "id int"), ("duplicate_name", "a int, a text"), ("duplicate_name", "a references Post inverse title"),
             ("duplicate_name", "a references Post inverse items"), ("duplicate_name", "a enum('x', 'x')"),
-            ("unknown_table", "a references Nothing"), ("syntax", "a integer"), ("syntax", "a decimal"), ("syntax", "a int unique unique"),
-            ("syntax", "a int on delete cascade"), ("syntax", ""), ("syntax", "a enum()"),
+            ("unknown_table", "a references Nothing"), ("syntax", "a integer"), ("syntax", "a decimal"), ("bad_field_option", "a int unique unique"),
+            ("bad_field_option", "a int on delete cascade"), ("bad_field_option", "a int check (a > 1) check (a < 9)"), ("syntax", ""), ("syntax", "a enum()"),
         ]:
             self.refuses(code, f"create table T ({body})")
 
@@ -396,16 +401,15 @@ class SmallRules(Case):
         self.assertIn("too big", reply["error"]["message"])
         self.assertNotIn("Unkept", reply["error"]["message"])
 
-    def test_leading_zeros_never_matter(self):
+    def test_leading_zeros(self):
         # Python won't read more than 4,300 digits, so these used to crash.
         zeros = "0" * 5000
-        self.gives(f"select {zeros}1 as a, -{zeros}1 as b, {zeros}1.50 as c, {zeros} as d from Post limit {zeros}1 offset {zeros}", [[1, -1, "1.50", 0]])
         self.gives("select number from Item where number = $n and price = $p limit $n", [[1]], n=zeros + "1", p=zeros + "8.00")
-        self.gives(f"select count(*) as n from paths(Road, {zeros}1)", [[5]])
+        self.gives("select count(*) as n from paths(Road, $n)", [[5]], n=zeros + "1")
+        self.refuses("syntax", *(f"select {n} as a from Post" for n in (zeros, zeros + "1", f"-{zeros}1", f"{zeros}1.50")), f"select title from Post limit {zeros}1",
+                     f"select count(*) as n from paths(Road, {zeros}1)", f"create table Z (d decimal({zeros}1))", f"create table Z (n int default {zeros}2)")
         self.refuses("bad_value", f"select {'1' * 5000} as a from Post", f"select 0.{zeros} as a from Post")
         self.refuses("bad_count", "select title from Post limit $n", n="1" * 5000)
-        self.assertEqual(self.ask(f"create table Z (n int default {zeros}2 check (n > {zeros}1), d decimal({zeros}1) default {zeros}0.5, t text)"), {"changed": 0})
-        self.gives("insert into Z set t = 'x'; select n, d from Z", [[2, "0.5"]])
         self.assertEqual(self.send({"open": {"schema": "create table T (n int, d decimal(1))",
                                              "rows": {"T": [{"id": row_id(1), "n": zeros + "7", "d": f"-{zeros}1.5"}]}}}), {"ok": True})
         self.gives("select n, d from T", [[7, "-1.5"]])
@@ -480,14 +484,14 @@ class SmallRules(Case):
 
 class Hostile(Case):
     def test_nesting(self):
-        for open, close in [("(", ")"), ("not ", ""), ("- ", ""), ("exists(tags where ", ")"), ("sum(", " from Item)")]:
-            inner = "true" if open[0] in "ne" else "1"
-            for n in (101, 3000):
+        for open, close in [("(", ")"), ("not ", ""), ("- ", ""), ("exists(tags where ", ")"), ("sum(", " from Item)"), ("", " + 1")]:
+            inner = "true" if open[:1] in ("n", "e") else "1"
+            for n in (129, 3000, 20_000):
                 text = f"select {open * n}{inner}{close * n} as x from Item"
                 self.assertEqual(self.ask(text)["error"]["code"], "too_deep", open)
-        self.gives("select " + "(" * 100 + "1" + ")" * 100 + " as x from Post", [[1]])
-        self.gives("select title from Post where " + "not " * 100 + "true", [["P"]])
-        self.gives("select " + "1 + " * 20000 + "1 as x from Post", [[20001]])
+        self.gives("select " + "(" * 128 + "1" + ")" * 128 + " as x from Post", [[1]])
+        self.gives("select title from Post where " + "not " * 126 + "true", [["P"]])
+        self.gives("select " + "1 + " * 127 + "1 as x from Post", [[128]])
         self.gives("select title from Post where " + "title = 'x' or " * 20000 + "title = 'P'", [["P"]])
 
     def test_bad_lines(self):

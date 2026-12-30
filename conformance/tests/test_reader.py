@@ -1,4 +1,5 @@
 """A sloppy question proves nothing, so the reader refuses it."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +65,130 @@ class Reading(unittest.TestCase):
 
     def test_good_ones(self):
         self.passes(GOOD + CHANGE)
+
+    def test_only_a_line_feed_ends_a_line(self):
+        """Python counts these four as the end of a line too, so a text that holds one could be cut in half."""
+        for c in "\x1e\x85\u2028\u2029":
+            said = f"x{c}y"
+            text = GOOD.replace("Thing order by number", f"Thing where note = '{said}'").replace("[2]\n", "")
+            with self.subTest(hex(ord(c))):
+                self.passes(text, rows=f'table Thing number note\na {json.dumps([1, said], ensure_ascii=False)}\nb [2, "x"]\n')
+
+    def test_a_carriage_return_stays_one(self):
+        text = GOOD.replace("Thing order by number", "Thing where note = 'x\ry'").replace("[2]\n", "")
+        self.passes(text, rows='table Thing number note\na [1, "x\\ry"]\nb [2, "x\\ny"]\n')
+
+    def test_a_line_can_end_the_way_windows_ends_it(self):
+        """Then `x` and `y` are on two lines of the request, with a carriage return and a line feed between them."""
+        text = (GOOD + CHANGE).replace("Thing order by number", "Thing where note = 'x\ny'").replace("[2]\n", "")
+        rows = 'table Thing number note\na [1, "x\\r\\ny"]\nb [2, "x\\ny"]\n'
+        self.passes(text.replace("\n", "\r\n"), rows=rows.replace("\n", "\r\n"))
+        self.passes(GOOD.replace("data: tiny", "data: other").replace("\n", "\r\n"),
+                    other="schema tiny\r\ntable Thing number\r\nx [1]\r\n\r\ny [2]\r\n")
+        self.fails(text.replace("\n", "\r\n"), "The row .* is missing", rows=rows.replace("\\r", ""))
+
+    def test_an_expected_float_has_to_be_one(self):
+        """The nearest float to 9007199254740993 ends in 2, so no program could give it."""
+        dial = """=== A dial
+why: It's what was saved.
+--- schema
+create table Dial (rate float)
+--- rows
+table Dial rate
+a [9007199254740992.0]
+--- ask
+select rate from Dial
+--- answer
+{"rate": "float"}
+[%s]
+"""
+        self.passes(dial % "9007199254740992.0")
+        self.passes(dial % "9007199254740992")
+        for said in ("9007199254740993", "1" + "0" * 400):
+            self.refuses(dial % said, "isn't how float is written")
+        self.refuses(dial.replace("a [9007199254740992.0]", "a [9007199254740993]") % "9007199254740992.0", "9007199254740993")
+
+    def test_a_blocked_delete_names_what_blocks_it(self):
+        text = """=== Two things
+why: Thing b points at thing a.
+data: tiny
+--- ask
+delete from Thing where number = 1
+--- refuse delete_blocked
+"""
+        rows = 'table Thing number next\na [1, null]\nb [2, "@a"]\n'
+        self.refuses(text, "blocked by", rows=rows)
+        self.passes(text + "blocked by Thing.next 1\n", rows=rows)
+
+    def test_a_blocked_delete_can_only_be_blocked_by_a_reference(self):
+        text = """=== Two things
+why: Thing b points at thing a.
+data: tiny
+--- ask
+delete from Thing where number = 1
+--- refuse delete_blocked
+"""
+        rows = 'table Thing number next\na [1, null]\nb [2, "@a"]\n'
+        for line, why in [("Thing.next 0", "one row or more"), ("Think.next 1", "Think.next"), ("Thing.nest 1", "Thing.nest"),
+                          ("Thing.number 1", "Thing.number"), ("Thing.id 1", "Thing.id"),
+                          ("Thing.next 1\nblocked by Thing.next 1", "twice"), ("Thing.next 1\nblocked by Thing.next 2", "twice")]:
+            with self.subTest(line):
+                self.refuses(text + f"blocked by {line}\n", why, rows=rows)
+
+    def test_only_a_blocked_delete_has_blockers(self):
+        text = GOOD + CHANGE.replace("number = 2", "number = 'x'").replace("--- changed 1\n--- after\n- b\n", "--- refuse type_mismatch\n")
+        self.passes(text)
+        self.refuses(text + "blocked by Thing.next 1\n", "Only --- refuse delete_blocked")
+
+    def test_a_table_made_on_the_way_can_block_a_delete(self):
+        ask = """
+=== A new table that points at an old one
+why: The new row points at thing a, first from an earlier request and then from the same one.
+--- ask
+create table Extra (thing references Thing); insert into Extra set thing = one(Thing where number = 1)
+--- changed 1
+--- after
++ table Extra
++ Extra {"thing": "@a"}
+--- ask
+delete from Thing where number = 1
+--- refuse delete_blocked
+blocked by Extra.thing 1
+--- ask
+create table More (thing references Thing); insert into More set thing = one(Thing where number = 1); delete from Thing where number = 1
+--- refuse delete_blocked
+blocked by More.thing 1
+blocked by Extra.thing 1
+"""
+        self.passes(GOOD + ask)
+        self.refuses(GOOD + ask + "--- ask\ndelete from Thing where number = 1\n--- refuse delete_blocked\nblocked by More.thing 1\n", "More.thing")
+
+    def test_no_answer_holds_a_minus_zero(self):
+        """A float can be given as -0.0 and is saved as 0.0. No program may give it back."""
+        dial = """=== A dial at zero
+why: -0.0 is saved as 0.0.
+--- schema
+create table Dial (rate float, price decimal(2))
+--- rows
+table Dial rate price
+a [-0.0, "0.00"]
+--- ask
+select rate, price, rate as r2 from Dial
+--- answer
+{"rate": "float", "price": "decimal(2)", "r2": "float"}
+[0.0, "0.00", 0]
+--- ask
+update Dial set rate = -0.0, price = -0.00 where true
+--- changed 1
+--- after
+~ a {"rate": 0.0, "price": "0.00"}
+"""
+        self.passes(dial)
+        for old, new in [("[0.0,", "[-0.0,"), ("[0.0,", "[-0e5,"), ('"0.00", 0]', '"-0.00", 0]')]:
+            with self.subTest(new):
+                self.assertIn(old, dial)
+                self.refuses(dial.replace(old, new), "-0.0+\"? isn't how")
+        self.fails(dial.replace('{"rate": 0.0', '{"rate": -0.0'), "--- after has a value that doesn't fit: -0.0 isn't how float is written")
 
     def test_sloppy_ones(self):
         for name, old, new, why in [
@@ -229,9 +354,15 @@ class Lists(unittest.TestCase):
     def test_impossible_expectations(self):
         for type, value in [("int", 2**53), ("int", "5"), ("decimal(2)", "1.5"), ("decimal", "1.50"), ("decimal", 1),
                             ("time", "09:30:00.50"), ("timestamp", "2026-01-01 00:00:00Z"), ("bytes", "0F"),
-                            ("list(int)", 1), ("null", 0)]:
+                            ("list(int)", 1), ("null", 0), ("float", -0.0), ("decimal", "-0"), ("decimal(0)", "-0"), ("decimal(2)", "-0.00"),
+                            ("list(float)", [1.0, -0.0]), ("list(decimal(2))", Loose.any_order(["0.00", "-0.00"])),
+                            ("list(int, float)", [[1, -0.0]]), ("list(list(decimal))", [["0"], ["-0"]])]:
             with self.subTest(type=type, value=value):
                 self.assertIsNotNone(problem(type, value))
+        for type, value in [("float", 0.0), ("float", 0), ("float", -0.5), ("decimal", "0"), ("decimal", "-0.5"), ("decimal(2)", "-0.01"),
+                            ("decimal(0)", "-10"), ("json", -0.0), ("list(json)", [-0.0]), ("text", "-0"), ("list(float)", [0.0, -1.0])]:
+            with self.subTest(type=type, value=value):
+                self.assertIsNone(problem(type, value))
 
 
 class Pages(unittest.TestCase):
