@@ -346,7 +346,7 @@ MISTAKES = [
      "    check_new_name(ready.wanted, databases_now()?, database)?\n", "", manage("files come first")),
     ("everyone waits while a new database's files are made", S + "manage.blood",
      ("        else if (try prepare_files(users, ready, stop)) is .Err(why) { .Err(why) }\n", "    let _ = look_at(users) { s => try enter(s, ready) }?\n    let there"),
-     ("", "    let _ = look_at(users) { s => try enter(s, ready) }?\n    prepare_files(users, ready, { .None })?\n    let there"), manage("files come first")),
+     ("", "    let _ = look_at(users) { s => try enter(s, ready) }?\n    prepare_files(users, ready, { => .None })?\n    let there"), manage("files come first")),
     ("files are made while nobody knows what's saved", S + "manage.blood",
      "    if !is_sure(users) { return }\n", "", manage("files come first")),
     ("files are made for a client that has left", S + "manage.blood",
