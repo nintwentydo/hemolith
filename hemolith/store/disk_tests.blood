@@ -32,6 +32,8 @@ priv struct Faults {
     priv quota: bool = false,
     /// This flush stops partway until `Drive.let_go`.
     priv hold: u64 = 0,
+    /// This write waits for `Drive.let_go` before it does anything.
+    priv hold_write: u64 = 0,
     /// Every flush takes a while, as real ones do, so that callers pile up behind it.
     priv slow: bool = false,
 }
@@ -58,7 +60,7 @@ priv struct Name { priv name: str, priv file: u64 }
 
 /// `folders` is what the folder has held since it was last flushed, oldest first. After a power cut it's any one of those, because
 /// Linux's disk formats keep the order of such changes.
-priv struct DiskState { priv opened: u64, priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
+priv struct DiskState { priv alone: bool, priv opened: u64, priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
 
 priv shareable service Drive {
     fn open(path: str, make: bool, fresh: bool) -> i32 fails { std.sys.IoError }
@@ -81,6 +83,9 @@ priv shareable service Drive {
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError }
     /// Starts counting again from 0.
     fn set_faults(f: Faults)
+    /// While one thread does everybody's work, a disk that says it's full only fails. The store would wait for a tidy-up, and nobody
+    /// else is there to finish it. A test with real threads does that one.
+    fn set_alone(alone: bool)
     fn counts() -> Counts
     /// The power goes, then comes back. The seed picks which unflushed pieces landed.
     fn cut(seed: u64)
@@ -88,7 +93,7 @@ priv shareable service Drive {
     fn bytes(file: u64, flushed: bool) -> Vec<u8>
     /// What's flushed in every file at the same moment.
     fn flushed() -> Vec<Vec<u8>>
-    /// Waits until the held flush has begun, then lets it finish.
+    /// Waits until the held flush or write has begun, then lets it finish. A test can only hold one.
     fn wait_for_hold()
     fn let_go()
     fn replace(file: u64, bytes: [u8])
@@ -122,6 +127,25 @@ priv fn sure(f: DiskFile) -> Vec<u8> {
     let least = f.safe.len()
     for size in f.sizes { least = std.num.min(least, size) }
     f.safe.slice(0, least)
+}
+
+/// A flush fails, and only some of the pieces reach the disk. None of them make the file longer, because that's a change of its own.
+priv fn land_some(mut f: DiskFile, seed: u64) {
+    let pieces: u64 = 0
+    for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
+    let n: u64 = 0
+    let landed = std.mem.take(mut f.safe)
+    let size = landed.len()
+    for g in f.going {
+        let at: u64 = 0
+        while at < g.bytes.len() {
+            let to = std.num.min(at + PIECE, g.bytes.len())
+            if g.at + to <= size && lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            at = to
+            n += 1
+        }
+    }
+    f.safe = landed
 }
 
 /// The size a file has after a power cut.
@@ -160,7 +184,7 @@ priv fn out_of_room(quota: bool, why: str) -> std.sys.IoError { std.sys.io(.Othe
 /// What the operation that a test chose to fail says.
 priv fn chosen(f: Faults, why: str) -> std.sys.IoError { if f.says_full { out_of_room(f.quota, why) } else { broken(why) } }
 
-priv fn blank_disk() -> DiskState { DiskState { opened: 0, files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
+priv fn blank_disk() -> DiskState { DiskState { alone: false, opened: 0, files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
 
 priv fn blank_file() -> DiskFile { DiskFile { locked: 0, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>(), sizes: [0] } }
 
@@ -250,6 +274,8 @@ priv layer DriveState(): Drive {
         p.len()
     }
     fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let held = std.sync.Shared.with_mutex(disk) { mut d => let held = d.counts.writes + 1 == d.faults.hold_write; if held { d.faults.hold_write = 0 }; held }
+        if held { begun.count_down(); gone.wait() }
         let wrote: Result<u64, std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.edges += 1
             d.counts.writes += 1
@@ -268,7 +294,7 @@ priv layer DriveState(): Drive {
                 note_size(mut d.files[file])
             }
             if dead || d.counts.edges == f.power { .Err(broken("write")) }
-            else if bad || d.counts.writes == f.short { .Err(chosen(f, "write")) }
+            else if bad || d.counts.writes == f.short { .Err(if d.alone { broken("write") } else { chosen(f, "write") }) }
             else if !fits { .Err(out_of_room(f.quota, "write")) }
             else { .Ok(take) }
         }
@@ -285,9 +311,14 @@ priv layer DriveState(): Drive {
         }
     }
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
-        let f = std.sync.Shared.with_mutex(disk) { mut d => (d.counts.flushes + 1 == d.faults.hold, d.faults.slow) }
-        if f.0 { begun.count_down(); gone.wait() }
-        if f.1 { for i in 0u64..40_000 { let _ = i.black_box() } }
+        let (held, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
+            // It isn't counted until it's done, and only one can be held.
+            let held = d.counts.flushes + 1 == d.faults.hold
+            if held { d.faults.hold = 0 }
+            (held, d.faults.slow)
+        }
+        if held { begun.count_down(); gone.wait() }
+        if slow { for i in 0u64..40_000 { let _ = i.black_box() } }
         let failed: Option<std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
             d.counts.edges += 1
             d.counts.flushes += 1
@@ -295,7 +326,8 @@ priv layer DriveState(): Drive {
             let f = d.faults
             if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
             else if d.counts.flushes == f.flush || dying(d, file) {
-                // None of it is ever saved, whatever reads show.
+                // Some of it may have landed all the same, and the rest is never saved, whatever reads show.
+                land_some(mut d.files[file], d.counts.edges * 7 + file)
                 if !f.shows_lost { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
                 d.files[file].going.clear()
                 .Some(chosen(f, "flush"))
@@ -312,6 +344,7 @@ priv layer DriveState(): Drive {
         if failed is .Some(e) { fail e.clone() }
     }
     fn set_faults(f: Faults) { std.sync.Shared.with_mutex(disk) { mut d => d.faults = f; d.counts = Counts {} } }
+    fn set_alone(alone: bool) { std.sync.Shared.with_mutex(disk) { mut d => d.alone = alone } }
     fn counts() -> Counts { std.sync.Shared.with_mutex(disk) { mut d => d.counts } }
     fn cut(seed: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>

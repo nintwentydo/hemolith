@@ -214,7 +214,7 @@ priv fn app_hands_in(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fai
     let Write { inner, base, .. } = move w
     let done = try hand_in(s, move inner, base, 0, record_of(st, a.steps.len() + 1).view_of(), if seed % 5 == 0 { .Frees } else { .Ordinary })
     match done {
-        .Ok(n) => { if n != st.logged { fail Wrong.WrongNumber }; a.steps.push(st) },
+        .Ok(h) => { if h.logged != st.logged { fail Wrong.WrongNumber }; a.steps.push(st) },
         // It may be there or not. Any other error says that it isn't.
         .Err(e) => { if e == Error.Stopped { a.steps.push(st) }; fail Wrong.Ended { error: e } },
     }
@@ -252,7 +252,7 @@ priv fn app_asks(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fails {
 }
 
 /// A tidy-up, with other writes coming in while the new root is being made.
-priv fn app_tidies(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fails { Wrong } {
+priv fn app_tidies(mut a: App, s: Session, seed: u64) needs { std.sys.Fs, Drive } fails { Wrong } {
     let .Some(log) = s.log else { fail Wrong.Unhealthy }
     // The other writes come from this same thread, so they can't wait for the file while the tidy-up has it. With all of memory free
     // to start with, they never have to.
@@ -264,14 +264,16 @@ priv fn app_tidies(mut a: App, s: Session, seed: u64) needs { std.sys.Fs } fails
     let begun = ok(move started)?
     let .Some(t) = move begun else { return }
     a.said = a.steps.len()
+    Drive.set_alone(true)
     let company = try { for i in 0u64..(if busy { stir(seed) % 4 } else { 0 }) { app_hands_in(mut a, s, stir(seed + i))?; if i % 2 == 0 { app_waits(mut a, s, a.steps.len())? } } }
+    Drive.set_alone(false)
     let done = try finish_tidy(s, log, move t)
     company?
     ok(done)?
 }
 
 /// Reads what's there now, and has the rest of the day with that snapshot open. It must not change.
-priv fn app_reads(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs } fails { Wrong } {
+priv fn app_reads(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs, Drive } fails { Wrong } {
     let n = ok(try s.read())?
     let before = a.steps.len()
     let rest = try day(mut a, s, seed + 1, steps)
@@ -283,7 +285,7 @@ priv fn app_reads(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys
 }
 
 /// A made-up day. The same seed always gives the same one.
-priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs } fails { Wrong } {
+priv fn day(mut a: App, s: Session, seed: u64, steps: u64) needs { std.sys.Fs, Drive } fails { Wrong } {
     for n in 0u64..steps {
         let pick = stir(seed * 1009 + n)
         let what = pick % 25
@@ -311,10 +313,10 @@ priv fn is_disks_fault(w: Wrong, stopped: bool) -> bool { match w { .Unreadable 
 
 /// The app starts, has a day, and stops without warning. It only fails if the store did something wrong, and not just because the
 /// disk did. Gives false if an error ended the day.
-priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs } fails { Wrong } { live_until(mut a, options, seed, steps, true)? }
+priv fn live(mut a: App, options: Options, seed: u64, steps: u64) -> bool needs { std.sys.Fs, Drive } fails { Wrong } { live_until(mut a, options, seed, steps, true)? }
 
 /// The same, and the day only ends with a full check if `checks`. That starts with a tidy-up, so nothing in the log matters after it.
-priv fn live_until(mut a: App, options: Options, seed: u64, steps: u64, checks: bool) -> bool needs { std.sys.Fs } fails { Wrong } {
+priv fn live_until(mut a: App, options: Options, seed: u64, steps: u64, checks: bool) -> bool needs { std.sys.Fs, Drive } fails { Wrong } {
     let opened = come_back(mut a, options)?
     let .Some(db) = move opened else { return false }
     defer db.close()
@@ -326,13 +328,13 @@ priv fn live_until(mut a: App, options: Options, seed: u64, steps: u64, checks: 
         .Ok(_) => true,
         .Err(e) => { if !is_disks_fault(e, stopped) { fail e }; false },
     }
-    if went && checks { is_healthy(s)? }
-    went
+    if !went || !checks { return went }
+    match (try is_healthy(s)) { .Ok(_) => true, .Err(e) => { if !is_disks_fault(e, s.store.is_stopped()) { fail e }; false } }
 }
 
 /// With nobody reading, every page has to be right, and either free or used by exactly one thing.
 priv fn is_healthy(s: Session) needs { std.sys.Fs } fails { Wrong } {
-    let problems = s.check() ?? { return }
+    let problems = ok(try s.check())?
     if problems.len() > 0 { fail Wrong.Unhealthy }
     let (pages, free, live) = s.store.with_desk { mut d => (d.space.pages(), d.space.free(), d.space.live()) }
     // The header, the root slots, and the two pages that a map this small has.

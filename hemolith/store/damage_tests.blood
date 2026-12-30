@@ -48,7 +48,7 @@ priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
 }
 
 /// Some steps with tidy-ups between, then `last`. Everything is flushed, and the log has a note.
-priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs } fails { Wrong } {
+priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs, Drive } fails { Wrong } {
     new_folder()?
     let opened = come_back(mut a, small())?
     let .Some(db) = move opened else { fail Wrong.Unreadable }
@@ -67,8 +67,7 @@ priv fn damage_all(seed: u64, last: [bool], share: u64) -> (Outcomes, Outcomes, 
         let start = if went.is_some() { outcome_then_back(a) } else { Outcome.WrongAnswer }
         let (slots, pages, log) = (Outcomes {}, Outcomes {}, Outcomes {})
         let first: Option<(u64, u64, u64, Outcome)> = if start == .Right { .None } else { .Some((0, 0, 0, start)) }
-        let names = ["data", "log0", "log1"]
-        let files = [Drive.find(n) for n in names]
+        let files = [Drive.find(n) for n in NAMES]
         let good = [Drive.bytes(f, false) for f in files]
         for f in 0u64..3 {
             let size: u64 = if f == 0 { hemolith.pages.PAGE } else { 4096 }
@@ -225,7 +224,11 @@ test "damage: to the newest root, after a power cut around a structure change" (
     let (all, more) = (seed % 2 == 0, seed / 2 % 2 == 0)
     provide { std.sys.MemFs } {
         let finished: u64 = 0
-        for at in 1u64..60 {
+        let at: u64 = 0
+        // Every step there is, and then one cut after the end.
+        while finished == 0 {
+            at += 1
+            assert at < 1000
             for mix in 0u64..8 {
                 let (o, done) = cut_then_damage(1 + seed / 4, at, mix * 9 + at * 72, (mix + at) % 8, all, more)
                 if o == .Lost || o == .WrongAnswer || o == .CheckMissedIt { let _ = dbg("cut at $at, mix $mix, all copies $all, more after $more: $o") }
@@ -234,6 +237,183 @@ test "damage: to the newest root, after a power cut around a structure change" (
                 if done { finished += 1; assert o == (if all { Outcome.WontOpen } else { Outcome.Right }) }
             }
         }
-        assert finished > 0
+    }
+}
+
+/// Saves some big records, with a session of its own.
+priv fn saves_big(db: Store, from: u64, count: u64) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    for i in from..from + count { if (try save(s, 1, "big$i", "g".repeat(8500))).is_err() { return false } }
+    true
+}
+
+/// A log file grows, maybe while a tidy-up is making a root that still has its old size. As soon as the saves are done, the power goes,
+/// and the end of that file goes missing as well. Says how many of the saves are there afterwards, or nothing if it won't open.
+priv fn grow_then_cut(during: bool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 40, ..small() }
+        let after: Vec<Vec<u8>> = []
+        {
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let .Some(log) = s.log else { fail Wrong.Unhealthy }
+            // The file in use grows first, so it's much bigger than the other one. Then they swap.
+            let first = 1 + s.store.with_desk { mut d => d.log_file }
+            if !saves_big(db, 0, 12) { fail Wrong.Unhealthy }
+            s.store.turn.acquire(1)
+            let started = try start_tidy(s, log)
+            s.store.turn.release(1)
+            let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+            let .Some(t) = move begun else { fail Wrong.Unhealthy }
+            let second = 3 - first
+            let was = Drive.size(Drive.find(NAMES[second]))
+            let saved = false
+            if during {
+                scope {
+                    let saver = fork { saves_big(db, 12, 4) }
+                    a_moment()
+                    let done = try finish_tidy(s, log, move t)
+                    saved = std.tasks.Task.join_ok(move saver) && done.is_ok()
+                }
+            } else {
+                finish_tidy(s, log, move t)?
+                saved = saves_big(db, 12, 4)
+            }
+            if !saved || Drive.size(Drive.find(NAMES[first])) <= was || Drive.size(Drive.find(NAMES[second])) <= was { fail Wrong.Unhealthy }
+            after = flushed_files()
+            after[second].truncate(was)
+        }
+        count_big(after, options)?
+    }
+}
+
+/// Puts these bytes in the three files, as if the program had died, and opens the database. Says how many big records are there, or
+/// nothing if it won't open.
+priv fn count_big(files: Vec<Vec<u8>>, options: Options) -> Option<u64> needs { std.sys.Fs, Drive } fails { Error, Wrong } {
+    for i in 0u64..3 { Drive.replace(Drive.find(NAMES[i]), files[i].view_of()) }
+    Drive.all_let_go()
+    let opened = try open<Error>("/db", options, again)
+    match move opened {
+        .Err(e) => { if !(e is .Log { .. }) { fail e }; .None },
+        .Ok(db) => {
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            is_healthy(s) catch { _ => fail Wrong.Unhealthy }
+            let count: u64 = 0
+            for i in 0u64..100 { if (value_of(s, 1, "big$i") ?? .None).is_some() { count += 1 } }
+            .Some(count)
+        },
+    }
+}
+
+priv const NAMES: [str; 3] = ["data", "log0", "log1"]
+
+/// What's flushed in each of them.
+priv fn flushed_files() -> Vec<Vec<u8>> needs { Drive } { [Drive.bytes(Drive.find(n), true) for n in NAMES] }
+
+test "damage: a log file that has just grown is noticed when it's cut short, even if a tidy-up was running" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for during in [false, true] {
+            let there = grow_then_cut(during)?
+            if there.is_some() { let _ = dbg("during a tidy-up $during: $there of 16 saves are there, and nobody noticed") }
+            assert there.is_none()
+        }
+    }
+}
+
+test "damage: a log file that grows doesn't have to wait for the tidy-up that's running" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+        let (during, again_later): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+        let (second, was) = (0u64, 0u64)
+        {
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let .Some(log) = s.log else { fail Wrong.Unhealthy }
+            assert saves_big(db, 0, 12)
+            second = 2 - s.store.with_desk { mut d => d.log_file }
+            was = Drive.size(Drive.find(NAMES[second]))
+            // The tidy-up has written its pages, and is about to write the list of what's in use.
+            Drive.set_faults(Faults { hold_write: 2 })
+            let answered = std.sync.Atomic.new<u64>(0)
+            let (early, saved, tidied) = (false, false, false)
+            scope {
+                let tidier = fork { tidies(db) }
+                Drive.wait_for_hold()
+                let saver = fork { let ok = saves_big(db, 12, 4); answered.store(1, .Release); ok }
+                for _ in 0u64..500 { if answered.load(.Acquire) == 0 { a_moment() } }
+                early = answered.load(.Acquire) == 1
+                during = flushed_files()
+                Drive.let_go()
+                tidied = std.tasks.Task.join_ok(move tidier)
+                saved = std.tasks.Task.join_ok(move saver)
+            }
+            assert early && saved && tidied
+            assert Drive.size(Drive.find(NAMES[second])) > was
+            // The next tidy-up starts on the log's other file again, and the power goes before it has a root.
+            s.store.turn.acquire(1)
+            let started = try start_tidy(s, log)
+            s.store.turn.release(1)
+            let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+            let .Some(t) = move begun else { fail Wrong.Unhealthy }
+            let more = saves_big(db, 16, 4)
+            again_later = flushed_files()
+            finish_tidy(s, log, move t)?
+            assert more
+        }
+        assert count_big(again_later, options)? == .Some(20)
+        assert count_big(during, options)? == .Some(16)
+        // The root that was saved in the middle knows how long the file is.
+        during[second].truncate(was)
+        assert count_big(during, options)?.is_none()
+    }
+}
+
+/// A tidy-up has written its pages and not flushed them. Then a write makes the log's file longer, and this flush fails. Says how many
+/// writes were saved, and how many are there after the power goes too.
+priv fn grow_then_fail(flush: u64, mix: u64) -> (u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+        let count: u64 = 12
+        {
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            if !saves_big(db, 0, 12) { fail Wrong.Unhealthy }
+            Drive.set_faults(Faults { hold_write: 2, flush, shows_lost: true })
+            scope {
+                let tidier = fork { tidies(db) }
+                Drive.wait_for_hold()
+                for i in 12u64..16 { if saves_big(db, i, 1) { count += 1 } }
+                Drive.let_go()
+                let _ = std.tasks.Task.join_ok(move tidier)
+            }
+        }
+        Drive.cut(mix)
+        (count, count_big(flushed_files(), options)?)
+    }
+}
+
+test "damage: a flush that fails while a log file grows doesn't let the tidy-up carry on" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let refused: u64 = 0
+        for flush in 1u64..12 {
+            for mix in 0u64..4 {
+                let (saved, there) = grow_then_fail(flush, mix + 8 * flush)?
+                // One that wasn't answered may be there all the same.
+                if (there ?? 0) < saved { let _ = dbg("flush $flush, mix $mix: $saved saved, $there there") }
+                assert there is .Some(n) && n >= saved
+                if saved < 16 { refused += 1 }
+            }
+        }
+        assert refused > 0
     }
 }

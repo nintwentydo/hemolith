@@ -53,6 +53,7 @@ priv const FIRST: u64 = 1 + hemolith.pages.ROOT_SLOTS
 ///
 /// If the log is damaged, this refuses. Nothing can use the database until this returns.
 pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemolith.log.Record) -> () from { apply } fails E) -> Store needs { std.sys.Fs } fails { Error, E } {
+    let options = within_reason(options)
     if memory_here() is .Some(most) && options.cache_bytes > most { fail Error.NotEnoughMemory { most } }
     let lock = take_lock(folder)?
     let (data, found, cache) = {
@@ -68,12 +69,12 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let state = State { number: root.number, logged: mark.number, names: root.names }
     let core = Core {
         id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, cache: move cache,
-        turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
+        turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
-            space, room, no_room_for: std.u64.MAX, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
-            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, log_sizes, log_file: mark.generation % 2, tidied: 0, written: 0,
+            space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
+            saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure, log_sizes, log_file: mark.generation % 2, unflushed: 0, tidied: 0, written: 0,
         }),
-        shown: std.sync.Mutex.new(Shown { state, stopped: false, looked_after: false, readers: [], gone: [] }),
+        shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),
     }
     let log = {
         errdefer core.close()
@@ -81,6 +82,17 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         replay<E>(core, move opening, move older, apply)?
     }
     Store { core: move core, log: move log }
+}
+
+/// More than any disk or program has, so that sums with these can't overflow.
+priv const VAST: u64 = 1 << 50
+priv const MANY_SESSIONS: u64 = 1 << 20
+
+priv fn within_reason(o: Options) -> Options {
+    Options {
+        sessions: std.num.min(o.sessions, MANY_SESSIONS), write_bytes: std.num.min(o.write_bytes, VAST), step: std.num.min(o.step, VAST), kept_back: std.num.min(o.kept_back, VAST),
+        log_limit: std.num.min(o.log_limit, VAST), burst: std.num.min(o.burst, VAST), ..o.clone()
+    }
 }
 
 /// How much memory this program can have, if the system says. A container can have less than the computer does.
@@ -250,7 +262,7 @@ priv fn apply_some<E>(s: Session, mut opening: hemolith.log.Opening, base: State
     let last: Option<u64> = .None
     let most = s.store.options.write_bytes / hemolith.pages.PAGE / 2
     for _ in 0u64..TOGETHER {
-        if w.inner.pages() >= most { break }
+        if last.is_some() && w.inner.pages() >= most { break }
         let next = opening.next() catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
         let .Some(record) = next else { break }
         last = .Some(record.number)
