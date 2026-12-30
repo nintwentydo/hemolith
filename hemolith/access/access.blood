@@ -494,6 +494,10 @@ priv fn Allowed.allowed_on(a: Allowed, table: u32) -> u8 {
 /// [[Allowed.can_change_any]], because it covers those made later.
 pub fn Allowed.has_any(a: Allowed) -> bool { a.admin || a.everywhere != 0 || !a.tables.is_empty() }
 
+/// Whether it may change the structure. It's the need that has no table, so it can be asked without
+/// knowing the database's number.
+pub fn Allowed.can_change_structure(a: Allowed) -> bool { a.admin || (a.everywhere & STRUCTURE) != 0 }
+
 /// Whether it may change anything here: rows in any table, or the structure.
 pub fn Allowed.can_change_any(a: Allowed) -> bool {
     let changes = ADD | CHANGE | DELETE | STRUCTURE

@@ -88,6 +88,7 @@ priv fn same_answers(mut t: std.Tape, mut met: Met) -> bool needs { std.sys.Rand
                     } else { met.no += 1 }
                 }
             }
+            if a.can_change_structure() != a.may(.Structure { database }) { return false }
             if a.has_any() != any || a.can_change_any() != changes { return false }
             if any && !changes { met.only_reads += 1 }
             if !any {
