@@ -148,11 +148,11 @@ MISTAKES = [
     ("starts a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() { s.store.turn.release(1); fail Error.Stopped }\n', '')]),
     ("reads after the database has stopped", 'errors: nothing', '', [(SESSION, 'if v.stopped { Option<State>.None } else {', 'if v.stopped && false { Option<State>.None } else {')]),
     ("saves a write after the database has stopped", 'errors: nothing', '', [(WRITE, 'if s.store.is_stopped() || s.log.is_none() {', 'if s.log.is_none() {')]),
-    ("saves the size that a log file has now, even if it's still growing", 'threads: the power', '0:16', [(TIDY, '    let known = store.with_desk { mut d => d.log_sizes }\n    if larger', '    let known = store.with_desk { mut d => d.log_sizes }\n    let sizes = log_sizes(store.folder)?\n    if larger')]),
+    ("saves the size that a log file has now, even if it's still growing", 'damage: a log file that is still', '', [(TIDY, '    let known = store.with_desk { mut d => d.log_sizes }\n    if larger', '    let known = store.with_desk { mut d => d.log_sizes }\n    let sizes = log_sizes(store.folder)?\n    if larger')]),
     ("a flush doesn't notice that the one before it failed", 'damage: a flush', '', [(TIDY, "    // Whoever flushed last may have lost some of this caller's pages.\n    if s.is_stopped() { fail Error.Stopped }\n", '')]),
     ("a tidy-up puts the old size of a log file back", 'damage: a log file that has', '', [(TIDY, 'larger(d.log_sizes, log_sizes), d.space', 'log_sizes, d.space')]),
     ("a tidy-up's root has the same number as one with new sizes", 'damage: a log file that grows', '', [
-        (TIDY, MAP, '    let before = store.with_desk { mut d => d.saved.generation }\n' + MAP), (TIDY, '    let generation = saved.generation + 1\n', '    let generation = before + 1\n')]),
+        (TIDY, '    if mark.number != state.logged { fail Error.BadRoot }\n', '    if mark.number != state.logged { fail Error.BadRoot }\n    let before = store.with_desk { mut d => d.saved.generation }\n'), (TIDY, '    let generation = saved.generation + 1\n', '    let generation = before + 1\n')]),
     ("a write waits for a whole tidy-up because the log's file grew", 'damage: a log file that grows', '', [
         (TIDY, '    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n    if store', '    store.file_turn.acquire(1)\n    defer store.file_turn.release(1)\n    store.flush_turn.acquire(1)\n    defer store.flush_turn.release(1)\n    if store')]),
     ("starts a write without its turn", 'ordinary: a write that', '', [(WRITE, 'acquire_timeout(1, wait)', 'acquire_timeout(1, wait) || true')]),

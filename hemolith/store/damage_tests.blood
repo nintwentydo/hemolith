@@ -341,7 +341,7 @@ test "damage: a log file that grows doesn't have to wait for the tidy-up that's 
             assert saves_big(db, 0, 12)
             second = 2 - s.store.with_desk { mut d => d.log_file }
             was = Drive.size(Drive.find(NAMES[second]))
-            // The tidy-up has written its pages, and is about to write the list of what's in use.
+            // The tidy-up has written some of its pages, and is about to write more.
             Drive.set_faults(Faults { hold_write: 2 })
             let answered = std.sync.Atomic.new<u64>(0)
             let (early, saved, tidied) = (false, false, false)
@@ -377,7 +377,7 @@ test "damage: a log file that grows doesn't have to wait for the tidy-up that's 
     }
 }
 
-/// A tidy-up has written its pages and not flushed them. Then a write makes the log's file longer, and this flush fails. Says how many
+/// A tidy-up has written some of its pages and not flushed them. Then a write makes the log's file longer, and this flush fails. Says how many
 /// writes were saved, and how many are there after the power goes too.
 priv fn grow_then_fail(flush: u64, mix: u64) -> (u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
@@ -415,5 +415,48 @@ test "damage: a flush that fails while a log file grows doesn't let the tidy-up 
             }
         }
         assert refused > 0
+    }
+}
+
+/// Saves one big record, as `Write.finish` does. If that made the log's file longer, gives the new sizes instead of saving them.
+priv fn save_and_grow(s: Session, i: u64) -> Option<(u64, u64)> needs { std.sys.Fs } fails { Error } {
+    let record = change(1, "big$i", "g".repeat(8500))
+    let w = s.begin()?
+    let made = try make(mut w, s, record.view_of())
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    let Write { inner, base, .. } = move w
+    let Handed { logged, grew } = hand_in(s, move inner, base, 0, record.view_of(), .Ordinary)?
+    s.wait_for(logged)?
+    grew
+}
+
+test "damage: a log file that is still growing isn't as long as it looks" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+        let files: Vec<Vec<u8>> = []
+        let count: u64 = 0
+        {
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let sizes: Option<(u64, u64)> = .None
+            while sizes.is_none() { sizes = save_and_grow(s, count)?; count += 1 }
+            let .Some(new) = sizes else { fail Wrong.Unhealthy }
+            // Every save makes the file longer from here. The next one has written the new part, and is about to flush it.
+            Drive.set_faults(Faults { hold: 1 })
+            let (kept, more) = (false, false)
+            scope {
+                let other = fork { saves_big(db, 50, 1) }
+                Drive.wait_for_hold()
+                kept = (try s.save_sizes(new)).is_ok()
+                files = flushed_files()
+                Drive.let_go()
+                more = std.tasks.Task.join_ok(move other)
+            }
+            assert kept && more
+        }
+        assert count_big(files, options)? == .Some(count)
     }
 }
