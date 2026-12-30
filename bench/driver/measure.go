@@ -38,6 +38,8 @@ type Repeat struct {
 	// Cores' worth of time that other programs, and the machine underneath this virtual one, took from the timing cores.
 	OtherCores  float64 `json:"other_cores"`
 	StolenCores float64 `json:"stolen_cores"`
+	// How busy the client's own cores were, whoever used them. Zero for a database that shares the client's cores.
+	ClientCoresBusy float64 `json:"client_cores_busy"`
 	// How long the whole machine froze, counting only gaps over a quarter of a second.
 	FrozenSeconds float64 `json:"frozen_seconds"`
 }
@@ -69,6 +71,7 @@ type Measurement struct {
 
 type counters struct {
 	busy, stolen            float64 // seconds, over all the timing cores
+	clientBusy              float64 // seconds, over the client's cores, stolen time included
 	at                      time.Time
 	client, server          float64 // seconds of CPU
 	read, write, rops, wops int64
@@ -78,6 +81,7 @@ type counters struct {
 type meter struct {
 	cgroup, disk string
 	cores        map[string]bool // the timing cores, as "cpu24"
+	clientCores  map[string]bool // the ones that are only for the client
 }
 
 func (m meter) now() counters {
@@ -121,6 +125,9 @@ func (m meter) now() counters {
 		}
 		for i, v := range f[1:9] { // user nice system idle iowait irq softirq steal, in hundredths of a second
 			n, _ := strconv.ParseFloat(v, 64)
+			if i != 3 && i != 4 && m.clientCores[f[0]] {
+				c.clientBusy += n / 100
+			}
 			switch i {
 			case 3, 4:
 			case 7:
@@ -378,6 +385,7 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		r.ServerCores = (after.server - before.server) / wall
 		r.OtherCores = max(0, (after.busy-before.busy)/wall-r.ClientCores-r.ServerCores)
 		r.StolenCores = (after.stolen - before.stolen) / wall
+		r.ClientCoresBusy = (after.clientBusy - before.clientBusy) / wall
 		r.ReadBytes, r.WriteBytes = after.read-before.read, after.write-before.write
 		r.ReadOps, r.WriteOps = after.rops-before.rops, after.wops-before.wops
 		r.OtherReadBytes = max(0, after.diskRead-before.diskRead-r.ReadBytes)

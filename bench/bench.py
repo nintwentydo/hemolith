@@ -614,8 +614,9 @@ class Bench:
             if db.get("unsafe_args"):
                 f = self.count_flushes(db, unsafe=True)
                 note("saving turned off", n, "counting flushes", not f["ok"], f"{f['commits']} commits, {f['flushes']} flushes")
-        r, _ = self.time_chunk(dbs[0], ["order_by_id"], plant="busy-client", save=False)
-        note("a client with no spare CPU", dbs[0]["name"], "client CPU", "client was the limit" in r[0]["notes"], r[0]["notes"])
+            if not db.get("embedded"):  # an embedded database shares its cores with the client, so there's nothing to notice
+                r, _ = self.time_chunk(db, ["order_by_id"], plant="busy-client", save=False)
+                note("a client with no spare CPU", n, "client CPU", "client was the limit" in r[0]["notes"], r[0]["notes"])
         self.args.opt, self.args.clients, self.args.no_lock = saved
         self.args.server_cores, self.args.client_cores = timing_cores
         path = os.path.join(self.raw, "planted.json")
@@ -698,6 +699,8 @@ class Run:
                 "-limit", str(b.args.limit), "-out", b.inside(db, self.out), "-disk", b.disk]
         timing = core_list(b.args.server_cores) + ([] if self.embedded else core_list(b.args.client_cores))
         args += ["-cores", ",".join(map(str, sorted(set(timing))))]
+        if not self.embedded:
+            args += ["-client-cores", ",".join(map(str, core_list(b.args.client_cores)))]
         if self.embedded:
             args += ["-cgroup", "/sys/fs/cgroup"]
         elif self.server:
@@ -900,6 +903,8 @@ def verdict(m, balance):
     busiest = max(r["client_cores"] for r in m["repeats"])
     if m["database"] != "sqlite" and busiest > 0.8 * m["client_cores_allowed"]:
         notes.append("client was the limit")
+    elif max(r.get("client_cores_busy", 0) for r in m["repeats"]) > 0.9 * m["client_cores_allowed"]:
+        notes.append("client was the limit, because other programs were using its cores")
     # An embedded database's work is all in the client's figure, and the kernel does a little for everyone.
     intruders = max(r.get("other_cores", 0) + r.get("stolen_cores", 0) for r in m["repeats"])
     if intruders > 0.4:
@@ -984,6 +989,11 @@ def render(folder, spec):
         if loads:
             out += ["| Loaded size | GB | of which log | Load time |", "| --- | ---: | ---: | ---: |"]
             out += [f"| {n} | {v['bytes'] / 1e9:.2f} | {v['log_bytes'] / 1e9:.2f} | {v['seconds']} s |" for n, v in loads.items()] + [""]
+        checks = {os.path.basename(p)[6:-5]: read_json(p)["answers_checked"] for p in sorted(glob.glob(os.path.join(raw, "check-*.json")))}
+        if checks:
+            out += ["| Marked against the CSV files | Answers | Verdict |", "| --- | ---: | --- |"]
+            count = lambda lines: sum(map(int, re.findall(r": (\d+) answers checked", "\n".join(lines))))
+            out += [f"| {n} | {count(v):,} | {v[-1].strip()} |" for n, v in checks.items()] + [""]
         safety = {os.path.basename(p)[7:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "safety-*.json")))}
         if safety:
             out += ["| Saving, one client | Commits | Flushes seen |", "| --- | ---: | ---: |"]
@@ -1023,6 +1033,11 @@ def render(folder, spec):
             out += [f"While these ran, the machine's load average was between {min(o[0] for o in other):.0f} and {max(o[0] for o in other):.0f}, "
                     f"and other programs moved a median of {statistics.median(o[1] for o in other):.0f} MB/s on the same disk "
                     f"(at most {max(o[1] for o in other):.0f} MB/s). The JSON has both for every repeat.", ""]
+    planted = [c for p in sorted(glob.glob(os.path.join(folder, "*", "planted.json"))) for c in read_json(p)]
+    if planted:
+        out += ["## Mistakes made on purpose", "", "`bench.py plant` makes each one, on the tiny data, and says whether the check noticed.", "",
+                "| Mistake | Database | Check | Noticed? |", "| --- | --- | --- | --- |"]
+        out += [f"| {c['mistake']} | {c['database']} | {c['check']} | {'yes' if c['caught'] else '**no**'} |" for c in planted] + [""]
     return "\n".join(out)
 
 

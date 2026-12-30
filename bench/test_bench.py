@@ -165,6 +165,9 @@ class Runner(unittest.TestCase):
         busy = measurement([100])
         busy["repeats"][0]["client_cores"] = 3.3
         self.assertIn("client was the limit", bench.verdict(busy, good))
+        crowded = measurement([100])
+        crowded["repeats"][0]["client_cores_busy"] = 3.9
+        self.assertIn("client was the limit", bench.verdict(crowded, good))
 
     def test_core_list(self):
         self.assertEqual(bench.core_list("24-27"), [24, 25, 26, 27])

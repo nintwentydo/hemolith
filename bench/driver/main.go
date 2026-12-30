@@ -76,6 +76,7 @@ func run(command string, args []string) error {
 		cgroup    = fs.String("cgroup", "", "the database container's cgroup folder")
 		disk      = fs.String("disk", "", "major:minor of the disk")
 		cores     = fs.String("cores", "", "the timing cores, such as 24,25,26")
+		own       = fs.String("client-cores", "", "the ones among them that only the client uses")
 		count     = fs.Int("n", 200, "how many writes")
 		ledger    = fs.String("ledger", "", "ledger file")
 		plant     = fs.String("plant", "", "a mistake to make on purpose")
@@ -165,11 +166,14 @@ func run(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		watched := map[string]bool{}
+		watched, clients := map[string]bool{}, map[string]bool{}
 		for _, c := range strings.Split(*cores, ",") {
 			watched["cpu"+c] = true
 		}
-		b := &Bench{name: *db, db: d, work: work, meter: meter{*cgroup, *disk, watched}, seed: *seed, clients: map[int][]Client{},
+		for _, c := range strings.Split(*own, ",") {
+			clients["cpu"+c] = true
+		}
+		b := &Bench{name: *db, db: d, work: work, meter: meter{*cgroup, *disk, watched, clients}, seed: *seed, clients: map[int][]Client{},
 			limit: time.Duration(*limit * float64(time.Second))}
 		return timeAll(ctx, b, strings.Split(*workloads, ","), counts, *repeats, *warm, *seconds, *settleFor, *out, *plant)
 	}
