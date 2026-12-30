@@ -1,0 +1,75 @@
+/// How much memory a cache really uses, and that it never asks for more.
+namespace hemolith.cache
+
+test "everything fits in the limit, and most of the limit is used" {
+    for seats in [1u64, 8, 64] {
+        for bytes in [2_000_000u64, 3_333_333, 16 * 1024 * 1024, 64 * 1024 * 1024] {
+            let before = std.perf.heap_bytes()
+            let c = Cache.new(Config { bytes, seats })?
+            let used = std.perf.heap_bytes() - before
+            let frames = c.stats().frames
+            Cache.close(move c)
+            let all = used + std.mem.size_of<Cache<Announcing>>() + seats * READ_BUFFERS
+            let _ = dbg("$bytes bytes and $seats seats: $frames frames, $used allocated, $all with what reads need, ${size_with(frames, seats)} expected")
+            assert all <= bytes
+            assert size_with(frames + 1, seats) > bytes
+            assert all <= size_with(frames, seats) && all + OVERHEAD >= size_with(frames, seats)
+        }
+    }
+}
+
+test "nothing is allocated once the cache is made" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(8, 2))?
+        defer Cache.close(move c)
+        let page = page_words(1, 1)?
+        let seen: u64 = 0
+        let before = std.perf.heap_allocs()
+        for n in 0u32..5000 {
+            let seat = c.open_seat()?
+            defer Seat.close(move seat)
+            let r = seat.reader(file)
+            let ticket = c.put(at(n % 40, n), page.as_view())?
+            let _ = r.look(at(n % 40, n)) { _ => seen += 1 }
+            if n % 3 == 0 { c.forget(n % 40) }
+            let _ = c.written(ticket)
+            let _ = r.look(at(100 + (mix(n.to_u64()) % 12).to_u32(), 1)) { _ => seen += 1 }
+            r.keep(at(100 + (mix(n.to_u64()) % 12).to_u32(), 1), page.as_view())
+        }
+        assert std.perf.heap_allocs() == before
+        assert seen > 5000
+        assert c.stats().dropped > 1000 && c.stats().kept > 1000
+    }
+}
+
+test "a miss needs no more memory than the cache sets aside for it" {
+    // Goes through the real file service, because the one in memory makes another copy of its own.
+    provide { std.sys.SystemFs } {
+        let sum = hemolith.pages.checksum([0u8 for _ in 0u64..hemolith.pages.PAGE])
+        let file = std.sys.Fs.open("/dev/zero", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let before = std.perf.heap_bytes()
+        hemolith.pages.read(hemolith.pages.Uncached { file }, at(0, sum)) { _ => {} }?
+        let used = std.perf.heap_bytes() - before
+        let _ = dbg("one miss allocated $used bytes")
+        assert used <= READ_BUFFERS
+    }
+}
+
+test "a limit that makes no sense is an error, not a trap" {
+    assert (try { Cache.close(Cache.new(Config { bytes: 0, seats: 1 })?) }) == .Err(Error.TooSmall { least: size_with(2, 1) })
+    assert (try { Cache.close(Cache.new(Config { bytes: std.u64.MAX, seats: 0 })?) }) == .Err(Error.TooSmall { least: size_with(2, 1) })
+    assert (try { Cache.close(Cache.new(Config { bytes: 0, seats: MOST_SEATS })?) }) == .Err(Error.TooSmall { least: size_with(2, MOST_SEATS) })
+    assert (try { Cache.close(Cache.new(Config { bytes: 0, seats: std.u64.MAX })?) }) == .Err(Error.TooManySeats { most: MOST_SEATS })
+    // The least it asks for is enough, and one byte less isn't.
+    for seats in [1u64, 7, MOST_SEATS] {
+        let least = size_with(LEAST_FRAMES, seats)
+        let c = Cache.new(Config { bytes: least, seats })?
+        assert c.stats().frames == LEAST_FRAMES
+        Cache.close(move c)
+        assert (try { Cache.close(Cache.new(Config { bytes: least - 1, seats })?) }) == .Err(Error.TooSmall { least })
+    }
+}

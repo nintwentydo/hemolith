@@ -78,9 +78,13 @@ pub struct Stats {
 pub const MOST_SEATS: u64 = 4096
 /// One page has to be able to wait for the file while another is being read.
 priv const LEAST_FRAMES: u64 = 2
-/// `hemolith.pages.read` makes two buffers of a page each when it goes to the file. The cache can't make them for it, so
-/// it sets the memory aside.
-priv const READ_BUFFERS: u64 = 2 * hemolith.pages.PAGE
+/// `hemolith.pages.read` makes three buffers of a page each when it goes to the file, one of them inside Blood's own file
+/// service. The cache can't make them for it, so it sets the memory aside, with room for the allocator to round up.
+priv const READ_BUFFERS: u64 = 3 * (hemolith.pages.PAGE + 512)
+
+/// The cache makes ten blocks of memory, and each can take up to 4 KB more than we ask for: Blood's allocator and the
+/// system both round up.
+priv const OVERHEAD: u64 = 10 * 4096
 
 pub struct Cache<S> {
     priv steps: S,
@@ -92,10 +96,12 @@ pub struct Cache<S> {
 /// How many bytes a cache with this many frames and seats uses. Never overflows: `frames` is below 2^32.
 priv fn size_with(frames: u64, seats: u64) -> u64 {
     let chains = chains_for(frames)
-    let each = hemolith.pages.PAGE + std.mem.size_of<Head>() + std.mem.size_of<Entry>() + std.mem.size_of<Ghost>()
+    let each = hemolith.pages.PAGE + std.mem.size_of<Head>() + std.mem.size_of<Entry>()
+    let ghosts = ghosts_for(frames)
     let seat = std.mem.size_of<Seating>() + std.mem.size_of<Reads>() + READ_BUFFERS
-    // A chain has a first frame and the time of its last change. There are half as many chains of dropped pages.
-    frames * each + chains * (4 + 8) + chains / 2 * 4 + seats * seat + std.mem.size_of<Cache<Announcing>>()
+    // A chain has a first frame and the time of its last change.
+    frames * each + chains * (4 + 8) + ghosts * std.mem.size_of<Ghost>() + chains_for(ghosts) * 4 + seats * seat
+        + std.mem.size_of<Cache<Announcing>>() + OVERHEAD
 }
 
 /// The most frames that fit in this many bytes.

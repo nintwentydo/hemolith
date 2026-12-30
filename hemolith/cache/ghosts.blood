@@ -12,11 +12,14 @@ struct Ghosts {
     priv shift: u64,
 }
 
-/// Remembers as many pages as the cache holds.
+/// How many dropped pages to remember. A quarter of the frames did best in `check/policies.py`: with a longer memory, more
+/// pages that aren't busy get in.
+priv fn ghosts_for(frames: u64) -> u64 { std.num.max(frames / 4, 1) }
+
 fn Ghosts.new(count: u64) -> Ghosts {
     let ring = Vec.with_capacity<Ghost>(count)
     for _ in 0u64..count { ring.push(Ghost { page: NO_PAGE, next: NONE }) }
-    let n = chains_for(count) / 2
+    let n = chains_for(count)
     let chains = Vec.with_capacity<u32>(n)
     for _ in 0u64..n { chains.push(NONE) }
     let shift: u64 = 64
