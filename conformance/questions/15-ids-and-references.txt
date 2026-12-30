@@ -376,6 +376,9 @@ select on_what as what from Comment
 --- ask
 create table Pin (what references Post | Photo optional, check (what.id is null))
 --- refuse bad_rule
+--- ask
+create table Pin (what references Post | Photo, also references Post | Photo, check (what.id != also.id))
+--- refuse bad_rule
 
 === An ID with its table is equal only if both are
 why: The first post and the first photo have the same ID, ending in a. By row, what and also are: post a and post a; post a and photo a; photo a and photo a; nothing and nothing; post b and post a. So 1 and 3 match, 2 and 5 don't, and 4 is neither. The post field is post a, b, a, nothing and b, so only 1 and 5 match what. Row 3 has the same ID in the wrong table.
@@ -926,7 +929,7 @@ insert into Comment set n = 1, what = $ref
 --- refuse unknown_table
 
 === A parameter that only looks like a table and an ID
-why: Something else in the object, or something missing from it, makes it plain JSON. So does JSON written in the request, and text that holds JSON is text. None of those can meet a reference. An ID has to be a UUIDv7, and the one with a 4 isn't.
+why: Something else in the object, or something missing from it, makes it plain JSON. So does JSON written in the request, and text that holds JSON is text. None of those can meet a reference. An ID has to be a UUIDv7. The one with a 4 isn't, and the fourth part of one starts with 8, 9, a or b.
 reading: reference-parameter, json-opaque, own-id
 --- schema
 create table Post (title text);
@@ -992,6 +995,11 @@ select n from Comment where what = $ref
 select n from Comment where post.id = $ref
 --- params
 {"ref": {"table": "Post", "id": "019b0000-0000-4000-8000-000000000001"}}
+--- refuse bad_value
+--- ask
+select n from Comment where what = $ref
+--- params
+{"ref": {"table": "Post", "id": "019b0000-0000-7000-0000-000000000001"}}
 --- refuse bad_value
 --- ask
 insert into Comment set n = 2, post = $ref
