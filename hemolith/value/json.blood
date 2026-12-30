@@ -58,13 +58,6 @@ priv fn check_surrogates(s: [u8]) fails { Error } {
 /// Four hex digits as a number. The caller has checked that there are four.
 priv fn hex_unit(s: [u8], at: u64) -> u32 {
     let unit: u32 = 0
-    for i in at..at + 4 { unit = unit * 16 + (hex_digit(s[i]) ?? 0u8).to_u32() }
+    for i in at..at + 4 { unit = unit * 16 + (std.enc.hex_nibble(s[i]) ?? 0u8).to_u32() }
     unit
-}
-
-priv fn hex_digit(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
-    .None
 }

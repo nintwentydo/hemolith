@@ -1,4 +1,4 @@
-// Row IDs: reading, printing and making them.
+// Row IDs: reading and making them.
 namespace hemolith.value
 
 /// The last millisecond a UUIDv7 can hold, in the year 10889.
@@ -10,33 +10,9 @@ priv const LOW_BITS: u64 = 0x3fff_ffff_ffff_ffff
 priv const POOL_BYTES: u64 = 1024
 
 /// Reads a UUID written as 8-4-4-4-12 hex digits, in either case. Any version is fine here. Use
-/// [[is_v7]] to ask whether it can be a row ID.
-pub fn read_uuid(s: [u8]) -> std.Uuid fails { Error } {
-    let hi: u64 = 0
-    let lo: u64 = 0
-    for at in 0..36 {
-        if at >= s.len() { fail bad_at(.BadText, at) }
-        if at == 8 || at == 13 || at == 18 || at == 23 {
-            if s[at] != '-' { fail bad_at(.BadText, at) }
-            continue
-        }
-        let digit = hex_at(s, at)?.to_u64()
-        if at < 18 { hi = (hi << 4) | digit } else { lo = (lo << 4) | digit }
-    }
-    if s.len() != 36 { fail bad_at(.BadText, 36) }
-    std.Uuid { hi, lo }
-}
-
-pub fn push_uuid(mut out: Vec<u8>, id: std.Uuid) {
-    out.push_hex(id.hi >> 32, 8, .Lower)
-    out.push('-')
-    out.push_hex((id.hi >> 16) & 0xffff, 4, .Lower)
-    out.push('-')
-    out.push_hex(id.hi & 0xffff, 4, .Lower)
-    out.push('-')
-    out.push_hex(id.lo >> 48, 4, .Lower)
-    out.push('-')
-    out.push_hex(id.lo & 0xffff_ffff_ffff, 12, .Lower)
+/// [[is_v7]] to ask whether it can be a row ID. `id.text()` prints one, in lower case.
+pub fn read_uuid(s: str) -> std.Uuid fails { Error } {
+    std.Uuid.parse(s) catch { std.Malformed { at } => fail bad_at(.BadText, at) }
 }
 
 /// Whether an ID is a UUIDv7: version 7, and the variant every modern UUID has.

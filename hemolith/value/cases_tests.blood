@@ -47,12 +47,12 @@ priv fn case_value(s: str) -> Value from {} fails { Error, std.Malformed, std.Ov
 priv fn case_text(v: Value) -> str {
     match v {
         .Missing => "-",
-        .Text(x) => "txt:${hex_of(x)}",
-        .Bytes(x) => "byt:${hex_of(x)}",
+        .Text(x) => "txt:${std.enc.hex_str(x)}",
+        .Bytes(x) => "byt:${std.enc.hex_str(x)}",
         .Float(x) => {
             let raw: Vec<u8> = []
             raw.push_u64_be(std.f64.to_bits(x))
-            "flt:${hex_of(raw)}"
+            "flt:${std.enc.hex_str(raw)}"
         },
         .Enum(x) => "enum:${x.enum_type}.${x.choice}",
         .Reference(x) => "ref:${x.table}.${to_text(v) ?? "?"}",
@@ -64,12 +64,6 @@ priv fn case_text(v: Value) -> str {
         .Time(_) => "time:${to_text(v) ?? "?"}",
         .Timestamp(_) => "ts:${to_text(v) ?? "?"}",
     }
-}
-
-priv fn hex_of(b: [u8]) -> str {
-    let out: Vec<u8> = []
-    push_hex(mut out, b)
-    out.into_str() ?? "?"
 }
 
 priv fn case_answer(r: Result<Value, Error>) -> str {
@@ -134,7 +128,7 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
             let v = case_value(words[1])?
             let text = to_text(v)?
             if case_text(read_text(text, .Float)?) != words[1] { return "$text doesn't read back" }
-            hex_of(text)
+            std.enc.hex_str(text)
         },
         "key" => {
             let t = case_type(words[1])
@@ -145,7 +139,7 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
             let r = KeyReader.new(key)
             let back = read_words(r.next(t, down))
             if back != words[3] || !r.is_done() { return "reads back as $back" }
-            hex_of(key)
+            std.enc.hex_str(key)
         },
         "row" => run_row(words)?,
         "count" | "min" | "max" | "sum" | "average" => run_total(words)?,
@@ -221,7 +215,7 @@ priv fn run_row(words: [str]) -> str fails { Error, std.Malformed, std.Overflow 
         if back != case_text(values[slot]) { return "slot $slot reads back as $back" }
     }
     if !(row.raw_is_not_yet(values.len())) { return "has a slot too many" }
-    hex_of(out)
+    std.enc.hex_str(out)
 }
 
 priv fn Row.raw_is_not_yet(r: Row, slot: u64) -> bool { r.bytes(slot) is .NotYet }

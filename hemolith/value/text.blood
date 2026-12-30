@@ -36,7 +36,7 @@ pub fn push_text(mut out: Vec<u8>, v: Value) fails { Error } {
         .Missing => fail bad(.WrongType),
         .Text(x) | .Json(x) => out.push_str(x),
         .Bool(x) => out.push_str(if x { "true" } else { "false" }),
-        .Bytes(x) => push_hex(mut out, x),
+        .Bytes(x) => out.push_str(std.enc.hex_str(x)),
         .Enum(_) => fail bad(.NeedsNames),
         .Int(x) => out.push_i64(x),
         .Decimal(x) => push_decimal(mut out, x),
@@ -44,7 +44,7 @@ pub fn push_text(mut out: Vec<u8>, v: Value) fails { Error } {
         .Date(x) => push_date(mut out, x)?,
         .Time(x) => push_time(mut out, x)?,
         .Timestamp(x) => push_timestamp(mut out, x)?,
-        .Reference(x) => push_uuid(mut out, x.id),
+        .Reference(x) => out.push_str(x.id.text()),
     }
 }
 
@@ -227,26 +227,7 @@ pub fn push_float(mut out: Vec<u8>, x: f64) fails { Error } {
 }
 
 /// Reads plain hex, two digits a byte, in either case.
-pub fn read_bytes(s: [u8]) -> Vec<u8> fails { Error } {
+pub fn read_bytes(s: str) -> Vec<u8> fails { Error } {
     if s.len() / 2 > MAX_VALUE_BYTES { fail bad(.TooLong) }
-    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
-    let at: u64 = 0
-    while at < s.len() {
-        let high = hex_at(s, at)?
-        let low = hex_at(s, at + 1)?
-        out.push(high * 16 + low)
-        at += 2
-    }
-    out
-}
-
-priv fn hex_at(s: [u8], at: u64) -> u8 fails { Error } {
-    if at >= s.len() { fail bad_at(.BadText, at) }
-    let .Some(digit) = hex_digit(s[at]) else { fail bad_at(.BadText, at) }
-    digit
-}
-
-priv fn push_hex(mut out: Vec<u8>, data: [u8]) {
-    out.reserve(data.len() * 2)
-    for b in data { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.enc.hex_decode_vec(s) catch { std.Malformed { at } => fail bad_at(.BadText, at) }
 }
