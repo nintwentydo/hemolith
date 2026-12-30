@@ -164,6 +164,7 @@ George decided four things here. A request happens completely or not at all. Mak
 | `drop-nothing` | Dropping a rule, index, type or choice that isn't there is refused. `drop default`, `drop optional`, `drop inverse` and `set optional` work even if there's nothing to do, as in Postgres. | Refuse those too. It would catch more slips, but a script couldn't make sure of something without looking first. |
 | `named-by-words` | `add named by f` says which field a row goes by. A table has one at most. It can't be JSON, and it changes no answers here. | Allow several. Messages would be longer. |
 | `index-order` | `create index on T (a, b desc)`. An index with another order is another index. It never changes an answer. | Treat `(a)` and `(a desc)` as one, because an index can be read backwards. It saves space, but it's harder to explain for two fields. |
+| `clear-no-first` | If a new check is clearly false for some saved rows and can't be worked out for others, it's `check_failed` and lists only the clear ones. If it isn't clearly false for any, the code is the one that the row with the lowest ID gives, such as `divide_by_zero`. | Stop at the first row that goes wrong either way. It reads fewer rows, but the reason would depend on which row came first. |
 
 ## Left out
 

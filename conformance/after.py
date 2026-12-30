@@ -114,9 +114,9 @@ def check_said(tables, said):
                     raise BadQuestion(f"--- after doesn't say what {field} is now in the row {said(id)} of {name}.")
 
 
-def read_misfits(count, rows, unlabel):
+def read_misfits(table, count, rows, unlabel):
     """The rows a refusal lists, as labels or IDs. A unique rule's are pairs, written a+b."""
     rows = [[unlabel(x) for x in row.split("+")] for row in rows]
-    if len(rows) != min(count, 10) or len({len(row) for row in rows}) > 1 or any(len(row) > 2 for row in rows):
-        raise BadQuestion(f"misfits {count} needs its first {min(count, 10)} rows after it, each one a label, or all of them pairs such as @a+@b.")
-    return {"count": count, "rows": [row if len(row) == 2 else row[0] for row in rows]}
+    if not rows or len(rows) != min(count, 10) or len({len(row) for row in rows}) > 1 or len(rows[0]) > 2:
+        raise BadQuestion(f"misfits {table} {count} needs its first {min(count, 10)} rows after it, each one a label, or all of them pairs such as @a+@b.")
+    return {"table": table, "count": count} | ({"pairs": rows} if len(rows[0]) == 2 else {"first": [id for id, in rows]})

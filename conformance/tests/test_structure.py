@@ -108,13 +108,16 @@ class After(unittest.TestCase):
 
     def test_misfits(self):
         ask = "alter table Item alter column at drop optional\n--- refuse does_not_fit\n"
-        self.assertEqual(outcome(START + ask + "misfits 1 @y"), "")
-        self.fails(ask + "misfits 1 @x", "don't fit should be")
-        self.fails(ask + "misfits 2 @x @y", "don't fit should be")
-        self.fails(ask + "misfits 2 @y", "needs its first 2 rows")
-        self.fails(ask + "misfits 1 @y+@x", "don't fit should be")
-        self.fails(ask + "misfits 1 @nope", "no row with the label")
-        self.fails(ask + "misfits 1 @y", "they are null", Reference(lambda m, r: {"error": {"code": "does_not_fit"}} if "error" in r else r))
+        self.assertEqual(outcome(START + ask + "misfits Item 1 @y"), "")
+        self.fails(ask + "misfits Item 1 @x", "don't fit should be")
+        self.fails(ask + "misfits Shop 1 @y", "don't fit should be")
+        self.fails(ask + "misfits Item 2 @x @y", "don't fit should be")
+        self.fails(ask + "misfits Item 2 @y", "needs its first 2 rows")
+        self.fails(ask + "misfits Item 0", "needs its first 0 rows")
+        self.fails(ask + "misfits Item 1 @y+@x", "don't fit should be")
+        self.fails(ask + "misfits Item 1 @nope", "no row with the label")
+        self.fails(ask + "misfits 1 @y", "use mentions, blocked by or misfits")
+        self.fails(ask + "misfits Item 1 @y", "they are null", Reference(lambda m, r: {"error": {"code": "does_not_fit"}} if "error" in r else r))
 
 
 class Meddling(unittest.TestCase):

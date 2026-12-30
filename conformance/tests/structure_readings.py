@@ -150,3 +150,9 @@ class StructureReadings:
     def test_index_order(self):
         self.tries(None, "create index on Item (n, c); create index on Item (n, c desc); create index on Item (n desc, c)")
         self.tries("bad_rule", "create index on Item (n, c desc); create index on Item (n asc, c desc)")
+
+    def test_clear_no_first(self):
+        rows = [ROW.replace("c = 5", f"c = {c}") for c in (0, 5, 0)]
+        for change, code, count in (("check (n / c > 1)", "check_failed", 1), ("check (n / c > 0)", "divide_by_zero", 2)):
+            found = self.tries(code, *rows, f"alter table Item add {change}")["error"]["misfits"]
+            self.assertEqual((found["table"], found["count"], len(found["first"])), ("Item", count, count))

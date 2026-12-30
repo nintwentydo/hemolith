@@ -91,7 +91,6 @@ i2 [2]
 --- ask
 alter table Item add column size int
 --- refuse not_empty
-misfits 2 @i1 @i2
 --- ask
 delete from Item where true;
 alter table Item add column size int;
@@ -122,7 +121,7 @@ c [1]
 --- ask
 alter table Two add column size int unique default 7
 --- refuse unique_clash
-misfits 1 @a+@b
+misfits Two 1 @a+@b
 --- ask
 alter table One add column size int unique default 7
 --- changed 0
@@ -142,7 +141,7 @@ b [2]
 --- ask
 alter table Full add column size int default 0 check (size > 0)
 --- refuse check_failed
-misfits 2 @a @b
+misfits Full 2 @a @b
 --- ask
 alter table Empty add column size int default 0 check (size > 0)
 --- changed 0
@@ -186,7 +185,6 @@ delete one from Shop where name = 's'
 --- ask
 alter table Item add column maker references Shop
 --- refuse not_empty
-misfits 2 @a @b
 
 === A new field with now() gets the request's one moment
 why: Rows 1 and 2 get the moment from the new field, and row 3 from its insert. It's one moment, so all three match. If any differed, "update one" would find nothing. Then the field goes, because nobody can say what the time was. The insert and the update make 2.
@@ -257,7 +255,7 @@ alter table Nowhere add column a int
 # Dropping a field
 
 === Dropping a field loses data, so it has to be said
-why: Three rows would lose their size. Even one where it's missing counts, because the rule goes by rows and not by what's in them. With data goes ahead.
+why: Two rows would lose their size. Even one where it's missing counts, because the rule goes by rows and not by what's in them. With data goes ahead.
 --- schema
 create table Item (n int, size int optional, note text optional)
 --- rows
@@ -267,7 +265,6 @@ b [2, null, null]
 --- ask
 alter table Item drop column size
 --- refuse loses_data
-misfits 2 @a @b
 --- ask
 alter table Item drop column note
 --- refuse loses_data
@@ -768,7 +765,7 @@ h [-8]
 --- ask
 alter table Big alter column c type decimal(10)
 --- refuse does_not_fit
-misfits 2 @a @b
+misfits Big 2 @a @b
 --- ask
 alter table Big alter column c type decimal(9)
 --- changed 0
@@ -786,7 +783,7 @@ alter table Small alter column c type decimal(28)
 --- ask
 alter table Smaller alter column c type decimal(28)
 --- refuse does_not_fit
-misfits 2 @g @h
+misfits Smaller 2 @g @h
 
 === An int becomes a float only if the float is the same number
 why: A float has 53 bits. 2^53 is 9007199254740992, and the next whole number it holds is 2 more, so 9007199254740993 doesn't fit. The smallest int is -2^63, which does. Its shortest form as a float is -9.223372036854776e+18, and no other float is nearer to that. The largest is 2^63 - 1, which needs 63 bits.
@@ -828,11 +825,11 @@ select c from Fits where c < -5.0
 --- ask
 alter table Odd alter column c type float
 --- refuse does_not_fit
-misfits 2 @i @j
+misfits Odd 2 @i @j
 --- ask
 alter table Largest alter column c type float
 --- refuse does_not_fit
-misfits 1 @k
+misfits Largest 1 @k
 
 === A decimal becomes an int only if it's a whole number
 why: 5.00 is exactly 5. 5.50 isn't a whole number, and rounding it would change it without telling anyone. -0.01 rounds to 0, so it has to be refused as well.
@@ -866,7 +863,7 @@ select sum(c) as c from Whole
 --- ask
 alter table Half alter column c type int
 --- refuse does_not_fit
-misfits 2 @g @h
+misfits Half 2 @g @h
 
 === A decimal at the ends of an int
 why: The largest int is 9223372036854775807 and the smallest is -9223372036854775808. One more either way doesn't fit.
@@ -893,11 +890,11 @@ alter table Fits alter column c type int
 --- ask
 alter table Over alter column c type int
 --- refuse does_not_fit
-misfits 1 @d
+misfits Over 1 @d
 --- ask
 alter table Under alter column c type int
 --- refuse does_not_fit
-misfits 1 @e
+misfits Under 1 @e
 
 === Fewer places need zeros at the end
 why: 1.50 is 1.5, and 2.00 is 2.0. 1.55 has something in its second place. Rounding would give 1.6, and nobody asked for that. After Zeros loses one place, 1.5 can't lose the other.
@@ -926,11 +923,11 @@ alter table Zeros alter column c type decimal(1)
 --- ask
 alter table Zeros alter column c type decimal(0)
 --- refuse does_not_fit
-misfits 2 @a @d
+misfits Zeros 2 @a @d
 --- ask
 alter table Other alter column c type decimal(1)
 --- refuse does_not_fit
-misfits 1 @g
+misfits Other 1 @g
 
 === More places need room for more digits
 why: 2^96 is 79228162514264337593543950336. With one place, 7922816251426433759354395033 becomes that many tenths ending in 330, which is below it. 7922816251426433759354395034 becomes 340, which isn't. A value with 28 digits has to be checked in full, because a float would call them equal.
@@ -956,7 +953,7 @@ alter table Fits alter column c type decimal(1)
 --- ask
 alter table Over alter column c type decimal(1)
 --- refuse does_not_fit
-misfits 2 @e @f
+misfits Over 2 @e @f
 
 === A 28-digit decimal keeps every digit
 why: 0.1234567890123456789012345678 has 28 places. Turning it into a float on the way would lose the last twelve or so. It can't lose one place, because the last digit is 8.
@@ -970,7 +967,7 @@ b ["0.1000000000000000000000000000"]
 --- ask
 alter table Item alter column c type decimal(27)
 --- refuse does_not_fit
-misfits 1 @a
+misfits Item 1 @a
 --- ask
 alter table Item alter column c type decimal(28)
 --- changed 0
@@ -1127,11 +1124,11 @@ y [2, "b"]
 --- ask
 alter table Item alter column s type enum('a', 'c')
 --- refuse does_not_fit
-misfits 1 @y
+misfits Item 1 @y
 --- ask
 alter table Item alter column s type enum('A', 'b')
 --- refuse does_not_fit
-misfits 1 @x
+misfits Item 1 @x
 --- ask
 update Item set s = 'a' where s = 'b';
 alter table Item alter column s type enum('a', 'c')
@@ -1166,11 +1163,11 @@ y [2, "b"]
 --- ask
 alter table Item alter column s type enum('b', 'z')
 --- refuse does_not_fit
-misfits 1 @x
+misfits Item 1 @x
 --- ask
 alter table Item alter column s rename value 'a' to 'z', alter column s type enum('b', 'a')
 --- refuse does_not_fit
-misfits 1 @x
+misfits Item 1 @x
 --- ask
 alter table Item alter column s rename value 'a' to 'z', alter column s type enum('b', 'z');
 select n from Item order by s
@@ -1268,7 +1265,7 @@ z [3, null]
 --- ask
 alter table Item alter column at type references Shop
 --- refuse does_not_fit
-misfits 1 @y
+misfits Item 1 @y
 --- ask
 update Item set at = null where n = 2;
 alter table Item alter column at type references Shop;
@@ -1318,7 +1315,7 @@ select at.name as name from Item
 --- ask
 alter table Used alter column at type references Bin
 --- refuse does_not_fit
-misfits 1 @y
+misfits Used 1 @y
 
 === A reference that waits for its row can still change type
 why: The first statement points at a Shop that the last one adds. In between, the value only has to say Shop, and Shop is in the new list. At the end the row is there. Without the last statement it isn't.
@@ -1442,7 +1439,7 @@ z [3, "c"]
 --- ask
 alter table Item alter column s type enum('c', 'b', 'a')
 --- refuse check_failed
-misfits 1 @z
+misfits Item 1 @z
 --- ask
 delete one from Item where n = 3;
 alter table Item alter column s type enum('c', 'b', 'a');
@@ -1578,7 +1575,7 @@ y [2, null]
 --- ask
 alter table Item alter column c drop optional
 --- refuse does_not_fit
-misfits 1 @y
+misfits Item 1 @y
 --- ask
 update Item set c = 0 where c is null;
 alter table Item alter column c drop optional
@@ -1600,7 +1597,7 @@ x [1, 5]
 insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2;
 alter table Item alter column c drop optional
 --- refuse does_not_fit
-misfits 1 019b0000-0000-7000-8000-0000000000bb
+misfits Item 1 019b0000-0000-7000-8000-0000000000bb
 --- ask
 alter table Item alter column c drop optional;
 insert into Item set n = 2
@@ -1616,7 +1613,7 @@ y [2, null]
 --- ask
 alter table Item alter column c drop optional
 --- refuse does_not_fit
-misfits 1 @y
+misfits Item 1 @y
 
 === An optional field can be left out
 why: c was required, so leaving it out was refused. Now it's just missing. Making something optional twice does nothing.
@@ -1659,7 +1656,7 @@ r12 [12, null]
 --- ask
 alter table Item alter column c drop optional
 --- refuse does_not_fit
-misfits 11 @r01 @r02 @r03 @r04 @r06 @r07 @r08 @r09 @r10 @r11
+misfits Item 11 @r01 @r02 @r03 @r04 @r06 @r07 @r08 @r09 @r10 @r11
 
 # What a delete does, and ways back
 
@@ -1835,7 +1832,7 @@ x [1, "a"]
 --- ask
 alter table Item alter column s drop value 'a'
 --- refuse does_not_fit
-misfits 1 @x
+misfits Item 1 @x
 --- ask
 alter table Item alter column s drop value 'b'
 --- refuse choice_in_use
@@ -1977,15 +1974,15 @@ o2 [2, "e"]
 --- ask
 alter type Status drop value 'a'
 --- refuse does_not_fit
-misfits 1 @i1
+misfits Item 1 @i1
 --- ask
 alter type Status drop value 'b'
 --- refuse does_not_fit
-misfits 1 @o1
+misfits Order 1 @o1
 --- ask
 alter type Status drop value 'e'
 --- refuse does_not_fit
-misfits 1 @i2
+misfits Item 1 @i2
 --- ask
 alter type Status drop value 'c'
 --- refuse choice_in_use
@@ -2097,7 +2094,7 @@ w [4, null]
 --- ask
 alter table Item add unique (c)
 --- refuse unique_clash
-misfits 1 @x+@z
+misfits Item 1 @x+@z
 --- ask
 update Item set c = 6 where n = 3;
 alter table Item add unique (c)
@@ -2128,7 +2125,7 @@ f [6, 9]
 --- ask
 alter table Item add unique (c)
 --- refuse unique_clash
-misfits 3 @a+@c @a+@e @b+@d
+misfits Item 3 @a+@c @a+@e @b+@d
 
 === A new unique rule sees rows from the same request
 why: One 5 is saved and the request adds another, so they clash before the rule is even there. The other way round, the rule comes first and the insert breaks it.
@@ -2142,7 +2139,7 @@ x [1, 5]
 insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2, c = 5;
 alter table Item add unique (c)
 --- refuse unique_clash
-misfits 1 @x+019b0000-0000-7000-8000-0000000000bb
+misfits Item 1 @x+019b0000-0000-7000-8000-0000000000bb
 --- ask
 alter table Item add unique (c);
 insert into Item set n = 2, c = 5
@@ -2169,7 +2166,7 @@ y [2, 5]
 alter table Item add unique (c);
 delete from Item where n = 2
 --- refuse unique_clash
-misfits 1 @x+@y
+misfits Item 1 @x+@y
 
 === A unique rule on several fields
 why: x and y share a, and y and z share b, but no two rows share both. The missing b in w and v means they never clash, even though both have a = 9.
@@ -2185,7 +2182,7 @@ v [5, 9, null]
 --- ask
 alter table Item add unique (a)
 --- refuse unique_clash
-misfits 2 @x+@y @w+@v
+misfits Item 2 @x+@y @w+@v
 --- ask
 alter table Item add unique (a, b)
 --- changed 0
@@ -2293,7 +2290,7 @@ z [3, 0]
 --- ask
 alter table Item add check (c > 0)
 --- refuse check_failed
-misfits 1 @z
+misfits Item 1 @z
 --- ask
 alter table Item add check (c >= 0)
 --- changed 0
@@ -2307,6 +2304,72 @@ insert into Item set n = 4
 --- after
 + Item {"n": 4, "c": null}
 
+=== A check that can't be worked out for a saved row
+why: In Zero, x and z divide by 0, and y is 10 / 5 = 2, which is fine. In Clear, p divides by 0 and q is 10 / 20 = 0.5, which clearly isn't over 1, so the refusal is about q alone. In Two, 1 / 3 and 2 / 3 have no exact decimal and 1 / 0 is another reason. The lowest row is 1 / 3, so it's that one, for two rows. A missing number is unknown, and that passes.
+reading: clear-no-first, structure-in-turn
+--- schema
+create table Zero (a int, b int optional);
+create table Clear (a int, b int);
+create table Two (a int, b int)
+--- rows
+table Zero a b
+x [10, 0]
+y [10, 5]
+z [1, 0]
+u [1, null]
+table Clear a b
+p [10, 0]
+q [10, 20]
+table Two a b
+r [1, 3]
+s [1, 0]
+t [2, 3]
+--- ask
+alter table Zero add check (a / b > 1)
+--- refuse divide_by_zero
+misfits Zero 2 @x @z
+--- ask
+alter table Clear add check (a / b > 1)
+--- refuse check_failed
+misfits Clear 1 @q
+--- ask
+alter table Two add check (a / b > 1)
+--- refuse inexact
+misfits Two 2 @r @t
+--- ask
+alter table Zero add column c int default 0 check (a / c > 1)
+--- refuse divide_by_zero
+misfits Zero 4 @x @y @z @u
+--- ask
+update Zero set b = 1 where b = 0;
+alter table Zero add check (a / b >= 1)
+--- changed 2
+--- after
+~ x {"b": 1}
+~ z {"b": 1}
+
+=== A refusal uses the name the table has by then
+why: The first change gives Item another name, so what comes after is about Thing. Nothing is kept, so the last request finds Item again.
+reading: rename-follows
+--- schema
+create table Item (n int, c int optional)
+--- rows
+table Item n c
+x [1, null]
+y [2, 5]
+--- ask
+alter table Item rename to Thing, alter column c drop optional
+--- refuse does_not_fit
+misfits Thing 1 @x
+--- ask
+alter table Item rename to Thing; alter table Thing add check (c > 5)
+--- refuse check_failed
+misfits Thing 1 @y
+--- ask
+alter table Item alter column c drop optional, rename to Thing
+--- refuse does_not_fit
+misfits Item 1 @x
+
 === A new check sees rows from the same request
 why: The saved row is fine. The one the request adds breaks the rule, whichever side of the change it's on.
 --- schema
@@ -2318,7 +2381,7 @@ x [1, 5]
 insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2, c = -5;
 alter table Item add check (c > 0)
 --- refuse check_failed
-misfits 1 019b0000-0000-7000-8000-0000000000bb
+misfits Item 1 019b0000-0000-7000-8000-0000000000bb
 --- ask
 alter table Item add check (c > 0);
 insert into Item set n = 2, c = -5
@@ -2476,7 +2539,7 @@ u [2, "@q", "@p"]
 --- ask
 alter table Knows add between a and b
 --- refuse unique_clash
-misfits 1 @t+@u
+misfits Knows 1 @t+@u
 --- ask
 delete from Knows where n = 2;
 alter table Knows add between a and b inverse friends;
@@ -2520,7 +2583,7 @@ z [5, "@p", "@q", null]
 --- ask
 alter table Knows add unique (a, b, place)
 --- refuse unique_clash
-misfits 1 @t+@u
+misfits Knows 1 @t+@u
 --- ask
 delete one from Knows where n = 2;
 alter table Knows add unique (a, b, place)
@@ -2640,7 +2703,6 @@ p ["p"]
 --- ask
 drop table Shop
 --- refuse loses_data
-misfits 1 @p
 --- ask
 drop table Empty
 --- changed 0
@@ -2852,7 +2914,7 @@ y [2, null]
 --- ask
 alter table Item add column size int default 1, rename column n to m, alter column c type decimal(2), alter column c drop optional
 --- refuse does_not_fit
-misfits 1 @y
+misfits Item 1 @y
 --- ask
 select n, c from Item order by n
 --- answer
@@ -2899,7 +2961,7 @@ insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 3, c = 1;
 update Item set n = 20 where n = 2;
 alter table Item alter column c type int
 --- refuse does_not_fit
-misfits 1 @x
+misfits Item 1 @x
 --- ask
 insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 3, c = 1
 --- changed 1
@@ -3017,15 +3079,15 @@ x [1, null]
 alter table Item alter column b drop optional;
 alter table Shop alter column b drop optional
 --- refuse does_not_fit
-misfits 1 @p
+misfits Shop 1 @p
 --- ask
 alter table Shop alter column b drop optional, add unique (a)
 --- refuse does_not_fit
-misfits 1 @p
+misfits Shop 1 @p
 --- ask
 alter table Shop add unique (a), alter column b drop optional
 --- refuse unique_clash
-misfits 1 @p+@q
+misfits Shop 1 @p+@q
 
 === Words that don't make a change
 why: Each one is missing something, or says something the grammar doesn't have.

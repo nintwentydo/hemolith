@@ -31,16 +31,17 @@ The runner starts your program once and keeps it open. It writes one JSON object
            "blockers": [{"table": "Inspection", "field": "shipment", "count": 2}]}}
 ```
 
-**When saved rows don't fit a structure change**, the error says which ones in `misfits`. That goes for `does_not_fit`, `unique_clash`, `check_failed`, `not_empty` and `loses_data`, but not when an insert or update breaks a rule.
+**When saved rows don't fit a structure change**, the error says which ones in `misfits`. That goes for `does_not_fit`, `unique_clash` and `check_failed`. It also goes for the arithmetic codes, such as `divide_by_zero`, when a new check can't be worked out for a saved row. Leave `misfits` out when an insert or update breaks a rule. Leave it out of `not_empty` and `loses_data` too, because those are about every row in the table.
 
 ```json
-{"error": {"code": "does_not_fit", "misfits": {"count": 12, "rows": ["019b…01", "019b…05"]}}}
-{"error": {"code": "unique_clash", "misfits": {"count": 1, "rows": [["019b…01", "019b…02"]]}}}
+{"error": {"code": "does_not_fit", "misfits": {"table": "Item", "count": 12, "first": ["019b…01", "019b…05"]}}}
+{"error": {"code": "unique_clash", "misfits": {"table": "Item", "count": 1, "pairs": [["019b…01", "019b…02"]]}}}
 ```
 
-- `count` is every row that doesn't fit for the reason given. `rows` has the IDs of the first 10, lowest first.
-- A unique rule has pairs. Each row that repeats another one's values is beside the row with the lowest ID that has the same ones, and that one comes first. They're sorted by the first ID, then the second. `count` is how many rows repeat.
-- With `not_empty` and `loses_data`, it's every row of the table.
+- `table` is the name the table has at that point in the request, so after `rename to` it's the new one.
+- `count` is every row that doesn't fit for the reason given. `first` has the IDs of the first 10, lowest first.
+- A unique rule has `pairs` instead of `first`, and 10 of those at most. Each row that repeats another one's values is beside the row with the lowest ID that has the same ones, and that one comes first. They're sorted by the first ID, then the second. `count` is how many rows repeat.
+- If a check is clearly false for some rows and can't be worked out for others, it's `check_failed` and counts only the clear ones. If it isn't clearly false for any, the code is the one that the row with the lowest ID gives, and it counts the rows that give that code.
 - If several changes don't fit, the error is about one of them: the table that was made first, then the earliest change, then the field that was made first. That's among changes with no other statement between them.
 
 An error is the whole reply. Leave `error` out of an answer, instead of sending `null`. A reply to `ask` has nothing but `columns`, `rows` and `changed`. The replies to `open` and `dump` are exactly the ones above. The runner fails a question if a reply has anything else, or can't be read exactly:
@@ -186,7 +187,7 @@ The parts, in the order they happen:
 | `--- answer` | The headings and types as one JSON object, then one JSON array per row. The rows are in order. |
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
-| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits 1 @i1+@i2`. |
+| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. `misfits Item 2 @i1 @i3` checks which saved rows don't fit a structure change, and a unique rule's are pairs: `misfits Item 1 @i1+@i2`. |
 | `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |

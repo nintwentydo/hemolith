@@ -435,11 +435,11 @@ class Reader:
         step.code = code
         for line in filter(None, map(str.strip, body)):
             blocked = re.fullmatch(r"blocked by (\w+)\.(\w+) (\d{1,9})", line, re.ASCII)
-            misfits = re.fullmatch(r"misfits (\d{1,9})((?: \S+)*)", line, re.ASCII)
+            misfits = re.fullmatch(r"misfits (\w+) (\d{1,9})((?: \S+)*)", line, re.ASCII)
             if line.startswith("mentions "):
                 step.mentions.append(line[9:].strip())
             elif misfits and step.misfits is None:
-                step.misfits = after.read_misfits(int(misfits[1]), misfits[2].split(), unlabel)
+                step.misfits = after.read_misfits(misfits[1], int(misfits[2]), misfits[3].split(), unlabel)
             elif blocked:
                 step.blockers.append({"table": blocked[1], "field": blocked[2], "count": int(blocked[3])})
             else:
