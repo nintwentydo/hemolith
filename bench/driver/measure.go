@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,7 +69,9 @@ type Measurement struct {
 	ClientLimit  int      `json:"client_cores_allowed"`
 	PoolBytes    int64    `json:"client_pool_bytes"` // the client's own memory, before it asked anything
 	// Warming up, before the lock was taken.
-	Settling []Stretch `json:"settling,omitempty"`
+	Settling []Stretch `json:"settling"`
+	// One small write and flush on this disk, just before a workload that writes was timed.
+	Flush *Flush `json:"flush_us,omitempty"`
 }
 
 type counters struct {
@@ -78,6 +81,41 @@ type counters struct {
 	client, server          float64 // seconds of CPU
 	read, write, rops, wops int64
 	diskRead, diskWrite     int64
+}
+
+type Flush struct {
+	P50 float64 `json:"p50"`
+	P95 float64 `json:"p95"`
+}
+
+// flushTime is how long one 4 KB write and flush takes in this folder. The disk is shared, and its speed changes from one minute to the next.
+func flushTime(folder string) (*Flush, error) {
+	f, err := os.CreateTemp(folder, "flush-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	const n = 100
+	if _, err := f.Write(make([]byte, n*4096)); err != nil {
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		return nil, err
+	}
+	page, took := []byte(strings.Repeat("x", 4096)), make([]float64, n)
+	for i := range took {
+		start := time.Now()
+		if _, err := f.WriteAt(page, int64(i)*4096); err != nil {
+			return nil, err
+		}
+		if err := syscall.Fdatasync(int(f.Fd())); err != nil {
+			return nil, err
+		}
+		took[i] = math.Round(float64(time.Since(start).Nanoseconds()) / 1000)
+	}
+	slices.Sort(took)
+	return &Flush{took[n/2], took[n*95/100]}, nil
 }
 
 type meter struct {

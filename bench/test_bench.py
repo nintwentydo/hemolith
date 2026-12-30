@@ -199,10 +199,14 @@ class AwkwardCases(unittest.TestCase):
             return list(oracle.awkward(d, d).values())
 
     def test_counts_only_real_ties(self):
-        self.assertEqual(self.count(range(12), 30), [0, 0, 0, 0, 0])
-        self.assertEqual(self.count([5, 5, *range(10, 20)], 30), [0, 0, 0, 0, 0])  # the tie is below the ten that are shown
-        self.assertEqual(self.count([1, *range(10, 19), 18, 19], 30), [1, 0, 1, 0, 0])
-        self.assertEqual(self.count([1, 10, 10, *range(11, 20)], 20), [0, 1, 0, 1, 1])
+        self.assertEqual(self.count(range(12), 30), [0, 0, 0, 0, 0, 0])
+        self.assertEqual(self.count([5, 5, *range(10, 20)], 30), [0, 0, 0, 0, 0, 0])  # the tie is below the ten that are shown
+        self.assertEqual(self.count([1, *range(10, 19), 18, 19], 30), [1, 0, 1, 0, 0, 0])
+        self.assertEqual(self.count([1, 10, 10, *range(11, 20)], 20), [0, 1, 0, 1, 1, 0])
+
+    def test_counts_friendships_that_are_just_too_early(self):
+        self.assertEqual(self.count(range(12), 19)[4:], [0, 1])
+        self.assertEqual(self.count(range(12), 18)[4:], [0, 0])
 
     def test_too_few_is_an_error(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -211,9 +215,12 @@ class AwkwardCases(unittest.TestCase):
                 oracle.need_awkward({"a": 9, "b": 11})
 
 
+WARM = [{"seconds": 5, "per_second": 100, "cpu_us": 9, "reads": 0}] * 4
+
+
 def measurement(speeds, **changes):
     repeats = [{"per_second": s, "client_cores": 1.0} for s in speeds]
-    return {"database": "postgres", "repeats": repeats, "wrong": 0, "errors": 0, "timeouts": 0, "client_cores_allowed": 4} | changes
+    return {"database": "postgres", "repeats": repeats, "wrong": 0, "errors": 0, "timeouts": 0, "client_cores_allowed": 4, "settling": WARM} | changes
 
 
 class Runner(unittest.TestCase):
@@ -254,6 +261,8 @@ class Runner(unittest.TestCase):
         self.assertIn("still speeding up", notes((1000, 300, 2.5), (1000, 300, 2.0), (1000, 300, 1.5), (1000, 300, 1.2)))  # filling its cache
         self.assertEqual("", notes((1000, 300, 0.03), (2500, 295, 0.0), (400, 340, 0.0), (2500, 290, 0.01)))  # only the crowd changed
         self.assertIn("too briefly", notes((1000, 300, 0), (1000, 300, 0), (1000, 300, 0)))
+        self.assertIn("too briefly", notes())
+        self.assertIn("too briefly", bench.verdict(measurement([9000, 9000], settling=None), None))
 
     def test_compare_marks_real_changes_and_skips_void_ones(self):
         def folder(d, speed, notes="", options=()):
@@ -279,6 +288,52 @@ class Runner(unittest.TestCase):
         slow, close = measurement([100, 102], thrown_away=[{"per_second": 20}] * 2), measurement([100, 102], thrown_away=[{"per_second": 95}])
         self.assertIn("2 frozen repeats run again. Counting those too, the median is 60", bench.verdict(slow, None))
         self.assertEqual("1 frozen repeats run again", bench.verdict(close, None))
+
+    def test_the_first_table_marks_every_number_that_is_not_safe_to_lean_on(self):
+        self.assertFalse(bench.shaky(measurement([100, 102])))
+        self.assertTrue(bench.shaky(measurement([100, 150])))
+        self.assertTrue(bench.shaky(measurement([100, 102], thrown_away=[{"per_second": 20}] * 2)))
+        self.assertFalse(bench.shaky(measurement([100, 102], thrown_away=[{"per_second": 95}])))
+        self.assertTrue(bench.shaky(measurement([100, 102], settling=WARM[:3])))
+        self.assertTrue(bench.shaky(measurement([100, 102], settling=[])))
+        self.assertTrue(bench.shaky(measurement([100, 102], settling=[w | {"cpu_us": 9 - i} for i, w in enumerate(WARM)])))
+        self.assertTrue(bench.shaky(measurement([100, 102], odd=["settings"])))
+
+    def test_notices_results_that_were_not_made_the_same_way(self):
+        now = {"a": {"image": "i", "loading": "l", "settings": "s", "client": "c"}, "b": {"image": "j", "loading": None, "settings": None, "client": "c"}}
+        made = {"data": "d", "preset": {"repeats": 3}, "clients": "1,8", "limit": 10, "options": [], "client_cores": "4-7"}
+
+        def odd(*changes):
+            files = [{"database": "a", "client": "c", "depends_on": made | {"image": "i", "loading": "l", "settings": "s"}} for _ in range(3)]
+            files.append({"database": "b", "client": "c", "depends_on": made | {"image": "j", "loading": None, "settings": None, "client_cores": "0-3"}})
+            for number, change in changes:
+                files[number] = files[number] | {k: v for k, v in change.items() if k in ("client", "database", "options")}
+                files[number]["depends_on"] = files[number]["depends_on"] | {k: v for k, v in change.items() if k not in ("client", "database")}
+            return bench.made_differently(files, now)
+
+        self.assertEqual(odd(), [[], [], [], []])
+        self.assertEqual(odd((1, {"settings": "old"})), [[], ["settings"], [], []])
+        self.assertEqual(odd(*((i, {"settings": "old"}) for i in range(3))), [["settings"]] * 3 + [[]])  # all alike, and none like the repo
+        self.assertEqual(odd((3, {"preset": {"repeats": 5}})), [[], [], [], ["preset"]])
+        self.assertEqual(odd((0, {"client": None})), [["client"], [], [], []])
+        self.assertEqual(odd((2, {"client_cores": "8-9"})), [[], [], ["client_cores"], []])
+        self.assertEqual(odd((2, {"database": "a+serializable", "options": ["isolation=serializable"]})), [[], [], [], []])
+
+    def test_checking_a_few_workloads(self):
+        with tempfile.TemporaryDirectory() as d:
+            b, asked = self.bench(d), []
+            for db in b.spec["databases"]:
+                b.mark("check", db)
+            b.check_one = lambda db: asked.append(db["name"]) or True
+            b.check()
+            self.assertEqual(asked, [])  # all done before
+            b.args.workloads = "bogus"
+            with self.assertRaises(SystemExit):
+                b.check()
+            b.args.workloads = "mixed"
+            b.check()
+            self.assertEqual(asked, ["a", "b", "c", "d"])
+            self.assertTrue(all(b.changed("check", db) == [] for db in b.spec["databases"]))  # the markers are still there
 
     def test_names_what_a_step_depends_on_that_changed(self):
         old = {"data": "a", "clients": "1,8", "options": []}

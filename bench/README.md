@@ -58,7 +58,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 
 - **Same limits.** Each database gets the same four cores, the same disk, and 3 GB of memory with no swap. Linux's file cache counts towards the
   3 GB. Both caps are read back from the kernel, and files are dropped from the cache before each start.
-- **Same rules.** Unique emails and SKUs, references that must exist, and no negative stock. Neo4j Community can't enforce the last one, so its query checks.
+- **Same rules, with one gap.** Unique emails and SKUs, references that must exist, no negative stock, and quantities above zero. Neo4j Community can
+  only enforce the unique ones, so its queries check references and stock. Nothing there stops a quantity of zero or less. No workload sends one.
 - **Same safety.** Every database flushes every commit to disk. We count the flush calls with `strace` instead of trusting the settings.
 - **Same start.** Each write workload starts from a new copy of the same loaded database. On small it's a full copy. On large that would take too
   long, so the data files are clones, and only the log files are really copied. The first write to a cloned block is slower. `clone-test` measures
@@ -126,6 +127,8 @@ in the other two sizes to test anything, so `all` checks tiny first, and the ora
 ## Reading the results
 
 - **Per second** is the median of the repeats. **Spread** is the highest repeat minus the lowest, over the median.
+- Speeds, spreads and percentiles all leave out repeats that were thrown away because the machine froze.
+- **`~`** in the first table means don't lean on that number. The reasons are listed under the table.
 - The 95th percentile needs at least 200 requests, and the 99th needs 1,000. Otherwise there's a dash.
 - **Timed out** requests are failures and are always shown.
 - **Client was the limit** means the client used over 80% of its cores, so the database could have gone faster.

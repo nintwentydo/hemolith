@@ -18,7 +18,7 @@ func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
 	switch name {
 	case "wrong-answer", "lost-write", "half-order", "lost-update", "busy-client", "oversell", "slow-start":
 		return &plantedDB{DB: d, name: name, start: time.Now()}, nil
-	case "wrong-tie", "date-left-out", "wrong-product":
+	case "wrong-tie", "date-left-out", "day-too-early", "wrong-product":
 		return d, breakQueries(ctx, d, name)
 	}
 	return nil, fmt.Errorf("unknown mistake %q", name)
@@ -34,6 +34,8 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return change(d.queries, highestFirst, lowestFirst, "customer_orders", "friend_feed")
 		case "date-left-out":
 			return d.breakFunction(ctx, "route", ">= since_min", "> since_min")
+		case "day-too-early":
+			return d.breakFunction(ctx, "route", ">= since_min", ">= since_min - 86400000")
 		case "wrong-product":
 			return d.breakFunction(ctx, "place_order", "l.line, l.product,", "l.line, 1,")
 		}
@@ -43,6 +45,8 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return change(d.queries, highestFirst, lowestFirst, "customer_orders", "friend_feed")
 		case "date-left-out":
 			return change(d.queries, ">= $since", "> $since", "filtered_route")
+		case "day-too-early":
+			return change(d.queries, ">= $since", ">= $since - 86400000", "filtered_route")
 		case "wrong-product": // every line goes to the order's first product
 			return change(d.queries, "IN [t[0]] | CREATE", "IN [taken[0][0]] | CREATE", "place_order")
 		}
@@ -53,6 +57,8 @@ func breakQueries(ctx context.Context, d DB, name string) error {
 			return change(d.queries, highestFirst, lowestFirst, "newest_orders", "newest_posts")
 		case "date-left-out":
 			return change(d.queries, ">= ?2", "> ?2", "friends_since")
+		case "day-too-early":
+			return change(d.queries, ">= ?2", ">= ?2 - 86400000", "friends_since")
 		case "wrong-product":
 			return change(d.queries, "?2, ?3, ?4", "?2, 1, ?4", "insert_line")
 		}

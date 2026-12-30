@@ -277,12 +277,18 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 	}
 	var results []*Measurement
 	for _, w := range workloads {
+		var flush *Flush
+		if isWrite(w) {
+			if flush, err = flushTime(out); err != nil {
+				return err
+			}
+		}
 		for _, n := range counts {
 			m, err := b.measure(ctx, w, n, repeats, secs(warm), secs(seconds), cores)
 			if err != nil {
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
-			m.Settling, m.PoolBytes = settling[w], int64(mem.HeapAlloc)
+			m.Settling, m.PoolBytes, m.Flush = settling[w], int64(mem.HeapAlloc), flush
 			results = append(results, m)
 			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
 			if m.StoppedEarly {

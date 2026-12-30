@@ -34,8 +34,9 @@ milliseconds since 1970 in UTC.
 - **Which large workloads need the disk?** We can't list them properly until they're timed. In a short trial with SQLite, `order_by_id` and
   `customer_orders` read just under 1 KB from the disk for each request, and `friend_feed` read nothing. Its 2,000 questions only touch a few pages.
 - **Times** almost never tie where it matters. No answer on small has a tie in it, and two on large do, so those sizes can't show whether a database
-  follows the tie rules below. The tiny data can: many of its orders and posts share a time, times don't rise with IDs, and a quarter of its
-  `filtered_route` questions need a friendship made exactly on the date. Tiny is only for checking, and is never timed.
+  follows the tie rules below. The tiny data can: many of its orders and posts share a time, times don't rise with IDs, a quarter of its
+  `filtered_route` questions need a friendship made exactly on the date, and another quarter have to leave out one made a millisecond before it.
+  Tiny is only for checking, and is never timed.
 
 The databases must enforce, where they can: emails and SKUs are unique, an order's customer and products exist, an order line's order exists,
 and stock never goes below zero.
@@ -103,9 +104,13 @@ If times tie, the highest ID goes first. Likes are counted when the question is 
 
 ## After writing
 
-Each write workload starts from a new copy of the loaded database. The driver keeps a ledger of what the database said it saved. When it's done:
+Each write workload starts from a new copy of the loaded database. The driver keeps a ledger of what the database said it saved, from the first
+warm-up request to the last timed one. When it's done, all of this must match the CSV files plus the ledger exactly:
 
-- the number of orders and order lines, and the sums of order totals, quantities, line values and stock, must match the CSV plus the ledger exactly
-- a sample of saved, changed and deleted orders is read back and compared.
+- **On tiny and small, every row is added up:** how many orders and order lines there are, how much stock is left, and the sums of order totals,
+  quantities, line values, and quantity times product ID. Also how many orders have each status, and the sum of those orders' IDs.
+- **On large, adding up 45 million lines takes Neo4j too long.** There we count every order and order line, the orders in each status, and all the
+  stock. The sums only cover new orders. Damage to an old order's total, or to its lines, would be missed unless it changed one of those counts.
+- **On every size, some rows are read back and compared:** a sample of the new orders without their lines, and up to 2,000 changed and 2,000 deleted ones.
 
-If either is off, the measurement is void.
+If anything is off, or we can't tell whether a write was saved, the measurement is void.

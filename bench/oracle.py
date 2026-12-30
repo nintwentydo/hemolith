@@ -320,6 +320,8 @@ def job_links(csv_dir, out_dir, n, q, workers):
     if n["people"] < 1_000:  # a date that falls exactly on a friendship is too rare to leave to chance
         exact = on_the_day(FRIENDS, n["people"], len(filtered) // 4)
         filtered[: len(exact)] = exact
+        # The same questions, asked for one millisecond later. Now that friendship is just too old.
+        filtered[len(exact): 2 * len(exact)] = [(a, b, cutoff + 1) for a, b, cutoff in exact]
     tasks = [("suggest", p) for p in q["suggest"]]
     tasks += [("reach", p) for p in q["reach"]]
     tasks += [("route", pair) for pair in q["route"]]
@@ -495,6 +497,7 @@ def awkward(csv_dir, pool_dir):
         "friend_feed with a tie among the ten": sum(a for a, _ in feeds),
         "friend_feed with a tie at the tenth place": sum(b for _, b in feeds),
         "filtered_route that needs a friendship made exactly on the date": sum(misses_the_day(*q) for q in routes),
+        "filtered_route that has to leave out one made a millisecond too early": sum(misses_the_day(f, a, b, cutoff - 1) for f, a, b, cutoff in routes),
     }
 
 
