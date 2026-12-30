@@ -1,0 +1,148 @@
+/// Reads cases in the form `check.py` writes and prints one line for each answer.
+///
+/// Every whole number is a little-endian `u64`. A case starts with its kind:
+/// - 0, numbers for a vector: declared length, count, that many `f64`s
+/// - 1, bytes for a vector: declared length, count, that many bytes
+/// - 2, results to collect: 1 if the largest is best, limit, count, then a value and a row for each
+/// - 3, a search: measure, limit, query length, its `f64`s, count and row numbers, count and row
+///   numbers that pass, count and the stored `f32`s
+namespace hemolith.search_check
+
+priv struct Only { rows: Set<u64> }
+
+impl hemolith.search.Filter for Only {
+    fn passes(f: Self, row: u64) -> bool { f.rows.contains(row) }
+}
+
+priv fn answer(input: [u8]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let r = std.bytes.Reader.new(input)
+    let out = std.bytes.Bytes.new()
+    while !r.is_empty() {
+        match whole(mut r)? {
+            0 => {
+                let declared = whole(mut r)?
+                let numbers = f64s(mut r)?
+                show_vector(mut out, try hemolith.search.Vector.from_f64s(numbers, declared))
+            },
+            1 => {
+                let declared = whole(mut r)?
+                let count = whole(mut r)?
+                show_vector(mut out, try hemolith.search.Vector.from_bytes(taken(mut r, count)?, declared))
+            },
+            2 => {
+                let best = if whole(mut r)? == 1 { hemolith.search.Best.Largest } else { hemolith.search.Best.Smallest }
+                let limit = whole(mut r)?
+                let count = whole(mut r)?
+                let hits: Vec<hemolith.search.Hit> = []
+                for _ in 0..count {
+                    let value = std.f64.from_bits(whole(mut r)?)
+                    hits.push(hemolith.search.Hit { value, row: whole(mut r)? })
+                }
+                show_hits(mut out, try collect(hits, limit, best))
+            },
+            3 => search(mut r, mut out)?,
+            _ => fail std.Malformed { at: r.pos() },
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn collect(hits: [hemolith.search.Hit], limit: u64, best: hemolith.search.Best) -> Vec<hemolith.search.Hit> fails { hemolith.search.Error } {
+    let top = hemolith.search.Top.new(limit, best)
+    for h in hits { top.offer(h.value, h.row)? }
+    top.finish()
+}
+
+/// Prints three lines, one for each way to search. Stored numbers that don't divide into the rows
+/// can't be offered one row at a time, so then it prints two.
+priv fn search(mut r: std.bytes.Reader, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { std.Malformed } {
+    let measure = match whole(mut r)? {
+        0 => hemolith.search.Measure.Cosine,
+        1 => hemolith.search.Measure.Euclidean,
+        _ => hemolith.search.Measure.Dot,
+    }
+    let limit = whole(mut r)?
+    let query = f64s(mut r)?
+    let rows = wholes(mut r)?
+    let passing: Set<u64> = Set.new()
+    for row in wholes(mut r)? { let _ = passing.insert(row) }
+    let filter = Only { rows: move passing }
+    let count = whole(mut r)?
+    let stored: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count { stored.push(std.f32.from_bits(r.u32_le() ?? fail std.Malformed { at: r.pos() })) }
+
+    let q = match try prepare(query, measure) {
+        .Ok(q) => q,
+        .Err(e) => {
+            for _ in 0u64..3 { show_error(mut out, e) }
+            return
+        },
+    }
+    show_hits(mut out, try hemolith.search.scan(q, stored, rows, limit, filter))
+    show_hits(mut out, try hemolith.search.scan_parallel(q, stored, rows, limit, filter))
+    if stored.len() == rows.len() * query.len() {
+        show_hits(mut out, try one_at_a_time(q, query.len(), stored, rows, limit, filter))
+    }
+}
+
+priv fn prepare(query: [f64], measure: hemolith.search.Measure) -> hemolith.search.Query fails { hemolith.search.Error } {
+    hemolith.search.Query.new(hemolith.search.Vector.from_f64s(query, query.len())?, measure)?
+}
+
+priv fn one_at_a_time(q: hemolith.search.Query, length: u64, stored: [f32], rows: [u64], limit: u64, filter: Only) -> Vec<hemolith.search.Hit> fails { hemolith.search.Error } {
+    let nearest = hemolith.search.Nearest.new(q.clone(), limit)
+    for i in 0..rows.len() {
+        if filter.passes(rows[i]) { nearest.offer(rows[i], stored[i * length..(i + 1) * length])? }
+    }
+    nearest.finish()
+}
+
+priv fn show_vector(mut out: std.bytes.Bytes, made: Result<hemolith.search.Vector, hemolith.search.Error>) {
+    match made {
+        .Ok(v) => {
+            out.push_str("vector ")
+            out.push_str(std.enc.hex_str(v.to_bytes()))
+            out.push_str("\n")
+        },
+        .Err(e) => show_error(mut out, e),
+    }
+}
+
+priv fn show_hits(mut out: std.bytes.Bytes, found: Result<Vec<hemolith.search.Hit>, hemolith.search.Error>) {
+    match found {
+        .Ok(hits) => {
+            out.push_str("hits")
+            for h in hits { out.push_str(" ${h.row}:${h.value.to_bits()}") }
+            out.push_str("\n")
+        },
+        .Err(e) => show_error(mut out, e),
+    }
+}
+
+priv fn show_error(mut out: std.bytes.Bytes, e: hemolith.search.Error) {
+    let at = match e.kind {
+        .NotFinite { at } | .OutOfRange { at } => "$at",
+        _ => "-",
+    }
+    let row = if e.row is .Some(n) { "$n" } else { "-" }
+    out.push_str("error ${e.code()} row=$row at=$at\n")
+}
+
+priv fn whole(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    r.u64_le() ?? fail std.Malformed { at: r.pos() }
+}
+
+priv fn wholes(mut r: std.bytes.Reader) -> Vec<u64> fails { std.Malformed } {
+    let count = whole(mut r)?
+    let out: Vec<u64> = []
+    for _ in 0..count { out.push(whole(mut r)?) }
+    out
+}
+
+priv fn f64s(mut r: std.bytes.Reader) -> Vec<f64> fails { std.Malformed } {
+    [std.f64.from_bits(bits) for bits in wholes(mut r)?]
+}
+
+priv fn taken(mut r: std.bytes.Reader, count: u64) -> [u8] fails { std.Malformed } {
+    r.take(count) ?? fail std.Malformed { at: r.pos() }
+}

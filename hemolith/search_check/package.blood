@@ -1,0 +1,6 @@
+Package {
+    name: "hemolith.search_check"
+    entry: "hemolith.search_check.main"
+    caps: [.Stdio, .Env, .Scheduler]
+    deps: [Dep { name: "hemolith.search", caps: [] }]
+}

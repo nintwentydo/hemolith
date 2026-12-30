@@ -1,0 +1,21 @@
+/// Checks `hemolith.search` against a separate Python version, and times it.
+///
+/// `check.py` runs `answer`, which reads cases from stdin and prints what Hemolith makes of them.
+/// `bench ROWS LENGTH` times searches over random vectors. Run it on a quiet machine.
+namespace hemolith.search_check
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, hemolith.search.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "answer" {
+            answer(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of())?
+            return 0
+        }
+        if args.len() == 3 && args[0] == "bench" {
+            bench(std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?)?
+            return 0
+        }
+        std.sys.Stdio.eprintln("usage: search_check answer < CASES, or search_check bench ROWS LENGTH")
+        2
+    }
+}
