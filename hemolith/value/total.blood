@@ -79,8 +79,12 @@ pub fn Total.of_kind(what: Aggregate, k: Kind, places: u8) -> Total fails { Erro
     }
 }
 
-/// Adds one row. A missing value counts as a row and adds nothing.
+/// Adds one row. A missing value counts as a row and adds nothing. If it's refused, the total is
+/// left as it was.
 pub fn Total.add(mut t: Total, v: Value) fails { Error } {
+    // A total can be added to itself, which doubles it, so 2^64 rows aren't out of reach. This is
+    // the only check needed, because `known` is never more than `rows`.
+    let rows = t.rows.checked_add(1) catch { std.Overflow { .. } => fail bad(.Overflow) }
     if v.kind() is .Some(k) {
         if k != t.kind { fail bad(.WrongType) }
         match t.what {
@@ -92,17 +96,21 @@ pub fn Total.add(mut t: Total, v: Value) fails { Error } {
                 _ => fail bad(.WrongType),
             },
             .Min | .Max => {
-                if t.known == 0 || beats(t.what, v, t.best)? { t.best = v.clone() }
+                // Comparing would notice a NaN, but the first value has nothing to be compared with.
+                let kept: Value = if v is .Float(x) { .Float(finite(x)?) } else { v.clone() }
+                if t.known == 0 || beats(t.what, kept, t.best)? { t.best = kept }
             },
         }
         t.known += 1
     }
-    t.rows += 1
+    t.rows = rows
 }
 
-/// Adds everything another total has seen, as if its rows had been added here one by one.
+/// Adds everything another total has seen, as if its rows had been added here one by one. If it's
+/// refused, this total is left as it was.
 pub fn Total.combine(mut t: Total, other: Total) fails { Error } {
     if t.what != other.what || t.kind != other.kind { fail bad(.WrongType) }
+    let rows = t.rows.checked_add(other.rows) catch { std.Overflow { .. } => fail bad(.Overflow) }
     if other.known > 0 {
         match t.what {
             .CountRows | .Count => {},
@@ -116,9 +124,8 @@ pub fn Total.combine(mut t: Total, other: Total) fails { Error } {
             },
         }
     }
-    // Nobody has 2^64 rows, but a total can be added to itself, and that doubles every time.
-    t.known = t.known.checked_add(other.known) catch { std.Overflow { .. } => fail bad(.Overflow) }
-    t.rows = t.rows.checked_add(other.rows) catch { std.Overflow { .. } => fail bad(.Overflow) }
+    t.known += other.known
+    t.rows = rows
 }
 
 /// The answer so far. Refuses a sum that doesn't fit, and an average that never ends, such as a
@@ -170,7 +177,9 @@ priv fn Total.average_ratio(t: Total) -> (bool, uint.U256, uint.U256) {
 /// everywhere else.
 priv fn Total.float_average(t: Total) -> f64 fails { Error } {
     let sum = t.floats.finish()?
-    finite(sum / t.known.to_f64())?
+    let average = finite(sum / t.known.to_f64())?
+    if average == 0.0f64 && sum != 0.0f64 { fail bad(.Underflow) }
+    average
 }
 
 /// Whether `v` should replace the best so far. Two equal decimals can print differently, such as

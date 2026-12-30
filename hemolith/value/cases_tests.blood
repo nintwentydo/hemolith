@@ -133,7 +133,7 @@ priv fn run_case(words: [str]) -> str fails { Error, std.Malformed, std.Overflow
         "json" => {
             let text = unhex_text(words[1])?
             match (try read_json(text)) {
-                .Ok(.Json(kept)) => if kept == text { "ok" } else { "changed" },
+                .Ok(.Json(kept)) => if kept.text() == text { "ok" } else { "changed" },
                 .Ok(_) => "not json",
                 .Err(e) => "!${e.code()}",
             }

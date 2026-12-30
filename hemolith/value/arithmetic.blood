@@ -58,7 +58,8 @@ pub fn negate(a: Value) -> Value fails { Error } {
 }
 
 /// Divides and rounds to `places`, half away from zero, like Postgres's `round`. For ints and
-/// decimals. It's the only way to get a rounded answer, and you have to ask for it by name.
+/// decimals. It's the only way to get a rounded answer, and you have to ask for it by name. The
+/// answer has exactly that many places, or it's refused as `overflow`.
 pub fn divide_rounded(a: Value, b: Value, places: u8) -> Value fails { Error } {
     if places > MAX_PLACES { fail bad(.BadPlaces) }
     let top = as_decimal(a)?

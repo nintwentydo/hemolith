@@ -66,16 +66,29 @@ test "row IDs start with the time and don't repeat" {
 test "running out of steps moves to the next millisecond" {
     // One step short of the end of this millisecond.
     let full = std.Uuid { hi: (1000u64 << 16) | 0x7fff, lo: 0xbfff_ffff_ffff_ffff }
-    let maker = IdMaker.starting_after(full)
+    let maker = IdMaker.starting_after(full)?
     let id = provide { ClockAt(0), Always(0, 1024) } { maker.next()? }
     assert id > full && is_v7(id) && millisecond(id) == 1001
 }
 
 test "the very last millisecond is a refusal and not a repeat" {
     let end = std.Uuid { hi: 0xffff_ffff_ffff_7fff, lo: 0xbfff_ffff_ffff_ffff }
-    let maker = IdMaker.starting_after(end)
+    let maker = IdMaker.starting_after(end)?
     let r = try { provide { ClockAt(NOW), Always(0, 1024) } { maker.next()? } }
     assert r is .Err(e) && e.kind is .IdsExhausted
+}
+
+test "only a row ID can be started after" {
+    // The next ID after either of the first two would have sorted before it.
+    let other_version = std.Uuid { hi: (1000u64 << 16) | 0xffff, lo: 0xbfff_ffff_ffff_ffff }
+    let no_variant = std.Uuid { hi: (1000u64 << 16) | 0x7000, lo: std.u64.MAX }
+    for id in [other_version, no_variant, std.Uuid.nil(), read_uuid("01930000-0000-4000-8000-000000000000")?] {
+        assert (try IdMaker.starting_after(id)) is .Err(e) && e.kind is .BadText
+    }
+    let last = read_uuid("01930000-0000-7000-8000-000000000000")?
+    let maker = IdMaker.starting_after(last)?
+    let id = provide { ClockAt(0), Always(0, 1024) } { maker.next()? }
+    assert id > last
 }
 
 test "no randomness is a refusal" {

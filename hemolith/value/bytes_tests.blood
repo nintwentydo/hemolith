@@ -61,7 +61,7 @@ priv fn Picker.value(mut p: Picker, t: FieldType) -> Value {
     if p.pick(7) == 0 { return .Missing }
     match t {
         .Text => .Text(p.text()),
-        .Json => .Json("[1]"),
+        .Json => read_json("[1]") ?? .Missing,
         .Bool => .Bool(p.pick(2) == 1),
         .Bytes => .Bytes(p.data()),
         .Enum(n) => .Enum(EnumChoice { enum_type: n, choice: [0u16, 1u16, 255u16, 256u16, 65535u16][p.pick(5)] }),

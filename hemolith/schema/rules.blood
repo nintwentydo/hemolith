@@ -126,8 +126,6 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
 priv fn check_constant(s: Schema, t: Table, f: Field, v: hemolith.value.Value) fails { Error } {
     let fitted = hemolith.value.fit(v, f.kind) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) }
     if !fitted.is_same(v) { fail impossible("a constant that isn't in its field's type") }
-    // `fit` trusts that JSON was checked when it was read. A caller can make one without that.
-    if v is .Json(text) { hemolith.value.check_json(text) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) } }
 }
 
 priv fn check_ends(t: Table, ends: Ends) fails { Error } {

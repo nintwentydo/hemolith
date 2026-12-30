@@ -73,8 +73,8 @@ pub enum Value {
     Text(str),
     Bool(bool),
     Bytes(Vec<u8>),
-    /// JSON exactly as it was written. Make one with [[read_json]], which checks it.
-    Json(str),
+    /// Make one with [[read_json]], which checks it.
+    Json(Json),
     Enum(EnumChoice),
     Int(i64),
     /// Use this package's arithmetic on it. The `checked_*` methods of `decimal.Decimal` round
@@ -175,7 +175,7 @@ pub fn fit(v: Value, t: FieldType) -> Value fails { Error } {
             .Bytes(x.clone())
         },
         (.Json(x), .Json) => {
-            if x.len() > MAX_VALUE_BYTES { fail bad(.TooLong) }
+            // Its size was checked when it was made.
             .Json(x.clone())
         },
         (.Bool(x), .Bool) => .Bool(x),

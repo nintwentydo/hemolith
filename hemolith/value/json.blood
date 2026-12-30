@@ -4,11 +4,21 @@ namespace hemolith.value
 /// loop, so a hostile document can't use up the stack here either.
 pub const MAX_JSON_DEPTH: u64 = std.json.MAX_DEPTH
 
+/// JSON that has been checked, exactly as it was written.
+///
+/// Only this package can make one, and it only does that in [[read_json]] and when it reads a row.
+/// So text that nobody checked can't be saved as JSON. `checks/json_is_private.py` shows that Blood
+/// holds other packages to that.
+@derive(Eq, Show)
+pub struct Json { priv text: str }
+
+pub fn Json.text(j: Json) -> view str from { j } { j.text }
+
 /// Checks JSON strictly and keeps it exactly as it was written, spaces and all. Big numbers keep
 /// every digit and repeated keys stay repeated, because nothing is read and written back.
 pub fn read_json(s: str) -> Value fails { Error } {
     check_json(s)?
-    .Json(s.clone())
+    .Json(Json { text: s.clone() })
 }
 
 /// Refuses anything that isn't one JSON value in valid UTF-8.

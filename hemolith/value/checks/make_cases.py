@@ -135,7 +135,10 @@ def exact(value):
 def rounded(value, places):
     scaled = abs(value) * 10**places
     whole = math.floor(scaled + Fraction(1, 2))
-    return settle(-whole if value < 0 else whole, places)
+    # Never fewer places than were asked for.
+    if whole >= LIMIT:
+        raise Refused("overflow")
+    return Dec(-whole if value < 0 else whole, places)
 
 
 def check_float(x):
@@ -792,7 +795,10 @@ def cases(seed, size):
             if not known:
                 return None
             if t == "flt":
-                return ("flt", as_float(total)[1] / len(known) + 0.0)
+                whole = as_float(total)[1]
+                if whole and not whole / len(known):
+                    raise Refused("underflow")
+                return ("flt", whole / len(known) + 0.0)
             return ("dec", exact(total / len(known)))
 
         listed = " ".join(map(tok, values)) or "."

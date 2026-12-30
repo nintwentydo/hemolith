@@ -34,7 +34,8 @@ pub fn read_text(s: str, t: FieldType) -> Value fails { Error } {
 pub fn push_text(mut out: Vec<u8>, v: Value) fails { Error } {
     match v {
         .Missing => fail bad(.WrongType),
-        .Text(x) | .Json(x) => out.push_str(x),
+        .Text(x) => out.push_str(x),
+        .Json(x) => out.push_str(x.text),
         .Bool(x) => out.push_str(if x { "true" } else { "false" }),
         .Bytes(x) => out.push_str(std.enc.hex_str(x)),
         .Enum(_) => fail bad(.NeedsNames),

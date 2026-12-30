@@ -117,8 +117,8 @@ def main():
 
     # Arithmetic. Postgres truncates `5 / 2` and rounds a long quotient, so only `+ - *` are asked for
     # as they are. A quotient is asked for with 60 spare places and then rounded, which is
-    # `divide_rounded`. Its numeric can hold more digits than ours, so answers too long for us are
-    # left to make_cases.py.
+    # `divide_rounded`. Its numeric can hold more digits than ours. A rounded answer that's too long
+    # for us is an overflow, and the other ones that are too long are left to make_cases.py.
     asked, pairs = [], []
     symbols = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
     for _ in range(400 * size):
@@ -137,6 +137,9 @@ def main():
         if said[0] not in "!-" or len(said) > 1 and said[0] == "-":
             if kind == "dec":
                 digits = said.lstrip("-").replace(".", "")
+                if int(digits) >= 2**96 and question.startswith("round"):
+                    out.append("%s = !overflow" % question)
+                    continue
                 if int(digits) >= 2**96 or len(said.partition(".")[2]) > 28:
                     continue
                 # Postgres keeps no sign on a zero either, so the text matches as it is.

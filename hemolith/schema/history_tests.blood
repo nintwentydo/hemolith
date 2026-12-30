@@ -100,7 +100,7 @@ priv fn Picker.constant(mut p: Picker, kind: NewType) -> hemolith.value.Value {
         .Text => .Text(TEXTS[p.pick(6)].clone()),
         .Bool => .Bool(p.pick(2) == 0),
         .Bytes => .Bytes([p.pick(256).to_u8()]),
-        .Json => .Json("{\"it's\": [1.0]}"),
+        .Json => hemolith.value.read_json("{\"it's\": [1.0]}") ?? .Missing,
         .Choices(_) | .Enum(_) => .Text(TEXTS[p.pick(6)].clone()),
         .Int => .Int(p.pick(9).to_i64() - 4),
         .Decimal(_) => .Int(p.pick(9).to_i64() - 4),
@@ -268,7 +268,7 @@ priv fn Picker.row(mut p: Picker, s: Schema, t: Table) -> Kept fails { hemolith.
             .Text => .Text("t${p.pick(1000)}"),
             .Bool => .Bool(p.pick(2) == 0),
             .Bytes => .Bytes([p.pick(256).to_u8(), 7]),
-            .Json => .Json("[${p.pick(1000)}]"),
+            .Json => hemolith.value.read_json("[${p.pick(1000)}]")?,
             .Enum(number) => {
                 let .Some(e) = s.enum_type(number) else { assert false; return Kept { table: 0, bytes: [], cells: [] } }
                 .Enum(hemolith.value.EnumChoice { enum_type: number, choice: e.choices[p.pick(e.choices.len())].number })

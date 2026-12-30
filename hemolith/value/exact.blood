@@ -106,7 +106,7 @@ pub fn divide_decimals(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decima
     exact_fraction(a.is_negative() != b.is_negative(), top, bottom)?
 }
 
-/// The quotient rounded to `places`, half away from zero, the way Postgres's `round` does it.
+/// The quotient rounded to exactly `places`, half away from zero, the way Postgres's `round` does it.
 pub fn divide_decimals_rounded(a: decimal.Decimal, b: decimal.Decimal, places: u8) -> decimal.Decimal fails { Error } {
     if places > MAX_PLACES { fail bad(.BadPlaces) }
     if b.is_zero() { fail bad(.DivideByZero) }
@@ -137,13 +137,17 @@ priv fn exact_fraction(negative: bool, top: uint.U256, bottom: uint.U256) -> dec
 }
 
 /// `top / bottom` rounded to `places`, half away from zero. `bottom` isn't zero.
+///
+/// The answer always has exactly the places asked for, zeros and all. If there's no room for them,
+/// it's `.Overflow`, because fewer places would be a different rounding from the one asked for.
 priv fn rounded_fraction(negative: bool, top: uint.U256, bottom: uint.U256, places: u8) -> decimal.Decimal fails { Error } {
     let (digits, left_over) = scaled_quotient(top, bottom, places.to_u32())?
     // Compares with what's missing from a whole step, because doubling the rest could wrap.
     if left_over.ge(bottom.wrapping_sub(left_over)) {
         digits = digits.checked_add(uint.U256.ONE) catch { std.Overflow { .. } => fail bad(.Overflow) }
     }
-    settle(negative, digits, places.to_u32())?
+    if !is_96_bits(digits) { fail bad(.Overflow) }
+    build(negative, digits, places.to_u32())?
 }
 
 /// `top * 10^places / bottom` and the rest. The product has room for 512 bits, so it can't wrap.

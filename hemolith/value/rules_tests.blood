@@ -102,8 +102,8 @@ test "numbers of different types compare exactly" {
     assert equal(dec("1.2"), dec("1.20"))? is .True
     assert equal(.Int(3), dec("3.000"))? is .True
     assert (try equal(dec("1.5"), .Float(1.5f64))) is .Err(e) && e.kind is .WrongType
-    assert (try equal(.Json("1"), .Json("1"))) is .Err(f) && f.kind is .NotComparable
-    assert (try equal(.Json("1"), .Missing)) is .Err(g) && g.kind is .NotComparable
+    assert (try equal(read_json("1")?, read_json("1")?)) is .Err(f) && f.kind is .NotComparable
+    assert (try equal(read_json("1")?, .Missing)) is .Err(g) && g.kind is .NotComparable
     let first = Value.Enum(EnumChoice { enum_type: 1, choice: 1 })
     let other = Value.Enum(EnumChoice { enum_type: 2, choice: 1 })
     assert (try equal(first, other)) is .Err(h) && h.kind is .WrongType
@@ -233,7 +233,7 @@ test "keys for the awkward values" {
     assert key_of(dec("12.50"), .Decimal(2u8), false) == "01a01964"
     assert key_of(.Missing, .Int, false) == "02"
     assert key_of(.Missing, .Int, true) == "02"
-    assert key_of(.Json("1"), .Json, false) == "no_key"
+    assert key_of(read_json("1")?, .Json, false) == "no_key"
     assert key_of(.Missing, .Json, false) == "no_key"
     assert key_of(.Float(std.f64.NAN), .Float, false) == "not_finite"
     assert key_of(.Float(-0.0f64), .Float, false) == key_of(.Float(0.0f64), .Float, false)

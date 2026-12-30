@@ -36,8 +36,17 @@ pub struct IdMaker {
 pub fn IdMaker.new() -> IdMaker { IdMaker { last: std.Uuid.nil(), pool: [], used: 0 } }
 
 /// Starts after an ID that's already saved, so new ones still sort last if the clock went back
-/// while the server was off.
-pub fn IdMaker.starting_after(last: std.Uuid) -> IdMaker { IdMaker { last, pool: [], used: 0 } }
+/// while the server was off. Use [[IdMaker.new]] if nothing has been saved.
+///
+/// Refuses anything but a UUIDv7 as `bad_text`, because the next ID could sort before it.
+///
+/// **Give it an ID that this made, not just the highest one in a table.** An app can make its own
+/// row IDs, and one of those could have a time far in the future. Starting after it would put every
+/// later ID there too, and none of them would say when its row was made.
+pub fn IdMaker.starting_after(last: std.Uuid) -> IdMaker fails { Error } {
+    if !is_v7(last) { fail bad(.BadText) }
+    IdMaker { last, pool: [], used: 0 }
+}
 
 pub fn IdMaker.next(mut m: IdMaker) -> std.Uuid needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let ns: i64 = std.sys.Clock.wall().ns

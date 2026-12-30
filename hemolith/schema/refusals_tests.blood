@@ -205,8 +205,9 @@ test "a default has to fit its field exactly" {
     assert refusal([one(.Date, .Text("2026-12-30"))])?.starts_with("bad_default")
     assert refusal([one(.Choices(["x", "y"]), .Text("z"))])? == "unknown_choice 0: 'z' isn't one of the choices for T.a."
     assert refusal([one(.Reference(["Warehouse"]), .Missing)])?.starts_with("default_not_allowed")
-    // A caller can make a JSON value without checking it, and it can't get into a schema.
-    assert refusal([one(.Json, .Json("{oops"))])?.starts_with("bad_default")
+    // JSON that isn't JSON never gets this far, because `read_json` is the only way to make one.
+    assert refusal([one(.Json, hemolith.value.read_json("{}")?)])? == "allowed"
+    assert (try hemolith.value.read_json("{oops")) is .Err(e) && e.kind is .BadJson
     assert refusal([one(.Int, .Missing)])?.starts_with("default_not_allowed")
     assert refusal([table("T", [NewField { name: "a", kind: .Date, default: .Some(.Now) }])])?
         == "now_needs_timestamp 0: Only a timestamp can start as now(), and T.a isn't one."

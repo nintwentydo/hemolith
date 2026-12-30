@@ -87,7 +87,7 @@ priv fn push_slot(mut out: Vec<u8>, v: Value, t: FieldType) fails { Error } {
         // The three that own memory go straight in, because fitting them would copy them first.
         (.Text(x), .Text) => push_long(mut out, x)?,
         (.Bytes(x), .Bytes) => push_long(mut out, x)?,
-        (.Json(x), .Json) => push_long(mut out, x)?,
+        (.Json(x), .Json) => push_long(mut out, x.text)?,
         _ => push_fitted(mut out, fit(v, t)?, t)?,
     }
 }
@@ -126,6 +126,7 @@ priv fn push_signed(mut out: Vec<u8>, x: i64) {
     }
 }
 
+@inline
 priv fn signed_width(x: i64) -> u64 {
     if x == 0 { return 0 }
     // Flipping a negative leaves the same number of bits that matter, and one more is for the sign.
@@ -178,7 +179,10 @@ priv fn push_varint(mut out: Vec<u8>, x: u32) {
     out.push(rest.to_u8())
 }
 
+priv fn varint_width(x: u32) -> u64 { if x == 0 { 1 } else { (38 - x.leading_zeros().to_u64()) / 7 } }
+
 /// Reads a varint of up to 32 bits, written the shortest way. `.None` means the bytes are damaged.
+@inline
 priv fn take_varint(bytes: [u8], mut at: u64) -> Option<u32> {
     let n: u64 = 0
     for i in 0..5u64 {
@@ -213,15 +217,30 @@ pub struct Row {
 }
 
 /// Opens a row without reading its fields. `.None` means the bytes are damaged.
+@inline
 pub fn Row.open(bytes: [u8]) -> Option<Row> {
+    // Nearly every row has a version and a slot count below 128, which take a byte each.
+    if bytes.len() >= 3 && (bytes[0] | bytes[2]) < 0x80 { return open_after(bytes, bytes[0].to_u32(), bytes[1], bytes[2].to_u64(), 3) }
+    open_long(bytes)
+}
+
+/// [[Row.open]] for a version or a slot count that takes more than a byte.
+@cold
+priv fn open_long(bytes: [u8]) -> Option<Row> {
     let at: u64 = 0
     let version = take_varint(bytes, mut at)?
     if at >= bytes.len() { return .None }
     let head = bytes[at]
     at += 1
+    let slots = take_varint(bytes, mut at)?.to_u64()
+    open_after(bytes, version, head, slots, at)
+}
+
+/// Opens the rest of a row once its head has been read. `at` is just after the slot count.
+@inline
+priv fn open_after(bytes: [u8], version: u32, head: u8, slots: u64, at: u64) -> Option<Row> {
     let width = head & 3
     if head > 7 || width == 3 { return .None }
-    let slots = take_varint(bytes, mut at)?.to_u64()
     if slots > MAX_SLOTS { return .None }
     let has_bitmap = head & HAS_BITMAP != 0
     let bitmap_size = if has_bitmap { (slots + 7) / 8 } else { 0 }
@@ -242,6 +261,12 @@ pub fn Row.open(bytes: [u8]) -> Option<Row> {
     let expected = if slots == 0 { 0 } else { row.end_of(slots - 1) }
     if row.data.len() != expected { return .None }
     .Some(row)
+}
+
+/// How many bytes the whole row takes. A varint is always as short as it can be, so its length
+/// comes from its value.
+priv fn Row.size(r: Row) -> u64 {
+    varint_width(r.version) + 1 + varint_width(r.slots.to_u32()) + r.bitmap.len() + r.offsets.len() + r.data.len()
 }
 
 /// Where a slot's bytes end. The slot is below `slots`, so its offset is there.
@@ -272,6 +297,7 @@ pub fn Row.has(r: Row, slot: u64) -> bool { r.raw(slot) is .Here(_) }
 ///
 /// It checks the length and not the range, so for a time or a timestamp use [[Row.time]] or
 /// [[Row.timestamp]].
+@inline
 pub fn Row.int(r: Row, slot: u64) -> Read<i64> {
     match r.raw(slot) {
         .Here(b) => match read_signed(b) {
@@ -346,6 +372,7 @@ pub fn Row.choice(r: Row, slot: u64) -> Read<u16> {
 }
 
 /// A decimal with the field's number of places.
+@inline
 pub fn Row.decimal(r: Row, slot: u64, places: u8) -> Read<decimal.Decimal> {
     match r.raw(slot) {
         .Here(b) => match read_wide(b, places) {
@@ -359,6 +386,7 @@ pub fn Row.decimal(r: Row, slot: u64, places: u8) -> Read<decimal.Decimal> {
 }
 
 /// Where a reference points. `targets` is the list in the field's type.
+@inline
 pub fn Row.reference(r: Row, slot: u64, targets: [u32]) -> Read<RowRef> {
     match r.raw(slot) {
         .Here(b) => {
@@ -384,6 +412,7 @@ pub fn Row.reference(r: Row, slot: u64, targets: [u32]) -> Read<RowRef> {
 ///
 /// It lends bytes and not a `view str`, because only Blood's own library can make one of those from
 /// bytes without a copy. Comparing, printing and hashing all work on the bytes.
+@inline
 pub fn Row.text(r: Row, slot: u64) -> Read<[u8]> {
     match r.raw(slot) {
         .Here(b) => if std.bytes.is_valid_utf8(b) { .Here(b) } else { .Damaged },
@@ -405,7 +434,8 @@ pub fn Row.value(r: Row, slot: u64, t: FieldType) -> Read<Value> {
             .Damaged => .Damaged,
         },
         .Json => match r.text(slot) {
-            .Here(b) => .Here(.Json(own_text(b))),
+            // It was checked before it was saved. [[Row.check]] is for finding damage.
+            .Here(b) => .Here(.Json(Json { text: own_text(b) })),
             .Missing => .Missing,
             .NotYet => .NotYet,
             .Damaged => .Damaged,
@@ -453,7 +483,7 @@ pub fn Row.check(r: Row, types: [Option<FieldType>]) fails { Error } { check_row
 pub fn Row.check_old(r: Row, types: [Option<FieldType>]) fails { Error } { check_row(r, types, true)? }
 
 priv fn check_row(r: Row, types: [Option<FieldType>], old: bool) fails { Error } {
-    if r.slots > types.len() { fail bad(.Damaged) }
+    if r.slots > types.len() || r.size() > MAX_ROW_BYTES { fail bad(.Damaged) }
     let missing: u64 = 0
     let before: u64 = 0
     for slot in 0..r.slots {
@@ -482,15 +512,21 @@ priv fn check_row(r: Row, types: [Option<FieldType>], old: bool) fails { Error }
 }
 
 /// An int in as few bytes as it needs, 8 at most. Refuses one that was padded.
+@inline
 priv fn read_signed(b: [u8]) -> Option<i64> {
     let n = b.len()
     if n == 0 { return .Some(0) }
     if n > 8 { return .None }
     let x: u64 = if b[n - 1] >= 0x80 { std.u64.MAX } else { 0 }
     for i in 0..n { x = (x << 8) | b[n - 1 - i].to_u64() }
-    let value = x.to_i64()
-    if signed_width(value) != n { return .None }
-    .Some(value)
+    // Padded if the last byte only repeats the sign of the one before it.
+    if n == 1 {
+        if b[0] == 0 { return .None }
+    } else {
+        let sign: u8 = if b[n - 2] >= 0x80 { 0xff } else { 0 }
+        if b[n - 1] == sign { return .None }
+    }
+    .Some(x.to_i64())
 }
 
 priv fn read_unsigned(b: [u8], most: u64) -> Option<u64> {

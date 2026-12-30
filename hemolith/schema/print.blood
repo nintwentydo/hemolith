@@ -198,7 +198,7 @@ priv fn put_constant(mut out: str, s: Schema, v: hemolith.value.Value) fails { E
         .Text(x) => put_quoted(mut out, x),
         .Json(x) => {
             out.push("json ")
-            put_quoted(mut out, x)
+            put_quoted(mut out, x.text())
         },
         .Bytes(x) => {
             out.push("bytes '\\x")
