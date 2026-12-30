@@ -325,6 +325,13 @@ def test(folder, names):
         return {"passed": 0, "failed": 0, "refused": 1, "choices": [], "refusals": [{"why": run.stdout + run.stderr}]}
 
 
+def why(choice):
+    """What a failed test said, on one line. A test can fail for a reason that has nothing to do with the mistake, and this shows it."""
+    seen = choice["observation"]
+    said = " ".join((seen["stderr"] + " " + seen["detail"]).split())
+    return said.replace(f"assert failed in hemolith.tables:{choice['name']} ", "assert failed ")[:300]
+
+
 def copy_workspace(base, name):
     folder = Path(base) / name
     folder.mkdir()
@@ -350,7 +357,7 @@ def plant(folders, mistake, everything):
                 whys = [r["why"] for r in report["refusals"]] + [c["refusal"] for c in report["choices"] if c["refusal"]]
                 return "the broken code doesn't compile: " + whys[0][:600], []
             stops = [(c["name"].removeprefix("hemolith.tables."), c["observation"]["stop"]) for c in report["choices"]]
-            noticed = [name for name, stop in stops if stop == "Failed"]
+            noticed = [f"{name}\n            {why(c)}" for (name, stop), c in zip(stops, report["choices"]) if stop == "Failed"]
             if noticed:
                 return "", noticed
             # Running out of time isn't noticing: a busy machine could do that to any test.
