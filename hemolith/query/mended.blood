@@ -1,0 +1,101 @@
+namespace hemolith.query
+
+// Dates and times that are nearly written the right way, written again the right way. Each of these
+// only fills in what can't be anything else, such as the 0 in `2026-2-9`. The result is read again
+// before it's offered, so it's always one Hemolith accepts. All of this only runs once a request has
+// failed.
+
+/// A correction in single quotes. Nothing in a date or a time needs a quote of its own.
+@cold
+priv fn quoted_fix(move text: Option<str>) -> Option<str> { if text is .Some(inside) { .Some("'$inside'") } else { .None } }
+
+/// One or two digits at `at`, and where they end.
+@cold
+priv fn short_number(text: str, at: u64) -> Option<(str, u64)> {
+    let bytes: [u8] = text
+    if at >= bytes.len() { return .None }
+    let end = digits_end(bytes, at)
+    if end == at || end > at + 2 { return .None }
+    let digits = text[at..end].clone()
+    .Some((if end == at + 1 { "0$digits" } else { digits }, end))
+}
+
+/// The day at the front of a text and where it ends. The year has to have its four digits and come
+/// first, because `9/2/2026` could be either of two days.
+@cold
+priv fn day_near(text: str) -> Option<(str, u64)> {
+    let bytes: [u8] = text
+    if digits_at(bytes, 0, 4).is_none() || bytes.len() < 5 { return .None }
+    let gap = bytes[4]
+    if !(gap == '-' || gap == '/' || gap == '.') { return .None }
+    let .Some((month, middle)) = short_number(text, 5) else { return .None }
+    if !byte_is(bytes, middle, gap) { return .None }
+    let .Some((day, end)) = short_number(text, middle + 1) else { return .None }
+    let whole = "${text[..4]}-$month-$day"
+    if day_at_front(whole) is .Ok(_) { .Some((whole, end)) } else { .None }
+}
+
+/// The time at `from`, perhaps without its seconds, and where it ends.
+@cold
+priv fn clock_near(text: str, from: u64) -> Option<(str, u64)> {
+    let bytes: [u8] = text
+    let .Some((hour, middle)) = short_number(text, from) else { return .None }
+    if !byte_is(bytes, middle, ':') || digits_at(bytes, middle + 1, 2).is_none() { return .None }
+    let minutes_end = middle + 3
+    let end = minutes_end
+    let seconds: str = ":00"
+    if byte_is(bytes, minutes_end, ':') {
+        if digits_at(bytes, minutes_end + 1, 2).is_none() { return .None }
+        end = minutes_end + 3
+        if byte_is(bytes, end, '.') { end = digits_end(bytes, end + 1) }
+        seconds = text[minutes_end..end].clone()
+    }
+    let whole = "$hour:${text[middle + 1..minutes_end]}$seconds"
+    if clock_at(whole, 0) is .Ok((_, read)) && read == whole.len() { .Some((whole, end)) } else { .None }
+}
+
+@cold
+priv fn mended_date(text: str) -> Option<str> {
+    if day_near(text) is .Some((day, end)) && end == text.len() { .Some(day) } else { .None }
+}
+
+@cold
+priv fn mended_time(text: str) -> Option<str> {
+    if clock_near(text, 0) is .Some((time, end)) && end == text.len() { .Some(time) } else { .None }
+}
+
+/// A timestamp's date and time, and its zone. The zone is empty if it has none.
+@cold
+priv fn mended_timestamp(text: str) -> Option<(str, str)> {
+    let bytes: [u8] = text
+    let .Some((day, day_end)) = day_near(text) else { return .None }
+    if !(byte_is(bytes, day_end, 'T') || byte_is(bytes, day_end, 't') || byte_is(bytes, day_end, ' ')) { return .None }
+    let .Some((time, time_end)) = clock_near(text, day_end + 1) else { return .None }
+    let .Some(zone) = zone_near(text, time_end) else { return .None }
+    let front = "${day}T$time"
+    // A date near either end of the calendar can still be out of range once it's in UTC.
+    if !zone.is_empty() && !reads_as_timestamp("$front$zone") { return .None }
+    .Some((front, zone))
+}
+
+/// The zone from `from` to the end: `Z`, `+11:00`, `+11` or `+1100`, perhaps after a space.
+@cold
+priv fn zone_near(text: str, from: u64) -> Option<str> {
+    let zone = text[from..].trim_start_view().clone()
+    let bytes: [u8] = zone
+    if zone.is_empty() { return .Some("") }
+    if zone == "Z" || zone == "z" { return .Some("Z") }
+    if !(bytes[0] == '+' || bytes[0] == '-') || digits_at(bytes, 1, 2).is_none() { return .None }
+    let hours: view str = zone[..3]
+    if bytes.len() == 3 { return .Some("$hours:00") }
+    let minutes = if bytes[3] == ':' { 4 } else { 3 }
+    if digits_at(bytes, minutes, 2).is_none() || bytes.len() != minutes + 2 { return .None }
+    .Some("$hours:${zone[minutes..]}")
+}
+
+@cold
+priv fn reads_as_timestamp(text: str) -> bool {
+    let p = Parser { source: "", structure_only: false, tokens: [], at: 0, request: request_with_room(0), report: Report { problem: .None }, operands: [], keys: [], brackets: [], nesting: 0, written: [] }
+    let read = try timestamp_literal(mut p, Span { start: 0, end: 0 }, text)
+    read is .Ok(_)
+}

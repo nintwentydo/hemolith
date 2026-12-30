@@ -39,7 +39,7 @@ priv fn check_enums(s: Schema) fails { Error } {
     for i in 0..s.enums.len() {
         if i > 0 && s.enums[i - 1].number >= s.enums[i].number { fail impossible("enum types out of order") }
         if s.enums[i].number == 0 || s.enums[i].number >= s.next_enum { fail impossible("an enum type's number") }
-        if s.enums[i].name is .Some(own) { check_name(own)? }
+        if s.enums[i].name is .Some(own) { check_type_name(own)? }
         if s.enums[i].choices.is_empty() { fail about(.NoChoices, enum_label(s, s.enums[i]), "") }
         let seen: std.Map<str, u64> = std.Map.new()
         for j in 0..s.enums[i].choices.len() {
