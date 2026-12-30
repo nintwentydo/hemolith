@@ -474,7 +474,11 @@ class Bench:
 
         A turn takes every database in order, one running at a time. Each does a few workloads, and never more than one that
         writes, so every write workload starts from a new copy of the loaded data.
+
+        The large data doesn't fit in memory, and settling one workload pushes out what the last one had warmed up. So there,
+        every workload gets a server to itself.
         """
+        alone, most = self.size == "large", 4 if self.size == "large" else 10**6  # each run may use 3 GB while it waits
         dbs = self.databases()
         room = max(1, int(min(self.args.turn, LONGEST_TURN - 15) // self.workload_seconds()))
         if self.args.no_lock:
@@ -483,7 +487,7 @@ class Bench:
         writes = [[w] for w in self.workloads(writes=True)]
         shop = [w for w in self.workloads(writes=False) if w not in FRIEND_WORKLOADS]
         friends = [w for w in self.workloads(writes=False) if w in FRIEND_WORKLOADS]
-        share = max(1, room // len(dbs))
+        share = 1 if alone else max(1, room // len(dbs))
         jobs = []
         for w in writes:
             now, friends = friends[:share - 1], friends[share - 1:]
@@ -499,7 +503,7 @@ class Bench:
             turn, cells = [], 0
             for db in dbs:
                 queue = waiting[db["name"]]
-                while queue and (not turn or cells + len(queue[0]) <= room):
+                while queue and (not turn or cells + len(queue[0]) <= room) and len(turn) < most:
                     cells += len(queue[0])
                     turn.append((db, queue.pop(0)))
                     if not db.get("embedded"):
@@ -916,6 +920,9 @@ def verdict(m, balance):
         notes.append(f"{len(m['thrown_away'])} frozen repeats run again")
     if spread(m) > 0.2:
         notes.append(f"unsteady ({100 * spread(m):.0f}% spread)")
+    settled = m.get("settling") or []
+    if m.get("clients") == 8 and settled and statistics.median(r["per_second"] for r in m["repeats"]) < statistics.median(settled[-3:]) / 2:
+        notes.append(f"under half the {rate(statistics.median(settled[-3:]))} a second it had settled at")
     if m.get("stopped_early"):
         notes.append("ran out of orders to delete")
     return "; ".join(notes)
@@ -982,6 +989,9 @@ def render(folder, spec):
     for size in ("small", "large"):
         raw = os.path.join(folder, size)
         files = [read_json(p) for p in sorted(glob.glob(os.path.join(raw, "time-*.json")))]
+        for f in files:
+            for x in f["measurements"]:
+                x["notes"] = verdict(x, f.get("balance"))  # so a new check also marks older results
         loads = {os.path.basename(p)[5:-5]: read_json(p) for p in sorted(glob.glob(os.path.join(raw, "load-*.json")))}
         if not files and not loads:
             continue

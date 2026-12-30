@@ -171,6 +171,11 @@ class Runner(unittest.TestCase):
         crowded["repeats"][0]["client_cores_busy"] = 3.9
         self.assertIn("client was the limit", bench.verdict(crowded, good))
 
+    def test_notices_when_a_workload_lost_what_it_had_warmed_up(self):
+        m = measurement([100, 100], clients=8, settling=[50, 900, 1000, 1000])
+        self.assertIn("under half the 1,000 a second", bench.verdict(m, None))
+        self.assertEqual(bench.verdict(measurement([900, 900], clients=8, settling=[50, 900, 1000, 1000]), None), "")
+
     def test_compare_marks_real_changes_and_skips_void_ones(self):
         def folder(d, speed, notes="", options=()):
             for w, n in (("order_by_id", ""), ("mixed", notes)):
