@@ -52,7 +52,7 @@ RULES = {
     "stopped": "The driver never stops or hangs.",
 }
 NEVER_FIXED = (400, 401, 403, 404, 409, 413, 422)
-SLACK = 3.5             # Seconds a busy machine can add to a time limit.
+SLACK = 2.0             # Seconds a busy machine can add to a time limit.
 CLOSED = Fault("cut_reply", 0)
 TYPES = (typed.RowId, str, Decimal, date.fromisoformat, typed.Choice, int)
 
@@ -122,20 +122,21 @@ def watch(folder):
 
 
 def held_up(folder, but_not, start, end):
-    """How long the worst three were frozen between two times, together. Each is a processor, or the stand-in when it's asked straight."""
+    """How long the three longest freezes between two times were, together. A machine that's only slow excuses very little."""
     time.sleep(0.2)         # One that's only just woken up has to write its line.
-    lost = Counter()
+    lost = []
     for path in folder.iterdir():
         if path.suffix not in (".freezes", ".last") or but_not(path.stem):
             continue
         if path.suffix == ".last":
-            times = [(*struct.unpack("d", path.read_bytes()), time.monotonic())]
+            found = path.read_bytes()       # It's empty if its watcher has only just started.
+            times = [(*struct.unpack("d", found), time.monotonic())] if len(found) == 8 else []
         else:
             times = [tuple(map(float, line.split())) for line in path.read_text().splitlines()]
         for slept, woke in times:
             if woke - slept > 0.15:
-                lost[path.stem] += max(0.0, min(end, woke) - max(start, slept))
-    return sum(seconds for _, seconds in lost.most_common(3))
+                lost.append(max(0.0, min(end, woke) - max(start, slept)))
+    return sum(sorted(lost)[-3:])
 
 
 class Bench:
@@ -272,7 +273,9 @@ class Bench:
         if asked.writes and any(c.write_id is None or (asked.write_id or c.write_id) != c.write_id for c in copies):
             self.fail("two forms", f"A write was sent without its ID: {asked}")
         limit = self.settings["total_ms"] / 1000 + SLACK
-        if said.seconds > limit and said.seconds > limit + self.held_up(asked):
+        if said.seconds > limit and said.seconds <= limit + self.held_up(asked):
+            self.endings["too busy"]["yes"] += 1
+        elif said.seconds > limit:
             self.fail("time", f"It took {said.seconds:.2f} s with a limit of {self.settings['total_ms']} ms: {asked}")
 
     def held_up(self, asked):
@@ -490,7 +493,9 @@ def limits(b):
     settled(b, b.expect(b.one("write", "add 1", Fault("late", ms=3_000), adds=1), "unknown"))
     b.expect(b.one("read", "select rows 40", Fault("slow", 300, 3_000)), "no_answer")
     b.expect(b.one("write", "add 1", *[waits] * 9, adds=1), "refused", "busy")
-    b.start(total_ms=4_000, time_limit_ms=200, extra_wait_ms=100)     # Now there's time for another.
+    b.start(tries=12)       # Only the time can stop it now.
+    settled(b, b.expect(b.one("write", "add 1", *[Fault("drop")] * 12, adds=1), "unknown"))
+    b.start(tries=tries, total_ms=4_000, time_limit_ms=200, extra_wait_ms=100)     # Now there's time for another.
     b.expect(b.one("write", "add 1", Fault("drop"), adds=1), "worked", copies=2)
     b.expect(b.one("read", "select total", Fault("drop"), Fault("late", ms=600)), "worked", copies=3)
 
@@ -683,10 +688,12 @@ def history(b, rng, mood):
     if mood in ("calm", "one"):
         for asked in batch:
             wanted = without_trouble(asked)
-            # A write that went out on a connection just as it was closed is lost, and the client can't know if the server had it.
-            lost = closes and (asked.said.tries or 0) > len(asked.copies)
+            # If a connection closes just then, the write or its reply is lost, and the client can't know if it happened.
+            lost = closes and asked.said.tries > 1
             if (asked.faults or lost) and wanted == ("refused",) and asked.query != "refuse":
                 wanted = ("refused", "unknown")
+            if closes and asked.do == "read_each" and asked.said.rows_before:
+                continue        # The rows that it gave can't be taken back.
             b.recovers(asked) if wanted == ("worked",) else b.expect(asked, wanted, rule="gave up")
     unknown = [a for a in batch if a.said.outcome == "unknown"]
     if unknown:
@@ -706,7 +713,7 @@ def histories(b, seed, count):
     for i in range(count):
         rng = random.Random(f"{seed}/{i}")
         # A client that has to get over something needs the time for it. One that's left hanging should soon give up.
-        gently = i // 10 % 3 == 0
+        gently = (seed + i // 10) % 3 == 0
         if i % 10 == 0:
             total = 5_000 if gently else rng.choice([300, 600, 1_200])
             limit = total * 3 // 4 if gently or rng.random() < 0.5 else total // 4
@@ -824,6 +831,7 @@ CAUGHT_BY = {
     "leftovers": {"wrong answer"}, "cut_is_refusal": {"did happen"}, "never_retries": {"gave up"}, "any_reply": {"wrong answer"},
     "wrong_id": {"wrong ID"}, "retries_all": {"went on"}, "changes_form": {"two forms"}, "ignores_time": {"time"}, "ignores_tries": {"tries"},
     "trusts_500": {"did happen"}, "shows_reply": {"password"}, "loses_rows_before": {"gave up"},
+    "rows_again": {"wrong answer"},
 }
 
 
@@ -834,12 +842,16 @@ def check_mistakes(options, stand_in, folder):
         if options.only_mistake and mistake != options.only_mistake:
             continue
         command = STUB if mistake is None else [*STUB, "--mistake", mistake]
-        failures, _, _ = run(jobs_for(options), stand_in, command, folder, options.at_once, CAUGHT_BY.get(mistake))
-        found = Counter(rule for rule, _ in failures)
-        good = not found if mistake is None else CAUGHT_BY[mistake] <= set(found)
+        for tried in range(1, 6):
+            failures, endings, _ = run(jobs_for(options), stand_in, command, folder, options.at_once, CAUGHT_BY.get(mistake))
+            found, excused = Counter(rule for rule, _ in failures), endings["too busy"]["yes"]
+            good = not found if mistake is None else CAUGHT_BY[mistake] <= set(found)
+            if good or mistake is None or not excused:
+                break           # Otherwise a frozen machine may have hidden it, so it's worth another look.
         wrong += not good
         about = f"{mistake} ({MISTAKES[mistake]})" if mistake else "no mistake"
-        print(f"{'✓' if good else '✗'} {about}: {', '.join(f'{r} {n}' for r, n in found.most_common()) or 'nothing broken'}", flush=True)
+        print(f"{'✓' if good else '✗'} {about}: {', '.join(f'{r} {n}' for r, n in found.most_common()) or 'nothing broken'}"
+              + (f". It took {tried} runs, because the machine froze" if tried > 1 else ""), flush=True)
         if not good:
             for rule, text in failures[:options.show]:
                 print(f"    {rule}: {text}")

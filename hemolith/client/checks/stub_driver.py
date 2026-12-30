@@ -39,6 +39,7 @@ MISTAKES = {
     "trusts_500": "says that a write didn't happen when the server isn't sure",
     "rounds": "reads every number as a float",
     "loses_rows_before": "says that no rows were given when some were",
+    "rows_again": "tries again after it gave some rows, and gives them twice",
     "shows_reply": "puts what it was sent in its error",
     "loses_places": "drops the zeros at the end of a decimal",
     "empty_is_missing": "takes empty text for a missing value",
@@ -114,8 +115,10 @@ class Stub:
             while True:
                 tries += 1
                 progress = [0]
+                if tries == 1 or do != "read_each" or self.mistake != "rows_again":
+                    rows = []
                 try:
-                    answer = self.one(self_client, do, request, min(until, time.monotonic() + one_try), progress)
+                    answer = self.one(self_client, do, request, min(until, time.monotonic() + one_try), progress, rows)
                     return answer, write_id, tries
                 except Refused as e:
                     last = Ended("refused", e.code, e.message, tries, progress[0])
@@ -137,7 +140,7 @@ class Stub:
                 in_time = time.monotonic() + pause < until
                 if self.mistake == "ignores_time" and not in_time:
                     in_time, until = True, time.monotonic() + 10
-                if progress[0] or not retry or not in_time or self.mistake == "never_retries":
+                if progress[0] and self.mistake != "rows_again" or not retry or not in_time or self.mistake == "never_retries":
                     break
                 if tries >= self.settings["tries"] and self.mistake != "ignores_tries":
                     break
@@ -147,20 +150,22 @@ class Stub:
                     request = request.replace(old, write_id)
                 if self.mistake == "changes_form":
                     request = request[:-1] + " }"
+            if self.mistake == "loses_rows_before":
+                last.rows_before = 0
             if maybe:
                 last.outcome, last.write_id = "unknown", str(v7()) if self.mistake == "wrong_id" else write_id
             raise last
         finally:
             self.give_back(self_client)
 
-    def one(self, client, do, request, until, progress):
+    def one(self, client, do, request, until, progress, rows):
+        """One try. Each row goes on `rows`, and `progress` counts the ones that the app has been given."""
         path = "/structure" if do == "structure" else "/query"
         with client.start(request.encode(), path, until) as reading:
-            rows = []
             try:
                 for row in reading:
                     rows.append(row)
-                    progress[0] += do == "read_each" and self.mistake != "loses_rows_before"
+                    progress[0] += do == "read_each"
             except Unsure:
                 if self.mistake != "short_answer":
                     raise
