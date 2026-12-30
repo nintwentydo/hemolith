@@ -1,0 +1,505 @@
+/// The store's design with the code taken away: only what happens, and in what order. `verify` tries every order there is.
+///
+/// The whole database is one page. Each write puts a new page somewhere free, holding the write's own number, so it's easy to tell
+/// whose page it is. Two writers share flushes. They can save, load a tree, or start a write and give up. There's one reader, and one
+/// tidy-up at a time.
+///
+/// A trouble is a power cut, the program dying, or a failed flush. After a failed flush, reads still show the new bytes even though
+/// they may never reach the disk, which is what Linux can do. The log is taken to be right, because it has models of its own.
+namespace hemolith.store
+
+priv const M_PAGES: u64 = 6
+/// The real store has eight.
+priv const M_SLOTS: u64 = 3
+/// Nothing is in this page or slot, or there's no such write.
+priv const NONE: u8 = 255
+
+@derive(Eq, Copy, Show)
+priv enum Flaw {
+    Nothing,
+    /// Says "saved" before the flush.
+    SavedTooSoon,
+    /// Readers get the newest state, flushed or not.
+    ShownTooSoon,
+    /// A refusal goes out without waiting for the state it came from.
+    RefusedTooSoon,
+    /// The new root is written before the new pages are flushed.
+    RootBeforePages,
+    /// The old root's pages are used again once the tidy-up starts, and not once the new root is safe.
+    ReusedBeforeRoot,
+    /// Pages are used again while somebody is reading them.
+    ReusedWhileRead,
+    /// The old records go when the log switches, and not once the new root is safe.
+    LogGoneTooSoon,
+    /// A tidy-up doesn't flush the log first, but its root says it has everything.
+    SwitchDoesNotFlush,
+    /// There's one place for a root.
+    OneSlot,
+    /// After a failed flush, opening forgets that the newest root might not be there.
+    TrustsAnyRoot,
+    /// It never gives up on a disk that keeps failing.
+    NeverGivesUp,
+    /// A load is shown, and called saved, once its root is written.
+    LoadTooSoon,
+    /// Other writes go on during a load.
+    WritesDuringLoad,
+    /// Two at once can write to the data file, so one can put back something old.
+    TwoWriteTheFile,
+    /// A failed flush is tried again, and that seems to work.
+    FlushRetried,
+}
+
+/// What reads show, what's on the disk, and whether the difference was in a flush that failed. No later flush saves it then.
+@derive(Eq, Hash, Copy)
+priv struct MPage { now: u8, disk: u8, stuck: bool }
+
+/// `state` is the last write in it, `page` is where its page is, and `unsure` counts the roots before it that may not be there.
+@derive(Eq, Hash, Copy)
+priv struct MRoot { turn: u8, state: u8, page: u8, unsure: u8 }
+
+@derive(Eq, Hash, Copy)
+priv struct MSlot { now: MRoot, disk: MRoot, stuck: bool }
+
+@derive(Eq, Hash, Copy)
+priv enum Doing { Idle, Begun, Loading, Waiting { state: u8 }, Refusing { state: u8 } }
+
+/// Picked: the log has switched. Written and Flushed: the new pages. RootWritten: the new root, but it isn't flushed.
+@derive(Eq, Hash, Copy)
+priv enum Tidying { No, Picked, Written, Flushed, RootWritten }
+
+@derive(Eq, Hash, Copy)
+priv enum Health { Running, Stopped, Down, Opening, GaveUp, Lost, Ghost, Broken, SeenTooSoon }
+
+@derive(Eq, Hash)
+priv struct MStore {
+    pages: Vec<MPage>,
+    slots: Vec<MSlot>,
+    /// Pages that are only in memory: what's in them.
+    memory: Vec<u8>,
+    going: Health,
+    troubles: u8,
+    writes: u8,
+    tidies: u8,
+    reads: u8,
+    /// Where each write put its page. NONE if it was never made, or was lost for good.
+    place: Vec<u8>,
+    /// Writes that aren't in the log, because their root is what saves them.
+    loads: Vec<u8>,
+    newest: u8,
+    shown: u8,
+    /// The newest one that anyone has been told is safe.
+    said: u8,
+    /// The last record that's been added to the log, the last that's flushed, and what the flush under way will cover.
+    added: u8,
+    flushed: u8,
+    flushing: u8,
+    /// The last record that really is on the disk, and whether a flush failed after it.
+    real: u8,
+    hole: bool,
+    /// The first record that's still in the log.
+    log_from: u8,
+    writers: [Doing; 2],
+    /// Which write the reader is reading, or NONE.
+    reader: u8,
+    tidying: Tidying,
+    picked: u8,
+    /// Whose load the tidying is for, or NONE.
+    load: u8,
+    /// The write in the newest safe root, and which slot is being written.
+    saved: u8,
+    slot: u8,
+    unsure: u8,
+    /// While opening: the older roots whose pages have to stay.
+    kept: Vec<u8>,
+    /// A page that's been copied out of memory and is on its way to the file.
+    copied: Option<(u8, u8)>,
+}
+
+@derive(Eq, Copy)
+priv enum Act {
+    Begin { who: u8, load: bool }, Add { who: u8 }, Load { who: u8 }, Refuse { who: u8 }, Told { who: u8 },
+    FlushStarts, FlushEnds, FlushFails, Read, ReadEnds,
+    Tidy, WritePages, FlushPages, PagesFail, WriteRoot, FlushRoot, RootFails, CopyOut, WriteOut,
+    Dies, Cut { keep: u32, log: u8, torn: bool }, Open { proven: bool },
+}
+
+@derive(Copy)
+priv struct Design { flaw: Flaw, writes: u8, tidies: u8, troubles: u8, reads: u8 }
+
+priv fn no_root() -> MRoot { MRoot { turn: 0, state: 0, page: 0, unsure: 0 } }
+
+priv fn is_at(w: MStore, page: u8, state: u8) -> bool { state != NONE && w.place[state.to_u64()] == page }
+
+/// Whether anyone may still need this page.
+priv fn is_needed(w: MStore, page: u8, flaw: Flaw) -> bool {
+    if is_at(w, page, w.newest) || is_at(w, page, w.shown) { return true }
+    // Writes that are on their way to being shown.
+    for state in w.shown..w.newest { if is_at(w, page, state) { return true } }
+    if w.reader != NONE && flaw != .ReusedWhileRead && is_at(w, page, w.reader) { return true }
+    let gone = flaw == .ReusedBeforeRoot && w.tidying != .No
+    if !gone && is_at(w, page, w.saved) { return true }
+    if w.tidying != .No && is_at(w, page, w.picked) { return true }
+    w.kept.any({ p => p == page })
+}
+
+priv fn m_free_page(w: MStore, flaw: Flaw) -> Option<u8> {
+    for page in 0u8..M_PAGES.to_u8() { if !is_needed(w, page, flaw) { return .Some(page) } }
+    .None
+}
+
+/// Gives the next write its page. A load's page goes straight to the file, and any other only to memory.
+priv fn m_make(mut w: MStore, page: u8, straight: bool) -> u8 {
+    let state = w.place.len().to_u8()
+    w.place.push(page)
+    if straight { w.pages[page.to_u64()].now = state; w.pages[page.to_u64()].stuck = false; w.memory[page.to_u64()] = NONE }
+    else { w.memory[page.to_u64()] = state }
+    state
+}
+
+priv fn read_page(w: MStore, page: u8) -> u8 { if w.memory[page.to_u64()] != NONE { w.memory[page.to_u64()] } else { w.pages[page.to_u64()].now } }
+
+/// Memory is gone. Clearing what doesn't matter now keeps the search small.
+priv fn down(mut w: MStore) {
+    w.going = .Down
+    w.memory = Vec.filled<u8>(M_PAGES, NONE)
+    w.writers = [.Idle, .Idle]
+    w.reader = NONE
+    w.tidying = .No
+    w.picked = 0
+    w.load = NONE
+    w.flushing = 0
+    w.slot = 0
+    w.kept = []
+    w.copied = .None
+    w.shown = 0
+    w.newest = 0
+    w.saved = 0
+    w.unsure = 0
+}
+
+priv fn flush_pages(mut w: MStore) { for p in mut w.pages { if !p.stuck { p.disk = p.now } } }
+priv fn flush_slots(mut w: MStore) { for s in mut w.slots { if !s.stuck { s.disk = s.now } } }
+
+priv fn loose(w: MStore) -> u64 {
+    let n: u64 = 0
+    for p in w.pages { if p.now != p.disk { n += 1 } }
+    for s in w.slots { if s.now != s.disk { n += 1 } }
+    n
+}
+
+priv fn newest_of(w: MStore) -> u64 {
+    let best: u64 = 0
+    for i in 1u64..w.slots.len() { if w.slots[i].now.turn > w.slots[best].now.turn { best = i } }
+    best
+}
+
+/// The slot that the next root goes in: the oldest, and never the newest.
+priv fn next_of(w: MStore, flaw: Flaw) -> u64 {
+    if flaw == .OneSlot { return 0 }
+    let best: u64 = 0
+    let newest = newest_of(w)
+    if newest == 0 { best = 1 }
+    for i in 0u64..w.slots.len() { if i != newest && w.slots[i].now.turn < w.slots[best].now.turn { best = i } }
+    best
+}
+
+priv fn reopen(mut w: MStore, proven: bool, flaw: Flaw) {
+    let root = w.slots[newest_of(w)].now
+    // The page that the root leads to has to be the right one.
+    if root.turn == 0 || w.pages[root.page.to_u64()].now != root.state || w.place[root.state.to_u64()] == NONE { w.going = .Broken; return }
+    w.unsure = if proven || flaw == .TrustsAnyRoot { 0 } else { root.unsure + 1 }
+    if w.unsure.to_u64() >= M_SLOTS - 1 && flaw != .NeverGivesUp { w.going = .GaveUp; return }
+    w.kept = if proven || flaw == .TrustsAnyRoot { Vec.new<u8>() } else { [s.now.page for s in w.slots if s.now.turn > 0] }
+    w.saved = root.state
+    // Then every record after the root, as far as they go.
+    let last = root.state
+    for state in root.state + 1..w.place.len().to_u8() {
+        // A write that was lost for good left no gap in the log.
+        if w.place[state.to_u64()] == NONE { continue }
+        if state > w.added || state < w.log_from || w.loads.any({ l => l == state }) { break }
+        last = state
+    }
+    if last < w.said { w.going = .Lost; return }
+    // Whatever came after that is gone for good, and must never turn up again.
+    for state in last + 1..w.place.len().to_u8() { w.place[state.to_u64()] = NONE }
+    w.newest = root.state
+    w.shown = root.state
+    if last != root.state {
+        // Making the changes again gives them a new page.
+        w.place[last.to_u64()] = root.page
+        let .Some(page) = m_free_page(w, flaw) else { w.going = .GaveUp; return }
+        w.place[last.to_u64()] = page
+        w.memory[page.to_u64()] = last
+        w.newest = last
+        w.shown = last
+    }
+    w.picked = last
+    w.tidying = .Picked
+    w.going = .Opening
+}
+
+/// The new root is safe.
+priv fn root_is_safe(mut w: MStore) {
+    w.saved = w.picked
+    w.log_from = w.picked + 1
+    w.tidying = .No
+    w.unsure = 0
+    w.kept = []
+    if w.load != NONE {
+        let who = w.load.to_u64()
+        w.newest = w.picked
+        w.shown = w.picked
+        w.added = std.num.max(w.added, w.picked)
+        w.flushed = std.num.max(w.flushed, w.picked)
+        w.real = w.flushed
+        w.said = std.num.max(w.said, w.picked)
+        w.writers[who] = .Idle
+        w.load = NONE
+    }
+    if w.going == .Opening { w.going = .Running; w.said = w.picked; w.added = w.picked; w.flushed = w.picked; w.real = w.picked; w.hole = false }
+}
+
+impl verify.Model<MStore, Act> for Design {
+    fn init(m: Self, mut out: Vec<MStore>) {
+        let pages = [MPage { now: NONE, disk: NONE, stuck: false } for _ in 0u64..M_PAGES]
+        pages[0] = MPage { now: 0, disk: 0, stuck: false }
+        let first = MRoot { turn: 1, state: 0, page: 0, unsure: 0 }
+        let slots = [MSlot { now: no_root(), disk: no_root(), stuck: false } for _ in 0u64..(if m.flaw == .OneSlot { 1 } else { M_SLOTS })]
+        slots[0] = MSlot { now: first, disk: first, stuck: false }
+        out.push(MStore {
+            pages, slots, memory: Vec.filled<u8>(M_PAGES, NONE), going: .Running, troubles: m.troubles, writes: m.writes, tidies: m.tidies, reads: m.reads, place: [0], loads: [],
+            newest: 0, shown: 0, said: 0, added: 0, flushed: 0, flushing: 0, real: 0, hole: false, log_from: 1, writers: [.Idle, .Idle], reader: NONE, tidying: .No, picked: 0, load: NONE, saved: 0, slot: 0,
+            unsure: 0, kept: [], copied: .None,
+        })
+    }
+
+    fn actions(m: Self, s: MStore, mut out: Vec<Act>) {
+        if s.going is .GaveUp | .Lost | .Ghost | .Broken | .SeenTooSoon { return }
+        if s.going == .Down {
+            // If the root really is on the disk, the log may or may not show it. If it isn't, nothing can say that it is.
+            let newest = s.slots[newest_of(s)]
+            if newest.now == newest.disk { out.push(.Open { proven: true }) }
+            out.push(.Open { proven: false })
+            return
+        }
+        let running = s.going == .Running
+        let turn_free = !(s.writers[0] is .Begun | .Loading) && !(s.writers[1] is .Begun | .Loading)
+        if running {
+            for who in 0u8..2 {
+                match s.writers[who.to_u64()] {
+                    .Idle => if s.writes > 0 && (turn_free || m.flaw == .WritesDuringLoad) && (s.writers[(1 - who).to_u64()] is .Loading || turn_free) {
+                        out.push(.Begin { who, load: false })
+                        if s.tidies > 0 && turn_free { out.push(.Begin { who, load: true }) }
+                    },
+                    .Begun => { if m_free_page(s, m.flaw).is_some() { out.push(.Add { who }) }; out.push(.Refuse { who }) },
+                    .Loading => if s.tidying == .No && s.flushing == 0 && s.added == s.flushed && s.copied.is_none() && m_free_page(s, m.flaw).is_some() { out.push(.Load { who }) },
+                    .Waiting { state } | .Refusing { state } => if s.flushed >= state || s.shown >= state || m.flaw == .SavedTooSoon || (m.flaw == .RefusedTooSoon && s.writers[who.to_u64()] is .Refusing { .. }) { out.push(.Told { who }) },
+                }
+            }
+            if s.flushing == 0 && s.added > s.flushed { out.push(.FlushStarts) }
+            if s.reader == NONE && s.reads > 0 { out.push(.Read) }
+            // The switch flushes the log, so it can't start while a flush is under way.
+            if turn_free && s.tidying == .No && s.tidies > 0 && s.flushing == 0 && s.newest != s.saved && s.copied.is_none() { out.push(.Tidy) }
+            if s.copied.is_none() && (s.tidying == .No || m.flaw == .TwoWriteTheFile) && s.memory.any({ x => x != NONE }) { out.push(.CopyOut) }
+        }
+        if s.flushing != 0 && s.going != .Down { out.push(.FlushEnds); if s.troubles > 0 { out.push(.FlushFails) } }
+        if s.reader != NONE { out.push(.ReadEnds) }
+        if s.copied.is_some() { out.push(.WriteOut) }
+        if running || s.going == .Opening {
+            let file_free = s.copied.is_none() || m.flaw == .TwoWriteTheFile
+            match s.tidying {
+                .No => {},
+                .Picked => if file_free { out.push(.WritePages) },
+                .Written => if m.flaw == .RootBeforePages { out.push(.WriteRoot) } else { out.push(.FlushPages); if s.troubles > 0 { out.push(.PagesFail) } },
+                .Flushed => out.push(.WriteRoot),
+                .RootWritten => { out.push(.FlushRoot); if s.troubles > 0 { out.push(.RootFails) } },
+            }
+        }
+        if s.going == .Stopped { out.push(.Dies); return }
+        if s.troubles == 0 { return }
+        out.push(.Dies)
+        // Any of the log's unflushed records can have landed, but never a later one without those before it.
+        for log in s.real..(if s.hole { s.real } else { s.added }) + 1 {
+            for keep in 0u32..1u32 << loose(s).to_u32() {
+                out.push(.Cut { keep, log, torn: false })
+                if s.slots.any({ x => x.now != x.disk }) { out.push(.Cut { keep, log, torn: true }) }
+            }
+        }
+    }
+
+    fn step(m: Self, s: MStore, a: Act) -> Option<MStore> {
+        let w = s.clone()
+        let flaw = m.flaw
+        match a {
+            .Begin { who, load } => { w.writes -= 1; w.writers[who.to_u64()] = if load { .Loading } else { .Begun } },
+            .Add { who } => {
+                let page = m_free_page(s, flaw) ?? 0
+                let state = m_make(mut w, page, false)
+                w.newest = state
+                w.added = state
+                w.writers[who.to_u64()] = .Waiting { state }
+                if flaw == .ShownTooSoon { w.shown = state }
+            },
+            .Load { who } => {
+                let page = m_free_page(s, flaw) ?? 0
+                w.tidies -= 1
+                w.shown = w.newest
+                let state = m_make(mut w, page, true)
+                w.loads.push(state)
+                w.picked = state
+                w.load = who
+                w.tidying = .Picked
+            },
+            .Refuse { who } => w.writers[who.to_u64()] = .Refusing { state: s.newest },
+            .Told { who } => {
+                if s.writers[who.to_u64()] is .Waiting { state } | .Refusing { state } {
+                    w.said = std.num.max(w.said, state)
+                    if flaw != .SavedTooSoon && flaw != .RefusedTooSoon { w.shown = std.num.max(w.shown, state) }
+                }
+                w.writers[who.to_u64()] = .Idle
+            },
+            .FlushStarts => w.flushing = s.added,
+            .FlushEnds => { w.flushed = std.num.max(s.flushed, s.flushing); if !s.hole { w.real = w.flushed }; w.flushing = 0 },
+            .FlushFails => {
+                w.troubles -= 1
+                w.hole = true
+                if flaw == .FlushRetried { w.flushed = s.flushing } else { w.going = .Stopped }
+                w.flushing = 0
+            },
+            .Read => { w.reader = s.shown; w.reads -= 1; if s.shown > s.flushed && s.shown > s.saved { w.going = .SeenTooSoon } },
+            .ReadEnds => w.reader = NONE,
+            .Tidy => {
+                w.tidies -= 1
+                w.picked = s.newest
+                w.tidying = .Picked
+                w.shown = s.newest
+                if flaw != .SwitchDoesNotFlush { w.flushed = s.added; if !s.hole { w.real = s.added } }
+                if flaw == .LogGoneTooSoon { w.log_from = s.newest + 1 }
+            },
+            .WritePages => {
+                for i in 0u64..M_PAGES {
+                    if s.memory[i] != NONE { w.pages[i].now = s.memory[i]; w.pages[i].stuck = false; w.memory[i] = NONE }
+                }
+                w.tidying = .Written
+            },
+            .CopyOut => {
+                for i in 0u8..M_PAGES.to_u8() { if s.memory[i.to_u64()] != NONE { w.copied = .Some((i, s.memory[i.to_u64()])); break } }
+            },
+            .WriteOut => {
+                if s.copied is .Some((page, state)) {
+                    let i = page.to_u64()
+                    w.pages[i].now = state
+                    w.pages[i].stuck = false
+                    // Only if nothing newer has been put there since.
+                    if s.memory[i] == state { w.memory[i] = NONE }
+                }
+                w.copied = .None
+            },
+            .FlushPages => { flush_pages(mut w); w.tidying = .Flushed },
+            .PagesFail => { w.troubles -= 1; for p in mut w.pages { if p.now != p.disk { p.stuck = true } }; if s.going == .Opening { down(mut w) } else { w.going = .Stopped; w.tidying = .No } },
+            .WriteRoot => {
+                let i = next_of(s, flaw)
+                let turn = s.slots[newest_of(s)].now.turn + 1
+                w.slots[i].now = MRoot { turn, state: s.picked, page: s.place[s.picked.to_u64()], unsure: s.unsure }
+                w.slots[i].stuck = false
+                w.tidying = .RootWritten
+                if flaw == .LoadTooSoon && s.load != NONE { let safe = w.log_from; root_is_safe(mut w); w.log_from = safe; w.tidying = .RootWritten }
+            },
+            .FlushRoot => { flush_slots(mut w); if flaw == .RootBeforePages { flush_pages(mut w) }; root_is_safe(mut w) },
+            .RootFails => { w.troubles -= 1; for x in mut w.slots { if x.now != x.disk { x.stuck = true } }; if s.going == .Opening { down(mut w) } else { w.going = .Stopped; w.tidying = .No } },
+            .Dies => { if s.going != .Stopped { w.troubles -= 1 }; down(mut w) },
+            .Cut { keep, log, torn } => {
+                w.troubles -= 1
+                let bit: u32 = 1
+                for i in 0u64..w.pages.len() {
+                    let p = s.pages[i]
+                    if p.now == p.disk { continue }
+                    // Something that a failed flush gave up on never lands.
+                    let to = if keep & bit != 0 && !p.stuck { p.now } else { p.disk }
+                    w.pages[i] = MPage { now: to, disk: to, stuck: false }
+                    bit = bit << 1
+                }
+                for i in 0u64..w.slots.len() {
+                    let x = s.slots[i]
+                    if x.now == x.disk { continue }
+                    // A root that's cut off halfway is neither the old one nor the new one.
+                    let to = if keep & bit != 0 && !x.stuck { x.now } else if torn { no_root() } else { x.disk }
+                    w.slots[i] = MSlot { now: to, disk: to, stuck: false }
+                    bit = bit << 1
+                }
+                w.added = log
+                w.real = log
+                w.hole = false
+                down(mut w)
+            },
+            .Open { proven } => reopen(mut w, proven, flaw),
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, s: MStore, mut out: Vec<verify.FailureId>) {
+        // Whoever is reading has to go on seeing the same thing.
+        let torn = s.going is .Running | .Stopped && s.reader != NONE && read_page(s, s.place[s.reader.to_u64()]) != s.reader
+        let wrong = if torn { ("reader", "something changed under a reader") } else {
+            match s.going { .Lost => ("saved", "something that was called saved is missing"), .Broken => ("broken", "a root leads to the wrong page"), .SeenTooSoon => ("seen", "a reader saw something that wasn't safe"), _ => ("", "") }
+        }
+        if wrong.0 != "" { out.push(verify.FailureId.invariant(wrong.0, .Custom(wrong.1))) }
+    }
+}
+
+impl verify.Named<Act> for Design {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Begin { who, load } => "$who begins (load $load)", .Add { who } => "$who adds to the log", .Load { who } => "$who loads", .Refuse { who } => "$who gives up", .Told { who } => "$who is told",
+            .FlushStarts => "log flush starts", .FlushEnds => "log flush ends", .FlushFails => "log flush fails", .Read => "read", .ReadEnds => "read ends", .Tidy => "tidy-up", .WritePages => "write pages",
+            .FlushPages => "flush pages", .PagesFail => "page flush fails", .WriteRoot => "write root", .FlushRoot => "flush root", .RootFails => "root flush fails", .CopyOut => "copy a page out",
+            .WriteOut => "write it out", .Dies => "dies", .Cut { keep, log, torn } => "power cut ($keep, log to $log, torn $torn)", .Open { proven } => "open (proven $proven)",
+        }
+    }
+}
+
+priv fn told<A, M: verify.Named<A>>(m: M, proof: verify.Proof<A>) -> str {
+    match proof {
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            let names = [m.action_name(a) for a in steps]
+            "${id.text()}: ${std.text.join(names, ", ")}"
+        },
+        .Proved { .. } => "nothing found",
+        _ => "not decided",
+    }
+}
+
+priv fn holds_with(writes: u8, tidies: u8, troubles: u8, reads: u8) needs { std.test.Asserts } {
+    let m = Design { flaw: .Nothing, writes, tidies, troubles, reads }
+    let found = verify.spec<Design, MStore, Act>(m).try_explore(.{ name: "store" })
+    let _ = dbg("$writes writes, $tidies tidy-ups, $troubles troubles, $reads reads: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Act, Design>(m, found.verdict)}")
+    found.verdict.assert_proved()
+}
+
+@timeout(ms: 120_000)
+test "model: three writes, a tidy-up and a reader, with one trouble" { holds_with(3, 1, 1, 1) }
+
+@timeout(ms: 120_000)
+test "model: three writes and two tidy-ups, with one trouble" { holds_with(3, 2, 1, 0) }
+
+@timeout(ms: 120_000)
+test "model: two writes and a tidy-up, with two troubles" { holds_with(2, 1, 2, 0) }
+
+@timeout(ms: 120_000)
+test "model: one write and a tidy-up, with four troubles" { holds_with(1, 1, 4, 0) }
+
+test "model: notices the planted mistakes" (seed: u64) {
+    let all: [(Flaw, str); 16] = [
+        (.SavedTooSoon, "saved"), (.ShownTooSoon, "seen"), (.RefusedTooSoon, "saved"), (.RootBeforePages, "broken"), (.ReusedBeforeRoot, "broken"), (.ReusedWhileRead, "reader"),
+        (.LogGoneTooSoon, "saved"), (.SwitchDoesNotFlush, "seen"), (.OneSlot, "broken"), (.TrustsAnyRoot, "broken"), (.NeverGivesUp, "broken"), (.LoadTooSoon, "saved"),
+        (.WritesDuringLoad, "saved"), (.TwoWriteTheFile, "broken"), (.FlushRetried, "saved"), (.Nothing, ""),
+    ]
+    for i in [seed * 2 % 16, (seed * 2 + 1) % 16] {
+        let (flaw, breaks) = all[i]
+        if flaw == .Nothing { continue }
+        let m = Design { flaw, writes: 3, tidies: 2, troubles: if flaw == .TrustsAnyRoot || flaw == .NeverGivesUp { 4 } else { 1 }, reads: 1 }
+        let found = verify.spec<Design, MStore, Act>(m).try_explore(.{ name: "store" })
+        let _ = dbg("$flaw: ${told<Act, Design>(m, found.verdict)}")
+        verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()
+    }
+}
