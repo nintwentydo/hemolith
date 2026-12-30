@@ -33,7 +33,6 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         match args[0] {
             "all" => friends_of_friends(args[1], threads, ROUNDS, true)?,
             "quarter" => friends_of_friends(args[1], threads, ROUNDS, false)?,
-            "versus" => versus(args[1], threads)?,
             "cold" => cold(args[1], threads, ROUNDS)?,
             "searches" => searches(threads, ROUNDS)?,
             _ => std.sys.Stdio.write_out("usage: cache-bench all|quarter|cold|searches FOLDER THREADS...\n")?,

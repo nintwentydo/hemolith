@@ -28,29 +28,27 @@ test "a failed read is an error that names the page, and leaves nothing behind" 
 
         // The disk fails on the first read, then on one in the middle, then on every read, then on none.
         for (from, to) in [(0u32, 1u32), (5, 6), (0, DISK_PAGES), (0, 0)] {
-            for announces in [true, false] {
-                let c = Cache.with_steps(Jitter { broken: .None, announces, salt: std.sync.Atomic.new<u64>(1) }, small(16, 1))?
-                defer Cache.close(move c)
-                let seat = c.open_seat()?
-                defer Seat.close(move seat)
-                for p in 0u32..DISK_PAGES {
-                    let bad = p >= from && p < to
-                    let got = try fetch(if bad { seat.reader(failing) } else { seat.reader(good) }, at(p, sums[p.to_u64()]))
-                    if bad {
-                        assert got is .Err(.Disk { page, .. }) && page == p
-                    } else {
-                        assert got == .Ok(Seen.Whole { version: 1 })
-                    }
+            let c = Cache.with_steps(Jitter { broken: .None, salt: std.sync.Atomic.new<u64>(1) }, small(16, 1))?
+            defer Cache.close(move c)
+            let seat = c.open_seat()?
+            defer Seat.close(move seat)
+            for p in 0u32..DISK_PAGES {
+                let bad = p >= from && p < to
+                let got = try fetch(if bad { seat.reader(failing) } else { seat.reader(good) }, at(p, sums[p.to_u64()]))
+                if bad {
+                    assert got is .Err(.Disk { page, .. }) && page == p
+                } else {
+                    assert got == .Ok(Seen.Whole { version: 1 })
                 }
-                assert c.stats().pages == (DISK_PAGES - (to - from)).to_u64()
-                assert audit(c) == ""
-                // The disk is well again. Every page loads, through the same seat, and is kept.
-                for _ in 0u64..2 { for p in 0u32..DISK_PAGES { assert fetch(seat.reader(good), at(p, sums[p.to_u64()]))? == .Whole { version: 1 } } }
-                let s = c.stats()
-                assert s.pages == DISK_PAGES.to_u64() && s.kept == DISK_PAGES.to_u64()
-                assert s.misses == (DISK_PAGES + to - from).to_u64()
-                assert audit(c) == ""
             }
+            assert c.stats().pages == (DISK_PAGES - (to - from)).to_u64()
+            assert audit(c) == ""
+            // The disk is well again. Every page loads, through the same seat, and is kept.
+            for _ in 0u64..2 { for p in 0u32..DISK_PAGES { assert fetch(seat.reader(good), at(p, sums[p.to_u64()]))? == .Whole { version: 1 } } }
+            let s = c.stats()
+            assert s.pages == DISK_PAGES.to_u64() && s.kept == DISK_PAGES.to_u64()
+            assert s.misses == (DISK_PAGES + to - from).to_u64()
+            assert audit(c) == ""
         }
     }
 }

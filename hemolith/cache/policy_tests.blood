@@ -3,7 +3,7 @@
 namespace hemolith.cache
 
 /// Keeps a digest of everything that happened. Only one thread uses it.
-struct Diary { announces: bool, digest: std.sync.Atomic<u64> }
+struct Diary { digest: std.sync.Atomic<u64> }
 
 fn Diary.tell(d: Diary, what: u64) { d.digest.store(mix(d.digest.load(.Relaxed) ^ what), .Relaxed) }
 
@@ -11,7 +11,6 @@ impl Steps for Diary {
     @inline
     fn at(s: Self, step: Step) { if step is .Dropped { page } { s.tell(page.to_u64() * 8 + 1) } }
     fn skips(_s: Self, _rule: Rule) -> bool { false }
-    fn announces(s: Self) -> bool { s.announces }
 }
 
 @derive(Copy, Eq, Show)
@@ -30,8 +29,8 @@ priv const ANSWERS: [Answer; 6] = [
 priv const OPERATIONS: u64 = 100_000
 
 /// Does the whole list, and fills in what really happened.
-priv fn replay(want: Answer, announces: bool, file: view std.os.Fd) -> Answer fails { Error } {
-    let c = Cache.with_steps(Diary { announces, digest: std.sync.Atomic.new<u64>(0) }, small(want.frames, 1))?
+priv fn replay(want: Answer, file: view std.os.Fd) -> Answer fails { Error } {
+    let c = Cache.with_steps(Diary { digest: std.sync.Atomic.new<u64>(0) }, small(want.frames, 1))?
     defer Cache.close(move c)
     let seat = c.open_seat()?
     defer Seat.close(move seat)
@@ -68,11 +67,11 @@ priv fn replay(want: Answer, announces: bool, file: view std.os.Fd) -> Answer fa
     Answer { frames: want.frames, pages: want.pages, seed: want.seed, hits: s.hits, misses: s.misses, refused, dropped: s.dropped, digest: c.steps.digest.load(.Relaxed) }
 }
 
-test "100,000 operations drop exactly what the Python model drops, at six sizes and both ways" {
+test "100,000 operations drop exactly what the Python model drops, at six sizes" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .Read)?
         defer std.sys.Fs.close_quiet(move file)
-        for want in ANSWERS { for announces in [true, false] { assert replay(want, announces, file)? == want } }
+        for want in ANSWERS { assert replay(want, file)? == want }
     }
 }

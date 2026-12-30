@@ -253,12 +253,12 @@ priv fn one_order(s: Scene, w: World, c: Cache<Turns>, file: view std.os.Fd, mut
 }
 
 /// Runs a scene in every order with up to `most` forced switches, and checks each one.
-priv fn every_order(s: Scene, most: u64, broken: Rule, announces: bool, twins: bool) -> Tally needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.NotFound, Error } {
+priv fn every_order(s: Scene, most: u64, broken: Rule, twins: bool) -> Tally needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.NotFound, Error } {
     std.sys.Fs.write("/data", Vec.new<u8>())?
     let file = std.sys.Fs.open("/data", .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let w = World.new(s.frames(), twins)?
-    let t = Turns.new(most, broken, announces)
+    let t = Turns.new(most, broken)
     let tally = Tally { orders: 0, bad: 0, faults: Vec.filled<u64>(FAULTS, 0), events: Vec.filled<u64>(EVENTS, 0), wrong: "" }
     while true {
         w.reset()

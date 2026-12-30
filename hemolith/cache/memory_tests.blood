@@ -9,7 +9,7 @@ test "everything fits in the limit, and most of the limit is used" {
             let used = std.perf.heap_bytes() - before
             let frames = c.stats().frames
             Cache.close(move c)
-            let all = used + std.mem.size_of<Cache<Announcing>>() + seats * READ_BUFFERS
+            let all = used + std.mem.size_of<Cache<NoSteps>>() + seats * READ_BUFFERS
             let _ = dbg("$bytes bytes and $seats seats: $frames frames, $used allocated, $all with what reads need, ${size_with(frames, seats)} expected")
             assert all <= bytes
             assert size_with(frames + 1, seats) > bytes

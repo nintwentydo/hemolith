@@ -1,6 +1,6 @@
 /// One search of one page, over and over: what each way of sharing a page costs by itself.
 ///
-/// The first five have no cache around them. The last two go through the real one, so they find the frame as well.
+/// The first five have no cache around them. The last goes through the real one, so it finds the frame as well.
 namespace hemolith.cache_bench
 
 priv const SHELF: u64 = 1300
@@ -20,13 +20,12 @@ struct Shelf {
 }
 
 @derive(Copy, Eq)
-enum Way { Bytes, Words, Check, Announce, CopyOut, CacheChecking, CacheAnnouncing }
+enum Way { Bytes, Words, Check, Announce, CopyOut, Cache }
 
 fn Way.name(w: Way) -> str {
     match w {
         .Bytes => "plain bytes, shared with nobody", .Words => "atomic words, shared with nobody", .Check => "look then check",
-        .Announce => "announce", .CopyOut => "copy the page out, then plain bytes", .CacheChecking => "the real cache, look then check",
-        .CacheAnnouncing => "the real cache, announce",
+        .Announce => "announce", .CopyOut => "copy the page out, then plain bytes", .Cache => "through the real cache",
     }
 }
 
@@ -118,19 +117,16 @@ priv fn searches(threads: [u64], rounds: u64) needs { std.sys.Fs, std.tasks.Task
     }
     for i in 0u64..SHELF * hemolith.pages.WORDS { s.bytes.push_u64_le(shelf_word(i)) }
     let config = hemolith.cache.Config { bytes: (SHELF * 2) * hemolith.pages.PAGE, seats: most }
-    let checking = hemolith.cache.Cache.with_steps(hemolith.cache.Checking.new(), config)?
-    defer hemolith.cache.Cache.close(move checking)
-    let announcing = hemolith.cache.Cache.new(config)?
-    defer hemolith.cache.Cache.close(move announcing)
+    let c = hemolith.cache.Cache.new(config)?
+    defer hemolith.cache.Cache.close(move c)
     for page in 0u64..SHELF {
         let .Some(p) = hemolith.pages.PageView.over(s.words.view_of()[page * hemolith.pages.WORDS..(page + 1) * hemolith.pages.WORDS]) else { continue }
         let at = hemolith.pages.PageRef { page: page.to_u32(), sum: 1 }
-        let _ = checking.written(checking.put(at, p)?)
-        let _ = announcing.written(announcing.put(at, p)?)
+        let _ = c.written(c.put(at, p)?)
     }
     let file = std.sys.Fs.open("/dev/null", .Read)?
     defer std.sys.Fs.close_quiet(move file)
-    let ways = [Way.Bytes, .Words, .Check, .Announce, .CopyOut, .CacheChecking, .CacheAnnouncing]
+    let ways = [Way.Bytes, .Words, .Check, .Announce, .CopyOut, .Cache]
     for n in threads {
         let times: Vec<Vec<u64>> = [[] for _ in ways]
         let sums: Vec<u64> = []
@@ -142,8 +138,7 @@ priv fn searches(threads: [u64], rounds: u64) needs { std.sys.Fs, std.tasks.Task
             std.tasks.par_for(ids.view_of()) { me =>
                 let own = [0u8 for _ in 0u64..hemolith.pages.PAGE]
                 let got = match way {
-                    .CacheChecking => (try look_through(checking, file, me)).ok() ?? 0,
-                    .CacheAnnouncing => (try look_through(announcing, file, me)).ok() ?? 0,
+                    .Cache => (try look_through(c, file, me)).ok() ?? 0,
                     _ => each_look(me) { page, want => search(s, way, me, page, want, mut own) },
                 }
                 let _ = sum.fetch_add(got, .Relaxed)

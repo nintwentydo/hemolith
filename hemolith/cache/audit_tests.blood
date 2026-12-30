@@ -55,7 +55,6 @@ priv fn audit<S: Steps + std.Shareable>(c: Cache<S>) -> str {
                 if p == .Free || p == .Retired {
                     if holds != EMPTY { wrong = "an unused frame can still be found" }
                 } else if holds == EMPTY || c.frames.find(page_of(holds)) != f { wrong = "a page can't be found, or is there twice" }
-                if c.frames.head(f).version(.SeqCst) % 2 == 1 { wrong = "a frame was left half filled" }
                 if c.is_used(b, f) { wrong = "a frame is in use, and nobody is looking" }
                 f = b.frames[f.to_u64()].after
                 n += 1

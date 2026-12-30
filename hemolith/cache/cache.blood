@@ -104,7 +104,7 @@ priv fn size_with(frames: u64, seats: u64) -> u64 {
     let seat = std.mem.size_of<Seating>() + std.mem.size_of<Reads>() + READ_BUFFERS
     // A chain has a first frame and the time of its last change.
     frames * each + chains * (4 + 8) + ghosts * std.mem.size_of<Ghost>() + chains_for(ghosts) * 4 + seats * seat
-        + std.mem.size_of<Cache<Announcing>>() + OVERHEAD
+        + std.mem.size_of<Cache<NoSteps>>() + OVERHEAD
 }
 
 /// The most frames that fit in this many bytes.
@@ -120,7 +120,7 @@ priv fn frames_in(bytes: u64, seats: u64) -> u64 {
 }
 
 /// Makes an empty cache, and all the memory it will ever use.
-pub fn Cache.new(config: Config) -> Cache<Announcing> fails { Error } { Cache.with_steps(Announcing {}, config)? }
+pub fn Cache.new(config: Config) -> Cache<NoSteps> fails { Error } { Cache.with_steps(NoSteps {}, config)? }
 
 /// The same, with something that can hold threads up. For checks.
 pub fn Cache.with_steps<S: Steps + std.Shareable>(move steps: S, config: Config) -> Cache<S> fails { Error } {

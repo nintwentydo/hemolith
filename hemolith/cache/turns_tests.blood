@@ -32,24 +32,23 @@ struct Turns {
     stuck: std.sync.Atomic<bool>,
     seen: Vec<std.sync.Atomic<u64>>,
     broken: Rule,
-    announces: bool,
 }
 
 /// Which steps we count, to prove that a scene reached what it's about.
 priv fn event_of(step: Step) -> u64 {
     match step {
-        .AgainNow => 1, .Pinned => 2, .PutBack => 3, .Refused { .. } => 4, .Dropped { .. } => 5, .HalfFilled => 6,
+        .Pinned => 2, .PutBack => 3, .Refused { .. } => 4, .Dropped { .. } => 5, .HalfFilled => 6,
         .Announced => 7, _ => 0,
     }
 }
 
-fn Turns.new(most: u64, broken: Rule, announces: bool) -> Turns {
+fn Turns.new(most: u64, broken: Rule) -> Turns {
     Turns {
         turn: std.sync.Atomic.new<u64>(0), wake: [std.sync.Semaphore.new(0) for _ in 0u64..THREADS], alive: std.sync.Atomic.new<u64>(0), waiting: std.sync.Atomic.new<u64>(0),
         held: std.sync.Atomic.new<bool>(false), picked: [std.sync.Atomic.new<u64>(0) for _ in 0u64..MOST_POINTS],
         choices: [std.sync.Atomic.new<u64>(0) for _ in 0u64..MOST_POINTS], point: std.sync.Atomic.new<u64>(0),
         planned: std.sync.Atomic.new<u64>(0), switches: std.sync.Atomic.new<u64>(0), most,
-        stuck: std.sync.Atomic.new<bool>(false), seen: [std.sync.Atomic.new<u64>(0) for _ in 0u64..EVENTS], broken, announces,
+        stuck: std.sync.Atomic.new<bool>(false), seen: [std.sync.Atomic.new<u64>(0) for _ in 0u64..EVENTS], broken,
     }
 }
 
@@ -171,5 +170,4 @@ fn Turns.step(t: Turns, step: Step) {
 impl Steps for Turns {
     fn at(s: Self, step: Step) { s.step(step) }
     fn skips(s: Self, rule: Rule) -> bool { s.broken == rule }
-    fn announces(s: Self) -> bool { s.announces }
 }

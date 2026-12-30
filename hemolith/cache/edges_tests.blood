@@ -17,17 +17,15 @@ test "more looks at once than a seat has words still find every page, saved or n
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .Read)?
         defer std.sys.Fs.close_quiet(move file)
-        for announces in [true, false] {
-            let c = Cache.with_steps(Jitter { broken: .None, announces, salt: std.sync.Atomic.new<u64>(1) }, small(32, 1))?
-            defer Cache.close(move c)
-            let seat = c.open_seat()?
-            defer Seat.close(move seat)
-            let r = seat.reader(file)
-            for p in 1u32..21 { let _ = c.put(at(p, 1), page_words(p, 1)?.as_view())? }
-            assert dive(r, 1, 20) == 20
-            assert audit(c) == ""
-            assert c.stats().hits == 20 && c.stats().misses == 0
-        }
+        let c = Cache.with_steps(Jitter { broken: .None, salt: std.sync.Atomic.new<u64>(1) }, small(32, 1))?
+        defer Cache.close(move c)
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        let r = seat.reader(file)
+        for p in 1u32..21 { let _ = c.put(at(p, 1), page_words(p, 1)?.as_view())? }
+        assert dive(r, 1, 20) == 20
+        assert audit(c) == ""
+        assert c.stats().hits == 20 && c.stats().misses == 0
     }
 }
 

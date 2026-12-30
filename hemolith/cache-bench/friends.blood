@@ -1,4 +1,4 @@
-/// Friends of friends, with everything in memory, through a cache both ways, and straight from the file.
+/// Friends of friends, with everything in memory, through the cache, and straight from the file.
 namespace hemolith.cache_bench
 
 /// How many questions each thread asks. Slower ways ask fewer, so that each run takes about as long.
@@ -86,25 +86,21 @@ priv fn friends_of_friends(folder: str, threads: [u64], rounds: u64, fits: bool)
     let most = most_of(threads)
     let pages = if fits { s.pages + 100 } else { s.pages / 4 }
     let config = hemolith.cache.Config { bytes: pages * (hemolith.pages.PAGE + 208) + most * 30_000, seats: most }
-    let checking = hemolith.cache.Cache.with_steps(hemolith.cache.Checking.new(), config)?
-    defer hemolith.cache.Cache.close(move checking)
-    let announcing = hemolith.cache.Cache.new(config)?
-    defer hemolith.cache.Cache.close(move announcing)
-    std.sys.Stdio.write_out("room for ${announcing.stats().frames} of ${s.pages} pages\n")?
+    let c = hemolith.cache.Cache.new(config)?
+    defer hemolith.cache.Cache.close(move c)
+    std.sys.Stdio.write_out("room for ${c.stats().frames} of ${s.pages} pages\n")?
     let asks = if fits { FAST } else { SLOW }
     for access in [Access.Even, .Skewed] {
         let all = questions(access, most, FAST)
-        // Fill the caches first.
+        // Fill the cache first.
         let ignore = Row.new("")
-        run_cache(checking, file, s, all, most, FILL, false, mut ignore)
-        run_cache(announcing, file, s, all, most, FILL, false, mut ignore)
+        run_cache(c, file, s, all, most, FILL, false, mut ignore)
         for n in threads {
-            let rows = [Row.new("no cache"), Row.new("look then check"), Row.new("announce"), Row.new("every page from the file")]
+            let rows = [Row.new("no cache"), Row.new("through the cache"), Row.new("every page from the file")]
             for _ in 0u64..rounds {
                 run_plain(InMemory { words: s.words, file }, s, all, n, asks, mut rows[0])
-                run_cache(checking, file, s, all, n, asks, false, mut rows[1])
-                run_cache(announcing, file, s, all, n, asks, false, mut rows[2])
-                if !fits { run_plain(hemolith.pages.Uncached { file }, s, all, n, asks / 4, mut rows[3]) }
+                run_cache(c, file, s, all, n, asks, false, mut rows[1])
+                if !fits { run_plain(hemolith.pages.Uncached { file }, s, all, n, asks / 4, mut rows[2]) }
             }
             for r in rows { if r.times.len() > 0 { r.print("$n threads, ${access.name()}")? } }
         }
@@ -135,40 +131,4 @@ priv fn cold(folder: str, threads: [u64], rounds: u64) needs { std.sys.Fs, std.t
         row.print("$n threads, each asking ${if same { "the same" } else { "its own" }} questions")?
         std.sys.Stdio.write_out("    $reads reads from the file in $rounds goes, $twice of them for a page another thread had just kept (${in_full(twice * 10000 / std.num.max(reads, 1))}%)\n")?
     } }
-}
-
-/// The two ways again, close together and many times over. Each pair runs one straight after the other, and takes turns at
-/// going first, so that whatever else the computer is doing slows both.
-priv fn versus(folder: str, threads: [u64]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, hemolith.cache.Error } {
-    let path = std.path.join(folder, "cache-bench.data")
-    let s = set_up(path)?
-    defer { let _ = try std.sys.Fs.remove(path) }
-    let file = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move file)
-    let most = most_of(threads)
-    let config = hemolith.cache.Config { bytes: (s.pages + 100) * (hemolith.pages.PAGE + 208) + most * 30_000, seats: most }
-    let checking = hemolith.cache.Cache.with_steps(hemolith.cache.Checking.new(), config)?
-    defer hemolith.cache.Cache.close(move checking)
-    let announcing = hemolith.cache.Cache.new(config)?
-    defer hemolith.cache.Cache.close(move announcing)
-    let all = questions(.Even, most, FILL)
-    let ignore = Row.new("")
-    for _ in 0u64..3 {
-        run_cache(checking, file, s, all, most, FILL, false, mut ignore)
-        run_cache(announcing, file, s, all, most, FILL, false, mut ignore)
-    }
-    for n in threads {
-        let rows = [Row.new("no cache"), Row.new("look then check"), Row.new("announce")]
-        let ratios: Vec<u64> = []
-        for i in 0u64..60 {
-            run_plain(InMemory { words: s.words, file }, s, all, n, FILL, mut rows[0])
-            if i % 2 == 0 { run_cache(checking, file, s, all, n, FILL, false, mut rows[1]) }
-            run_cache(announcing, file, s, all, n, FILL, false, mut rows[2])
-            if i % 2 == 1 { run_cache(checking, file, s, all, n, FILL, false, mut rows[1]) }
-            ratios.push(rows[2].times[i] * 10000 / rows[1].times[i])
-        }
-        for r in rows { r.print("$n threads")? }
-        ratios.sort()
-        std.sys.Stdio.write_out("    announce takes ${in_full(ratios[30])}% of the time of look then check, and between ${in_full(ratios[15])}% and ${in_full(ratios[45])}% in half of the pairs\n")?
-    }
 }

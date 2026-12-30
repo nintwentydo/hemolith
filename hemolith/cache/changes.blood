@@ -180,7 +180,7 @@ fn Cache.take<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, f: u32, page:
 /// Whether anybody is looking at a frame. Reads every seat that has ever been opened, once.
 fn Cache.is_used<S: Steps + std.Shareable>(c: Cache<S>, b: Books, f: u32) -> bool {
     if b.frames[f.to_u64()].pins > 0 { return true }
-    if !c.steps.announces() || c.steps.skips(.ReadSeats) { return false }
+    if c.steps.skips(.ReadSeats) { return false }
     for i in 0u64..b.ever_open { if c.seats[i].is_using(f) { return true } }
     false
 }
@@ -198,16 +198,9 @@ fn Cache.retire<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, page: u32) 
     else { b.place(f, .Retired) }
 }
 
-/// Copies a page into a frame that we claimed. Nobody can find the frame yet, but with `Checking` somebody may still be
-/// reading what it held before.
+/// Copies a page into a frame that we claimed. Nobody can find the frame yet, and nobody is still looking at it.
 fn Cache.fill<S: Steps + std.Shareable>(c: Cache<S>, f: u32, holds: u64, page: hemolith.pages.PageView) {
-    let head = c.frames.head(f)
     c.steps.at(.Filling)
-    if !c.steps.announces() {
-        head.set_version(head.version(.Relaxed).wrapping_add(1), .Relaxed)
-        // Pairs with the `Acquire` fence in `Cache.let_go`: no new word can be seen before the odd version.
-        std.sync.fence(.Release)
-    }
     if c.steps.skips(.FillFirst) { c.locked { mut _b => c.publish(f, holds) } }
     let words = c.frames.words_of(f)
     for i in 0u64..hemolith.pages.WORDS {
@@ -223,22 +216,16 @@ fn Cache.publish<S: Steps + std.Shareable>(c: Cache<S>, f: u32, holds: u64) {
     // Only true for the mistake planted in `fill`.
     if c.steps.skips(.FillFirst) && head.holds(.Relaxed) == holds { return }
     let _ = head.clear_used()
-    if c.steps.announces() {
-        // Pairs with the `SeqCst` load in `Cache.enter`: whoever sees this page number sees all of the words.
-        head.hold(holds, .SeqCst)
-    } else {
-        head.hold(holds, .Relaxed)
-        // Pairs with the `Acquire` load in `Cache.enter`, for the same reason.
-        head.set_version(head.version(.Relaxed).wrapping_add(1), .Release)
-    }
+    // Pairs with the `SeqCst` load in `Cache.enter`: whoever sees this page number sees all of the words.
+    head.hold(holds, .SeqCst)
     c.frames.link(f, page_of(holds))
 }
 
-/// Leaves a frame that was filled for nothing empty. Needs the mutex.
+/// Leaves a frame that was filled for nothing empty. Needs the mutex. There's nothing to do, because nobody could find it,
+/// unless we're planting a mistake.
 fn Cache.abandon<S: Steps + std.Shareable>(c: Cache<S>, f: u32) {
-    let head = c.frames.head(f)
     if c.steps.skips(.FillFirst) {
-        c.frames.unlink(f, page_of(head.holds(.Relaxed)))
-        head.hold(EMPTY, .SeqCst)
-    } else if !c.steps.announces() { head.set_version(head.version(.Relaxed).wrapping_add(1), .Release) }
+        c.frames.unlink(f, page_of(c.frames.head(f).holds(.Relaxed)))
+        c.frames.head(f).hold(EMPTY, .SeqCst)
+    }
 }

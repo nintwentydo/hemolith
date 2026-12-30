@@ -18,8 +18,6 @@ priv const WALK: u64 = 32
 struct Head {
     /// The page number and checksum of the page in the frame, as one word so that one load compares both.
     priv holds: std.sync.Atomic<u64>,
-    /// Odd while the words are changing. Only `Checking` uses it.
-    priv version: std.sync.Atomic<u64>,
     /// The next frame in the chain.
     priv next: std.sync.Atomic<u32>,
     /// 1 if somebody looked since the clock last came past.
@@ -29,8 +27,6 @@ struct Head {
 // Blood won't call a method on a field of a struct inside a `Vec`, so each access has a small function here.
 @inline(always) fn Head.holds(h: Head, order: std.sync.Ordering) -> u64 { h.holds.load(order) }
 @inline(always) fn Head.hold(h: Head, what: u64, order: std.sync.Ordering) { h.holds.store(what, order) }
-@inline(always) fn Head.version(h: Head, order: std.sync.Ordering) -> u64 { h.version.load(order) }
-@inline(always) fn Head.set_version(h: Head, n: u64, order: std.sync.Ordering) { h.version.store(n, order) }
 @inline(always) fn Head.next(h: Head) -> u32 { h.next.load(.Relaxed) }
 @inline(always) fn Head.set_next(h: Head, f: u32) { h.next.store(f, .Relaxed) }
 
@@ -70,8 +66,7 @@ fn Frames.new(count: u64) -> Frames {
     let words = Vec.with_capacity<std.sync.Atomic<u64>>(count * hemolith.pages.WORDS)
     for _ in 0u64..count {
         heads.push(Head {
-            holds: std.sync.Atomic.new<u64>(EMPTY), version: std.sync.Atomic.new<u64>(0),
-            next: std.sync.Atomic.new<u32>(NONE), used: std.sync.Atomic.new<u32>(0),
+            holds: std.sync.Atomic.new<u64>(EMPTY), next: std.sync.Atomic.new<u32>(NONE), used: std.sync.Atomic.new<u32>(0),
         })
     }
     for _ in 0u64..count * hemolith.pages.WORDS { words.push(std.sync.Atomic.new<u64>(0)) }

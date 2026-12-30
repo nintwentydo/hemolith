@@ -1,6 +1,6 @@
 /// Where a check can hold a thread up, and which rule it can break to prove that somebody notices.
 ///
-/// The real build uses `Announcing` or `Checking`. Their methods are empty, so all of this disappears.
+/// The real build uses `NoSteps`. Its methods are empty, so all of this disappears.
 namespace hemolith.cache
 
 /// A moment when another thread could get in the way.
@@ -14,10 +14,8 @@ pub enum Step {
     /// Before and after a look says which frame it's using.
     Announcing,
     Announced,
-    /// After the look has run, before finding out whether it counts.
+    /// After the look has run, before letting go of the frame.
     Looked,
-    /// A look didn't count, and will run again.
-    AgainNow,
     /// A look had to go through the mutex.
     Pinned,
     /// A frame's page number is out while we see who's using it, and then back because someone was.
@@ -40,7 +38,6 @@ pub enum Step {
 pub enum Rule {
     /// Break nothing.
     None,
-    CheckAfterLook,
     CheckAfterAnnounce,
     AnnounceInOrder,
     AnnounceApart,
@@ -65,25 +62,12 @@ pub trait Steps {
     fn at(s: Self, step: Step)
     /// Whether to break this rule.
     fn skips(s: Self, rule: Rule) -> bool
-    /// Whether a look says which frame it's using (true), or checks afterwards that nothing changed (false).
-    fn announces(s: Self) -> bool
 }
 
 @derive(Copy)
-pub struct Announcing { priv unused: bool = false }
+pub struct NoSteps { priv unused: bool = false }
 
-impl Steps for Announcing {
+impl Steps for NoSteps {
     @inline(always) fn at(_s: Self, _step: Step) {}
     @inline(always) fn skips(_s: Self, _rule: Rule) -> bool { false }
-    @inline(always) fn announces(_s: Self) -> bool { true }
-}
-
-@derive(Copy)
-pub struct Checking { priv unused: bool = false }
-pub fn Checking.new() -> Checking { Checking {} }
-
-impl Steps for Checking {
-    @inline(always) fn at(_s: Self, _step: Step) {}
-    @inline(always) fn skips(_s: Self, _rule: Rule) -> bool { false }
-    @inline(always) fn announces(_s: Self) -> bool { false }
 }
