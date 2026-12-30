@@ -44,13 +44,13 @@ priv fn Toy.place(mut toy: Toy, page: u32, b: Vec<u8>) -> PageRef {
 
 /// What each build does differently. Everything else about it is right.
 @derive(Copy, Eq, Show)
-priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, Twice, TwiceNamed, Newer, NewerNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength, LongBorn }
+priv enum Wrong { Nothing, Absent, Level, Astray, AstrayFirst, AstrayLast, Twice, TwiceNamed, Newer, NewerNames, Count, ShortName, NotARoot, Unlisted, Extra, Free, HeldFree, LongTwice, LongLength, LongBorn }
 
 /// Tree 1 is a branch (page 12) over two leaves (10 and 11). Tree 2 is a leaf (13) with a long value (14). The names are 15.
 /// Everything was made by write 5.
 priv fn build(wrong: Wrong) -> Toy {
     let toy = Toy.new()
-    let a = toy.place(10, leaf(5, [1u8, 2, 3]))
+    let a = toy.place(10, leaf(5, if wrong == .AstrayLast { [1u8, 2, 5] } else { [1u8, 2, 3] }))
     let b = toy.place(11, leaf(if wrong == .Newer { 6 } else { 5 }, if wrong == .Astray { [4u8, 6, 7] } else { [5u8, 6, 7] }))
     let second = if wrong == .Twice { a } else if wrong == .Absent { PageRef { page: 16, sum: 1 } } else { b }
     let top = toy.place(12, branch(if wrong == .Level { 2 } else { 1 }, 5, [(if wrong == .AstrayFirst { 2u8 } else { 1u8 }, a), (5u8, second)]))
@@ -105,7 +105,7 @@ priv fn expected(wrong: Wrong) -> Vec<Problem> {
             in_one(12, .Level { found: 2, want: 1 }), in_one(12, .Count { found: 0, want: 6 }), anywhere(10, .OnlyInMap), anywhere(11, .OnlyInMap),
         ],
         .Astray => [in_one(11, .Astray)],
-        .AstrayFirst => [in_one(10, .Astray)],
+        .AstrayFirst | .AstrayLast => [in_one(10, .Astray)],
         .Twice => [in_one(10, .UsedTwice), in_one(12, .Count { found: 3, want: 6 }), anywhere(11, .OnlyInMap)],
         .TwiceNamed => [Problem { page: 13, tree: .Some(3), what: .UsedTwice }, Problem { page: 13, tree: .Some(3), what: .Count { found: 0, want: 1 } }],
         .Newer => [in_one(11, .Newer)],
@@ -124,7 +124,7 @@ test "the full check finds each kind of trouble, and nothing else" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
-        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .Twice, .TwiceNamed, .Newer, .NewerNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength, .LongBorn] {
+        for wrong in [Wrong.Nothing, .Absent, .Level, .Astray, .AstrayFirst, .AstrayLast, .Twice, .TwiceNamed, .Newer, .NewerNames, .Count, .ShortName, .NotARoot, .Unlisted, .Extra, .Free, .LongTwice, .LongLength, .LongBorn] {
             let toy = build(wrong)
             finds(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []), expected(wrong), "$wrong")
         }
