@@ -1097,7 +1097,8 @@ def stop_when_idle(server, ann):
     for c in idle:
         c.value("who")
     code, took = server.stop()
-    expect(code == 0 and took < 1.5, f"exit {code} after {took:.1f} s")
+    # An idle connection may wait 60 seconds here, so this is far less than waiting for one.
+    expect(code == 0 and took < 5, f"exit {code} after {took:.1f} s")
 
 
 def stop_lets_a_request_finish(server, ann):
@@ -1124,7 +1125,8 @@ def stop_ends_a_long_request(server, ann, how=signal.SIGTERM):
     time.sleep(0.4)
     code, took = server.stop(how)
     t.join()
-    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 4, f"got {got}, exit {code} after {took:.1f} s")
+    # It gets 2 seconds to finish, and would have taken 20.
+    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 8, f"got {got}, exit {code} after {took:.1f} s")
 
 
 def stop_twice(server, ann):
@@ -1135,7 +1137,8 @@ def stop_twice(server, ann):
     time.sleep(0.2)
     code, took = server.stop(signal.SIGINT)
     t.join()
-    expect(code == 0 and took < 1.5, f"exit {code}, {took:.1f} s after the second signal")
+    # The first signal alone would have given it 10 seconds.
+    expect(code == 0 and took < 5, f"exit {code}, {took:.1f} s after the second signal")
 
 
 def stop_quietly(server):

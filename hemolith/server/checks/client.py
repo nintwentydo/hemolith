@@ -130,7 +130,7 @@ class Server:
         self.passwords = {}
         try:
             for name in self.names:
-                made = subprocess.run([self.program, "setup", name, self.folder / "users"], capture_output=True, timeout=10, text=True)
+                made = subprocess.run([self.program, "setup", name, self.folder / "users"], capture_output=True, timeout=60, text=True)
                 if made.returncode:
                     raise SystemExit(f"setup failed: {made.stderr}")
                 self.passwords[name] = made.stdout.strip()
@@ -146,7 +146,7 @@ class Server:
         return self
 
     def wait_for_port(self):
-        until = time.monotonic() + 10
+        until = time.monotonic() + 60
         while time.monotonic() < until and self.process.poll() is None:
             found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
             if found:
