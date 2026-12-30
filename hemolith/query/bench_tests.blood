@@ -22,7 +22,7 @@ priv fn parse_over_and_over(mut b: std.perf.Bencher, text: str) -> u64 {
 }
 
 priv fn print_over_and_over(mut b: std.perf.Bencher, text: str) -> u64 {
-    let request = hemolith.query.parse(text) catch { _ => return 0 }
+    let request = hemolith.query.parse(text) catch { Error { .. } => return 0 }
     let total: u64 = 0
     while b.step() { total = total.wrapping_add(print(request).len()) }
     total

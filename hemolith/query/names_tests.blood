@@ -1,0 +1,113 @@
+namespace hemolith.query
+
+// Only a few keywords are reserved. Here every other one is used as a name, in every place a name
+// can go, to show that it never changes what the rest of the request means.
+
+/// `#` is a name. Each of these also works with any other name.
+priv const PLACES: [str; 50] = [
+    "select a, b as # from # as t",
+    "select # from T as #",
+    "select #.#.a from T",
+    "select $$# from T",
+    "select a from paths(#, $$#)",
+    "select a from reachable(#) as #",
+    "select a from shortest(#)",
+    "select a from cheapest(#, #) where #",
+    "select count(#), count(all #), count(distinct #) from T",
+    "select count(# where #) from T",
+    "select count(distinct #.# where #) from T",
+    "select count(* from # as # where # order by # limit $$# offset $$#) from T",
+    "select sum(# from #.# as # where # order by # desc, # asc, #) from T",
+    "select list(#, a from # order by #) from T",
+    "select list(distinct # from #) from T",
+    "select exists(#), exists(# as #) from T",
+    "select one(# where #).#.# from T",
+    "select (#).# from T",
+    "select a from T where # and # or not # and (# or #)",
+    "select a from T where # is null and # is not null",
+    "select a from T where # = # and # != -#",
+    "select # + # * # - # / # from T",
+    "select -# as a from T",
+    "select a from # group by #, #.# having #",
+    "select a from # order by #",
+    "select a from # order by # desc limit 1",
+    "select a from # as # order by # asc, # limit $$# offset $$#",
+    "select distinct # from # limit 1",
+    "select # from #; select # from #",
+    "insert into # set # = #",
+    "insert into # set # = #, a = #",
+    "update # set # = # where #",
+    "update one # set # = # where #",
+    "update # set # = #, a = # where # = #",
+    "delete from # where #",
+    "delete one from # where #",
+    "create table # (# int)",
+    "create table # (# decimal(2) optional default # check (#), a references # | U inverse # on delete cascade, unique (#), from # to a)",
+    "create table # (# references # default # unique, b references U, constraint # check (#), between b and #)",
+    "create table T (a int constraint # unique default #, # enum ('a'))",
+    "create index on # (#)",
+    "create index # on # (#, a)",
+    "drop index #",
+    "drop table #; drop table # with data",
+    "alter table # add column # int default #, drop column #, drop column # with data",
+    "alter table # rename to #, rename column # to #",
+    "alter table # alter column # type references # | U, alter column # type text",
+    "alter table # alter column # set default #, alter column # drop default, alter column # set optional, alter column # drop optional",
+    "alter table # alter column # set inverse #, alter column # drop inverse, alter column # set on delete set null",
+    "alter table # add constraint # unique (#), drop constraint #, add from # to a, drop between a and #",
+]
+
+test "names: every keyword that isn't reserved is an ordinary name" {
+    let tried: u64 = 0
+    let wrong: str = ""
+    for place in PLACES {
+        // A name with no other meaning says what the request should mean.
+        let plain = neutral(read(place.replace("#", "zzzz")))
+        for i in 0..WORD_COUNT {
+            let (word, text) = WORDS[i]
+            if is_reserved(word) { continue }
+            for spelled in [text.clone(), text.ascii_upper_str()] {
+                let request = place.replace("#", spelled)
+                tried += 1
+                match try hemolith.query.parse(request) {
+                    .Ok(found) => {
+                        if neutral(found) != plain.replace("zzzz", spelled) { wrong.push("\nAnother meaning: $request") }
+                        if !round_trips(found) { wrong.push("\nDoesn't round trip: $request") }
+                    },
+                    .Err(e) => wrong.push("\nRefused: $request\n  $e"),
+                }
+            }
+        }
+    }
+    let _ = dbg("$tried requests")
+    let _ = dbg(wrong.clone())
+    assert wrong.is_empty()
+}
+
+test "names: a reserved word is never a name" {
+    for i in 0..WORD_COUNT {
+        let (word, text) = WORDS[i]
+        if !is_reserved(word) { continue }
+        for request in ["select a from $text", "select a.$text from T", "select a as $text from T", "insert into $text set a = 1", "insert into T set $text = 1", "drop table $text", "create index $text on T (a)", "create table T (a references $text)"] {
+            if (try hemolith.query.parse(request)) is .Ok(_) { let _ = dbg(request.clone()) }
+            assert (try hemolith.query.parse(request)) is .Err(_)
+        }
+    }
+}
+
+test "names: a keyword is found whatever its case, and nothing else is one" {
+    for i in 0..WORD_COUNT {
+        let (word, text) = WORDS[i]
+        let upper: str = text.ascii_upper_str()
+        assert word_at(text, 0, text.len()) == word
+        assert word_at(upper, 0, upper.len()) == word
+        // In the middle of a longer text, and with its last letter lost, doubled or changed.
+        let inside = " $text;padding"
+        assert word_at(inside, 1, 1 + text.len()) == word
+        assert word_at("${text}x", 0, text.len() + 1) != word
+        assert word_at("${text}_", 0, text.len() + 1) == .Name
+        assert word_at("_$text", 0, text.len() + 1) == .Name
+        assert word_at("${text[..text.len() - 1]}0", 0, text.len()) == .Name
+        assert word_at("${text[..text.len() - 1]}_", 0, text.len()) == .Name
+    }
+}

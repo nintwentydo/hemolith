@@ -33,7 +33,7 @@ priv fn closing(unit: str, count: u64) -> str {
 test "limits: the deepest request fits in a small stack" {
     provide { std.sys.Threads.Live, std.sys.SystemEnv } {
         // Set this to find out how much is needed.
-        let stack = std.num.parse_u64(std.sys.Env.var("HEMOLITH_QUERY_STACK") ?? "") catch { _ => SMALL_STACK }
+        let stack = std.num.parse_u64(std.sys.Env.var("HEMOLITH_QUERY_STACK") ?? "") catch { std.Malformed { .. } | std.Overflow => SMALL_STACK }
         let texts = deepest()
         let good = texts.len() / 2
         let options = std.sys.Thread.Options { stack_bytes: .Some(stack) }
