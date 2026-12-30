@@ -86,6 +86,11 @@ MISTAKES = [
     ("a hidden table looks like an ordinary ID in an answer", W + "writer.blood",
      'w.out.push_str("{\\"table\\":null,\\"id\\":\\"")\n    push_uuid(mut w.out, id)\n    w.out.push_str("\\"}")',
      "w.out.push_byte('\"')\n    push_uuid(mut w.out, id)\n    w.out.push_byte('\"')", answers("other types")),
+    ("a plain ID goes where a table belongs", W + "writer.blood",
+     "    if w.place() is .Some(.TableAndId) { fail", "    if false && w.place() is .Some(.TableAndId) { fail", BLOOD_WIRE),
+    ("a reader takes either shape for a reference", W + "answer.blood",
+     ("        .TableAndId => return read_table_and_id(mut s)?,\n", "            .Id => .Row {", "| .TableAndId | .Null"),
+     ("        .Id | .TableAndId => if first == '{' { return read_table_and_id(mut s)? },\n", "            .Id | .TableAndId => .Row {", "| .Null"), BLOOD_WIRE),
     ("a hidden table is read as an ordinary ID", W + "answer.blood",
      ".Some(.None) => .HiddenRow { id },", ".Some(.None) => .Row { table: .None, id },", BLOOD_WIRE),
     # 3. A number changes on the way
