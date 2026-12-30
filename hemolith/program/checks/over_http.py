@@ -78,7 +78,7 @@ def typed(kind, value):
     if value is None:
         return None
     if kind == "row":
-        return {"id": value if isinstance(value, str) else value["id"]}
+        return value if isinstance(value, dict) else {"id": value}
     if kind == "json":
         return {"json": value}
     if kind == "float":
@@ -88,10 +88,17 @@ def typed(kind, value):
     return {kind: value if isinstance(value, str) else str(value)}
 
 
+def is_row(value):
+    """Whether it's a table's name and an ID, and nothing else."""
+    return isinstance(value, dict) and set(value) == {"table", "id"} and all(isinstance(v, str) for v in value.values())
+
+
 def untyped(value):
     """A parameter from a question. It has no type, so text stays text, and takes the type of whatever it meets."""
     if isinstance(value, float):
         return {"float": value}
+    if is_row(value):
+        return value
     if isinstance(value, (dict, list)):
         return {"json": value}
     return value
@@ -123,15 +130,12 @@ class Target:
         self.insert({table: [dict(row) for row in given] for table, given in rows.items() if given})
 
     def insert(self, rows):
-        """Every row in one request if it fits, so that rows can point at each other."""
-        texts, parameters, later, known = [], {}, [], set()
+        """Every row in one request, so that rows can point at each other."""
+        texts, parameters = [], {}
 
         def value(field, given):
             name = f"p{len(parameters)}"
             parameters[name] = typed(field.type.name, given)
-            if field.type.name == "row" and isinstance(given, dict):
-                # A bare ID can't say which of several tables it's in.
-                return f"one({given['table']} where id = ${name})"
             return f"${name}"
 
         for table in self.in_order(rows):
@@ -144,18 +148,10 @@ class Target:
                         parts.append(f"id = $p{len(parameters) - 1}")
                     elif given is None:
                         parts.append(f"{name} = null")
-                    elif isinstance(given, dict) and fields[name].type.name == "row" and given["id"].lower() not in known and fields[name].optional:
-                        later.append((table, row["id"], fields[name], given))
-                        parts.append(f"{name} = null")
                     else:
                         parts.append(f"{name} = {value(fields[name], given)}")
                 parts += [f"{name} = null" for name, f in fields.items() if name not in row and f.optional]
                 texts.append(f"insert into {table} set {', '.join(parts)}")
-                known.add(row["id"].lower())
-        for table, id, field, given in later:
-            to = value(field, given)
-            parameters[f"p{len(parameters)}"] = {"id": id}
-            texts.append(f"update {table} set {field.name} = {to} where id = $p{len(parameters) - 1}")
         if texts:
             self.ask_server(";\n".join(texts), parameters)
 
