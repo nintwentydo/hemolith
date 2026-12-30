@@ -13,7 +13,8 @@ bytes mean, and keeps a small **root** that says which records its data file alr
 - If the files are damaged, `open` refuses and says where. The limits below say what it can't notice.
 - After a failed write or flush, the log stops and refuses everything until it's opened again. It never tries the flush again,
   because Linux can say yes the second time without having saved anything.
-- A full disk doesn't stop it. The record is refused with `DiskFull`, and the log carries on.
+- There's one exception. If a file can't grow because the disk or a quota is full, only that record is refused, with `DiskFull`, and the
+  log carries on. A flush that says the disk is full still stops it, because that flush may have lost blocks from before.
 
 ## How to use it, in order
 
@@ -74,6 +75,11 @@ just like a power cut that came before it. `note` costs a write and no flush.
 Each file starts at 16 MB and grows by 16 MB when it's full. It never shrinks. New space is filled with zeros and flushed first,
 because saving into a file that's still growing takes about twice as long. Saves wait while that happens.
 
+**After `DiskFull`, the store should free some space and then switch files.** Trying to grow takes the last free space on the disk for a
+moment, just when the data file needs it to tidy up. So once a file couldn't grow to some size, the log refuses anything that needs that
+size straight away, until a switch or until it's opened again. It won't notice space that something else has freed. Records that fit in
+the file as it is, or that need it to grow by less, still work.
+
 2 MB of each file is kept back. `append` won't use it, and `append_freeing` will. So when the disk is full, there's still room for the
 records that free some space, such as deletes. There's also always one block left for a note after each batch.
 
@@ -133,9 +139,9 @@ python3 hemolith/log/checks/timing.py ./log_check FOLDER...
 | --- | --- |
 | `ordinary` | One caller and a good disk |
 | `power` | Cut the power at every write and flush, with 16 different mixes of the unflushed 512-byte pieces landing each time. Then cut it again while it recovers |
-| `errors` | Fail every write, flush and read in turn, and fill the disk at 200 sizes a seed |
+| `errors` | Fail every write, flush and read in turn, with a broken disk and a full one, and fill the disk or a quota at 200 sizes a seed |
 | `damage` | Spoil every block in 20 ways, swap and shorten the files, and open bytes that no log ever wrote |
-| `threads` | Many callers at once on real threads. When `wait` returns, the flushed bytes alone have to hold the record |
+| `threads` | Many callers at once on real threads. When `wait` returns, the flushed bytes alone have to hold the record, and nobody waits for ever |
 | `model` | Try every order of events in the design, without the code |
 
 What they don't show:

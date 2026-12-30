@@ -12,7 +12,8 @@ pub fn create(folder: str, options: Options, make_safe: Mark -> () from { make_s
     for name in ["log0", "log1"] {
         let fd = std.sys.Fs.open("$folder/$name", .ReadWriteCreateNew)?
         defer std.sys.Fs.close_quiet(move fd)
-        fill(fd, 0, first_blocks(options))?
+        write_zeros(fd, 0, first_blocks(options))?
+        std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
     make_safe(Mark { generation: 1, number: 0 })?
@@ -207,7 +208,7 @@ pub fn Opening.start(move o: Opening, make_safe: Mark -> () from { make_safe } f
         files: move files, options,
         state: std.sync.Mutex.new(State {
             stopped: false, why: .None, generation, base: last, previous_blocks: 0, next_block: 1, safe_blocks: 1, root: generation, said: last, said_root: generation,
-            switching: false, size0, size1, resized: false, pending: std.bytes.Bytes.new(), last, taken: last, safe: last, busy: false, led: false,
+            switching: false, size0, size1, no_room_for: std.u64.MAX, resized: false, pending: std.bytes.Bytes.new(), last, taken: last, safe: last, busy: false, led: false,
             now: new_gate(false), next: new_gate(true),
         }),
     }

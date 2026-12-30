@@ -428,16 +428,24 @@ test "model of the files: notices the planted mistakes" (seed: u64) {
 // ---- The callers who share a flush ----
 
 @derive(Eq, Copy, Show)
-priv enum Slip { Nothing, ToldByTheFlushBefore, NoStopCheck, FailureIgnored, NextNotWoken, NextLeaderLeaves, LedNeverCleared, StopWakesOnlySome, NewestCountsAsSaved, FlushSaysNothing }
+priv enum Slip {
+    Nothing, ToldByTheFlushBefore, NoStopCheck, FailureIgnored, NextNotWoken, NextLeaderLeaves, LedNeverCleared, StopWakesOnlySome, NewestCountsAsSaved, FlushSaysNothing,
+    LeaderSaysNothing, RefusedLeaderSaysNothing,
+}
+
+/// What a caller came to do: save a record and wait for it, only add one, switch files, or write a note.
+@derive(Eq, Hash, Copy, Show)
+priv enum Job { Save, Add, Switch, Note }
 
 /// Where a caller has got to. Each step is one go under the lock, or one thing done without it.
 @derive(Eq, Hash, Copy)
-priv enum Place { Append, Growing, Look, Waiting, Flushing, StopLocks, StopOpensNow, StopOpensNext, Counts, LetsGo, Opens, Told, Refused }
+priv enum Place { Start, Growing, Look, Waiting, Flushing, StopLocks, StopOpensNow, StopOpensNext, Counts, LetsGo, Opens, PassesOn, Finishes, Told, Added, Refused }
 
 @derive(Eq, Hash, Copy)
 priv struct Caller {
+    priv job: Job,
     priv at: Place,
-    /// The record it's saving, and how many more it will.
+    /// The record it's saving, and how many more times it will do its job.
     priv number: u8,
     priv more: u8,
     /// The gates it's waiting at or about to open.
@@ -445,6 +453,7 @@ priv struct Caller {
     priv gate2: u8,
     /// Where it goes once it's through.
     priv then: Place,
+    /// Its last wait was at the front of the line, and it hasn't taken a turn since.
     priv leads: bool,
 }
 
@@ -461,17 +470,24 @@ priv struct Queue {
     priv taken: u8,
     priv safe: u8,
     priv stopped: bool,
+    priv switching: bool,
+    /// How many more records fit in the file, and whether making it bigger has failed since the last switch.
+    priv room: u8,
+    priv full: bool,
     /// The newest record that's really on the disk.
     priv flushed: u8,
+    /// How many more times a flush can fail, and how many more times the disk can be too full to grow.
     priv failures: u8,
-    priv grows: u8,
+    priv refusals: u8,
 }
 
 @derive(Eq, Copy)
-priv enum Move { Goes { who: u8 }, Grows { who: u8 }, Fails { who: u8 }, Leaves { who: u8 }, Rest }
+priv enum Move { Goes { who: u8 }, Fails { who: u8 }, Leaves { who: u8 }, Rest }
 
-@derive(Copy)
-priv struct Sharing { priv slip: Slip, priv callers: u8, priv each: u8, priv failures: u8, priv grows: u8 }
+priv struct Sharing { priv slip: Slip, priv jobs: Vec<Job>, priv each: u8, priv room: u8, priv failures: u8, priv refusals: u8 }
+
+/// How many records fit after a file has grown, or after a switch. More than one, so that one caller's turn can serve another.
+priv const STEP: u8 = 2
 
 @derive(Eq, Copy)
 priv enum Hope { EveryoneHears }
@@ -491,64 +507,119 @@ priv fn unused_gate(q: Queue) -> u8 {
     0
 }
 
-priv fn q_begin(mut q: Queue, slip: Slip) {
-    q.busy = true
-    if slip != .LedNeverCleared { q.led = false }
-    q.now = q.next
-    q.next = 15
+/// Puts a new closed gate at `next`, and gives back the old one.
+priv fn new_next(mut q: Queue) -> u8 {
+    let old = q.next
     let fresh = unused_gate(q)
     q.next = fresh
     q.open = q.open & ~(1u16 << fresh)
+    old
 }
 
-priv fn q_line_up(mut q: Queue, mut c: Caller) {
+priv fn q_begin(mut q: Queue, mut c: Caller, slip: Slip) {
+    q.busy = true
+    if slip != .LedNeverCleared { q.led = false }
+    q.now = new_next(mut q)
+    c.leads = false
+}
+
+/// Waits in line, then goes back to `then` to look again.
+priv fn q_line_up(mut q: Queue, mut c: Caller, then: Place) {
     c.at = .Waiting
-    if q.led { c.gate = q.next } else { q.led = true; c.gate = q.now; c.leads = true }
+    c.then = then
+    c.leads = !q.led
+    if q.led { c.gate = q.next } else { q.led = true; c.gate = q.now }
+}
+
+/// Goes to `then`, and forgets it, so that two situations that are the same look the same.
+priv fn q_go_on(mut c: Caller) { c.at = c.then; c.then = .Start }
+
+/// The way out of `take_turns`. If it was first in line and took no turn, it passes that on.
+priv fn q_leave(mut c: Caller, to: Place, slip: Slip) {
+    let silent = slip == .LeaderSaysNothing || (slip == .RefusedLeaderSaysNothing && to == .Refused)
+    if c.leads && !silent { c.at = .PassesOn; c.then = to } else { c.at = to }
+    c.leads = false
+}
+
+/// The first look at the state, for each job.
+priv fn q_start(mut q: Queue, mut c: Caller, slip: Slip) {
+    if q.stopped { q_leave(mut c, .Refused, slip); return }
+    match c.job {
+        .Save | .Add => {
+            if q.room > 0 {
+                q.room -= 1
+                q.last += 1
+                c.number = q.last
+                q_leave(mut c, if c.job == .Add { .Added } else { .Look }, slip)
+            } else if q.full { q_leave(mut c, .Refused, slip) }
+            else if q.busy { q_line_up(mut q, mut c, .Start) }
+            else { q_begin(mut q, mut c, slip); c.at = .Growing; c.then = .Start }
+        },
+        .Switch => {
+            if q.switching { q_leave(mut c, .Refused, slip) }
+            else if q.busy { q_line_up(mut q, mut c, .Start) }
+            else {
+                q_begin(mut q, mut c, slip)
+                q.taken = q.last
+                q.switching = true
+                q.room = STEP
+                q.full = false
+                c.number = q.last
+                c.at = .Flushing
+                c.then = .Finishes
+            }
+        },
+        // It never waits. Its turn makes nothing safe, so everyone it wakes has to look again.
+        .Note => if q.busy { c.at = .Added } else { q_begin(mut q, mut c, slip); c.at = .LetsGo; c.then = .Added },
+    }
 }
 
 priv fn q_step(mut q: Queue, who: u64, slip: Slip) {
     let c = q.callers[who]
     match c.at {
-        .Append => { q.last += 1; c.number = q.last; c.at = if q.stopped { .Refused } else { .Look } },
-        .Growing => c.at = .LetsGo,
+        .Start => q_start(mut q, mut c, slip),
+        .Growing => { q.room += STEP; c.at = .LetsGo },
         .Look => {
-            if slip == .NoStopCheck && c.number <= q.safe { c.at = .Told }
-            else if q.stopped { c.at = .Refused }
-            else if c.number <= q.safe { c.at = .Told }
-            else if !q.busy { q_begin(mut q, slip); q.taken = q.last; c.at = .Flushing; c.then = .Look }
-            else if c.number <= q.taken { c.at = .Waiting; c.gate = q.now; c.then = .Look }
+            if slip == .NoStopCheck && c.number <= q.safe { q_leave(mut c, .Told, slip) }
+            else if q.stopped { q_leave(mut c, .Refused, slip) }
+            else if c.number <= q.safe { q_leave(mut c, .Told, slip) }
+            else if !q.busy { q_begin(mut q, mut c, slip); q.taken = q.last; c.at = .Flushing; c.then = .Look }
+            else if c.number <= q.taken { c.at = .Waiting; c.gate = q.now; c.then = .Look; c.leads = false }
             else if slip == .ToldByTheFlushBefore { c.at = .Waiting; c.gate = q.now; c.then = .Told }
-            else { c.then = .Look; q_line_up(mut q, mut c) }
+            else { q_line_up(mut q, mut c, .Look) }
         },
-        .Waiting => { c.at = c.then; c.gate = UNSET; c.leads = false },
+        .Waiting => { c.gate = UNSET; q_go_on(mut c) },
         .Flushing => { if slip != .FlushSaysNothing { q.flushed = q.taken }; c.at = .Counts },
         .StopLocks => { if slip != .FailureIgnored { q.stopped = true }; c.gate = q.now; c.gate2 = q.next; c.at = .StopOpensNow },
         .StopOpensNow => { q.open = q.open | (1u16 << c.gate); c.gate = UNSET; c.at = .StopOpensNext },
         .StopOpensNext => { if slip != .StopWakesOnlySome { q.open = q.open | (1u16 << c.gate2) }; c.gate2 = UNSET; c.at = .Counts },
         .Counts => { if !q.stopped || slip == .NoStopCheck { q.safe = if slip == .NewestCountsAsSaved { q.last } else { q.taken } }; c.at = .LetsGo },
         .LetsGo => { q.busy = false; c.gate = q.now; c.at = .Opens },
-        .Opens => { if slip != .NextNotWoken { q.open = q.open | (1u16 << c.gate) }; c.gate = UNSET; c.at = c.then },
-        .Told | .Refused => { c.more -= 1; c.number = 0; c.at = .Append },
+        .Opens => { if slip != .NextNotWoken { q.open = q.open | (1u16 << c.gate) }; c.gate = UNSET; q_go_on(mut c) },
+        .PassesOn => if q.busy { q_go_on(mut c) } else { q.led = false; c.gate = new_next(mut q); c.at = .Opens },
+        // The new root is safe, or the log had stopped.
+        .Finishes => if q.stopped { c.at = .Refused } else { q.switching = false; c.at = .Told },
+        .Told | .Added | .Refused => { c.more -= 1; c.number = 0; c.at = .Start },
     }
     q.callers[who] = c
 }
 
 /// Whether this caller can do anything now.
 priv fn can_go(q: Queue, c: Caller) -> bool {
-    match c.at { .Waiting => q.open & (1u16 << c.gate) != 0, .Told | .Refused => c.more > 0, _ => true }
+    match c.at { .Waiting => q.open & (1u16 << c.gate) != 0, .Told | .Added | .Refused => c.more > 0, _ => true }
 }
 
 priv fn all_done(q: Queue) -> bool {
-    for i in 0u64..q.callers.len() { let c = q.callers[i]; if !(c.at is .Told | .Refused) || c.more > 0 { return false } }
+    for i in 0u64..q.callers.len() { let c = q.callers[i]; if !(c.at is .Told | .Added | .Refused) || c.more > 0 { return false } }
     true
 }
 
 impl verify.Model<Queue, Move> for Sharing {
     fn init(m: Self, mut out: Vec<Queue>) {
-        let one = Caller { at: .Append, number: 0, more: m.each - 1, gate: UNSET, gate2: UNSET, then: .Look, leads: false }
         out.push(Queue {
-            callers: Vec.filled<Caller>(m.callers.to_u64(), one), busy: false, led: false, now: 0, next: 1, open: 1, last: 0, taken: 0, safe: 0,
-            stopped: false, flushed: 0, failures: m.failures, grows: m.grows,
+            callers: [Caller { job: m.jobs[i], at: .Start, number: 0, more: m.each - 1, gate: UNSET, gate2: UNSET, then: .Start, leads: false } for i in 0u64..m.jobs.len()],
+            busy: false, led: false, now: 0, next: 1, open: 1, last: 0, taken: 0, safe: 0,
+            stopped: false, switching: false, room: m.room, full: false, flushed: 0, failures: m.failures, refusals: m.refusals,
         })
     }
 
@@ -557,9 +628,7 @@ impl verify.Model<Queue, Move> for Sharing {
             let c = q.callers[i]
             let who = i.to_u8()
             if can_go(q, c) { out.push(.Goes { who }) }
-            // Appending found the file full, so it has to grow first.
-            if c.at == .Append && q.grows > 0 && !q.stopped { out.push(.Grows { who }) }
-            if c.at == .Flushing && q.failures > 0 { out.push(.Fails { who }) }
+            if (c.at == .Flushing && q.failures > 0) || (c.at == .Growing && q.refusals > 0) { out.push(.Fails { who }) }
             if m.slip == .NextLeaderLeaves && c.at == .Waiting && c.leads { out.push(.Leaves { who }) }
         }
         // So that finishing isn't the same as getting stuck.
@@ -570,13 +639,12 @@ impl verify.Model<Queue, Move> for Sharing {
         let q = s.clone()
         match a {
             .Goes { who } => q_step(mut q, who.to_u64(), m.slip),
-            .Grows { who } => {
+            .Fails { who } => {
                 let c = q.callers[who.to_u64()]
-                c.then = .Append
-                if q.busy { q_line_up(mut q, mut c) } else { q_begin(mut q, m.slip); q.taken = q.safe; q.grows -= 1; c.at = .Growing }
+                // A full disk only refuses the record. A flush that fails stops the log.
+                if c.at == .Growing { q.refusals -= 1; q.full = true; c.at = .LetsGo; c.then = .Refused } else { q.failures -= 1; c.at = .StopLocks }
                 q.callers[who.to_u64()] = c
             },
-            .Fails { who } => { q.failures -= 1; q.callers[who.to_u64()].at = .StopLocks },
             .Leaves { who } => { let c = q.callers[who.to_u64()]; q.callers[who.to_u64()] = Caller { at: .Refused, gate: UNSET, leads: false, ..c } },
             .Rest => {},
         }
@@ -598,41 +666,63 @@ impl verify.Temporal<Queue, Move, Hope, Fair> for Sharing {
     fn law_bit(_m: Self, f: Fair) -> u8 { f.who }
     fn properties(m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Fair>>) {
         props.push(.AlwaysEventually { pred: .EveryoneHears })
-        for who in 0u8..m.callers { fair.push(.Weak { law: Fair { who } }) }
+        for who in 0u8..m.jobs.len().to_u8() { fair.push(.Weak { law: Fair { who } }) }
     }
 }
 
 impl verify.Named<Move> for Sharing {
-    fn action_name(_m: Self, a: Move) -> str {
-        match a { .Goes { who } => "caller $who goes on", .Grows { who } => "caller $who needs a bigger file", .Fails { who } => "caller $who's flush fails", .Leaves { who } => "caller $who is cancelled", .Rest => "rest" }
+    fn action_name(m: Self, a: Move) -> str {
+        match a { .Goes { who } => "$who (${m.jobs[who.to_u64()]}) goes on", .Fails { who } => "$who fails", .Leaves { who } => "$who is cancelled", .Rest => "rest" }
     }
 }
 
-priv fn sharing_holds(callers: u8, each: u8, failures: u8, grows: u8) needs { std.test.Asserts } {
-    let m = Sharing { slip: .Nothing, callers, each, failures, grows }
-    let spec = verify.spec<Sharing, Queue, Move>(m)
+priv fn sharing_holds(m: Sharing) needs { std.test.Asserts } {
+    let spec = verify.spec<Sharing, Queue, Move>(m.clone())
     let found = spec.try_explore(.{ name: "callers", deadlock: true })
-    let _ = dbg("$callers callers, $each each, $failures failures, $grows grows: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Move, Sharing>(m, found.verdict)}")
+    let _ = dbg("${m.jobs}, ${m.each} each, room for ${m.room}, ${m.failures} failed flushes, ${m.refusals} full disks: ${found.space.states_len()} situations, ${found.space.generated_edges()} steps, ${told<Move, Sharing>(m, found.verdict)}")
     found.verdict.assert_proved()
     spec.try_liveness(found.space, .{ name: "callers" }).assert_proved()
 }
 
-test "model of the callers: three callers, two saves each, one failed flush" { sharing_holds(3, 2, 1, 0) }
+test "model of the callers: three save twice each, and a flush fails" {
+    sharing_holds(Sharing { slip: .Nothing, jobs: [.Save, .Save, .Save], each: 2, room: 9, failures: 1, refusals: 0 })
+}
 
-test "model of the callers: four callers, one failed flush" { sharing_holds(4, 1, 1, 0) }
+test "model of the callers: four save, and a flush fails" { sharing_holds(Sharing { slip: .Nothing, jobs: [.Save, .Save, .Save, .Save], each: 1, room: 9, failures: 1, refusals: 0 }) }
 
-test "model of the callers: three callers, one failed flush, and the file growing" { sharing_holds(3, 1, 1, 1) }
+test "model of the callers: two only add, two save, and the file has to grow" {
+    sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Add, .Save, .Save], each: 1, room: 0, failures: 1, refusals: 1 })
+}
+
+test "model of the callers: one adds twice, one saves twice, and one switches twice" {
+    sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Save, .Switch], each: 2, room: 1, failures: 1, refusals: 1 })
+}
+
+test "model of the callers: two switch at once, one adds and one saves" {
+    sharing_holds(Sharing { slip: .Nothing, jobs: [.Add, .Save, .Switch, .Switch], each: 1, room: 0, failures: 1, refusals: 0 })
+}
+
+test "model of the callers: one writes notes while others add, save and switch" {
+    sharing_holds(Sharing { slip: .Nothing, jobs: [.Note, .Add, .Save, .Switch], each: 1, room: 0, failures: 0, refusals: 1 })
+}
 
 test "model of the callers: notices the planted mistakes" {
-    let all: [(Slip, str); 9] = [
-        (.ToldByTheFlushBefore, "told"), (.NoStopCheck, "told"), (.FailureIgnored, "told"), (.NewestCountsAsSaved, "told"), (.FlushSaysNothing, "told"),
-        (.NextNotWoken, "state"), (.NextLeaderLeaves, "state"), (.LedNeverCleared, "state"), (.StopWakesOnlySome, "state"),
+    let saves = Sharing { slip: .Nothing, jobs: [.Save, .Save, .Save], each: 1, room: 9, failures: 1, refusals: 0 }
+    let all: Vec<(Sharing, str)> = [
+        (Sharing { slip: .ToldByTheFlushBefore, ..saves.clone() }, "told"), (Sharing { slip: .NoStopCheck, ..saves.clone() }, "told"),
+        (Sharing { slip: .FailureIgnored, ..saves.clone() }, "told"), (Sharing { slip: .NewestCountsAsSaved, ..saves.clone() }, "told"),
+        (Sharing { slip: .FlushSaysNothing, ..saves.clone() }, "told"),
+        (Sharing { slip: .NextNotWoken, ..saves.clone() }, "state"), (Sharing { slip: .NextLeaderLeaves, ..saves.clone() }, "state"),
+        (Sharing { slip: .LedNeverCleared, ..saves.clone() }, "state"), (Sharing { slip: .StopWakesOnlySome, ..saves.clone() }, "state"),
+        // These only matter when somebody turns out not to need a turn, because there's room now or because the disk was full. A switch
+        // that's refused can't leave anyone behind, because whoever switched first took a turn, and that woke them.
+        (Sharing { slip: .LeaderSaysNothing, jobs: [.Add, .Add, .Save], each: 1, room: 0, failures: 0, refusals: 0 }, "state"),
+        (Sharing { slip: .RefusedLeaderSaysNothing, jobs: [.Add, .Add, .Save], each: 1, room: 1, failures: 0, refusals: 1 }, "state"),
     ]
-    for i in 0u64..9 {
-        let (slip, breaks) = all[i]
-        let m = Sharing { slip, callers: 3, each: 1, failures: 1, grows: 0 }
-        let found = verify.spec<Sharing, Queue, Move>(m).try_explore(.{ name: "callers", deadlock: true })
-        let _ = dbg("$slip: ${told<Move, Sharing>(m, found.verdict)}")
-        verify.breaks("$slip", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()
+    for i in 0u64..all.len() {
+        let m = all[i].0.clone()
+        let found = verify.spec<Sharing, Queue, Move>(m.clone()).try_explore(.{ name: "callers", deadlock: true })
+        let _ = dbg("${m.slip}: ${told<Move, Sharing>(m, found.verdict)}")
+        verify.breaks("${m.slip}", found.verdict, .{ op: .Some(all[i].1.clone()) }).assert_caught()
     }
 }
