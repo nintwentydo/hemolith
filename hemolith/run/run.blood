@@ -1,0 +1,37 @@
+/// Running a request that's been checked.
+namespace hemolith.run
+
+/// What a request that ran to the end did.
+pub struct Done {
+    /// The answer to the last statement, if that was a `select`.
+    pub answer: Option<Answer>,
+    /// How many rows the statements added or matched. It leaves out rows that a delete rule took.
+    pub changed: u64,
+}
+
+/// Runs a request made only of reads. Only call it when `ready.changes()` is false.
+pub fn read(ready: Ready, limits: Limits) -> Answer needs { Rows, std.sys.Clock } fails { Error } {
+    let _ = ready
+    let _ = limits
+    fail refusal(.Unsupported, .None, "Reads aren't built yet.")
+}
+
+/// Runs a request that changes something: all of it, or none.
+pub fn change(ready: Ready, limits: Limits) -> Done needs { Rows, Changes, std.sys.Clock } fails { Error } {
+    let _ = ready
+    let _ = limits
+    fail refusal(.Unsupported, .None, "Changes aren't built yet.")
+}
+
+/// [[change]] for a write that has an ID, so that sending it again gives the first reply and doesn't
+/// repeat the write. `encode` turns the result into the reply's bytes, refusals included, and they're
+/// saved with the change.
+///
+/// It gives back the bytes to send. It only fails when there's nothing safe to say about the write, such
+/// as when the storage couldn't save it.
+pub fn change_once(ready: Ready, limits: Limits, key: WriteKey, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Rows, Changes, std.sys.Clock } fails { Error } {
+    let _ = ready
+    let _ = limits
+    let _ = key
+    encode(.Err(refusal(.Unsupported, .None, "Changes aren't built yet.")))
+}

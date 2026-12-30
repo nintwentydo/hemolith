@@ -82,6 +82,11 @@ pub service Rows {
 /// 2. If it's new, do the work, make the reply, and pass both to `finish`.
 /// 3. If anything was refused, `finish` included, then `undo`, make the reply for the refusal, and pass
 ///    that to `keep_refusal`.
+///
+/// **Waiting before an answer.** `begin` can start from changes that aren't safely saved yet. `finish`
+/// and `keep_refusal` wait for those as well as their own. Any other way to end has to call
+/// [[Changes.settle]] before it tells anyone anything: a repeat that gets its first reply, a refusal
+/// with no key, and a request that changed nothing.
 pub service Changes {
     /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works. Requests that change
     /// things run one at a time, so this may wait for another one to end.
@@ -131,6 +136,11 @@ pub service Changes {
 
     /// Forgets everything since [[Changes.begin]]. It's fine to call it twice.
     fn undo()
+
+    /// Waits until everything this request read is safely saved. Call it after [[Changes.undo]], when
+    /// neither `finish` nor `keep_refusal` ended the request. If it fails, what the request read may be
+    /// lost, so the caller has to give this error and not the answer or refusal it had ready.
+    fn settle() fails { ChangeError }
 }
 
 /// The ID that an app gave a write, and a fingerprint of what the write says. The fingerprint is how a

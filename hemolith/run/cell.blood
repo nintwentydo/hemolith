@@ -1,0 +1,37 @@
+// Values while a request runs.
+//
+// A `Cell` is small and can be copied. Long things aren't in it. It only says where their bytes are:
+// in a row that's been read, among the request's constants, or in a list of kept values. So comparing,
+// adding up and grouping don't copy any text.
+namespace hemolith.run
+
+@derive(Copy)
+priv enum Cell {
+    Missing,
+    Bool(bool),
+    Int(i64),
+    Decimal(decimal.Decimal),
+    Float(f64),
+    Date(i32),
+    Time(i64),
+    Timestamp(i64),
+    Enum(hemolith.value.EnumChoice),
+    Text(Stretch),
+    Bytes(Stretch),
+    Json(Stretch),
+    /// A row, or its ID.
+    Ref(hemolith.value.RowRef),
+    List(ListPlace),
+}
+
+/// Some bytes in one of a request's buffers.
+@derive(Copy, Eq, Show)
+priv struct Stretch { priv buffer: u32, priv start: u32, priv end: u32 }
+
+/// Cells kept for later, with copies of their bytes. Its cells only make sense with it.
+priv struct Held { priv items: Vec<Cell>, priv bytes: Vec<u8> }
+
+/// The buffer number of a cell whose bytes are in the [[Held]] it's kept with.
+priv const HERE: u32 = 0xffff_ffff
+
+priv fn lend(h: Held, at: Stretch) -> [u8] from { h } { h.bytes[at.start.to_u64()..at.end.to_u64()] }

@@ -1,0 +1,36 @@
+/// A request that's been checked: every name found, every type settled, and the steps chosen.
+namespace hemolith.run
+
+/// Something a request does to a table, for checking permissions.
+@derive(Copy, Eq, Show)
+pub struct Need { pub action: Action, pub table: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Action { Read, Add, Change, Delete, Structure }
+
+pub struct Ready {
+    priv changes: bool,
+    priv needs: Vec<Need>,
+    priv schema: hemolith.schema.Schema,
+}
+
+/// Checks a request before anything runs. `text` is what was parsed, `now` is the moment the request
+/// started, in microseconds since 1970, and is what `now()` gives.
+pub fn check(request: hemolith.query.Request, text: [u8], schema: hemolith.schema.Schema, params: Params, now: i64) -> Ready fails { Error } {
+    let _ = request
+    let _ = text
+    let _ = params
+    let _ = now
+    if schema.tables().len() > 1_000_000 { fail refusal(.Unsupported, .None, "Checking isn't built yet.") }
+    Ready { changes: false, needs: [], schema: schema.clone() }
+}
+
+/// Whether it needs [[Changes]]. If not, use [[read]].
+pub fn Ready.changes(r: Ready) -> bool { r.changes }
+
+/// Every table the request touches and what it does there, each once. That includes tables that a path
+/// goes through and tables that a delete could reach.
+pub fn Ready.needs(r: Ready) -> [Need] from { r } { r.needs }
+
+/// The schema once the request has run. It's only different if the request changed the structure.
+pub fn Ready.schema(r: Ready) -> view hemolith.schema.Schema from { r } { r.schema }

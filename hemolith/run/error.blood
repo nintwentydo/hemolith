@@ -1,0 +1,112 @@
+/// Why a request was refused.
+namespace hemolith.run
+
+/// Nothing was changed, and there's no part of an answer. The code never changes, and the message can.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    /// Where in the request it is, if it's somewhere.
+    pub at: Option<hemolith.query.Span>,
+    /// What's wrong and how to put it right, in words a person can use.
+    pub message: str,
+    /// For `DeleteBlocked`: what still points at a row that would go.
+    pub blockers: Vec<InTheWay>,
+}
+
+/// Rows that stop a delete, through one reference field.
+@derive(Eq, Show)
+pub struct InTheWay {
+    pub table: str,
+    pub field: str,
+    /// How many there are.
+    pub count: u64,
+    /// The first few, up to [[MOST_BLOCKERS_SHOWN]]. Only show them to someone who can read the table.
+    pub first: Vec<std.Uuid>,
+}
+
+@derive(Eq, Show)
+pub enum Error.Kind {
+    // Names.
+    UnknownTable, UnknownField, UnknownParam, UnknownConstraint, UnknownIndex, DuplicateName, ReservedName,
+    // What goes with what.
+    TypeMismatch, BadValue, ManyRows, WholeRow, SameBothSides, Unsupported,
+    // Totals, groups and order.
+    MisplacedTotal, NotFixed, HavingNeedsGroup, Repeats, CountRow, DistinctOrder, BadSort, BadCount,
+    // Links and structure.
+    BadEnds, BadCost, BadRule, BadChange, LosesData,
+    // Only once it runs.
+    NeedsValue, IdTaken, IdFixed, NotOne, CheckFailed, UniqueClash, MissingRow, DeleteBlocked, KeyTooLong,
+    NumberOverflow, Inexact, DivideByZero, NotEmpty, DoesNotFit,
+    // Limits.
+    WorkLimit, MemoryLimit, RowLimit, TimeLimit, ReplyTooLong, SchemaChanged,
+    /// Another write used this write's ID.
+    WriteIdReused,
+    /// A saved row makes no sense. It's never treated as a missing value.
+    Damaged,
+    /// The storage couldn't do it. This is its own code.
+    Storage(str),
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e.kind {
+        .UnknownTable => "unknown_table",
+        .UnknownField => "unknown_field",
+        .UnknownParam => "unknown_param",
+        .UnknownConstraint => "unknown_constraint",
+        .UnknownIndex => "unknown_index",
+        .DuplicateName => "duplicate_name",
+        .ReservedName => "reserved_name",
+        .TypeMismatch => "type_mismatch",
+        .BadValue => "bad_value",
+        .ManyRows => "many_rows",
+        .WholeRow => "whole_row",
+        .SameBothSides => "same_both_sides",
+        .Unsupported => "unsupported",
+        .MisplacedTotal => "misplaced_total",
+        .NotFixed => "not_fixed",
+        .HavingNeedsGroup => "having_needs_group",
+        .Repeats => "repeats",
+        .CountRow => "count_row",
+        .DistinctOrder => "distinct_order",
+        .BadSort => "bad_sort",
+        .BadCount => "bad_count",
+        .BadEnds => "bad_ends",
+        .BadCost => "bad_cost",
+        .BadRule => "bad_rule",
+        .BadChange => "bad_change",
+        .LosesData => "loses_data",
+        .NeedsValue => "needs_value",
+        .IdTaken => "id_taken",
+        .IdFixed => "id_fixed",
+        .NotOne => "not_one",
+        .CheckFailed => "check_failed",
+        .UniqueClash => "unique_clash",
+        .MissingRow => "missing_row",
+        .DeleteBlocked => "delete_blocked",
+        .KeyTooLong => "key_too_long",
+        .NumberOverflow => "number_overflow",
+        .Inexact => "inexact",
+        .DivideByZero => "divide_by_zero",
+        .NotEmpty => "not_empty",
+        .DoesNotFit => "does_not_fit",
+        .WorkLimit => "work_limit",
+        .MemoryLimit => "memory_limit",
+        .RowLimit => "row_limit",
+        .TimeLimit => "time_limit",
+        .ReplyTooLong => "reply_too_long",
+        .SchemaChanged => "schema_changed",
+        .WriteIdReused => "write_id_reused",
+        .Damaged => "damaged",
+        .Storage(code) => code.clone(),
+    }
+}
+
+@cold
+priv fn refusal(kind: Error.Kind, at: Option<hemolith.query.Span>, move message: str) -> Error {
+    Error { kind: kind.clone(), at, message, blockers: [] }
+}
+
+/// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly
+/// every function in it can fail without carrying a big error around.
+@derive(Copy, Eq, Show)
+priv enum Stop { Refused }

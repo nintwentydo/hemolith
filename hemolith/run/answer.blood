@@ -1,0 +1,196 @@
+/// What goes in with a request, and what comes out.
+namespace hemolith.run
+
+/// A value sent beside the text of a request, for a `$name` in it.
+///
+/// Text can stand for anything that travels as text: a date, an enum's choice, a row's ID, or an exact
+/// number. What it meets in the request decides.
+@derive(Eq, Show)
+pub enum Param {
+    Missing,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(str),
+    /// An object or an array, as JSON text.
+    Json(str),
+    /// Something that can't be kept exactly, such as a whole number too big for an int. It's only
+    /// refused if the request uses it. The text finishes "The value of $name ...".
+    Unusable(str),
+}
+
+/// Values by name. A name that comes twice keeps its last value.
+pub struct Params { priv names: Vec<str>, priv values: Vec<Param> }
+
+pub fn Params.new() -> Params { Params { names: [], values: [] } }
+
+pub fn Params.set(mut p: Params, move name: str, move value: Param) {
+    for i in 0..p.names.len() {
+        if p.names[i] == name {
+            p.values[i] = value
+            return
+        }
+    }
+    p.names.push(name)
+    p.values.push(value)
+}
+
+priv fn Params.get(p: Params, name: str) -> Option<view Param> from { p } {
+    for i in 0..p.names.len() { if p.names[i] == name { return p.values.get_view(i) } }
+    .None
+}
+
+/// The type of an expression or a column.
+@derive(Eq, Show)
+pub enum Type {
+    /// Only ever missing, such as a bare `null`.
+    Null,
+    Text,
+    Bool,
+    Bytes,
+    Json,
+    /// The number of the enum type in the schema.
+    Enum(u32),
+    Int,
+    /// How many decimal places. `.None` means as few as it takes, which is what a division gives.
+    Decimal(Option<u8>),
+    Float,
+    Date,
+    Time,
+    Timestamp,
+    /// A row's ID. The tables it could be from.
+    Id(Vec<u32>),
+    /// One whole row. It can be compared, grouped and followed, but never shown. The tables it could
+    /// be from.
+    Row(Vec<u32>),
+    /// What each item of a list holds. One type means plain values, and several mean tuples.
+    List(Vec<Type>),
+}
+
+/// The name of a type in an answer, such as `decimal(2)` or `list(int, text)`.
+pub fn Type.name(t: Type) -> str {
+    match t {
+        .Null => "null",
+        .Text => "text",
+        .Bool => "boolean",
+        .Bytes => "bytes",
+        .Json => "json",
+        .Enum(_) => "enum",
+        .Int => "int",
+        .Decimal(.Some(places)) => "decimal($places)",
+        .Decimal(.None) => "decimal",
+        .Float => "float",
+        .Date => "date",
+        .Time => "time",
+        .Timestamp => "timestamp",
+        .Id(_) => "id",
+        .Row(_) => "row",
+        .List(items) => {
+            let names: Vec<str> = [item.name() for item in items]
+            "list(${std.text.join(names, ", ")})"
+        },
+    }
+}
+
+/// How much one request may use. Going over any of them fails the whole request, so an answer is never
+/// cut short without saying so.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// One unit for each row, link or index entry read, and for each step of a walk or a sort.
+    pub work: u64,
+    /// Bytes held at once.
+    pub memory: u64,
+    /// Rows in the answer.
+    pub rows: u64,
+    /// When to give up, on the clock of `std.sys.Clock.now()`. `.None` means never.
+    pub until: Option<i64>,
+}
+
+/// The rows a request asked for. Everything is in three flat lists, so a row costs no allocation of its
+/// own.
+pub struct Answer {
+    pub columns: Vec<Column>,
+    /// The columns of the first row, then of the second, and so on.
+    priv cells: Vec<Cell>,
+    priv held: Held,
+    /// The choices of each enum type in the answer.
+    priv enums: Vec<hemolith.schema.EnumType>,
+    /// Every answer has at least one column, so this is `cells.len() / columns.len()`.
+    priv rows: u64,
+}
+
+@derive(Eq, Show)
+pub struct Column { pub heading: str, pub kind: Type }
+
+/// One value of an answer, lent by it.
+@derive(Copy)
+pub enum Shown {
+    Missing,
+    /// Valid UTF-8.
+    Text([u8]),
+    Bool(bool),
+    Bytes([u8]),
+    /// Valid JSON, exactly as it was saved.
+    Json([u8]),
+    /// An enum's choice, as text.
+    Choice([u8]),
+    Int(i64),
+    /// It already has the places its column's type says.
+    Decimal(decimal.Decimal),
+    Float(f64),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Microseconds since midnight.
+    Time(i64),
+    /// Microseconds since 1970-01-01T00:00:00Z.
+    Timestamp(i64),
+    Id(std.Uuid),
+    /// Read its items with [[Answer.item]].
+    List(ListPlace),
+}
+
+/// Where a list's items are. `width` is how many values each item has.
+@derive(Copy, Eq, Show)
+pub struct ListPlace { priv first: u64, pub count: u64, pub width: u64 }
+
+pub fn Answer.row_count(a: Answer) -> u64 { a.rows }
+
+/// The value in a row and column. Both have to be there.
+pub fn Answer.cell(a: Answer, row: u64, column: u64) -> Shown from { a } {
+    a.show(a.cells[row * a.columns.len() + column])
+}
+
+/// Value `part` of item `at` of a list. Both have to be there.
+pub fn Answer.item(a: Answer, list: ListPlace, at: u64, part: u64) -> Shown from { a } {
+    a.show(a.held.items[list.first + at * list.width + part])
+}
+
+priv fn Answer.show(a: Answer, cell: Cell) -> Shown from { a } {
+    match cell {
+        .Missing => .Missing,
+        .Bool(x) => .Bool(x),
+        .Int(x) => .Int(x),
+        .Decimal(x) => .Decimal(x),
+        .Float(x) => .Float(x),
+        .Date(x) => .Date(x),
+        .Time(x) => .Time(x),
+        .Timestamp(x) => .Timestamp(x),
+        .Text(at) => .Text(lend(a.held, at)),
+        .Bytes(at) => .Bytes(lend(a.held, at)),
+        .Json(at) => .Json(lend(a.held, at)),
+        .Enum(choice) => .Choice(a.choice_text(choice)),
+        .Ref(to) => .Id(to.id),
+        .List(place) => .List(place),
+    }
+}
+
+/// Empty if there's no such choice, which the runner has already refused.
+priv fn Answer.choice_text(a: Answer, choice: hemolith.value.EnumChoice) -> [u8] from { a } {
+    for i in 0..a.enums.len() {
+        if a.enums[i].number != choice.enum_type { continue }
+        for j in 0..a.enums[i].choices.len() {
+            if a.enums[i].choices[j].number == choice.choice { return a.enums[i].choices[j].text }
+        }
+    }
+    a.held.bytes[0..0]
+}

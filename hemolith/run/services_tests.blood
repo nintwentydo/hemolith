@@ -42,6 +42,7 @@ priv layer ToyTables: Rows, Changes {
     fn finish(_reply: Option<SavedReply>) fails { ChangeError } { }
     fn keep_refusal(_reply: SavedReply) fails { ChangeError } { }
     fn undo() { std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t => t.rows.clear() } }
+    fn settle() fails { ChangeError } { }
 }
 
 priv fn count_rows(room: u64) -> (u64, u64) needs { Rows } fails { ReadError } {
