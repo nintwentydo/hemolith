@@ -12,7 +12,13 @@ priv const PER_PIECE: u64 = PAGE - LONG_START
 /// Loads a long value into `out`, which is left empty if this fails.
 priv fn load_long<S: PageReader + std.Copy>(src: Source<S>, v: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     out.clear()
-    errdefer out.clear()
+    load_onto(src, v, mut out)?
+}
+
+/// Adds a long value to the end of `out`, which stays as it was if this fails.
+priv fn load_onto<S: PageReader + std.Copy>(src: Source<S>, v: LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let had = out.len()
+    errdefer out.truncate(had)
     if v.len <= PER_PIECE { load_piece(src, v.at, v.len, v.born, mut out)?; return }
     let pieces: Vec<u8> = []
     list_pieces(src, v, mut pieces)?
