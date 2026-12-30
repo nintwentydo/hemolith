@@ -188,6 +188,7 @@ pub fn Write.finish(move w: Write, s: Session, time: i64, record: [u8], room: Ro
     if time == NO_TIME { s.store.turn.release(1); fail Error.NotATime }
     let done = try hand_in(s, move inner, base, time, record, room)
     s.wait_for(done?)?
+    if s.log is .Some(log) && s.store.has_grown(log.used()) { s.save_sizes()? }
     // The write is safe, whatever happens now. If a tidy-up goes wrong, the next caller hears about it.
     s.tidy_if_due() ?? {}
 }
@@ -218,7 +219,7 @@ pub fn Write.give_up<T>(move w: Write, s: Session, move answer: T) -> Unsure<T> 
         // A write that has loaded a tree holds page numbers.
         let going: Option<hemolith.pages.Parked> = .Some(move inner)
         s.store.with_desk { mut d =>
-            if std.mem.take(mut going) is .Some(p) { let w = p.pick_up(hemolith.pages.Uncached { file: s.store.data }); w.abandon(mut d.space) }
+            if std.mem.take(mut going) is .Some(p) { p.pick_up(hemolith.pages.Uncached { file: s.store.data }).abandon(mut d.space) }
         }
         s.store.turn.release(1)
     }

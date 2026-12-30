@@ -285,7 +285,7 @@ priv fn Replay.structure(mut a: Replay, mut w: hemolith.store.Write, s: hemolith
     let schema = read_schema(bytes) catch { e => fail read_error(e) }
     let steps = next_steps(b, mut at)?
     let next = Plan.of(number, schema)
-    move_trees(mut w, s, a.plan, next, steps, mut a.kit) catch { e => fail change_error(e) }
+    move_trees(mut w, s, a.plan, next, steps) catch { e => fail change_error(e) }
     save_schema(mut w, s, number, bytes) catch { e => fail store_error(e) }
     a.plan = next
 }

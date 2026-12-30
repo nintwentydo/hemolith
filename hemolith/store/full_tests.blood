@@ -51,13 +51,29 @@ priv fn fill_and_empty(room: u64) -> u64 needs { std.sys.Fs } fails { Off } {
     // It says no again, and not something else. Then everything is still there, and a small change still can't go in.
     let r = try save(s, 1, "another", long_value(899))
     if r is .Err(e) && e != Error.DiskFull { fail Off.Store { error: e, what: "save after full" } }
+    // Something small may still fit, so this takes every last bit of room that a write can have.
+    let bits: u64 = 0
+    while true {
+        let r = try save(s, 1, "bit$bits", "y")
+        if r is .Err(e) { if e == Error.DiskFull { break }; fail Off.Store { error: e, what: "bit $bits" } }
+        bits += 1
+        if bits > 5000 { fail Off.NeverFull }
+    }
     for i in 0u64..count { if !(has(s, i)?) { fail Off.Missing { key: i } } }
+    // One write that deletes from all over the tree needs more room than any of those bits did.
+    let some = ["k${i * count / 7}" for i in 0u64..7]
+    right(try save(s, MANY + 1, std.text.join(some, ","), ""), "delete several of $count")?
     for i in 0u64..count { right(try save(s, 1, "k$i", ""), "delete $i of $count")?; if i % 16 == 0 && has(s, i)? { fail Off.StillThere { key: i } } }
     right(try save(s, 1, "another", ""), "the last delete")?
+    for i in 0u64..bits { right(try save(s, 1, "bit$i", ""), "delete bit $i of $bits")? }
+    // The data file has plenty of room now, but the log can't grow, so a big record finds that out late.
+    let r = try save(s, 1, "big", "big".repeat(30_000))
+    if r is .Err(e) && e != Error.DiskFull { fail Off.Store { error: e, what: "save something big" } }
+    if r.is_ok() { right(try save(s, 1, "big", ""), "delete something big")? }
+    if (try is_healthy(s)).is_err() { fail Off.Sick }
     // All of that can be used again.
     for i in 0u64..count / 2 { right(try save(s, 1, "again$i", long_value(i)), "save again $i of $count")? }
-    let problems = right(try s.check(), "check")?
-    if problems.len() > 0 { fail Off.Sick }
+    if (try is_healthy(s)).is_err() { fail Off.Sick }
     for i in 0u64..count / 2 { right(try save(s, 1, "again$i", ""), "delete again $i")? }
     count
 }

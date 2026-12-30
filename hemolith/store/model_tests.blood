@@ -497,7 +497,7 @@ test "model: notices the planted mistakes" (seed: u64) {
     for i in [seed * 2 % 16, (seed * 2 + 1) % 16] {
         let (flaw, breaks) = all[i]
         if flaw == .Nothing { continue }
-        let m = Design { flaw, writes: 3, tidies: 2, troubles: if flaw == .TrustsAnyRoot || flaw == .NeverGivesUp { 4 } else { 1 }, reads: 1 }
+        let m = Design { flaw, writes: 3, tidies: 2, troubles: match flaw { .TrustsAnyRoot | .NeverGivesUp => 4, .FlushRetried => 2, _ => 1 }, reads: 1 }
         let found = verify.spec<Design, MStore, Act>(m).try_explore(.{ name: "store" })
         let _ = dbg("$flaw: ${told<Act, Design>(m, found.verdict)}")
         verify.breaks("$flaw", found.verdict, .{ op: .Some(breaks.clone()) }).assert_caught()
