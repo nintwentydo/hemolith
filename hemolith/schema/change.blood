@@ -1,0 +1,167 @@
+namespace hemolith.schema
+
+/// One change to a schema. Make a list of them with [[apply]].
+///
+/// Everything is given by name. A reference can name a table that a later change in the same list
+/// creates, so two new tables can point at each other. Anything else has to exist by then.
+pub enum Change {
+    CreateTable(NewTable),
+    RenameTable { table: str, to: str },
+    DropTable(str),
+    AddField { table: str, field: NewField },
+    RenameField { table: str, field: str, to: str },
+    DropField { table: str, field: str },
+    SetType { table: str, field: str, kind: NewType },
+    SetOptional { table: str, field: str, optional: bool },
+    /// `.None` takes the default away.
+    SetDefault { table: str, field: str, default: Option<NewDefault> },
+    SetOnDelete { table: str, field: str, rule: OnDelete },
+    /// `.None` takes the inverse name away.
+    SetInverse { table: str, field: str, inverse: Option<str> },
+    AddUnique { table: str, unique: NewUnique },
+    AddCheck { table: str, check: Check },
+    DropRule { table: str, rule: RuleName },
+    /// `.None` makes it an ordinary table again.
+    SetEnds { table: str, ends: Option<NewEnds> },
+    /// `.None` means messages show a row's ID.
+    SetNamedBy { table: str, field: Option<str> },
+    CreateIndex { table: str, index: NewIndex },
+    DropIndex(IndexName),
+    CreateType { name: str, choices: Vec<str> },
+    RenameType { name: str, to: str },
+    DropType(str),
+    /// New choices go last, and sort last.
+    AddChoice { of: EnumName, choice: str },
+    RenameChoice { of: EnumName, choice: str, to: str },
+    DropChoice { of: EnumName, choice: str },
+}
+
+pub struct NewTable {
+    pub name: str,
+    pub fields: Vec<NewField>,
+    pub uniques: Vec<NewUnique> = [],
+    pub checks: Vec<Check> = [],
+    pub ends: Option<NewEnds> = .None,
+    pub named_by: Option<str> = .None,
+}
+
+pub struct NewField {
+    pub name: str,
+    pub kind: NewType,
+    pub optional: bool = false,
+    pub default: Option<NewDefault> = .None,
+    pub on_delete: OnDelete = .Restrict,
+    pub inverse: Option<str> = .None,
+}
+
+/// A field's type, by name.
+pub enum NewType {
+    Text,
+    Bool,
+    Bytes,
+    Json,
+    /// `enum ('open', 'paid')`, for this field alone.
+    Choices(Vec<str>),
+    /// The name of an enum type that already exists.
+    Enum(str),
+    Int,
+    Decimal(u8),
+    Float,
+    Date,
+    Time,
+    Timestamp,
+    /// The names of the tables it can point to.
+    Reference(Vec<str>),
+}
+
+pub enum NewDefault {
+    /// `now()`.
+    Now,
+    /// A constant. It has to fit the field exactly, with two exceptions for how people write
+    /// constants: a choice is given as text, and a decimal such as `0.1` becomes the nearest float.
+    Value(hemolith.value.Value),
+}
+
+pub struct NewUnique { pub name: Option<str> = .None, pub fields: Vec<str> }
+
+pub struct NewIndex { pub name: Option<str> = .None, pub fields: Vec<NewIndexField> }
+
+pub struct NewIndexField { pub name: str, pub descending: bool = false }
+
+pub enum NewEnds {
+    From { start: str, end: str },
+    Between { a: str, b: str },
+}
+
+/// Which rule. No table has the same rule twice, so a rule without a name is known by what it says.
+pub enum RuleName {
+    Named(str),
+    Unique(Vec<str>),
+    Check(str),
+}
+
+/// Which index. A table never has the same index twice either.
+pub enum IndexName {
+    Named(str),
+    On { table: str, fields: Vec<NewIndexField> },
+}
+
+/// Which enum type: one with a name, or the one written on a field.
+pub enum EnumName {
+    Named(str),
+    On { table: str, field: str },
+}
+
+/// A new schema, and what has to happen to the rows already saved before it can be used.
+pub struct Applied {
+    pub schema: Schema,
+    /// In the order of the changes, and only what the finished schema needs. If a later change undid
+    /// an earlier one, neither is here. If one step refuses, nothing in the list can happen.
+    ///
+    /// They're all about the finished schema, so they don't have to be done in this order. Rewrite a
+    /// row first, then check it and put it in the new indexes.
+    pub steps: Vec<Step>,
+}
+
+@derive(Eq, Show)
+pub struct Step {
+    /// Which change it's for, counting from 0. It's there so that a refusal can say which one.
+    pub change: u64,
+    /// The number of the table whose rows it's about.
+    pub table: u32,
+    pub work: Work,
+}
+
+/// What a change needs doing to the rows already saved.
+///
+/// A change to a table that the same list creates never needs anything, because it has no rows.
+/// Rows are read with the old schema and written with the new one.
+@derive(Eq, Show)
+pub enum Work {
+    /// It's instant, but what was in the table, or in one field of it, is gone. Ask first.
+    LosesData,
+    /// Read every row to build a new index. This can only fail if a value is too long for a key.
+    /// Every index that the old schema didn't have gets one of these or a `BuildUnique`, even one
+    /// that only has a new number because a field moved.
+    BuildIndex { index: u32 },
+    /// Read every row and refuse if one doesn't fit. That covers a new check, a check on a field
+    /// whose type changed, a field that's now required, a choice that's gone and a table a reference
+    /// can't point to any more. A row that's older than a field counts as having what the field's
+    /// `before` says.
+    CheckRows,
+    /// Both: read every row, build the index for a unique rule and refuse if two rows clash.
+    BuildUnique { index: u32 },
+    /// It only works if the table has no rows, because they'd have nothing in a required field.
+    NeedsNoRows,
+    /// Turn what's in slot `from` into the new type and write it in slot `to`, in every row. Refuse
+    /// if a value doesn't fit.
+    ///
+    /// For an enum, `choices` says which choice becomes which. If a row has one that isn't there,
+    /// refuse. Never match choices by their text, because the same list can rename them. For any
+    /// other type it's empty, and `value.fit` does the work.
+    Rewrite { from: u16, to: u16, choices: Vec<ChoiceMove> },
+}
+
+/// A choice in the old type, and the one that takes its place in the new type, by number.
+@derive(Copy, Eq, Show)
+pub struct ChoiceMove { pub from: u16, pub to: u16 }

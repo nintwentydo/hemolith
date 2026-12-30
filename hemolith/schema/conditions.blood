@@ -1,0 +1,101 @@
+// What we can tell about a check from its text.
+//
+// This package can't read an expression. The query package can, and it depends on this one. So a
+// check is only text here, and there are exactly three things we find out about it:
+//
+// - Whether it's safe to print between brackets. If quotes and brackets close, and there's no
+//   comment, semicolon or parameter, it can't spill into the rest of the command.
+// - Which words are in it, outside quotes. A field is always written as a bare word that matches
+//   exactly, so a check that uses a field always has its name as a word. We never miss a use.
+// - Which texts are quoted in it. A choice of an enum is always written that way, so renaming or
+//   dropping one can't quietly change what a check means.
+//
+// We can't tell a field from something else with the same name. If a table has a field called
+// `date`, then `day > date '2026-01-01'` looks as if it uses that field. So we sometimes refuse to
+// drop or rename a field that a check doesn't really use, and never the other way round. We also
+// can't tell whether the condition makes sense. Whoever adds the check has to settle that first.
+namespace hemolith.schema
+
+/// Whether `check (text)` ends where it should, whatever comes after it.
+priv fn is_safe_condition(text: str) -> bool {
+    let bytes: [u8] = text
+    let depth: u64 = 0
+    let at: u64 = 0
+    let seen = false
+    while at < bytes.len() {
+        let b = bytes[at]
+        match b {
+            '\'' => {
+                let end = quote_end(bytes, at)
+                if end is .None { return false }
+                at = end ?? at
+                seen = true
+                continue
+            },
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 { return false }
+                depth -= 1
+            },
+            ';' | '$' => return false,
+            '-' => if at + 1 < bytes.len() && bytes[at + 1] == '-' { return false },
+            _ => if b < 0x20 || b >= 0x7f { return false },
+        }
+        if b != ' ' { seen = true }
+        at += 1
+    }
+    seen && depth == 0
+}
+
+/// Whether `name` is one of the words in a condition, outside quotes.
+priv fn mentions(text: str, name: str) -> bool {
+    let bytes: [u8] = text
+    let wanted: [u8] = name
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '\'' {
+            at = quote_end(bytes, at) ?? bytes.len()
+            continue
+        }
+        if !is_word_byte(bytes[at]) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < bytes.len() && is_word_byte(bytes[at]) { at += 1 }
+        if bytes[start..at] == wanted { return true }
+    }
+    false
+}
+
+/// Whether `choice` is one of the quoted texts in a condition.
+priv fn quotes(text: str, choice: str) -> bool {
+    let bytes: [u8] = text
+    // A quote inside a text is written twice, so the choice is compared the way it would be written.
+    let written = choice.replace("'", "''")
+    let wanted: [u8] = written
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] != '\'' {
+            at += 1
+            continue
+        }
+        let .Some(end) = quote_end(bytes, at) else { return false }
+        if bytes[at + 1..end - 1] == wanted { return true }
+        at = end
+    }
+    false
+}
+
+/// Just after the quote that closes the one at `start`. `''` is a quote inside the text.
+priv fn quote_end(bytes: [u8], start: u64) -> Option<u64> {
+    let at = start + 1
+    while at < bytes.len() {
+        at = bytes.find_byte(at, bytes.len(), '\'')
+        if at >= bytes.len() { return .None }
+        at += 1
+        if at >= bytes.len() || bytes[at] != '\'' { return .Some(at) }
+        at += 1
+    }
+    .None
+}

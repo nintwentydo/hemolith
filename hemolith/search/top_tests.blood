@@ -1,0 +1,100 @@
+namespace hemolith.search
+
+/// The best `limit` hits, found by sorting everything.
+priv fn ref_top(hits: [Hit], limit: u64, best: Best) -> Vec<Hit> {
+    let all = [Hit { value: h.value + 0.0, row: h.row } for h in hits]
+    // A simple insertion sort, so nothing here is shared with `Top`.
+    for i in 1..all.len() {
+        let at = i
+        while at > 0 && ref_before(all[at], all[at - 1], best) {
+            all.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    all.truncate(std.num.min(limit, all.len()))
+    all
+}
+
+priv fn ref_before(a: Hit, b: Hit, best: Best) -> bool {
+    if a.value == b.value { return a.row < b.row }
+    match best {
+        .Smallest => a.value < b.value,
+        .Largest => a.value > b.value,
+    }
+}
+
+priv fn same_hits(got: [Hit], want: [Hit]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i].row != want[i].row || got[i].value.to_bits() != want[i].value.to_bits() { return false }
+    }
+    true
+}
+
+/// Few values and few rows, so equal values and exact duplicates turn up all the time.
+priv fn tied_hits(mut r: std.rand.Rng, count: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for _ in 0..count {
+        let value = r.below(4).to_f64() - 2.0
+        out.push(Hit { value: if value == 0.0 && r.below(2) == 0 { -0.0 } else { value }, row: r.below(6) })
+    }
+    out
+}
+
+test "the collector matches sorting everything" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for count in 0u64..40 {
+        let hits = tied_hits(mut r, count)
+        for best in [Best.Smallest, Best.Largest] {
+            for limit in [0u64, 1, 2, 3, 10, count, count + 1, std.u64.MAX] {
+                let want = ref_top(hits, limit, best)
+                r.shuffle(mut hits)
+                let top = Top.new(limit, best)
+                for h in hits { top.offer(h.value, h.row)? }
+                assert same_hits(top.finish(), want)
+            }
+        }
+    }
+}
+
+test "collecting in two parts and joining them changes nothing" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let hits = tied_hits(mut r, 30)
+    for best in [Best.Smallest, Best.Largest] {
+        for limit in [0u64, 1, 5, 30, std.u64.MAX] {
+            for split in 0..=hits.len() {
+                let first = Top.new(limit, best)
+                let second = Top.new(limit, best)
+                for i in 0..hits.len() {
+                    if i < split { first.offer(hits[i].value, hits[i].row)? } else { second.offer(hits[i].value, hits[i].row)? }
+                }
+                absorb(mut first, move second)
+                assert same_hits(first.finish(), ref_top(hits, limit, best))
+            }
+        }
+    }
+}
+
+test "equal values go by the lowest row, and exact duplicates both stay" {
+    for best in [Best.Smallest, Best.Largest] {
+        let top = Top.new(3, best)
+        for row in [9u64, 4, 7, 4, 8] { top.offer(1.0, row)? }
+        assert [h.row for h in top.finish()] == [4u64, 4, 7]
+    }
+}
+
+test "NaN is refused, and infinity and negative zero are in order" {
+    for best in [Best.Smallest, Best.Largest] {
+        let top = Top.new(5, best)
+        let refusal = try top.offer(std.f64.from_bits(0x7ff8_0000_0000_0000), 3)
+        assert refusal is .Err(e) && e == Error { kind: .NotANumber, row: .Some(3) }
+        top.offer(-0.0, 2)?
+        top.offer(0.0, 1)?
+        top.offer(std.f64.INFINITY, 4)?
+        top.offer(std.f64.NEG_INFINITY, 5)?
+        let found = top.finish()
+        let want = match best { .Smallest => [5u64, 1, 2, 4], .Largest => [4u64, 1, 2, 5] }
+        assert [h.row for h in found] == want
+        assert found[1].value.to_bits() == 0 && found[2].value.to_bits() == 0
+    }
+}
