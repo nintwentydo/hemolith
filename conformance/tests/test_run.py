@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -254,6 +255,56 @@ class Replies(unittest.TestCase):
                     continue
                 with self.assertRaisesRegex(Trouble, wrong):
                     target.close()
+
+    ECHO = "for line in sys.stdin: print('{}', flush=True)\n"
+
+    def test_what_a_program_writes_after_its_last_reply_counts_even_with_no_line_end(self):
+        """What's left behind still holds the output open, so the runner never sees the end of it."""
+        for left in ("", "subprocess.Popen(['sleep', '100'])", "subprocess.Popen(['sleep', '100'], start_new_session=True)"):
+            for said, wrong in [("", False), ("junk", True), ("{}", True), (" ", True), ("{}\n", True), ("junk\n{", True)]:
+                with self.subTest(left=left, said=said):
+                    target = self.quick(f"{self.ECHO}os.write(1, {said.encode()!r}); {left}", 60)
+                    self.assertEqual(target.send({"dump": True}), {})
+                    if wrong:
+                        with self.assertRaisesRegex(Trouble, "nobody asked for"):
+                            target.close()
+                    else:
+                        target.close()
+
+    def test_what_a_program_writes_between_two_requests_counts_even_with_no_line_end(self):
+        for said in ("junk", "junk\n", '{"a": '):
+            with self.subTest(said):
+                target = self.quick(f"for line in sys.stdin: os.write(1, b'{{}}\\n' + {said.encode()!r})", 60)
+                self.assertEqual(target.send({"dump": True}), {})
+                with self.assertRaisesRegex(Trouble, "nobody asked for"):
+                    target.send({"dump": True})
+
+    def test_a_reply_needs_its_line_end(self):
+        target = self.quick("input(); os.write(1, b'{}')", 60)
+        with self.assertRaisesRegex(Trouble, "stopped, with exit code 0"):
+            target.send({"dump": True})
+
+    def test_a_long_reply_arrives_whole(self):
+        target = self.quick("for line in sys.stdin: print(line.strip(), flush=True)", 60)
+        for size in (0, 2**16 - 9, 2**16, 2**20):
+            self.assertEqual(target.send({"a": "x" * size}), {"a": "x" * size})
+        target.close()
+
+    def test_a_program_can_say_a_lot_on_standard_error(self):
+        """Only the end of it is ever read, so it can't fill the runner's memory."""
+        for after, wrong in [("", None), ("sys.exit(3)", "exit code 3 .*(?s:.*)the last words$")]:
+            with self.subTest(after):
+                target = self.quick(f"{self.ECHO}for _ in range(32): os.write(2, b'x' * 2**20)\nos.write(2, b'the last words'); {after}", 60)
+                self.assertEqual(target.send({"dump": True}), {})
+                tracemalloc.start()
+                self.addCleanup(tracemalloc.stop)
+                if wrong:
+                    with self.assertRaisesRegex(Trouble, wrong):
+                        target.close()
+                else:
+                    target.close()
+                self.assertLess(tracemalloc.get_traced_memory()[1], 2**20)
+                tracemalloc.stop()
 
     def test_a_program_that_closes_its_output_does_not_hang_the_runner(self):
         target = Program(shlex.join([sys.executable, "-c", "import os, time; input(); os.close(1); time.sleep(60)"]), 3)

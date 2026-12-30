@@ -6,12 +6,13 @@ while nothing is running, which is also how the runner knows a reply went wrong.
 import atexit
 import json
 import os
-import queue
+import select
 import shlex
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 
 from conformance.compare import read_json
 
@@ -35,18 +36,10 @@ class Program:
                                             stderr=self.errors, start_new_session=True)
         except OSError as error:
             raise Trouble(f"Couldn't start the program. {error}") from None
-        self.lines = queue.Queue()
-        self.listener = threading.Thread(target=self.listen, args=(self.process.stdout, self.lines), daemon=True)
-        self.listener.start()
+        self.heard = b""        # what the program wrote after its last reply
         self.speaker = None
 
-    # A pipe can wait for ever, both ways. So these two run beside the runner, which only waits for its timeout.
-
-    @staticmethod
-    def listen(pipe, lines):
-        for line in pipe:
-            lines.put(line)
-        lines.put(None)
+    # A pipe can wait for ever, both ways. So `say` runs beside the runner, and `hear` only waits as long as it's told.
 
     @staticmethod
     def say(pipe, line):
@@ -56,6 +49,31 @@ class Program:
         except (OSError, ValueError):
             pass    # It has stopped. The missing reply says so.
 
+    def hear(self, seconds):
+        """The next bytes from the program. None means it wrote nothing in time, and b"" that nothing more can come."""
+        pipe = self.process.stdout
+        return os.read(pipe.fileno(), 2**16) if select.select([pipe], [], [], seconds)[0] else None
+
+    def line(self):
+        """The next line, or None if the program's output ended first."""
+        parts, end = [b""], time.monotonic() + self.timeout
+        while b"\n" not in parts[-1]:
+            left = end - time.monotonic()
+            more = self.hear(left) if left > 0 else None
+            if more is None:
+                self.fail(f"The program didn't reply within {self.timeout:g} seconds.")
+            if not more:
+                return None
+            parts.append(more)
+        line, _, self.heard = b"".join(parts).partition(b"\n")
+        return line
+
+    def unasked(self):
+        """What's wrong if the program wrote more than its replies, whole line or not. Once it has stopped, everything it
+        wrote is waiting to be read, even if something it started still holds its output open."""
+        extra = self.heard or self.hear(0)
+        return f"The program wrote something nobody asked for: {extra[:200]!r}." if extra else None
+
     def send(self, message):
         return self.read(self.exchange(message))
 
@@ -63,14 +81,12 @@ class Program:
         """Writes one line and gives the line that comes back, as it is."""
         if self.process is None:
             self.start()
-        if not self.lines.empty() and self.lines.queue[0] is not None:
-            self.fail(f"The program wrote a line nobody asked for: {self.lines.get()[:200]!r}.")
+        extra = self.unasked()
+        if extra:
+            self.fail(extra)
         self.speaker = threading.Thread(target=self.say, args=(self.process.stdin, json.dumps(message).encode() + b"\n"), daemon=True)
         self.speaker.start()
-        try:
-            line = self.lines.get(timeout=self.timeout)
-        except queue.Empty:
-            self.fail(f"The program didn't reply within {self.timeout:g} seconds.")
+        line = self.line()
         if line is None:
             try:
                 code = self.process.wait(timeout=self.timeout)
@@ -104,8 +120,8 @@ class Program:
         if self.process is None:
             return ""
         self.end()
-        self.errors.seek(0)
-        said = self.errors.read().decode(errors="replace").strip()
+        self.errors.seek(max(self.errors.seek(0, os.SEEK_END) - 8000, 0))      # A program can write gigabytes here.
+        said = self.errors.read(8000).decode(errors="replace").strip()
         self.errors.close()
         return said[-2000:]
 
@@ -116,11 +132,11 @@ class Program:
         except (ProcessLookupError, PermissionError):
             pass    # Nothing is left of it.
         process.wait()
-        # Something it started in yet another session can still hold a pipe open. Closing a pipe that's in use waits as
+        self.shut(process.stdout)
+        # Something it started in yet another session can still hold its input open. Closing a pipe that's in use waits as
         # well, so that one stays with its thread, and both go when the runner does.
-        for thread, pipe in ((self.listener, process.stdout), (self.speaker, process.stdin)):
-            if self.finished(thread, 1):
-                self.shut(pipe)
+        if self.finished(self.speaker, 1):
+            self.shut(process.stdin)
 
     @staticmethod
     def finished(thread, seconds):
@@ -171,9 +187,7 @@ class Program:
                 why = f"The program stopped with exit code {code} after its last reply."
         except subprocess.TimeoutExpired:
             why = f"The program kept running for {self.timeout:g} seconds after its input closed."
+        why = self.unasked() or why
         said = self.stop()
-        extra = self.lines.get() if not self.lines.empty() else None
-        if extra is not None:
-            why = f"The program wrote a line nobody asked for: {extra[:200]!r}."
         if why:
             raise Trouble(why + (f"\nIt said this on standard error:\n{said}" if said else ""))
