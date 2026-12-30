@@ -7,12 +7,14 @@ import itertools
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
@@ -371,6 +373,16 @@ class Runner(unittest.TestCase):
                 os.makedirs(os.path.join(home, name))
             b.clear_leftovers(home)
             self.assertEqual(set(os.listdir(home)), keep)
+
+    def test_a_bigger_job_has_a_longer_estimate(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(bench.Bench, "spec", self.bench(d).spec):
+            hours = []
+            for sizes, preset in ((["tiny"], "first"), (["small"], "first"), (["small"], "final"), (["small", "large"], "final")):
+                text = bench.estimate(self.bench(d, preset=preset).args, sizes)
+                for size in ("tiny", *sizes):
+                    self.assertIn(size, text)
+                hours.append(float(re.match(r"about ([0-9.]+) hours", text)[1]))
+            self.assertEqual(hours, sorted(set(hours)))
 
     def test_core_list(self):
         self.assertEqual(bench.core_list("24-27"), [24, 25, 26, 27])

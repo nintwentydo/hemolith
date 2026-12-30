@@ -794,16 +794,21 @@ class Bench:
 
 
 
-def do(args, step, size):
-    """Run one step for one size, and keep how long it took."""
+def do(args, step, size, part=None):
+    """Run one step for one size, and keep how long it took. Part of a step says nothing about the whole, so that isn't kept."""
+    part = bool(args.db or args.workloads) if part is None else part
     bench = Bench(argparse.Namespace(**vars(args) | {"size": size}))
     began = time.time()
     getattr(bench, step.replace("-", "_"))()
     path = os.path.join(bench.results, "steps.json")
     steps = read_json(path) if os.path.exists(path) else {}
-    if time.time() - began > 0.5 or step not in steps.get(size, {}):  # a step that was already done takes no time
+    if not part and (time.time() - began > 0.5 or step not in steps.get(size, {})):  # a step that was already done takes no time
         steps.setdefault(size, {})[step] = round(time.time() - began, 1)
         write_json(path, steps)
+
+
+def real_databases(args):
+    return args.db or ",".join(d["name"] for d in Bench(args).databases(only_real=True))
 
 
 def do_all(args, sizes):
@@ -817,17 +822,17 @@ def do_all(args, sizes):
     if "tiny" in sizes:
         do(args, "safety", "tiny")
     for size in sizes:
-        real = args.db or ",".join(d["name"] for d in Bench(args).databases(only_real=True))
         # The stand-ins answer from memory, so the size makes no difference to them.
-        do(argparse.Namespace(**vars(args) | {"db": args.db if size == sizes[0] else real}), "time", size)
+        do(argparse.Namespace(**vars(args) | {"db": args.db if size == sizes[0] else real_databases(args)}), "time", size, bool(args.db or args.workloads))
     do(args, "report", sizes[0])
 
 
-# Seconds each step took on the machine in results, with other work running. `start` and `finish` are for one turn of timing.
+# Seconds each step took on the machine in results, with other work running. `start` and `finish` are for one turn of timing, and
+# `settle` is for one workload in the slowest database. Nothing has been timed on this large data yet, so its last three are guesses.
 STEP_SECONDS = {
-    "tiny": {"gen": 1, "answers": 1, "load": 60, "check": 60, "safety": 60, "plant": 600, "start": 30, "finish": 10},
-    "small": {"gen": 2, "answers": 7, "load": 160, "check": 180, "safety": 120, "start": 45, "finish": 30},
-    "large": {"gen": 190, "answers": 180, "load": 2400, "check": 1200, "safety": 240, "start": 90, "finish": 240},
+    "tiny": {"gen": 1, "answers": 1, "load": 100, "check": 50, "safety": 60, "plant": 1070, "start": 30, "settle": 40, "finish": 10},
+    "small": {"gen": 2, "answers": 44, "load": 160, "check": 370, "safety": 120, "start": 45, "settle": 120, "finish": 60},
+    "large": {"gen": 190, "answers": 200, "load": 3640, "check": 1000, "safety": 240, "start": 90, "settle": 240, "finish": 240},
 }
 
 
@@ -839,9 +844,9 @@ def estimate(args, sizes):
         steps = sum(s.get(k, 0) for k in ("gen", "answers", "load", "check", "safety", "plant") if size in sizes or k not in ("check", "safety"))
         timing = 0
         if size in sizes:
-            b = Bench(argparse.Namespace(**vars(args) | {"size": size, "again": True}))
+            b = Bench(argparse.Namespace(**vars(args) | {"size": size, "again": True, "db": args.db or (None if size == sizes[0] else real_databases(args))}))
             for turn in b.turns():
-                timing += s["start"] + s["finish"] + max(len(ws) for _, ws in turn) * preset["settle"]
+                timing += s["start"] + s["finish"] + max(len(ws) for _, ws in turn) * min(s["settle"], args.settle or preset["settle"])
                 timing += sum(len(ws) for _, ws in turn) * b.workload_seconds()
         parts.append(f"{size} {steps / 60:.0f} min of preparing and checking" + (f" and {timing / 60:.0f} min of timing" if timing else ""))
         total += steps + timing
