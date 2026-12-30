@@ -1,0 +1,133 @@
+# Where the design is silent
+
+The language design leaves some things open. Hemolith can't, because two implementations have to give the same answer. This page lists what the reference does in each of those places.
+
+**These are choices made while building the tests. George hasn't decided them.** Each one is the exact and cautious reading, and most refuse something that's easy to allow later. A question that depends on one names it, so `python3 conformance/run.py --reading own-names-first` shows what changes if a choice does.
+
+## The six you'd notice first
+
+Someone building an app would run into these before the rest. The tables further down give each one in full.
+
+| Name | What you'd see | The other option, and what it costs |
+| --- | --- | --- |
+| `exact-division` | `1 / 3` is refused, and so are most averages, because the answer never ends. | Round to a set number of places. Averages would nearly always work, but they'd no longer be exact, and someone has to choose the places. |
+| `dotted-total` | `sum(shipment.cost)` is refused until you write `sum(all shipment.cost)`, even where no row can repeat. | Allow it when a unique rule proves it's safe. It's easier to write, but dropping that rule would then break queries. |
+| `float-apart` | A `float` field and a `decimal` field can't meet in one sum. | Turn the decimal into a float. It's handy, but money can stop being exact without anyone noticing. |
+| `errors-before-limit` | `limit 10` can fail because of a row that isn't one of the ten. | Stop early. It's quicker, but the same request can work one day and fail the next. |
+| `own-id` | An ID can't be used again, even after its row is gone. | Only look at rows that still exist. Nothing has to remember deleted IDs, but an old link in an app could open a different row. |
+| `two-way-ends` | On a link that goes both ways, you can't ask which row was saved as `a`. | Allow it. A filter on `a` would then miss the links saved the other way round. |
+
+## Reading the text
+
+| Name | What the reference does |
+| --- | --- |
+| `whole-request-first` | Reads the whole request, then checks every name and type in it, then runs it. A mistake in the last statement beats a failure in the first. |
+| `any-one-error` | A request can break two rules at once. Any of them can be the one that's reported, but a mistake in its words, names or types beats a failure while it runs. The questions avoid it, so none depends on this. |
+| `plain-names` | A name is an ASCII letter or `_`, then letters, digits or `_`. |
+| `reserved` | These can't name a table, field, way back or alias: `select from where group having limit offset as and or not is null true false distinct all asc desc by one set unique check index between`. `order` can, because the worked examples have a field called `order`. |
+| `builtin-case` | Function, graph source and type names ignore case, like keywords. |
+| `not-equal` | Only `!=`. `<>` is refused. |
+| `no-chains` | Comparisons don't chain. `1 < x < 5` and `a = b is null` need brackets or `and`. |
+| `smallest-int` | `-` straight before a number is part of the number, so the smallest `int` can be written. `default - 5` is fine too. |
+| `number-forms` | `12` is an `int` and `12.50` is a `decimal(2)`. No `.5`, `5.` or `1e3`. |
+| `syntax-or-unsupported` | Text that doesn't fit the grammar is `syntax`, including `in`, `like`, `join` and `select *`. `unsupported` is for things that fit the grammar and are left out on purpose. |
+| `deep-nesting` | More than 100 levels of nesting is refused with `too_deep`. A chain of more than 100 dots counts too. It never crashes. |
+
+## Tables
+
+| Name | What the reference does |
+| --- | --- |
+| `delete-words` | `on delete restrict`, `on delete cascade` and `on delete set null`, as in SQL. `restrict` is the default. |
+| `default-words` | `default` and then a literal, or `now()` on a `timestamp`. `now()` works nowhere else, and gives one moment for the whole request. |
+| `type-words` | `text boolean bytes json int float date time timestamp`, `decimal(2)` and `enum('open', 'paid')`. `decimal` has to say its places, 0 to 28. |
+| `table-rules` | After the fields, or between them: `unique (a, b)`, `index (a, b)`, `check (a < b)`, and one `from a to b` or `between a and b`. |
+| `later-tables` | A reference can name a table made later in the same request. Two tables that point at each other couldn't be made any other way. |
+| `row-id` | Every row has a field called `id`. You can read it, compare it, sort by it and set it in an insert. Nothing can change it. Two tables can use the same ID, so comparing the IDs of rows in different tables is refused (`type_mismatch`). |
+| `own-id` | An ID an app makes has to be a UUIDv7. One that has ever been used in that table is refused, even if the row is gone. Two tables can use the same one. Setting `id` to a missing value is refused (`needs_value`), so a forgotten parameter doesn't quietly make a new ID. |
+| `ends-rules` | The two ends are different, required references, and each names one table. |
+| `two-way` | `between a and b inverse friends`. Both ends name the same table. `friends` gives the rows at the other end, once per link. |
+| `two-way-ends` | A read or a condition can't use `a` or `b`, because it would miss the links saved the other way round. An insert or update sets them, and the table's own checks can read them. To find one link, read `first.id` from `paths(Knows, 1)`. |
+| `two-way-unique` | `unique (a, b)` treats both orders as one pair. A unique rule on only one of the two ends is refused. |
+| `check-own-row` | A check reads its own row and nothing else. It can't follow a reference. |
+| `several-tables` | A reference to several tables can be set, compared, grouped, counted with `distinct` and tested with `is null`. A dot through it is `unsupported`. |
+
+## Values
+
+| Name | What the reference does |
+| --- | --- |
+| `text-takes-type` | A quoted literal or a text parameter takes the type of what it meets: a date, time, timestamp, enum, bytes, JSON, or the ID of a row. A text *field* never does. A value that doesn't fit is `bad_value`, before any row is read. |
+| `text-numbers` | A text parameter can also be an `int` or a `decimal`, because that's how exact numbers travel. A quoted literal can't. |
+| `float-apart` | A `float` mixes with other floats, and with number literals and parameters. Mixing a float field with an `int` or `decimal` field is refused. |
+| `float-finite` | A `float` is never infinite or "not a number". A result that's too big is `number_overflow`. `-0.0` is saved and given as `0.0`. |
+| `decimal-size` | A decimal is a whole number below 2^96 with 0 to 28 places, the same as Blood's. |
+| `decimal-places` | Places come from the type. `+` and `-` keep the larger number of places, `*` adds them, and `sum`, `min` and `max` keep them. `/` and `avg` give as few as needed. |
+| `fits-by-value` | `1.250` fits a `decimal(2)`, because nothing is rounded. `1.255` doesn't. An `int` fits a decimal field. A decimal never fits an `int` field. |
+| `exact-division` | `7 / 2` is `3.5`. `1 / 3` is refused with `inexact`. The same goes for `avg`. |
+| `float-total` | A total of floats is the exact total rounded once, so the order of the rows can't change it. |
+| `sum-end-only` | Only the finished total has to fit. It can pass the end of `int` on the way. |
+| `json-opaque` | JSON can be saved, shown and tested with `is null`. It can't be compared, sorted or grouped (`type_mismatch`), or made unique (`bad_rule`). A JSON field can't hold a bare `null`, because it would look like a missing value. |
+| `json-exact` | JSON comes back with the values it had, or it's refused (`bad_value`). So a name can't appear twice in one object, a whole number has to fit an `int`, and any other number can't have more digits than a float keeps. `-0.0` stays as it is. Spacing and the order of names can change. |
+| `bytes-hex` | Bytes are written in hex, such as `'00ff'`, and come back in lower case. |
+| `time-digits` | Times go down to a microsecond. More digits are refused. |
+| `sortable` | Text sorts by code point, `false` before `true`, and an enum in the order it was declared. `<`, `order by`, `min` and `max` all agree. |
+| `enum-apart` | Two enum fields can be compared only if they declare the same choices in the same order. Otherwise it's `type_mismatch`. |
+
+## Conditions
+
+| Name | What the reference does |
+| --- | --- |
+| `left-to-right` | `and` and `or` work from the left and stop once the answer is certain. `b != 0 and a / b > 2` never divides by zero. |
+| `null-parameter` | A parameter that's missing compares as missing, so nothing matches. Only a written `= null` or `where null` is refused. |
+| `same-both-sides` | `shipment = shipment` is refused. It's nearly always a missing outer name. |
+| `own-names-first` | Inside a small table, its own fields beat an outer alias and a table with the same name. Adding a table later can't change what a query means. |
+| `alias-names` | An alias can't match a field or way back of its own row, or an alias further out (`duplicate_name`). |
+| `one-looks-first` | A `one(…)` that doesn't mention an outer row is looked up once, before its statement runs. It has to find exactly one, even if no row needed it. |
+
+## Totals, groups and lists
+
+| Name | What the reference does |
+| --- | --- |
+| `other-totals` | `min`, `max` and `avg` work like `sum`, but give a missing value for no rows. |
+| `dotted-total` | `sum` and `avg` refuse anything read through a dot, even through a unique reference. `sum(all …)` allows it. It only looks for dots. A small table whose `where` finds a row twice still adds it twice. |
+| `count-reference` | `count(customer)` is refused. Say `count(distinct customer)` or `count(*)`. |
+| `count-table` | `count(orders where …)` counts a small table. So does `count(* from orders where …)`. `count(distinct friends)` counts each row once. `count(* where …)` is `syntax`. |
+| `missing-group` | Rows with a missing key make one group. `distinct` treats missing values as the same. |
+| `group-expression` | You can group by an expression, then select that same expression, or a longer one that starts with it. It has to have the same parts in the same order. Spacing and the names of inner aliases don't matter. |
+| `having-needs-group` | `having` needs a group or a total. |
+| `having-first` | Groups that `having` drops never have their columns worked out. |
+| `errors-before-limit` | A row that `limit` would cut can still fail the request, because columns are worked out first. |
+| `output-name-wins` | In `order by`, a heading beats a field with the same name, even inside a longer expression. It can't be used anywhere else. |
+| `no-positions` | `order by 1` and `group by 1` are refused. |
+| `limit-forms` | `limit`, `offset` and the steps in `paths` take a whole number or a parameter, not a sum. |
+| `list-only-tail` | Only `list` takes `order by`, `limit` and `offset`. `one`, `exists`, `count` and the other totals don't. |
+| `list-distinct` | `list(distinct …)` works like `select distinct`. |
+| `list-opaque` | A list can't be compared, sorted, grouped or used with `distinct`. |
+
+## Graph sources
+
+| Name | What the reference does |
+| --- | --- |
+| `cost-rule` | `cheapest` needs a required `int` field with a check that keeps it at zero or more, such as `check (cost >= 0)`, `check (0 <= cost)` or `check (cost > -1)`. That can be seen before reading any rows. |
+| `cost-overflow` | Only the least total has to fit an `int`. A dearer route that doesn't fit changes nothing. The reference refuses even if `where` would drop that pair. A program that never looks at the pair can answer, and no question tests that. |
+| `steps-from-one` | `paths(Shipment, 0)` is refused. |
+| `two-way-loop` | A two-way link from a row to itself is one step, not two. |
+
+## Changes
+
+| Name | What the reference does |
+| --- | --- |
+| `row-rules-now` | Types, required fields and checks apply as each statement runs. Unique rules and references are looked at once, at the end of the request. |
+| `cascade-now` | `cascade` and `set null` happen with the delete, so the next statement sees them. |
+| `blocked-at-end` | A delete is refused if a row that still exists at the end of the request points at something it removed. |
+| `count-changed` | `changed` counts the rows each statement matched or added. It leaves out rows that went because of a delete rule. |
+| `set-by-id` | A reference can be set to a row's ID. That's how two rows that need each other can be added together. If the ID's table is known, the reference has to allow that table. |
+
+## Headings
+
+| Name | What the reference does |
+| --- | --- |
+| `heading-text` | Without `as`, a field or anything ending in a dot and a name uses the last name. Anything else uses its text exactly as written. |
+
+## Left out
+
+The design mentions these but gives no spelling or rule, so there are no questions about them yet: changing a table after it's made, showing the first few rows that block a delete, naming the field a row goes by, previewing a delete, filtering links before a search, and joining tables that have no reference.

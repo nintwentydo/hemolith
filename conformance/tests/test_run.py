@@ -1,0 +1,261 @@
+"""The runner has to fail when a program is wrong. Each lie in liar.py is one way to be wrong."""
+import contextlib
+import io
+import json
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from conformance import run
+from conformance.compare import key
+from conformance.targets import Program, Trouble
+from conformance.tests.liar import LIES, TRUE
+
+HERE = Path(__file__).resolve().parent
+SAMPLE = HERE / "sample"
+
+
+def runner(*args, folder=SAMPLE):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = run.main(["--folder", str(folder), *args])
+    return code, out.getvalue()
+
+
+def liar(name, *args, folder=SAMPLE):
+    # Only the lie that never replies needs a short wait. A busy computer can take two seconds to start Python.
+    wait = "2" if name in ("hang", "skip-a-line") else "60"      # Neither ever replies.
+    done = subprocess.run([sys.executable, str(HERE.parent / "run.py"), "--folder", str(folder), "--timeout", wait,
+                           "--target", f"{sys.executable} {HERE / 'liar.py'} {name}", *args],
+                          capture_output=True, text=True)
+    return done.returncode, done.stdout + done.stderr
+
+
+class Honest(unittest.TestCase):
+    def test_reference_passes(self):
+        code, out = runner()
+        self.assertEqual(code, 0, out)
+        self.assertIn("14 passed", out)
+
+    def test_order_of_stored_rows_does_not_matter(self):
+        for seed in "123":
+            code, out = runner("--shuffle", seed)
+            self.assertEqual(code, 0, out)
+
+    def test_honest_wrappers_pass(self):
+        for name in TRUE:
+            code, out = liar(name)
+            self.assertEqual(code, 0, out)
+
+    def test_a_new_row_can_say_0_for_a_float(self):
+        question = """=== A dial at zero
+why: A float column can say 0 or 0.0. In JSON they differ, so there it has to be 0.0.
+--- schema
+create table Dial (n int, rate float, note json optional)
+--- rows
+table Dial n rate note
+--- ask
+insert into Dial set n = 1, rate = 0
+--- changed 1
+--- after
++ Dial {"n": 1, "rate": 0.0}
+--- ask
+insert into Dial set n = 2, rate = 5
+--- changed 1
+--- after
++ Dial {"n": 2, "rate": 5.0}
+--- ask
+insert into Dial set n = 3, rate = 0.5, note = '0.0'
+--- changed 1
+--- after
++ Dial {"n": 3, "rate": 0.5, "note": 0.0}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "questions").mkdir()
+            Path(folder, "questions", "dial.txt").write_text(question)
+            self.assertEqual(liar("nothing", folder=folder)[0], 0)
+            code, out = liar("no-points", folder=folder)
+        self.assertEqual(code, 1, out)
+        self.assertIn("ask 3 of 3", out)
+
+
+class Lies(unittest.TestCase):
+    # Which question has to notice, and a word the report has to show.
+    NOTICED = {
+        "backwards": ("Parcels in number order", "row"),
+        "drop-a-repeat": ("Parcels in number order", "row"),
+        "drop-the-last-row": ("Scanned parcels count once", "row"),
+        "add-a-row": ("A limit through a tie", "row"),
+        "null-for-zero": ("True and one are different", "null"),
+        "zero-for-null": ("Weights keep their places", "null"),
+        "one-for-true": ("True and one are different", "true"),
+        "text-for-numbers": ("Scanned parcels count once", '"1200"'),
+        "fractions-for-ints": ("Scanned parcels count once", "1200.0"),
+        "lose-decimal-places": ("Weights keep their places", '"2"'),
+        "bare-value-for-a-list": ("Two steps from A", "[1, 3]"),
+        "rename-a-column": ("Two steps from A", "PARCELS"),
+        "wrong-type": ("Scanned parcels count once", "int"),
+        "wrong-code": ("A negative cost is refused", "check_failed"),
+        "unknown-code": ("A negative cost is refused", "check_failed"),
+        "message-in-pieces": ("A negative cost is refused", "with a code"),
+        "vague-message": ("A negative cost is refused", "cost"),
+        "wrong-blockers": ("Scans block a delete", "Scan.parcel"),
+        "wrong-count": ("One change and a total", "changed"),
+        "another-row-changes": ("Scanned parcels count once", "@p3"),
+        "a-row-goes": ("A failure undoes the first step", "@n12"),
+        "a-table-goes": ("Scanned parcels count once", "Scan"),
+        "a-new-id-is-random": ("Add one, then take away another", "UUIDv7"),
+        "a-field-goes": ("Scanned parcels count once", "weight"),
+        "fractions-in-a-dump": ("Scanned parcels count once", "it has 1.0"),
+        "a-table-appears": ("Scanned parcels count once", "Extra"),
+        "nothing-is-saved": ("One change and a total", "800"),
+        "crash": ("Scanned parcels count once", "stopped"),
+        "hang": ("Scanned parcels count once", "2 seconds"),
+        "skip-a-line": ("Scanned parcels count once", "2 seconds"),
+        "say-it-twice": ("Scanned parcels count once", ""),
+        "nested-too-deep": ("Scanned parcels count once", "levels deep"),
+        "not-json": ("Scanned parcels count once", "JSON"),
+        "not-built": ("Scanned parcels count once", "not built"),
+        "says-more": ("Scanned parcels count once", "partial"),
+        "rows-after-a-change": ("Add one, then take away another", "columns or rows"),
+        "warns": ("Scanned parcels count once", "warnings"),
+        "null-error": ("Scanned parcels count once", "with a code"),
+        "ok-is-one": ("Scanned parcels count once", "didn't load"),
+        "opens-and-says-more": ("Scanned parcels count once", "partial"),
+        "dumps-and-says-more": ("Scanned parcels count once", "partial"),
+        "half-a-character": ("Scanned parcels count once", "half of a character pair"),
+        "half-a-character-in-a-row": ("Scanned parcels count once", "half of a character pair"),
+        "refuses-and-counts": ("A negative cost is refused", "nothing beside it"),
+        "refuses-and-answers": ("Scanned parcels count once", "nothing beside it"),
+        "error-in-words": ("A negative cost is refused", "with a code"),
+        "error-for-everything": ("Scanned parcels count once", "syntax: No."),
+    }
+
+    def test_every_lie_is_covered(self):
+        self.assertEqual(set(self.NOTICED) | {"one-line-too-many"}, set(LIES))
+
+    def test_a_line_after_the_last_reply_is_noticed(self):
+        code, out = liar("one-line-too-many", "--only", "Scanned parcels count once")
+        self.assertEqual(code, 1, out)
+        for words in ("After the last question", "nobody asked for", "1 passed, 1 failed"):
+            self.assertIn(words, out)
+
+    def test_each_lie_is_noticed(self):
+        with ThreadPoolExecutor(8) as pool:
+            replies = {name: pool.submit(liar, name, "--only", question) for name, (question, _) in self.NOTICED.items()}
+        for name, (question, word) in self.NOTICED.items():
+            with self.subTest(lie=name):
+                code, out = replies[name].result()
+                self.assertEqual(code, 1, out)
+                if name == "not-built":
+                    self.assertIn("1 not built", out)
+                    continue
+                self.assertIn("1 failed", out)
+                self.assertIn(question, out)
+                self.assertIn(word, out)
+
+    def test_a_crash_shows_what_the_program_said_and_the_rest_still_run(self):
+        code, out = liar("crash", "--file", "changes")
+        self.assertEqual(code, 1)
+        self.assertIn("the crash says why", out)
+        self.assertIn("5 failed", out)
+
+    def test_not_built_can_be_allowed(self):
+        code, out = liar("not-built", "--allow-not-built")
+        self.assertEqual(code, 0, out)
+        self.assertIn("14 not built", out)
+
+
+class Replies(unittest.TestCase):
+    def reply(self, line="", raw=None):
+        """What the runner makes of one line. `raw` is Python for the bytes of a line that isn't UTF-8."""
+        say = f"import sys; input(); sys.stdout.buffer.write({raw or repr(line.encode())} + b'\\n'); sys.stdout.flush(); input()"
+        target = Program(shlex.join([sys.executable, "-c", say]), 60)
+        try:
+            return target.send({"dump": True})
+        finally:
+            target.stop()
+
+    def test_a_name_twice_is_refused_even_with_the_same_value(self):
+        self.assertEqual(self.reply('{"rows": [[{"a": 1}]]}'), {"rows": [[{"a": 1}]]})
+        for line in ('{"a": [], "a": [[1]]}', '{"rows": [[{"a": 1, "a": 2}]]}', '{"rows": [[{"a": 1, "a": 1}]]}'):
+            with self.assertRaisesRegex(Trouble, "'a' is there twice"):
+                self.reply(line)
+
+    def test_a_number_is_never_rounded(self):
+        for said in ("0.1", "-0.0", "0.10", "1e-3", "1E+3", "5e-324", "1.7976931348623157e308", "9007199254740993",
+                     "0.30000000000000004", "100000000000000000000", "0", "-5"):
+            self.assertEqual(json.dumps(self.reply(f'{{"rows": [[{said}]]}}')), json.dumps({"rows": [[json.loads(said)]]}))
+        for said in ("0.10000000000000001", "1.0000000000000001e+0", "5.9604644775390625e-8", "-1e-500", "1e-500", "1e999", "1e99999999999999999999", "-0",
+                     "9007199254740993.0", "0.30000000000000004000000000000001"):
+            with self.assertRaisesRegex(Trouble, f"{re.escape(said)} isn't"):
+                self.reply(f'{{"rows": [[{said}]]}}')
+
+    def test_a_float_field_can_say_a_whole_number_only_if_it_is_the_float(self):
+        for said in (5, 5.0, 10**16, 10**23, -(2**53)):
+            self.assertEqual(key("float", said), key("float", float(said)))
+        for said, near in [(2**53 + 1, 2.0**53), (10**16 + 1, 1e16), (int(1e23), 1e23), (10**400, 1e300), (True, 1.0)]:
+            self.assertNotEqual(key("float", said), key("float", near))
+
+    def test_a_reply_nests_as_deep_as_json_can_and_no_deeper(self):
+        for depth, fine in [(150, True), (600, False), (7000, False)]:
+            line = '{"rows": ' + "[" * depth + "]" * depth + "}"
+            if fine:
+                self.assertEqual(list(self.reply(line)), ["rows"])
+            else:
+                with self.assertRaisesRegex(Trouble, "levels deep"):
+                    self.reply(line)
+
+    def test_a_program_that_closes_its_output_does_not_hang_the_runner(self):
+        target = Program(shlex.join([sys.executable, "-c", "import os, time; input(); os.close(1); time.sleep(60)"]), 3)
+        with self.assertRaisesRegex(Trouble, "closed its output"):
+            target.send({"dump": True})
+
+    def test_a_reply_that_cannot_be_read_is_a_failure(self):
+        for line in ("sorry", '{"rows": [[NaN]]}', "[" * 100_000, "9" * 5000, '{"rows": [["\\ud800"]]}'):
+            with self.assertRaisesRegex(Trouble, "Can't read the reply"):
+                self.reply(line)
+        for code in ("b'{\"rows\": \"\\xff\"}'", "'{\"rows\": 1}'.encode('utf-16-be')", "b'{\"rows\": \"\\xed\\xa0\\x80\"}'"):
+            with self.assertRaisesRegex(Trouble, "Can't read the reply"):
+                self.reply(raw=code)
+
+    def test_an_error_is_an_object_with_a_code(self):
+        self.assertEqual(self.reply('{"error": {"code": "syntax"}}'), {"error": {"code": "syntax"}})
+        self.assertEqual(self.reply('{"error": {"code": "syntax", "message": "No."}}')["error"]["message"], "No.")
+        for error in ('{"code": "syntax", "message": {"cost": 1}}', '{"code": "syntax", "message": null}', '"syntax"', "[]", "{}", "false", "null", '{"code": 5}', '{"code": null}'):
+            with self.assertRaisesRegex(Trouble, "with a code"):
+                self.reply(f'{{"error": {error}}}')
+
+
+class Filters(unittest.TestCase):
+    def test_no_questions_is_a_failure(self):
+        code, out = runner("--only", "no such question")
+        self.assertEqual(code, 1)
+        self.assertIn("No questions", out)
+
+    def test_codes_are_translated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            codes = Path(folder) / "codes.json"
+            codes.write_text('{"syntax": "check_failed"}')
+            code, out = liar("wrong-code", "--only", "A negative cost", "--codes", str(codes))
+        self.assertEqual(code, 0, out)
+
+
+class Readme(unittest.TestCase):
+    def test_its_example_passes(self):
+        example = re.search(r"```text\n(.*?)```", (HERE.parent / "README.md").read_text(), re.S)[1]
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "questions").mkdir()
+            Path(folder, "questions", "readme.txt").write_text(example)
+            code, said = runner(folder=folder)
+        self.assertEqual(code, 0, said)
+        self.assertIn("1 passed", said)
+
+
+if __name__ == "__main__":
+    unittest.main()
