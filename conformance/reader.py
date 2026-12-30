@@ -71,7 +71,7 @@ def known_codes():
 class Codes:
     """What a program's error codes mean in ours. One of its codes can stand for several of ours."""
     def __init__(self, given=None):
-        self.given = {theirs: (ours,) if isinstance(ours, str) else tuple(ours) for theirs, ours in (given or {}).items()}
+        self.given = {theirs: (ours,) if isinstance(ours, str) else tuple(dict.fromkeys(ours)) for theirs, ours in (given or {}).items()}
         self.needed = Counter()     # (their code, ours) for each refusal that only passed because of a list
 
     @staticmethod

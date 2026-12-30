@@ -380,7 +380,8 @@ class Filters(unittest.TestCase):
         """The same code for both sides passes by itself, and a list of one is only a translation."""
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "codes.json"
-            for codes, said in [({"check_failed": ["check_failed", "bad_value"]}, "0 refusals passed only because"), ({"check_failed": ["check_failed"]}, "")]:
+            for codes, said in [({"check_failed": ["check_failed", "bad_value"]}, "0 refusals passed only because"), ({"check_failed": ["check_failed"]}, ""),
+                                ({"check_failed": ["check_failed", "check_failed"]}, "")]:
                 path.write_text(json.dumps(codes))
                 code, out = liar("nothing", "--only", "A negative cost", "--codes", str(path))
                 self.assertEqual(code, 0, out)
@@ -389,9 +390,10 @@ class Filters(unittest.TestCase):
 
     def test_a_plain_translation_never_counts(self):
         """Even when another code in the file has a list."""
-        code, out = self.refused({"syntax": "check_failed", "bad_limit": ["bad_count", "syntax"]})
-        self.assertEqual(code, 0, out)
-        self.assertIn("0 refusals passed only because --codes gives their code several meanings.", out)
+        for ours in ("check_failed", ["check_failed", "check_failed"]):
+            code, out = self.refused({"syntax": ours, "bad_limit": ["bad_count", "syntax"]})
+            self.assertEqual(code, 0, out)
+            self.assertIn("0 refusals passed only because --codes gives their code several meanings.", out)
 
     def test_blockers_are_checked_under_any_name(self):
         step = Step(1, "delete Address where true", code="delete_blocked", blockers=[{"table": "Shipment", "field": "to", "count": 2}])
