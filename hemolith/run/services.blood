@@ -26,6 +26,10 @@ pub struct RowAt { pub table: u32, pub number: u64 }
 /// A row that's older than the table's newest field is given as it was saved. The caller fills in
 /// `Field.before`.
 pub service Rows {
+    /// Brings `known` up to date with the structure that this moment's rows have. If its number is right
+    /// already, that costs nothing. A request has to be checked against this and no other.
+    fn structure(mut known: Structure) fails { ReadError }
+
     /// A table's rows, in ascending row number, starting with the first one above `after`.
     fn scan(table: u32, after: Option<u64>, mut batch: RowBatch) -> bool fails { ReadError }
 
@@ -81,7 +85,7 @@ pub service Rows {
 /// 1. `begin`, then `earlier`. Two copies can arrive together, so it's only safe to ask once begun.
 /// 2. If it's new, do the work, make the reply, and pass both to `finish`.
 /// 3. If anything was refused, `finish` included, then `undo`, make the reply for the refusal, and pass
-///    that to `keep_refusal`.
+///    that to `keep_refusal`. Send what that says to send, which can be another copy's reply.
 ///
 /// **Waiting before an answer.** `begin` can start from changes that aren't safely saved yet. `finish`
 /// and `keep_refusal` wait for those as well as their own. Any other way to end has to call
@@ -90,9 +94,14 @@ pub service Rows {
 pub service Changes {
     /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works. Requests that change
     /// things run one at a time, so this may wait for another one to end.
-    fn begin() fails { ChangeError }
+    ///
+    /// `structure` is the number of the [[Structure]] that the request was checked against. If that's no
+    /// longer the latest, it fails with `StructureChanged`. Nothing has happened by then, and there's
+    /// nothing to undo.
+    fn begin(structure: u64) fails { ChangeError }
 
-    /// What became of an earlier write with this ID. Refusals count too.
+    /// What became of an earlier write with this ID. Refusals count too. It fails with `BadWriteId` if the
+    /// ID isn't a UUIDv7, or its time is more than a day ahead of the server's clock.
     fn earlier(write: WriteKey) -> Earlier fails { ChangeError }
 
     /// Adds a row and gives its ID and number. `row` is in row form, written for the table's current
@@ -130,9 +139,13 @@ pub service Changes {
     /// Saves the reply to a write that was refused, and nothing else. Call it after [[Changes.undo]]. It's
     /// a whole request of its own, with no `begin` or `finish`.
     ///
-    /// Another copy of the same write could have run since the undo. If there's a reply for this ID by
-    /// now, the layer keeps that one.
-    fn keep_refusal(reply: SavedReply) fails { ChangeError }
+    /// Another copy of the same write could have run since the undo, and then the app must not hear "no"
+    /// from one and "yes" from the other. So this says what to send:
+    ///
+    /// - `New`: this refusal was kept. Send it.
+    /// - `Same`: another copy got there first. Send its reply, and not this one.
+    /// - `Different` and `Expired`: as for [[Changes.earlier]]. Nothing was kept.
+    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError }
 
     /// Forgets everything since [[Changes.begin]]. It's fine to call it twice.
     fn undo()
@@ -143,9 +156,20 @@ pub service Changes {
     fn settle() fails { ChangeError }
 }
 
+/// The structure that a request is checked against, and its number. A layer's numbers start at 1 and go up
+/// each time the structure changes, so two structures with one number are the same.
+pub struct Structure { pub number: u64, pub schema: hemolith.schema.Schema }
+
+/// One that no layer has, for [[Rows.structure]] to fill in.
+pub fn Structure.unknown() -> Structure { Structure { number: 0, schema: hemolith.schema.Schema.new() } }
+
 /// The ID that an app gave a write, and a fingerprint of what the write says. The fingerprint is how a
 /// repeat is told from a different write that has the same ID by mistake. Whoever takes the request in
 /// works it out, from everything that affects what the request does.
+///
+/// **The ID has to be a UUIDv7.** Records don't last for ever, and the time in the ID is what tells a
+/// write that's new from one whose record has gone. An app makes the ID when it first sends the write,
+/// and keeps it for every repeat.
 @derive(Copy, Eq, Show)
 pub struct WriteKey { pub id: std.Uuid, pub fingerprint: [u8; 32] }
 
@@ -159,12 +183,15 @@ pub const MAX_REPLY_BYTES: u64 = 1_048_576
 
 @derive(Eq, Show)
 pub enum Earlier {
-    /// This ID hasn't been seen, or its record is too old and has gone.
+    /// It's safe to run. This ID hasn't been seen, and it's newer than every record that has gone.
     New,
     /// The same write came before. This is what it was told.
     Same(Vec<u8>),
     /// A different write used this ID. That's a mistake in the app.
     Different,
+    /// The ID is so old that a record of it would have gone by now. Nobody can tell whether the write ran
+    /// before, so it's refused.
+    Expired,
 }
 
 /// Why a layer couldn't read. The codes are the layer's own, such as `damaged_page`, and shouldn't
@@ -181,6 +208,11 @@ pub struct ReadError {
 /// Why a layer refused a change.
 @derive(Eq, Show)
 pub enum ChangeError {
+    /// The structure isn't the one the request was checked against. Only `begin` gives this. Check the
+    /// request again and start over.
+    StructureChanged,
+    /// A write's ID isn't a UUIDv7, or it's from more than a day ahead.
+    BadWriteId,
     IdTaken { table: u32, id: std.Uuid },
     /// Two rows have the same values in a unique rule. `ids` has both, the older row first.
     UniqueClash { table: u32, index: u32, ids: (std.Uuid, std.Uuid) },
@@ -279,6 +311,18 @@ pub fn RowBatch.add_absent(mut b: RowBatch) {
     b.start_row()
     let end = b.bytes.len()
     b.heads.push(RowHead { id: std.Uuid.nil(), number: 0, start: ABSENT, end })
+}
+
+/// Makes room for just `more` rows after the ones it has.
+priv fn RowBatch.make_room(mut b: RowBatch, more: u64) {
+    b.most_rows = b.heads.len() + more
+    b.most_bytes = std.u64.MAX
+}
+
+/// Drops every item after the first `len`.
+priv fn RowBatch.cut(mut b: RowBatch, len: u64) {
+    b.heads.truncate(len)
+    b.bytes.truncate(b.end_of_last())
 }
 
 @inline
