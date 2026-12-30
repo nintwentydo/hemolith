@@ -3,6 +3,7 @@
 Run it with python3 conformance/reference/serve.py.
 """
 import json
+import resource
 import sys
 from pathlib import Path
 
@@ -68,7 +69,13 @@ class Server:
         return {"error": found}
 
 
+def cap_memory(most=2**30):
+    """Holds this process to a gigabyte, so a huge request is refused and doesn't take the whole machine's memory."""
+    resource.setrlimit(resource.RLIMIT_AS, (most, resource.getrlimit(resource.RLIMIT_AS)[1]))
+
+
 def main():
+    cap_memory()
     server = Server(int(sys.argv[1]) if len(sys.argv) > 1 else MOST_WORK)
     for raw in sys.stdin.buffer:
         print(json.dumps(server.answer(raw)), flush=True)

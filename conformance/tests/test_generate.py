@@ -19,6 +19,7 @@ from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
 from conformance.reader import Reader
 from conformance.reference import text as t
+from conformance.reference.evaluate import Ranked
 from conformance.tests.liar import LIES
 from conformance.to_sql import Disagree, Skip, translate
 
@@ -99,7 +100,7 @@ class Translating(unittest.TestCase):
 class Making(unittest.TestCase):
     def setUp(self):
         self.cases = []
-        for seed in (1, 2, 3):
+        for seed in (1, 2, 3, 4, 5):
             maker = Maker(seed)
             for n in range(120):
                 if n % 8 == 0:
@@ -194,7 +195,7 @@ class Noticing(unittest.TestCase):
 
     def test_rows_that_a_split_loses_are_found(self):
         self.spoil(generate.Checks, "ask", lambda old: lambda self, c, *a, **k: old(
-            self, generate.replace(c, request=tuple(t.parse(c.text.replace("not (", "(")))), *a, **k))
+            self, generate.replace(c, request=tuple(t.parse(c.text.replace("where not ", "where ")))), *a, **k))
         with self.assertRaisesRegex(Different, "split the rows"):
             Checks(None).check(case("select id from Shop where cost > 0"))
 
@@ -203,6 +204,23 @@ class Noticing(unittest.TestCase):
         self.spoil(generate, "loose", lambda old: lambda answer: Loose.in_order([tuple(map(str, r)) for r in answer.rows.first()]))
         with self.assertRaisesRegex(Different, "stored in another order"):
             Checks(None).check(case("select id from Shop"))
+
+    def test_a_tie_that_is_not_there_is_found(self):
+        # Every order would pass as an answer to this, so only counting the ties shows it.
+        def tied(old):
+            def ask(self, *args, **more):
+                asked = old(self, *args, **more)
+                members = tuple(m for group, _ in asked.answer.rows.groups for m in group)
+                asked.answer = generate.dataclasses.replace(asked.answer, rows=Ranked(((members, len(members)),)))
+                return asked
+            return ask
+        checks = Checks("sqlite")
+        self.addCleanup(checks.close)
+        self.assertEqual(checks.check(case("select cost from Shop order by cost")), "agreed")
+        self.spoil(generate.Checks, "ask", tied)
+        self.spoil(generate.Checks, "shuffled", lambda old: lambda *args: None)
+        with self.assertRaisesRegex(Different, "has ties of"):
+            checks.check(case("select cost from Shop order by cost"))
 
     def test_every_kind_of_lie_from_a_program_is_found(self):
         only_the_runner = {"nothing", "vague-message", "another-row-changes", "a-row-goes", "a-table-goes", "a-field-goes"}

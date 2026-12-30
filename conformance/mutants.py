@@ -221,12 +221,12 @@ def try_mistake(mistake, questions, options):
         results = ask_all(questions, Program(command, options.timeout), patience=3)
         caught = [q.title if q else "after the last question" for q, outcome, _ in results if outcome != "passed"]
         if not caught and options.with_generator:
-            found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", "sqlite",
+            found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
                                     "--count", str(options.count), "--quiet"], capture_output=True, text=True)
             if found.returncode == 1:
                 caught = ["generate.py"]
             elif found.returncode:
-                return f"generate.py broke: {found.stderr[-500:]}", []
+                return f"generate.py broke with exit code {found.returncode}: {found.stderr[-500:]}", []
     return None, caught
 
 
@@ -235,6 +235,7 @@ def main(args=None):
     parser.add_argument("--only", metavar="TEXT", help="only mistakes with this in their name")
     parser.add_argument("--folder", default=HERE, help="where questions/ and data/ are")
     parser.add_argument("--with-generator", action="store_true", help="also try generate.py on what the questions miss")
+    parser.add_argument("--against", default="sqlite", choices=["sqlite", "postgres"], help="what generate.py compares with")
     parser.add_argument("--count", type=int, default=500, help="how many cases generate.py makes for each mistake")
     parser.add_argument("--timeout", type=float, default=10, help="seconds to wait for each reply")
     parser.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1), help="how many to try at once")

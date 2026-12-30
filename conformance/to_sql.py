@@ -75,6 +75,7 @@ class Scope:
 class Query:
     sql: str
     types: tuple
+    ties: str                       # how many rows tie at each place, before any limit
     ones: tuple                     # queries that each have to count exactly 1
     late: bool                      # whether another `one` depends on the row it's in
 
@@ -540,7 +541,7 @@ class Translator:
             return f"lower(hex({a.code}))" if a.code == "null" else f"case when {a.code} is null then null else lower(hex({a.code})) end"
         if a.kind in ("json", "list") and self.lite:
             return f"json({a.code})"
-        return "null" if a.kind == "null" else a.code
+        return self.pick("null", "null::json") if a.kind == "null" else a.code
 
     def list(self, tree, scope, rows, source):
         small = tree.small
@@ -554,7 +555,7 @@ class Translator:
                 at = [shape(a) for a in tree.args].index(shape(key)) + 1
                 order.append((replace(values[at - 1], code=f"x.v{at}", alias=""), down))
             else:
-                found = self.value(key, scope)
+                found = self.exact_only(self.value(key, scope))
                 columns.append(f"{self.sorting(found)} as o{i}")
                 order.append((Sql(f"x.o{i}", "text"), down))
         if rows.order and not small.order:
@@ -681,9 +682,11 @@ class Translator:
                 self.exact_only(found)
                 made.append(f"{self.sorting(found)} as o{i}")
                 ordering.append(self.ordering(Sql(f"q.o{i}", "text"), down))
-        sql = (f"select {', '.join(f'q.{n}' for n in names)} from (select {'distinct ' if s.distinct else ''}"
-               f"{', '.join(made)} {body}) q" + (f" order by {', '.join(ordering)}" if ordering else "") + self.page(s))
-        return Query(sql, tuple(c.type for c in columns), tuple(self.ones), self.late)
+        rows = f"from (select {'distinct ' if s.distinct else ''}{', '.join(made)} {body}) q"
+        ordered = f"order by {', '.join(ordering)}" if ordering else ""
+        sql = f"select {', '.join(f'q.{n}' for n in names)} {rows} {ordered}{self.page(s)}"
+        ties = f"select count(*) from (select rank() over ({ordered}) as place {rows}) z group by place order by place"
+        return Query(sql, tuple(c.type for c in columns), ties, tuple(self.ones), self.late)
 
     def outputs(self, s, scope):
         columns = [self.value(c.value, scope) for c in s.columns]
