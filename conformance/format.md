@@ -16,6 +16,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 - `ask` runs one request. It can hold several statements. The database carries over to the next line.
 - `dump` gives every row of every table, with every field. The runner uses it to check that nothing else changed.
 - If your program stops, the runner marks that question as failed, starts it again and carries on.
+- When its input closes, your program stops by itself, with exit code 0 and nothing more to say. If it takes longer than the runner's timeout, that's a failure too.
 
 **An answer** has the columns once, then the rows. A request that ends in a change leaves out `columns` and `rows`.
 
@@ -35,7 +36,7 @@ An error is the whole reply. Leave `error` out of an answer, instead of sending 
 - Each line is JSON in UTF-8, with no half of a character pair.
 - A name is in an object once.
 - A number with a point or an exponent is the shortest one that gives its float, and so is any number in a `float` field. That's what Python and JavaScript print. `0.1`, `0.10` and `1e-1` are all fine, because they're the same number. `0.10000000000000001` isn't, and neither are `1e-500` and `-0`.
-- Nothing is nested more than 500 levels deep.
+- Lists and objects are nested at most 500 deep. What's inside the deepest one doesn't count.
 
 A program that's still being built can answer with the code `not_built`. The runner counts those apart, and they still fail the run unless you pass `--allow-not-built`.
 
@@ -74,6 +75,7 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `unknown_table`, `unknown_field`, `unknown_function`, `unknown_param` | A name that isn't there. Where only a table or a small table will do, as in `exists(x)` or `list(y from x)`, it's `unknown_table`. |
 | `duplicate_name` | Two tables, fields, headings or aliases with one name, or one field set twice |
 | `reserved_name` | A word that can't be a name |
+| `long_name` | A name with more than 63 letters |
 | `type_mismatch` | Two types that don't go together, or a condition that isn't true or false |
 | `bad_value` | A value that doesn't fit its type, such as a date that isn't real or a timestamp with no zone |
 | `use_is_null` | `= null` and its relatives |
@@ -91,8 +93,10 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `needs_where` | An update or delete with no `where` |
 | `bad_count` | A `limit`, `offset` or number of steps that won't do |
 | `bad_ends` | Ends that can't make a link, or a table with none |
+| `end_inverse` | A way back from one end of a link that goes both ways |
 | `bad_cost` | A cost field that `cheapest` can't use |
-| `bad_rule` | A unique, check, delete or starting value rule that can't work |
+| `bad_field_option` | An option a field already has, such as a second `check`, or one it can't take |
+| `bad_rule` | A rule, index, choice or starting value that can't work |
 | `needs_value` | A required field with no value |
 | `id_taken`, `id_fixed` | An ID that's been used, or an attempt to change one |
 | `not_one` | `one` found none, or several |
@@ -100,9 +104,16 @@ A column's type is one of these names. `decimal` with no places is the result of
 | `missing_row` | A reference to a row that isn't there |
 | `delete_blocked` | Something still points at a deleted row |
 | `number_overflow`, `inexact`, `divide_by_zero` | Arithmetic that has no exact answer |
+| `underflow` | A float result that isn't zero, and is too small for a float to hold |
 | `work_limit` | The request needs too much work |
 
-If your program uses other names, give the runner a JSON file that translates them with `--codes`.
+If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give it a list:
+
+```json
+{"no_such_table": "unknown_table", "bad_limit": ["bad_count", "syntax"]}
+```
+
+A refusal passes if the expected code is in the list. The runner then says how many refusals needed a list and which codes they were, because a long list can hide a real mistake. Keep them short.
 
 ## Writing a question
 
@@ -122,6 +133,8 @@ select sum(cost) from shipment s join warehouse w on w.id = s.origin
 where w.name = 'A' and exists (select 1 from inspection i where i.shipment = s.id)
 ```
 
+Windows line ends are fine too. In a request, a schema or a parameter they stay as they're written, because text there can hold a carriage return.
+
 The lines before the first `---`:
 
 | Line | Means |
@@ -140,7 +153,7 @@ The parts, in the order they happen:
 | `--- answer` | The headings and types as one JSON object, then one JSON array per row. The rows are in order. |
 | `--- answer any order` | The same, but the rows can come in any order |
 | `--- answer tied` | The same, with blank lines between groups of rows that tie. Order only matters between groups. Start a group with `take 2` if a limit keeps only two of its rows. |
-| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain, or `blocked by Inspection.shipment 2`. |
+| `--- refuse unique_clash` | The error code. Lines below it can say `mentions cost`, for a word the message must contain. `delete_blocked` needs a line such as `blocked by Inspection.shipment 2` for each field in the way. |
 | `--- changed 1` | How many rows changed. **Required after any change.** On its own, with no `answer`, it means the request ended in a change. |
 | `--- after` | What's different now, compared with just before the request. **Required after any change.** |
 | `--- sql` | The same question for SQLite and Postgres. `--- sqlite` or `--- postgres` is for one of them. |

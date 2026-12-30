@@ -1,0 +1,181 @@
+/// Each row that can be reached, once, with the fewest steps.
+namespace hemolith.graph
+
+/// A breadth-first search that hands out each row as it finds it. It keeps no distances: rows
+/// are found in order of steps, so one number says how far the newest ones are.
+priv struct Reach {
+    priv table: RowTable,
+    /// Rows met, in the order they were found. The anchor is first.
+    priv rows: Vec<u64>,
+    /// The row whose links are being read.
+    priv at: u64,
+    /// Where the rows one step further away begin.
+    priv level_end: u64,
+    /// Steps to the rows being found now.
+    priv hops: u64,
+    /// The next link to try, in the batch.
+    priv next: u64,
+    priv more: bool,
+    /// How many wanted rows are still to be found, apart from the anchor.
+    priv left: u64,
+    /// Whether the anchor's own way back is wanted, and not found yet.
+    priv wants_home: bool,
+    priv home_hops: Option<u64>,
+
+    /// For the only wanted far row, searching from both ends.
+    priv near: Side,
+    priv far: Side,
+}
+
+/// One end of a two-sided search.
+priv struct Side {
+    priv table: RowTable,
+    priv rows: Vec<u64>,
+    /// The first row not followed yet.
+    priv next: u64,
+}
+
+priv fn new_side() -> Side {
+    Side { table: new_row_table(), rows: [], next: 0 }
+}
+
+priv fn start_side(mut s: Side, row: u64, mut meter: Meter) fails { Stop } {
+    clear_table(mut s.table)
+    s.rows.clear()
+    s.next = 0
+    let _ = find_or_add(mut s.table, row, s.rows, 0, mut meter)?
+    make_room(mut meter, mut s.rows, 1)?
+    s.rows.push(row)
+}
+
+priv fn new_reach() -> Reach {
+    Reach { table: new_row_table(), rows: [], at: 0, level_end: 1, hops: 1, next: 0, more: false, left: 0, wants_home: false, home_hops: .None, near: new_side(), far: new_side() }
+}
+
+/// Starts a search from the anchor for `left` other rows, and for its own way back.
+priv fn start_reach(mut r: Reach, mut kit: Kit, plan: Plan, left: u64, wants_home: bool) needs { Links } fails { Stop } {
+    r.left = left
+    r.wants_home = wants_home
+    r.home_hops = .None
+    if left == 0 && !wants_home { return }
+    clear_table(mut r.table)
+    r.rows.clear()
+    let _ = find_or_add(mut r.table, plan.anchor, r.rows, 0, mut kit.meter)?
+    make_room(mut kit.meter, mut r.rows, 1)?
+    r.rows.push(plan.anchor)
+    r.at = 0
+    r.level_end = 1
+    r.hops = 1
+    open_reached(mut r, mut kit, plan)?
+}
+
+/// Reads the first links of the row at `r.at`.
+priv fn open_reached(mut r: Reach, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
+    spend(mut kit.meter, 1)?
+    keep_links(mut kit.batch, 0)
+    r.next = 0
+    r.more = read_links(mut kit, r.rows[r.at], plan.way, .None, kit.room)?
+    touch_slots(r.table, kit.batch.rows)
+}
+
+/// Finds the next far row. Returns false when there are no more, and then `home_hops` is known.
+priv fn next_reached(mut r: Reach, mut kit: Kit, plan: Plan, far: Far) -> bool needs { Links } fails { Stop } {
+    while r.left > 0 || r.wants_home {
+        if r.next < kit.batch.rows.len() {
+            let row = kit.batch.rows[r.next]
+            r.next = r.next + 1
+            let found = r.rows.len()
+            let place = find_or_add(mut r.table, row, r.rows, 0, mut kit.meter)?.to_u64()
+            if place < found {
+                if place == 0 && r.wants_home {
+                    r.wants_home = false
+                    r.home_hops = .Some(r.hops)
+                }
+                continue
+            }
+            make_room(mut kit.meter, mut r.rows, 1)?
+            r.rows.push(row)
+            if r.left > 0 && is_wanted(far, row, mut kit.meter)? {
+                if !far.any { r.left = r.left - 1 }
+                kit.found = Found { near: plan.anchor, far: row, hops: r.hops, cost: .None, has_route: false }
+                return true
+            }
+        } else if r.more {
+            let last = kit.batch.links[r.next - 1]
+            keep_links(mut kit.batch, 0)
+            r.next = 0
+            kit.room = std.num.min(kit.room * 4, MOST_ROOM)
+            r.more = read_links(mut kit, r.rows[r.at], plan.way, .Some(last), kit.room)?
+            touch_slots(r.table, kit.batch.rows)
+        } else {
+            if r.at + 1 >= r.rows.len() { return false }
+            r.at = r.at + 1
+            if r.at == r.level_end {
+                r.level_end = r.rows.len()
+                r.hops = r.hops + 1
+            }
+            open_reached(mut r, mut kit, plan)?
+        }
+    }
+    false
+}
+
+/// The fewest steps from the anchor to `plan.other`.
+///
+/// Each turn follows every waiting row on one side, and adds one step. The first row that both
+/// sides have met is on a shortest route. Had there been a shorter one, an earlier turn would have
+/// met it.
+priv fn find_hops(mut r: Reach, mut kit: Kit, plan: Plan) -> Option<u64> needs { Links } fails { Stop } {
+    start_side(mut r.near, plan.anchor, mut kit.meter)?
+    start_side(mut r.far, plan.other, mut kit.meter)?
+    let ends = new_ends(plan)
+    ends.near.seeks = .Some(plan.other)
+    ends.far.seeks = .Some(plan.anchor)
+    let hops: u64 = 0
+    while true {
+        let near_size = r.near.rows.len() - r.near.next
+        let far_size = r.far.rows.len() - r.far.next
+        if near_size == 0 || far_size == 0 { return .None }
+        hops = hops + 1
+        let is_near = is_near_next(mut ends, mut kit, near_size, far_size)?
+        // One link joins the two rows, and nothing is shorter than that.
+        if ends.near.is_joined || ends.far.is_joined { return .Some(1) }
+        let met = if is_near {
+            spread_side(mut r.near, r.far, mut kit, plan.way)?
+        } else {
+            spread_side(mut r.far, r.near, mut kit, reversed(plan.way))?
+        }
+        if met { return .Some(hops) }
+    }
+    .None
+}
+
+/// Follows every waiting row on one side. Stops and returns true at a row the other side has met.
+priv fn spread_side(mut s: Side, other: Side, mut kit: Kit, way: Way) -> bool needs { Links } fails { Stop } {
+    let end = s.rows.len()
+    while s.next < end {
+        spend(mut kit.meter, 1)?
+        let row = s.rows[s.next]
+        s.next = s.next + 1
+        let after: Option<u64> = .None
+        while true {
+            keep_links(mut kit.batch, 0)
+            let more = read_links(mut kit, row, way, after, kit.room)?
+            let count = kit.batch.rows.len()
+            touch_slots(s.table, kit.batch.rows)
+            for i in 0..count {
+                let to = kit.batch.rows[i]
+                let met = s.rows.len()
+                let place = find_or_add(mut s.table, to, s.rows, 0, mut kit.meter)?
+                if place.to_u64() < met { continue }
+                make_room(mut kit.meter, mut s.rows, 1)?
+                s.rows.push(to)
+                if find_place(other.table, to, mut kit.meter)? != NO_PLACE { return true }
+            }
+            if !more { break }
+            after = .Some(kit.batch.links[count - 1])
+            kit.room = std.num.min(kit.room * 4, MOST_ROOM)
+        }
+    }
+    false
+}

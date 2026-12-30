@@ -1,0 +1,86 @@
+/// Every route of exactly n steps.
+namespace hemolith.graph
+
+/// One row on the current route, and its links that are still to be tried. The unread links of
+/// every row on the route share the batch, one after the other, so nothing is allocated per row.
+@derive(Copy)
+priv struct Frame {
+    /// Where this row's links begin in the batch.
+    priv from: u64,
+    /// The next link to try.
+    priv next: u64,
+    priv room: u64,
+    priv more: bool,
+}
+
+/// Goes deep first, reading links only as they're needed.
+priv struct Paths {
+    priv steps: u64,
+    priv frames: Vec<Frame>,
+    /// Whether the last answer's final step is still on the route.
+    priv answered: bool,
+    /// For counting links before a long route.
+    priv counted: Layers,
+}
+
+priv fn new_paths(steps: u64) -> Paths {
+    Paths { steps, frames: [], answered: false, counted: new_layers() }
+}
+
+priv fn start_paths(mut p: Paths, mut kit: Kit, plan: Plan) needs { Links } fails { Stop } {
+    p.frames.clear()
+    p.answered = false
+    if p.steps > FEW_STEPS && !has_enough_links(mut p.counted, mut kit, new_first_row(plan.anchor, plan.way, true), plan.both_ways, p.steps)? { return }
+    keep_links(mut kit.batch, 0)
+    clear_used(mut kit.used)
+    start_route(mut kit.route, plan.anchor, plan.from_end, mut kit.meter)?
+    open_frame(mut p, mut kit, plan.anchor, plan.way)?
+}
+
+/// Opens a row and reads its first few links.
+priv fn open_frame(mut p: Paths, mut kit: Kit, row: u64, way: Way) needs { Links } fails { Stop } {
+    spend(mut kit.meter, 1)?
+    make_room(mut kit.meter, mut p.frames, 1)?
+    let from = kit.batch.links.len()
+    let more = read_links(mut kit, row, way, .None, FIRST_ROOM)?
+    p.frames.push(Frame { from, next: from, room: FIRST_ROOM, more })
+}
+
+/// Finds the next route. Returns false when there are no more from this anchor.
+priv fn next_path(mut p: Paths, mut kit: Kit, plan: Plan) -> bool needs { Links } fails { Stop } {
+    if p.answered {
+        pop_step(mut kit.route)
+        p.answered = false
+    }
+    while p.frames.len() > 0 {
+        let depth = p.frames.len()
+        let frame = p.frames[depth - 1]
+        if frame.next < kit.batch.links.len() {
+            p.frames[depth - 1].next = frame.next + 1
+            let link = kit.batch.links[frame.next]
+            let row = kit.batch.rows[frame.next]
+            if is_used(kit.used, link, mut kit.meter)? { continue }
+            push_step(mut kit.route, link, row, mut kit.meter)?
+            if depth == p.steps {
+                p.answered = true
+                kit.found = Found { near: plan.anchor, far: row, hops: p.steps, cost: .None, has_route: true }
+                return true
+            }
+            push_used(mut kit.used, link, mut kit.meter)?
+            open_frame(mut p, mut kit, row, plan.way)?
+        } else if frame.more {
+            let last = kit.batch.links[frame.next - 1]
+            let row = last_row(kit.route)
+            keep_links(mut kit.batch, frame.from)
+            let room = std.num.min(frame.room * 4, MOST_ROOM)
+            let more = read_links(mut kit, row, plan.way, .Some(last), room)?
+            p.frames[depth - 1] = Frame { from: frame.from, next: frame.from, room, more }
+        } else {
+            keep_links(mut kit.batch, frame.from)
+            p.frames.truncate(depth - 1)
+            pop_step(mut kit.route)
+            pop_used(mut kit.used, mut kit.meter)?
+        }
+    }
+    false
+}

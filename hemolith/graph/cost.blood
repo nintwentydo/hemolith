@@ -1,0 +1,163 @@
+/// The exact total cost of a route.
+namespace hemolith.graph
+
+/// A whole number from 0 up to just under 2^128, counted in the cost field's smallest unit.
+/// For a `decimal(2)` field that's hundredths. The largest value means "too big to say", and
+/// sums stop there instead of wrapping round to a small number.
+@derive(Copy, Eq)
+pub struct Cost {
+    priv high: u64,
+    priv low: u64,
+}
+
+priv const TOO_BIG: Cost = Cost { high: 0xFFFF_FFFF_FFFF_FFFF, low: 0xFFFF_FFFF_FFFF_FFFF }
+
+/// Builds a cost from an ordinary number.
+@inline
+pub fn Cost.from_u64(units: u64) -> Cost {
+    Cost { high: 0, low: units }
+}
+
+/// Builds `high * 2^64 + low`. Both halves at their largest is the "too big" value.
+@inline
+pub fn Cost.from_halves(high: u64, low: u64) -> Cost {
+    Cost { high, low }
+}
+
+/// The part above 2^64.
+@inline
+pub fn Cost.high(c: Cost) -> u64 {
+    c.high
+}
+
+/// The part below 2^64.
+@inline
+pub fn Cost.low(c: Cost) -> u64 {
+    c.low
+}
+
+/// Writes the cost as a decimal whole number.
+impl std.Show for Cost {
+    fn show(c: Cost, mut s: str) {
+        if c.high == 0 {
+            std.text.push_u64(mut s, c.low)
+            return
+        }
+        // 2^128 has 39 digits, so three pieces of 19 digits are enough.
+        let (top, middle, last) = split_digits(c)
+        if top > 0 {
+            std.text.push_u64(mut s, top)
+            push_padded(mut s, middle)
+        } else {
+            std.text.push_u64(mut s, middle)
+        }
+        push_padded(mut s, last)
+    }
+}
+
+/// Splits a cost of 2^64 or more into its first digits and two pieces of 19 digits.
+priv fn split_digits(c: Cost) -> (u64, u64, u64) {
+    let chunk: u64 = 10_000_000_000_000_000_000
+    let (upper, rest) = (c.high / chunk, c.high % chunk)
+    let (lower, last) = std.u64.div_rem_wide(std.u64.Wide { hi: rest, lo: c.low }, chunk) ?? (0u64, 0u64)
+    let (top, middle) = std.u64.div_rem_wide(std.u64.Wide { hi: upper, lo: lower }, chunk) ?? (0u64, 0u64)
+    (top, middle, last)
+}
+
+/// Writes exactly 19 digits.
+priv fn push_padded(mut s: str, n: u64) {
+    let unit: u64 = 1_000_000_000_000_000_000
+    while unit > 1 && n < unit {
+        s.push("0")
+        unit = unit / 10
+    }
+    std.text.push_u64(mut s, n)
+}
+
+/// A distance a search can add up and compare: a count of steps, or a `Cost`.
+priv trait Distance {
+    fn zero() -> Self
+    /// Adds without wrapping. A total that's too big stays too big.
+    fn plus(a: Self, b: Self) -> Self
+    fn less(a: Self, b: Self) -> bool
+    fn same(a: Self, b: Self) -> bool
+    fn is_too_big(a: Self) -> bool
+    /// Whether every link counts as one step.
+    fn by_steps() -> bool
+    /// Whether two searches that meet at `best` are finished, when the nearest rows they still
+    /// have to follow are at `near` and `far`.
+    fn is_settled(near: Self, far: Self, best: Self) -> bool
+    /// What link `i` of a batch adds.
+    fn of_link(batch: LinkBatch, i: u64) -> Self
+    /// The total to give the caller, if this distance is one.
+    fn as_cost(a: Self) -> Option<Cost>
+}
+
+/// Steps. A walk can't hold 2^30 rows, so these sums stay far from the largest `u32`.
+impl Distance for u32 {
+    @inline(always)
+    fn zero() -> u32 { 0 }
+
+    @inline(always)
+    fn plus(a: u32, b: u32) -> u32 { a + b }
+
+    @inline(always)
+    fn less(a: u32, b: u32) -> bool { a < b }
+
+    @inline(always)
+    fn same(a: u32, b: u32) -> bool { a == b }
+
+    @inline(always)
+    fn is_too_big(_a: u32) -> bool { false }
+
+    @inline(always)
+    fn by_steps() -> bool { true }
+
+    /// Every link adds a step, so rows still waiting can't tie a total equal to both distances.
+    @inline(always)
+    fn is_settled(near: u32, far: u32, best: u32) -> bool { near + far >= best }
+
+    @inline(always)
+    fn of_link(_batch: LinkBatch, _i: u64) -> u32 { 1 }
+
+    @inline(always)
+    fn as_cost(_a: u32) -> Option<Cost> { .None }
+}
+
+impl Distance for Cost {
+    @inline(always)
+    fn zero() -> Cost { Cost { high: 0, low: 0 } }
+
+    @inline(always)
+    fn plus(a: Cost, b: Cost) -> Cost {
+        let (low, carry) = a.low.carrying_add(b.low, false)
+        let (high, over) = a.high.carrying_add(b.high, carry)
+        if over { TOO_BIG } else { Cost { high, low } }
+    }
+
+    @inline(always)
+    fn less(a: Cost, b: Cost) -> bool {
+        if a.high == b.high { a.low < b.low } else { a.high < b.high }
+    }
+
+    @inline(always)
+    fn same(a: Cost, b: Cost) -> bool { a.low == b.low && a.high == b.high }
+
+    @inline(always)
+    fn is_too_big(a: Cost) -> bool { Distance.same<Cost>(a, TOO_BIG) }
+
+    @inline(always)
+    fn by_steps() -> bool { false }
+
+    /// A free link between two waiting rows could still tie, so equal isn't enough.
+    @inline(always)
+    fn is_settled(near: Cost, far: Cost, best: Cost) -> bool {
+        Distance.less<Cost>(best, Distance.plus<Cost>(near, far))
+    }
+
+    @inline(always)
+    fn of_link(batch: LinkBatch, i: u64) -> Cost { batch.costs[i] }
+
+    @inline(always)
+    fn as_cost(a: Cost) -> Option<Cost> { .Some(a) }
+}
