@@ -59,7 +59,7 @@ class Scope:
     name: str | None
     outer: "Scope | None"
     route: dict | None = None
-    keys: list | None = None        # (shape, Sql) for each group key, once rows are in groups
+    keys: list | None = None        # (meaning, Sql) for each group key, once rows are in groups
     totals: list | None = None      # collects what the inner query has to work out for totals
     headings: dict = field(default_factory=dict)
     key_columns: tuple = ()
@@ -211,42 +211,65 @@ class Translator:
         return None
 
     def own(self, name, scope):
-        if scope.row is None:
+        if name not in self.names(scope):
             return None
-        if scope.route is not None:
-            if name not in scope.route:
-                return None
-        else:
-            table = self.tables[scope.row.tables[0]]
-            if name != "id" and name not in table.fields and name not in table.ways:
-                return None
         if scope.keys is not None:
-            key = self.key(("Name", name), scope)
+            key = self.key(self.belongs(name, scope), scope)
             if key:
                 return key
         return self.dot(self.row_of(scope), name)
 
     def key(self, wanted, scope):
-        """The group key this expression repeats, if there is one. `s.cost` and `cost` are the same."""
-        around = scope
-        while around and around.keys is None:
-            around = around.outer
-        if around is None:
-            return None
-        return next((sql for known, sql in around.keys if known == self.bare(wanted, around)), None)
+        """The group key that means the same as an expression, if there is one."""
+        return next((sql for known, sql in scope.keys if known == wanted), None)
 
-    def bare(self, found, scope):
-        if scope.name and found == ("Dot", ("Name", scope.name), found[-1]):
-            return ("Name", found[-1])
-        return tuple(self.bare(x, scope) if isinstance(x, tuple) and x else x for x in found)
+    def meaning(self, tree, scope):
+        """A tree's shape, with the row each name belongs to in place of the row's own name. So `s.cost` and `cost` are the
+        same, and what a row inside a function is called doesn't matter."""
+        if isinstance(tree, tuple):
+            return tuple(self.meaning(x, scope) for x in tree)
+        if isinstance(tree, t.Name):
+            return ("Heading", tree.name) if tree.name in scope.headings else self.belongs(tree.name, scope)
+        if isinstance(tree, t.Dot):
+            base = self.belongs(tree.base.name, scope) if isinstance(tree.base, t.Name) else self.meaning(tree.base, scope)
+            return "Dot", base, tree.name
+        if isinstance(tree, t.Call):
+            scope, small = scope.ungrouped, None
+            tree = self.counted(tree, scope)
+            if tree.small:
+                source = self.meaning(tree.small.source, scope)
+                scope = self.within(self.rows(tree.small.source, scope), tree.small, scope)
+                small = source, *(self.meaning(getattr(tree.small, x), scope) for x in ("where", "order", "limit", "offset"))
+            return "Call", tree.name, tree.how, self.meaning(tree.args, scope), small
+        if dataclasses.is_dataclass(tree):
+            return (type(tree).__name__, *(self.meaning(getattr(tree, f.name), scope) for f in dataclasses.fields(tree)
+                                           if f.name not in ("at", "end")))
+        return tree
+
+    def belongs(self, name, scope):
+        """The row or field a name stands for, found in the same order as `lookup`. Rows are numbered from the outside in."""
+        around, rows = scope, []
+        while around:
+            rows.append(around)
+            around = around.outer
+        if name in self.names(scope):
+            return "Dot", ("Row", len(rows)), name
+        return next((("Row", len(rows) - i) for i, row in enumerate(rows) if row.name == name), ("Name", name))
+
+    def names(self, scope):
+        """The names a row has itself."""
+        if scope.row is None or scope.route is not None:
+            return set(scope.route or ())
+        table = self.tables[scope.row.tables[0]]
+        return {"id", *table.fields, *table.ways}
 
     def row_of(self, scope):
         if scope.keys is None:
             return scope.row
-        for known, sql in scope.keys:
-            if known == ("Name", scope.name):
-                return sql
-        raise Disagree("A column isn't the same for every row of its group, and the reference let it through.")
+        found = self.key(("Row", 1), scope)         # Only the statement's own rows are ever in groups.
+        if found is None:
+            raise Disagree("A column isn't the same for every row of its group, and the reference let it through.")
+        return found
 
     def dot(self, base, name):
         if base.kind == "route":
@@ -299,8 +322,8 @@ class Translator:
     # Expressions
 
     def value(self, tree, scope):
-        if scope.keys is not None and not self.bare_names(tree) & scope.headings.keys():
-            key = self.key(shape(tree), scope)
+        if scope.keys is not None:
+            key = self.key(self.meaning(tree, scope), scope)
             if key:
                 return key
         match tree:
@@ -333,7 +356,7 @@ class Translator:
             case t.Not():
                 return Sql(f"(not {self.condition(tree.value, scope)})", "boolean")
             case t.Logic():
-                first, used = self.start_key(tree.parts, lambda n: t.Logic(0, 0, tree.word, tree.parts[:n]), 2, scope)
+                first, used = self.start_key(tree, scope)
                 said = [first.code] if first else []
                 said += [self.condition(p, scope) for p in tree.parts[used:]]
                 return Sql("(" + f" {tree.word} ".join(said) + ")", "boolean")
@@ -362,17 +385,17 @@ class Translator:
     def as_number(self, a):
         return self.number(a.raw) if a.kind == "text" and a.soft == "param" else a
 
-    def start_key(self, parts, start, least, scope):
+    def start_key(self, tree, scope):
         """The longest group key that starts a longer sum, or a longer run of `and` or `or`, and how many parts it takes.
         A key's own parts might vary in the group, so this has to come first."""
-        for n in range(len(parts) - 1, least - 1, -1) if scope.keys is not None else ():
-            found = None if self.bare_names(start(n)) & scope.headings.keys() else self.key(shape(start(n)), scope)
-            if found:
-                return found, n
-        return None, 0
+        if not scope.keys:
+            return None, 0
+        *kind, parts = self.meaning(tree, scope)
+        found = [(sql, len(known[-1])) for known, sql in scope.keys if [*known[:-1]] == kind and known[-1] == parts[:len(known[-1])]]
+        return max(found, key=lambda x: x[1], default=(None, 0))
 
     def arithmetic(self, tree, scope):
-        first, used = self.start_key(tree.rest, lambda n: t.Arithmetic(0, 0, tree.first, tree.rest[:n]), 1, scope)
+        first, used = self.start_key(tree, scope)
         rest = tree.rest[used:]
         values = [first or self.value(tree.first, scope), *(self.value(n, scope) for _, n in rest)]
         if any(v.kind == "float" for v in values):
@@ -435,15 +458,15 @@ class Translator:
     # Functions
 
     def call(self, tree, scope):
-        if tree.small is None:
-            arg = tree.args[0]
-            if tree.name == "count" and isinstance(arg, (t.Name, t.Dot)):
-                if self.rows(arg, scope.ungrouped, quiet=True):
-                    rows = self.rows(arg, scope)
-                    small = t.Small(0, 0, arg)
-                    return self.local(replace(tree, args=(t.Star(0, 0),), small=small), scope, rows)
-            return self.total(tree, scope)
-        return self.local(tree, scope, self.rows(tree.small.source, scope))
+        tree = self.counted(tree, scope)
+        return self.local(tree, scope, self.rows(tree.small.source, scope)) if tree.small else self.total(tree, scope)
+
+    def counted(self, tree, scope):
+        """`count(kids)` as `count(* from kids)`, if kids is a small table. Anything else stays as it is."""
+        if tree.name == "count" and tree.small is None and isinstance(tree.args[0], (t.Name, t.Dot)):
+            if self.rows(tree.args[0], scope.ungrouped, quiet=True):
+                return replace(tree, args=(t.Star(0, 0),), small=t.Small(0, 0, tree.args[0]))
+        return tree
 
     def rows(self, tree, scope, quiet=False):
         found = None
@@ -463,14 +486,16 @@ class Translator:
     def lookup_rows(self, name, scope):
         if scope.keys is not None and scope.route is None and scope.row is not None:
             # In a group, a field that varies is a mistake, but a table of the same name isn't.
-            table = self.tables[scope.row.tables[0]]
-            if name not in table.fields and name not in table.ways and name != "id":
+            if name not in self.names(scope):
                 return None
         return self.lookup(name, scope)
 
+    def within(self, rows, small, scope):
+        """Where names are read inside a function over a small table."""
+        return Scope(Sql(f"{rows.alias}.\"id\"", "row", tables=(rows.table,), alias=rows.alias), small.alias, scope)
+
     def local(self, tree, scope, rows):
-        small = tree.small
-        inner = Scope(Sql(f"{rows.alias}.\"id\"", "row", tables=(rows.table,), alias=rows.alias), small.alias, scope)
+        small, inner = tree.small, self.within(rows, tree.small, scope)
         where = [rows.where] if rows.where else []
         if small.where:
             where.append(self.condition(small.where, inner))
@@ -501,15 +526,11 @@ class Translator:
         while around:
             names.add(around.name)
             around = around.outer
-        own = set()
-        if scope.row is not None:
-            own = set(scope.route or {}) or {"id", *self.tables[scope.row.tables[0]].fields,
-                                             *self.tables[scope.row.tables[0]].ways}
         source = tree.small.source
         while isinstance(source, t.Dot):
             source = source.base
         first = source.name if isinstance(source, t.Name) else None
-        return first in own or bool(self.words(tree) & (names - {None}))
+        return first in self.names(scope) or bool(self.words(tree) & (names - {None}))
 
     def bare_names(self, tree):
         """The names in `order by` that could be headings. Inside a function or before a dot, they can't be."""
@@ -761,7 +782,7 @@ class Translator:
         found = [self.value(g, scope) for g in s.group]
         for key in found:
             self.exact_only(key)
-        keys = [(self.bare(shape(g), scope), replace(k, code=f"g.k{i}", alias="", raw=None, soft=""))
+        keys = [(self.meaning(g, scope), replace(k, code=f"g.k{i}", alias="", raw=None, soft=""))
                 for i, (g, k) in enumerate(zip(s.group, found), 1)]
         group_by = f" group by {', '.join(f'g.k{i}' for i in range(1, len(found) + 1))}" if found else ""
         return f"from {source}{where}", replace(scope, keys=keys, totals=[], group_by=group_by, key_columns=tuple(

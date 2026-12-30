@@ -100,6 +100,34 @@ class Translating(unittest.TestCase):
         with self.assertRaises(Disagree):
             sql(f"select parent is not null and cost is null and count(*) > 0 as x from Shop group by {key}")
 
+    def test_a_key_is_the_same_whatever_its_inner_rows_are_called(self):
+        """Shop 1 costs 5, shop 2 has no cost, and shop 3 costs -2. So there is a shop that costs 5, and none that costs 6."""
+        here = "exists(Shop as {0} where {0}.cost = 5)"
+        for word, row_2 in [("and", 1), ("or", 1)]:
+            key = f"cost is null {word} " + here.format("q")
+            for x in (here.format("p"), here.format("q"), "exists(Shop where cost = 5)"):
+                for longer in (f"cost is null {word} {x} {word} count(*) > {'0' if word == 'and' else '9'}", f"cost is null {word} {x}"):
+                    with self.subTest(longer):
+                        found = self.ask(f"select {longer} as x, count(*) as n from Shop group by {key} order by n")
+                        self.assertEqual(found, [(1, 1), (0, 2)] if word == "and" else [(1, 3)])
+        sums = self.ask("select cost + count(Shop as p where p.cost = 5) + 1 as x from Shop where cost > -9 group by cost + count(Shop as q where q.cost = 5) order by x")
+        self.assertEqual(sums, [(0,), (7,)])
+
+    def test_another_row_inside_a_key_makes_another_key(self):
+        """A trip has a field called src, so there `src` is that field, whatever the row around it is called."""
+        for x, y in [("exists(Shop as p where p.cost = 5)", "exists(Shop as p where p.cost = 6)"),
+                     ("exists(Shop as p where p.cost = 5)", "exists(Trip as p where p.toll = 5)"),
+                     ("exists(Shop as src where exists(Trip where src.cost = 5))", "exists(Shop as q where exists(Trip where q.cost = 5))"),
+                     ("exists(Shop as p where exists(Shop as q where p.cost = 5))", "exists(Shop as p where exists(Shop as q where q.cost = 5))"),
+                     ("exists(Shop as p where exists(Shop as q where p.cost = 5))", "exists(Shop as q where exists(Shop as p where p.cost = 5))")]:
+            for a, b in ((x, y), (y, x)):
+                for more in ("", " and count(*) > 0"):
+                    with self.subTest(a + more, key=b), self.assertRaises(Disagree):
+                        sql(f"select cost is null and {a}{more} as x from Shop group by cost is null and {b}")
+        found = self.ask("select cost is null and exists(Shop as p where exists(Trip where src.cost = 5)) and count(*) > 0 as x, count(*) as n "
+                         "from Shop group by cost is null and exists(Shop as src where exists(Trip where src.cost = 5)) order by n")
+        self.assertEqual(found, [(1, 1), (0, 2)])
+
     def test_an_index_and_a_typed_id_change_nothing(self):
         plain, more = tables_from(SCHEMA), tables_from(SCHEMA + "; create index on Shop (cost); create index by_toll on Trip (toll, src)")
         self.assertEqual(plain, more)
