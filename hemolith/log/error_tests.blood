@@ -1,0 +1,134 @@
+/// Fails each write, flush and read in turn, and fills the disk at every size.
+namespace hemolith.log
+
+/// What came of one day with one thing going wrong.
+@derive(Copy)
+priv struct After { priv wrong: Option<Wrong> = .None, priv stopped: bool = false, priv records: u64 = 0 }
+
+/// A day with one fault, then the program starts again. Sometimes the power goes first.
+priv fn day_with(f: Faults, seed: u64, cut: Option<u64>) -> After needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(seed)
+        let after = After {}
+        after.wrong = try {
+            new_folder(small())?
+            Drive.set_faults(f)
+            after.stopped = !live(mut a, small(), seed, 30)?
+            if cut is .Some(mix) { Drive.cut(mix) } else { Drive.set_faults(Faults {}) }
+            if !live(mut a, small(), seed + 50, 10)? { fail Wrong.DiskError }
+            come_back(mut a, small())?.close()
+            Option<Wrong>.None
+        } catch { std.sys.IoError { .. } => .Some(Wrong.DiskError), e => .Some(e) }
+        after.records = a.tried.len()
+        after
+    }
+}
+
+/// How many runs there were, how many the fault stopped, and the first that went wrong.
+@derive(Copy)
+priv struct Tally { priv runs: u64 = 0, priv stopped: u64 = 0, priv wrong: Option<Wrong> = .None }
+
+priv fn count(mut t: Tally, a: After) {
+    t.runs += 1
+    if a.stopped { t.stopped += 1 }
+    if t.wrong.is_none() { t.wrong = a.wrong }
+}
+
+test "errors: each write, flush and read failing in turn loses nothing" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let day = seed + 1
+        let c = quiet_counts(day)
+        let faults: Vec<Faults> = Vec.new<Faults>()
+        for n in 1u64..c.writes + 1 { faults.push(Faults { write: n }); faults.push(Faults { short: n }) }
+        for n in 1u64..c.flushes + 1 { faults.push(Faults { flush: n }); faults.push(Faults { flush: n, shows_lost: true }) }
+        for n in 1u64..c.reads + 1 { faults.push(Faults { read: n }) }
+        let t = Tally {}
+        for i in 0u64..faults.len() {
+            for mix in 0u64..6 { count(mut t, day_with(faults[i], day, if mix == 0 { .None } else { .Some(i * 8 + mix) })) }
+        }
+        let _ = dbg("day $day: ${c.writes} writes, ${c.flushes} flushes and ${c.reads} reads, ${t.runs} runs, wrong: ${t.wrong}")
+        assert t.wrong is .None
+        // Every one of them has to end the day, or somebody was told a lie.
+        assert t.stopped == t.runs
+        assert c.writes > 15 && c.flushes > 10 && c.reads > 5
+    }
+}
+
+/// What this day does to the disk when nothing goes wrong.
+priv fn quiet_counts(day: u64) -> Counts needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(day)
+        let fine = try { new_folder(small())?; Drive.set_faults(Faults {}); live(mut a, small(), day, 30)? } catch { _ => false }
+        if fine { Drive.counts() } else { Counts {} }
+    }
+}
+
+/// Fills a log until the disk says no, and checks that it still works. `room` is how big the files can get altogether.
+priv fn fill_up(room: u64) -> (Option<Wrong>, bool) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(room)
+        let refused = false
+        let wrong = try {
+            new_folder(small())?
+            {
+                let log = reopen(mut a, small())?
+                defer log.close()
+                Drive.set_faults(Faults { room })
+                for i in 0u64..60 {
+                    let ok = try { app_adds(mut a, log, SIZES[stir(room + i) % 12], false)?; true } catch { Error.DiskFull => false, _ => fail Wrong.DiskError }
+                    if ok { continue }
+                    refused = true
+                    // Nothing of it was kept, so small records and everyone else's still work, and one that frees space fits.
+                    let fine = try {
+                        if a.tried.len() > 0 { app_waits(mut a, log, a.tried.len())? }
+                        app_adds(mut a, log, 40, true)?
+                        app_waits(mut a, log, a.tried.len())?
+                        app_switches(mut a, log, 0)?
+                        true
+                    } catch { _ => false }
+                    if !fine { fail Wrong.DiskError }
+                }
+                // Failed growth gave its space back.
+                if refused && Drive.size(0) + Drive.size(1) + Drive.size(2) > room { fail Wrong.DiskError }
+            }
+            Drive.cut(room)
+            come_back(mut a, small())?.close()
+            Option<Wrong>.None
+        } catch { std.sys.IoError { .. } => .Some(Wrong.DiskError), e => .Some(e) }
+        (wrong, refused)
+    }
+}
+
+test "errors: a disk that fills at any size only refuses what doesn't fit" (seed: u64) {
+    provide { std.sys.MemFs } {
+        // Both files at their first size, and the root.
+        let least = 16 * BLOCK + BLOCK
+        let refusals: u64 = 0
+        let wrong: Option<Wrong> = .None
+        for i in 0u64..200 {
+            let (w, refused) = fill_up(least + (i * 8 + seed) * 97)
+            if refused { refusals += 1 }
+            if wrong.is_none() { wrong = w }
+        }
+        let _ = dbg("200 disk sizes, $refusals of them refused something, wrong: $wrong")
+        assert wrong is .None
+        assert refusals > 100
+    }
+}
+
+test "errors: a file never grows when it doesn't need to" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        // Block 0 has the first note. With 2 blocks kept back and 1 for a note, 4 are left.
+        for _ in 0u64..4 { app_adds(mut a, log, ROOM - PREFIX, false)? }
+        assert Drive.size(1) == 8 * BLOCK
+        app_waits(mut a, log, 4)?
+        app_adds(mut a, log, ROOM - PREFIX, true)?
+        app_adds(mut a, log, ROOM - PREFIX, true)?
+        assert Drive.size(1) == 8 * BLOCK
+        app_adds(mut a, log, 1, false)?
+        assert Drive.size(1) == 11 * BLOCK && Drive.bytes(1, true).len() == 11 * BLOCK
+    }
+}

@@ -1,0 +1,218 @@
+/// One example of each thing the log should do.
+namespace hemolith.log
+
+/// A log that has just been made and opened.
+priv fn fresh(mut a: App, options: Options) -> Log needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    new_folder(options)?
+    reopen(mut a, options)?
+}
+
+priv fn answer(r: Result<u64, Error>) -> str { match r { .Ok(n) => "$n", .Err(e) => e.code() } }
+
+priv fn waited(log: Log, number: u64) -> str needs { std.sys.Fs } { answer(try { log.wait(number)?; number }) }
+
+test "ordinary: records come back in order after closing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            for i in 0u64..12 { app_adds(mut a, log, SIZES[i], false)? }
+            app_waits(mut a, log, 12)?
+        }
+        come_back(mut a, small())?.close()
+        assert a.tried.len() == 12
+    }
+}
+
+test "ordinary: the time is kept and never used" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let times = [5i64, std.i64.MIN, std.i64.MAX, -1, 0, 5]
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            for t in times { let _ = log.append(t, "x")? }
+            log.wait(6)?
+        }
+        let o = open("/db", newest_root()?.mark, small())?
+        defer o.close()
+        let back: Vec<i64> = Vec.new<i64>()
+        while o.next()? is .Some(r) { back.push(r.time) }
+        assert back == times.to_vec()
+    }
+}
+
+test "ordinary: one save is one write and one flush" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        app_adds(mut a, log, 300, false)?
+        app_adds(mut a, log, 300, false)?
+        let before = Drive.counts()
+        app_waits(mut a, log, 2)?
+        app_waits(mut a, log, 1)?
+        let after = Drive.counts()
+        assert before.edges == 0
+        assert after.writes == 1 && after.flushes == 1
+    }
+}
+
+test "ordinary: a note is one write, no flush, and only when there's something to say" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        log.note()?
+        let quiet = Drive.counts().edges
+        app_adds(mut a, log, 300, false)?
+        log.note()?
+        let pending = Drive.counts().edges
+        app_waits(mut a, log, 1)?
+        log.note()?
+        log.note()?
+        let c = Drive.counts()
+        // It's in a block of its own, straight after the record's.
+        let block = read_block(Drive.bytes(1, false).view_of()[2 * BLOCK..3 * BLOCK])
+        app_switches(mut a, log, 0)?
+        log.note()?
+        assert quiet == 0 && pending == 0
+        assert c.writes == 2 && c.flushes == 1
+        assert block is .Whole { header } && header.kind == .Note && header.safe_blocks == 2 && header.root == 3
+        // After a switch it also says the old file and the new root are safe.
+        let next = read_block(Drive.bytes(0, false).view_of()[0..BLOCK])
+        assert next is .Whole { header: h } && h.kind == .Note && h.previous_blocks == 2 && h.root == 4 && h.base == 1
+    }
+}
+
+test "ordinary: bad calls are refused and change nothing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        Drive.set_faults(Faults {})
+        let huge = Vec.filled<u8>(MAX_RECORD + 1, 1)
+        assert answer(try log.append(0, "")) == "record_empty"
+        assert answer(try log.append(0, huge.view_of())) == "record_too_large"
+        assert waited(log, 1) == "log_no_such_record"
+        assert waited(log, 0) == "log_no_such_record"
+        assert waited(log, std.u64.MAX) == "log_no_such_record"
+        assert Drive.counts().edges == 0
+        app_adds(mut a, log, 1, false)?
+        assert waited(log, 2) == "log_no_such_record"
+        assert waited(log, 1) == "1"
+    }
+}
+
+test "ordinary: the longest record there can be" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let big = Vec.filled<u8>(MAX_RECORD, 7)
+        {
+            let log = fresh(mut a, Options {})?
+            defer log.close()
+            log.wait(log.append(1, big.view_of())?)?
+            log.wait(log.append(2, "after")?)?
+        }
+        let o = open("/db", newest_root()?.mark, Options {})?
+        defer o.close()
+        let first = o.next()?
+        let second = o.next()?
+        assert first is .Some(r) && r.bytes == big
+        assert second is .Some(s) && s.bytes == std.bytes.of_str("after")
+        assert o.next()? is .None
+    }
+}
+
+test "ordinary: starting needs every record read and a safe root" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 9000, false)?
+            app_waits(mut a, log, 1)?
+        }
+        let mark = newest_root()?.mark
+        let logs = (Drive.bytes(0, false), Drive.bytes(1, false))
+        let early = try { open("/db", mark, small())?.start() { m => app_root(a, m)? }?.close(); "started" } catch { std.sys.IoError { .. } => "disk", e => e.code() }
+        let unsafe_root = try {
+            come_back(mut a, small())?.start() { _ => fail broken("no root") }?.close()
+            "started"
+        } catch { std.sys.IoError { .. } => "disk", _ => "something else" }
+        assert early == "log_not_all_read"
+        assert unsafe_root == "disk"
+        assert logs == (Drive.bytes(0, false), Drive.bytes(1, false))
+        come_back(mut a, small())?.close()
+        assert a.tried.len() == 1
+    }
+}
+
+/// Everything there is to call, after the log has stopped.
+priv fn all_refused(log: Log) -> bool needs { std.sys.Fs } {
+    let switched = try { log.finish(log.switch()?) { _ => {} }?; "switched" } catch { e => e.code() }
+    let noted = try { log.note()?; "noted" } catch { e => e.code() }
+    [answer(try log.append(0, "x")), waited(log, 1), switched, noted] == ["log_stopped", "log_stopped", "log_stopped", "log_stopped"]
+}
+
+test "ordinary: a switch whose root isn't safe stops the log" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        {
+            let log = fresh(mut a, small())?
+            defer log.close()
+            app_adds(mut a, log, 300, false)?
+            app_waits(mut a, log, 1)?
+            let old = Drive.bytes(1, false)
+            let failed = try { log.finish(log.switch()?) { _ => fail broken("no root") }?; "finished" } catch { std.sys.IoError { .. } => "disk", e => e.code() }
+            assert failed == "disk"
+            assert all_refused(log)
+            assert old == Drive.bytes(1, false)
+        }
+        come_back(mut a, small())?.close()
+        assert a.tried.len() == 1
+    }
+}
+
+test "ordinary: one switch at a time" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        let log = fresh(mut a, small())?
+        defer log.close()
+        app_adds(mut a, log, 300, false)?
+        let second = ""
+        log.finish(log.switch()?) { m =>
+            second = try { log.finish(log.switch()?) { _ => {} }?; "switched" } catch { e => e.code() }
+            app_root(a, m)?
+        }?
+        assert second == "log_still_switching"
+        app_switches(mut a, log, 0)?
+        app_switches(mut a, log, 0)?
+    }
+}
+
+test "ordinary: another version is refused by name" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        fresh(mut a, small())?.close()
+        let bytes = std.bytes.Bytes.from_vec(Drive.bytes(1, false))
+        bytes.put_u16_le(8, 2)
+        let sum = std.hash.crc32(bytes.view_range(4, BLOCK))
+        bytes.put_u32_le(0, sum)
+        Drive.replace(1, std.bytes.Bytes.into_vec(move bytes))
+        let got = try { come_back(mut a, small())?.close(); Option<Error>.None } catch { Wrong.WontOpen { error } => .Some(error), _ => .None }
+        assert got == .Some(Error.OtherVersion { version: 2 })
+    }
+}
+
+test "ordinary: making a log never goes over one that's there" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        let a = new_app(1)
+        fresh(mut a, small())?.close()
+        let made = try { create("/db", small()) { _ => {} }?; true } catch { std.sys.IoError { .. } => false }
+        assert !made
+    }
+}

@@ -1,4 +1,5 @@
 Package {
     name: "hemolith.log"
-    caps: [.Fs, .Clock]
+    caps: [.Fs]
+    test_caps: [.Scheduler]
 }

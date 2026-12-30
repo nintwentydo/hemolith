@@ -1,0 +1,213 @@
+/// Making the files, and getting every safe record back out of them.
+namespace hemolith.log
+
+/// Far more than anyone could ever use, so a bigger mark is a mistake. Staying under it means adding one can't overflow.
+priv const HIGHEST: u64 = 1 << 62
+/// How many blocks to read at once.
+priv const CHUNK: u64 = 256
+
+/// Makes `log0` and `log1` in `folder`, which has to exist. It won't write over files that are already there.
+/// `make_safe` has to write a root that holds the mark, and flush it.
+pub fn create(folder: str, options: Options, make_safe: Mark -> () from { make_safe } fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    for name in ["log0", "log1"] {
+        let fd = std.sys.Fs.open("$folder/$name", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        fill(fd, 0, first_blocks(options))?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    make_safe(Mark { generation: 1, number: 0 })?
+}
+
+/// What opening found out about one generation.
+priv struct Walk {
+    priv generation: u64,
+    /// How many blocks in a row, from the start of its file, are whole and belong to it.
+    priv found: u64,
+    priv ended: bool,
+    /// The most blocks any of its blocks says are safe.
+    priv safe_blocks: u64,
+    /// What its blocks say came before them. They all have to say the same.
+    priv before: Option<(u64, u64)>,
+}
+
+/// A log that has been checked and is handing over its records. `start` has to be next, or `close` to give up.
+pub linear struct Opening {
+    priv files: Files,
+    priv options: Options,
+    priv mark: Mark,
+    priv size0: u64,
+    priv size1: u64,
+    /// How many blocks to read of the mark's generation and the one after, and the last record in them.
+    priv found: (u64, u64),
+    priv last: u64,
+    priv root_proven: bool,
+
+    /// Which of the two it's reading, and the next block.
+    priv second: bool,
+    priv at: u64,
+    priv read: std.bytes.Bytes,
+    priv read_from: u64,
+    priv joiner: Joiner,
+    priv done: bool,
+}
+
+/// Checks the whole log against the mark in the caller's newest root. Every record from after the mark that could have been
+/// called safe is there, or this refuses.
+pub fn open(folder: str, mark: Mark, options: Options) -> Opening needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if mark.generation == 0 || mark.generation > HIGHEST || mark.number > HIGHEST { fail Error.BadMark }
+    let files = open_files(folder)?
+    errdefer close_files(move files)
+    let size0 = std.sys.Fs.size(files.log0)? / BLOCK
+    let size1 = std.sys.Fs.size(files.log1)? / BLOCK
+    // `create` makes them longer than this and nothing makes them shorter.
+    if size0 < SMALLEST { fail Error.Damaged { file: 0, block: size0 } }
+    if size1 < SMALLEST { fail Error.Damaged { file: 1, block: size1 } }
+
+    let root_proven = false
+    let joiner = new_joiner(mark.number, false)
+    let first = walk(files, if mark.generation % 2 == 0 { size0 } else { size1 }, mark.generation, mark.generation, mut joiner, mut root_proven)?
+    // The first generation has to start right after the root.
+    let fits = match first.before { .Some(b) => b.0 == mark.number, .None => true }
+    // A record that a flush covered is all there. One that stops partway has to come after the last flush.
+    let cut = !between_records(joiner)
+    if !fits || first.safe_blocks > first.found || (cut && first.safe_blocks > joiner.began_in) { fail damaged_at(first) }
+
+    let last = joiner.last
+    let after = new_joiner(last, false)
+    let second = walk(files, if mark.generation % 2 == 0 { size1 } else { size0 }, mark.generation + 1, mark.generation, mut after, mut root_proven)?
+    // The second one began when everything in the first was flushed.
+    if second.before is .Some(b) && (b.0 != last || b.1 > first.found || cut) { fail damaged_at(first) }
+    if second.safe_blocks > second.found || (!between_records(after) && second.safe_blocks > after.began_in) { fail damaged_at(second) }
+
+    Opening {
+        files: move files, options, mark, size0, size1, found: (first.found, second.found), last: after.last, root_proven,
+        second: false, at: 0, read: std.bytes.Bytes.new(), read_from: 0, joiner: new_joiner(mark.number, true), done: false,
+    }
+}
+
+priv fn open_files(folder: str) -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log0 = std.sys.Fs.open("$folder/log0", .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move log0)
+    let log1 = std.sys.Fs.open("$folder/log1", .ReadWrite)?
+    Files { log0: move log0, log1: move log1 }
+}
+
+priv fn damaged_at(w: Walk) -> Error { .Damaged { file: w.generation % 2, block: w.found } }
+
+/// Reads every block of one file. The generation ends at the first block that isn't whole or isn't its own, and what's after that
+/// may be left over from a power cut. But every whole block has to make sense, wherever it is.
+priv fn walk(files: Files, size: u64, generation: u64, newest_root: u64, mut joiner: Joiner, mut root_proven: bool) -> Walk needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let w = Walk { generation, found: 0, ended: false, safe_blocks: 0, before: .None }
+    let read = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < size {
+        let count = std.num.min(size - start, CHUNK)
+        read.clear()
+        let got = std.sys.Fs.read_at(file_of(files, generation), start * BLOCK, count * BLOCK, mut read)?
+        if got != count * BLOCK { fail Error.Damaged { file: generation % 2, block: start + got / BLOCK } }
+        for i in 0u64..count {
+            let block = read.view_range(i * BLOCK, (i + 1) * BLOCK)
+            let index = start + i
+            match read_block(block) {
+                .NotWhole => w.ended = true,
+                .OtherVersion { version } => fail Error.OtherVersion { version },
+                .Whole { header: h } => {
+                    if !makes_sense(h, index, generation % 2, newest_root) { fail Error.Damaged { file: generation % 2, block: index } }
+                    if h.root == newest_root { root_proven = true }
+                    if h.generation != generation { w.ended = true; continue }
+                    let before = (h.base, h.previous_blocks)
+                    if w.before is .Some(b) && b != before { fail Error.Damaged { file: generation % 2, block: index } }
+                    w.before = .Some(before)
+                    w.safe_blocks = std.num.max(w.safe_blocks, h.safe_blocks)
+                    if w.ended { continue }
+                    if !join(mut joiner, h, block) { fail Error.Damaged { file: generation % 2, block: index } }
+                    w.found += 1
+                },
+            }
+        }
+        start += count
+    }
+    w
+}
+
+/// What has to be true of every whole block, even one left over from long ago.
+priv fn makes_sense(h: Header, index: u64, file: u64, newest_root: u64) -> bool {
+    let used_fits = match h.kind { .Records => h.used > 0 && h.used <= ROOM, .Note => h.used == 0, .Unknown => false }
+    used_fits && h.index == index && h.generation % 2 == file && h.generation > 0 && h.generation <= newest_root + 1
+        && h.root <= newest_root && h.root <= h.generation && h.safe_blocks <= index
+}
+
+/// Notes only come between batches.
+priv fn join(mut joiner: Joiner, h: Header, block: [u8]) -> bool {
+    if h.kind == .Note { between_records(joiner) } else { join_block(mut joiner, h.index, block[HEADER..HEADER + h.used]) }
+}
+
+/// The next record after the mark, or nothing once they've all been handed over.
+///
+/// These are every safe record, and maybe a few whole ones that were still on their way to the disk.
+pub fn Opening.next(mut o: Opening) -> Option<Record> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    while true {
+        if o.joiner.ready.pop_front() is .Some(r) { return .Some(r) }
+        if o.done { return .None }
+        let found = if o.second { o.found.1 } else { o.found.0 }
+        if o.at < found { read_next(mut o, found)? }
+        else if !o.second { o.second = true; o.at = 0; o.read.clear() }
+        else if o.joiner.last != o.last { fail Error.Damaged { file: (o.mark.generation + 1) % 2, block: o.at } }
+        else { o.done = true }
+    }
+    .None
+}
+
+/// Reads one more block and checks it all over again, because the disk may not give the same answer twice.
+priv fn read_next(mut o: Opening, found: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let generation = o.mark.generation + (if o.second { 1 } else { 0 })
+    if o.read.is_empty() || (o.at - o.read_from) * BLOCK >= o.read.len() {
+        o.read.clear()
+        o.read_from = o.at
+        let _ = std.sys.Fs.read_at(file_of(o.files, generation), o.at * BLOCK, std.num.min(found - o.at, CHUNK) * BLOCK, mut o.read)?
+    }
+    let from = (o.at - o.read_from) * BLOCK
+    let good = if from + BLOCK > o.read.len() { false } else {
+        let block = o.read.view_range(from, from + BLOCK)
+        match read_block(block) {
+            .Whole { header: h } => h.generation == generation && makes_sense(h, o.at, generation % 2, o.mark.generation) && join(mut o.joiner, h, block),
+            _ => false,
+        }
+    }
+    if !good { fail Error.Damaged { file: generation % 2, block: o.at } }
+    o.at += 1
+}
+
+/// Whether the log shows that the caller's newest root reached the disk. If it doesn't, the root may only be in memory after a
+/// flush that failed, so the caller must not write over the root before it.
+pub fn Opening.root_proven(o: Opening) -> bool { o.root_proven }
+
+/// Gives up without changing anything.
+pub fn Opening.close(move o: Opening) needs { std.sys.Fs } {
+    let Opening { files, .. } = move o
+    close_files(move files)
+}
+
+/// Starts taking new records. `make_safe` has to write a root that holds `mark` and every record so far, and flush it. The log
+/// writes nothing before that has worked, so if it fails, opening again finds the same records.
+pub fn Opening.start(move o: Opening, make_safe: Mark -> () from { make_safe } fails E) -> Log needs { std.sys.Fs } fails { std.sys.IoError, Error, E } {
+    let Opening { files, options, mark: old, size0, size1, last, done, .. } = move o
+    errdefer close_files(move files)
+    if !done { fail Error.NotAllRead }
+    // Leftovers can only be from the root's generation or the one after, so nothing on the disk can pass for this one.
+    let generation = old.generation + 2
+    make_safe(Mark { generation, number: last })?
+
+    let header = Header { kind: .Note, used: 0, generation, index: 0, safe_blocks: 0, previous_blocks: 0, base: last, root: generation }
+    let fd = file_of(files, generation)
+    put(fd, 0, build_blocks(header, []).view_of())?
+    flush(fd, true)?
+    Log {
+        files: move files, options,
+        state: std.sync.Mutex.new(State {
+            stopped: false, why: .None, generation, base: last, previous_blocks: 0, next_block: 1, safe_blocks: 1, root: generation, said: last, said_root: generation,
+            switching: false, size0, size1, resized: false, pending: std.bytes.Bytes.new(), last, taken: last, safe: last, busy: false, led: false,
+            now: new_gate(false), next: new_gate(true),
+        }),
+    }
+}
