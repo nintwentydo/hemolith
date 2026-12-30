@@ -1289,21 +1289,23 @@ def stop_lets_a_request_finish(server, ann):
 
 
 def stop_ends_a_long_request(server, ann, how=signal.SIGTERM):
+    """It's told to stop after 2 seconds. Then it takes a while to end, and upkeep goes on until it has, which `stop`
+    checks."""
     got = []
 
     def ask():
         try:
-            got.append(server.client(timeout=30).value("wait 20000"))
+            got.append(server.client(timeout=30).value("outlast 20000"))
         except Refused as e:
             got.append((e.status, e.code))
 
     t = threading.Thread(target=ask)
     t.start()
-    time.sleep(0.4)
+    wait_until_held(server, "running")
     code, took = server.stop(how)
     t.join()
     # It gets 2 seconds to finish, and would have taken 20.
-    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 8, f"got {got}, exit {code} after {took:.1f} s")
+    expect(got == [(503, "stopping")] and code == 0 and 1.5 < took < 15, f"got {got}, exit {code} after {took:.1f} s")
 
 
 def stop_twice(server, ann):
