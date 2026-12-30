@@ -1,0 +1,261 @@
+// A database that's too simple to be wrong: plain lists, and every question answered by looking at every
+// row. The random tests compare [[Tables.InMemory]] with it.
+//
+// It knows fields by name, never by slot, and it never makes a key. So it can't share a mistake with the
+// layer about either.
+namespace hemolith.run
+
+priv struct Plain {
+    schema: hemolith.schema.Schema,
+    /// Every row there ever was, in every table, in the order they came. That's also number order.
+    rows: Vec<PlainRow>,
+    replies: Vec<SavedReply>,
+}
+
+priv struct PlainRow { table: u32, number: u64, id: std.Uuid, here: bool, is_deleted_now: bool, cells: Vec<PlainCell> }
+
+priv struct PlainCell { field: str, value: hemolith.value.Value }
+
+/// Each row as text, so that a failed check says something useful.
+priv fn plain_text(r: PlainRow) -> str {
+    let parts = ["${c.field}=${c.value}" for c in r.cells]
+    "${r.number} ${r.id} ${std.text.join(parts, " ")}"
+}
+
+priv fn plain_cell(r: PlainRow, field: str) -> hemolith.value.Value {
+    for c in r.cells { if c.field == field { return c.value.clone() } }
+    .Missing
+}
+
+priv fn plain_set(mut r: PlainRow, field: str, move value: hemolith.value.Value) {
+    for i in 0..r.cells.len() { if r.cells[i].field == field { r.cells[i].value = value; return } }
+    r.cells.push(PlainCell { field: field.clone(), value })
+}
+
+priv fn plain_at(m: Plain, table: u32, id: std.Uuid) -> Option<u64> {
+    for i in 0..m.rows.len() { if m.rows[i].table == table && m.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn plain_here(m: Plain, table: u32, id: std.Uuid) -> bool {
+    match plain_at(m, table, id) { .Some(i) => m.rows[i].here, .None => false }
+}
+
+/// The highest number the table ever gave out.
+priv fn plain_last(m: Plain, table: u32) -> u64 {
+    let last: u64 = 0
+    for r in m.rows { if r.table == table { last = r.number } }
+    last
+}
+
+/// The rows that are there now, as positions in `rows`, in ascending row number.
+priv fn plain_rows(m: Plain, table: u32) -> Vec<u64> { [i for i in 0..m.rows.len() if m.rows[i].table == table && m.rows[i].here] }
+
+/// The bytes a request would write for these values.
+priv fn plain_bytes(schema: hemolith.schema.Schema, r: PlainRow) -> Vec<u8> fails { hemolith.value.Error } {
+    let out: Vec<u8> = []
+    if schema.table(r.table) is .Some(t) {
+        let values: Vec<hemolith.value.Value> = [.Missing for _ in 0..t.next_slot.to_u64()]
+        for f in t.fields { values[f.slot.to_u64()] = plain_cell(r, f.name) }
+        hemolith.value.push_row(mut out, t.version, t.slots(), values)?
+    }
+    out
+}
+
+/// What a row from the layer says, in the same words as [[plain_text]].
+priv fn plain_read(schema: hemolith.schema.Schema, table: u32, number: u64, id: std.Uuid, bytes: [u8]) -> str {
+    let .Some(t) = schema.table(table) else { return "no table" }
+    let .Some(row) = hemolith.value.Row.open(bytes) else { return "damaged" }
+    let cells: Vec<PlainCell> = []
+    for f in t.fields {
+        let value: hemolith.value.Value = match row.value(f.slot.to_u64(), f.kind) {
+            .Here(v) => v,
+            .Missing => .Missing,
+            .NotYet => f.before.clone(),
+            .Damaged => .Text("DAMAGED"),
+        }
+        cells.push(PlainCell { field: f.name.clone(), value })
+    }
+    plain_text(PlainRow { table, number, id, here: true, is_deleted_now: false, cells })
+}
+
+/// One reference field, by name.
+priv struct PlainLink { table: u32, table_name: str, field: str, slot: u16, index: u32, rule: hemolith.schema.OnDelete, targets: Vec<u32> }
+
+priv fn plain_links(schema: hemolith.schema.Schema) -> Vec<PlainLink> {
+    let links: Vec<PlainLink> = []
+    for t in schema.tables() {
+        for f in t.fields {
+            if f.kind is .Reference(targets) {
+                links.push(PlainLink { table: t.number, table_name: t.name.clone(), field: f.name.clone(), slot: f.slot, index: f.index ?? 0, rule: f.on_delete, targets: targets.clone() })
+            }
+        }
+    }
+    links
+}
+
+priv fn plain_points(r: PlainRow, field: str, table: u32, id: std.Uuid) -> bool {
+    if plain_cell(r, field) is .Reference(to) { to.table == table && to.id == id } else { false }
+}
+
+/// Deletes rows the slow way. Gives every row that was cleared, or `.None` if that's more than `most`.
+priv fn plain_delete(mut m: Plain, table: u32, numbers: Vec<u64>, most: u64) -> Option<Vec<RowAt>> {
+    let links = plain_links(m.schema)
+    let going: Vec<bool> = [r.table == table && r.here && numbers.contains(r.number) for r in m.rows]
+    // Round and round until nothing new goes.
+    let moved = true
+    while moved {
+        moved = false
+        for i in 0..m.rows.len() {
+            if going[i] || !m.rows[i].here { continue }
+            for l in links {
+                if l.table != m.rows[i].table || !(l.rule is .Cascade) { continue }
+                for j in 0..m.rows.len() {
+                    if going[j] && !going[i] && plain_points(m.rows[i], l.field, m.rows[j].table, m.rows[j].id) {
+                        going[i] = true
+                        moved = true
+                    }
+                }
+            }
+        }
+    }
+    let touched: u64 = 0
+    for g in going { if g { touched += 1 } }
+    let cleared: Vec<RowAt> = []
+    for i in 0..m.rows.len() {
+        if going[i] || !m.rows[i].here { continue }
+        let lost = false
+        for l in links {
+            if l.table != m.rows[i].table || !(l.rule is .SetNull) { continue }
+            for j in 0..m.rows.len() {
+                if going[j] && plain_points(m.rows[i], l.field, m.rows[j].table, m.rows[j].id) {
+                    plain_set(mut m.rows[i], l.field, .Missing)
+                    lost = true
+                }
+            }
+        }
+        if lost { cleared.push(RowAt { table: m.rows[i].table, number: m.rows[i].number }) }
+    }
+    if touched + cleared.len() > most { return .None }
+    for i in 0..m.rows.len() {
+        if going[i] {
+            m.rows[i].here = false
+            m.rows[i].is_deleted_now = true
+        }
+    }
+    .Some(cleared)
+}
+
+/// What the parts of an index or a unique rule are, by name.
+priv struct PlainIndex { number: u32, table: u32, is_unique: bool, fields: Vec<str>, kinds: Vec<hemolith.value.FieldType>, descending: Vec<bool>, ends: Option<(u64, u64)> }
+
+priv fn plain_indexes(schema: hemolith.schema.Schema) -> Vec<PlainIndex> {
+    let all: Vec<PlainIndex> = []
+    for t in schema.tables() {
+        for u in t.uniques {
+            let x = PlainIndex { number: u.number, table: t.number, is_unique: true, fields: [], kinds: [], descending: [], ends: .None }
+            for slot in u.fields { if t.field(slot) is .Some(f) { x.fields.push(f.name.clone()); x.kinds.push(f.kind.clone()); x.descending.push(false) } }
+            if t.ends is .Some(.Between { a, b }) {
+                let at: Vec<u64> = [i for i in 0..u.fields.len() if u.fields[i] == a || u.fields[i] == b]
+                if at.len() == 2 { x.ends = .Some((at[0], at[1])) }
+            }
+            all.push(x)
+        }
+        for i in t.indexes {
+            let x = PlainIndex { number: i.number, table: t.number, is_unique: false, fields: [], kinds: [], descending: [], ends: .None }
+            for each in i.fields { if t.field(each.slot) is .Some(f) { x.fields.push(f.name.clone()); x.kinds.push(f.kind.clone()); x.descending.push(each.descending) } }
+            all.push(x)
+        }
+    }
+    all
+}
+
+/// A row's values in an index. The two ends of a link that goes both ways come smaller first.
+priv fn plain_values(x: PlainIndex, r: PlainRow) -> Vec<hemolith.value.Value> fails { hemolith.value.Error } {
+    let values = [plain_cell(r, field) for field in x.fields]
+    if x.ends is .Some((a, b)) {
+        if hemolith.value.sort_order(values[a], values[b], false)? is .Greater { values.swap(a, b) }
+    }
+    values
+}
+
+/// Compares two rows' values, or the first few of them.
+priv fn plain_order(x: PlainIndex, a: Vec<hemolith.value.Value>, b: Vec<hemolith.value.Value>, count: u64) -> Ordering fails { hemolith.value.Error } {
+    for i in 0..count {
+        let o = hemolith.value.sort_order(a[i], b[i], x.descending[i])?
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+/// Every row of an index's table, in its order, as positions in `rows`.
+priv fn plain_sorted(m: Plain, x: PlainIndex) -> Vec<u64> fails { hemolith.value.Error } {
+    let sorted: Vec<u64> = []
+    for i in plain_rows(m, x.table) {
+        let values = plain_values(x, m.rows[i])?
+        let at = sorted.len()
+        sorted.push(i)
+        // Rows come in number order, so one that ties goes after those it ties with.
+        while at > 0 {
+            let before = plain_values(x, m.rows[sorted[at - 1]])?
+            if !(plain_order(x, before, values, x.fields.len())? is .Greater) { break }
+            sorted.swap(at - 1, at)
+            at -= 1
+        }
+    }
+    sorted
+}
+
+/// Whether two rows clash under a unique rule.
+priv fn plain_clash(x: PlainIndex, a: PlainRow, b: PlainRow) -> bool fails { hemolith.value.Error } {
+    let (v, w) = (plain_values(x, a)?, plain_values(x, b)?)
+    for i in 0..v.len() { if v[i].is_missing() || w[i].is_missing() { return false } }
+    plain_order(x, v, w, v.len())? is .Equal
+}
+
+/// Why a request can't finish, in the order the layer has to look.
+priv enum PlainEnd { Fine, Clash, Blocked(Vec<Blocker>), Missing }
+
+priv fn plain_end(m: Plain) -> PlainEnd fails { hemolith.value.Error } {
+    for x in plain_indexes(m.schema) { if x.is_unique && plain_has_clash(m, x)? { return .Clash } }
+    let blockers: Vec<Blocker> = []
+    let missing = false
+    for l in plain_links(m.schema) {
+        let blocker = Blocker { table: l.table, slot: l.slot, count: 0, first: [] }
+        for i in plain_rows(m, l.table) {
+            let .Reference(to) = plain_cell(m.rows[i], l.field) else { continue }
+            if plain_here(m, to.table, to.id) { continue }
+            let deleted = match plain_at(m, to.table, to.id) { .Some(j) => m.rows[j].is_deleted_now, .None => false }
+            if !deleted {
+                missing = true
+                continue
+            }
+            blocker.count += 1
+            if blocker.first.len() < 5 { blocker.first.push(m.rows[i].id) }
+        }
+        if blocker.count > 0 { blockers.push(blocker) }
+    }
+    if !blockers.is_empty() { return .Blocked(blockers) }
+    if missing { .Missing } else { .Fine }
+}
+
+priv fn plain_has_clash(m: Plain, x: PlainIndex) -> bool fails { hemolith.value.Error } {
+    let rows = plain_rows(m, x.table)
+    for i in 0..rows.len() { for j in 0..i { if plain_clash(x, m.rows[rows[j]], m.rows[rows[i]])? { return true } } }
+    false
+}
+
+/// Pseudo-random numbers that are the same on every run.
+@derive(Copy)
+priv struct PlainDice { state: u64 }
+
+@overflow(wrap)
+priv fn pick(mut d: PlainDice, n: u64) -> u64 {
+    d.state += 0x9E37_79B9_7F4A_7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    (z ^ (z >> 31)) % n
+}
+
+priv fn chance(mut d: PlainDice, percent: u64) -> bool { pick(mut d, 100) < percent }

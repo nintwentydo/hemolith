@@ -1,0 +1,208 @@
+// Moving a [[MemoryStore]] to a new schema.
+//
+// New rows are worked out before anything changes. Then the old schema, and everything that isn't in
+// the new one, goes in the log in one piece, so undoing puts it all back.
+namespace hemolith.run
+
+/// What there was before the structure changed.
+priv struct MemBefore {
+    schema: hemolith.schema.Schema,
+    /// Tables and indexes that the new schema doesn't have.
+    tables: Vec<MemTable>,
+    indexes: Vec<MemIndex>,
+    rewritten: Vec<MemRewritten>,
+}
+
+/// The bytes of every row of a table, in order of row number.
+priv struct MemRewritten { table: u32, rows: Vec<Vec<u8>> }
+
+/// Where a field of the new schema gets its value from in a saved row.
+priv struct MemSource {
+    /// The field as it was, or as it is if it's new. Either way, this reads a saved row.
+    part: MemPart,
+    /// The step that turns it into another type, and the choices that become others.
+    rewrite: Option<(u64, Vec<hemolith.schema.ChoiceMove>)>,
+}
+
+priv fn mem_restructure(mut s: MemState, next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) fails { ChangeError } {
+    mem_start(mut s)?
+    for i in 0..steps.len() {
+        if !(steps[i].work is .NeedsNoRows) { continue }
+        let .Some(t) = mem_table_at(s, steps[i].table) else { continue }
+        for row in s.tables[t].rows { if !row.bytes.is_empty() { fail .NotEmpty { step: i } } }
+    }
+    let rewritten: Vec<MemRewritten> = []
+    for t in s.tables {
+        let .Some(was) = s.schema.table(t.number) else { continue }
+        let .Some(now) = next.table(t.number) else { continue }
+        if mem_new_bytes(t, was, now, next, steps)? is .Some(rows) { rewritten.push(MemRewritten { table: t.number, rows }) }
+    }
+    let before = MemBefore { schema: std.mem.replace(mut s.schema, next.clone()), tables: [], indexes: [], rewritten: mem_swap_rows(mut s, move rewritten) }
+    let kept: Vec<MemTable> = []
+    for t in move std.mem.take(mut s.tables) {
+        if next.table(t.number).is_some() { kept.push(move t) } else { before.tables.push(move t) }
+    }
+    s.tables = kept
+    for t in next.tables() {
+        if mem_table_at(s, t.number).is_some() { continue }
+        s.tables.push(MemTable { number: t.number, rows: [], numbers: std.SecureMap.with_key(s.key) })
+        s.tables.sort_by { a, b => a.number.cmp(b.number) }
+    }
+    let (new, gone) = mem_match_indexes(mut s)
+    before.indexes = gone
+    // In the log before anything else can fail, so an undo finds it.
+    s.log.push(.Structure(before))
+    for number in new { mem_build(mut s, number)? }
+    s.phase = .Open
+}
+
+/// Puts back what [[mem_restructure]] took away. Changes to rows since then have been undone already.
+priv fn mem_restore(mut s: MemState, move before: MemBefore) -> bool {
+    let MemBefore { schema, tables, indexes, rewritten } = move before
+    s.schema = schema
+    s.tables.append_move(move tables)
+    let settled = s.schema.clone()
+    s.tables.retain { t => settled.table(t.number).is_some() }
+    s.tables.sort_by { a, b => a.number.cmp(b.number) }
+    let _ = mem_swap_rows(mut s, move rewritten)
+    s.indexes.append_move(move indexes)
+    let (new, _) = mem_match_indexes(mut s)
+    // Every index of the old schema was either kept or put away.
+    new.is_empty()
+}
+
+/// Gives tables other bytes for their rows, and gives back the ones they had. Indexes don't change here,
+/// because a field that's rewritten gets a new slot, and that gives its indexes new numbers.
+priv fn mem_swap_rows(mut s: MemState, move all: Vec<MemRewritten>) -> Vec<MemRewritten> {
+    for i in 0..all.len() {
+        let .Some(t) = mem_table_at(s, all[i].table) else { continue }
+        for j in 0..std.num.min(all[i].rows.len(), s.tables[t].rows.len()) { std.mem.swap(mut all[i].rows[j], mut s.tables[t].rows[j].bytes) }
+    }
+    all
+}
+
+/// Makes the list of indexes match the schema. One that was there keeps its entries. Gives the numbers
+/// of the new ones, which are still empty, and the ones the schema doesn't have.
+priv fn mem_match_indexes(mut s: MemState) -> (Vec<u32>, Vec<MemIndex>) {
+    let old = std.mem.take(mut s.indexes)
+    s.indexes = mem_indexes_of(s.schema)
+    let gone: Vec<MemIndex> = []
+    let found: Vec<bool> = [false for _ in 0..s.indexes.len()]
+    for i in move old {
+        match mem_index_at(s, i.number) {
+            .Some(at) => {
+                let MemIndex { entries, .. } = move i
+                s.indexes[at].entries = entries
+                found[at] = true
+            },
+            .None => gone.push(move i),
+        }
+    }
+    let new = [s.indexes[at].number for at in 0..s.indexes.len() if !found[at]]
+    (new, gone)
+}
+
+/// Fills a new index from the rows, and refuses if it's for a unique rule and two of them clash.
+priv fn mem_build(mut s: MemState, number: u32) fails { ChangeError } {
+    let .Some(i) = mem_index_at(s, number) else { fail .Failed(mem_fault("no_such_index", number.to_u64())) }
+    let t = mem_change_table(s, s.indexes[i].table)?
+    let all: Vec<MemEntry> = []
+    for n in 0..s.tables[t].rows.len() {
+        if s.tables[t].rows[n].bytes.is_empty() { continue }
+        let key = mem_key(s.indexes[i], s.tables[t].rows[n].bytes) catch { e => fail .Failed(e) }
+        all.push(MemEntry { key: key.bytes, number: n + 1 })
+    }
+    s.indexes[i].entries = mem_entries_of(move all)
+    if !(s.indexes[i].job is .Unique) { return }
+    let e = s.indexes[i].entries
+    let spot = mem_seek(e, [], 0)
+    let end = mem_end(e)
+    while mem_is_before(spot, end) {
+        let older = e.lists[spot.list][spot.at]
+        spot = mem_after(e, spot)
+        let .Some(newer) = mem_match(e, spot, older.key) else { continue }
+        let key = mem_key(s.indexes[i], s.tables[t].rows[newer - 1].bytes) catch { x => fail .Failed(x) }
+        if key.is_whole { fail .UniqueClash { table: s.indexes[i].table, index: number, ids: (s.tables[t].rows[older.number - 1].id, s.tables[t].rows[newer - 1].id) } }
+    }
+}
+
+/// The new bytes of every row of a table, or `.None` if they stay as they are. It refuses if a row
+/// doesn't fit what the steps say.
+priv fn mem_new_bytes(t: MemTable, was: hemolith.schema.Table, now: hemolith.schema.Table, next: hemolith.schema.Schema, steps: [hemolith.schema.Step]) -> Option<Vec<Vec<u8>>> fails { ChangeError } {
+    let sources: Vec<MemSource> = [MemSource { part: mem_part(was.field(f.slot) ?? f, false), rewrite: .None } for f in now.fields]
+    let first_rewrite: Option<u64> = .None
+    let check: Option<u64> = .None
+    for i in 0..steps.len() {
+        if steps[i].table != t.number { continue }
+        match steps[i].work {
+            .CheckRows => if check.is_none() { check = .Some(i) },
+            .Rewrite { from, to, choices } => {
+                let .Some(old) = was.field(from) else { fail .Failed(mem_fault("bad_step", i)) }
+                let place = mem_field_at(now, to)
+                if place == now.fields.len() { fail .Failed(mem_fault("bad_step", i)) }
+                sources[place] = MemSource { part: mem_part(old, false), rewrite: .Some((i, choices.clone())) }
+                if first_rewrite.is_none() { first_rewrite = .Some(i) }
+            },
+            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows => {},
+        }
+    }
+    if first_rewrite.is_none() && check.is_none() { return .None }
+    let types = now.slots()
+    let all: Vec<Vec<u8>> = Vec.with_capacity(t.rows.len())
+    for row in t.rows {
+        if row.bytes.is_empty() {
+            all.push([])
+            continue
+        }
+        let .Some(saved) = hemolith.value.Row.open(row.bytes) else { fail .Failed(mem_damaged(0)) }
+        let values: Vec<hemolith.value.Value> = [.Missing for _ in types]
+        for i in 0..now.fields.len() {
+            let f = now.fields[i]
+            let v = mem_value(saved, sources[i].part) catch { e => fail .Failed(e) }
+            if sources[i].rewrite is .Some((step, choices)) {
+                v = mem_convert(v, f.kind, choices) ?? fail .DoesNotFit { step, slot: .Some(f.slot), id: row.id }
+            }
+            if check is .Some(step) {
+                if !mem_fits(v, f, next) { fail .DoesNotFit { step, slot: .Some(f.slot), id: row.id } }
+            }
+            values[f.slot.to_u64()] = v
+        }
+        let .Some(step) = first_rewrite else { continue }
+        let bytes: Vec<u8> = []
+        hemolith.value.push_row(mut bytes, now.version, types, values) catch {
+            hemolith.value.Error { .. } => fail .DoesNotFit { step, slot: .None, id: row.id }
+        }
+        all.push(bytes)
+    }
+    if first_rewrite.is_some() { .Some(all) } else { .None }
+}
+
+/// Where a slot's field is in the table's list, or one past the end.
+priv fn mem_field_at(t: hemolith.schema.Table, slot: u16) -> u64 {
+    for i in 0..t.fields.len() { if t.fields[i].slot == slot { return i } }
+    t.fields.len()
+}
+
+/// A value in its field's new type, or `.None` if it doesn't fit.
+priv fn mem_convert(v: hemolith.value.Value, kind: hemolith.value.FieldType, choices: [hemolith.schema.ChoiceMove]) -> Option<hemolith.value.Value> {
+    match (v, kind) {
+        (.Enum(choice), .Enum(number)) => {
+            for m in choices { if m.from == choice.choice { return .Some(.Enum(hemolith.value.EnumChoice { enum_type: number, choice: m.to })) } }
+            .None
+        },
+        _ => match (try hemolith.value.fit(v, kind)) {
+            .Ok(fitted) => .Some(fitted),
+            .Err(_) => .None,
+        },
+    }
+}
+
+/// What `CheckRows` asks of one field. The caller looks at checks, because only it can read one.
+priv fn mem_fits(v: hemolith.value.Value, f: hemolith.schema.Field, next: hemolith.schema.Schema) -> bool {
+    match (v, f.kind) {
+        (.Missing, _) => f.optional,
+        (.Enum(choice), _) => next.choice_text(choice).is_some(),
+        (.Reference(target), .Reference(targets)) => targets.contains(target.table),
+        _ => true,
+    }
+}

@@ -1,0 +1,219 @@
+// One row of a [[MemoryStore]], and its place in each index.
+namespace hemolith.run
+
+priv struct MemIndex {
+    number: u32,
+    table: u32,
+    job: MemJob,
+    /// What its keys are made of, in order.
+    parts: Vec<MemPart>,
+    /// See [[hemolith.schema.Table.either_way]].
+    either_way: Option<(u64, u64)>,
+    entries: MemEntries,
+}
+
+priv enum MemJob {
+    Order,
+    Unique,
+    /// Finds the rows that point at a row.
+    Reference { on_delete: hemolith.schema.OnDelete, far: Option<MemFar> },
+}
+
+/// The other end of a link.
+priv struct MemFar {
+    part: MemPart,
+    /// The number of its index, if the link goes both ways.
+    both_ways: Option<u32>,
+}
+
+/// One field, with all it takes to read it.
+priv struct MemPart {
+    slot: u16,
+    kind: hemolith.value.FieldType,
+    descending: bool,
+    /// What a row has if it's older than the field.
+    before: hemolith.value.Value,
+}
+
+priv fn mem_part(f: hemolith.schema.Field, descending: bool) -> MemPart {
+    MemPart { slot: f.slot, kind: f.kind.clone(), descending, before: f.before.clone() }
+}
+
+/// Every index a schema has, with nothing in them yet, in order of their numbers.
+priv fn mem_indexes_of(schema: hemolith.schema.Schema) -> Vec<MemIndex> {
+    let all: Vec<MemIndex> = []
+    for t in schema.tables() {
+        for u in t.uniques {
+            let parts = [mem_part(f, false) for slot in u.fields if t.field(slot) is .Some(f)]
+            all.push(MemIndex { number: u.number, table: t.number, job: .Unique, parts, either_way: t.either_way(u), entries: mem_no_entries() })
+        }
+        for x in t.indexes {
+            let parts = [mem_part(f, each.descending) for each in x.fields if t.field(each.slot) is .Some(f)]
+            all.push(MemIndex { number: x.number, table: t.number, job: .Order, parts, either_way: .None, entries: mem_no_entries() })
+        }
+        for f in t.fields {
+            let .Some(number) = f.index else { continue }
+            let job: MemJob = .Reference { on_delete: f.on_delete, far: mem_far(t, f.slot) }
+            all.push(MemIndex { number, table: t.number, job, parts: [mem_part(f, false)], either_way: .None, entries: mem_no_entries() })
+        }
+    }
+    all.sort_by { a, b => a.number.cmp(b.number) }
+    all
+}
+
+/// The end across from this one, if the field is an end.
+priv fn mem_far(t: hemolith.schema.Table, slot: u16) -> Option<MemFar> {
+    let (a, b, both_ways): (u16, u16, bool) = match t.ends? {
+        .From { start, end } => (start, end, false),
+        .Between { a, b } => (a, b, true),
+    }
+    let other: u16 = if slot == a { b } else if slot == b { a } else { return .None }
+    let f = t.field(other)?
+    .Some(MemFar { part: mem_part(f, false), both_ways: if both_ways { f.index } else { .None } })
+}
+
+priv fn mem_table_at(s: MemState, number: u32) -> Option<u64> {
+    let at = std.slice.partition_point(s.tables) { t => t.number < number }
+    if at < s.tables.len() && s.tables[at].number == number { .Some(at) } else { .None }
+}
+
+priv fn mem_index_at(s: MemState, number: u32) -> Option<u64> {
+    let at = std.slice.partition_point(s.indexes) { i => i.number < number }
+    if at < s.indexes.len() && s.indexes[at].number == number { .Some(at) } else { .None }
+}
+
+/// A row that's there.
+@inline
+priv fn mem_row(t: MemTable, number: u64) -> Option<view MemRow> from { t } {
+    if number == 0 { return .None }
+    let row = t.rows.get_view(number - 1)?
+    if row.bytes.is_empty() { .None } else { .Some(row) }
+}
+
+/// The number of the row with this ID, if it's there.
+@inline
+priv fn mem_number(t: MemTable, id: std.Uuid) -> Option<u64> {
+    let number = t.numbers.get_cloned(MemId { id })?
+    if mem_row(t, number).is_some() { .Some(number) } else { .None }
+}
+
+priv fn mem_damaged(at: u64) -> ReadError { mem_fault("damaged_row", at) }
+
+/// One field of a row, as the table shows it now.
+priv fn mem_value(row: hemolith.value.Row, part: MemPart) -> hemolith.value.Value fails { ReadError } {
+    match row.value(part.slot.to_u64(), part.kind) {
+        .Here(v) => v,
+        .Missing => .Missing,
+        .NotYet => part.before.clone(),
+        .Damaged => fail mem_damaged(part.slot.to_u64()),
+    }
+}
+
+/// What a row's reference points at. `.None` if it's missing.
+priv fn mem_reference(row: hemolith.value.Row, part: MemPart) -> Option<hemolith.value.RowRef> fails { ReadError } {
+    let v = mem_value(row, part)?
+    if v is .Reference(target) { .Some(target) } else { .None }
+}
+
+priv struct MemKey {
+    bytes: Vec<u8>,
+    /// No field is missing. A unique rule only looks at rows like that.
+    is_whole: bool,
+}
+
+priv fn mem_key(i: MemIndex, bytes: [u8]) -> MemKey fails { ReadError } {
+    let .Some(row) = hemolith.value.Row.open(bytes) else { fail mem_damaged(0) }
+    let key: Vec<u8> = []
+    let is_whole = true
+    // Where each part ends.
+    let stops: Vec<u64> = []
+    for part in i.parts {
+        let v = mem_value(row, part)?
+        if v.is_missing() { is_whole = false }
+        hemolith.value.push_key(mut key, v, part.kind, part.descending) catch { hemolith.value.Error { .. } => fail mem_damaged(part.slot.to_u64()) }
+        stops.push(key.len())
+    }
+    if i.either_way is .Some((first, second)) {
+        let a = if first == 0 { 0 } else { stops[first - 1] }
+        let b = stops[second - 1]
+        if std.bytes.cmp(key[a..stops[first]], key[b..stops[second]]) is .Greater {
+            let turned = key[..a].to_vec()
+            turned.push_bytes(key[b..stops[second]])
+            turned.push_bytes(key[stops[first]..b])
+            turned.push_bytes(key[a..stops[first]])
+            turned.push_bytes(key[stops[second]..])
+            key = turned
+        }
+    }
+    MemKey { bytes: key, is_whole }
+}
+
+/// The key that rows pointing at `target` have in a reference's index. `.None` if none can.
+priv fn mem_target_key(i: MemIndex, target: hemolith.value.RowRef) -> Option<Vec<u8>> {
+    let key: Vec<u8> = []
+    match (try hemolith.value.push_key(mut key, .Reference(target), i.parts.get_view(0)?.kind, false)) {
+        .Ok(_) => .Some(key),
+        .Err(_) => .None,
+    }
+}
+
+priv struct MemMove { index: u64, was: Option<Vec<u8>>, now: Option<Vec<u8>> }
+
+/// Puts bytes in a row's place, and the row in its new place in each index. No bytes, before or after,
+/// means no row. If it fails, nothing has changed.
+priv fn mem_set_row(mut s: MemState, table: u32, number: u64, move bytes: Vec<u8>) fails { ReadError } {
+    let .Some(t) = mem_table_at(s, table) else { fail mem_fault("no_such_table", table.to_u64()) }
+    if number == 0 || number > s.tables[t].rows.len() { fail mem_fault("no_such_row", number) }
+    let moves: Vec<MemMove> = []
+    for i in 0..s.indexes.len() {
+        if s.indexes[i].table != table { continue }
+        let was: Option<Vec<u8>> = .None
+        let now: Option<Vec<u8>> = .None
+        if !s.tables[t].rows[number - 1].bytes.is_empty() {
+            let key = mem_key(s.indexes[i], s.tables[t].rows[number - 1].bytes)?
+            was = .Some(key.bytes)
+        }
+        if !bytes.is_empty() {
+            let key = mem_key(s.indexes[i], bytes)?
+            now = .Some(key.bytes)
+        }
+        if was != now { moves.push(MemMove { index: i, was, now }) }
+    }
+    for m in move moves {
+        let MemMove { index, was, now } = move m
+        if was is .Some(key) { mem_drop_entry(mut s.indexes[index].entries, key, number) }
+        if move now is .Some(key) { mem_add_entry(mut s.indexes[index].entries, move key, number) }
+    }
+    s.tables[t].rows[number - 1].bytes = bytes
+}
+
+/// Changes a row, and notes how to change it back.
+priv fn mem_change_row(mut s: MemState, table: u32, number: u64, move bytes: Vec<u8>) fails { ReadError } {
+    let .Some(t) = mem_table_at(s, table) else { fail mem_fault("no_such_table", table.to_u64()) }
+    let .Some(row) = mem_row(s.tables[t], number) else { fail mem_fault("no_such_row", number) }
+    let before = row.bytes.clone()
+    mem_set_row(mut s, table, number, move bytes)?
+    s.log.push(.Row { table, number, bytes: before })
+}
+
+/// Takes away the last row of a table, as if it had never been. It's gone already unless it only just
+/// came.
+priv fn mem_forget_last(mut s: MemState, table: u32) -> bool {
+    let .Some(t) = mem_table_at(s, table) else { return false }
+    let number = s.tables[t].rows.len()
+    if number == 0 || (try mem_set_row(mut s, table, number, [])).is_err() { return false }
+    let id = MemId { id: s.tables[t].rows[number - 1].id }
+    let _ = s.tables[t].numbers.remove(id)
+    s.tables[t].rows.truncate(number - 1)
+    true
+}
+
+/// The row numbers that point at a row through one reference's index, in ascending order.
+priv fn mem_pointing(i: MemIndex, target: hemolith.value.RowRef, mut out: Vec<u64>) {
+    let .Some(key) = mem_target_key(i, target) else { return }
+    let spot = mem_seek(i.entries, key, 0)
+    while mem_match(i.entries, spot, key) is .Some(number) {
+        out.push(number)
+        spot = mem_after(i.entries, spot)
+    }
+}
