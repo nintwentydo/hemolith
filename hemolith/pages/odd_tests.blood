@@ -304,6 +304,35 @@ test "a page that splits into a branch is refused if its keys don't belong there
     }
 }
 
+test "the last of several new pages has to belong in the branch too" {
+    let b = branch(1, 5, [(10u8, PageRef { page: 20, sum: 0 }), (20u8, PageRef { page: 21, sum: 0 }), (30u8, PageRef { page: 22, sum: 0 })])
+    let p = Plain { bytes: b }
+    let .Some(h) = head_of(p) else { std.test.fail_msg("no head"); return }
+    let step = Step { at: private(0), index: 0, count: 3, exact: false, below: false }
+    for c in [(11u8, 15u8, true), (11, 20, false), (11, 25, false), (11, 35, false)] {
+        let ups = Run.new()
+        ups.push_child([c.0], private(1))
+        ups.push_child([c.1], private(2))
+        assert go_after(p, h, step, [], ups) == c.2
+    }
+}
+
+test "two pages with the same key are never joined" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Taking out the first key leaves a page that's nearly empty, so it's joined with the next.
+        for next in [2u8, 3] {
+            let toy = Toy.new()
+            let one = toy.place(20, leaf(5, [1u8, 2]))
+            let two = toy.place(21, leaf(5, [next, 4]))
+            toy.name_it(23, Root { at: toy.place(22, branch(1, 5, [(1u8, one), (next, two)])), level: 1, entries: 4 })
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+            assert (try w.delete(1, [1u8])) == (if next == 3 { .Ok(true) } else { .Err(damaged(21)) })
+        }
+    }
+}
+
 test "emptying a tree that leads to the same page twice stops at once" {
     provide { std.sys.MemFs } {
         let file = no_file()?
