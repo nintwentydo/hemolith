@@ -2,7 +2,7 @@
 namespace hemolith.tables
 
 /// What the pretend disk does next. `wrote` has what was there before each write since the last flush that worked.
-priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, failed: str }
+priv struct Shaken { flushes: u64, fails_at: u64, keeps: bool, is_full: bool, wrote: Vec<Wrote>, holds: bool, files: Vec<Opened>, failed: str, flushed: Vec<str> }
 priv struct Opened { fd: i32, path: str }
 priv struct Wrote { fd: i32, at: u64, was: Vec<u8> }
 
@@ -24,14 +24,16 @@ priv shareable service Shaker {
     fn opened(fd: i32, path: str)
     /// The file that the failed flush was for.
     fn failed() -> str
+    /// The file that each flush was for, in order, since the last plan.
+    fn flushed() -> Vec<str>
 }
 
 priv layer Shaking: Shaker {
-    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false, files: [], failed: "" })
+    let state: std.sync.Shared<std.sync.Mutex<Shaken>> = std.sync.Shared.new_mutex<Shaken>(Shaken { flushes: 0, fails_at: 0, keeps: false, is_full: false, wrote: [], holds: false, files: [], failed: "", flushed: [] })
     let begun: std.sync.Latch = std.sync.Latch.new(1)
     let gone: std.sync.Latch = std.sync.Latch.new(1)
 
-    fn plan(fails_at: u64, keeps: bool) { std.sync.Shared.with_mutex(state) { mut s => s.flushes = 0; s.fails_at = fails_at; s.keeps = keeps } }
+    fn plan(fails_at: u64, keeps: bool) { std.sync.Shared.with_mutex(state) { mut s => s.flushes = 0; s.flushed.clear(); s.fails_at = fails_at; s.keeps = keeps } }
     fn fill(is_full: bool) { std.sync.Shared.with_mutex(state) { mut s => s.is_full = is_full } }
     fn hold() { std.sync.Shared.with_mutex(state) { mut s => s.holds = true } }
     fn wait_for_hold() { begun.wait() }
@@ -48,12 +50,14 @@ priv layer Shaking: Shaker {
             for w in move std.mem.take(mut s.wrote) { if w.fd == fd { own.push(move w) } else { rest.push(move w) } }
             s.wrote = rest
             if s.flushes == s.fails_at { for f in s.files { if f.fd == fd { s.failed = f.path.clone() } } }
+            for f in s.files { if f.fd == fd { s.flushed.push(f.path.clone()) } }
             if s.flushes != s.fails_at { Option<Vec<Wrote>>.None } else if s.keeps { .Some([]) } else { .Some(own) }
         }
     }
     fn flushes() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.flushes } }
     fn opened(fd: i32, path: str) { std.sync.Shared.with_mutex(state) { mut s => s.files.retain { f => f.fd != fd }; s.files.push(Opened { fd, path: path.clone() }) } }
     fn failed() -> str { std.sync.Shared.with_mutex(state) { mut s => s.failed.clone() } }
+    fn flushed() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut s => s.flushed.clone() } }
 }
 
 /// Files in memory whose flushes can fail.
@@ -191,6 +195,65 @@ test "saving: what an app is told is what's there after the disk fails, whicheve
         }
     }
     assert trouble > 20 && maybe > 10 && saved > 100
+}
+
+/// How many times the log was flushed since the last plan, and then the data file.
+priv fn flushes_of_each() -> (u64, u64) needs { Shaker } {
+    let all = Shaker.flushed()
+    let data = all.count({ path => path == "/db/data" })
+    (all.len() - data, data)
+}
+
+/// A flush is nearly all of the time that a save takes, so one too many would halve how many there can be.
+///
+/// The first save after each tidy-up saves the root again as well, so that opening can tell if the log has been wiped since.
+test "saving: a save flushes the log once, and the data file only if it's the first after a tidy-up" {
+    // The tidy-up is asked for, or a big save sets it off.
+    for is_asked in [true, false] {
+        provide { std.sys.MemFs, Shaking, ShakyFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let options = small()
+            // So that the log's file never has to grow, because that saves the root again too.
+            options.store.log.first_size = 2_097_152
+            create("/db", options)?
+            let db = open("/db", options)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let other = db.open_session()?
+            defer other.close()
+            // Opening tidies up too, so this is the first save after that.
+            restructure_now(mut s, [new_table("T", [text_field("body")], [], .None)])?
+            let m = s.start()?
+            defer m.close()
+            for n in 1u64..=20 {
+                let sets_it_off = n == 10 && !is_asked
+                Shaker.plan(0, false)
+                provide { Tables.Stored(m) } {
+                    let reply = hemolith.run.SavedReply { write: write_key(0, n, 1), reply: [7] }
+                    if n % 4 == 0 { assert hemolith.run.Changes.keep_refusal(reply)? == .New } else {
+                        begin_now()?
+                        let _ = put_row(m.schema(), "T", n, [("body", .Text("x".repeat(if sets_it_off { 300_000 } else { 100 })))])?
+                        hemolith.run.Changes.finish(if n % 3 == 0 { .Some(reply) } else { .None }, hemolith.run.Cutoff {})?
+                    }
+                }
+                if sets_it_off {
+                    // The save's own flush comes first, and the rest are the tidy-up's.
+                    assert Shaker.flushed()[0].contains("log") && flushes_of_each().1 >= 2
+                } else {
+                    assert flushes_of_each() == (1u64, if n == 11 { 1u64 } else { 0u64 })
+                }
+                if n == 10 && is_asked {
+                    Shaker.plan(0, false)
+                    other.tidy()?
+                    assert flushes_of_each().1 >= 2
+                }
+            }
+            // A request that changes nothing has nothing to flush.
+            Shaker.plan(0, false)
+            provide { Tables.Stored(m) } { begin_now()?; save_it()? }
+            assert Shaker.flushed().is_empty()
+        }
+    }
 }
 
 @derive(Copy)
