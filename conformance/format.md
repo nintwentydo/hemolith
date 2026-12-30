@@ -38,7 +38,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 {"error": {"code": "unique_clash", "misfits": {"table": "Item", "count": 1, "pairs": [["019b…01", "019b…02"]]}}}
 ```
 
-- `table` is the name the table has at that point in the request, so after `rename to` it's the new one.
+- `table` is the name the table has when the list of changes ends, even if `rename to` comes later in the list.
 - `count` is every row that doesn't fit for the reason given. `first` has the IDs of the first 10, lowest first.
 - A unique rule has `pairs` instead of `first`, and 10 of those at most. Each row that repeats another one's values is beside the row with the lowest ID that has the same ones, and that one comes first. They're sorted by the first ID, then the second. `count` is how many rows repeat.
 - If a check is clearly false for some rows and can't be worked out for others, it's `check_failed` and counts only the clear ones. If it isn't clearly false for any, the code is the one that the row with the lowest ID gives, and it counts the rows that give that code.

@@ -2370,8 +2370,8 @@ alter table Zero add check (a / b >= 1)
 ~ z {"b": 1}
 
 === A refusal uses the name the table has by then
-why: The first change gives Item another name, so what comes after is about Thing. Nothing is kept, so the last request finds Item again.
-reading: rename-follows
+why: The rows are judged by where the list ends up, so it's about Thing, wherever the new name is given. Nothing is kept, so each request finds Item again.
+reading: names-at-the-end, structure-list
 --- schema
 create table Item (n int, c int optional)
 --- rows
@@ -2388,6 +2388,12 @@ alter table Item rename to Thing; alter table Thing add check (c > 5)
 misfits Thing 1 @y
 --- ask
 alter table Item alter column c drop optional, rename to Thing
+--- refuse does_not_fit
+misfits Thing 1 @x
+--- ask
+alter table Item alter column c drop optional;
+select n from Item where n = 1;
+alter table Item rename to Thing
 --- refuse does_not_fit
 misfits Item 1 @x
 
@@ -3143,8 +3149,8 @@ alter table Shop add check (a > 5), add column c int
 --- refuse not_empty
 
 === The unique rule that was made first is the one a refusal is about
-why: In the first request, both tables have two rows with the same a, and Item's rule is written first. In the second, t and v have the same k. Then the link goes both ways, so t and u are the same pair. The rule on a and b was there already, so it was made before the one on k.
-reading: first-problem, both-ways-later
+why: In the first request, both tables have two rows with the same a, and Item's rule is written first. In Knows, t and v have the same k, and t and u are the same pair once the link goes both ways. The rule on a and b has to be built again for that, so it counts as made at that moment. The refusal is about k if that rule is written first, and about the pair if it isn't.
+reading: first-problem, built-again, both-ways-later
 --- schema
 create table Shop (n int, a int);
 create table Item (n int, a int);
@@ -3167,6 +3173,10 @@ alter table Shop add unique (a)
 misfits Item 1 @x+@y
 --- ask
 alter table Knows add unique (k), add between a and b
+--- refuse unique_clash
+misfits Knows 1 @t+@v
+--- ask
+alter table Knows add between a and b, add unique (k)
 --- refuse unique_clash
 misfits Knows 1 @t+@u
 --- ask
@@ -3208,29 +3218,231 @@ alter table Grade add check (n > 5), alter column s type enum('c', 'b', 'a')
 --- refuse check_failed
 misfits Grade 2 @g @h
 
-=== A rule is asked even if the same list drops it again
-why: Each change has to leave a structure that works before the next one runs. Two rows have the same a, so the rule on a doesn't hold, and dropping it straight after is too late. The other way round, there's nothing to ask.
-reading: structure-in-turn
+=== A unique rule on a field that changes type is asked again
+why: The request adds a second 5 and takes it away again. The rule is usually looked at once, when the request ends, and by then nothing clashes. But giving c another type builds the rule again while both rows are there.
+reading: built-again
 --- schema
-create table Item (n int, a int)
+create table Item (n int, c int unique)
 --- rows
-table Item n a
-x [1, 7]
-y [2, 7]
+table Item n c
+x [1, 5]
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000bb', n = 2, c = 5;
+alter table Item alter column n type decimal(1);
+delete from Item where n = 2
+--- changed 2
+--- after
+~ table Item (n decimal(1), c int)
+~ x {"n": "1.0"}
+--- ask
+insert into Item set id = '019b0000-0000-7000-8000-0000000000cc', n = 2, c = 5;
+alter table Item alter column c type decimal(1);
+delete from Item where n = 2
+--- refuse unique_clash
+misfits Item 1 @x+019b0000-0000-7000-8000-0000000000cc
+
+=== A list of changes is judged by where it ends up
+why: Two rows have the same a, y has no b, and 2 isn't under 2. But each time, what the rows don't suit is gone before the list ends, so nobody could ever have seen it. It makes no difference whether the list is one command or several.
+reading: structure-list
+--- schema
+create table Item (n int, a int, b int optional, d decimal(1))
+--- rows
+table Item n a b d
+x [1, 7, 1, "1.5"]
+y [2, 7, null, "2.0"]
 --- ask
 alter table Item add unique (a), drop unique (a)
+--- changed 0
+--- after
+--- ask
+alter table Item add check (n < 2);
+alter table Item drop check (n < 2)
+--- changed 0
+--- after
+--- ask
+alter table Item alter column b drop optional, alter column b set optional;
+insert into Item set n = 3, a = 7, d = 3
+--- changed 1
+--- after
++ Item {"n": 3, "a": 7, "b": null, "d": "3.0"}
+--- ask
+alter table Item add column c int;
+alter table Item drop column c
+--- changed 0
+--- after
+--- ask
+alter table Item alter column d type int, drop column d with data
+--- changed 0
+--- after
+~ table Item (n int, a int, b int optional)
+
+=== Reading or changing rows ends a list
+why: These are changes that would work next to each other, with a statement in between. The rows have to suit the structure before it runs, so the first change is refused.
+reading: structure-list
+--- schema
+create table Item (n int, a int, b int optional)
+--- rows
+table Item n a b
+x [1, 7, 1]
+y [2, 7, null]
+--- ask
+alter table Item add unique (a);
+select n from Item where n = 1;
+alter table Item drop unique (a)
 --- refuse unique_clash
 misfits Item 1 @x+@y
 --- ask
-alter table Item add check (n < 2), drop check (n < 2)
---- refuse check_failed
+alter table Item alter column b drop optional;
+update Item set b = 2 where n = 2;
+alter table Item alter column b set optional
+--- refuse does_not_fit
 misfits Item 1 @y
 --- ask
-delete from Item where n = 2;
-alter table Item add unique (a), drop unique (a)
+alter table Item add column c int;
+update Item set c = 5 where true
+--- refuse not_empty
+
+=== The structure is judged one change at a time
+why: The rows can wait until the list ends, but each change has to make sense when it's its turn. The check still names a when a goes, and a still has no field called c when the rule on c is made. The other order works.
+reading: structure-in-turn, drop-rules-first
+--- schema
+create table Item (n int, a int, check (a > 0))
+--- ask
+alter table Item drop column a, drop check (a > 0)
+--- refuse field_in_use
+--- ask
+alter table Item add unique (c), add column c int
+--- refuse unknown_field
+--- ask
+alter table Item drop check (a > 0), drop column a, add column c int, add unique (c)
+--- changed 0
+--- after
+~ table Item (n int, c int)
+
+=== A new field's rows get the default it was added with
+why: In the first request, both rows get 5 when the field is added, and the row that's added later has to say. In the second, the default comes after the field, so it's only for new rows, and there's nothing to put in x and y. It's the same for a field that's optional at first. A default that's changed straight away leaves 5 in the old rows.
+reading: new-field-rows, structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+y [2]
+--- ask
+alter table Item add column c int, alter column c set default 5
+--- refuse not_empty
+--- ask
+alter table Item add column c int optional, alter column c drop optional
+--- refuse not_empty
+--- ask
+alter table Item add column c int default 5, alter column c drop default
+--- changed 0
+--- after
+~ table Item (n int, c int)
+~ x {"c": 5}
+~ y {"c": 5}
+--- ask
+insert into Item set n = 3
+--- refuse needs_value
+--- ask
+alter table Item add column e int default 5, alter column e set default 6;
+insert into Item set n = 3, c = 1
 --- changed 1
 --- after
-- y
+~ table Item (n int, c int, e int)
+~ x {"e": 5}
+~ y {"e": 5}
++ Item {"n": 3, "c": 1, "e": 6}
+
+=== A choice that's dropped and added again
+why: x has a, and the list ends with a on it, so x fits. It was added last, so it sorts after b. But if b goes and a takes its name, y's old b isn't the new one. Letting it through would make x and y the same without a word, so y doesn't fit.
+reading: dropped-choice, new-choice-last
+--- schema
+create table Item (n int, s enum('a', 'b', 'c'))
+--- rows
+table Item n s
+x [1, "a"]
+y [2, "b"]
+--- ask
+alter table Item alter column s drop value 'b', alter column s rename value 'a' to 'b'
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s type enum('b'), alter column s add value 'a';
+select n, s from Item order by s
+--- answer
+{"n": "int", "s": "enum"}
+[2, "b"]
+[1, "a"]
+--- changed 0
+--- after
+~ table Item (n int, s enum('b', 'a'))
+--- ask
+alter table Item alter column s drop value 'b', alter column s add value 'b';
+select n, s from Item order by s
+--- answer
+{"n": "int", "s": "enum"}
+[1, "a"]
+[2, "b"]
+--- changed 0
+--- after
+
+=== Losing data comes before every other problem
+why: Each request has another problem as well, and it's written first: a new field with nothing to put in it, a missing b, a clash and a broken check. Nobody should hear about those while their data is about to go.
+reading: first-problem
+--- schema
+create table Shop (n int);
+create table Item (n int, a int, b int optional)
+--- rows
+table Shop n
+p [1]
+table Item n a b
+x [1, 7, null]
+y [2, 7, 2]
+--- ask
+alter table Item add column c int, drop column a
+--- refuse loses_data
+--- ask
+alter table Item alter column b drop optional, add unique (a), add check (n > 5);
+drop table Shop
+--- refuse loses_data
+--- ask
+alter table Item add column c int, drop column a with data
+--- refuse not_empty
+
+=== A choice or an enum type can keep its name
+why: Nothing changes, even for a choice that a check or a default names. A choice or a type that isn't there is still a mistake, and so is another one's name.
+reading: rename-follows
+--- schema
+create type Status as enum ('open', 'shut');
+create type Other as enum ('x');
+create table Item (n int, s Status default 'open', t enum('a', 'b'), check (t != 'b'))
+--- rows
+table Item n s t
+x [1, "shut", "a"]
+--- ask
+alter type Status rename to Status;
+alter type Status rename value 'open' to 'open';
+alter table Item alter column t rename value 'b' to 'b';
+insert into Item set n = 2, t = 'a'
+--- changed 1
+--- after
++ Item {"n": 2, "s": "open", "t": "a"}
+--- ask
+alter type Status rename value 'lost' to 'lost'
+--- refuse unknown_choice
+--- ask
+alter table Item alter column t rename value 'c' to 'c'
+--- refuse unknown_choice
+--- ask
+alter type Status rename value 'open' to 'shut'
+--- refuse duplicate_name
+--- ask
+alter type Nothing rename to Nothing
+--- refuse unknown_type
+--- ask
+alter type Status rename to Other
+--- refuse duplicate_name
 
 === Words that don't make a change
 why: Each one is missing something, or says something the grammar doesn't have.

@@ -7,7 +7,7 @@ from .check import Change, Checker, Make, Read
 from .errors import Refused
 from .evaluate import MOST_WORK, Evaluator, Frame, show
 from .schema import NOW, Schema
-from .structure import Step, settle
+from .structure import Owing, Step, settle
 from .values import ID, NULL, Ref, from_json, read_id, to_json
 
 
@@ -100,9 +100,7 @@ class Work:
         self.evaluator = Evaluator(state, database.most_work)
         self.moment = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         self.gone = set()
-        self.refused = []       # what's wrong with a list of structure changes, as (where it comes among them, why)
-        self.unfit = set()      # the tables with a value that doesn't fit, by when they were made
-        self.asked = {}         # the tables with a check to ask, by when they were made, in the order they came up
+        self.owing = Owing()    # what the structure changes still have to show about the rows
 
     def load(self, table, row):
         for name in row:

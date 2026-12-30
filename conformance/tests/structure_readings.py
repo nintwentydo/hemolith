@@ -25,6 +25,15 @@ class StructureReadings:
             self.assertEqual(reply.get("error", {}).get("code"), code if number == len(asks) else None, (ask, reply))
         return reply
 
+    def refusal(self, *asks):
+        """The code the last of some requests gives."""
+        server = Server()
+        server.answer(json.dumps({"open": {"schema": BASE, "rows": {}}}).encode())
+        return [server.answer(json.dumps({"ask": ask}).encode()) for ask in asks][-1].get("error", {}).get("code")
+
+    def misfits(self, code, *asks):
+        return self.tries(code, *asks)["error"].get("misfits", {})
+
     def item(self, code, change, *more):
         return self.tries(code, ROW, f"alter table Item {change}", *more)
 
@@ -58,9 +67,9 @@ class StructureReadings:
         self.tries("check_failed", "alter table Item add check (c < 5)", "alter table Item alter column c type decimal(1)", ROW)
 
     def test_structure_in_turn(self):
-        self.tries("does_not_fit", ROW, "alter table Item alter column r drop optional; update Item set r = null where true")
-        self.tries("unique_clash", ROW, ROW, "alter table Item add unique (n); delete from Item where true")
-        self.tries(None, ROW, ROW, "delete from Item where true; alter table Item add unique (n)")
+        self.tries(None, "alter table Item add check (c > 0), drop check (c > 0), drop column c")
+        self.tries("field_in_use", "alter table Item add check (c > 0), drop column c, drop check (c > 0)")
+        self.tries("unknown_field", "alter table Item add unique (e), add column e int")
 
     def test_structure_list(self):
         twice = "alter table Item alter column c type decimal(1)", "alter table Item alter column c type decimal(2)"
@@ -69,9 +78,18 @@ class StructureReadings:
         self.tries("converted_twice", "create table New (c int); alter table New alter column c type float")
         self.tries(None, "drop table Bin; drop table Item")
         self.tries("table_in_use", "drop table Bin; select n from Shop; drop table Item")
+        for change, back in (("add unique (n)", "drop unique (n)"), ("add check (n > 5)", "drop check (n > 5)"),
+                             ("alter column r drop optional", "alter column r set optional"), ("add column e int", "drop column e")):
+            first, second = f"alter table Item {change}", f"alter table Item {back}"
+            self.tries(None, ROW, ROW, f"{first}; {second}")
+            self.assertIn(self.refusal(ROW, ROW, f"{first}; select n from Shop; {second}"), ("unique_clash", "check_failed", "does_not_fit", "not_empty"))
+        self.tries("unique_clash", ROW, ROW, "alter table Item add unique (n); delete from Item where true")
+        self.tries(None, ROW, ROW, "delete from Item where true; alter table Item add unique (n)")
 
     def test_new_field_rows(self):
         self.shows([[4]], ROW, "alter table Item add column e int optional default 4; select e from Item")
+        self.shows([[4]], ROW, "alter table Item add column e int default 4, alter column e set default 5; select e from Item")
+        self.tries("not_empty", ROW, "alter table Item add column e int, alter column e set default 5")
         self.shows([[None]], ROW, "alter table Item add column e int optional; select e from Item")
         self.shows([[1, 2]], ROW, ROW, "alter table Item add column e timestamp default now(); select count(distinct e) as a, count(e) as b from Item")
 
@@ -86,7 +104,8 @@ class StructureReadings:
     def test_rename_follows(self):
         self.tries("unique_clash", ROW, "alter table Item add unique (c), rename column c to e, rename to Thing", ROW.replace("Item", "Thing").replace("c =", "e ="))
         self.tries("field_in_use", "alter table Item add check (c > 0), rename column c to e")
-        self.item(None, "add check (c > 0), rename column c to c, rename to Item")
+        self.item(None, "add check (c > 0), rename column c to c, rename to Item, add check (s = 'a'), alter column s rename value 'a' to 'a'")
+        self.tries(None, "alter type Status rename to Status; alter type Status rename value 'open' to 'open'")
         self.shows([[2]], SHOPS, "alter table Knows add from x to y, rename column x to a; alter table Shop rename to Store; select count(*) as n from paths(Knows, 2)")
 
     def test_last_one(self):
@@ -155,7 +174,7 @@ class StructureReadings:
     def test_clear_no_first(self):
         rows = [ROW.replace("c = 5", f"c = {c}") for c in (0, 5, 0)]
         for change, code, count in (("check (n / c > 1)", "check_failed", 1), ("check (n / c > 0)", "divide_by_zero", 2)):
-            found = self.tries(code, *rows, f"alter table Item add {change}")["error"]["misfits"]
+            found = self.misfits(code, *rows, f"alter table Item add {change}")
             self.assertEqual((found["table"], found["count"], len(found["first"])), ("Item", count, count))
 
     def test_first_problem(self):
@@ -168,4 +187,27 @@ class StructureReadings:
                                    (f"{item}{clash}; {shop}add unique (n)", "unique_clash", "Item"), (f"{shop}add unique (n); {item}{clash}", "unique_clash", "Shop"),
                                    (f"{item}{check}; {shop}add check (n > 1)", "check_failed", "Item"),
                                    (f"{shop}add check (n > 1); {item}{check}", "check_failed", "Shop")):
-            self.assertEqual(self.tries(code, *two, asked)["error"].get("misfits", {}).get("table"), table, asked)
+            self.assertEqual(self.misfits(code, *two, asked).get("table"), table, asked)
+        self.tries("loses_data", *two, f"{item}{empty}, {clash}, {unfit}, {check}; {shop}add column m int, drop column n")
+
+    def test_built_again(self):
+        rows = [f"insert into Knows set id = '019b0000-0000-7000-8000-00000000000{x + 2 * y}', x = one(Shop where n = {x}), y = one(Shop where n = {y}), k = {k}" for x, y, k in ((1, 2, 1), (2, 1, 2), (1, 1, 1))]
+        start = "insert into Shop set n = 1", "insert into Shop set n = 2", "alter table Knows add unique (x, y)", *rows
+        pair, k = self.misfits("unique_clash", *start, "alter table Knows add between x and y"), self.misfits("unique_clash", *start, "alter table Knows add unique (k)")
+        self.assertNotEqual(pair, k)
+        self.assertEqual(self.misfits("unique_clash", *start, "alter table Knows add between x and y, add unique (k)"), pair)
+        self.assertEqual(self.misfits("unique_clash", *start, "alter table Knows add unique (k), add between x and y"), k)
+        add, convert, tidy = ROW, "alter table Item alter column {} type decimal(2)", "delete from Item where true"
+        self.tries("unique_clash", "alter table Item add unique (n)", ROW, "; ".join((add, convert.format("n"), tidy)))
+        self.tries(None, "alter table Item add unique (n)", ROW, "; ".join((add, convert.format("c"), tidy)))
+
+    def test_names_at_the_end(self):
+        for change in ("add unique (n), rename to Thing", "rename to Thing, add unique (n)", "add check (n > 5), rename to Thing", "alter column r drop optional, rename to Thing"):
+            asks = ROW, ROW, f"alter table Item {change}"
+            self.assertEqual(self.misfits(self.refusal(*asks), *asks)["table"], "Thing")
+
+    def test_dropped_choice(self):
+        self.item(None, "alter column s drop value 'a', alter column s add value 'a'")
+        self.item(None, "alter column s type enum('b'), alter column s add value 'a'")
+        self.item("does_not_fit", "alter column s drop value 'a', alter column s rename value 'b' to 'a'")
+        self.item("does_not_fit", "alter column s drop value 'a', alter column s rename value 'b' to 'a', alter column s type enum('a', 'c')")

@@ -15,6 +15,7 @@ class Field:
     default: object = None      # a value, or NOW
     on_delete: str = "restrict"
     enum: str | None = None     # the name of its enum type, if it uses one
+    made: int = field(default_factory=itertools.count().__next__, compare=False)       # goes up with each new field, and stays when it changes
 
 
 @dataclass(frozen=True)

@@ -24,48 +24,96 @@ class Step:
     """One change, ready to run. `schema` is the whole structure once it's done."""
     what: str
     schema: Schema
-    acts: tuple = ()        # (table, what to do to its rows). With no table, it always happens.
+    acts: tuple = ()        # what to do to the rows
 
     def run(self, work):
-        """A table with a value that doesn't fit is left alone from then on, and the rest carry on until the list ends."""
+        """Moves the rows along with the structure. Whether they suit it is only asked when the list ends."""
         work.state.schema = self.schema
-        for table, act in self.acts:
-            if table is None or table.made not in work.unfit:
-                act(work)
+        work.owing.change += 1
+        for act in self.acts:
+            act(work)
 
 
-# A list can have several things wrong with it, and it's refused for the one that comes first. A table that should have been
-# empty comes before all of these, so that's raised on the spot.
-UNFIT, CLASH, CHECK = range(3)
+class Owing:
+    """What a list of changes still has to show about the rows once it ends. Fields, tables and unique rules go by when they
+    were made, so a new name doesn't matter."""
+
+    def __init__(self):
+        self.change = 0         # which change is running, counted from 1
+        self.added = {}         # each new field, to the change that added it
+        self.converted = {}     # each field that lost a choice or got another type, to the first change that did it
+        self.required = {}      # each field that stopped being optional, to the first change that did it
+        self.uniques = set()    # the unique rules that are new, or had to be built again
+        self.checks = []        # (a table, the text of a check to ask, or None for all of them)
 
 
 def settle(work):
-    """Ends a list of changes, before anything else reads or changes rows."""
-    if work.refused:
-        raise min(work.refused, key=lambda found: found[0])[1]
-    work.asked = {}
+    """Ends a list of changes, before anything else reads or changes rows. The rows have to suit the structure it leaves. If
+    several things are wrong, they come in this order. Losing data comes before all of them, so that's refused on the spot."""
+    owing, work.owing = work.owing, Owing()
+    if not owing.change:
+        return
+    tables = {table.made: table for table in sorted(work.state.schema.tables.values(), key=lambda table: table.made)}
+    ask_new_fields(work, tables, owing)
+    for table in tables.values():
+        ask_values(work, table, owing)
+    rules = [(names, table) for table in tables.values() for names in table.uniques if names.made in owing.uniques]
+    for names, table in sorted(rules, key=lambda rule: rule[0].made):
+        ask_unique(work, table, names)
+    asked = {}
+    for made, wanted in owing.checks:
+        found = [said for _, said in tables[made].checks if wanted in (None, said)] if made in tables else []
+        if found:
+            asked.setdefault(made, set()).update(found)
+    for made, wanted in asked.items():
+        for rule, said in tables[made].checks:
+            if said in wanted:
+                ask_check(work, tables[made], rule, said)
+
+
+def ask_new_fields(work, tables, owing):
+    """A new field that has to have a value needs one in every row there is."""
+    empty = [(owing.added[f.made], table, f) for table in tables.values() for f in table.fields.values()
+             if f.made in owing.added and not f.optional and any(row[f.name] is None for row in work.state.rows[table.name].values())]
+    if empty:
+        _, table, f = min(empty, key=lambda found: found[0])
+        raise Refused("not_empty", f"{table.name} has {len(work.state.rows[table.name])} rows, and {f.name!r} would need a value in "
+                      "each. Give it a default, or mark it optional.")
+
+
+def ask_values(work, table, owing):
+    """Every value has to fit its field, and a required field needs one. The earliest change comes first, then the field that was
+    made first."""
+    wrong = []
+    for f in table.fields.values():
+        rows = work.state.rows[table.name].items()
+        unfit = [id for id, row in rows if isinstance(row[f.name], Unfit)]
+        missing = [id for id, row in rows if row[f.name] is None and not f.optional]
+        if unfit:
+            wrong.append((owing.converted[f.made], f.made, unfit, f"{len(unfit)} rows of {table.name} have a {f.name!r} that wouldn't fit."))
+        if missing:
+            wrong.append((owing.required[f.made], f.made, missing, f"{f.name!r} is missing in {len(missing)} rows of {table.name}, so it can't be required yet."))
+    if wrong:
+        *_, found, why = min(wrong)
+        refuse_rows(Refused("does_not_fit", why), table, found)
 
 
 MOST_LISTED = 10
 ARITHMETIC = {"number_overflow", "inexact", "divide_by_zero", "underflow"}
 
 
-def refuse_rows(work, place, why, table, found):
-    """Notes that some rows don't suit a change, which are IDs or pairs of them. It lists the first few, lowest first. `place`
-    says where this comes among everything that's wrong."""
+def refuse_rows(why, table, found):
+    """Refuses a list because of the rows it found, which are IDs or pairs of them. It lists the first few, lowest first."""
     found = sorted(found)
     why.misfits = {"table": table.name, "count": len(found), "pairs" if isinstance(found[0], list) else "first": found[:MOST_LISTED]}
-    work.refused.append((place, why))
+    raise why
 
 
-def refuse_unfit(work, why, table, found):
-    """The table that was made first comes first, and then the earliest change."""
-    refuse_rows(work, (UNFIT, table.made), Refused("does_not_fit", why), table, found)
-    work.unfit.add(table.made)
-
-
-class DoesNotFit(Exception):
-    """A value the new type can't hold exactly."""
+@dataclass(frozen=True)
+class Unfit:
+    """Stands for a value its field can't hold any more, until the list ends. A choice keeps its text, because a later change can
+    list it again."""
+    text: str | None = None
 
 
 def convert(value, old, new):
@@ -73,24 +121,14 @@ def convert(value, old, new):
     if value is None or new == old:
         return value
     if new.name == "enum":
-        if value.text not in new.choices:
-            raise DoesNotFit
-        return Choice(new.choices.index(value.text), value.text)
+        return Choice(new.choices.index(value.text), value.text) if value.text in new.choices else Unfit(value.text)
     if new.name == "row":
-        if value.table not in new.tables:
-            raise DoesNotFit
-        return value
+        return value if value.table in new.tables else Unfit()
     if new.name == "float":
-        if int(float(value)) != value:
-            raise DoesNotFit
-        return float(value)
+        return float(value) if int(float(value)) == value else Unfit()
     if new.name == "decimal":
-        if not fits_decimal(value, new.places):
-            raise DoesNotFit
-        return Fraction(value)
-    if value.denominator != 1 or not INT_LEAST <= value <= INT_MOST:
-        raise DoesNotFit
-    return int(value)
+        return Fraction(value) if fits_decimal(value, new.places) else Unfit()
+    return int(value) if value.denominator == 1 and INT_LEAST <= value <= INT_MOST else Unfit()
 
 
 class Changer:
@@ -120,7 +158,7 @@ class Changer:
             for e in tree.edits:
                 steps.append(self.edit(name, tree.table_at, e))
                 name = e.to if e.what == "rename to" else name
-            return Step("alter table", self.schema, ((None, lambda work: [step.run(work) for step in steps]),))
+            return Step("alter table", self.schema, (lambda work: [step.run(work) for step in steps],))
         if isinstance(tree, s.AlterType):
             return self.change_type(tree)
         self.start()
@@ -210,19 +248,13 @@ class Changer:
             table.fields[name] = f = replace(f, default=self.checker.starting_value(new, f))
         self.fresh.add((table.name, name))
 
-        def look(work):
-            rows = work.state.rows[table.name]
-            if rows and f.default is None and not f.optional:
-                raise Refused("not_empty", f"{table.name} has {len(rows)} rows, and {name!r} would need a value in each. Give it "
-                              "a default, or mark it optional.")
-
         def act(work):
             for row in work.state.rows[table.name].values():
                 row[name] = work.moment if f.default is NOW else f.default
-            if new.unique:
-                ask_unique(work, table, table.uniques[-1])
-            ask_checks(work, table, rules)
-        return self.done(e.what, (None, look), (table, act))
+            work.owing.added[f.made] = work.owing.change
+            work.owing.uniques |= {table.uniques[-1].made} if new.unique else set()     # The field has no other rule yet.
+            work.owing.checks += [(table.made, said) for _, said in rules]
+        return self.done(e.what, act)
 
     def new_check(self, table, value, at):
         rule = self.checker.rule(table, value, at)
@@ -246,16 +278,14 @@ class Changer:
         del table.fields[name]
         self.fresh.discard((table.name, name))
 
-        def look(work):
+        def act(work):
             rows = work.state.rows[table.name]
-            if rows and not e.sure:
+            if rows and not e.sure and f.made not in work.owing.added:
                 raise Refused("loses_data", f"{table.name} has {len(rows)} rows, and this loses their {name!r}. Say drop column "
                               f"{name} with data if that's what you want.")
-
-        def act(work):
-            for row in work.state.rows[table.name].values():
+            for row in rows.values():
                 del row[f.name]
-        return self.done(e.what, (None, look), (table, act))
+        return self.done(e.what, act)
 
     def rename_to(self, table, e):
         old, new = table.name, e.to
@@ -283,7 +313,7 @@ class Changer:
             state.rows = {now(name): {id: {f: moved(v) for f, v in row.items()} for id, row in rows.items()}
                           for name, rows in state.rows.items()}
             work.gone = set(map(moved, work.gone))
-        return self.done(e.what, (None, act))
+        return self.done(e.what, act)
 
     def rename_column(self, table, e):
         old, new = e.name, e.to
@@ -311,7 +341,7 @@ class Changer:
             rows = work.state.rows[table.name]
             for id, row in rows.items():
                 rows[id] = {now(name): value for name, value in row.items()}
-        return self.done(e.what, (table, act))
+        return self.done(e.what, act)
 
     def type(self, table, e):
         name, f = e.name, self.field(table, e.name, e.at)
@@ -323,11 +353,10 @@ class Changer:
             raise Refused("converted_twice", f"This already added {name!r} or changed its type, so give it the type it "
                           "should end up with straight away.", e.at)
         self.fresh.add((table.name, name))
-        try:
-            default = f.default if f.default is NOW else convert(f.default, old, new)
-        except DoesNotFit:
+        default = f.default if f.default is NOW else convert(f.default, old, new)
+        if isinstance(default, Unfit):
             raise Refused("does_not_fit", f"The starting value of {name!r} doesn't fit {self.checker.a(new)}. Change or drop it "
-                          "first.", e.at) from None
+                          "first.", e.at)
         back = self.back_name(table.name, name)
         table.fields[name] = replace(f, type=new, default=default, enum=self.declarer.enum_name(e.value))
         if back:
@@ -335,19 +364,15 @@ class Changer:
             for target in new.tables:
                 self.declarer.way(target, back, Way(table.name, name), e.at)
         self.ends_still_fit(table, e.at)
+        built = self.build_again(table, lambda names: name in names) if new != old else set()
 
         def act(work):
-            wrong = []
-            for id, row in work.state.rows[table.name].items():
-                try:
-                    row[name] = convert(row[name], old, new)
-                except DoesNotFit:
-                    wrong.append(id)
-            if wrong:
-                refuse_unfit(work, f"{table.name}.{name} has {len(wrong)} values that don't fit {self.checker.a(new)} exactly.", table, wrong)
-            else:
-                ask_checks(work, table, table.checks)
-        return self.done(e.what, (table, act))
+            work.owing.uniques |= built
+            for row in work.state.rows[table.name].values():
+                row[name] = convert(row[name], old, new)
+            work.owing.converted.setdefault(f.made, work.owing.change)
+            work.owing.checks.append((table.made, None))
+        return self.done(e.what, act)
 
     def ends_still_fit(self, table, at):
         """The ends have to go on being required references to one table each, and to the same one if the link goes both ways."""
@@ -366,10 +391,8 @@ class Changer:
         self.fits_delete_rule(f, e.at)
 
         def act(work):
-            missing = [id for id, row in work.state.rows[table.name].items() if row[e.name] is None]
-            if missing:
-                refuse_unfit(work, f"{e.name!r} is missing in {len(missing)} rows of {table.name}, so it can't be required yet.", table, missing)
-        return self.done(e.what, (table, act))
+            work.owing.required.setdefault(f.made, work.owing.change)
+        return self.done(e.what, act)
 
     def fits_delete_rule(self, f, at):
         if f.on_delete == "set null" and not f.optional:
@@ -436,7 +459,13 @@ class Changer:
         self.pair_whole(table, e.names, e.at)
         self.declarer.unique(table, e.names, e.at)
         self.name_rule(table, e, e.names)
-        return self.done(e.what, (table, lambda work: ask_unique(work, table, table.uniques[-1])))
+        return self.done(e.what, lambda work: work.owing.uniques.add(table.uniques[-1].made))
+
+    @staticmethod
+    def build_again(table, touched):
+        """A unique rule that has to be built again counts as made now. Gives when that was, for each one."""
+        table.uniques = [Unique(names) if touched(names) else names for names in table.uniques]
+        return {names.made for names in table.uniques if touched(names)}
 
     def pair_whole(self, table, names, at):
         ends = table.ends
@@ -447,7 +476,7 @@ class Changer:
     def add_check(self, table, e):
         rule = self.new_check(table, e.value, e.at)
         self.name_rule(table, e, rule[1])
-        return self.done(e.what, (table, lambda work: ask_checks(work, table, [rule])))
+        return self.done(e.what, lambda work: work.owing.checks.append((table.made, rule[1])))
 
     def drop_constraint(self, table, e):
         if e.name not in table.rule_names:
@@ -486,11 +515,8 @@ class Changer:
         self.declarer.ends(table, SimpleNamespace(ends=(new,), fields=backs))
         for names in table.uniques:
             self.pair_whole(table, names, e.at)
-
-        def act(work):      # Two links that were different one way can be the same pair both ways.
-            for names in table.uniques if new.both_ways else ():
-                ask_unique(work, table, names)
-        return self.done(e.what, (table, act))
+        built = self.build_again(table, partial(pair_in, table))    # Two links that were different one way can be the same pair both ways.
+        return self.done(e.what, lambda work: work.owing.uniques.update(built))
 
     def drop_ends(self, table, e):
         old, ends = e.value, table.ends
@@ -535,6 +561,8 @@ class Changer:
         old = self.schema.types[type_name] if type_name else fields[0][1].type.choices
         if e.what != "add value" and e.choice not in old:
             raise Refused("unknown_choice", f"{e.choice!r} isn't one of the choices, which are {', '.join(old)}.", e.at)
+        if e.what == "rename value" and e.to == e.choice:
+            return self.done(e.what)
         if e.what != "drop value":
             if e.to in old:
                 raise Refused("duplicate_name", f"{e.to!r} is already one of the choices.", e.at)
@@ -557,14 +585,19 @@ class Changer:
         for table, f in fields:
             table.fields[f.name] = replace(f, type=replace(f.type, choices=new), default=f.default and places[now(f.default.text)])
 
+        def moved(value):
+            if value is None:
+                return None
+            text = now(value.text) if isinstance(value, Choice) else value.text
+            if isinstance(value, Unfit) and e.what == "rename value" and text == e.to:
+                text = None         # Another choice has its text now, and the two mustn't become one.
+            return places.get(text, Unfit(text))
+
         def act(work, table, f):
-            rows = work.state.rows[table.name]
-            wrong = [id for id, row in rows.items() if row[f.name] and now(row[f.name].text) not in places]
-            if wrong:
-                return refuse_unfit(work, f"{len(wrong)} rows of {table.name} have {e.choice!r} in {f.name!r}.", table, wrong)
-            for row in rows.values():
-                row[f.name] = row[f.name] and places[now(row[f.name].text)]
-        return self.done(e.what, *((table, partial(act, table=table, f=f)) for table, f in fields))
+            for row in work.state.rows[table.name].values():
+                row[f.name] = moved(row[f.name])
+            work.owing.converted.setdefault(f.made, work.owing.change)
+        return self.done(e.what, *(partial(act, table=table, f=f) for table, f in fields))
 
     def good_choices(self, choices):
         return self.declarer.type(SimpleNamespace(type="enum", details=choices)).choices
@@ -592,6 +625,8 @@ class Changer:
         fields = self.known_type(name, tree.type_at)
         if e.what != "rename to":
             return self.change_choices(fields, e, name)
+        if e.to == name:
+            return self.done(e.what)
         self.new_type_name(e.to, e.at)
         self.schema.types = {e.to if n == name else n: choices for n, choices in self.schema.types.items()}
         for table, f in fields:
@@ -624,7 +659,7 @@ class Changer:
                 raise Refused("loses_data", f"{name} has {len(rows)} rows. Say drop table {name} with data if you want to lose them.")
             del work.state.rows[name], work.state.used[name]
             work.gone = {ref for ref in work.gone if ref.table != name}
-        return self.done("drop table", (None, act))
+        return self.done("drop table", act)
 
     def drop_index(self, tree):
         for table in self.schema.tables.values() if tree.name else [self.checker.table(tree.table, tree.at)]:
@@ -636,33 +671,34 @@ class Changer:
                       f"{tree.table} has no index on {', '.join(tree.fields)}.", tree.at)
 
 
-def ask_checks(work, table, rules):
+def ask_check(work, table, rule, said):
     """Only a definite false fails a check, so a missing value passes. If no row gives one, a row it can't be worked out for
-    still refuses the change. That's for the reason the lowest of them gives. The table that had a check to ask first comes
-    first, and then its checks in order."""
-    for rule, said in rules:
-        wrong, stuck = [], []
-        for id in sorted(work.state.rows[table.name]):
-            try:
-                if work.evaluator.value(rule, Frame({0: Ref(table.name, id)})) is False:
-                    wrong.append(id)
-            except Refused as why:
-                if why.code not in ARITHMETIC:
-                    raise
-                stuck.append((why, id))
-        place = CHECK, work.asked.setdefault(table.made, len(work.asked)), [said for _, said in table.checks].index(said)
-        if wrong:
-            refuse_rows(work, place, Refused("check_failed", f"{len(wrong)} rows of {table.name} break check ({said})."), table, wrong)
-        elif stuck:
-            why = stuck[0][0]
-            refuse_rows(work, place, why, table, [id for other, id in stuck if other.code == why.code])
+    still refuses the list. That's for the reason the lowest of them gives."""
+    wrong, stuck = [], []
+    for id in sorted(work.state.rows[table.name]):
+        try:
+            if work.evaluator.value(rule, Frame({0: Ref(table.name, id)})) is False:
+                wrong.append(id)
+        except Refused as why:
+            if why.code not in ARITHMETIC:
+                raise
+            stuck.append((why, id))
+    if wrong:
+        refuse_rows(Refused("check_failed", f"{len(wrong)} rows of {table.name} break check ({said})."), table, wrong)
+    if stuck:
+        why = stuck[0][0]
+        refuse_rows(why, table, [id for other, id in stuck if other.code == why.code])
+
+
+def pair_in(table, names):
+    """The two ends, if the link goes both ways and a unique rule holds them."""
+    ends = table.ends
+    return {ends.a, ends.b} if ends and ends.both_ways and {ends.a, ends.b} <= set(names) else set()
 
 
 def ask_unique(work, table, names):
-    """Rows with a missing value never clash, and a link that goes both ways is the same pair in either order. The rule that was
-    made first comes first."""
-    first, wrong, ends = {}, [], table.ends
-    pair = {ends.a, ends.b} if ends and ends.both_ways and {ends.a, ends.b} <= set(names) else set()
+    """Rows with a missing value never clash, and a link that goes both ways is the same pair in either order."""
+    first, wrong, pair = {}, [], pair_in(table, names)
     for id, row in sorted(work.state.rows[table.name].items()):
         if any(row[n] is None for n in names):
             continue
@@ -671,5 +707,4 @@ def ask_unique(work, table, names):
             wrong.append([first[key], id])
         first.setdefault(key, id)
     if wrong:
-        why = Refused("unique_clash", f"{len(wrong)} rows of {table.name} repeat the {' and '.join(names)} of another one.")
-        refuse_rows(work, (CLASH, names.made), why, table, wrong)
+        refuse_rows(Refused("unique_clash", f"{len(wrong)} rows of {table.name} repeat the {' and '.join(names)} of another one."), table, wrong)
