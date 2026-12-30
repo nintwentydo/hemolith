@@ -58,7 +58,7 @@ priv struct Name { priv name: str, priv file: u64 }
 
 /// `folders` is what the folder has held since it was last flushed, oldest first. After a power cut it's any one of those, because
 /// Linux's disk formats keep the order of such changes.
-priv struct DiskState { priv opened: u64, priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
+priv struct DiskState { priv alone: bool, priv opened: u64, priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
 
 priv shareable service Drive {
     fn open(path: str, make: bool, fresh: bool) -> i32 fails { std.sys.IoError }
@@ -81,6 +81,9 @@ priv shareable service Drive {
     fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError }
     /// Starts counting again from 0.
     fn set_faults(f: Faults)
+    /// While one thread does everybody's work, a disk that says it's full only fails. The store would wait for a tidy-up, and nobody
+    /// else is there to finish it. A test with real threads does that one.
+    fn set_alone(alone: bool)
     fn counts() -> Counts
     /// The power goes, then comes back. The seed picks which unflushed pieces landed.
     fn cut(seed: u64)
@@ -160,7 +163,7 @@ priv fn out_of_room(quota: bool, why: str) -> std.sys.IoError { std.sys.io(.Othe
 /// What the operation that a test chose to fail says.
 priv fn chosen(f: Faults, why: str) -> std.sys.IoError { if f.says_full { out_of_room(f.quota, why) } else { broken(why) } }
 
-priv fn blank_disk() -> DiskState { DiskState { opened: 0, files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
+priv fn blank_disk() -> DiskState { DiskState { alone: false, opened: 0, files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
 
 priv fn blank_file() -> DiskFile { DiskFile { locked: 0, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>(), sizes: [0] } }
 
@@ -268,7 +271,7 @@ priv layer DriveState(): Drive {
                 note_size(mut d.files[file])
             }
             if dead || d.counts.edges == f.power { .Err(broken("write")) }
-            else if bad || d.counts.writes == f.short { .Err(chosen(f, "write")) }
+            else if bad || d.counts.writes == f.short { .Err(if d.alone { broken("write") } else { chosen(f, "write") }) }
             else if !fits { .Err(out_of_room(f.quota, "write")) }
             else { .Ok(take) }
         }
@@ -312,6 +315,7 @@ priv layer DriveState(): Drive {
         if failed is .Some(e) { fail e.clone() }
     }
     fn set_faults(f: Faults) { std.sync.Shared.with_mutex(disk) { mut d => d.faults = f; d.counts = Counts {} } }
+    fn set_alone(alone: bool) { std.sync.Shared.with_mutex(disk) { mut d => d.alone = alone } }
     fn counts() -> Counts { std.sync.Shared.with_mutex(disk) { mut d => d.counts } }
     fn cut(seed: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>

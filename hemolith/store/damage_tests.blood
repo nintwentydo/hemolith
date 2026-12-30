@@ -48,7 +48,7 @@ priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
 }
 
 /// Some steps with tidy-ups between, then `last`. Everything is flushed, and the log has a note.
-priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs } fails { Wrong } {
+priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs, Drive } fails { Wrong } {
     new_folder()?
     let opened = come_back(mut a, small())?
     let .Some(db) = move opened else { fail Wrong.Unreadable }

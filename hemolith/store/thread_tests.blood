@@ -268,6 +268,62 @@ priv fn a_moment() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(2
 /// The newest log record that a reader can see, or a lot if it can't read.
 priv fn safe_now(s: Session) -> u64 { let n = s.read() ?? { return 1000 }; let at = n.logged(); n.close(); at }
 
+/// Saves one key after another until something says no. Says how many it saved, and whether it was because the disk was full.
+priv fn saves_until_full(db: Store, saved: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    for i in 0u64..2000 {
+        match (try save(s, 1, "k$i", long_value(i))) { .Ok(_) => { let _ = saved.fetch_add(1, .Relaxed) }, .Err(e) => { if e != Error.DiskFull { let _ = dbg("odd error: $e") }; return e == Error.DiskFull } }
+    }
+    false
+}
+
+priv fn tidies(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try s.tidy()).is_ok()
+}
+
+test "threads: a write that runs out of room waits for the tidy-up that's running" {
+    // The first flush is for the pages and the second is for the root.
+    for hold in 1u64..3 {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            create("/db", small())?
+            let saved = std.sync.Atomic.new<u64>(0)
+            {
+                let db = open<Error>("/db", small(), next_again)?
+                defer db.close()
+                assert by_itself(db, true) == .Some(1)
+                Drive.set_faults(Faults { hold })
+                let answered = std.sync.Atomic.new<u64>(0)
+                let (tidied, full, early) = (false, false, 0u64)
+                scope {
+                    let tidier = fork { tidies(db) }
+                    Drive.wait_for_hold()
+                    // From now on no file can get any bigger, so the writer soon needs what the tidy-up will free.
+                    Drive.set_faults(Faults { room: Drive.size(1) + Drive.size(2) + Drive.size(3) })
+                    let writer = fork { let r = saves_until_full(db, saved); answered.store(1, .Release); r }
+                    a_moment()
+                    early = answered.load(.Acquire)
+                    Drive.let_go()
+                    tidied = std.tasks.Task.join_ok(move tidier)
+                    full = std.tasks.Task.join_ok(move writer)
+                }
+                if early != 0 || !tidied || !full { let _ = dbg("flush $hold: early $early, tidied $tidied, full $full, ${saved.load(.Relaxed)} saved") }
+                assert early == 0 && tidied && full
+                Drive.set_faults(Faults {})
+                assert by_itself(db, true) == .Some(2)
+            }
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..saved.load(.Relaxed) { assert has(s, i)? }
+            assert !(has(s, saved.load(.Relaxed))?)
+        }
+    }
+}
+
 test "threads: a refusal waits for the flush under it" {
     for fails in [false, true] {
         provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
