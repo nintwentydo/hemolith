@@ -35,7 +35,7 @@ BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
 BLOOD_STUCK = ("blood", "hemolith/server/stuck_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
-BLOOD_TURNS = ("blood", "hemolith/server/turns_tests.blood")
+BLOOD_TURNS, BLOOD_LOG = ("blood", "hemolith/server/turns_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
 
 
 def attack(words):
@@ -321,9 +321,15 @@ MISTAKES = [
     ("stopping waits for a stuck log", S + "log.blood",
      "            if now >= until { return false }\n", "", attack("a log that nobody reads")),
     ("the last lines are lost", S + "log.blood",
-     "        let last = log.ended.load(.Acquire)\n", "        let last = log.ended.load(.Acquire)\n        if last { break }\n", attack("a log that's read too late")),
+     "        let has_ended = log.ended.load(.Acquire)\n", "        let has_ended = log.ended.load(.Acquire)\n        if has_ended { break }\n", attack("a log that's read too late")),
+    ("a line can come after the last one", S + "log.blood",
+     "    if w.is_closed { return false }\n", "", BLOOD_LOG),
+    ("the last line comes although nobody heard that some are missing", S + "log.blood",
+     'lost += if lost > 0 { line.split("\\n").len() } else { write_out(mut out, "$line\\n", log) }', 'lost += write_out(mut out, "$line\\n", log)', BLOOD_LOG),
+    ("what one log couldn't say is forgotten in the next", S + "log.blood",
+     "    log.waiting.with() { mut w => w.left_out = end.left_out.load(.Acquire) }\n", "", BLOOD_LOG),
     ("nobody hears that the end of the log is missing", S + "server.blood",
-     "    end.set(shared.log.end.left_out.load(.Acquire), ", "    end.set(0, ", attack("a log with a gap before its last line")),
+     "    end.follow(shared.log.end)\n", "    end.set(0, shared.log.end.in_a_line.load(.Acquire))\n", attack("a log with a gap before its last line")),
     ("the last line comes after half of another one", S + "log.blood",
      "    out.in_a_line = log.end.in_a_line.load(.Acquire)\n", "", attack("a log with a gap before its last line")),
     ("the log says too early that the server has stopped", S + "server.blood",

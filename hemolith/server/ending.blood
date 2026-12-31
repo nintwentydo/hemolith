@@ -21,9 +21,8 @@ priv fn see_it_end(shared: Shared) needs { std.sys.Process } {
     if shared.stopped.acquire_timeout(1, std.time.millis(SAY_WHAT_MS)) { return }
     say(shared.log, "Still waiting for ${what_is_left(shared)}. That's a disk that doesn't answer, or a long calculation. In ${(GIVE_UP_MS - SAY_WHAT_MS) / 1000} seconds the server ends without that.")
     if shared.stopped.acquire_timeout(1, std.time.millis(GIVE_UP_MS - SAY_WHAT_MS)) { return }
-    say(shared.log, "Ended without waiting for ${what_is_left(shared)}. A change that got no answer may be saved or not. After the next start, sending a write again is safe if it has the same write_id.")
+    say_end(shared.log, "Ended without waiting for ${what_is_left(shared)}. A change that got no answer may be saved or not. After the next start, sending a write again is safe if it has the same write_id.")
     // The thread that writes the log does this, because it can get stuck, and this one can't.
-    shared.log.ended.store(true, .Release)
     let _ = shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS))
     std.sys.Process.exit(1)
 }
@@ -53,20 +52,14 @@ pub fn say_last(line: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, s
 /// [[say_last]], for after [[serve_ready]]. The log can have ended before everything was out, because its reader was too slow. Then this
 /// says first how much is missing. So nobody takes a log that ends well for a whole one.
 pub fn LogEnd.say_last(end: LogEnd, line: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    let log = new_log()
+    let log = log_after(end)
     let started = std.sync.Atomic.new(0u64)
-    let before = end.left_out.load(.Acquire)
-    log.end.set(0, end.in_a_line.load(.Acquire))
-    if before > 0 { say(log, left_out_line(before)) }
-    say(log, line)
-    log.ended.store(true, .Release)
+    say_end(log, line)
     scope {
         let writing = fork { write_lines(log, started) }
         if !log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
         std.tasks.Task.join_ok(move writing)
     }
-    let (left, own) = (log.end.left_out.load(.Acquire), line.split("\n").len())
-    // With more than its own lines left, the one about those before is still to be said too.
-    end.set(if left > own { before + own } else { left }, log.end.in_a_line.load(.Acquire))
+    end.follow(log.end)
     end_log(move log)
 }

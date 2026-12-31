@@ -211,6 +211,8 @@ class Hanging:
         need(least - 0.1 < took < most, f"{self.name}: it took {took:.1f} s to end after SIGTERM, and that should be {least:.0f} to {most:.0f} s")
         for want in wants:
             need(want in log, f"{self.name}: the log doesn't say '{want}'. It ends with: {log[-600:]}")
+        # The last of them is what has to come last.
+        need(not wants or log.endswith("\n") and wants[-1] in log.splitlines()[-1], f"{self.name}: '{wants[-1:]}' isn't in the last line. The log ends with: {log[-600:]!r}")
         need("panic" not in log and "trap" not in log, f"{self.name}: {log[-600:]}")
         for database, writes, threads in self.waiting:
             for t in threads:

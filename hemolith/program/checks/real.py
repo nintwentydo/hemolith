@@ -207,7 +207,10 @@ class Real:
 
         It has to end with 0, or with 1 and a last line that names each database that couldn't be closed properly. The plug knows which ones
         those can be. `lasting` are the folders of the databases that are there all the time."""
-        code, lines = self.stop(), self.log().split("\n")[:-1]
+        code, log = self.stop(), self.log()
+        if not log.endswith("\n"):
+            return f"it ended with {code}, and its log ends in the middle of a line: {log[-700:]}"
+        lines = log.split("\n")[:-1]
         said = [line for line in lines if not line.startswith("plug: failed a flush")]
         last, before, named = said[-1] if said else "", said[:-1], set()
         ended = f"it ended with {code}: {self.log()[-700:]}"

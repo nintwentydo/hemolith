@@ -246,7 +246,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared, end: LogEnd) -> boo
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), stopping: std.sync.Semaphore.new(0), stopped: std.sync.Semaphore.new(0),
-        log: new_log(), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
+        log: log_after(end), taking: new_taking(), free: all_free(settings), leftovers: std.sync.Atomic.new(false),
         nothing_left: std.sync.WaitFlag.new(), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
     }
     let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(settings.connections))
@@ -294,7 +294,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared, end: LogEnd) -> boo
         if !shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS)) { std.sys.Process.exit(1) }
         std.tasks.Task.join_ok(move writer)
     }
-    end.set(shared.log.end.left_out.load(.Acquire), shared.log.end.in_a_line.load(.Acquire))
+    end.follow(shared.log.end)
     std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
     let Shared { log, taking, free, .. } = move shared

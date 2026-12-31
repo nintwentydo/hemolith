@@ -1998,16 +1998,17 @@ def reader_misses_some(server, ann):
             process.kill()
             process.wait()
             os.close(read)
-        if not log.endswith("Stopped\n"):
-            continue  # It came too late for the last line too.
         lines = log.splitlines()
+        if not log.endswith("Stopped\n"):
+            expect("Stopped" not in lines, f"something comes after the last line: {log[-300:]!r}")
+            continue  # It came too late for the last line too.
         cut = [line for line in lines if not normal.fullmatch(line)]
         expect(code == 0 and lines[-1] == "Stopped", f"exit {code}, and the last line is {lines[-1][-100:]!r}")
         expect(not cut or len(cut) == 1 and "left out" not in cut[0], f"something comes after half of another line: {[line[-150:] for line in cut]}")
         missing = sum(int(found[1]) for line in lines if (found := normal.fullmatch(line)) and found[1])
         whole = sum(" request=" in line for line in lines if line not in cut) + ("Stopping" in lines)
-        # A line can be cut just before its line break. Then it's counted as missing and looks whole.
-        expect(whole + missing - (asked + 1) in (0, 1), f"{whole} lines, and {missing} left out, of {asked + 1}")
+        # A line can be cut just before its line break. Then it's counted as missing and looks whole. It's only ever one.
+        expect(whole + missing - (asked + 1) in ((0,) if cut else (0, 1)), f"{whole} lines, and {missing} left out, of {asked + 1}")
         if missing and cut:
             return
     raise Wrong("the reader never came back at the right moment")
