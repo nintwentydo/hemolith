@@ -93,6 +93,8 @@ test "a name that a reference is waiting for says so" {
             ("$pin; select n from Pin; create type City as enum ('a'); create table City (n int)", waits),
             ("$pin; alter table Pin rename to Tack, rename column city to town; alter table Chat rename to City; create table City (n int)", "Tack.town points to a new table called City"),
             ("alter table Chat rename to Person", ": There's already a table or enum type called Person. []"),
+            ("create type Mood as enum ('a'); create table Mood (n int)", ": There's already a table or enum type called Mood. []"),
+            ("create table Mood (n int); create type Mood as enum ('a')", ": There's already a table or enum type called Mood. []"),
         ])?
     }
 }
