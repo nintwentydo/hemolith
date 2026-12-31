@@ -29,7 +29,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -38,6 +38,7 @@ sys.path.insert(0, str(HERE.parents[3]))
 from conformance import generate                                                                        # noqa: E402
 from conformance.generate import VALUES, Asked, Case, Checks, Database, Different, Refused, Trouble, as_question, row_id, shrink, t  # noqa: E402
 from conformance.reader import Codes                                                                    # noqa: E402
+from conformance.reference.structure_text import Alter                                                  # noqa: E402
 
 
 # A field of each kind, for grouping and adding up, with some values that are easy to mix up. An empty text isn't a missing one, 1.0 is 1.00, and
@@ -381,7 +382,7 @@ class Shapes:
         ways = [f"count(distinct {name})"]
         if name not in ("maker", "about"):
             ways += [f"count({name})", f"min({name})", f"max({name})"]
-        if name in NUMBERS:
+        if name in NUMBERS or name == "extra":
             ways += [f"sum({name})", f"sum({name})", f"avg({name})"]
         return self.rng.choice(ways)
 
@@ -389,10 +390,15 @@ class Shapes:
         """Groups and totals of plain fields, sometimes beside something that has to be worked out."""
         fields = [*GOODS, "maker", "about"]
         before = []
-        if self.chance(0.25):       # Rows that this request has changed.
-            before = self.rng.sample(["update Goods set size = 4, kind = 'ab' where flag", "delete from Goods where size = 1", "insert into Goods set kind = 'a', size = 2, price = 1.5",
+        if self.chance(0.25):       # Rows that this request has changed, or that are older than a field.
+            before = self.rng.sample(["update Goods set size = 4, kind = 'ab' where flag", "delete from Goods where size = 1", f"insert into Goods set id = '{row_id(9_100)}', kind = 'a', size = 2, price = 1.5",
                                       "update Goods set maker = null where size is null"], self.pick(1, 2))
-        keys = self.rng.sample([x for x in fields if x != "data"], self.pick(0, 1, 1, 1, 2, 2, 3))
+            if self.chance(0.5):
+                before = [f"alter table Goods add column extra {self.pick('int default 3', 'int optional', 'int optional default 1')}", f"insert into Goods set id = '{row_id(9_101)}', kind = 'b', extra = 1", *before]
+                fields += ["extra"] * 4
+        keys = self.rng.sample([x for x in dict.fromkeys(fields) if x != "data"], self.pick(0, 1, 1, 1, 2, 2, 3))
+        if "extra" in fields and "extra" not in keys and self.chance(0.6):
+            keys.append("extra")
         if keys and self.chance(0.2):
             keys.append(self.pick("size + 1", "maker.name", "size is null", "6 / size", "kind < 'b'", keys[0]))
         totals = [self.total(self.rng.choice(fields)) for _ in range(self.pick(1, 2, 3, 4))]
@@ -465,6 +471,20 @@ class Shapes:
         name, to = self.rng.choice(uses)
         steps.append(self.pick(f"select id as i, {field[name]} as x, {to}.id as t from {name}", f"select count(*) as n from {name} where {to} = {gone}", self.joined()))
         return "; ".join(steps)
+
+
+def write(tree):
+    """`generate.write`, which can't write a field that's added to a table."""
+    if isinstance(tree, Alter):
+        return f"alter table {tree.table} " + ", ".join(f"{e.what} {generate.write(e.value)}" for e in tree.edits)
+    return generate.write(tree)
+
+
+@dataclass(frozen=True)
+class Asking(Case):
+    @property
+    def text(self):
+        return ";\n".join(map(write, self.request))
 
 
 SAID = ("columns", "rows", "changed")
@@ -666,7 +686,7 @@ def main():
         for n in range(options.show):
             if n % 10 == 0:
                 shapes.data()
-            print("; ".join(generate.write(s) for s in shapes.request()))
+            print("; ".join(write(s) for s in shapes.request()))
         return 0
     checks = Two(options.program, Codes.read(options.codes), options.sql)
     by_sql = collections.Counter()
@@ -678,7 +698,7 @@ def main():
                 break
             if n % 10 == 0:
                 tables, rows = shapes.data()
-            case = Case(tables, rows, shapes.request(), dict(shapes.params))
+            case = Asking(tables, rows, shapes.request(), dict(shapes.params))
             try:
                 outcome = checks.quickly(case) if options.quick else checks.check(case)
                 outcomes[outcome] += 1

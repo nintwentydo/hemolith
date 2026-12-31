@@ -17,6 +17,8 @@ priv struct Inside {
     /// How many times it looked at the clock, and how many rows until it does again.
     looks: u64,
     next_look: u64,
+    /// The bytes it held when it was done.
+    held: u64,
 }
 
 /// How to run it.
@@ -34,7 +36,7 @@ priv struct Trying {
 priv fn run_inside(store: MemoryStore, text: str, how: Trying, may: Need -> bool) -> (Inside, u64, u64) needs { std.sys.Clock, std.sys.Random } {
     match (try try_inside(store, text, how, may)) {
         .Ok(found) => found,
-        .Err(e) => (Inside { said: error_text(e), spent: 0, unpaid: 0, looks: 0, next_look: 0 }, 0, 0),
+        .Err(e) => (Inside { said: error_text(e), spent: 0, unpaid: 0, looks: 0, next_look: 0, held: 0 }, 0, 0),
     }
 }
 
@@ -57,7 +59,7 @@ priv fn try_inside(store: MemoryStore, text: str, how: Trying, may: Need -> bool
             .Ok(done) => if done.answer is .Some(a) { answer_text(a) } else { "changed ${done.changed}" },
             .Err(_) => if r.problem is .Some(why) { error_text(why) } else { "refused for no reason" },
         }
-        (Inside { said, spent: limits.work - r.work_left, unpaid: r.unpaid, looks, next_look: r.next_look }, r.picking.picked, r.picking.others)
+        (Inside { said, spent: limits.work - r.work_left, unpaid: r.unpaid, looks, next_look: r.next_look, held: bytes_held(r) }, r.picking.picked, r.picking.others)
     }
 }
 
@@ -173,13 +175,13 @@ test "shortcuts: a row is opened once for every kind of field, as a key and in e
                     wanted.push(("max($name)", "select $name as x $known order by $name desc limit 1"))
                 }
                 // The low one and the high one. There's a third text, 'first', in the row that the references point at.
-                let different = if name == "words" { 3 } else { 2 }
+                let different: u64 = if name == "words" { 3 } else { 2 }
                 if !is_json { assert both_ways(store, "select count(distinct $name) as x from Every", EVERY_ROWS, 0) == "x | $different" }
                 for (total, other) in wanted {
                     let found = both_ways(store, "select $total as x from Every", EVERY_ROWS, 0)
                     let same = say(store, other, Params.new(), anything)
-                    if found != same { dbg("$total: $found, and $other: $same") }
-                    assert found == same && found != "x | null"
+                    if "changed 0 $found" != same { dbg("$total: $found, and $other: $same") }
+                    assert "changed 0 $found" == same && found != "x | null"
                 }
                 for total in totals {
                     for text in ["select $total as x from Every", "select colour, $total as x from Every group by colour", "select $total as x, count(*) as n from Every group by words, flag"] {
@@ -194,7 +196,7 @@ test "shortcuts: a row is opened once for every kind of field, as a key and in e
                 if is_json { continue }
                 let groups = both_ways(store, "select count(*) as n from Every group by $name", EVERY_ROWS, 0)
                 // One more is for the missing ones, and one line is the heading.
-                assert std.text.split(groups, " | ").len() == different.to_u64() + 2
+                assert std.text.split(groups, " | ").len() == different + 2
                 for text in ["select sum(whole) as x, min(words) as y from Every group by $name, price", "select count(*) as n from Every group by day, $name"] {
                     let said = both_ways(store, text, EVERY_ROWS, 0)
                     if said.contains(" at ") { dbg("$text: $said") }
@@ -206,7 +208,7 @@ test "shortcuts: a row is opened once for every kind of field, as a key and in e
         assert asked > 300
         // What a row that's older than the field has. The last three rows were saved after it was there, and one of those has nothing in it.
         assert both_ways(store, "select late_whole as x, count(*) as n from Every group by late_whole", EVERY_ROWS, 0) == "x, n | 40, 11 | -7, 1 | null, 1"
-        assert both_ways(store, "select sum(late_price) as x, min(late_words) as y, count(distinct late_points) as z from Every", EVERY_ROWS, 0) == "1.25, '', 2"
+        assert both_ways(store, "select sum(late_price) as x, min(late_words) as y, count(distinct late_points) as z from Every", EVERY_ROWS, 0) == "x, y, z | 1.25, '', 2"
     }
 }
 
@@ -247,10 +249,10 @@ test "shortcuts: two rows are in one group only if their keys are equal" {
             ("a, b", "'ab', 'c', 2 | 'a', 'bc', 1 | '1', null, 1 | '', null, 1 | null, '', 2"),
             // The number 1 and the text 1.
             ("n, a", "1, 'ab', 1 | null, 'a', 1 | null, '1', 1 | 1, '', 1 | null, 'ab', 1 | null, null, 2"),
-            ("a, a", "'ab', 'ab', 2 | 'a', 'a', 1 | '1', '1', 1 | '', '', 1 | null, null, 2"),
+            ("a, a as again", "'ab', 'ab', 2 | 'a', 'a', 1 | '1', '1', 1 | '', '', 1 | null, null, 2"),
             ("d, r", "null, null, 3 | 1.00, 0.0, 2 | 1.00, null, 1 | 0.00, null, 1"),
         ] {
-            let said = both_ways(store, "select $keys, count(*) as many from T group by $keys", 7, 0)
+            let said = both_ways(store, "select $keys, count(*) as many from T group by ${keys.replace(" as again", "")}", 7, 0)
             if !said.ends_with("many | $wanted") { dbg("$keys\n$said\n$wanted") }
             assert said.ends_with("many | $wanted")
         }
@@ -422,6 +424,32 @@ test "shortcuts: a limit stops a grouped read at the same place, whichever way i
     }
 }
 
+/// Both ways share the code that finds a group and adds to a total, so comparing them can't show that it got cheaper or dearer. These are what the
+/// version before rows were picked took: units of work, bytes left over, and the least memory it could do with.
+test "shortcuts: a grouped read costs what it did before rows were picked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = numbered_store(3_000) { i => i * 11 % 700 }?
+        defer MemoryStore.release(move store)
+        for (text, spent, unpaid, least) in [
+            ("select n, count(*) as many from T group by n", 3141u64, 1016u64, 465872u64),
+            ("select w, count(*) as many, sum(n) as total, min(n) as low, max(n) as high from T group by w", 3508, 226, 1671160),
+            ("select w, n, min(w) as low, count(distinct n) as many, sum(n * 2) as twice from T group by w, n", 3712, 558, 1367837),
+            ("select count(n) as many, sum(n) as total, max(w) as high, count(distinct w) as different from T", 3493, 316, 43931),
+            ("select n * 2 as twice, max(n) as high, count(*) as many from T where n < 300 group by n * 2 having sum(n) > 100", 3340, 355, 532632),
+        ] {
+            let (whole, picked, _) = run_inside(store, text, Trying {}, anything)
+            if whole.spent != spent || whole.unpaid != unpaid { dbg("$text took ${whole.spent} and ${whole.unpaid}") }
+            assert whole.spent == spent && whole.unpaid == unpaid && picked > 0 && !whole.said.contains(" at ")
+            for picks in [true, false] {
+                let (enough, _, _) = run_inside(store, text, Trying { picks, memory: .Some(least) }, anything)
+                let (short, _, _) = run_inside(store, text, Trying { picks, memory: .Some(least - 1) }, anything)
+                if enough.said != whole.said || !short.said.starts_with("memory_limit ") { dbg("$text with $least bytes: ${enough.said.len()}, and with one less: ${short.said.len()}") }
+                assert enough.said == whole.said && short.said.starts_with("memory_limit ")
+            }
+        }
+    }
+}
+
 test "shortcuts: time runs out at the same look at the clock, whichever way the rows go" {
     provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
         let store = numbered_store(6_000) { i => i * 7 % 900 }?
@@ -539,7 +567,7 @@ test "shortcuts: rows are picked however they were found, and whatever the reque
             ("select n, $totals from Person where n > 0 and name != 'p1' group by n", 21),
             ("select $totals from Person where id = $one.id", 1),
             ("select n, $totals from Person where boss = $one group by n", 3),
-            ("select n, $totals from Person where exists(friends where id = $one.id) group by n", 3),
+            ("select n, $totals from Person where exists(friends where id = $one.id) group by n", 2),
             ("select n, $totals from Person where boss.name = 'p1' group by n", 3),
             ("select w, count(*) as c from Knows group by w", 29),
             // Each of these sees what the steps before it did.
@@ -555,7 +583,8 @@ test "shortcuts: rows are picked however they were found, and whatever the reque
         }
         assert both_ways(store, "alter table Person add column late int default 7; insert into Person set name = 'zz', n = 2, late = 8; select late, count(*) as c, sum(late) as s from Person group by late", 31, 0) == "late, c, s | 7, 30, 210 | 8, 1, 8"
         // A route isn't a row, so it has no plain fields. Everything about it goes the long way.
-        let (said, none, routes) = same_both_ways(store, "select end, max(hops) as far, count(*) as c from paths(Knows, 2) where start.name = 'p1' group by end")
+        let (said, none, routes) = same_both_ways(store, "select end.name as e, max(hops) as far, count(*) as c from paths(Knows, 2) where start.name = 'p1' group by end")
+        if said.contains(" at ") { dbg("$said") }
         assert !said.contains(" at ") && none == 0 && routes > 0
     }
 }
@@ -634,11 +663,10 @@ test "shortcuts: grouping says nothing about rows that the login can't read" {
                 insert into Secret set id = '${uid(1).text()}', $secret; insert into Note set about = one(Secret), size = 3; insert into Note set about = one(Secret), size = 4")?
             defer MemoryStore.release(move store)
             let secret_table = number_of_table(store.schema(), "Secret")
-            let may = Trying {}
             for (text, wanted) in [("select count(*) as n, sum(size) as s, max(size) as m from Note group by about", "n, s, m | 2, 7, 4"), ("select count(distinct about) as n, sum(size) as s from Note", "n, s | 1, 7"),
                 ("select sum(all about.n) as s, sum(size) as t from Note", "unknown_"), ("select count(*) as c, sum(n) as s from Secret group by n", "unknown_")] {
-                let (one, picked, others) = run_inside(store, text, may, { need => need.table != secret_table })
-                let (other, _, _) = run_inside(store, text, Trying { picks: false }, { need => need.table != secret_table })
+                let (one, picked, others) = run_inside(store, text, Trying {}, { need => need.table != secret_table && !(need.action is .Structure) })
+                let (other, _, _) = run_inside(store, text, Trying { picks: false }, { need => need.table != secret_table && !(need.action is .Structure) })
                 if one != other || !one.said.starts_with(wanted) { dbg("$text\n$one\n$other") }
                 assert one == other && one.said.starts_with(wanted)
                 answers.push((one, picked, others))

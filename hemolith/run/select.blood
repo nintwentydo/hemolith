@@ -240,7 +240,6 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
     }
     let seen = new_seen()
     let picks = new_picks(p, r, s)
-    if r.picking.on && !s.group.is_empty() { seen.lately = Vec.filled(LATELY, 0u32) }
     let why: Option<Error> = .None
     let row: Vec<Cell> = []
     start(p, mut r, s.body)?

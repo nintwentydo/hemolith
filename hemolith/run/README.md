@@ -127,10 +127,10 @@ This is what happens to a row that's out of the ordinary:
 | The same request changed the row earlier | picked | The storage gives the row as it is now, and nothing is remembered from one statement to the next. |
 | A key or a total is more than a field, such as `sum(a * b)`, `author.name` or `id` | that part goes the long way | The plain fields beside it are still picked. If one key isn't plain, all the keys go the long way. |
 
-Two things help both keys that are fields and keys that aren't. The place of each of the
-latest groups is remembered, because rows of one group often come close together. It's
-only a guess, so the whole key is still compared. And `min` and `max` compare short values
-without copying them.
+Two more things save time. If every key is picked, the place of each of the latest groups is
+remembered, because rows of one group often come close together. It's only a guess, so the
+whole key is still compared. And `min` and `max` compare short values without copying them,
+whichever way the row goes.
 
 `check_plainly` turns picking off, and `picks_tests.blood` counts how many rows went each
 way.

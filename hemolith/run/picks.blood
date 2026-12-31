@@ -23,6 +23,11 @@ priv struct Picks {
     priv has_group: bool,
     priv identity: Vec<u8>,
     priv long: u64,
+    /// One more than the number of the group that came up last in each [[lately_place]], or 0. Rows of one group often come close together, and
+    /// this finds it without the slow hash.
+    ///
+    /// It isn't in [[Seen]], because every total has one of those, and the memory limit counts how big a total is.
+    priv lately: Vec<u32>,
 }
 
 @derive(Copy)
@@ -34,11 +39,12 @@ priv struct Picked {
 }
 
 priv fn new_picks(p: Plan, r: Runner, s: ReadStep) -> Picks {
-    let x = Picks { fields: [], keys: [], totals: [], has_group: false, identity: [], long: 0 }
+    let x = Picks { fields: [], keys: [], totals: [], has_group: false, identity: [], long: 0, lately: [] }
     if !r.picking.on { return x }
     for i in 0..s.group.len() { x.keys.push(add_pick(mut x.fields, p, s.group[i])) }
     for t in s.first_total..s.end_total { x.totals.push(add_pick(mut x.fields, p, p.totals[t.to_u64()].value)) }
     x.has_group = !x.keys.is_empty() && !x.keys.contains(NOTHING)
+    if x.has_group { x.lately = Vec.filled(LATELY, 0u32) }
     x
 }
 
@@ -104,7 +110,27 @@ priv fn use_pick(mut r: Runner, x: Picks, at: u32) -> Cell needs { std.sys.Clock
 priv fn place_picked(mut r: Runner, mut seen: Seen, mut x: Picks, mut row: Vec<Cell>) -> (u64, bool) needs { std.sys.Clock } fails { Stop } {
     for i in 0..x.keys.len() { row.push(use_pick(mut r, x, x.keys[i])?) }
     pay_for_bytes(mut r, x.long)?
-    let found = place_identity(mut r, mut seen, x.identity, x.long)?
-    if x.identity.len() > MOST_UNCOUNTED { x.identity = [] }
+    let (number, is_new) = place_lately(mut x.lately, mut seen, r.hash_key, x.identity)
+    let size = x.identity.len()
+    if size > MOST_UNCOUNTED { x.identity = [] }
+    count_place(mut r, size, x.long, is_new)?
+    (number, is_new)
+}
+
+priv const LATELY: u64 = 256
+
+/// Where to look for a group that came up lately. It's only a guess, so what's there still has to be compared. Someone who picks values that all
+/// want one place gets the slow hash each time, and nothing worse.
+@inline
+priv fn lately_place(identity: [u8]) -> u64 { std.hash.wyhash(identity, 0) & (LATELY - 1) }
+
+/// [[place]], but it looks among the latest groups first.
+@inline
+priv fn place_lately(mut lately: Vec<u32>, mut seen: Seen, key: std.crypto.SipKey, identity: [u8]) -> (u64, bool) {
+    let guess = lately_place(identity)
+    let number = lately[guess].to_u64()
+    if number > 0 && seen_bytes(seen, number - 1) == identity { return (number - 1, false) }
+    let found = place(mut seen, key, identity)
+    lately[guess] = found.0.to_u32() + 1
     found
 }
