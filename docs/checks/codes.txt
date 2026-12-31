@@ -722,7 +722,7 @@ mistake: a table has numbers for four quintillion rows.
 mistake: an ID has room for the time up to the year 10889.
 --- already_begun, busy, must_undo, not_begun, request_over, write_stopped, other_database, loaded_for_another_write
 mistake: one part would have to call another in the wrong order.
---- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, row_too_long, sort_entry_too_long, table_not_made, value_too_long, write_id_used, log_still_switching
+--- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, page_not_whole, record_empty, record_too_large, reply_too_long, root_extra_too_long, row_too_long, sort_entry_too_long, table_not_made, value_too_long, write_id_used, log_still_switching
 mistake: another part checks this first, so the storage would have to be asked for something that can't be.
 
 # Codes that stay inside
