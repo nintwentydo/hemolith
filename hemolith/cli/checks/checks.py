@@ -496,7 +496,7 @@ def again_is_about_the_last_unclear_write(b):
     # The last one can't be asked about, and the one before it could. Nothing is sent.
     unsure = lambda code: hostile.reply(hostile.error(False, True, code), 500)
     server = hostile.Server(unsure("odd"), unsure("damaged_reply"), hostile.reply(hostile.DONE))
-    said = ends(b.run("shell", stdin=b"add 1;\nadd 2;\nagain\n", port=server.port), 4, "can't be asked about, so nothing was sent", "Not finding the change doesn't prove that it never happened", "Request: add 2;")[2]
+    said = ends(b.run("shell", stdin=b"add 1;\nadd 2;\nagain\n", port=server.port), 4, "can't be asked about, so nothing was sent. Go by what the server said about it", "Not finding the change doesn't prove that it never happened", "Request: add 2;")[2]
     ids = re.findall(r"^Write ID: (\S+)$", said, re.M)
     assert len(server.seen) == 2 and ids[2] == ids[1] != ids[0], said
     # A clear ending in between doesn't settle the unclear one.

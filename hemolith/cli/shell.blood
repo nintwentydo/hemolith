@@ -87,7 +87,7 @@ priv fn find_unclear(unclear: Unclear) -> Option<Unsettled> needs { std.sys.Stdi
         .Open(u) => u,
     }
     let start = if u.lost.can_ask { "Sending the last unclear write again, to find out what became of it." }
-        else { "The last unclear write can't be asked about, so nothing was sent. The server would only say the same again. Look at the data before you try again. Not finding the change doesn't prove that it never happened." }
+        else { "The last unclear write can't be asked about, so nothing was sent. Go by what the server said about it, and look at the data. Not finding the change doesn't prove that it never happened." }
     say_lines([start, "Write ID: ${u.lost.id.text()}", "Request: ${shortened(u.query, 300)}"])
     if u.lost.can_ask { .Some(Unsettled { query: u.query.clone(), lost: u.lost }) } else { .None }
 }

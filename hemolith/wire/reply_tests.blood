@@ -193,7 +193,7 @@ test "a write ID that came with something else never reads as if that didn't hap
     let e = write_id_reused()
     assert e.kind == .Conflict && e.code == "write_id_reused"
     let message = e.message.lower()
-    for word in ["query", "parameters", "database", "login", "may have happened, even if its changes aren't there now", "look at the data", "new write_id"] { assert message.contains(word) }
+    for word in ["query", "parameters", "database", "login", "row_limit", "exactly as it was", "may have happened, even if its changes aren't there now", "look at the data", "new write_id"] { assert message.contains(word) }
     for word in ["nothing", "didn't", "wasn't", "not ", "no change", "refused"] { assert !message.contains(word) }
 }
 
