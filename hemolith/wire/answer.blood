@@ -75,9 +75,11 @@ pub struct AnswerReader {
     priv first: bool = true,
     /// How many bytes it's finished with.
     priv used: u64 = 0,
-    /// It doesn't look again before this many bytes wait for it. If it did, a long row that comes in small pieces would be
-    /// read from its start each time.
-    priv look_at: u64 = 1,
+    /// Outside the rows, it doesn't look again before this many bytes wait for it. If it did, a long field that comes in small
+    /// pieces would be read from its start each time.
+    priv look_at: u64 = 0,
+    /// In the rows, it only looks again once this finds the end of one.
+    priv ahead: Ahead = Ahead {},
     priv seen: Seen = .Nothing,
     /// The columns, and the rows that nobody has dropped.
     priv table: Table,
@@ -104,23 +106,52 @@ priv enum Place { Start, Fields, Rows, End }
 @derive(Copy, Eq, Show)
 priv enum Seen { Nothing, Columns, Rows }
 
-/// The most bytes that have to come before a reader looks at half a row again. It bounds the short rows that pile up behind a
-/// long one. A row of 8 MiB is still only read from its start about 12 times.
-priv const MOST_BEFORE_A_LOOK: u64 = 1_048_576
+/// Looks for where the next row ends, and never goes back. So however small its pieces are, a long row is only read once.
+///
+/// It just counts brackets. So it can say when to read a row, but not whether anything is right.
+@derive(Copy)
+priv struct Ahead {
+    /// The next byte to look at. It can be one that hasn't come yet, after a backslash.
+    priv at: u64 = 0,
+    priv depth: u64 = 0,
+    priv in_text: bool = false,
+}
+
+/// Whether a row ends in `bytes`, or all of them do. `bytes` has to start where it did the last time.
+priv fn finds_end(mut a: Ahead, bytes: [u8]) -> bool {
+    while a.at < bytes.len() {
+        if a.in_text {
+            a.at = std.json.stop_at(bytes, a.at)
+            if a.at >= bytes.len() { break }
+        }
+        let b = bytes[a.at]
+        a.at += 1
+        if b == '"' { a.in_text = !a.in_text }
+        else if a.in_text { if b == '\\' { a.at += 1 } }
+        else if b == '[' || b == '{' { a.depth += 1 }
+        else if b == ']' || b == '}' {
+            if a.depth <= 1 { return true }
+            a.depth -= 1
+        }
+    }
+    false
+}
 
 pub fn AnswerReader.new() -> AnswerReader { AnswerReader { table: Table { columns: [], cells: [], rows: 0 } } }
 
 /// Reads as far as it can, and says how many bytes it's finished with. Give it the rest again, with whatever came after.
-/// It can say 0 even if there's a whole row, until more has come.
+/// It takes a row as soon as all of it is there. Before and after the rows, it can wait for more than it needs.
 ///
 /// It never says that something is wrong. Until the end is here, that could just be where the bytes were cut.
 pub fn AnswerReader.read(mut r: AnswerReader, bytes: [u8]) -> u64 {
-    if bytes.len() < r.look_at { return 0 }
+    let ready = if r.place == .Rows { finds_end(mut r.ahead, bytes) } else { bytes.len() >= r.look_at }
+    if !ready { return 0 }
     let s = Scan { src: bytes, at: 0 }
     let _ = r.take_all(mut s)
     r.used += s.at
-    let left = bytes.len() - s.at
-    r.look_at = std.num.max(left + std.num.min(left, MOST_BEFORE_A_LOOK), 1u64)
+    r.look_at = 2 * (bytes.len() - s.at)
+    // A row that has ended and still can't be read is damaged, and nothing that comes later changes that.
+    r.ahead = Ahead { at: if s.at > 0 { 0 } else { std.u64.MAX } }
     s.at
 }
 
