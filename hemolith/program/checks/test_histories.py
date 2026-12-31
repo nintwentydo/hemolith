@@ -715,6 +715,19 @@ class HandWritten(unittest.TestCase):
                     s.ended(1, ended)
                 self.assertEqual(s.found().counts["seconds that anyone waited at most"], wanted)
 
+    def test_links_that_come_in_another_order(self):
+        """The table is read by value."""
+        for turned, wanted in ((False, "yes"), (True, "no")):
+            with self.subTest(turned=turned):
+                s = Story()
+                s.unit({"make": 1, "members": [0, 1, 2, 3]}, 0.1, 0.2, whole([[10]]))
+                s.unit({"links": [[1, 12, 13, 5], [2, 12, 13, 5]], "read": {"lists": [10], "names": []}}, 1, 2, seen({10: ([], [])}))
+                there, none = [[1, 1, 5], [2, 2, 5]], []
+                links = [[1, 12, 13, 1, 1, 5], [2, 12, 13, 2, 2, 5]]
+                s.unit({"read": {"group": 1, "walk": None, "from": 10, "table": True}}, 3, 4,
+                       whole([[10, links[::-1] if turned else links, [[10, 0, 0, none, none], [11, 0, 0, none, none], [12, 0, 0, there, none], [13, 0, 0, none, there]]]]))
+                self.expect(s, wanted, *(["rows aren't in the order that was asked for"] if turned else []))
+
     def test_a_walk_never_uses_a_link_twice(self):
         for links, wanted in (([(12, 12)], "yes"), ([(12, 13)], "yes"), ([(12, 12), (12, 12)], "late"), ([(12, 13), (13, 13)], "late"), ([(13, 12), (13, 13)], "yes")):
             with self.subTest(links=links):
@@ -883,6 +896,39 @@ class HandWrittenLedger(unittest.TestCase):
         # The write is still going on. Once someone has seen it, a later read has to see it too.
         for second, wanted in ((0, "late"), (1, "yes")):
             self.expect(wanted, [1], (self.PARENT, ["n"], 1, 9, [[1]]), ([], ["n"], 2, 3, [[1]]), ([], ["n"], 4, 5, [[second]]))
+
+    def test_a_refusal_that_only_the_second_try_can_have_got(self):
+        """The parent is there while the first try can run. So it was the second, once the parent had gone, and the one after that waited."""
+        s = Story("ledger")
+
+        def do(what, sent, answered, answer, server=1, write_id=None):
+            return s.unit({"do": [what], "read": ["n"]}, sent, answered, answer, write_id, server)
+
+        first = do(self.PARENT, 1, 2, whole([[1]], 3))
+        unlucky = do(["delete one parent", 1], 2.5, None, None, write_id="w")
+        s.ended(1, 4)
+        gone = do(self.GO, 5, 6, whole([[2]], 3), 2)
+        back = do(self.PARENT, 7, 20, whole([[3]], 3), 2)
+        s.again(unlucky, 9, 10, refusal("not_one", settled=True), 2)
+        s.unit({"read": ["ledger"]}, 30, 31, whole([[3, [[1, first], [2, gone], [3, back]]]]), server=2)
+        self.assertEqual(s.found().problems, [])
+
+    def test_names_are_looked_at_before_anything_runs(self):
+        """A field that isn't there is the reason, even if a strict row would also be in the way."""
+        before = [(self.PARENT, ["n"], 1, 2, [[1]]), (["kid", "Strict", 1, 9, 1], ["n"], 3, 4, [[2]])]
+        for code, wanted in (("unknown_field", "yes"), ("delete_blocked", "no"), ("missing_row", "no")):
+            with self.subTest(code=code):
+                self.expect(wanted, [1, 2], *before, (self.GO, ["tables", True], 5, 6, refusal(code)))
+        # A field that this same request adds is there by the time it's read. One that it drops isn't.
+        add, drop = ["add extra", 7], ["drop extra"]
+        self.expect("yes", [1, 2], before[0], (add, ["tables", True], 3, 4, [[2, [[1, 5, 6, 7]], [], [], [], []]]))
+        self.expect("no", [1], before[0], (add, ["tables", True], 3, 4, refusal("unknown_field")))
+        self.expect("yes", [1, 2], before[0], (add, ["n"], 3, 4, [[2]]), (drop, ["tables", True], 5, 6, refusal("unknown_field")))
+
+    def test_a_refused_look_at_the_ledger(self):
+        """Nothing can refuse that, and the check has to say so."""
+        for read in (["pads", 0], ["ledger"]):
+            self.expect("no", [1], (self.PARENT, ["n"], 1, 2, [[1]]), ([], read, 3, 4, refusal("unknown_field")), kinds=["nobody expected unknown_field"])
 
     def test_a_cascade(self):
         before = [(self.PARENT, ["n"], 1, 2, [[1]]), (self.KID, ["n"], 3, 4, [[2]]), (self.GO, ["n"], 5, 6, [[3]])]

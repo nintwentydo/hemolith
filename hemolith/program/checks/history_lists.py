@@ -293,6 +293,8 @@ class Reads:
             for value, *_, pad in links:
                 if pad != pad_of(value):
                     self.wrong(unit, "a big row isn't as it was sent", f"{value} came with {len(pad or '')} bytes, {json.dumps(pad)[:100]}, and {len(pad_of(value))} were sent.")
+        if any(x[0] >= y[0] for x, y in zip(links, links[1:])):
+            self.wrong(unit, "rows aren't in the order that was asked for", f"It asked for links by their value, and got {[link[0] for link in links]}.")
         for value, a, b, gone_at, came_at, cost, *_ in links:
             ends[a, "gone"].append([value, gone_at, cost])
             ends[b, "came"].append([value, came_at, cost])

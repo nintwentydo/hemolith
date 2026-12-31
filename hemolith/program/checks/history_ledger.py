@@ -557,6 +557,8 @@ class Replay:
 
     def fits(self, unit, n):
         """Whether what a unit was told fits the state after ticket n. It's a refusal, or an answer with no rows."""
+        if unit.wants["read"][0] in ("ledger", "pads"):
+            return False  # Nothing can refuse those, and they always have a row.
         try:
             state, _ = after(self.states[n], unit.wants)
             rows = look(state, n + bool(unit.wants.get("do")), unit.wants["read"])

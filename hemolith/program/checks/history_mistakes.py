@@ -88,9 +88,10 @@ MISTAKES = [
             LISTS, (WRONG + "the table and its links don't agree in one answer", NONE + "one transaction was seen in part")),
     Mistake("a unique rule isn't looked at, now and then", [(T + "finish.blood", CLASH, NOW_AND_THEN)], LISTS, (NONE + "two writes got the same name", WRONG + "a name is there twice")),
     Mistake("a unique rule isn't looked at, now and then, with the ledger", [(T + "finish.blood", CLASH, NOW_AND_THEN)], LEDGER, (NONE + "a write went ahead that had to be refused",)),
-    Mistake("a cascade leaves a child behind",
+    # A cascade takes a parent's children and its ties. Whichever is left first is what gets noticed.
+    Mistake("a cascade leaves a row behind",
             [(T + "writes.blood", "                    doomed.insert(x, ())\n                }\n                true\n", "                    if x.number % 3 != 0 { doomed.insert(x, ()) }\n                }\n                true\n")],
-            LEDGER, (STATE + "the children",)),
+            LEDGER, (STATE + "the children", STATE + "the ties")),
     Mistake("a deleted parent's loose rows still point at it",
             [(T + "writes.blood", "            if !has_rule(plan, i, .SetNull) { continue }\n", "            if !has_rule(plan, i, .SetNull) || row.number % 3 == 0 { continue }\n")],
             LEDGER, (STATE + "the loose rows",)),
