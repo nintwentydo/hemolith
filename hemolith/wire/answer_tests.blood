@@ -31,6 +31,21 @@ test "an answer looks the way it's meant to" {
     assert w.rows() == 2
 }
 
+test "an ID is written the way it's read" (seed: u64, mut t: std.Tape) {
+    for round in 0u64..200 {
+        // Each digit in turn, then all of them at once.
+        let id = if round < 32 { std.Uuid { hi: if round < 16 { 0xfu64 << (round * 4) } else { 0 }, lo: if round < 16 { 0 } else { 0xfu64 << ((round - 16) * 4) } } } else { std.Uuid { hi: t.pick(std.u64.MAX), lo: t.pick(std.u64.MAX) } }
+        let w = AnswerWriter.new()
+        w.columns([column("id", "id")])?
+        w.begin_row()?
+        w.id(id)?
+        w.end_row()?
+        w.finish()?
+        assert written(w).contains("[[\"${id.text()}\"]]")
+        assert hemolith.value.read_uuid(id.text())? == id
+    }
+}
+
 test "every type looks the way it's meant to" {
     let w = AnswerWriter.new()
     let id = hemolith.value.read_uuid("019B0000-0000-7000-8000-00000000000F")?

@@ -194,6 +194,7 @@ def codes():
     tables = "".join(p.read_text() for p in sources("tables"))
     add("tables", re.findall(r'\b(?:refused|fault)\("(\w+)"', tables) + re.findall(r'ReadError \{ code: "(\w+)"', tables))
     add("tables", re.findall(r'=> "(\w+)",', between(source("tables/tables.blood"), "pub fn Error.code")))
+    add("sort", re.findall(r'=> "(\w+)",', between(source("sort/sort.blood"), "pub fn Error.code")))
     for package in ("store", "pages", "log", "cache"):
         add(package, arms(f"{package}/{package}.blood", "pub fn Error.code").values())
     return found

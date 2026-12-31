@@ -21,7 +21,7 @@ import random
 import uuid
 from collections import Counter
 
-from reshape import broken_rules, key_length, reshape, tables_to_read
+from reshape import broken_rules, key_length, reshape
 from shape import Shape
 from truth import LONGEST_KEY, Truth, to_sql
 
@@ -96,18 +96,20 @@ class Runner:
         for want in right:
             if all(self.agrees(key, value, why) for key, value in want.items()):
                 self.counts["refused: " + why["code"]] += 1
+                self.counts["refused: one of several things that didn't fit"] += want.get("among", 1) > 1
                 return
         raise Wrong(f"{self.said[0]} was refused with {short(why)}, and it should have been {short(right) if right else 'fine'}")
 
     @staticmethod
     def agrees(key, value, why):
         match key:
-            case "can_wait":
+            case "can_wait" | "among":
                 return True
-            case "any_id":
-                return len(why["ids"]) == 1 and why["ids"][0] in value
-            case "any_ids":
-                return why["ids"] in value
+            case "moved_from":
+                # A field that changes type gets a new slot, which nobody knows yet after a refusal.
+                return why["slot"] is not None and why["slot"] not in value
+            case "new_index":
+                return why["index"] is not None and why["index"] not in value
             case "blockers":
                 return sorted(why["blockers"], key=lambda b: (b["table"], b["slot"])) == value
         return why[key] == value
@@ -374,8 +376,7 @@ class Runner:
     def on_restructure(self, changes, cut=None):
         try:
             shape, rows, right = reshape(self.truth, changes)
-            right = right or [r for r in broken_rules(shape.changed([]).guess(), rows, self.truth.shape)
-                              if self.layer["key_limit"] or r["code"] != "key_too_long"]
+            right = right or broken_rules(shape.changed([]).guess(), rows, self.truth.shape, self.layer["key_limit"])
         except (AttributeError, KeyError, ValueError):
             return False            # it names something that isn't there
         was_there = sum(len(r) for r in rows.values())
@@ -388,11 +389,6 @@ class Runner:
                 self.end(undo=True, truth=True)
                 return
             raise Wrong(f"the driver made a change that can't work: {found['why']['detail']}")
-        if kind == "Refused" and found["why"]["code"] == "change_needs_every_row" and not self.layer["slow_changes"]:
-            name = next((t.name for t in self.truth.shape.tables if t.number in tables_to_read(self.truth, changes)), None)
-            if name is None:
-                raise Wrong(f"{short(changes)} was refused because it needs every row, and it doesn't")
-            right = [{"code": "change_needs_every_row"}]
         if self.step(kind, found, right, ("restructure", changes)):
             return
         wrong = shape.learn(found["structure"])

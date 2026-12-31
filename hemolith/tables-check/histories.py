@@ -365,7 +365,7 @@ class Histories:
                 made = list(self.possible_changes(shape, typed, shape.table(near) if near else None))
             leaning = [LEANING.get(next(iter(change)), 1) if near else 1 for change in made]
             (what, said), = (change := self.rng.choices(made, leaning)[0]).items()
-            if what in ("SetType", "DropChoice"):
+            if what == "SetType":
                 t = shape.table(said["table"])
                 typed.add((t.number, t.field(said["field"]).slot))
             changes.append(change)
@@ -433,7 +433,7 @@ class Histories:
             yield {"SetType": {"table": name, "field": f.name, "kind": {"name": "decimal", "places": rng.choice([0, 2])}}}
         if f.kind == "decimal" and not fixed:
             yield {"SetType": {"table": name, "field": f.name, "kind": {"name": "int"}}}
-        if f.kind == "enum" and len(f.list) > 1 and not fixed:
+        if f.kind == "enum" and len(f.list) > 1:
             yield {"DropChoice": {"table": name, "field": f.name, "choice": rng.choice(f.list)}}
 
     def run(self, requests):

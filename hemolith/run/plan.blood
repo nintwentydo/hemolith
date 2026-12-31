@@ -339,6 +339,8 @@ priv struct StructureStep {
     priv again: Vec<u32>,
     /// Steps that would lose data, and whose statement doesn't say `with data`.
     priv unsaid: Vec<Unsaid>,
+    /// Steps that only work on a table with no rows, and the new field that such rows would have nothing in.
+    priv owing: Vec<(u64, str)>,
     /// Where each change was in the request.
     priv places: Vec<hemolith.query.Span>,
 }
