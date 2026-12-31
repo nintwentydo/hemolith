@@ -116,7 +116,7 @@ priv fn source(mut p: Parser) -> Source fails { Stop } {
         .Reachable => .Reachable(table),
         _ => .Shortest(table),
     }
-    if !at_kind(p, .Close) { fail after_graph(mut p) }
+    if !at_kind(p, .Close) { fail after_graph(mut p, kind) }
     close_bracket(mut p, ")")?
     found
 }
