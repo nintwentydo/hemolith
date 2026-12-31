@@ -418,7 +418,7 @@ test "damage: to the newest root, while the database is in use" (seed: u64) {
                 provide { std.sys.MemFs, DriveState, DiskFs } {
                     let a = new_app()
                     new_folder()?
-                    let ended = false
+                    let (ended, all) = (false, all)
                     {
                         let .Some(db) = come_back(mut a, small())? else { assert false; return }
                         defer db.close()
@@ -429,8 +429,10 @@ test "damage: to the newest root, while the database is in use" (seed: u64) {
                         let data = Drive.find("data")
                         let b = Drive.bytes(data, false)
                         let copies = newest_copies(b)
-                        assert copies.len() == 2
-                        for start in copies.view_of()[..if all { 2 } else { 1 }] { harm(mut b, start, hemolith.pages.PAGE, how) }
+                        // The save before a tidy-up had something to tell the root, and that only needs one copy.
+                        assert copies.len() == (if next == .Tidy { 1 } else { 2 })
+                        all = all || copies.len() == 1
+                        for start in copies.view_of()[..if all { copies.len() } else { 1 }] { harm(mut b, start, hemolith.pages.PAGE, how) }
                         Drive.replace(data, b.view_of())
                         ended = match next {
                             // The first save after a tidy-up has something to tell the root.

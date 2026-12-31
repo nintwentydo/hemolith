@@ -23,7 +23,7 @@ priv enum RootFlaw {
     OtherUnflushed,
     /// Opening writes a new copy of the last root each time it's tried. Then there's no room left for one.
     NewPlaceEachTime,
-    /// Opening writes the copy that was written first again.
+    /// Opening writes the copy that was written first again. Then both can be spoiled, and with a new database that's all there is.
     LowestFirst,
     /// A copy doesn't say which slots are in doubt.
     NoDoubt,
@@ -372,6 +372,6 @@ test "roots: notices the planted mistakes" (seed: u64) {
         let m = all[i]
         let found = verify.spec<RootDesign, Roots, Event>(m).try_explore(.{ name: "roots" })
         let _ = dbg("${m.flaw}: ${told<Event, RootDesign>(m, found.verdict)}")
-        verify.breaks("${m.flaw}", found.verdict, .{ op: .Some(if m.flaw is .NoMoves | .NewPlaceEachTime { "gave up" } else { "gone" }) }).assert_caught()
+        verify.breaks("${m.flaw}", found.verdict, .{ op: .Some(match m.flaw { .NoMoves | .NewPlaceEachTime => "gave up", .LowestFirst => "refused", _ => "gone" }) }).assert_caught()
     }
 }

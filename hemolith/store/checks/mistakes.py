@@ -80,7 +80,7 @@ MISTAKES = [
         (TIDY, RELEASE, ''), (TIDY, MAP, '    store.with_desk { mut d => let _ = d.space.release(d.saved.number) }\n' + MAP)]),
     ('9. uses pages again while somebody is reading them', 'ordinary: a snapshot', '', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
     ('9. the same, with many readers', 'threads: many', '0:2', [(STORE, 'if !v.readers.any({ r => r.number == old }) { gone.push(old) }', 'gone.push(old)')]),
-    ('10. keeps one root', 'power: any', '0:16', [(PAGES_FILE, '    let newest = newest_slot(slots)\n', '    if slots.len() > 0 { return 0 }\n    let newest = newest_slot(slots)\n')]),
+    ('10. keeps one root', 'power: any', '0:16', [(TIDY, SECOND_ROOT, '    let _ = first\n'), (PAGES_FILE, '    let newest = newest_slot(slots)\n', '    if slots.len() > 0 { return 0 }\n    let newest = newest_slot(slots)\n')]),
     ('11. saves a write as two halves', 'power: any', '', [
         (WRITE, 'fn append_once(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n',
                 'fn append_once(s: Session, log: hemolith.log.Log, time: i64, record: [u8], room: Room) -> u64 needs { std.sys.Fs } fails { Error } {\n    if (try log.append(time, record[..record.len / 2])) is .Err(e) { fail log_error(e) }\n')]),
