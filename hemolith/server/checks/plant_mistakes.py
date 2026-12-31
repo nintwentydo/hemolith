@@ -153,6 +153,10 @@ MISTAKES = [
     ("every request that's going counts as stuck", S + "stuck.blood", " && now >= n.stuck_from", "", BLOOD_STUCK),
     ("a line doesn't say that the machine stood still", S + "stuck.blood", "if late >= LATE_NS { late } else { 0 }", "if late >= LATE_NS { 0 } else { 0u64 }", BLOOD_STUCK),
     # 2. A partial answer looks whole
+    ("nobody tells a client that's still sending that the connection has closed", S + "socket.blood",
+     "    let last = until + ms * MS / 2\n", "    let last = until\n", attack("still sending when the server closes")),
+    ("a connection stays open for as long as its client sends", S + "socket.blood",
+     "    while std.sys.Clock.now() < until {\n        c.rx.clear()\n        match receive(fd, mut c, until,", "    while true {\n        c.rx.clear()\n        match receive(fd, mut c, std.sys.Clock.now() + 1_000 * MS,", attack("still sending when the server closes")),
     ("an answer that fails part way ends like a whole one", S + "run.blood",
      "else if worked { \"\\r\\n0", "else if true { \"\\r\\n0", attack("a failure part way")),
     ("a reader takes an answer that never said it's complete", W + "answer.blood",

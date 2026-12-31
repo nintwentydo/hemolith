@@ -429,7 +429,7 @@ def login_before_body(server, ann):
 
 def refusal_reaches_a_sender(server, ann):
     """A client that's busy sending a big body still gets to read why it was refused."""
-    for _ in range(5):
+    for _ in range(20):
         s = connect(server.port)
         send(s, post(None, b"x" * (4 * MB)))
         got, end = read_all(s)
@@ -443,6 +443,87 @@ def refusal_reaches_a_sender(server, ann):
             raise Wrong(f"the client couldn't finish sending: {e!r}") from None
         expect(status == 401, f"got {status}")
         c.close()
+
+
+def refused(port):
+    """A connection whose request was refused before its body, and when that was sent."""
+    started = time.monotonic()
+    s = connect(port)
+    s.sendall(post(None, b"", b"Content-Length: 7000000", length=False))
+    return s, started
+
+
+def still_sending_gets_a_reset(server, ann):
+    """A client that goes on sending after it was refused hears within about 3 seconds that nobody is there. It can still
+    read the answer then."""
+    def answer(s):
+        s.settimeout(5)
+        got, _ = read_all(s)
+        expect(b"not_logged_in" in got and got.endswith(b"}"), f"the answer couldn't be read any more: {got!r}")
+        s.close()
+
+    # It never stops, with a lot at once or a byte now and then.
+    for piece, pause in ((b"x" * 65536, 0), (b"x", 0.1)):
+        s, started = refused(server.port)
+        try:
+            while took_since(started) < 8:
+                s.sendall(piece)
+                time.sleep(pause)
+            raise Wrong(f"it could still send pieces of {len(piece)} bytes after 8 seconds")
+        except (BrokenPipeError, ConnectionResetError):
+            took = took_since(started)
+        expect(took < 4, f"with pieces of {len(piece)} bytes it took {took:.1f} s")
+        answer(s)
+
+    # The server gets no processor for longer than it would wait, while the client fills all the room there is.
+    s, _ = refused(server.port)
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGSTOP)
+    s.settimeout(0.5)
+    try:
+        while True:
+            s.sendall(b"x" * 65536)
+    except socket.timeout:
+        pass
+    time.sleep(2)
+    server.process.send_signal(signal.SIGCONT)
+    started = time.monotonic()
+    s.settimeout(8)
+    try:
+        s.sendall(b"x" * 50 * MB)
+        raise Wrong("it could send 50 MB more")
+    except (BrokenPipeError, ConnectionResetError):
+        took = took_since(started)
+    expect(took < 3, f"after the server had been stopped it took {took:.1f} s")
+    answer(s)
+
+    # What makes the reset likely: after 2 seconds of dropping bytes, the server waits up to 1 more for one that it can
+    # leave unread. A client that's told there's no room asks again well within that. Python can't make Linux say
+    # that there's no room, so this only looks at how long the server stays. The first one to go counts, because a busy
+    # machine can keep any of them for longer.
+    while server.held()["connections"]:
+        time.sleep(0.02)
+    quiet = [refused(server.port) for _ in range(3)]
+    for s, _ in quiet:
+        s.recv(1, socket.MSG_PEEK)
+    while server.held()["connections"] == 3:
+        expect(took_since(quiet[0][1]) < 20, "it never closed a quiet connection")
+    stayed = time.monotonic() - quiet[0][1]
+    expect(stayed > 2.9, f"the server closed a quiet connection after {stayed:.1f} s, and left no time for a byte to come")
+    for s, _ in quiet:
+        answer(s)
+
+    # One that closes in time gets no reset, whatever it sent.
+    for sent in (b"", b"x", b"x" * 100_000):
+        s, _ = refused(server.port)
+        s.sendall(sent)
+        got, end = read_all(s)
+        expect(b"not_logged_in" in got and end == "closed", f"got {got!r}, {end}")
+        s.shutdown(socket.SHUT_WR)
+        time.sleep(0.3)
+        error = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        expect(error == 0, f"after {len(sent)} bytes and closing in time it got error {error}")
+        s.close()
 
 
 def expect_continue(server, ann):
@@ -749,7 +830,7 @@ def says_close_when_stopping(server, ann):
         other.process.send_signal(signal.SIGTERM)
         for what in list(cases)[1:] + list(cases)[:1]:
             if what == "runs until the second signal":
-                other.process.send_signal(signal.SIGTERM)
+                other.process.send_signal(signal.SIGINT)
             got, end = read_all(opened[what])
             ((status, headers, body),) = answers_in(got)
             expect((status, headers.get("connection"), end) == (cases[what][1], "close", "closed") and (status == 200 or b'"stopping"' in body), f"{what}: got {got!r}, {end}")
@@ -2208,8 +2289,9 @@ def stop_ends_a_long_request(server, ann, how=signal.SIGTERM):
 def stop_twice(server, ann):
     t = threading.Thread(target=lambda: stop_quietly(server))
     t.start()
-    time.sleep(0.4)
-    server.process.send_signal(signal.SIGINT)
+    wait_until_held(server, "running")
+    # Not the same one twice. Linux makes two of a kind into one if the server gets no processor in between.
+    server.process.send_signal(signal.SIGTERM)
     time.sleep(0.2)
     code, took = server.stop(signal.SIGINT)
     t.join()
@@ -2451,6 +2533,7 @@ SLOW_ATTACKS = [
     ("a head that never ends", endless_head, {}, 0),
     ("a big body before a login", login_before_body, {}, 0),
     ("a refusal to someone still sending", refusal_reaches_a_sender, {}, 0),
+    ("still sending when the server closes", still_sending_gets_a_reset, {}, 0),
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),

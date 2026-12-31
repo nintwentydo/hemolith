@@ -136,12 +136,27 @@ priv fn still_waits(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
 
 /// Says there's nothing more to come, then drops what the client is still sending for up to `ms`. Closing
 /// straight away while bytes are arriving can make the client lose the answer.
+///
+/// **If the client hasn't closed by then, this stops reading, and gives it half as long again to send something.**
+/// Linux sends a reset when a connection is closed with something unread, so a client that's still sending hears at
+/// once that nobody is there. Without that, a client once waited for 30 seconds: Linux kept telling it that there was
+/// no room for more, on behalf of a connection that was closed already. What has reached a client by then can still
+/// be read after a reset on Linux, but other systems may throw it away.
+///
+/// It's a likely reset, not a sure one. A client that sends nothing in that time gets an ordinary close. If it was only
+/// slow, it hears of it when it sends more. If it was told that there's no room, and doesn't ask again in time, it can
+/// still wait for up to a minute. Blood has no way to ask Linux for a reset, short of calling C.
 priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => return }
     let until = std.sys.Clock.now() + ms * MS
     while std.sys.Clock.now() < until {
         c.rx.clear()
-        if receive(fd, mut c, until, STOPPING, shared) != .More { return }
+        match receive(fd, mut c, until, STOPPING, shared) { .More | .Late => (), .Closed | .Stopping => return }
+    }
+    let last = until + ms * MS / 2
+    while (std.sys.Net.readable(fd) ?? 1) == 0 && !has_left(fd, mut c) && phase(shared) < STOPPING {
+        let now = std.sys.Clock.now()
+        if now >= last || !wait(fd, mut c, false, last - now) { return }
     }
 }
 
