@@ -1,0 +1,207 @@
+// Finding the links between two rows, and the one row that a small table can have.
+//
+// `exists(end.friends where id = $me)` could look through all of that person's friends, for every row it's asked about. Instead this goes
+// through both rows' links side by side and stops when the shorter list ends. It keeps what it has read for the row that keeps turning up,
+// so before long it has all of that one's links and never has to read the others'.
+namespace hemolith.run
+
+/// What a loop has read of one row's links.
+priv struct Near {
+    /// The number of the row they're for, or 0.
+    priv row: u64 = 0,
+    /// The rows at their other ends. They're in order once there are no more to read.
+    priv others: Vec<u64> = [],
+    priv after: Option<u64> = .None,
+    priv more: bool = false,
+    priv room: u64 = 0,
+    /// The two rows it was last asked about. One that comes twice running is the one to keep.
+    priv last_here: u64 = 0,
+    priv last_there: u64 = 0,
+}
+
+/// Points a loop at the row that `value` gives, once for each link between it and the row that `found` is. Gives false if the loop has to
+/// go through all of the links after all.
+///
+/// Nothing in the request may have changed any rows yet, so each link still has both of its ends.
+priv fn start_between(p: Plan, mut r: Runner, n: u32, l: Loop, found: Cell, value: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let .Pair { a, index, rows, rule, .. } = l.source else { return false }
+    let other = loose(p, mut r, value)?
+    // It equals nothing, but the filters after it might still have to see every row.
+    if other is .Missing { return l.all_safe }
+    if found is .Missing || table_in(other) != rows { return true }
+    let here = row_place(mut r, found)?
+    let there = row_place(mut r, other)?
+    if here.number == 0 || there.number == 0 { return true }
+    let kept = pick_near(mut r.states[n.to_u64()].near, here.number, there.number, first_room(r))
+    let away = if kept == here.number { there.number } else { here.number }
+    let count = match shared_links(mut r, n, index, rows, kept, away, rule != NOTHING)? {
+        .Some(few) => few,
+        .None => {
+            let x = settle(mut r, found)?
+            let y = settle(mut r, other)?
+            links_by_rule(p, mut r, n, rule, a, x, y)?
+        },
+    }
+    if count == 0 { return true }
+    let .Ref(to) = settle(mut r, other)? else { return true }
+    aim_between(mut r.states[n.to_u64()], count, there, to)
+    true
+}
+
+/// How many links it reads to begin with. Checks use the least there can be, so that even a short list takes more than one read.
+priv fn first_room(r: Runner) -> u64 { if r.wary { 1 } else { FIRST_ROWS } }
+
+priv fn aim_between(mut s: LoopState, count: u64, there: RowAt, to: hemolith.value.RowRef) {
+    s.coming = .Between(count)
+    s.target = there
+    s.target_id = to
+}
+
+@inline
+priv fn table_in(found: Cell) -> u32 {
+    match found {
+        .Ref(to) => to.table,
+        .At(row) => row.table,
+        _ => NOTHING,
+    }
+}
+
+/// Chooses which row's links to keep, and forgets any others.
+priv fn pick_near(mut near: Near, here: u64, there: u64, room: u64) -> u64 {
+    let again = near.last_here == here || near.last_there == here
+    near.last_here = here
+    near.last_there = there
+    if near.row == here || near.row == there { return near.row }
+    near.row = if again { here } else { there }
+    near.others.clear()
+    near.after = .None
+    near.more = true
+    near.room = room
+    near.row
+}
+
+/// How many links two rows share. `.None` if both have a lot and `has_rule` says there's a quicker way.
+priv fn shared_links(mut r: Runner, n: u32, index: u32, table: u32, kept: u64, away: u64, has_rule: bool) -> Option<u64> needs { Rows, std.sys.Clock } fails { Stop } {
+    let i = n.to_u64()
+    let most: u64 = if r.wary { 2 } else { r.followed.most_bytes / 8 }
+    let after: Option<u64> = .None
+    let room = first_room(r)
+    let count: u64 = 0
+    while true {
+        if r.states[i].near.more && r.states[i].near.others.len() < most { read_near(mut r, n, index, table)? }
+        if !r.states[i].near.more {
+            pay_for(mut r, 1)?
+            let times = times_in(r.states[i].near.others, away)
+            pay_for_bytes(mut r, times.saturating_mul(8))?
+            return .Some(times)
+        }
+        r.states[i].numbers.reset(room)
+        let more = Rows.links(index, RowAt { table, number: away }, after, mut r.states[i].numbers) catch { e => fail read_failed(mut r, e) }
+        let got = r.states[i].numbers.len()
+        let others = r.states[i].numbers.others()
+        if others.len() != got || more && got == 0 { fail broken_storage(mut r) }
+        let gone = false
+        for other in others {
+            if other == kept { count += 1 }
+            if other == 0 { gone = true }
+        }
+        if gone { fail damaged(mut r) }
+        if more { after = .Some(r.states[i].numbers.numbers()[got - 1]) }
+        r.states[i].numbers.reset(0)
+        pay_for(mut r, got)?
+        if !more { return .Some(count) }
+        if has_rule && (room > FIRST_ROWS || r.wary) { return .None }
+        room = std.num.min(room * 4, MOST_ROWS)
+    }
+    .None
+}
+
+/// Reads some more of the links that a loop keeps.
+priv fn read_near(mut r: Runner, n: u32, index: u32, table: u32) needs { Rows, std.sys.Clock } fails { Stop } {
+    let read = add_near(mut r.states[n.to_u64()], index, table) catch { e => fail read_failed(mut r, e) }
+    match read {
+        .Fine(got) => {
+            count_buffers(mut r, n)?
+            pay_for(mut r, got)?
+        },
+        .NoOtherEnd => fail damaged(mut r),
+        .Broken => fail broken_storage(mut r),
+    }
+}
+
+/// What came of reading some links: how many there were, or what was wrong with them.
+@derive(Copy)
+priv enum NearRead { Fine(u64), NoOtherEnd, Broken }
+
+priv fn add_near(mut s: LoopState, index: u32, table: u32) -> NearRead needs { Rows } fails { ReadError } {
+    s.numbers.reset(s.near.room)
+    s.near.room = std.num.min(s.near.room * 2, MOST_ROWS)
+    let more = Rows.links(index, RowAt { table, number: s.near.row }, s.near.after, mut s.numbers)?
+    let got = s.numbers.len()
+    if s.numbers.others().len() != got || more && got == 0 { return .Broken }
+    for i in 0..got {
+        let other = s.numbers.others()[i]
+        if other == 0 { return .NoOtherEnd }
+        s.near.others.push(other)
+    }
+    if got > 0 { s.near.after = .Some(s.numbers.numbers()[got - 1]) }
+    s.near.more = more
+    s.numbers.reset(0)
+    if !more { s.near.others.sort_unstable() }
+    .Fine(got)
+}
+
+/// How many times a number is in a sorted list.
+priv fn times_in(sorted: [u64], wanted: u64) -> u64 {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if sorted[middle] < wanted { low = middle + 1 } else { high = middle }
+    }
+    let end = low
+    while end < sorted.len() && sorted[end] == wanted { end += 1 }
+    end - low
+}
+
+/// How many links two rows share, from a unique rule on the two ends of a link that goes both ways. It keeps a pair the same way round
+/// whichever end is which, so that's how the key is made here. See `Table.either_way`.
+priv fn links_by_rule(p: Plan, mut r: Runner, n: u32, rule: u32, field: u32, a: Cell, b: Cell) -> u64 needs { Rows, std.sys.Clock } fails { Stop } {
+    let kind: view hemolith.value.FieldType = p.fields[field.to_u64()].kind
+    let (.Ref(x), .Ref(y)) = (a, b) else { fail wrong_kind(mut r) }
+    let one: Vec<u8> = []
+    let two: Vec<u8> = []
+    hemolith.value.push_key(mut one, .Reference(x), kind, false) catch { hemolith.value.Error { .. } => fail wrong_kind(mut r) }
+    hemolith.value.push_key(mut two, .Reference(y), kind, false) catch { hemolith.value.Error { .. } => fail wrong_kind(mut r) }
+    if std.bytes.cmp(one, two) is .Greater { std.mem.swap(mut one, mut two) }
+    one.push_bytes(two)
+    let to = hemolith.value.after_prefix(one)
+    let place = Place {}
+    r.states[n.to_u64()].numbers.reset(FIRST_ROWS)
+    let _ = Rows.range(rule, KeyRange { from: move one, to: move to }, false, mut place, mut r.states[n.to_u64()].numbers) catch { e => fail read_failed(mut r, e) }
+    let count = r.states[n.to_u64()].numbers.len()
+    r.states[n.to_u64()].numbers.reset(0)
+    pay_for(mut r, count)?
+    count
+}
+
+/// Points a loop at the one row that can be in a small table, if it's there. Gives false if the loop has to go through all of them.
+/// [[advance]] still sees whether its `field` points at the right row.
+priv fn start_one_back(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32, field: u32, value: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    let .Ref(to) = eval(p, mut r, value)? else { return l.all_safe }
+    find_one(mut r, n, table, to)?
+    r.states[n.to_u64()].coming = .ScanFor(field)
+    true
+}
+
+/// Puts the row with an ID in a loop's batch, or nothing if it isn't there.
+priv fn find_one(mut r: Runner, n: u32, table: u32, to: hemolith.value.RowRef) needs { Rows, std.sys.Clock } fails { Stop } {
+    if to.table != table { return }
+    let i = n.to_u64()
+    r.states[i].batch.reset(1, BATCH_BYTES)
+    Rows.find(table, [to.id], mut r.states[i].batch) catch { e => fail read_failed(mut r, e) }
+    if r.states[i].batch.len() != 1 { fail broken_storage(mut r) }
+    count_buffers(mut r, n)?
+    pay_for_batch(mut r, n, 1)?
+    if !r.states[i].batch.is_here(0) { cut(mut r.states[i].batch, 0) }
+}

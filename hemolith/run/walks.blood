@@ -56,20 +56,23 @@ priv fn end_walk(mut b: RouteBatch) {
 priv fn routes_weight(b: RouteBatch) -> u64 { b.walk_bytes + (b.links.len() + b.rows.len() + b.count * 5) * 8 }
 
 /// Works out where routes can start and end, and sets out from there.
-priv fn start_routes(p: Plan, mut r: Runner, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
+priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
     end_walk(mut r.routes)
     let held = r.other_bytes
     let starts = pinned(p, mut r, found.starts)?
     let ends = pinned(p, mut r, found.ends)?
     // The walk counts them itself from here.
     r.other_bytes = held
+    let most = most_hops(p, mut r, l, found)?
+    r.routes.more = most > 0
+    if most == 0 { return }
     r.routes.highest = if found.start.table == found.end.table { Rows.highest(found.start.table) catch { e => fail read_failed(mut r, e) } } else { .None }
-    r.routes.more = true
     r.routes.room = FIRST_ROWS
     let limits = hemolith.graph.Limits { work: r.work_left, memory: r.memory.saturating_sub(bytes_held(r)) }
     let made = try hemolith.graph.Walk.new(found.ask, starts, ends, limits)
     match move made {
         .Ok(walk) => {
+            walk.go_no_further(most)
             r.routes.walk.push(move walk)
             r.routes.walk_most = limits.memory
         },
@@ -77,14 +80,30 @@ priv fn start_routes(p: Plan, mut r: Runner, found: Routes) needs { Rows, std.sy
     }
 }
 
+/// The most steps that a route can have and still pass every filter. 0 if none can.
+priv fn most_hops(p: Plan, mut r: Runner, l: Loop, found: Routes) -> u64 needs { Rows, std.sys.Clock } fails { Stop } {
+    let most: u64 = std.u64.MAX
+    for i in 0..found.hops.len() {
+        match eval(p, mut r, found.hops[i].value)? {
+            .Int(n) => {
+                let last = if found.hops[i].included { n } else { n.saturating_sub(1) }
+                most = std.num.min(most, if last < 1 { 0 } else { last.to_u64() })
+            },
+            // Nothing is less than something that's missing. The filters after it still see every route, unless none of them could be refused.
+            .Missing => if l.all_safe { most = 0 },
+            // The filter does all the work by itself.
+            _ => {},
+        }
+    }
+    most
+}
+
 priv fn pinned(p: Plan, mut r: Runner, loop_number: u32) -> hemolith.graph.Pin needs { Rows, std.sys.Clock } fails { Stop } {
     if loop_number == NOTHING { return .Any }
-    let rows: Vec<u64> = []
-    start(p, mut r, loop_number)?
-    while next(p, mut r, loop_number)? {
-        rows.push(r.spots[0].number)
-        hold_other(mut r, 8)?
-    }
+    let turns = first_turn(p, mut r, loop_number)
+    let result = try numbers_found(p, mut r, loop_number)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, loop_number) }
+    let rows = result?
     // The walk sorts them too, but nothing can stop it. Once they're in order, that takes no time.
     let cutoff = r.cutoff
     let compared: u64 = 0
@@ -94,6 +113,17 @@ priv fn pinned(p: Plan, mut r: Runner, loop_number: u32) -> hemolith.graph.Pin n
         a.cmp(b)
     } catch { e => fail cut_off(mut r, e) }
     .Rows(rows)
+}
+
+/// The number of every row that a loop finds.
+priv fn numbers_found(p: Plan, mut r: Runner, n: u32) -> Vec<u64> needs { Rows, std.sys.Clock } fails { Stop } {
+    let numbers: Vec<u64> = []
+    start(p, mut r, n)?
+    while next(p, mut r, n)? {
+        numbers.push(r.spots[0].number)
+        hold_other(mut r, 8)?
+    }
+    numbers
 }
 
 /// Copies the next routes out of the walk. Gives false if there are none.
@@ -310,7 +340,8 @@ priv fn read_ends(found: Routes, way: hemolith.graph.Way, after: Option<u64>, mu
 
 // --- Reading a route ---
 
-priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+/// Something a route has. A row comes as its number.
+priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell fails { Stop } {
     let i = r.routes.current
     let .Routes(found) = p.loops[r.route_loop.to_u64()].source else { fail wrong_kind(mut r) }
     let (table, number): (u32, u64) = match part {
@@ -320,8 +351,13 @@ priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell needs { Rows
         .First => (found.table, r.routes.links[if i == 0 { 0 } else { r.routes.link_ends[i - 1] }]),
         .Last => (found.table, r.routes.links[r.routes.link_ends[i] - 1]),
     }
-    let .Some(item) = numbered_row(mut r, table, number)? else { fail damaged(mut r) }
-    .Ref(r.followed.rows[item.to_u64()])
+    .At(RowAt { table, number })
+}
+
+/// Reads a row that a route goes through, as an item of `followed`.
+priv fn row_on_route(mut r: Runner, row: RowAt) -> u32 needs { Rows, std.sys.Clock } fails { Stop } {
+    let .Some(item) = numbered_row(mut r, row.table, row.number)? else { fail damaged(mut r) }
+    item
 }
 
 priv fn give_numbers(mut s: LoopState, list: Vec<u64>, from: u64, to: u64) {

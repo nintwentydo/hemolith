@@ -40,7 +40,7 @@ priv fn tell_step(p: Plan, t: Telling, mut out: Vec<u8>, step: Step) {
             if !s.group.is_empty() { line(mut out, 1, "Gather the rows into groups.") } else if s.gathers { line(mut out, 1, "Add up the rows.") }
             if s.having is .Some(wish) { line(mut out, 1, "Keep the groups where ${words(t, p, wish)}.") }
             if s.distinct { line(mut out, 1, "Drop repeats.") }
-            tell_end(mut out, 1, s.order.len(), s.limit, s.offset, s.stops_early, already_sorted(p, s.body))
+            tell_end(mut out, 1, s.order.len(), s.limit, s.offset, s.stops_early && (s.order.is_empty() || already_sorted(p, s.body)), already_sorted(p, s.body))
         },
         .Insert(s) => {
             tell_ones(p, t, mut out, s.ones)
@@ -73,6 +73,8 @@ priv fn tell_ones(p: Plan, t: Telling, mut out: Vec<u8>, ones: Vec<u32>) {
 priv fn tell_loop(p: Plan, t: Telling, mut out: Vec<u8>, number: u32, depth: u64, verb: str) {
     let body: view Loop = p.loops[number.to_u64()]
     line(mut out, depth, "$verb ${tell_source(p, t, body)}")
+    if body.way is .Lead(x) { tell_loop(p, t, mut out, x.from, depth + 1, "First read") }
+    if body.way is .Each(x) { tell_loop(p, t, mut out, x.from, depth + 1, "First read") }
     if body.source is .Routes(r) {
         if r.starts != NOTHING { tell_loop(p, t, mut out, r.starts, depth + 1, "Start from") }
         if r.ends != NOTHING { tell_loop(p, t, mut out, r.ends, depth + 1, "End at") }
@@ -88,10 +90,18 @@ priv fn tell_source(p: Plan, t: Telling, body: Loop) -> str {
     match body.source {
         .Table(table) => "${name_of(t, table)}: ${tell_way(p, t, table, body.way)}",
         .Back { table, field, .. } => {
-            let found = if body.way is .ByIndex(_) { tell_way(p, t, table, body.way) } else { "the rows whose ${told_field(p, t, field)} points here." }
+            let found: str = match body.way {
+                .ByIndex(_) => tell_way(p, t, table, body.way),
+                .ById(value) => "the row with ID ${words(t, p, value)}, if its ${told_field(p, t, field)} points here.",
+                _ => "the rows whose ${told_field(p, t, field)} points here.",
+            }
             "${name_of(t, table)}: $found"
         },
-        .Pair { table, .. } => "${name_of(t, table)}: the links from here, whichever way they were saved.",
+        .Pair { target, table, .. } => {
+            let here: str = if p.nodes[target.to_u64()].op is .Row(_) { "here" } else { words(t, p, target) }
+            let which: str = if body.way is .ById(value) { "between $here and ${words(t, p, value)}" } else { "from $here" }
+            "${name_of(t, table)}: the links $which, whichever way they were saved."
+        },
         .Edges { table, .. } => "${name_of(t, table)}: the links of the route.",
         .Nodes { table, .. } => "${name_of(t, table)}: the rows the route goes through.",
         .Routes(r) => {
@@ -110,17 +120,26 @@ priv fn tell_way(p: Plan, t: Telling, table: u32, way: Way) -> str {
     match way {
         .All => "every row.",
         .ById(value) => "the row with ID ${words(t, p, value)}.",
-        .ByLink { index, target } => "the rows with ${link_words(t, table, index)} = ${words(t, p, target)}, from that reference's links.",
+        .ByLink { index, target } => "the rows with ${link_words(t, table, index)} = ${told_value(p, t, target)}, from that reference's links.",
         .ByIndex(w) => {
             let parts: Vec<str> = []
-            for i in 0..w.equal.len() { parts.push("${told_field(p, t, w.equal[i].field)} = ${words(t, p, w.equal[i].value)}") }
+            for i in 0..w.equal.len() { parts.push("${told_field(p, t, w.equal[i].field)} = ${told_value(p, t, w.equal[i].value)}") }
             if w.above is .Some(edge) { parts.push("${told_field(p, t, w.next)} ${if edge.included { ">=" } else { ">" }} ${words(t, p, edge.value)}") }
             if w.below is .Some(edge) { parts.push("${told_field(p, t, w.next)} ${if edge.included { "<=" } else { "<" }} ${words(t, p, edge.value)}") }
             let found = if parts.is_empty() { "every row" } else { "the rows with ${std.text.join(parts, " and ")}" }
-            let order: str = if !w.sorted { "" } else if w.backwards { ", in order, read backwards" } else { ", in order" }
+            let part: str = if w.sorted { ", in order" } else if w.leading > 0 { ", partly in order" } else { "" }
+            let order: str = if w.backwards && !part.is_empty() { "$part, read backwards" } else { part }
             "$found$order, from ${index_words(t, table, w.index)}."
         },
+        .Lead(x) => if x.field == NOTHING { "the rows that this leads to." } else { "the rows that this leads to through ${told_field(p, t, x.field)}." },
+        .Each(x) => "for each row that this finds, ${tell_way(p, t, table, p.ways[x.inner.to_u64()])}",
     }
+}
+
+/// What an index looks for. The request has no words for a row that [[Each]] found.
+priv fn told_value(p: Plan, t: Telling, id: u32) -> str {
+    let said = words(t, p, id)
+    if said.is_empty() { "that row" } else { said }
 }
 
 /// The small tables in some expressions, each with its own steps.

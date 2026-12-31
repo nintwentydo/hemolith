@@ -101,6 +101,8 @@ priv struct Plan {
     priv other: u64,
     /// Whether the anchor's way back to itself is wanted.
     priv home: bool,
+    /// The most steps that `Reachable` goes.
+    priv most_hops: u64 = std.u64.MAX,
 }
 
 /// Starts a question. It reads nothing until the first [[Walk.next]].
@@ -156,6 +158,10 @@ priv fn new_walk(ask: Ask, move starts: Pin, move ends: Pin, limits: Limits) -> 
         costs: new_best(),
     }
 }
+
+/// Makes `Reachable` stop after this many steps, so it doesn't read links that only lead to rows further away. The answers are the ones
+/// it would have given with that many steps or fewer. The other questions take no notice. Call it before the first [[Walk.next]].
+pub fn Walk.go_no_further(mut w: Walk, hops: u64) { w.plan.most_hops = hops }
 
 /// Sorts a pinned list and drops repeats, for one unit of work a row. Returns whether any row will
 /// do, and the list.
@@ -301,10 +307,19 @@ priv fn Walk.open(mut w: Walk) needs { Links } fails { Stop } {
             }
         },
         // A pinned pair waits for `next_pair`, which searches from both ends.
-        .Reachable => if w.plan.others != 1 { w.start_outward_reach(w.plan.others)? },
+        .Reachable => if w.plan.most_hops == 0 { w.want_nothing() } else if w.plan.others != 1 { w.start_outward_reach(w.plan.others)? },
         .Shortest => start_best(mut w.steps, w.plan, mut w.kit.meter)?,
         .Cheapest => start_best(mut w.costs, w.plan, mut w.kit.meter)?,
     }
+}
+
+/// Leaves nothing to look for from this anchor.
+priv fn Walk.want_nothing(mut w: Walk) {
+    w.plan.others = 0
+    w.plan.home = false
+    w.reach.left = 0
+    w.reach.wants_home = false
+    w.reach.home_hops = .None
 }
 
 priv fn Walk.start_outward_reach(mut w: Walk, others: u64) needs { Links } fails { Stop } {
@@ -326,7 +341,7 @@ priv fn Walk.next_pair(mut w: Walk) -> bool needs { Links } fails { Stop } {
     if w.plan.home && w.plan.both_ways {
         w.plan.home = false
         let total = find_round(mut w.steps, mut w.kit, w.plan)?
-        if total is .Some(steps) { w.reach.home_hops = .Some(steps.to_u64()) }
+        if total is .Some(steps) && steps.to_u64() <= w.plan.most_hops { w.reach.home_hops = .Some(steps.to_u64()) }
     }
     let .Some(hops) = w.reach.home_hops else { return false }
     w.reach.home_hops = .None
